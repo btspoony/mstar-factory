@@ -290,7 +290,7 @@ if (process.argv.includes("--publish")) {
     console.error("PUBLISH_REFUSED: INPUT_INVALID");
     process.exit(1);
   }
-  const result = publishCandidate(rawOutDir, { validateCandidate: candidateBaseline });
+  const result = await publishCandidate(rawOutDir, { validateCandidate: candidateBaseline });
   if (!result.ok) {
     for (const line of formatPublishResult(result)) console.error(line);
     process.exit(1);

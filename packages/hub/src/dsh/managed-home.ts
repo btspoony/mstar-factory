@@ -293,7 +293,8 @@ export class ManagedHomeError extends Error {
 /** The created, marked home and the descriptor that pins it. */
 export interface ManagedHome {
   readonly identity: HomeIdentity;
-  readonly handle: HomeHandle;
+  /** Present only for an in-process open; a facts-based home has already released its descriptor. */
+  readonly handle?: HomeHandle;
   /** Residue this open left behind (e.g. an unremoved temporary marker); the home still opened. */
   readonly cleanup?: readonly string[];
   /** `verifyHomePath(identity)`; a path that no longer names the bound directory throws DSH_HOME_CHANGED. */

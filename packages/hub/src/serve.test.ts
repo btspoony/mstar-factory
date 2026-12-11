@@ -37,7 +37,8 @@ import {
   type LeaseDb,
 } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
-import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { openManagedHome, resolveManagedHome } from "./dsh/managed-home.js";
+import { prepareManagedHome } from "./runtime/managed-home-node.ts";
 import { createRunner } from "./dsh/runner.js";
 import { configureLockRoot, openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
 import {
@@ -509,32 +510,21 @@ function nodeRuntime(): {
   };
 }
 
-const fakeHome = {
-  identity: { path: "/managed", dev: 1, ino: 2 },
-  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
-  verify: () => undefined,
-  close: () => undefined,
-} as unknown as ManagedHome;
-
 /** Recording runtime seams: each call appends its name, so the startup order is observable. */
 function runtimeSeams(
   calls: string[],
-  overrides: Partial<Pick<ServeOptions, "resolveHome" | "openHome" | "installNode" | "install" | "assert" | "start">> = {},
-): Pick<ServeOptions, "resolveHome" | "openHome" | "installNode" | "install" | "assert" | "start" | "validationHomeRoot" | "lockDir"> {
+  overrides: Partial<Pick<ServeOptions, "prepareHome" | "installNode" | "install" | "assert" | "start">> = {},
+): Pick<ServeOptions, "prepareHome" | "installNode" | "install" | "assert" | "start" | "validationHomeRoot" | "lockDir"> {
   return {
     lockDir: suiteLockRoot,
     validationHomeRoot: suiteValidationRoot,
-    resolveHome: () => {
-      calls.push("resolveHome");
-      return { ok: true, path: "/managed", ownership: "absent" };
+    prepareHome: async () => {
+      calls.push("prepareHome");
+      return { ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent" };
     },
     installNode: async () => {
       calls.push("installNode");
       return { ok: true, status: "installed", runtime: nodeRuntime() };
-    },
-    openHome: async () => {
-      calls.push("openHome");
-      return fakeHome;
     },
     install: async () => {
       calls.push("install");
@@ -557,7 +547,7 @@ function runtimeSeams(
 }
 
 describe("hub serveMain", () => {
-  it("runs resolveHome, openHome, install, assert and start in order", async () => {
+  it("runs prepareHome, install, assert and start in order", async () => {
     const calls: string[] = [];
     const exits: number[] = [];
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -571,7 +561,7 @@ describe("hub serveMain", () => {
       });
       expect(code).toBe(0);
       expect(exits).toEqual([]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "start"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
     } finally {
       cleanup();
     }
@@ -688,7 +678,7 @@ describe("hub serveMain", () => {
 
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
-    expect(calls).toEqual(["resolveHome"]);
+    expect(calls).toEqual(["prepareHome"]);
     const lines = error.mock.calls.map((call) => String(call[0]));
     expect(lines[0]).toBe("hub: NODE_RUNTIME_CHECKSUM_MISMATCH: the archive digest did not match");
     expect(lines).toContain("hub: cleanup: /state/runtime/.node-staging-1");
@@ -712,7 +702,7 @@ describe("hub serveMain", () => {
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
     expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
-    expect(calls).toEqual(["resolveHome", "installNode", "openHome"]);
+    expect(calls).toEqual(["prepareHome", "installNode"]);
   });
 
   it("renders install refusal cleanup and recovery as separate redacted hub lines", async () => {
@@ -737,7 +727,7 @@ describe("hub serveMain", () => {
 
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
-    expect(calls).toEqual(["resolveHome", "installNode", "openHome"]);
+    expect(calls).toEqual(["prepareHome", "installNode"]);
     const lines = error.mock.calls.map((call) => String(call[0]));
     expect(lines[0]).toBe("hub: DSH_INSTALL_PUBLISH_FAILED: publication refused");
     expect(lines).toContain("hub: cleanup: /managed/.staging-leftover");
@@ -751,16 +741,15 @@ describe("hub serveMain", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const cleanup = ownSignals();
-    const home = { ...fakeHome, cleanup: ["/managed/.marker.tmp"] } as unknown as ManagedHome;
     try {
       const code = await serveMain({
         assertRuntime: true,
         stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
-          openHome: async () => {
-            calls.push("openHome");
-            return home;
+          prepareHome: async () => {
+            calls.push("prepareHome");
+            return { ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent", cleanup: ["/managed/.marker.tmp"] };
           },
           install: async () => {
             calls.push("install");
@@ -776,7 +765,7 @@ describe("hub serveMain", () => {
 
       expect(code).toBe(0);
       expect(exits).toEqual([]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "start"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
       const lines = error.mock.calls.map((call) => String(call[0]));
       expect(lines).toContain("hub: cleanup: /managed/.marker.tmp");
       expect(lines).toContain("hub: cleanup: /managed/.install.lock");
@@ -785,36 +774,29 @@ describe("hub serveMain", () => {
     }
   });
 
-  it("closes the managed home before the listener starts", async () => {
+  it("prepares the managed home before the listener starts", async () => {
     const calls: string[] = [];
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const cleanup = ownSignals();
-    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
     try {
       const code = await serveMain({
         assertRuntime: true,
         stateDir: stateDir(), dshHome: "/managed",
         exit: () => undefined,
-        ...runtimeSeams(calls, {
-          openHome: async () => {
-            calls.push("openHome");
-            return home;
-          },
-        }),
+        ...runtimeSeams(calls),
       });
 
       expect(code).toBe(0);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "closeHome", "assert", "start"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
     } finally {
       cleanup();
     }
   });
 
-  it("closes the managed home before a non-returning install refusal exits", async () => {
+  it("prepares the managed home before a non-returning install refusal exits", async () => {
     const calls: string[] = [];
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
 
     const code = await serveMain({
       assertRuntime: true,
@@ -824,10 +806,6 @@ describe("hub serveMain", () => {
         exits.push(value);
       },
       ...runtimeSeams(calls, {
-        openHome: async () => {
-          calls.push("openHome");
-          return home;
-        },
         install: async () => {
           calls.push("install");
           return { ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" };
@@ -837,7 +815,7 @@ describe("hub serveMain", () => {
 
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
-    expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "closeHome", "exit:1"]);
+    expect(calls).toEqual(["prepareHome", "installNode", "install", "exit:1"]);
     expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
   });
 
@@ -875,7 +853,7 @@ describe("hub serveMain", () => {
 
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
-    expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert"]);
+    expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
     expect(error.mock.calls.length).toBe(4);
     const lines = error.mock.calls.map((call) => String(call[0]));
     expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(true);
@@ -918,8 +896,7 @@ await serveMain({
   dshHome: "/managed",
   lockDir: process.env.MSTAR_TEST_LOCK_ROOT,
   validationHomeRoot: process.env.MSTAR_TEST_VALIDATION_ROOT,
-  resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
-  openHome: async () => home,
+  prepareHome: async () => ({ ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent" }),
   installNode: async () => ({ ok: true, status: "installed", runtime: { version: "24.23.0", target: "darwin-arm64", platform: "darwin", arch: "arm64", root: "/managed/node", executable: "/managed/node/bin/node", archiveSha256: "0000000000000000000000000000000000000000000000000000000000000000" } }),
   install: async () => ({
     ok: true,
@@ -988,7 +965,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
       const lines = error.mock.calls.map((call) => String(call[0]));
       expect(lines).toContain("hub: DSH_ASSERT_FAILED: 2 violations");
       // The guard's own report is preserved beside the cleanup failure.
@@ -1040,7 +1017,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
       const lines = error.mock.calls.map((call) => String(call[0]));
       expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
       expect(lines).toContain(
@@ -1184,8 +1161,7 @@ await serveMain({
   dshHome: "/managed",
   lockDir: process.env.MSTAR_TEST_LOCK_ROOT,
   validationHomeRoot: process.env.MSTAR_TEST_VALIDATION_ROOT,
-  resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
-  openHome: async () => home,
+  prepareHome: async () => ({ ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent" }),
   installNode: async () => ({ ok: true, status: "installed", runtime: { version: "24.23.0", target: "darwin-arm64", platform: "darwin", arch: "arm64", root: "/managed/node", executable: "/managed/node/bin/node", archiveSha256: "0000000000000000000000000000000000000000000000000000000000000000" } }),
   install: async () => ({
     ok: true,
@@ -1319,7 +1295,7 @@ process.exit(9);
         expect(statSync(referent).mode & 0o777).toBe(0o755);
         expect(readdirSync(referent)).toEqual([]);
         // The refusal precedes every later dsh step.
-        expect(calls).toEqual(["resolveHome"]);
+        expect(calls).toEqual(["prepareHome"]);
       }
       expect(exits).toEqual([1, 1]);
     } finally {
@@ -1354,7 +1330,7 @@ process.exit(9);
       assertRuntime: true,
       stateDir: stateDir(),
       exit: (value) => exits.push(value),
-      ...runtimeSeams(calls, { resolveHome: resolveManagedHome }),
+      ...runtimeSeams(calls, { prepareHome: (request) => prepareManagedHome(request) }),
     });
 
     expect(code).toBe(1);
@@ -1369,7 +1345,6 @@ process.exit(9);
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const cleanup = ownSignals();
     const before = new Set(process.listeners("SIGINT"));
-    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
     try {
       const code = await serveMain({
         assertRuntime: true,
@@ -1379,10 +1354,6 @@ process.exit(9);
           exits.push(value);
         },
         ...runtimeSeams(calls, {
-          openHome: async () => {
-            calls.push("openHome");
-            return home;
-          },
           install: async (_home, installOptions) => {
             calls.push("install");
             expect(installOptions?.signal).toBeInstanceOf(AbortSignal);
@@ -1405,7 +1376,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "closeHome", "exit:1"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "exit:1"]);
       const lines = error.mock.calls.map((call) => String(call[0]));
       expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
       expect(lines).toContain("hub: cleanup: /managed/.staging-1");
@@ -1452,7 +1423,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "exit:1"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "exit:1"]);
       const lines = error.mock.calls.map((call) => String(call[0]));
       expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
       expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(false);
@@ -1487,7 +1458,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "start", "exit:1"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start", "exit:1"]);
       expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
         "hub: HUB_STARTUP_CANCELLED: startup signalled",
       ]);
@@ -1533,7 +1504,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "exit:1"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "exit:1"]);
       const lines = error.mock.calls.map((call) => String(call[0]));
       expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
       const residue = lines.find((line) => line.startsWith("hub: cleanup: validation home not removed: "));
@@ -1575,7 +1546,7 @@ process.exit(9);
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
       expect(process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener))).toEqual([]);
       expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toEqual([]);
     } finally {
@@ -1790,7 +1761,7 @@ describe("hub sign-in hand-off", () => {
       });
       expect(code).toBe(0);
       expect(exits).toEqual([]);
-      expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "start"]);
+      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
       expect(received?.runtime).toEqual({
         executable: "/managed/runtime/bin.js",
         node: NODE_PATH,

@@ -13,12 +13,12 @@ import { configureLockRoot, GENERATION_FILES, loadGeneration, type SnapshotGener
 const SHIPPED = fileURLToPath(new URL("./snapshots/", import.meta.url));
 
 /** Copies the shipped generation into `<dir>/snapshots` and loads it from there. */
-export function isolatedGeneration(dir: string): SnapshotGeneration {
+export async function isolatedGeneration(dir: string): Promise<SnapshotGeneration> {
   const snapshots = join(dir, "snapshots");
   const locks = join(dir, "locks");
   mkdirSync(snapshots, { recursive: true });
   mkdirSync(locks, { recursive: true });
   configureLockRoot(locks);
   for (const name of GENERATION_FILES) copyFileSync(join(SHIPPED, name), join(snapshots, name));
-  return loadGeneration({ base: dir });
+  return await loadGeneration({ base: dir });
 }

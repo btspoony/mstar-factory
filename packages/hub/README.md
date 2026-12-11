@@ -77,6 +77,14 @@ hub serve                       # install/verify, then run the full startup
   the desktop app passes the subpaths of the NSH app-data resolver instead (`hub-state/`,
   `runtime/dsh/`, `locks/`). The shared lock root is bound explicitly before the first snapshot
   lock; there is no `~/.cache/mstar` or account-home fallback.
+- The managed dsh home is prepared by the owned-Node boundary
+  (`src/runtime/managed-home-node.ts`): the descriptor-bound ownership proof runs in a child of this
+  process and the caller receives JSON facts (`path`, `dev`, `ino`, `ownership`, `cleanup`). The
+  caller never re-opens the descriptor; `ManagedHome.verify()` re-checks the canonical path, and the
+  dsh supervisor that launches the child owns the home for the session.
+- The snapshot generation lock is a directory (`dsh-snapshots-<key>.lock.d`) created with `mkdir`
+  and carrying an `owner.json`; release reads the owner record and removes the directory. It needs no
+  descriptor and never inspects, deletes or replaces a lock it does not own.
 - The launcher reads the same committed release manifest as the TypeScript installer,
   `src/node-runtime-release.txt` (one `version` line, one `<target> <sha256>` archive line and one
   `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`

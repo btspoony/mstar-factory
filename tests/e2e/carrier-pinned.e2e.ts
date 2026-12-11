@@ -264,10 +264,10 @@ const factoryContext = (fx: Fixture) => {
 };
 
 /** The default model the Hub's production composition resolves for this fixture's overlay. */
-function defaultModel(fx: Fixture): { readonly provider: string; readonly model: string } {
+async function defaultModel(fx: Fixture): Promise<{ readonly provider: string; readonly model: string }> {
   const rows = overlayRows(loadOverlay(readFileSync(fx.overlay, "utf8")));
   if (rows === null) throw new Error("the fixture overlay is not a row list");
-  const effective = defaultModelOf(launchComposition(loadGeneration().snapshots.sdk, rows));
+  const effective = defaultModelOf(launchComposition((await loadGeneration()).snapshots.sdk, rows));
   if (effective === null) throw new Error("the fixture overlay carries no default model");
   return effective;
 }
@@ -499,7 +499,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       db,
       factoryId: context.factoryId,
       lease: createChildLease(),
-      open: (signal, onLaunched, launch) =>
+      open: async (signal, onLaunched, launch) =>
         openSdkSession(
           {
             home,
@@ -508,7 +508,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
             patch: fx.overlay,
             context,
             // The production authority: the effective agent-default-model row of this composition.
-            model: defaultModel(fx),
+            model: await defaultModel(fx),
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {
@@ -637,7 +637,7 @@ ${overlayText}`,
           executable,
           patch: fx.overlay,
           context,
-          model: defaultModel(fx),
+          model: await defaultModel(fx),
           carrier: carrier(fx),
         },
         {
@@ -759,7 +759,7 @@ ${overlayText}`,
       db,
       factoryId: context.factoryId,
       lease: createChildLease(),
-      open: (signal, onLaunched, launch) =>
+      open: async (signal, onLaunched, launch) =>
         openSdkSession(
           {
             home,
@@ -768,7 +768,7 @@ ${overlayText}`,
             patch: fx.overlay,
             context,
             // The production authority: the effective agent-default-model row of this composition.
-            model: defaultModel(fx),
+            model: await defaultModel(fx),
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {

@@ -159,7 +159,9 @@ Everything lives under the host app-data directory (`~/Library/Application Suppo
 on the macOS development host): `hub-state/` (read for `hub.pid` and `hub.port`; it must already
 exist and be readable), `runtime/dsh/` for the managed dsh home, `locks/`, `logs/`, `artifacts/`
 and `updates/`. `src/app-data.ts` is the one resolver for those subpaths; it reads
-`process.dataDir` and has no environment, account-home or cwd fallback. `updates/` holds
+`process.dataDir` and has no environment, account-home or cwd fallback. The Hub prepares
+`runtime/dsh/` through its owned-Node helper and takes the snapshot lock as a directory under
+`locks/`, so neither path needs a descriptor in the application process. `updates/` holds
 the attempt's marker and health file, `backups/` while an attempt is open, `history/` of earlier
 rollback records, and `rollback.json` for the last restore. After a rollback the restored attempt keeps its
 own backup, and the failed copy beside the app, `updates/rollback.json` and `updates/history/`

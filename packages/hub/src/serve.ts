@@ -34,7 +34,7 @@ import {
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { createResidentLaunch, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
-import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
+import type { ManagedHome } from "./dsh/managed-home.ts";
 import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
@@ -51,6 +51,7 @@ import { installNodeRuntime, NODE_RUNTIME_PIN, type NodeRuntimeResult } from "./
 import { APP_RELEASE_LOCK, readSnapshotPins, releaseLockMismatch, type ReleasePins, type SnapshotPin } from "./release-lock.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { assertStateDirPath, ensureStateDir, resolveStateDir } from "./state-dir.ts";
+import { managedHomeFromFacts, runManagedHomeHelper, type ManagedHomePrepared, type ManagedHomeRequest } from "./runtime/managed-home-node.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
 
@@ -422,16 +423,17 @@ async function productionEpisodes(
   // never reaches argv.
   if (headlessPatch === null) return undefined;
   const headlessArgs: readonly string[] = ["--profile", "headless", "--patch", headlessPatch, "--json", "-"];
-  const home = await openManagedHome({
+  const home = managedHomeFromFacts({
     ok: true,
     path: runtime.dshHome.path,
-    identity: runtime.dshHome,
+    dev: runtime.dshHome.dev,
+    ino: runtime.dshHome.ino,
     ownership: "marked",
   });
   // Headless wakes and resident episodes contend through this one lease, so the factory never holds
   // two turn-capable children.
   const lease = createChildLease();
-  const generation = loadGeneration();
+  const generation = await loadGeneration();
   const contracts = contractsFor(generation);
   // Static carrier prerequisites are decided once per start; the entrypoint is re-probed per admission
   // so a missing or unreadable file refuses before any claim instead of after one.
@@ -866,8 +868,8 @@ export interface ServeOptions {
   readonly env?: NodeJS.ProcessEnv;
   /** Defaults to `process.exit`; production never returns from it. */
   readonly exit?: (code: number) => void;
-  readonly resolveHome?: typeof resolveManagedHome;
-  readonly openHome?: typeof openManagedHome;
+  /** The owned-Node managed-home boundary; defaults to the child-process helper. */
+  readonly prepareHome?: (request: ManagedHomeRequest) => Promise<ManagedHomePrepared>;
   readonly install?: typeof ensureInstalled;
   /** Defaults to the same exact-build installer `hub runtime install` runs. */
   readonly installNode?: typeof installNodeRuntime;
@@ -1053,8 +1055,11 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     if (options.lockDir === undefined) {
       return fail("hub: SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the host configured no lock directory");
     }
-    const resolved = (options.resolveHome ?? resolveManagedHome)(options.dshHome, state.dir);
-    if (!resolved.ok) return fail(`hub: ${resolved.message}`);
+    const prepared = await (options.prepareHome ?? runManagedHomeHelper)({
+      stateDir: state.dir,
+      dshHome: options.dshHome ?? "",
+    });
+    if (!prepared.ok) return refuse(`hub: ${prepared.message}`, prepared.cleanup);
 
     // 4a: the owned Node interpreter is installed or verified before any dsh work; every later
     // launch, guard and install step runs under this exact absolute path.
@@ -1074,12 +1079,7 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     reportResidue("recovery", nodeRuntime.recovery);
     const node = nodeRuntime.runtime.executable;
 
-    let home: ManagedHome;
-    try {
-      home = await (options.openHome ?? openManagedHome)(resolved);
-    } catch (cause) {
-      return refuse(`hub: ${reason(cause)}`, cause instanceof ManagedHomeError ? cause.cleanup : undefined);
-    }
+    const home = managedHomeFromFacts(prepared);
     // Marker residue from opening the home exists whichever way the rest of preflight goes.
     reportResidue("cleanup", home.cleanup);
 
@@ -1112,7 +1112,7 @@ export async function serveMain(options: ServeOptions): Promise<number> {
       installed.runtime.executable,
       node,
       startup.signal,
-      options.validationHomeRoot ?? dirname(resolved.path),
+      options.validationHomeRoot ?? dirname(home.identity.path),
     );
     if (cancelled() || report.violations.some((violation) => violation.kind === "launch" && violation.code === "CANCELLED")) {
       // The cancellation is primary; whatever the guard retained or could not remove is rendered

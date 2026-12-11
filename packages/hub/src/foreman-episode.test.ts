@@ -2562,7 +2562,7 @@ describe("validated launch composition", () => {
     const overlay = join(dir, "foreman-headless.yml");
     writeFileSync(overlay, validated);
 
-    const generation = isolatedGeneration(dir);
+    const generation = await isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(validated));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
@@ -2642,7 +2642,7 @@ describe("validated launch composition", () => {
     const validated = readFileSync(tracked, "utf8");
     const overlay = join(dir, "foreman-headless.yml");
     writeFileSync(overlay, validated);
-    const generation = isolatedGeneration(dir);
+    const generation = await isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(validated));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));

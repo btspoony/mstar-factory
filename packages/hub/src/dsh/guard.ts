@@ -252,7 +252,7 @@ async function assertApproved(
 ): Promise<GuardReport> {
   let generation: SnapshotGeneration;
   try {
-    generation = loadGeneration();
+    generation = await loadGeneration();
   } catch (error) {
     return redactReport(failed([generationViolation(error)]));
   }

@@ -1979,7 +1979,7 @@ describe("resident launch handoff", () => {
     const overlay = join(dir, "foreman-sdk.yml");
     writeFileSync(overlay, captured);
 
-    const generation = isolatedGeneration(dir);
+    const generation = await isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(base));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
