@@ -33,10 +33,6 @@ const STDIO_DRAIN_MS: u64 = 250;
 /// A leader that exited on its own can still leave a descendant holding its pipes.
 const STDIO_EXIT_GRACE_MS: u64 = 2_000;
 const GONE_TIMEOUT_MS: u64 = 2_000;
-/// A terminated handle is retired after this grace once the tree has settled,
-/// leaving an in-flight collect or exit observation time to finish.
-const HANDLE_REAP_GRACE_MS: u64 = 250;
-const HANDLE_REAP_TIMEOUT_MS: u64 = 10_000;
 const GONE_POLL_MS: u64 = 50;
 
 const LAUNCH_REFUSED: &str = "LAUNCH_REFUSED";
@@ -524,6 +520,13 @@ fn retired_refusal(id: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn handle_registered(id: &str) -> bool {
     lock(&HANDLES).contains_key(id)
+}
+
+/// Whether stdout already holds bytes; tests wait on the child's own output
+/// instead of a wall clock before terminating it.
+#[cfg(test)]
+pub(crate) fn stdout_waiting(id: &str) -> bool {
+    lookup(id).is_some_and(|state| state.stdout.has_bytes())
 }
 
 fn claim(handle: &Handle, kind: ReaderKind) -> bool {
@@ -1108,29 +1111,11 @@ pub fn terminate(handle: &str, signal: Option<&str>) -> String {
         return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
     };
     state.core.terminated.store(true, Ordering::SeqCst);
+    // Retirement waits for an observable event (collect, exited,
+    // terminateAndReclaim): a sequential terminate then collect keeps its
+    // captured output instead of racing a timer.
     terminate_core(&state.core, signal_number(signal));
-    spawn_handle_reaper(handle.to_owned(), state);
     json!({}).to_string()
-}
-
-/// Retires a terminated handle once it has settled and its output had a moment
-/// to drain, so a terminate-only caller does not leak captures for the host's
-/// lifetime. A caller holding the handle still finishes its in-flight call.
-fn spawn_handle_reaper(id: String, handle: Arc<Handle>) {
-    std::thread::Builder::new()
-        .name("mstar-proc-handle-reaper".into())
-        .spawn(move || {
-            let deadline = Instant::now() + Duration::from_millis(HANDLE_REAP_TIMEOUT_MS);
-            while !handle.core.is_settled() {
-                if Instant::now() >= deadline {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            std::thread::sleep(Duration::from_millis(HANDLE_REAP_GRACE_MS));
-            retire(&id, &handle);
-        })
-        .ok();
 }
 
 pub fn tree_state(pgid: i32) -> String {
@@ -1188,9 +1173,11 @@ pub fn terminate_and_reclaim(handle: &str) -> String {
         terminate_core(&state.core, libc::SIGKILL);
         group = poll_gone(state.core.pid, GONE_TIMEOUT_MS, GONE_POLL_MS);
     }
-    let answer = json!({"state": group.as_str()}).to_string();
-    retire(handle, &state);
-    answer
+    // A survivor stays addressable so the caller can retry the reclaim.
+    if group == TreeState::Gone {
+        retire(handle, &state);
+    }
+    json!({"state": group.as_str()}).to_string()
 }
 
 pub fn await_exit(handle: &str, wait: &str) -> String {
