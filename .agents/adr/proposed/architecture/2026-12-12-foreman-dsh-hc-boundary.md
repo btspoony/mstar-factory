@@ -34,7 +34,7 @@ The factory is one production line with one head. Its layers are fixed as follow
 
 **The superseded designs are closed.** P42 `mstar-proc`, the P42 fd-3 private channel, the P43 app-to-MCP escalation callback over that channel, and P43's custom process supervision are not the target and must not be reintroduced. The cleanup change removes the merged `mstar-proc` module and its channel: no new caller, no new capability. P43's in-process hosting decision is unaffected and remains governed by the single-process record; only its supervision and channel halves are dropped. A tool process that DSH starts reaches the Factory through the Hub API and its own admission rule, never through a factory-private descriptor.
 
-**Configuration and persistence.** Factory configuration has one authority only: `.mstar/factory.yaml`, the tracked repository-level provisioning protocol adopted from the Open Factory split in `proposed/architecture/2026-12-11-advisory-scorers-and-benchmarks.md`; factory-level overrides are runtime records, never a second tracked configuration file. The per-work-order charter (`.mstar/runtime/charter.md`) is work-order input, not Factory configuration: it is gitignored runtime input, read by the cell, and never a configuration source. Roles, skills and evaluation definitions are tracked declarative definitions, read-only to the runtime, and not Factory configuration either. App-level preferences are app-local. The current Node Hub is the legacy counter-example: factory identity in `<app-data>/hub-state/hub-state.sqlite` (`factories`: `factory_id`, `name`, `charterPath`, `runState`) and per-factory business state in `<factoryDir>/notepad.sqlite` both run on Node's built-in `node:sqlite`, which NSH does not expose, so that code cannot run in the NSH application runtime and is to be removed. Runtime paths come from the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` host inputs; only the standalone CLI resolves flags or environment variables. Runtime state is one application-owned SQLite file with one writer, reached through the Rust binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. Runtime state — claims, leases, plans, iterations, reviews, scores and runs — is runtime-owned, and no definition is written back. A transactional store holds business state and the ledger, not Mindcore or user configuration.
+**Configuration and persistence.** Persistence is settled by `proposed/architecture/2026-12-08-single-process-factory-runtime.md`: one application-owned SQLite file with one writer, reached through the Rust native binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. It holds business state and the ledger, not Mindcore and not user configuration. The configuration carrier is not settled: existing proposed ADRs mention a tracked repository-level provisioning file, but owner confirmation and the exact carrier are open, and this record names no file as the authority. The per-work-order charter is gitignored runtime input read by the cell, not configuration. Roles, skills and evaluation definitions are tracked declarative definitions, read-only to the runtime, and not configuration. App-level preferences are app-local. The current Node Hub is the legacy counter-example: factory identity in `<app-data>/hub-state/hub-state.sqlite` (`factories`: `factory_id`, `name`, `charterPath`, `runState`) and per-factory business state in `<factoryDir>/notepad.sqlite` both run on Node's built-in `node:sqlite`, which NSH does not expose, so that code cannot run in the NSH application runtime and is to be removed. Runtime paths come from the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` host inputs; only the standalone CLI resolves flags or environment variables. Runtime state — claims, leases, plans, iterations, reviews, scores and runs — is runtime-owned, and no definition is written back.
 
 ## Alternatives considered
 
@@ -55,7 +55,7 @@ Positive:
 - The Foreman's brain can be replaced, pinned or degraded (resident SDK, headless, deterministic fallback) without changing the worker plane.
 - The Hub and the pet stay thin surfaces; a new interaction surface is an adapter, not a new backend.
 - Mindcore can evolve on its own schedule without blocking the line.
-- Factory configuration has one tracked authority (`.mstar/factory.yaml`); runtime state stays runtime-owned, with no second configuration source.
+- The settled persistence boundary and the open configuration carrier are stated separately, so no file becomes an accidental second authority.
 - One SQLite file remains the durable store with one writer; NSH reaches it through the thin Rust binding (`mstar-store`).
 
 Migration obligations:
@@ -74,7 +74,7 @@ Migration obligations:
 - **Residue invites regression.** Until the cleanup change merges, `mstar-proc` and its channel remain in the tree and may attract callers; the cleanup removes them, and the acceptance criteria guard the interval.
 - **Mindcore's read path is unowned.** A Foreman turn that reads memory creates a runtime dependency; the boundary says memory may degrade independently, but the exact read path is still open.
 - **The legacy Node SQLite path is still live until the Rust binding is wired.** NSH cannot run `node:sqlite`, so the migration is a prerequisite, not an option; the store must not grow a second writer during it.
-- **The declarative/runtime seam can drift.** Treating `.mstar/factory.yaml` as runtime state, promoting the charter or app preferences into configuration, or adding a second tracked config file would create the authority this record forbids; tracked definitions stay read-only to the runtime.
+- **The declarative/runtime seam can drift.** Treating a proposed provisioning file as settled, promoting the charter or app preferences into configuration, or adding a second config file would create an authority this record has not decided; tracked definitions stay read-only to the runtime.
 
 ## Acceptance criteria
 
@@ -88,7 +88,8 @@ Migration obligations:
 - Mindcore is not imported by the Factory business store, and a Mindcore failure leaves order, gate and approval operations working.
 - A restart of the application leaves worker terminals alive in the owner's HC core; the Factory re-attaches by `cell_id` and creates no duplicate terminal.
 - The application graph resolves runtime paths from app data and explicit host inputs, reads no path environment variable, and has no production `node:sqlite` import under NSH; SQLite access goes through the Rust native binding (`mstar-store`).
-- `.mstar/factory.yaml` is the only tracked factory configuration; a factory-level override is a runtime record, and no second tracked configuration file exists.
+- No file is named as the settled configuration carrier; persistence is fixed while the carrier remains open.
+- A proposed provisioning file remains a proposal, not a runtime authority; no second tracked config file is introduced.
 - The work-order charter and app-level preferences are read-only to the runtime and are never treated as configuration; no runtime state is written into a definition.
 - The spec `.agents/specs/architecture/foreman-dsh-hc-boundary.md` and this record agree on every role and boundary; a change to one updates the other.
 
@@ -105,5 +106,5 @@ Migration obligations:
 - `proposed/architecture/2026-12-01-foreman-no-shell-boundary.md` — the Foreman's tool surface excludes shell and subagent tools.
 - `proposed/architecture/2026-12-01-repo-mount-exclusivity.md` — cells never address each other; conflicts are deferred to PR merge.
 - `proposed/architecture/2026-12-11-advisory-scorers-and-benchmarks.md` — adopts the Open Factory declarative/runtime split; its YAML and evaluation artifacts are definitions, not a runtime authority.
-- `proposed/feature/2026-12-01-charter-location-and-ignore-mechanism.md` — `.mstar/factory.yaml` is the tracked repository provisioning protocol; the charter is gitignored runtime input.
+- `proposed/feature/2026-12-01-charter-location-and-ignore-mechanism.md` — proposes a tracked repository-level provisioning file; owner confirmation and the exact carrier are open, and the charter is gitignored runtime input.
 - `.agents/specs/architecture/foreman-dsh-hc-boundary.md` — the current-state and target boundary this record decides.

@@ -95,10 +95,10 @@ The external bot identity is a transport concern: one Foreman, one timeline, one
 
 **Target rules.**
 
-- Factory configuration has one authority only: `.mstar/factory.yaml`, the tracked repository-level provisioning protocol. Factory-level overrides are runtime records, never a second tracked configuration file.
-- The per-work-order charter (`.mstar/runtime/charter.md`) is work-order input, not Factory configuration. It is gitignored runtime input, read by the cell, and never a configuration source.
-- Roles, skills and evaluation definitions are tracked declarative definitions, read-only to the runtime. They are not Factory configuration.
-- Runtime state is one application-owned SQLite file with one writer, reached through the Rust binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. It holds business state and the ledger, not Mindcore and not user configuration.
+- Persistence is settled: one application-owned SQLite file with one writer, reached through the Rust native binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. It holds business state and the ledger, not Mindcore and not user configuration.
+- The configuration carrier is not settled. The existing proposed ADRs mention a tracked repository-level provisioning file, but owner confirmation and the exact carrier are open; no file is named as the authority here.
+- The per-work-order charter is gitignored runtime input read by the cell. It is not configuration.
+- Roles, skills and evaluation definitions are tracked declarative definitions, read-only to the runtime. They are not configuration.
 - App-level preferences are app-local, not Factory configuration.
 
 ### Superseded assumptions
@@ -125,8 +125,9 @@ The following designs are superseded by this model. They must not be reintroduce
 - The Foreman's tool surface is the controlled factory tool set; it includes no shell and no subagent tool.
 - Mindcore and the Hub business store remain separate stores with separate boundaries.
 - Runtime paths come from the app-data root and explicit host inputs; the application graph reads no path environment variable.
-- Factory configuration has one tracked authority; the charter and app-level preferences are runtime inputs, not configuration.
+- Runtime state is runtime-owned; the charter and app-level preferences are inputs, not configuration.
 - Tracked roles, skills and evaluation definitions are read-only to the runtime; runtime state is never written back into a definition.
+- No configuration carrier is settled; no file is treated as a configuration authority until the owner confirms one.
 - The application graph does not reach SQLite through Node; NSH access goes through the Rust native binding (`mstar-store`).
 
 ## Non-goals
@@ -147,8 +148,8 @@ The following designs are superseded by this model. They must not be reintroduce
 - **HC write surface.** The read-only port exists; the version-gated `terminal.run`/`send`/`kill` surface, its label assertion and its failure modes are not implemented.
 - **Manager layer.** What the layer above the Foreman owns, and whether it is a role or only an interface, is undefined.
 - **Bot adapters.** Which external transports ship, and how one owner identity maps across them, is undecided.
-- **Factory-level overrides.** Which `.mstar/factory.yaml` keys a factory may override at runtime, and where that override is recorded as a runtime record without becoming a second configuration source?
-- **Declarative definition locations.** Where roles, skills and evaluation definitions are tracked, reconciled with the role registry and `.mstar/factory.yaml`, without creating a second configuration authority.
+- **Configuration carrier and overrides.** Which tracked file, if any, carries factory configuration, and which keys a factory may override at runtime without creating a second configuration source?
+- **Declarative definition locations.** Where roles, skills and evaluation definitions are tracked, reconciled with the role registry, without creating a second configuration authority.
 
 ## Where it lives
 
@@ -163,9 +164,6 @@ The following designs are superseded by this model. They must not be reintroduce
 | Mindcore port | `packages/node/src/ports/mindcore.ts` |
 | Factory registry and hub state | `<app-data>/hub-state/hub-state.sqlite`, `packages/node/src/workspace/factory-registry.ts`, `packages/hub/src/store.ts` (legacy Node implementation; to remove) |
 | Per-factory business state | `<factoryDir>/notepad.sqlite`, `packages/node/src/workspace/{lease,intent-log,alarm-log,foreman-archive}.ts` (legacy Node implementation; to remove) |
-| Factory configuration | `.mstar/factory.yaml`; `proposed/feature/2026-12-01-charter-location-and-ignore-mechanism.md` |
-| Work-order charter | `.mstar/runtime/charter.md` (gitignored runtime input) |
-| Roles, skills, evaluation definitions | tracked declarative definitions; read-only to the runtime |
 | SQLite runtime state | one application-owned file, one writer; `apps/desktop/ext/mstar-store/` is the NSH binding |
 | Runtime paths | `apps/desktop/src/app-data.ts`, `packages/hub/src/state-dir.ts`, `packages/node/src/workspace/factory-runtime-context.ts` |
 | Interaction surfaces | `packages/hub/src/server.ts`, `apps/desktop/App.tsx`, pet components under `apps/desktop/src/components/` |
