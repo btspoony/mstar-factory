@@ -12,4 +12,9 @@
   {SPECS_DIR}, {ADR_DIR}, `.agents/research/`) are tracked and shared across clones.
 - Research records live under `.agents/research/<YYYY-MM-DD>/`; `docs/` is user-facing and
   carries no process or research records.
+- Filesystem boundary: no new native filesystem module, member, `capabilities.fs` root, or
+  path override may be added without explicit owner approval. A request must name the production
+  consumer, why `fs/promises` and existing modules cannot serve it, the security/error contract,
+  its test, and why it is not redundant with an existing path or module. Do not expand the FS
+  surface pre-emptively.
 - Done: only @project-manager may set Done; implementers set InReview.
