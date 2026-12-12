@@ -24,6 +24,20 @@ export type HostProofReasonCode =
 /** What to prove, named by the caller; this module assumes no host API. */
 export type HostProofCheck = "node" | "dsh" | "account";
 
+/** Each check binds its attempt to the native probe under its own prefix, so the three stages
+ * of one cycle never share a token and cancelling one names exactly one probe. */
+const NATIVE_ATTEMPT_PREFIX: Readonly<Record<HostProofCheck, string>> = {
+  node: "n",
+  dsh: "d",
+  account: "a",
+};
+
+/** The native probe's attempt token for one check; only letters, digits, `-` and `_` fit. */
+export function nativeAttemptToken(check: HostProofCheck, attemptId: number, cycleId: string): string | null {
+  const attempt = `${NATIVE_ATTEMPT_PREFIX[check]}${attemptId}-${cycleId}`;
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(attempt) ? attempt : null;
+}
+
 /** The caller names the check and, where required, the opaque runtime identity an earlier
  * `node` attempt registered. The runner adds the cycle and attempt it numbered. */
 export interface HostProofRequest {

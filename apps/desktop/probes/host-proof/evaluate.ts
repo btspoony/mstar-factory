@@ -54,6 +54,10 @@ export interface ProbeCase {
   readonly runtimeId?: string | null;
   /** The DSH release the composition check reported. */
   readonly version?: string | null;
+  /** The node's reported version, when one was observed. */
+  readonly nodeVersion?: string | null;
+  /** Why a node version is absent: VERSION_EMPTY / VERSION_MALFORMED / VERSION_NON_TEXT. */
+  readonly nodeVersionCode?: string | null;
   /** The account status the one-shot route observed. */
   readonly account?: "verified" | "unauthenticated" | null;
   /** The opaque dedicated-target identity. */
@@ -272,10 +276,17 @@ export function evaluateProbe(run: ProbeRun | null | undefined): ProbeDecision {
       `dsh: ${String(dsh.version)} is not ${LOCKED_DSH_VERSION}`,
     ]);
   }
-  if (account !== undefined && account.outcome === "verified") {
+  // An unauthenticated account is a proven account route, not a failed check: Go means the
+  // checker capability, never a logged-in account. Both outcomes carry the same construction.
+  if (account !== undefined && (account.outcome === "verified" || account.outcome === "unauthenticated")) {
     if (account.account !== "verified" && account.account !== "unauthenticated") {
       return verdictOf("no-go", "MALFORMED_RESPONSE", "MALFORMED_RESPONSE: the account check answered without an account status", [
         `account: ${String(account.account)} is not a one-shot account status`,
+      ]);
+    }
+    if (account.outcome === "unauthenticated" && account.account !== "unauthenticated") {
+      return verdictOf("no-go", "MALFORMED_RESPONSE", "MALFORMED_RESPONSE: the unauthenticated answer claimed a different account status", [
+        `account: outcome unauthenticated with status ${String(account.account)}`,
       ]);
     }
     if (account.processes !== 1 || account.getProfileCalls !== 1 || account.prefetched !== false) {
@@ -291,8 +302,10 @@ export function evaluateProbe(run: ProbeRun | null | undefined): ProbeDecision {
   }
 
   const rejected: string[] = [];
-  for (const [, stage] of stages) {
+  for (const [id, stage] of stages) {
     if (stage === undefined || stage.outcome === "verified") continue;
+    // The account stage's connectivity-only answer still proves the checker path.
+    if (id === "account" && stage.outcome === "unauthenticated") continue;
     if (stage.outcome === "unverified" || stage.outcome === "skipped") {
       unproven.push(`${stage.id}: ${stage.code ?? "no code"} ${stage.detail}`);
       unprovenCode ??= stage.code ?? "PARTIAL_EVIDENCE";

@@ -32,8 +32,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// What the nshm exports to TSX, imported from `runtime-probe`.
+/// The engine's data directory, captured by [`Registry::setup`] when the core takes its sets.
+/// `nsh_core::data_dir()` is thread-local engine context; a module task may not run on that
+/// thread, but the setup function does.
+static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 #[native_module("runtime-probe")]
 fn native(registry: &mut Registry) {
+    registry.setup(|| {
+        if let Ok(mut slot) = DATA_DIR.lock() {
+            *slot = nsh_core::data_dir();
+        }
+    });
     registry.module::<RuntimeProbe>();
 }
 
@@ -79,11 +89,17 @@ impl RuntimeProbe {
     /// "unverified" | "cancelled", code, reason, attempt, runtimeId, version, nodeVersion,
     /// profileId, dshHome, workspaceDir }`; the last three are the dedicated target's opaque
     /// identities, never a path.
-    pub async fn dsh_check(attempt: String, runtime_id: String) -> String {
-        match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Composition)).await {
-            Some(value) => value.to_string(),
-            None => failed(),
-        }
+    pub fn dsh_check(attempt: String, runtime_id: String) -> Later<String> {
+        // A synchronous module call runs in the JS call on the engine thread; `Later` starts the
+        // task afterwards. Capturing the engine-context data directory here is what keeps it
+        // available: `nsh_core::data_dir()` is `None` off that thread.
+        let options = Options::production_with_data_dir();
+        Later::new(async move {
+            match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Composition)).await {
+                Some(value) => Ok::<String, JsError>(value.to_string()),
+                None => Ok::<String, JsError>(failed()),
+            }
+        })
     }
 
     /// Starts the dedicated query-only profile in one fresh DSH process and accepts the official
@@ -93,11 +109,14 @@ impl RuntimeProbe {
     /// attempt, runtimeId, target, profile, plugin, pluginVersion, processes, getProfileCalls,
     /// prefetched, profileId, dshHome, workspaceDir }`; the last three are the dedicated target's
     /// opaque identities, never a path.
-    pub async fn account_check(attempt: String, runtime_id: String) -> String {
-        match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Account)).await {
-            Some(value) => value.to_string(),
-            None => failed(),
-        }
+    pub fn account_check(attempt: String, runtime_id: String) -> Later<String> {
+        let options = Options::production_with_data_dir();
+        Later::new(async move {
+            match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Account)).await {
+                Some(value) => Ok::<String, JsError>(value.to_string()),
+                None => Ok::<String, JsError>(failed()),
+            }
+        })
     }
 }
 
@@ -114,6 +133,8 @@ struct Options {
     standard_paths: Vec<PathBuf>,
     /// The whole shell attempt, startup files included.
     deadline: Duration,
+    /// The bounded `<node> --version` read of the discovered runtime.
+    version_deadline: Duration,
     /// The most result bytes retained from the shell's standard output.
     output_cap: usize,
     /// The dedicated Foreman root instead of `<data dir>/foreman` (tests only).
@@ -130,9 +151,23 @@ impl Options {
                 .map(PathBuf::from)
                 .collect(),
             deadline: Duration::from_secs(10),
+            version_deadline: VERSION_DEADLINE,
             output_cap: 64 * 1024,
             foreman_root: None,
         }
+    }
+
+    /// [`Options::production`] plus the engine's data directory captured on the caller's thread.
+    /// `nsh_core::data_dir()` reads the engine's thread-local context and returns `None` inside
+    /// `off_thread`; `updater-native` likewise resolves its locator before moving the work.
+    fn production_with_data_dir() -> Self {
+        let mut options = Self::production();
+        let captured = DATA_DIR
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        options.foreman_root = nsh_core::data_dir().or(captured);
+        options
     }
 }
 
@@ -222,7 +257,21 @@ fn check(options: &Options, attempt: &str) -> Value {
             let shell = identity.shell;
             // One bounded version read of the discovered node, outside the active lock so a cancel
             // still reaches it: the allowlisted observation the node check reports.
-            let version = node_version(&identity, &stop, generation);
+            let version = match node_version(
+                &identity,
+                &stop,
+                generation,
+                options.version_deadline,
+            ) {
+                Ok(version) => version,
+                Err(failure) => {
+                    return match settle(generation) {
+                        Some(RUNNING) => refusal_json(attempt, &failure),
+                        Some(code) => stopped_json(attempt, code),
+                        None => stopped_json(attempt, REPLACED),
+                    };
+                }
+            };
             let mut active = active_lock();
             match active.as_mut() {
                 Some(live) if live.generation == generation => {
@@ -230,7 +279,7 @@ fn check(options: &Options, attempt: &str) -> Value {
                     if code == RUNNING {
                         let id = register_identity(attempt, identity, runtime_id);
                         *active = None;
-                        found_json(attempt, shell, &id, version.as_deref())
+                        found_json(attempt, shell, &id, &version)
                     } else {
                         *active = None;
                         stopped_json(attempt, code)
@@ -571,7 +620,12 @@ fn discover(options: &Options, stop: &AtomicU8, generation: u64) -> Result<Disco
         return Err(stopped_failure(code));
     }
     match (node, dsh) {
-        (Some(node), Some(dsh)) => Ok(Discovery::Found(RuntimeIdentity { shell, node, dsh })),
+        (Some(node), Some(dsh)) => Ok(Discovery::Found(RuntimeIdentity {
+            shell,
+            node,
+            dsh,
+            path: search.directories,
+        })),
         (node, dsh) => Ok(Discovery::Missing {
             shell,
             node_found: node.is_some(),
@@ -1321,7 +1375,12 @@ fn idle_json(attempt: &str) -> Value {
     })
 }
 
-fn found_json(attempt: &str, shell: Shell, runtime_id: &str, node_version: Option<&str>) -> Value {
+fn found_json(
+    attempt: &str,
+    shell: Shell,
+    runtime_id: &str,
+    observation: &NodeVersion,
+) -> Value {
     json!({
         "status": "found",
         "code": Value::Null,
@@ -1330,39 +1389,74 @@ fn found_json(attempt: &str, shell: Shell, runtime_id: &str, node_version: Optio
         "runtimeId": runtime_id,
         "shell": shell.name(),
         "tools": { "node": "found", "dsh": "found" },
-        // The discovered node's own report; `null` when the read yielded no version.
-        "nodeVersion": node_version,
+        // The discovered node's own report; `null` when the read yielded no version, beside a
+        // safe classification of why (never the raw output).
+        "nodeVersion": observation.version,
+        "nodeVersionCode": observation.code,
     })
+}
+
+struct NodeVersion {
+    version: Option<String>,
+    code: Option<&'static str>,
 }
 
 /// One bounded, cancellable `<node> --version` read of a discovered node. Only a `vX.Y.Z`-shaped
 /// answer is returned; anything else stays `None`, so a caller can never read a claim it did not see.
-fn node_version(identity: &RuntimeIdentity, stop: &AtomicU8, generation: u64) -> Option<String> {
+fn node_version(
+    identity: &RuntimeIdentity,
+    stop: &AtomicU8,
+    generation: u64,
+    deadline: Duration,
+) -> Result<NodeVersion, Failure> {
     let output = run_child(
         &identity.node.canonical,
         &[OsString::from("--version")],
         &[
-            ("PATH".into(), OsString::from(BASELINE_PATH)),
+            ("PATH".into(), OsString::from(search_path(&identity.path))),
             ("NO_COLOR".into(), OsString::from("1")),
             ("TERM".into(), OsString::from("dumb")),
         ],
         &std::env::temp_dir(),
         stop,
         generation,
-        VERSION_DEADLINE,
+        deadline,
         4096,
         true,
         |_| false,
-    )
-    .ok()?;
-    let text = std::str::from_utf8(&output).ok()?.trim().to_string();
+    )?;
+    let text = match std::str::from_utf8(&output) {
+        Ok(text) => text.trim().to_string(),
+        Err(_) => {
+            return Ok(NodeVersion {
+                version: None,
+                code: Some("VERSION_NON_TEXT"),
+            });
+        }
+    };
+    if text.is_empty() {
+        return Ok(NodeVersion {
+            version: None,
+            code: Some("VERSION_EMPTY"),
+        });
+    }
     let digits = text.strip_prefix('v').unwrap_or(&text);
     let parts: Vec<&str> = digits.split('.').collect();
     let shaped = parts.len() == 3
         && parts
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    shaped.then_some(text)
+    if shaped {
+        Ok(NodeVersion {
+            version: Some(text),
+            code: None,
+        })
+    } else {
+        Ok(NodeVersion {
+            version: None,
+            code: Some("VERSION_MALFORMED"),
+        })
+    }
 }
 
 fn missing_json(attempt: &str, shell: Shell, node_found: bool, dsh_found: bool) -> Value {
@@ -1437,7 +1531,7 @@ const PLUGIN_VERSION: &str = "0.1.0";
 /// SHA-256 of the shipped `index.js`; the installed plugin must be those bytes, not only that
 /// manifest. A user-installed package may replace it, and that answer is not this plugin's.
 const PLUGIN_INDEX_SHA256: &str =
-    "55d63bded2afc8cdaa48d3b105e1df2761cd981f5c6ada85280a5401abae989b";
+    "f3aea1be224272906e4e613af9c9066f6429f1b47b0c82739fa00f245debd0c9";
 /// The exact effective four-row tree `--dump-config` must print, in order.
 const ROWS: [(&str, &str); 4] = [
     ("credentials", "@deepseek-ai/dsh-credentials-local"),
@@ -1548,7 +1642,8 @@ fn run_inspection(
     *ids = Some(target_ids(&target));
     validate_composition(&target, uid)?;
     validate_effective_composition(identity, &target, stop, generation)?;
-    let (node_version, dsh_version) = locked_versions(identity, &target, stop, generation)?;
+    let (node_version, dsh_version) =
+        locked_versions(identity, &target, options.version_deadline, stop, generation)?;
     let opaque = target_ids(&target);
     if matches!(mode, Inspect::Composition) {
         return Ok(json!({
@@ -1570,10 +1665,20 @@ fn run_inspection(
         Some("verified") => "verified",
         Some("unauthenticated") => "unauthenticated",
         _ => {
-            return Err(Failure::unverified(
-                "ACCOUNT_QUERY_FAILED",
-                "the official plugin reported no current account evidence",
-            ));
+            let malformed_correlation =
+                report["code"].as_str() == Some("ACCOUNT_ROUTE_MALFORMED");
+            let (code, reason) = if malformed_correlation {
+                (
+                    "ACCOUNT_ROUTE_MALFORMED",
+                    "the official plugin refused the correlation environment",
+                )
+            } else {
+                (
+                    "ACCOUNT_QUERY_FAILED",
+                    "the official plugin reported no current account evidence",
+                )
+            };
+            return Err(Failure::unverified(code, reason));
         }
     };
     Ok(json!({
@@ -1672,7 +1777,9 @@ struct ForemanTarget {
 fn foreman_target(options: &Options, uid: u32) -> Result<ForemanTarget, Failure> {
     let data = match &options.foreman_root {
         Some(root) => root.clone(),
-        None => nsh_core::data_dir().ok_or_else(target_missing)?,
+        None => nsh_core::data_dir()
+            .or_else(|| DATA_DIR.lock().ok().and_then(|slot| slot.clone()))
+            .ok_or_else(data_dir_unavailable)?,
     };
     let root = data.join("foreman");
     let home = root.join("dsh-home");
@@ -1701,6 +1808,13 @@ fn foreman_target(options: &Options, uid: u32) -> Result<ForemanTarget, Failure>
     })
 }
 
+fn data_dir_unavailable() -> Failure {
+    Failure::unverified(
+        "DATA_DIR_UNAVAILABLE",
+        "the native module has no engine data directory",
+    )
+}
+
 fn target_missing() -> Failure {
     Failure::unverified(
         "FOREMAN_TARGET_MISSING",
@@ -1709,7 +1823,18 @@ fn target_missing() -> Failure {
 }
 
 fn safe_dir(path: &Path, uid: u32) -> Result<(), Failure> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| target_missing())?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(target_missing());
+        }
+        Err(_) => {
+            return Err(Failure::unverified(
+                "FOREMAN_TARGET_UNSAFE",
+                "the dedicated Foreman target cannot be inspected",
+            ));
+        }
+    };
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.mode() & 0o022 != 0
@@ -1832,7 +1957,7 @@ fn validate_effective_composition(
             OsString::from(PROFILE),
             OsString::from("--dump-config"),
         ],
-        &base_env(target),
+        &base_env(target, &identity.path),
         &target.workspace,
         stop,
         generation,
@@ -1903,17 +2028,18 @@ fn parse_dump(text: &str) -> Result<(), Failure> {
 fn locked_versions(
     identity: &RuntimeIdentity,
     target: &ForemanTarget,
+    deadline: Duration,
     stop: &AtomicU8,
     generation: u64,
 ) -> Result<(String, String), Failure> {
     let node = text_of(&run_child(
         &identity.node.canonical,
         &[OsString::from("--version")],
-        &base_env(target),
+        &base_env(target, &identity.path),
         &target.root,
         stop,
         generation,
-        VERSION_DEADLINE,
+        deadline,
         4096,
         true,
         |_| false,
@@ -1931,11 +2057,11 @@ fn locked_versions(
             identity.dsh.canonical.as_os_str().to_owned(),
             OsString::from("--version"),
         ],
-        &base_env(target),
+        &base_env(target, &identity.path),
         &target.root,
         stop,
         generation,
-        VERSION_DEADLINE,
+        deadline,
         4096,
         true,
         |_| false,
@@ -2006,11 +2132,26 @@ fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn base_env(target: &ForemanTarget) -> Vec<(String, OsString)> {
+
+/// The child PATH: the directories discovery accepted, then the fixed baseline for system tools.
+fn search_path(directories: &[PathBuf]) -> String {
+    let mut path = directories
+        .iter()
+        .map(|directory| directory.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    if !path.is_empty() {
+        path.push(':');
+    }
+    path.push_str(BASELINE_PATH);
+    path
+}
+
+fn base_env(target: &ForemanTarget, path: &[PathBuf]) -> Vec<(String, OsString)> {
     vec![
         ("HOME".into(), target.root.as_os_str().to_owned()),
         ("DSH_HOME".into(), target.home.as_os_str().to_owned()),
-        ("PATH".into(), OsString::from(BASELINE_PATH)),
+        ("PATH".into(), OsString::from(search_path(path))),
         ("TERM".into(), OsString::from("dumb")),
         ("LANG".into(), OsString::from("en_US.UTF-8")),
         ("NO_COLOR".into(), OsString::from("1")),
@@ -2025,7 +2166,7 @@ fn run_account(
     stop: &AtomicU8,
     generation: u64,
 ) -> Result<Vec<u8>, Failure> {
-    let mut env = base_env(target);
+    let mut env = base_env(target, &identity.path);
     env.push(("MSTAR_BRAIN_ATTEMPT".into(), OsString::from(attempt)));
     env.push(("MSTAR_BRAIN_RUNTIME".into(), OsString::from(runtime_id)));
     run_child(
@@ -2155,10 +2296,13 @@ fn run_child(
             "OUTPUT_OVERFLOW",
             "a fixed runtime check wrote more than the probe retains",
         )),
-        ChildOutcome::Timeout => Err(Failure::unverified(
-            "TIMEOUT",
-            "a fixed runtime check did not finish within the deadline",
-        )),
+        ChildOutcome::Timeout => {
+            let _ = stop.compare_exchange(RUNNING, TIMEOUT, Ordering::SeqCst, Ordering::SeqCst);
+            Err(Failure::unverified(
+                "TIMEOUT",
+                "a fixed runtime check did not finish within the deadline",
+            ))
+        }
         ChildOutcome::Stopped(code) => Err(stopped_failure(code)),
         ChildOutcome::Eof | ChildOutcome::ReadError => Err(Failure::unverified(
             "RUNTIME_OUTPUT_MALFORMED",
@@ -2208,13 +2352,20 @@ fn brain_report(output: &[u8], attempt: &str, runtime_id: &str) -> Result<Value,
         || report["plugin"].as_str() != Some(PLUGIN_NAME)
         || report["pluginVersion"].as_str() != Some(PLUGIN_VERSION)
         || report["processes"].as_u64() != Some(1)
-        || report["getProfileCalls"].as_u64() != Some(1)
         || report["prefetched"].as_bool() != Some(false)
     {
         return Err(malformed());
     }
     let status = report["status"].as_str().ok_or_else(malformed)?;
     if !matches!(status, "verified" | "unauthenticated" | "unverified") {
+        return Err(malformed());
+    }
+    // The plugin's one explicit correlation refusal made no profile call; every other report
+    // must be exactly one fresh call.
+    let malformed_correlation = status == "unverified"
+        && report["code"].as_str() == Some("ACCOUNT_ROUTE_MALFORMED");
+    let expected_calls = if malformed_correlation { 0 } else { 1 };
+    if report["getProfileCalls"].as_u64() != Some(expected_calls) {
         return Err(malformed());
     }
     Ok(report)
@@ -2280,6 +2431,8 @@ struct RuntimeIdentity {
     shell: Shell,
     node: ToolIdentity,
     dsh: ToolIdentity,
+    /// The validated directories the pair was resolved through.
+    path: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -2442,6 +2595,7 @@ mod tests {
             home: Some(home.to_path_buf()),
             standard_paths: standards.to_vec(),
             deadline: Duration::from_millis(deadline_ms),
+            version_deadline: VERSION_DEADLINE,
             output_cap: 64 * 1024,
             foreman_root: None,
         }
@@ -2654,6 +2808,71 @@ exit 1\n"
     }
 
     #[test]
+    fn production_options_capture_the_entered_engine_data_dir() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("data-dir");
+        let mut dirs = nsh_core::element::AppDirs::default();
+        dirs.data_dir = Some(sandbox.root.clone());
+        let context = nsh_core::element::EngineContext::default().with(dirs);
+        let _entered = context.enter();
+
+        let options = Options::production_with_data_dir();
+
+        assert_eq!(options.foreman_root, Some(sandbox.root.clone()));
+    }
+
+    #[test]
+    fn production_options_use_the_registry_setup_data_dir() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("setup-data-dir");
+        *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(sandbox.root.clone());
+
+        let options = Options::production_with_data_dir();
+
+        *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        assert_eq!(options.foreman_root, Some(sandbox.root.clone()));
+    }
+
+    #[test]
+    fn a_node_version_timeout_is_unverified_without_an_identity() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("version-stall");
+        let bin = sandbox.dir("bin");
+        sandbox.script(
+            "bin/node",
+            "#!/bin/sh\ntrap '' TERM\nwhile :; do /bin/sleep 0.2; done\n",
+        );
+        fake_dsh_in(&sandbox, &bin);
+        let home = home_with(&sandbox, &bin.to_string_lossy(), "");
+        let mut options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        options.version_deadline = Duration::from_millis(300);
+        let started = Instant::now();
+
+        let handle = thread::spawn(move || check(&options, "version-stall-attempt"));
+        let mut last_pid = None;
+        while !handle.is_finished() {
+            if let Some(pid) = active_pid("version-stall-attempt") {
+                last_pid = Some(pid);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let value = handle.join().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "TIMEOUT");
+        assert!(value["runtimeId"].is_null());
+        assert!(active_pid("version-stall-attempt").is_none());
+        assert!(elapsed < Duration::from_secs(3), "timeout read took {elapsed:?}");
+        let pid = last_pid.expect("the version read owned a child");
+        assert!(
+            !process_alive(pid),
+            "the version-read child survived the bounded cleanup"
+        );
+    }
+
+    #[test]
     fn the_found_result_carries_the_discovered_node_version() {
         let _serial = serial();
         let sandbox = Sandbox::new("node-version");
@@ -2666,6 +2885,7 @@ exit 1\n"
 
         assert_eq!(status(&value), "found", "{value}");
         assert_eq!(value["nodeVersion"], "v24.23.0");
+        assert!(value["nodeVersionCode"].is_null(), "{value}");
     }
 
     #[test]
@@ -2682,6 +2902,24 @@ exit 1\n"
 
         assert_eq!(status(&value), "found", "{value}");
         assert!(value["nodeVersion"].is_null(), "{value}");
+        assert_eq!(value["nodeVersionCode"], "VERSION_EMPTY", "{value}");
+    }
+
+    #[test]
+    fn a_malformed_node_version_is_discovery_only() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("node-malformed");
+        let bin = sandbox.dir("bin");
+        sandbox.script("bin/node", "#!/bin/sh\necho not-a-version\n");
+        fake_dsh_in(&sandbox, &bin);
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "node-malformed-env");
+
+        assert_eq!(status(&value), "found", "{value}");
+        assert!(value["nodeVersion"].is_null(), "{value}");
+        assert_eq!(value["nodeVersionCode"], "VERSION_MALFORMED", "{value}");
     }
 
     #[test]
@@ -2760,6 +2998,32 @@ exit 1\n"
     }
 
     #[test]
+    fn the_malformed_correlation_refusal_is_the_only_zero_call_report() {
+        let attempt = "a1-cycle-1";
+        let runtime = "0123456789abcdef0123456789abcdef";
+        let report = |calls: u64, code: &str| {
+            let value = serde_json::json!({
+                "attempt": attempt,
+                "runtimeId": runtime,
+                "profile": PROFILE,
+                "plugin": PLUGIN_NAME,
+                "pluginVersion": PLUGIN_VERSION,
+                "processes": 1,
+                "getProfileCalls": calls,
+                "prefetched": false,
+                "status": "unverified",
+                "code": code,
+            });
+            format!("{BRAIN_MARKER} {value}\n").into_bytes()
+        };
+
+        assert!(brain_report(&report(0, "ACCOUNT_ROUTE_MALFORMED"), attempt, runtime).is_ok());
+        assert!(brain_report(&report(1, "ACCOUNT_ROUTE_MALFORMED"), attempt, runtime).is_err());
+        assert!(brain_report(&report(0, "ACCOUNT_QUERY_FAILED"), attempt, runtime).is_err());
+        assert!(brain_report(&report(1, "ACCOUNT_QUERY_FAILED"), attempt, runtime).is_ok());
+    }
+
+    #[test]
     fn the_account_check_accepts_one_fresh_plugin_answer() {
         let _serial = serial();
         let sandbox = Sandbox::new("account-fresh");
@@ -2800,6 +3064,37 @@ exit 1\n"
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "ACCOUNT_ROUTE_MALFORMED");
+    }
+
+    #[test]
+    fn a_target_without_a_data_dir_is_named_unavailable() {
+        let _serial = serial();
+        *DATA_DIR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let options = Options::production();
+
+        let failure = foreman_target(&options, unsafe { libc::getuid() })
+            .err()
+            .expect("the target must refuse");
+
+        assert_eq!(failure.code, "DATA_DIR_UNAVAILABLE");
+    }
+
+    #[test]
+    fn an_unsafe_foreman_target_is_named_unsafe() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("target-unsafe");
+        let foreman = sandbox.dir("foreman");
+        fs::set_permissions(&foreman, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut options = Options::production();
+        options.foreman_root = Some(sandbox.root.clone());
+
+        let failure = foreman_target(&options, unsafe { libc::getuid() })
+            .err()
+            .expect("the target must refuse");
+
+        assert_eq!(failure.code, "FOREMAN_TARGET_UNSAFE");
     }
 
     #[test]

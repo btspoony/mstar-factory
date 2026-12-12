@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
@@ -36,6 +38,14 @@ jobs:
           nsh test src/login.test.ts
           nsh test src/node-check.test.ts
           nsh test src/node-check-controller.test.ts
+          nsh test src/dsh-check.test.ts
+          nsh test src/dsh-check-controller.test.ts
+          nsh test src/account-check.test.ts
+          nsh test src/account-check-controller.test.ts
+          nsh test src/host-proof.test.ts
+          nsh test src/host-proof-adapter.test.ts
+          nsh test src/host-proof.probe.test.ts
+          nsh test src/onboarding-flow.test.ts
       - run: pnpm typecheck
       # The desktop package is skipped here: its headless files ran above, and `nsh test` also
       # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
@@ -57,6 +67,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
@@ -75,6 +87,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
       - uses: ./.github/actions/install-nsh
       - name: Package the local macOS app
         run: cd apps/desktop && nsh package --target macos
@@ -135,6 +149,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          lfs: true
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
