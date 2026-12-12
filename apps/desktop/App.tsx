@@ -4,7 +4,7 @@ import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
 import { createLoginControl } from "./src/login";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
-import { openHubStore } from "./src/store-nsh";
+import { openHubStore, type HubStore } from "./src/store-nsh";
 import { appUpdater } from "./src/updater";
 
 const TITLE = "Morning Star Factory";
@@ -53,9 +53,19 @@ function Shell() {
     // The app has mounted once the shell renders: settle a pending update
     // attempt (the health file) and read the rollback state for the panel.
     void appUpdater().onAppMount();
-    // The app's one handle on the Hub's store lives as long as the mount.
-    const store = openHubStore();
-    return () => store?.close();
+    // The app's one handle on the Hub's store lives as long as the mount: an open that resolves
+    // after the teardown closes at once, so the handle is closed exactly once.
+    let mounted = true;
+    let store: HubStore = null;
+    void openHubStore().then((handle) => {
+      if (mounted) store = handle;
+      else handle?.close();
+    });
+    return () => {
+      mounted = false;
+      store?.close();
+      store = null;
+    };
   });
   return null;
 }

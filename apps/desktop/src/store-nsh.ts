@@ -1,10 +1,11 @@
+import { exists } from "fs/promises";
 import { Bindings, type Statement } from "mstar-store";
 import type {
   StoreConnection,
   StoreOpener,
   StoreStatement,
 } from "../../../packages/node/src/workspace/store-contract.ts";
-import { requireAppDataPaths } from "./app-data";
+import { appDataPaths } from "./app-data";
 
 /** The Hub's store: the Node Hub owns this file's schema and is its only writer. */
 const HUB_STORE = "hub-state.sqlite";
@@ -38,14 +39,21 @@ function statement(native: Statement): StoreStatement {
 }
 
 /**
- * The app's one handle on the existing `<app-data>/hub-state/hub-state.sqlite`, for the
- * application lifecycle. A host with no data directory (headless) and a first launch before the
- * Hub created `hub-state/` both answer `null`: the console still mounts without a store.
+ * The app's handle on the Hub's store, or `null` when the app data directory or the store file
+ * does not exist yet.
  */
-export function openHubStore(): StoreConnection | null {
-  try {
-    return openStore(`${requireAppDataPaths().hubState}/${HUB_STORE}`);
-  } catch {
-    return null;
-  }
+export type HubStore = StoreConnection | null;
+
+/**
+ * The app's one handle on the existing `<app-data>/hub-state/hub-state.sqlite`, for the
+ * application lifecycle. Only two states answer `null` — a host with no data directory (headless)
+ * and a first launch before the Hub created its store — and each is checked, not inferred from a
+ * failed open: once the file exists, an open failure is the caller's, never a missing store.
+ */
+export async function openHubStore(): Promise<HubStore> {
+  const paths = appDataPaths(process.dataDir);
+  if (paths === null) return null;
+  const path = `${paths.hubState}/${HUB_STORE}`;
+  if (!(await exists(path))) return null;
+  return openStore(path);
 }

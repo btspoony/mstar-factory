@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { openStore } from "./store-nsh";
+import { openHubStore, openStore } from "./store-nsh";
 
 // `nsh test` gives no engine an app data directory (`process.dataDir` is null headless and on
 // `--target macos`), so no test has a granted filesystem root to put a store file in. The
@@ -46,6 +46,13 @@ test("the opening options reach the engine: a read-only store refuses every writ
   } finally {
     store.close();
   }
+});
+
+test("a host without an app data directory opens no store and checks no file", async () => {
+  // nsh/test injects no data directory, so the exists/open branch below this one is not reachable
+  // here: that gap is recorded in the task report rather than faked with a path.
+  if (process.dataDir !== null) return;
+  expect(await openHubStore()).toBeNull();
 });
 
 test("closing twice changes nothing, and a statement taken before the close is refused", () => {
