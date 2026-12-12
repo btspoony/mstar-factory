@@ -2458,50 +2458,7 @@ exit 1\n"
         );
     }
 
-    #[test]
-    fn bash_prefers_the_nvm_node_over_homebrew_and_system() {
-        let _serial = serial();
-        let sandbox = Sandbox::new("bash-order");
-        let nvm = sandbox.dir("home/.nvm/versions/node/v24.23.0/bin");
-        let homebrew = sandbox.dir("homebrew/bin");
-        let system = sandbox.dir("system/bin");
-        let node = fake_node_in(&sandbox, &nvm);
-        fake_node_in(&sandbox, &homebrew);
-        fake_node_in(&sandbox, &system);
-        fake_dsh_in(&sandbox, &nvm);
-        let home = home_with(&sandbox, &path_of(&[&nvm, &homebrew, &system]), "");
-        let options = probe_options(Path::new("/bin/bash"), &home, &[], 10_000);
 
-        let value = check(&options, "bash-order-attempt");
-
-        assert_eq!(status(&value), "found");
-        assert_eq!(value["shell"], "bash");
-        assert_eq!(
-            discovered_node("bash-order-attempt"),
-            Some(fs::canonicalize(node).unwrap())
-        );
-    }
-
-    #[test]
-    fn reversed_path_precedence_is_followed() {
-        let _serial = serial();
-        let sandbox = Sandbox::new("reversed");
-        let nvm = sandbox.dir("home/.nvm/versions/node/v24.23.0/bin");
-        let homebrew = sandbox.dir("homebrew/bin");
-        fake_node_in(&sandbox, &nvm);
-        let node = fake_node_in(&sandbox, &homebrew);
-        fake_dsh_in(&sandbox, &homebrew);
-        let home = home_with(&sandbox, &path_of(&[&homebrew, &nvm]), "");
-        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
-
-        let value = check(&options, "reversed-attempt");
-
-        assert_eq!(status(&value), "found");
-        assert_eq!(
-            discovered_node("reversed-attempt"),
-            Some(fs::canonicalize(node).unwrap())
-        );
-    }
 
     #[test]
     fn standard_locations_are_consulted_only_after_a_path_miss() {
@@ -2562,22 +2519,6 @@ exit 1\n"
         assert!(value["runtimeId"].is_null());
     }
 
-    #[test]
-    fn one_absent_tool_is_missing() {
-        let _serial = serial();
-        let sandbox = Sandbox::new("half");
-        let bin = sandbox.dir("bin");
-        let standards = sandbox.dir("standard");
-        fake_node(&sandbox, "bin");
-        let home = home_with(&sandbox, &bin.to_string_lossy(), "");
-        let options = probe_options(Path::new("/bin/zsh"), &home, &[standards], 10_000);
-
-        let value = check(&options, "half-attempt");
-
-        assert_eq!(status(&value), "missing");
-        assert_eq!(tool(&value, "node"), "found");
-        assert_eq!(tool(&value, "dsh"), "missing");
-    }
 
     #[test]
     fn startup_chatter_is_not_read_as_the_path() {

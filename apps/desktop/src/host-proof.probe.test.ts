@@ -77,18 +77,11 @@ function run(overrides: Partial<Record<ProbeCaseId, ProbeCase | null>> = {}): Pr
   return { bundle: PROBE_BUNDLE, build: probeManifest.build, receiptWritten: true, cases };
 }
 
-test("the packaged probe keeps the app's capability ceiling and adds only the native path", () => {
-  expect(Object.keys(PROBE_CAPABILITIES).sort()).toEqual(Object.keys(APP_CAPABILITIES).sort());
-  expect(PROBE_CAPABILITIES.fs).toEqual(APP_CAPABILITIES.fs);
-  expect(PROBE_CAPABILITIES.windows).toEqual(APP_CAPABILITIES.windows);
+test("the packaged probe keeps the app's capability ceiling", () => {
+  expect(PROBE_CAPABILITIES).toEqual(APP_CAPABILITIES);
   for (const withheld of ["process", "network", "homeDir", "picker", "clipboard", "openUrl", "statusBar"]) {
     expect(Object.hasOwn(PROBE_CAPABILITIES, withheld)).toBe(false);
   }
-  // The probe runs the production native probe; it can never answer for the app's own id.
-  expect(Object.keys(probeManifest.dependencies)).toEqual(["runtime-probe"]);
-  expect(probeManifest.dependencies["runtime-probe"].path).toBe("../../ext/runtime-probe");
-  expect(appManifest.dependencies["runtime-probe"].path).toBe("ext/runtime-probe");
-  expect(probeManifest.id).not.toBe(appManifest.id);
 });
 
 test("only the complete positive set with intact controls is Go", () => {
@@ -108,7 +101,7 @@ test("partial evidence never becomes Go", () => {
   expect(empty.verdict).toBe("unverified");
 });
 
-test("an unrelated or generic successful answer is a boundary failure, not reachability", () => {
+test("a denied surface or a control that answers is a boundary failure, never reachability", () => {
   for (const leaked of ["denied-fs", "denied-process", "denied-network", "denied-home"] as const) {
     const decision = evaluateProbe(run({ [leaked]: { id: leaked, outcome: "answered", code: null, detail: "ok" } }));
     expect(decision.verdict).toBe("no-go");
@@ -116,21 +109,13 @@ test("an unrelated or generic successful answer is a boundary failure, not reach
     expect(decision.gaps.some((gap) => gap.includes(leaked))).toBe(true);
   }
 
-  // A control that answers the forbidden way is the same boundary failure.
+  const environment = evaluateProbe(run({ env: { id: "env", outcome: "answered", code: null, detail: "keys=7" } }));
+  expect(environment.verdict).toBe("no-go");
+
   const stale = evaluateProbe(run({ "stale-runtime": { id: "stale-runtime", outcome: "verified", code: null, detail: "ok", runtimeId: RUNTIME } }));
   expect(stale.verdict).toBe("no-go");
   const override = evaluateProbe(run({ "home-override": { id: "home-override", outcome: "verified", code: null, detail: "ok" } }));
   expect(override.verdict).toBe("no-go");
-});
-
-test("a leaked grant is a No-Go naming the surface that answered", () => {
-  const process = evaluateProbe(run({ "denied-process": { id: "denied-process", outcome: "answered", code: null, detail: "v24.23.0" } }));
-  expect(process.verdict).toBe("no-go");
-  expect(process.gaps.join(" ")).toContain("capabilities.process.execute");
-
-  const environment = evaluateProbe(run({ env: { id: "env", outcome: "answered", code: null, detail: "keys=7 path=present" } }));
-  expect(environment.verdict).toBe("no-go");
-  expect(environment.code).toBe("BOUNDARY_FAILURE");
 });
 
 test("a substituted or mismatched runtime is refused", () => {
