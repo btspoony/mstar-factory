@@ -4,6 +4,10 @@
 
 ![First launch](samples/welcome.png)
 
+## Prerequisites
+
+Run `git lfs install` once, then clone normally. This repository keeps the two tracked sample PNGs in Git LFS; a clone without LFS receives only pointers, so `samples/welcome.png` and `samples/console.png` will not render.
+
 ## Intent
 
 Show the factory before asking for technical decisions. Give one clear next action. Keep environment details behind a disclosure. Tell the user what the next action opens, what it changes and when to return. Never imply that account authorization enables conversations or dispatch.
