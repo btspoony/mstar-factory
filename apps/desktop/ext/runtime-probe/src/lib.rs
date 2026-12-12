@@ -543,9 +543,23 @@ fn discover(options: &Options, stop: &AtomicU8, generation: u64) -> Result<Disco
         ));
     }
     let payload = frame_path(&output, &begin, &end)?;
-    let directories = validate_path(&payload, uid)?;
-    let node = resolve_tool("node", &directories, &options.standard_paths, uid, 0)?;
-    let dsh = resolve_tool("dsh", &directories, &options.standard_paths, uid, 0)?;
+    let search = validate_path(&payload, uid)?;
+    let node = resolve_tool("node", &search.directories, &options.standard_paths, uid, 0)?;
+    let dsh = resolve_tool("dsh", &search.directories, &options.standard_paths, uid, 0)?;
+    // A relative entry selected no directory here. It only refuses the answer when it actually
+    // holds a candidate, so a stale relative entry cannot block a clean absolute PATH and a
+    // relative entry can never be silently resolved from another directory.
+    let shell_cwd = std::env::temp_dir();
+    for entry in &search.relative {
+        for name in ["node", "dsh"] {
+            if fs::symlink_metadata(shell_cwd.join(entry).join(name)).is_ok() {
+                return Err(Failure::unverified(
+                    "PATH_UNTRUSTED",
+                    "a relative PATH entry holds an executable candidate",
+                ));
+            }
+        }
+    }
     let code = stop.load(Ordering::SeqCst);
     if code != RUNNING {
         return Err(stopped_failure(code));
@@ -786,15 +800,21 @@ fn signal_group(pid: u32, signal: &str) {
         .status();
 }
 
-fn validate_path(payload: &str, uid: u32) -> Result<Vec<PathBuf>, Failure> {
+/// The PATH a discovery may resolve through, and the relative entries it may not resolve
+/// through: a relative entry names no trusted directory, so it is deferred until the answer
+/// knows whether it would have contributed a candidate.
+struct SearchPath {
+    directories: Vec<PathBuf>,
+    relative: Vec<PathBuf>,
+}
+
+fn validate_path(payload: &str, uid: u32) -> Result<SearchPath, Failure> {
     let untrusted = |reason: &'static str| Failure::unverified("PATH_UNTRUSTED", reason);
     let mut directories = Vec::new();
+    let mut relative = Vec::new();
     for entry in payload.split(':') {
         if entry.is_empty() {
             return Err(untrusted("the default shell's PATH has an empty entry"));
-        }
-        if !entry.starts_with('/') {
-            return Err(untrusted("the default shell's PATH has a relative entry"));
         }
         if entry.bytes().any(|byte| byte.is_ascii_control()) {
             return Err(untrusted(
@@ -802,6 +822,12 @@ fn validate_path(payload: &str, uid: u32) -> Result<Vec<PathBuf>, Failure> {
             ));
         }
         let path = Path::new(entry);
+        if !entry.starts_with('/') {
+            // Selected by nobody here; the candidate check in `discover` decides whether it
+            // makes the answer ambiguous.
+            relative.push(path.to_path_buf());
+            continue;
+        }
         if path.components().any(|component| {
             matches!(
                 component,
@@ -815,8 +841,14 @@ fn validate_path(payload: &str, uid: u32) -> Result<Vec<PathBuf>, Failure> {
                 if !metadata.is_dir() {
                     return Err(untrusted("a PATH entry is not a directory"));
                 }
-                if metadata.mode() & 0o022 != 0 {
-                    return Err(untrusted("a PATH entry is writable by other users"));
+                // The owner's own directory is trusted: a group that can write it is a group the
+                // owner already belongs to. Any other writer, including another user's group, is
+                // not, and a world-writable entry is never trusted.
+                if metadata.mode() & 0o002 != 0 {
+                    return Err(untrusted("a PATH entry is writable by any user"));
+                }
+                if metadata.mode() & 0o020 != 0 && metadata.uid() != uid {
+                    return Err(untrusted("a PATH entry is writable by another user's group"));
                 }
                 if metadata.uid() != 0 && metadata.uid() != uid {
                     return Err(untrusted("a PATH entry belongs to another user"));
@@ -827,7 +859,10 @@ fn validate_path(payload: &str, uid: u32) -> Result<Vec<PathBuf>, Failure> {
             Err(_) => return Err(untrusted("a PATH entry cannot be inspected")),
         }
     }
-    Ok(directories)
+    Ok(SearchPath {
+        directories,
+        relative,
+    })
 }
 
 fn resolve_tool(
@@ -2580,19 +2615,68 @@ exit 1\n"
     }
 
     #[test]
-    fn a_relative_path_entry_is_unverified() {
+    fn a_relative_path_entry_without_a_candidate_is_skipped() {
         let _serial = serial();
         let sandbox = Sandbox::new("relative-entry");
         sandbox.dir("bin");
         fake_node(&sandbox, "bin");
         fake_dsh(&sandbox, "bin");
-        let home = home_with(&sandbox, "bin:/usr/bin", "");
+        // The entry resolves inside the shell's working directory but holds no candidate of its
+        // own, so it selects nothing and must not block a completed search.
+        let relative = sandbox
+            .root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let home = home_with(&sandbox, &format!("{relative}:/usr/bin"), "");
         let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
 
         let value = check(&options, "relative-entry-attempt");
 
+        assert_eq!(status(&value), "missing");
+        assert_eq!(code(&value), "MISSING_TOOL");
+    }
+
+    #[test]
+    fn a_relative_path_entry_that_holds_a_candidate_is_unverified() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("relative-candidate");
+        sandbox.binary("node", "/bin/echo");
+        sandbox.script("dsh", "#!/usr/bin/env node\nexit 0\n");
+        let relative = sandbox
+            .root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let home = home_with(&sandbox, &format!("{relative}:/usr/bin"), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "relative-candidate-attempt");
+
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "PATH_UNTRUSTED");
+        assert!(value["runtimeId"].is_null());
+    }
+
+    #[test]
+    fn a_group_writable_path_entry_owned_by_the_user_is_trusted() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("owner-group-writable");
+        let bin = sandbox.dir("bin");
+        fake_node(&sandbox, "bin");
+        fake_dsh(&sandbox, "bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o775)).unwrap();
+        let home = home_with(&sandbox, &bin.to_string_lossy(), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "owner-group-writable-attempt");
+
+        assert_eq!(status(&value), "found");
+        assert_eq!(tool(&value, "node"), "found");
+        assert_eq!(tool(&value, "dsh"), "found");
+        assert!(value["runtimeId"].as_str().is_some());
     }
 
     #[test]
