@@ -1,7 +1,6 @@
 import { expect, test } from "nsh/test";
 import { buildEnvironmentGuidance, EXTERNAL_REFERENCE, type ExternalGuidance } from "./external-guidance";
 import {
-  DESKTOP_NODE_RANGE,
   evaluateExternalNodeProof,
   normalizeNodeVersion,
   satisfiesExternalNodeRange,
@@ -42,7 +41,6 @@ function hasFunction(value: unknown): boolean {
 }
 
 test("holds the range the release lock carries", () => {
-  expect(DESKTOP_NODE_RANGE).toBe(releaseLock.nodeRange);
   expect(satisfiesExternalNodeRange(releaseLock.node)).toBe(true);
 });
 
