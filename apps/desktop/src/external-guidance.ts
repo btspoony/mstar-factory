@@ -3,10 +3,12 @@
  * user may act on themselves, with no opener, callback or command runner, so rendering guidance
  * can never execute anything.
  */
+import releaseLock from "../../../packages/hub/src/release-lock.json";
 import { DESKTOP_NODE_RANGE } from "./node-check";
 
-/** Evidence mirrored from the Hub release lock; desktop keeps no Hub runtime dependency. */
-export const EXTERNAL_REFERENCE = { node: "24.23.0", dsh: "0.3.0-rc.1" } as const;
+/** The Hub release lock is the one pin evidence; the console reads it instead of restating it, so
+ * a re-pin cannot leave the guidance naming a retired runtime. */
+export const EXTERNAL_REFERENCE = { node: releaseLock.node, dsh: releaseLock.dsh } as const;
 
 export type ExternalGuidanceKind = "missing" | "incompatible" | "unverified";
 

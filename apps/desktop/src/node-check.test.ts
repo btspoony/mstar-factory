@@ -154,9 +154,9 @@ test("redacts credential shapes from a diagnostic summary", () => {
 
 test("offers read-only guidance data with no callback, opener or secret", () => {
   for (const kind of ["missing", "incompatible", "unverified"] as const) {
-    const guidance: ExternalGuidance = buildEnvironmentGuidance(kind, { node: "24.23.0", dsh: "0.3.0-rc.1" });
+    const guidance: ExternalGuidance = buildEnvironmentGuidance(kind, { node: "24.23.0", dsh: "0.2.0" });
     expect(guidance.kind).toBe(kind);
-    expect(guidance.references).toEqual({ node: "24.23.0", dsh: "0.3.0-rc.1" });
+    expect(guidance.references).toEqual({ node: "24.23.0", dsh: "0.2.0" });
     expect(guidance.steps.length).toBeGreaterThan(0);
     expect(guidance.note).toContain("不会");
     expect(hasFunction(guidance)).toBe(false);
@@ -194,7 +194,7 @@ test("accepts the node payload the shipped transport reports", async () => {
         id: "dsh",
         label: "DSH",
         profile: "factory",
-        plugin: { name: "@deepseek-ai/dsh-foreman-sdk", version: "0.3.0-rc.1" },
+        plugin: { name: "@deepseek-ai/dsh-foreman-sdk", version: "0.0.0" },
       },
       checkAccount: async () => {
         throw new Error("the node check never asks the account route");
