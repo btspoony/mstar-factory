@@ -15,11 +15,11 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -210,7 +210,7 @@ fn cancel(attempt: &str) -> Value {
     if !valid_attempt(attempt) {
         return invalid_json();
     }
-    let (live, pid) = {
+    let live = {
         let mut active = active_lock();
         match active.as_mut().filter(|active| active.attempt == attempt) {
             Some(active) => {
@@ -220,14 +220,14 @@ fn cancel(attempt: &str) -> Value {
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 );
-                (true, active.pid)
+                if let Some(pid) = active.pid {
+                    signal_group(pid, "-TERM");
+                }
+                true
             }
-            None => (false, None),
+            None => false,
         }
     };
-    if let Some(pid) = pid {
-        signal_group(pid, "-TERM");
-    }
     if live {
         return refusal_json(
             attempt,
@@ -296,18 +296,18 @@ fn valid_attempt(attempt: &str) -> bool {
 fn begin(attempt: &str) -> (u64, Arc<AtomicU8>) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicU8::new(RUNNING));
-    let old = {
-        let mut active = active_lock();
-        *identity_lock() = None;
-        active.replace(ActiveCheck {
-            attempt: attempt.to_string(),
-            generation,
-            stop: stop.clone(),
-            pid: None,
-        })
-    };
+    let mut active = active_lock();
+    *identity_lock() = None;
+    let old = active.replace(ActiveCheck {
+        attempt: attempt.to_string(),
+        generation,
+        stop: stop.clone(),
+        pid: None,
+    });
     if let Some(old) = old {
         old.stop.store(REPLACED, Ordering::SeqCst);
+        // Signal while the lock still protects the pid: the old check detaches its pid before
+        // reaping, so a pid read here cannot have been freed and reused yet.
         if let Some(pid) = old.pid {
             signal_group(pid, "-TERM");
         }
@@ -519,7 +519,6 @@ const PRINTENV: &str = "/usr/bin/printenv";
 const KILL: &str = "/bin/kill";
 const POLL: Duration = Duration::from_millis(20);
 const GRACE: Duration = Duration::from_millis(500);
-const REAP: Duration = Duration::from_secs(2);
 const MAX_SHIM: usize = 4;
 
 fn run_shell(
@@ -554,120 +553,177 @@ fn run_shell(
     })?;
     let pid = child.id();
     if !attach_pid(generation, pid) {
-        terminate_child(&mut child, pid);
+        terminate_child(&mut child, pid, GRACE);
         return Err(stopped_failure(stop.load(Ordering::SeqCst)));
     }
-    let stdout = child.stdout.take();
-    let cap = options.output_cap;
-    let reader = thread::spawn(move || read_capped(stdout, cap));
-    let (sender, receiver) = mpsc::channel();
-    let waiter = thread::spawn(move || {
-        let _ = sender.send(child.wait());
-    });
-    let exit = wait_bounded(&receiver, stop, pid, options.deadline);
-    detach_pid(generation);
-    let _ = waiter.join();
-    let output = reader.join().unwrap_or_default();
-    match exit {
-        Exit::Status(Ok(status)) => {
-            if !status.success() {
-                return Err(Failure::unverified(
-                    "SHELL_STARTUP_FAILED",
-                    "the default shell's startup files did not complete",
-                ));
-            }
-            Ok(output)
-        }
-        Exit::Status(Err(_)) => Err(Failure::unverified(
-            "SHELL_STARTUP_FAILED",
-            "the default shell could not be reaped",
-        )),
-        Exit::Timeout => Err(stopped_failure(TIMEOUT)),
-        Exit::Stopped(code) => Err(stopped_failure(code)),
-    }
-}
-
-fn read_capped(stream: Option<ChildStdout>, cap: usize) -> Vec<u8> {
-    let Some(mut stream) = stream else {
-        return Vec::new();
+    let Some(mut stdout) = child.stdout.take() else {
+        detach_pid(generation);
+        terminate_child(&mut child, pid, GRACE);
+        return Err(Failure::unverified(
+            "SHELL_UNAVAILABLE",
+            "the default shell's result stream is unavailable",
+        ));
     };
-    let mut out = Vec::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                let room = cap.saturating_add(1).saturating_sub(out.len());
-                if room == 0 {
-                    break;
-                }
-                out.extend_from_slice(&buffer[..read.min(room)]);
-                if out.len() > cap {
-                    break;
-                }
-            }
-        }
+    if let Err(failure) = nonblocking(stdout.as_raw_fd()) {
+        detach_pid(generation);
+        terminate_child(&mut child, pid, GRACE);
+        return Err(failure);
     }
-    out
+
+    let cap = options.output_cap;
+    let start = Instant::now();
+    let mut output = Vec::new();
+    let outcome = loop {
+        match drain(&mut stdout, &mut output, cap) {
+            Drain::Full => break ShellOutcome::Overflow,
+            Drain::Error => break ShellOutcome::ReadError,
+            Drain::Eof => break ShellOutcome::Eof,
+            Drain::More | Drain::Blocked => {}
+        }
+        if output.len() > cap {
+            break ShellOutcome::Overflow;
+        }
+        // The fixed script writes END and its newline last: once both are in the buffer the
+        // result is complete, even when a startup background process still holds the pipe.
+        if frame_complete(&output, end) {
+            break ShellOutcome::Frame;
+        }
+        let code = stop.load(Ordering::SeqCst);
+        if code != RUNNING {
+            break ShellOutcome::Stopped(code);
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= options.deadline {
+            break ShellOutcome::Timeout;
+        }
+        poll_readable(stdout.as_raw_fd(), (options.deadline - elapsed).min(POLL));
+    };
+
+    // The pid stays in the active check until every signal has been sent: a cancel reads it
+    // under the same lock, and the child is not reaped before this point. Cleanup keeps its
+    // own slice of the deadline: at expiry the group is killed without another 500 ms grace.
+    detach_pid(generation);
+    let code = stop.load(Ordering::SeqCst);
+    let grace = options
+        .deadline
+        .saturating_sub(start.elapsed())
+        .min(GRACE)
+        .max(POLL);
+    terminate_child(&mut child, pid, grace);
+    if code != RUNNING {
+        return Err(stopped_failure(code));
+    }
+    match outcome {
+        ShellOutcome::Frame => Ok(output),
+        ShellOutcome::Overflow => Err(Failure::unverified(
+            "OUTPUT_OVERFLOW",
+            "the default shell wrote more result than the probe retains",
+        )),
+        ShellOutcome::Timeout => Err(stopped_failure(TIMEOUT)),
+        ShellOutcome::Stopped(code) => Err(stopped_failure(code)),
+        ShellOutcome::Eof | ShellOutcome::ReadError => Err(Failure::unverified(
+            "SHELL_STARTUP_FAILED",
+            "the default shell ended before the fixed result was complete",
+        )),
+    }
 }
 
-enum Exit {
-    Status(std::io::Result<ExitStatus>),
+enum ShellOutcome {
+    Frame,
+    Overflow,
     Timeout,
     Stopped(u8),
+    Eof,
+    ReadError,
 }
 
-fn wait_bounded(
-    receiver: &Receiver<std::io::Result<ExitStatus>>,
-    stop: &AtomicU8,
-    pid: u32,
-    deadline: Duration,
-) -> Exit {
-    let start = Instant::now();
+enum Drain {
+    More,
+    Blocked,
+    Eof,
+    Full,
+    Error,
+}
+
+/// Reads what the non-blocking pipe has now. `More` means bytes were appended and the caller
+/// should read again; `Blocked` means the pipe is empty but still open.
+fn drain(stream: &mut impl Read, output: &mut Vec<u8>, cap: usize) -> Drain {
+    let mut buffer = [0u8; 8192];
+    let mut appended = false;
     loop {
-        match receiver.recv_timeout(POLL) {
-            Ok(status) => return Exit::Status(status),
-            Err(RecvTimeoutError::Disconnected) => {
-                return Exit::Status(Err(std::io::Error::other("the shell wait did not finish")));
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let code = stop.load(Ordering::SeqCst);
-                if code != RUNNING {
-                    terminate_group(receiver, pid);
-                    return Exit::Stopped(code);
+        match stream.read(&mut buffer) {
+            // Let the caller inspect what was just appended before it learns the pipe closed:
+            // the fixed frame may already be complete.
+            Ok(0) => return if appended { Drain::More } else { Drain::Eof },
+            Ok(read) => {
+                let room = cap.saturating_add(1).saturating_sub(output.len());
+                if room == 0 {
+                    return Drain::Full;
                 }
-                if start.elapsed() >= deadline {
-                    let _ =
-                        stop.compare_exchange(RUNNING, TIMEOUT, Ordering::SeqCst, Ordering::SeqCst);
-                    let code = stop.load(Ordering::SeqCst);
-                    terminate_group(receiver, pid);
-                    return if code == TIMEOUT {
-                        Exit::Timeout
-                    } else {
-                        Exit::Stopped(code)
-                    };
+                output.extend_from_slice(&buffer[..read.min(room)]);
+                appended = true;
+                if output.len() > cap {
+                    return Drain::Full;
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return if appended {
+                    Drain::More
+                } else {
+                    Drain::Blocked
+                };
+            }
+            Err(_) => return Drain::Error,
         }
     }
 }
 
-fn terminate_group(receiver: &Receiver<std::io::Result<ExitStatus>>, pid: u32) {
-    signal_group(pid, "-TERM");
-    if receiver.recv_timeout(GRACE).is_err() {
-        signal_group(pid, "-KILL");
-        let _ = receiver.recv_timeout(REAP);
-    }
+fn frame_complete(output: &[u8], end: &str) -> bool {
+    let marker = end.as_bytes();
+    output
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .is_some_and(|at| output.get(at + marker.len()) == Some(&b'\n'))
 }
 
-fn terminate_child(child: &mut std::process::Child, pid: u32) {
+fn nonblocking(fd: RawFd) -> Result<(), Failure> {
+    let unavailable = || {
+        Failure::unverified(
+            "SHELL_UNAVAILABLE",
+            "the default shell's result stream cannot be bounded",
+        )
+    };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(unavailable());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
+fn poll_readable(fd: RawFd, timeout: Duration) {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let milliseconds = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    let _ = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
+}
+
+/// Terminates and reaps the shell's process group. The pid is signalled before the child is
+/// reaped, so a later cancel can never target a recycled pid.
+fn terminate_child(child: &mut Child, pid: u32, grace: Duration) {
     signal_group(pid, "-TERM");
     let start = Instant::now();
-    while start.elapsed() < GRACE {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
+    while start.elapsed() < grace {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(POLL),
+            Err(_) => break,
         }
-        thread::sleep(POLL);
     }
     signal_group(pid, "-KILL");
     let _ = child.wait();
@@ -1623,6 +1679,57 @@ mod tests {
             !value.to_string().contains(sandbox.root.to_str().unwrap()),
             "the refusal retains no personal path"
         );
+    }
+
+    #[test]
+    fn an_oversized_result_is_reported_as_overflow() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("overflow");
+        let bin = sandbox.dir("bin");
+        fake_node(&sandbox, "bin");
+        fake_dsh(&sandbox, "bin");
+        let home = home_with(&sandbox, &bin.to_string_lossy(), "yes x | head -c 70000");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "overflow-attempt");
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "OUTPUT_OVERFLOW");
+    }
+
+    #[test]
+    fn a_background_descendant_holding_stdout_cannot_block_the_check() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("descendant");
+        let bin = sandbox.dir("bin");
+        fake_node(&sandbox, "bin");
+        fake_dsh(&sandbox, "bin");
+        let home = home_with(
+            &sandbox,
+            &bin.to_string_lossy(),
+            "sleep 60 & echo $! > \"$HOME/sleeper.pid\"",
+        );
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        let started = Instant::now();
+
+        let value = check(&options, "descendant-attempt");
+        let elapsed = started.elapsed();
+
+        assert_eq!(status(&value), "found");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the check must not wait for the background descendant: {elapsed:?}"
+        );
+        let sleeper = fs::read_to_string(home.join("sleeper.pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(
+            !process_alive(sleeper),
+            "the owned background process survived the check"
+        );
+        assert!(active_pid("descendant-attempt").is_none());
     }
 
     #[test]
