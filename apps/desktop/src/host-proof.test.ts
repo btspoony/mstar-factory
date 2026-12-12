@@ -87,6 +87,31 @@ test("keeps missing, incompatible and unverified distinct", async () => {
   ]);
 });
 
+test("accepts only the reason codes the transport's outcome may claim", async () => {
+  const run = async (answer: unknown) =>
+    envelopeOf(
+      await createHostProofRunner(() => Promise.resolve(answer), {
+        schedule: manualSchedule().schedule,
+      }).run({ check: "node" }),
+    );
+  for (const answer of [
+    { outcome: "missing", code: "STOPPED_BY_USER", summary: "stopped?" },
+    { outcome: "missing", code: "TIMEOUT", summary: "timed out?" },
+    { outcome: "missing", code: "VERSION_MISMATCH", summary: "wrong reason" },
+    { outcome: "missing", summary: "no reason" },
+    { outcome: "incompatible", code: "MISSING_TOOL", summary: "wrong reason" },
+    { outcome: "incompatible", summary: "no reason" },
+  ]) {
+    const envelope = await run(answer);
+    expect(envelope.outcome).toBe("unverified");
+    expect(envelope.code).toBe("MALFORMED_RESPONSE");
+  }
+
+  const verified = await run({ outcome: "verified", code: "VERSION_MISMATCH", summary: "node 24" });
+  expect(verified.outcome).toBe("verified");
+  expect(verified.code).toBeNull();
+});
+
 test("keeps a failed or unreadable transport answer unverified", async () => {
   const schedule = () => manualSchedule().schedule;
   const thrown = envelopeOf(
@@ -204,8 +229,10 @@ test("drops a superseded attempt and lets no late answer override the retry", as
 test("redacts credential shapes from every summary that leaves HostProof", async () => {
   const base64url43 = `Zx9_${"A".repeat(39)}`;
   const bearer = `Bearer ${"fake-credential-value-".repeat(2)}`;
+  const pem = `-----BEGIN ${"PRIVATE KEY"}-----\nZmFrZQ==\n-----END ${"PRIVATE KEY"}-----`;
   expect(redactHostText("sk-abcdefghijklmnopqrst")).toBe("[redacted]");
   expect(redactHostText(`Authorization: ${bearer}`)).toBe("Authorization: [redacted]");
+  expect(redactHostText(pem)).toBe("[redacted]");
   expect(redactHostText(`api ${base64url43}`)).toBe("api [redacted]");
   expect(redactHostText("token=supersecretvalue")).toBe("token=[redacted]");
   expect(redactHostText("node 24.1.0")).toBe("node 24.1.0");

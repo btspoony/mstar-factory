@@ -78,6 +78,13 @@ export interface HostProofRunner<T = unknown> {
 
 const DEFAULT_DEADLINE_MS = 15_000;
 
+/** The codes a transport may claim, per outcome: the runner owns every other
+ * outcome (`unverified`, `stopped`) and their codes. */
+const OUTCOME_CODES: Record<"missing" | "incompatible", readonly HostProofReasonCode[]> = {
+  missing: ["MISSING_TOOL"],
+  incompatible: ["VERSION_MISMATCH", "COMPOSITION_MISMATCH", "PROFILE_MISMATCH"],
+};
+
 const REASON_CODES: readonly string[] = [
   "HOST_PATH_UNAVAILABLE",
   "COLD_LAUNCH_UNREACHABLE",
@@ -95,11 +102,13 @@ function isReasonCode(value: unknown): value is HostProofReasonCode {
   return typeof value === "string" && REASON_CODES.includes(value);
 }
 
-/** The output boundary: the credential shapes Phase 0 scans with, kept here as
- * shape evidence instead of a `packages/hub` dependency. A secret matching
- * none of these shapes, or split across fields, is not caught. */
+/** The output boundary: the same five credential shapes Phase 0 scans with
+ * (`packages/hub/src/dsh/redact.ts`), kept here as shape evidence instead of a
+ * Hub dependency. A secret matching none of these shapes, or split across
+ * fields, is not caught. */
 export function redactHostText(input: string): string {
   return input
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted]")
     .replace(/sk-[A-Za-z0-9_-]{16,}/g, "[redacted]")
     .replace(/Bearer\s+\S{16,}/g, "[redacted]")
     .replace(/(^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])/g, (match, lead: string, token: string) =>
@@ -131,10 +140,10 @@ function parseReport(value: unknown): ParsedReport | null {
   const summary = report["summary"];
   if (typeof summary !== "string") return null;
   const code = report["code"];
-  if (code !== undefined && code !== null && !isReasonCode(code)) return null;
+  if (outcome !== "verified" && !(isReasonCode(code) && OUTCOME_CODES[outcome].includes(code))) return null;
   return {
     outcome,
-    code: outcome === "verified" ? null : isReasonCode(code) ? code : null,
+    code: outcome === "verified" ? null : (code as HostProofReasonCode),
     summary,
     payload: report["payload"],
   };
