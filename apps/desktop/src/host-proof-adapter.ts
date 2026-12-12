@@ -6,7 +6,14 @@
  */
 import { nativeModule } from "nsh";
 import type { BrainCheck } from "./brain-check";
-import type { HostProofCheck, HostProofReasonCode, HostProofReport, HostProofTransport, HostProofTransportRequest } from "./host-proof";
+import {
+  nativeAttemptToken,
+  type HostProofCheck,
+  type HostProofReasonCode,
+  type HostProofReport,
+  type HostProofTransport,
+  type HostProofTransportRequest,
+} from "./host-proof";
 
 /** The native operations this transport may call; the install module adds no other. */
 export interface RuntimeProbeBridge {
@@ -46,10 +53,11 @@ export interface HostProofAdapterOptions {
   readonly bridge: RuntimeProbeBridge;
 }
 
-/** The attempt token the native side echoes for one HostProof attempt. */
-export function probeAttemptOf(request: Pick<HostProofTransportRequest, "cycleId" | "attemptId">): string | null {
-  const attempt = `a${request.attemptId}-${request.cycleId}`;
-  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(attempt) ? attempt : null;
+/** The attempt token the native side echoes for one HostProof attempt, scoped to its check. */
+export function probeAttemptOf(
+  request: Pick<HostProofTransportRequest, "check" | "cycleId" | "attemptId">,
+): string | null {
+  return nativeAttemptToken(request.check, request.attemptId, request.cycleId);
 }
 
 function objectOf(value: unknown): Record<string, unknown> | null {
@@ -160,6 +168,16 @@ async function dshCheck(
       outcome: "incompatible",
       code,
       summary: code === "VERSION_MISMATCH" ? "the resolved node or DSH version is outside the locked pair" : "the dedicated profile composition is not the query-only Factory composition",
+    };
+  }
+  // An unprepared or unsafe dedicated target is a profile that cannot be used, not an absent
+  // probe: the user has to prepare the target, which is the incompatible stage's guidance.
+  const nativeCode = report["code"];
+  if (nativeCode === "FOREMAN_TARGET_MISSING" || nativeCode === "FOREMAN_TARGET_UNSAFE") {
+    return {
+      outcome: "incompatible",
+      code: "PROFILE_MISMATCH",
+      summary: `the dedicated Factory target cannot be used: ${nativeCode}`,
     };
   }
   return unverified("HOST_PATH_UNAVAILABLE", "the composition probe was unavailable");

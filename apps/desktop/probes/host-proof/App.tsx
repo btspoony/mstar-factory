@@ -8,12 +8,13 @@ import { createDshBrainAdapter } from "../../src/dsh-brain";
 import {
   createHostProofTransport,
   nativeRuntimeProbeBridge,
-  probeAttemptOf,
   type RuntimeProbeBridge,
 } from "../../src/host-proof-adapter";
 import {
   createHostProofRunner,
+  nativeAttemptToken,
   redactHostText,
+  type HostProofCheck,
   type HostProofEnvelope,
   type HostProofSettlement,
 } from "../../src/host-proof";
@@ -124,9 +125,14 @@ async function published(
 }
 
 /** The envelope plus the native answer bound to its attempt; a null envelope is a skipped case. */
-function envelopeCase(id: ProbeCaseId, envelope: HostProofEnvelope<ProbePayload> | null, absent: string): ProbeCase {
+function envelopeCase(
+  id: ProbeCaseId,
+  check: HostProofCheck,
+  envelope: HostProofEnvelope<ProbePayload> | null,
+  absent: string,
+): ProbeCase {
   if (envelope === null) return { id, outcome: "skipped", code: "STALE_ATTEMPT", detail: absent };
-  const attempt = probeAttemptOf(envelope);
+  const attempt = nativeAttemptToken(check, envelope.attemptId, envelope.cycleId);
   const report = attempt === null ? null : (reports.get(attempt) ?? null);
   const payload = envelope.payload ?? {};
   const account = payload.account;
@@ -190,7 +196,7 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
   const stopped = runner.stop();
   await stopPending;
   await cancelInFlight;
-  const stopAttempt = stopped === null ? null : probeAttemptOf(stopped);
+  const stopAttempt = stopped === null ? null : nativeAttemptToken("node", stopped.attemptId, stopped.cycleId);
   const cancelled = stopAttempt === null ? null : (cancels.get(stopAttempt) ?? null);
   cases.push({
     id: "stop",
@@ -200,12 +206,12 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
   });
 
   const node = await published(runner.run({ check: "node" }));
-  cases.push(envelopeCase("node", node, "the environment attempt was superseded before it published"));
+  cases.push(envelopeCase("node", "node", node, "the environment attempt was superseded before it published"));
   const runtimeId = typeof node?.payload?.runtimeId === "string" ? node.payload.runtimeId : null;
 
   // A runtime identity this process never discovered must never verify.
   const stale = await published(runner.run({ check: "dsh", runtimeId: "0".repeat(32) }));
-  cases.push(envelopeCase("stale-runtime", stale, "the fabricated-runtime attempt was superseded"));
+  cases.push(envelopeCase("stale-runtime", "dsh", stale, "the fabricated-runtime attempt was superseded"));
 
   if (runtimeId === null) {
     const absent = "no runtime identity was issued, so this stage could not be asked";
@@ -215,8 +221,8 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
     return cases;
   }
 
-  cases.push(envelopeCase("dsh", await published(runner.run({ check: "dsh", runtimeId })), "the composition attempt was superseded"));
-  cases.push(envelopeCase("account", await published(runner.run({ check: "account", runtimeId })), "the account attempt was superseded"));
+  cases.push(envelopeCase("dsh", "dsh", await published(runner.run({ check: "dsh", runtimeId })), "the composition attempt was superseded"));
+  cases.push(envelopeCase("account", "account", await published(runner.run({ check: "account", runtimeId })), "the account attempt was superseded"));
 
   // A home-level `$DSH_HOME` layer is applied after the profile layer; a stray row must be refused.
   const stray = `${dataDir}/${STRAY_HOME_LAYER}`;
@@ -224,7 +230,7 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
   try {
     await writeFile(stray, "- insert:\n    - id: probe-stray\n      name: '@deepseek-ai/dsh-host-webserver'\n");
     const answer = await published(runner.run({ check: "dsh", runtimeId }));
-    cases.push(envelopeCase("home-override", answer, "the home-override attempt was superseded"));
+    cases.push(envelopeCase("home-override", "dsh", answer, "the home-override attempt was superseded"));
     override = "";
   } finally {
     if (override === "") await unlink(stray).catch(() => {});
