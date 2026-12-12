@@ -173,7 +173,8 @@ test("verifies the adapter's account payload through the envelope bindings", () 
     expected,
   );
   expect(evaluated.status).toBe("verified");
-  expect(evaluated.receipt).toEqual(receiptOf());
+  // The runner stamps the observation; the wire carries only the target and the account answer.
+  expect(evaluated.receipt).toEqual(receiptOf({ observedAt: 1_700_000_000_001 }));
 });
 
 test("fails closed on an account payload without the proven target identities", () => {
