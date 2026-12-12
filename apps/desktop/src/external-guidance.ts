@@ -6,7 +6,8 @@
 import releaseLock from "../../../packages/hub/src/release-lock.json";
 import { DESKTOP_NODE_RANGE } from "./node-check";
 
-/** The Hub release lock this build carries; desktop keeps no Hub runtime dependency. */
+/** The Hub release lock is the one pin evidence; the console reads it instead of restating it, so
+ * a re-pin cannot leave the guidance naming a retired runtime. */
 export const EXTERNAL_REFERENCE = { node: releaseLock.node, dsh: releaseLock.dsh } as const;
 
 export type ExternalGuidanceKind = "missing" | "incompatible" | "unverified";
