@@ -81,7 +81,8 @@ test("refuses a check without a verified same-cycle DSH target and calls no tran
     verifiedTarget: { ...target, profileId: "" },
   });
   expect(emptyTarget.status).toBe("unverified");
-  expect(emptyTarget.code).toBe("PROFILE_MISMATCH");
+  expect(emptyTarget.code).toBe("STALE_ATTEMPT");
+  expect(emptyTarget.summary).toContain("current-cycle DSH target");
   expect(fake.calls.length).toBe(0);
   expect(controller.state().attemptId).toBe(0);
 });
@@ -232,14 +233,36 @@ test("hide/reopen preserves the active check and the settled result", async () =
   const controller = createExternalAccountController({ transport: fake.transport, cycleId: "cycle-1" });
 
   const pending = controller.check(pass());
-  expect(controller.state().status).toBe("checking");
-  expect(controller.reopenSnapshot()).toBe(controller.state());
-  expect(controller.state().attemptId).toBe(1);
+  const reopened = controller.reopenSnapshot();
+  expect(reopened.status).toBe("checking");
+  expect(reopened.attemptId).toBe(1);
+  expect(reopened.code).toBeNull();
+  expect(reopened.completion).toBeNull();
 
   fake.reply(0, answer(1));
   await pending;
-  expect(controller.reopenSnapshot()).toBe(controller.state());
-  expect(controller.state().status).toBe("verified");
+  const settled = controller.reopenSnapshot();
+  expect(settled.status).toBe("verified");
+  expect(settled.attemptId).toBe(1);
+  expect(settled.code).toBeNull();
+  expect(settled.completion?.complete).toBe(true);
+});
+
+test("keeps a version or composition refusal distinct from a profile mismatch", async () => {
+  const fake = deferredTransport();
+  const controller = createExternalAccountController({ transport: fake.transport, cycleId: "cycle-1" });
+
+  for (const code of ["VERSION_MISMATCH", "COMPOSITION_MISMATCH"] as const) {
+    const attempt = fake.calls.length + 1;
+    const pending = controller.check(pass());
+    fake.reply(
+      attempt - 1,
+      { ...answer(attempt), outcome: "incompatible", code, summary: `refused: ${code}`, payload: undefined },
+    );
+    const settled = await pending;
+    expect(`${code}:${settled.status}:${settled.code}`).toBe(`${code}:incompatible:${code}`);
+    expect(settled.completion).toBeNull();
+  }
 });
 
 test("restart starts clean with no persisted pass and stop is a no-op when idle", async () => {

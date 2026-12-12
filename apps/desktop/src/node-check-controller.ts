@@ -88,7 +88,10 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
     if (result.status === "verified") previouslyVerified = true;
     const guidance =
       result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
-        ? buildEnvironmentGuidance(result.status, reference)
+        ? buildEnvironmentGuidance(result.status, reference, {
+            nodeFound: result.nodeFound,
+            dshFound: result.dshFound,
+          })
         : null;
     const verifiedNode =
       result.status === "verified" && result.runtimeId !== null && result.observedVersion !== null
@@ -164,7 +167,10 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
       const runner = active;
       active = null;
       const runToken = (token += 1);
-      const envelope: HostProofEnvelope<ExternalNodePayload> | null = runner.stop();
+      // The runner settles in its own microtask, so a stop can arrive after it published but before
+      // this controller's continuation ran: `stop()` then has nothing to stop, and the answer that
+      // already exists is what the console must show instead of staying on `checking`.
+      const envelope: HostProofEnvelope<ExternalNodePayload> | null = runner.stop() ?? runner.current();
       if (envelope === null) return;
       publish(runToken, envelope.cycleId, envelope.attemptId, evaluateExternalNodeProof(envelope, reference.node));
     },

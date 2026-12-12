@@ -1,7 +1,6 @@
 import { expect, test } from "nsh/test";
 import { buildEnvironmentGuidance, EXTERNAL_REFERENCE, type ExternalGuidance } from "./external-guidance";
 import {
-  DESKTOP_NODE_RANGE,
   evaluateExternalNodeProof,
   normalizeNodeVersion,
   satisfiesExternalNodeRange,
@@ -42,7 +41,6 @@ function hasFunction(value: unknown): boolean {
 }
 
 test("holds the range the release lock carries", () => {
-  expect(DESKTOP_NODE_RANGE).toBe(releaseLock.nodeRange);
   expect(satisfiesExternalNodeRange(releaseLock.node)).toBe(true);
 });
 
@@ -140,6 +138,58 @@ test("never downgrades an unreadable payload to missing", () => {
   }
 });
 
+test("keeps the executables the missing answer named", () => {
+  const missing = (payload?: unknown) =>
+    evaluateExternalNodeProof(envelope("missing", "MISSING_TOOL", "search finished", payload), "24.23.0");
+
+  const nodeOnly = missing({ nodeFound: false, dshFound: true });
+  expect(nodeOnly.status).toBe("missing");
+  expect(nodeOnly.nodeFound).toBe(false);
+  expect(nodeOnly.dshFound).toBe(true);
+  expect(nodeOnly.summary).toContain("node");
+  expect(nodeOnly.summary).not.toContain("dsh");
+
+  const dshOnly = missing({ nodeFound: true, dshFound: false });
+  expect(dshOnly.nodeFound).toBe(true);
+  expect(dshOnly.dshFound).toBe(false);
+  expect(dshOnly.summary).toContain("dsh");
+  expect(dshOnly.summary).not.toContain("node");
+
+  const both = missing({ nodeFound: false, dshFound: false });
+  expect(both.nodeFound).toBe(false);
+  expect(both.dshFound).toBe(false);
+  expect(both.summary).toContain("node or dsh");
+
+  // An older answer that named no tool must not be read as "both are absent".
+  const unnamed = missing();
+  expect(unnamed.nodeFound).toBeNull();
+  expect(unnamed.dshFound).toBeNull();
+  expect(unnamed.summary).not.toContain("node");
+  expect(unnamed.summary).not.toContain("dsh");
+});
+
+test("scopes the missing guidance to the executable the search missed", () => {
+  const nodeOnly = buildEnvironmentGuidance("missing", undefined, { nodeFound: false, dshFound: true });
+  expect(nodeOnly.heading).toContain("Node");
+  expect(nodeOnly.heading).not.toContain("DSH");
+  expect(nodeOnly.steps.some((step) => step.command?.includes("dsh") ?? false)).toBe(false);
+
+  const dshOnly = buildEnvironmentGuidance("missing", undefined, { nodeFound: true, dshFound: false });
+  expect(dshOnly.heading).toContain("DSH");
+  expect(dshOnly.heading).not.toContain("Node");
+  expect(dshOnly.steps.some((step) => step.command?.includes("node") ?? false)).toBe(false);
+  expect(dshOnly.steps.some((step) => step.command === "command -v dsh")).toBe(true);
+
+  const both = buildEnvironmentGuidance("missing", undefined, { nodeFound: false, dshFound: false });
+  expect(both.heading).toContain("Node");
+  expect(both.heading).toContain("DSH");
+  expect(both.steps.some((step) => step.command === "command -v node; command -v dsh")).toBe(true);
+
+  const unnamed = buildEnvironmentGuidance("missing");
+  expect(unnamed.heading).toBe("没有找到可用的外部运行时");
+  expect(unnamed.steps.some((step) => step.title.startsWith("准备"))).toBe(false);
+});
+
 test("treats a non-version payload as an unreadable answer", () => {
   const result = evaluateExternalNodeProof(
     envelope("verified", null, "node", { nodeVersion: "node-24", runtimeId: RUNTIME_ID }),
@@ -180,18 +230,10 @@ test("offers read-only guidance data with no callback, opener or secret", () => 
   expect(buildEnvironmentGuidance("missing").references).toEqual(EXTERNAL_REFERENCE);
 });
 
-test("accepts the node payload the shipped transport reports", async () => {
-  const transport = createHostProofTransport({
+function shippedNodeTransport(environmentCheck: (attempt: string) => Promise<string>) {
+  return createHostProofTransport({
     bridge: {
-      environmentCheck: async (attempt) =>
-        JSON.stringify({
-          attempt,
-          status: "found",
-          runtimeId: RUNTIME_ID,
-          nodeVersion: "v24.23.0",
-          shell: "/bin/zsh",
-          tools: ["node", "dsh"],
-        }),
+      environmentCheck,
       dshCheck: async () => "",
       accountCheck: async () => "",
       cancel: async () => "",
@@ -208,17 +250,60 @@ test("accepts the node payload the shipped transport reports", async () => {
       },
     },
   });
+}
 
+async function nodeReportOf(environmentCheck: (attempt: string) => Promise<string>) {
   // The transport answers `unknown` on purpose; the runner is what validates it.
-  const report = (await transport({ check: "node", cycleId: "cycle-1", attemptId: 1 }, new AbortController().signal)) as
-    | HostProofReport<ExternalNodePayload>
-    | null;
+  const report = (await shippedNodeTransport(environmentCheck)(
+    { check: "node", cycleId: "cycle-1", attemptId: 1 },
+    new AbortController().signal,
+  )) as HostProofReport<ExternalNodePayload> | null;
   if (report === null) throw new Error("the shipped transport refused the node check");
-  const result = evaluateExternalNodeProof(
+  return evaluateExternalNodeProof(
     envelope(report.outcome, report.code ?? null, report.summary, report.payload),
     "24.23.0",
+  );
+}
+
+test("accepts the node payload the shipped transport reports", async () => {
+  const result = await nodeReportOf(async (attempt) =>
+    JSON.stringify({
+      attempt,
+      status: "found",
+      runtimeId: RUNTIME_ID,
+      nodeVersion: "v24.23.0",
+      shell: "/bin/zsh",
+      tools: ["node", "dsh"],
+    }),
   );
   expect(result.status).toBe("verified");
   expect(result.observedVersion).toBe("24.23.0");
   expect(result.runtimeId).toBe(RUNTIME_ID);
+});
+
+test("keeps the native search's answer through the shipped transport", async () => {
+  const nodeOnly = await nodeReportOf(async (attempt) =>
+    JSON.stringify({ attempt, status: "missing", tools: { node: "missing", dsh: "found" } }),
+  );
+  expect(nodeOnly.status).toBe("missing");
+  expect(nodeOnly.nodeFound).toBe(false);
+  expect(nodeOnly.dshFound).toBe(true);
+
+  const dshOnly = await nodeReportOf(async (attempt) =>
+    JSON.stringify({ attempt, status: "missing", tools: { node: "found", dsh: "missing" } }),
+  );
+  expect(dshOnly.nodeFound).toBe(true);
+  expect(dshOnly.dshFound).toBe(false);
+
+  const both = await nodeReportOf(async (attempt) =>
+    JSON.stringify({ attempt, status: "missing", tools: { node: "missing", dsh: "missing" } }),
+  );
+  expect(both.nodeFound).toBe(false);
+  expect(both.dshFound).toBe(false);
+
+  const unnamed = await nodeReportOf(async (attempt) =>
+    JSON.stringify({ attempt, status: "missing", tools: null }),
+  );
+  expect(unnamed.nodeFound).toBeNull();
+  expect(unnamed.dshFound).toBeNull();
 });

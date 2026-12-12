@@ -4,10 +4,13 @@ import {
   evaluateOnboardingCompletion,
   supportedAccountReceipt,
   type AccountExpectation,
+  type AccountReceiptEvidence,
   type SupportedAccountReceipt,
   type VerifiedDshTarget,
 } from "./account-check";
-import type { HostProofEnvelope } from "./host-proof";
+import { createDshBrainAdapter } from "./dsh-brain";
+import { createHostProofRunner, type HostProofEnvelope } from "./host-proof";
+import { createHostProofTransport, type RuntimeProbeBridge } from "./host-proof-adapter";
 
 const target: VerifiedDshTarget = {
   runtimeId: "a".repeat(32),
@@ -27,9 +30,22 @@ function receiptOf(overrides: Partial<SupportedAccountReceipt> = {}): SupportedA
     profileId: target.profileId,
     dshHome: target.dshHome,
     workspaceDir: target.workspaceDir,
-    observedAt: 1_700_000_000_000,
+    observedAt: 1_700_000_000_001,
     cycleId: "cycle-1",
     attemptId: 2,
+    ...overrides,
+  };
+}
+
+/** The production adapter's account payload: identities and the account state only. */
+function adapterPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    runtimeId: target.runtimeId,
+    account: "verified",
+    target: "0123456789abcdef",
+    profileId: target.profileId,
+    dshHome: target.dshHome,
+    workspaceDir: target.workspaceDir,
     ...overrides,
   };
 }
@@ -42,7 +58,7 @@ function envelopeOf(overrides: Partial<HostProofEnvelope<unknown>> = {}): HostPr
     code: null,
     summary: "one fresh DSH process answered the single account query",
     observedAt: 1_700_000_000_001,
-    payload: receiptOf(),
+    payload: adapterPayload(),
     ...overrides,
   };
 }
@@ -82,9 +98,7 @@ test("rejects a personal home, another profile or another workspace as profile-m
 
 test("treats a stale runtime, cycle or attempt as unverified instead of a pass", () => {
   for (const envelope of [
-    envelopeOf({ payload: receiptOf({ runtimeId: "b".repeat(32) }) }),
-    envelopeOf({ payload: receiptOf({ cycleId: "cycle-0" }) }),
-    envelopeOf({ payload: receiptOf({ attemptId: 1 }) }),
+    envelopeOf({ payload: adapterPayload({ runtimeId: "b".repeat(32) }) }),
     envelopeOf({ attemptId: 1 }),
     envelopeOf({ cycleId: "cycle-0" }),
   ]) {
@@ -103,7 +117,7 @@ test("treats cached-only, credential-file-only and malformed answers as unverifi
     { status: "verified" },
     { source: "dsh-host-proof", status: "verified" },
     { credentialsFile: ".credentials.yaml", account: "cached" },
-    receiptOf({ observedAt: Number.NaN }),
+    adapterPayload({ dshHome: "" }),
   ]) {
     const evaluated = evaluateAccountReceipt(envelopeOf({ payload }), expected);
     expect(evaluated.status).toBe("unverified");
@@ -136,57 +150,82 @@ test("strips extra fields and keeps a secret or authorization URL out of the res
   expect(JSON.stringify(urlBearing)).not.toContain("https://");
 });
 
-test("converts only complete native evidence and never fills an absent identity", () => {
-  const evidence = {
-    source: "dsh-host-proof",
+test("converts only complete payload identities and never fills an absent one", () => {
+  const binding = { cycleId: "cycle-1", attemptId: 2, observedAt: 1_700_000_000_001 };
+  const evidence: AccountReceiptEvidence = {
     account: "verified",
     runtimeId: target.runtimeId,
     profileId: target.profileId,
     dshHome: target.dshHome,
     workspaceDir: target.workspaceDir,
-    observedAt: 1_700_000_000_000,
-    cycleId: "cycle-1",
-    attemptId: 2,
   };
-  expect(supportedAccountReceipt(evidence)).toEqual(receiptOf());
-  expect(supportedAccountReceipt({ ...evidence, dshHome: undefined })).toBeNull();
-  expect(supportedAccountReceipt({ ...evidence, profileId: null })).toBeNull();
-  expect(supportedAccountReceipt({ ...evidence, workspaceDir: undefined })).toBeNull();
-  expect(supportedAccountReceipt({ ...evidence, source: undefined })).toBeNull();
-  expect(supportedAccountReceipt({ ...evidence, account: "authenticated" })).toBeNull();
-  expect(supportedAccountReceipt({ ...evidence, dshHome: "https://example.test/home" })).toBeNull();
-  expect(supportedAccountReceipt({ ...evidence, observedAt: Number.NaN })).toBeNull();
+  expect(supportedAccountReceipt(evidence, binding)).toEqual(receiptOf());
+  expect(supportedAccountReceipt({ ...evidence, dshHome: undefined }, binding)).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, profileId: null }, binding)).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, workspaceDir: undefined }, binding)).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, source: "other-source" }, binding)).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, account: "authenticated" }, binding)).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, dshHome: "https://example.test/home" }, binding)).toBeNull();
+  expect(supportedAccountReceipt(evidence, { ...binding, attemptId: 0 })).toBeNull();
+
+  // Binding fields a payload might still carry never override the envelope's.
+  const withPayloadBinding = { ...evidence, cycleId: "cycle-0", attemptId: 9, observedAt: 1 };
+  expect(supportedAccountReceipt(withPayloadBinding, binding)).toEqual(receiptOf());
 });
 
-test("verifies the adapter's account payload through the envelope bindings", () => {
-  const evaluated = evaluateAccountReceipt(
-    envelopeOf({
-      payload: {
-        runtimeId: target.runtimeId,
-        account: "verified",
+test("accepts the production adapter's account payload through the real HostProof seam", async () => {
+  const seamTarget: VerifiedDshTarget = {
+    ...target,
+    dshHome: "0123456789abcdef",
+    workspaceDir: "fedcba9876543210",
+  };
+  const bridge: RuntimeProbeBridge = {
+    environmentCheck: async () => "{}",
+    dshCheck: async () => "{}",
+    accountCheck: async (attempt, runtimeId) =>
+      JSON.stringify({
+        attempt,
+        runtimeId,
+        profile: "factory-brain",
+        plugin: "@mstar-factory/dsh-brain-check",
+        pluginVersion: "0.1.0",
+        processes: 1,
+        getProfileCalls: 1,
+        prefetched: false,
+        status: "verified",
+        code: null,
         target: "0123456789abcdef",
-        profileId: target.profileId,
-        dshHome: target.dshHome,
-        workspaceDir: target.workspaceDir,
-      },
-    }),
-    expected,
-  );
+        profileId: seamTarget.profileId,
+        dshHome: seamTarget.dshHome,
+        workspaceDir: seamTarget.workspaceDir,
+      }),
+    cancel: async () => JSON.stringify({ status: "cancelled" }),
+  };
+  const brain = createDshBrainAdapter((request) => bridge.accountCheck(request.attempt, request.runtimeId));
+  const transport = createHostProofTransport({ bridge, brain });
+  const runner = createHostProofRunner(transport, { cycleId: "cycle-1" });
+  const settlement = await runner.run({ check: "account", runtimeId: seamTarget.runtimeId });
+  expect(settlement.published).toBe(true);
+  if (!settlement.published) return;
+  const envelope = settlement.envelope;
+  const evaluated = evaluateAccountReceipt(envelope, {
+    attemptId: envelope.attemptId,
+    cycleId: envelope.cycleId,
+    target: seamTarget,
+  });
   expect(evaluated.status).toBe("verified");
-  // The runner stamps the observation; the wire carries only the target and the account answer.
-  expect(evaluated.receipt).toEqual(receiptOf({ observedAt: 1_700_000_000_001 }));
-});
-
-test("fails closed on an account payload without the proven target identities", () => {
-  for (const payload of [
-    { runtimeId: target.runtimeId, account: "verified", target: "0123456789abcdef" },
-    { runtimeId: target.runtimeId, account: "verified", profileId: target.profileId, dshHome: target.dshHome },
-  ]) {
-    const evaluated = evaluateAccountReceipt(envelopeOf({ payload }), expected);
-    expect(evaluated.status).toBe("unverified");
-    expect(evaluated.code).toBe("MALFORMED_RESPONSE");
-    expect(evaluated.receipt).toBeNull();
-  }
+  expect(evaluated.code).toBeNull();
+  expect(evaluated.receipt).toEqual({
+    source: "dsh-host-proof",
+    status: "authenticated",
+    runtimeId: seamTarget.runtimeId,
+    profileId: seamTarget.profileId,
+    dshHome: seamTarget.dshHome,
+    workspaceDir: seamTarget.workspaceDir,
+    observedAt: envelope.observedAt,
+    cycleId: envelope.cycleId,
+    attemptId: envelope.attemptId,
+  });
 });
 
 test("accepts a strict receipt wrapped beside adapter fields", () => {
@@ -213,17 +252,22 @@ test("keeps the transport's non-verified outcomes distinct and claims nothing ex
   expect(unavailable.status).toBe("unverified");
   expect(unavailable.code).toBe("TIMEOUT");
 
-  const incompatible = evaluateAccountReceipt(
-    envelopeOf({ outcome: "incompatible", code: "PROFILE_MISMATCH", summary: "wrong profile", payload: undefined }),
-    expected,
-  );
-  expect(incompatible.status).toBe("profile-mismatch");
-
-  const missing = evaluateAccountReceipt(
-    envelopeOf({ outcome: "missing", code: "MISSING_TOOL", summary: "no route", payload: undefined }),
-    expected,
-  );
-  expect(missing.status).toBe("unverified");
+  const verdicts = [
+    { outcome: "incompatible", code: "PROFILE_MISMATCH", status: "profile-mismatch" },
+    { outcome: "incompatible", code: "VERSION_MISMATCH", status: "incompatible" },
+    { outcome: "incompatible", code: "COMPOSITION_MISMATCH", status: "incompatible" },
+    { outcome: "missing", code: "MISSING_TOOL", status: "unverified" },
+  ] as const;
+  for (const verdict of verdicts) {
+    const evaluated = evaluateAccountReceipt(
+      envelopeOf({ outcome: verdict.outcome, code: verdict.code, summary: `refused: ${verdict.code}`, payload: undefined }),
+      expected,
+    );
+    expect(`${verdict.code}:${evaluated.status}:${evaluated.code}`).toBe(
+      `${verdict.code}:${verdict.status}:${verdict.code}`,
+    );
+    expect(evaluated.receipt).toBeNull();
+  }
 });
 
 test("completes only on the same cycle and target, and never opens conversation or dispatch", () => {

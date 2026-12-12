@@ -122,6 +122,30 @@ test("stops without claiming the external work ended", async () => {
   expect(controller.state()).toBe(stopped);
 });
 
+test("stopping after the runner settled publishes its answer instead of staying checking", async () => {
+  const { replies, transport } = deferredTransport();
+  const controller = createExternalNodeController({
+    transport,
+    schedule: manualSchedule().schedule,
+    newCycleId: () => "cycle-1",
+  });
+
+  const pending = controller.check();
+  replies[0]?.(verifiedAnswer("24.23.0"));
+  // One tick lets the runner publish; the controller's continuation is queued but not yet run.
+  await Promise.resolve();
+  controller.stop();
+
+  const snapshot = controller.state();
+  expect(snapshot.status).toBe("verified");
+  expect(snapshot.observedVersion).toBe("24.23.0");
+  expect(snapshot.attemptId).toBe(1);
+  expect(snapshot.verifiedNode?.runtimeId).toBe(RUNTIME_ID);
+
+  // The continuation that was already queued cannot replace the published answer.
+  expect((await pending).status).toBe("verified");
+});
+
 test("allows a retry only after the prior attempt stopped or settled", async () => {
   const { replies, transport } = deferredTransport();
   let cycle = 0;

@@ -12,6 +12,14 @@ export const EXTERNAL_REFERENCE = { node: releaseLock.node, dsh: releaseLock.dsh
 
 export type ExternalGuidanceKind = "missing" | "incompatible" | "unverified";
 
+/** What the search answered about each executable; `null` when the report never named it. */
+export interface ExternalAvailability {
+  readonly nodeFound: boolean | null;
+  readonly dshFound: boolean | null;
+}
+
+const UNKNOWN_AVAILABILITY: ExternalAvailability = { nodeFound: null, dshFound: null };
+
 export interface ExternalGuidanceStep {
   readonly title: string;
   readonly detail: string;
@@ -39,26 +47,89 @@ const RECHECK: ExternalGuidanceStep = {
 export function buildEnvironmentGuidance(
   kind: ExternalGuidanceKind,
   lock: { readonly node: string; readonly dsh: string } = EXTERNAL_REFERENCE,
+  availability: ExternalAvailability = UNKNOWN_AVAILABILITY,
 ): ExternalGuidance {
   const references = { node: lock.node, dsh: lock.dsh };
 
   if (kind === "missing") {
-    // Only the Node verdict is known here, so this text never claims a DSH is absent; the DSH steps
-    // belong to a check that actually probed it.
+    const nodeStep: ExternalGuidanceStep = {
+      title: "准备兼容的 Node",
+      detail: `安装或切换到一个满足 ${DESKTOP_NODE_RANGE} 的 Node;参考版本是 ${lock.node}。`,
+      command: "node --version",
+    };
+    const dshStep: ExternalGuidanceStep = {
+      title: "准备 DSH",
+      detail: `安装锁定的 DSH ${lock.dsh},并保持专用 profile 不变。`,
+      command: "dsh --version",
+    };
+    // The search names what it did not find; a report that never named it gets copy that claims
+    // neither executable is absent.
+    if (availability.nodeFound === false && availability.dshFound === false) {
+      return {
+        kind,
+        heading: "没有找到可用的 Node 和 DSH",
+        references,
+        note: NOTE,
+        steps: [
+          {
+            title: "确认默认 shell 能找到两个工具",
+            detail: "在终端里手动运行下面的命令,两个都能看到路径即可。",
+            command: "command -v node; command -v dsh",
+          },
+          nodeStep,
+          dshStep,
+          RECHECK,
+        ],
+      };
+    }
+    if (availability.nodeFound === false) {
+      return {
+        kind,
+        heading: "没有找到可用的 Node",
+        references,
+        note: NOTE,
+        steps: [
+          {
+            title: "确认默认 shell 能找到 Node",
+            detail: "在终端里手动运行下面的命令,能看到路径即可。",
+            command: "command -v node",
+          },
+          nodeStep,
+          RECHECK,
+        ],
+      };
+    }
+    if (availability.dshFound === false) {
+      return {
+        kind,
+        heading: "没有找到可用的 DSH",
+        references,
+        note: NOTE,
+        steps: [
+          {
+            title: "确认默认 shell 能找到 DSH",
+            detail: "在终端里手动运行下面的命令,能看到路径即可。",
+            command: "command -v dsh",
+          },
+          dshStep,
+          RECHECK,
+        ],
+      };
+    }
     return {
       kind,
-      heading: "没有找到可用的 Node",
+      heading: "没有找到可用的外部运行时",
       references,
       note: NOTE,
       steps: [
         {
-          title: "确认默认 shell 能找到 Node",
-          detail: "在终端里手动运行下面的命令,能看到路径即可。",
-          command: "command -v node",
+          title: "在一个新的默认 shell 里确认",
+          detail: "启动文件可能等待输入或输出无法识别;应用不会因此猜测缺失或可用。",
+          command: "command -v node; command -v dsh",
         },
         {
-          title: "准备兼容的 Node",
-          detail: `安装或切换到一个满足 ${DESKTOP_NODE_RANGE} 的 Node;参考版本是 ${lock.node}。`,
+          title: "检查版本",
+          detail: `Node 需要满足 ${DESKTOP_NODE_RANGE}(参考版本 ${lock.node});DSH 参考版本是 ${lock.dsh}。`,
           command: "node --version",
         },
         RECHECK,
@@ -85,7 +156,7 @@ export function buildEnvironmentGuidance(
         },
         {
           title: "确认 DSH 仍然可用",
-          detail: `DSH ${lock.dsh} 会随当前 Node 一起使用。`,
+          detail: `DSH ${lock.dsh} 的 Node 兼容范围与此相同,切换到一个兼容版本后再确认。`,
           command: "dsh --version",
         },
         RECHECK,

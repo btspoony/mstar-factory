@@ -1515,6 +1515,15 @@ static PINNED_DSH: LazyLock<String> = LazyLock::new(|| {
         .and_then(|lock| lock.get("dsh").and_then(Value::as_str).map(str::to_owned))
         .expect("release-lock.json must name the dsh version")
 });
+
+/// The supported Node range, from the same lock and the same `^X.Y.Z` / `>=X.Y.Z` alternatives
+/// `release-lock.ts` evaluates. A re-pin edits the lock only.
+static NODE_RANGE: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(RELEASE_LOCK)
+        .ok()
+        .and_then(|lock| lock.get("nodeRange").and_then(Value::as_str).map(str::to_owned))
+        .expect("release-lock.json must name the supported node range")
+});
 /// The query-only profile external setup installs under the dedicated DSH home.
 const PROFILE: &str = "factory-brain";
 const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
@@ -1656,10 +1665,20 @@ fn run_inspection(
         Some("verified") => "verified",
         Some("unauthenticated") => "unauthenticated",
         _ => {
-            return Err(Failure::unverified(
-                "ACCOUNT_QUERY_FAILED",
-                "the official plugin reported no current account evidence",
-            ));
+            let malformed_correlation =
+                report["code"].as_str() == Some("ACCOUNT_ROUTE_MALFORMED");
+            let (code, reason) = if malformed_correlation {
+                (
+                    "ACCOUNT_ROUTE_MALFORMED",
+                    "the official plugin refused the correlation environment",
+                )
+            } else {
+                (
+                    "ACCOUNT_QUERY_FAILED",
+                    "the official plugin reported no current account evidence",
+                )
+            };
+            return Err(Failure::unverified(code, reason));
         }
     };
     Ok(json!({
@@ -2026,7 +2045,7 @@ fn locked_versions(
         |_| false,
     )?)?;
     let node = node.trim();
-    if !node_supported(node) {
+    if !node_supported(node, &node_range_alternatives(NODE_RANGE.as_str())?) {
         return Err(Failure::incompatible(
             "NODE_VERSION_MISMATCH",
             "the resolved node is outside the locked range",
@@ -2056,25 +2075,61 @@ fn locked_versions(
     Ok((node.to_string(), dsh.trim().to_string()))
 }
 
-fn node_supported(version: &str) -> bool {
-    let tuple = version
-        .strip_prefix('v')
-        .unwrap_or(version)
-        .split('.')
-        .map(|part| part.parse::<u64>())
-        .collect::<Result<Vec<_>, _>>();
-    let Ok(tuple) = tuple else {
-        return false;
+/// One `^X.Y.Z` or `>=X.Y.Z` alternative of the lock's Node range.
+#[derive(Clone, Copy, Debug)]
+enum NodeAlternative {
+    Caret((u64, u64, u64)),
+    AtLeast((u64, u64, u64)),
+}
+
+/// The lock's range as alternatives. An alternative this build cannot read is a named refusal:
+/// skipping it would refuse a Node the lock accepts, or accept one it refuses, with no trace.
+fn node_range_alternatives(range: &str) -> Result<Vec<NodeAlternative>, Failure> {
+    let unsupported = || {
+        Failure::unverified(
+            "NODE_RANGE_UNSUPPORTED",
+            "the lock's node range is not ^X.Y.Z or >=X.Y.Z alternatives",
+        )
     };
-    let [major, minor, patch] = tuple.as_slice() else {
-        return false;
-    };
-    // The Hub pin's range `^24.22.3 || >=26.13.1`, evaluated without a semver dependency.
-    match *major {
-        24 => (*minor, *patch) >= (22, 3),
-        26 => (*minor, *patch) >= (13, 1),
-        major => major > 26,
+    let mut alternatives = Vec::new();
+    for alternative in range.split("||").map(str::trim) {
+        if let Some(rest) = alternative.strip_prefix('^') {
+            alternatives.push(NodeAlternative::Caret(
+                parse_version(rest).ok_or_else(unsupported)?,
+            ));
+        } else if let Some(rest) = alternative.strip_prefix(">=") {
+            alternatives.push(NodeAlternative::AtLeast(
+                parse_version(rest).ok_or_else(unsupported)?,
+            ));
+        } else {
+            return Err(unsupported());
+        }
     }
+    if alternatives.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(alternatives)
+}
+
+fn node_supported(version: &str, alternatives: &[NodeAlternative]) -> bool {
+    let Some(tuple) = parse_version(version.strip_prefix('v').unwrap_or(version)) else {
+        return false;
+    };
+    alternatives.iter().any(|alternative| match *alternative {
+        NodeAlternative::Caret(floor) => tuple >= floor && tuple < (floor.0 + 1, 0, 0),
+        NodeAlternative::AtLeast(floor) => tuple >= floor,
+    })
+}
+
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
 
@@ -2297,13 +2352,20 @@ fn brain_report(output: &[u8], attempt: &str, runtime_id: &str) -> Result<Value,
         || report["plugin"].as_str() != Some(PLUGIN_NAME)
         || report["pluginVersion"].as_str() != Some(PLUGIN_VERSION)
         || report["processes"].as_u64() != Some(1)
-        || report["getProfileCalls"].as_u64() != Some(1)
         || report["prefetched"].as_bool() != Some(false)
     {
         return Err(malformed());
     }
     let status = report["status"].as_str().ok_or_else(malformed)?;
     if !matches!(status, "verified" | "unauthenticated" | "unverified") {
+        return Err(malformed());
+    }
+    // The plugin's one explicit correlation refusal made no profile call; every other report
+    // must be exactly one fresh call.
+    let malformed_correlation = status == "unverified"
+        && report["code"].as_str() == Some("ACCOUNT_ROUTE_MALFORMED");
+    let expected_calls = if malformed_correlation { 0 } else { 1 };
+    if report["getProfileCalls"].as_u64() != Some(expected_calls) {
         return Err(malformed());
     }
     Ok(report)
@@ -2694,14 +2756,30 @@ exit 1\n"
 
     #[test]
     fn the_node_range_is_the_locked_caret_or_at_least() {
-        assert!(node_supported("v24.23.0"));
-        assert!(node_supported("24.22.3"));
-        assert!(!node_supported("v24.22.2"));
-        assert!(!node_supported("v25.0.0"));
-        assert!(!node_supported("v26.13.0"));
-        assert!(node_supported("v26.13.1"));
-        assert!(node_supported("v27.0.0"));
-        assert!(!node_supported("v23.9.0"));
+        let alternatives = node_range_alternatives(NODE_RANGE.as_str()).unwrap();
+        assert!(node_supported("v24.23.0", &alternatives));
+        assert!(node_supported("24.22.3", &alternatives));
+        assert!(!node_supported("v24.22.2", &alternatives));
+        assert!(!node_supported("v25.0.0", &alternatives));
+        assert!(!node_supported("v26.13.0", &alternatives));
+        assert!(node_supported("v26.13.1", &alternatives));
+        assert!(node_supported("v27.0.0", &alternatives));
+        assert!(!node_supported("v23.9.0", &alternatives));
+        assert!(!node_supported("24.x", &alternatives));
+    }
+
+    #[test]
+    fn an_unreadable_node_range_is_a_named_refusal() {
+        let alternatives = node_range_alternatives("^1.2.3 || >=2.0.0").unwrap();
+        assert!(node_supported("1.2.3", &alternatives));
+        assert!(node_supported("1.9.9", &alternatives));
+        assert!(node_supported("2.0.0", &alternatives));
+        assert!(!node_supported("1.2.2", &alternatives));
+
+        for range in ["~24.22.3", "^24.x", "24.22.3", "", "^24.22.3 || ~26.0.0"] {
+            let failure = node_range_alternatives(range).expect_err(range);
+            assert_eq!(failure.code, "NODE_RANGE_UNSUPPORTED", "{range}");
+        }
     }
 
     #[test]
@@ -2917,6 +2995,32 @@ exit 1\n"
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "RUNTIME_STALE");
+    }
+
+    #[test]
+    fn the_malformed_correlation_refusal_is_the_only_zero_call_report() {
+        let attempt = "a1-cycle-1";
+        let runtime = "0123456789abcdef0123456789abcdef";
+        let report = |calls: u64, code: &str| {
+            let value = serde_json::json!({
+                "attempt": attempt,
+                "runtimeId": runtime,
+                "profile": PROFILE,
+                "plugin": PLUGIN_NAME,
+                "pluginVersion": PLUGIN_VERSION,
+                "processes": 1,
+                "getProfileCalls": calls,
+                "prefetched": false,
+                "status": "unverified",
+                "code": code,
+            });
+            format!("{BRAIN_MARKER} {value}\n").into_bytes()
+        };
+
+        assert!(brain_report(&report(0, "ACCOUNT_ROUTE_MALFORMED"), attempt, runtime).is_ok());
+        assert!(brain_report(&report(1, "ACCOUNT_ROUTE_MALFORMED"), attempt, runtime).is_err());
+        assert!(brain_report(&report(0, "ACCOUNT_QUERY_FAILED"), attempt, runtime).is_err());
+        assert!(brain_report(&report(1, "ACCOUNT_QUERY_FAILED"), attempt, runtime).is_ok());
     }
 
     #[test]

@@ -18,6 +18,7 @@ export const ACCOUNT_CHECK_STATUSES = [
   "unauthenticated",
   "expired",
   "profile-mismatch",
+  "incompatible",
   "unverified",
   "stopped",
 ] as const;
@@ -32,7 +33,15 @@ export const SUPPORTED_ACCOUNT_SOURCE = "dsh-host-proof";
 
 export type SupportedAccountState = "authenticated" | "unauthenticated" | "expired";
 
-/** The narrow allowlisted receipt; no path content, credential or authorization URL. */
+/** The envelope-owned binding stamped onto a receipt; the payload never supplies it. */
+export interface AccountReceiptBinding {
+  readonly cycleId: string;
+  readonly attemptId: number;
+  readonly observedAt: number;
+}
+
+/** The narrow allowlisted receipt; no path content, credential or authorization URL. The
+ * binding fields come from the HostProof envelope that carried the answer. */
 export interface SupportedAccountReceipt {
   readonly source: typeof SUPPORTED_ACCOUNT_SOURCE;
   readonly status: SupportedAccountState;
@@ -81,7 +90,8 @@ function isIdentity(value: unknown): value is string {
 }
 
 
-/** The untrusted fields one account answer may carry, including the adapter's own payload. */
+/** The untrusted fields one account payload may carry: the adapter's allowlisted answer and an
+ * optional source label. Cycle, attempt and time are the envelope's, never the payload's. */
 export interface AccountReceiptEvidence {
   readonly source?: unknown;
   readonly status?: unknown;
@@ -91,18 +101,20 @@ export interface AccountReceiptEvidence {
   readonly profileId?: unknown;
   readonly dshHome?: unknown;
   readonly workspaceDir?: unknown;
-  readonly observedAt?: unknown;
-  readonly cycleId?: unknown;
-  readonly attemptId?: unknown;
+  readonly target?: unknown;
 }
 
 /**
- * Strictly projects evidence onto the allowlisted receipt. Every binding field must be present
- * and safe; an absent identity is never filled from a constant, the environment or a timestamp,
- * so incomplete native evidence yields null rather than a synthesized pass.
+ * Strictly projects a payload onto the allowlisted receipt, stamped with the envelope's binding.
+ * Every identity must be present and safe; an absent identity is never filled from a constant,
+ * the environment or a timestamp, so incomplete native evidence yields null rather than a
+ * synthesized pass.
  */
-export function supportedAccountReceipt(evidence: AccountReceiptEvidence): SupportedAccountReceipt | null {
-  if (evidence.source !== SUPPORTED_ACCOUNT_SOURCE) return null;
+export function supportedAccountReceipt(
+  evidence: AccountReceiptEvidence,
+  binding: AccountReceiptBinding,
+): SupportedAccountReceipt | null {
+  if (evidence.source !== undefined && evidence.source !== SUPPORTED_ACCOUNT_SOURCE) return null;
   const status =
     evidence.status === "authenticated" || evidence.status === "unauthenticated" || evidence.status === "expired"
       ? evidence.status
@@ -112,18 +124,18 @@ export function supportedAccountReceipt(evidence: AccountReceiptEvidence): Suppo
           ? "unauthenticated"
           : null;
   if (status === null) return null;
-  const { runtimeId, profileId, dshHome, workspaceDir, cycleId, observedAt, attemptId } = evidence;
+  const { runtimeId, profileId, dshHome, workspaceDir } = evidence;
   if (
     !isIdentity(runtimeId) ||
     !isIdentity(profileId) ||
     !isIdentity(dshHome) ||
     !isIdentity(workspaceDir) ||
-    !isIdentity(cycleId) ||
-    typeof observedAt !== "number" ||
-    !Number.isFinite(observedAt) ||
-    typeof attemptId !== "number" ||
-    !Number.isSafeInteger(attemptId) ||
-    attemptId < 1
+    !isIdentity(binding.cycleId) ||
+    typeof binding.observedAt !== "number" ||
+    !Number.isFinite(binding.observedAt) ||
+    typeof binding.attemptId !== "number" ||
+    !Number.isSafeInteger(binding.attemptId) ||
+    binding.attemptId < 1
   ) {
     return null;
   }
@@ -134,9 +146,9 @@ export function supportedAccountReceipt(evidence: AccountReceiptEvidence): Suppo
     profileId,
     dshHome,
     workspaceDir,
-    observedAt,
-    cycleId,
-    attemptId,
+    observedAt: binding.observedAt,
+    cycleId: binding.cycleId,
+    attemptId: binding.attemptId,
   };
   for (const field of [receipt.runtimeId, receipt.profileId, receipt.dshHome, receipt.workspaceDir, receipt.cycleId]) {
     // An authorization reference or credential shape is not an identity; reject it before output.
@@ -151,19 +163,12 @@ function objectOf(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function parseReceipt(value: unknown, envelope: HostProofEnvelope<unknown>): SupportedAccountReceipt | null {
+function parseReceipt(value: unknown, binding: AccountReceiptBinding): SupportedAccountReceipt | null {
   const raw = objectOf(value);
   if (raw === null) return null;
-  const receipt = objectOf(raw["receipt"]) ?? raw;
-  // The host-proof path is the one receipt source: the adapter carries the target identities and
-  // the runner numbers the cycle, attempt and observation the wire does not repeat.
-  return supportedAccountReceipt({
-    source: SUPPORTED_ACCOUNT_SOURCE,
-    cycleId: envelope.cycleId,
-    attemptId: envelope.attemptId,
-    observedAt: envelope.observedAt,
-    ...receipt,
-  });
+  // A future adapter may wrap the receipt beside its own summary fields; both shapes are strict,
+  // and either way the envelope, not the payload, decides the binding.
+  return supportedAccountReceipt((objectOf(raw["receipt"]) ?? raw) as AccountReceiptEvidence, binding);
 }
 
 /** Maps one envelope to one verdict; a mismatch in the receipt's target is not a pass. */
@@ -184,14 +189,23 @@ export function evaluateAccountReceipt(
       );
     case "unverified":
       return result("unverified", null, envelope.code ?? "HOST_PATH_UNAVAILABLE", envelope.summary);
+    // A conclusive absence says the host route is absent, never what the profile is.
     case "missing":
       return result("unverified", null, "MISSING_TOOL", envelope.summary);
+    // Only a profile verdict is `profile-mismatch`; a version or composition refusal keeps its
+    // own code under `incompatible`, so the two conclusions are never conflated.
     case "incompatible":
-      return result("profile-mismatch", null, envelope.code ?? "PROFILE_MISMATCH", envelope.summary);
+      return envelope.code === "PROFILE_MISMATCH"
+        ? result("profile-mismatch", null, "PROFILE_MISMATCH", envelope.summary)
+        : result("incompatible", null, envelope.code ?? "COMPOSITION_MISMATCH", envelope.summary);
     case "verified":
       break;
   }
-  const receipt = parseReceipt(envelope.payload, envelope);
+  const receipt = parseReceipt(envelope.payload, {
+    cycleId: envelope.cycleId,
+    attemptId: envelope.attemptId,
+    observedAt: envelope.observedAt,
+  });
   if (receipt === null) {
     return result(
       "unverified",
@@ -200,12 +214,8 @@ export function evaluateAccountReceipt(
       "the account answer is not one supported account receipt for this check",
     );
   }
-  if (
-    receipt.runtimeId !== expected.target.runtimeId ||
-    receipt.cycleId !== expected.cycleId ||
-    receipt.attemptId !== expected.attemptId
-  ) {
-    return result("unverified", null, "STALE_ATTEMPT", "the account receipt belongs to a changed runtime, cycle or attempt");
+  if (receipt.runtimeId !== expected.target.runtimeId) {
+    return result("unverified", null, "STALE_ATTEMPT", "the account receipt belongs to a changed runtime");
   }
   if (
     receipt.profileId !== expected.target.profileId ||
