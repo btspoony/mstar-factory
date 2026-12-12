@@ -469,7 +469,18 @@ test("an account verdict from a superseded cycle never blocks the next cycle's l
       name: "profile-mismatch",
       answer: { outcome: "incompatible", code: "PROFILE_MISMATCH", summary: "the answer names another profile" },
     },
-    { name: "expired", answer: { outcome: "verified", summary: "expired grant", payload: accountEvidence({ status: "expired" }) } },
+    {
+      name: "version-mismatch",
+      answer: { outcome: "incompatible", code: "VERSION_MISMATCH", summary: "the runtime version changed" },
+    },
+    {
+      name: "composition-mismatch",
+      answer: { outcome: "incompatible", code: "COMPOSITION_MISMATCH", summary: "the profile composition changed" },
+    },
+    {
+      name: "expired",
+      answer: { outcome: "verified", summary: "expired grant", payload: accountEvidence({ status: "expired" }) },
+    },
     { name: "stopped", answer: "hold" },
     {
       name: "unauthenticated",
@@ -496,6 +507,9 @@ test("an account verdict from a superseded cycle never blocks the next cycle's l
       await settle();
     }
     expect(flow.state().scene).not.toBe("ok");
+    if (failure.name === "version-mismatch" || failure.name === "composition-mismatch") {
+      expect(flow.state().scene).toBe("mismatch");
+    }
 
     // The environment is checked again: a new cycle with its own node and DSH passes.
     const c2 = await node.check();
