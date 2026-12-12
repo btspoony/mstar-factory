@@ -303,6 +303,20 @@ test("hide and reopen restores the live check without cancelling or restarting i
   expect(controller.reopenSnapshot()).toBe(controller.state());
 });
 
+test("a personal-profile answer can neither pass this stage nor reach onboarding completion", async () => {
+  const { transport, requests, release } = heldTransport();
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  const pending = controller.check(NODE_PASS);
+  await flush();
+  release(0, { ...verify(requests[0]), payload: { ...answer().payload, profileId: "personal" } });
+  const snapshot = await pending;
+  expect(snapshot.status).toBe("unverified");
+  expect(snapshot.code).toBe("MALFORMED_RESPONSE");
+  expect(snapshot.verifiedTarget).toBeUndefined();
+  // The account stage consumes only a pass, so a refused answer cannot complete onboarding.
+  expect(verifiedDshPass(snapshot)).toBeNull();
+});
+
 test("an incompatible version surfaces read-only guidance and keeps the target unset", async () => {
   const transport: HostProofTransport = (request) => Promise.resolve(verify(request, "0.3.0-rc.2"));
   const controller = createExternalDshController({ transport, reference: REFERENCE });
