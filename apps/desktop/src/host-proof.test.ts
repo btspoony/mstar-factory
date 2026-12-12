@@ -107,9 +107,14 @@ test("accepts only the reason codes the transport's outcome may claim", async ()
     expect(envelope.code).toBe("MALFORMED_RESPONSE");
   }
 
-  const verified = await run({ outcome: "verified", code: "VERSION_MISMATCH", summary: "node 24" });
+  const verified = await run({ outcome: "verified", code: null, summary: "node 24" });
   expect(verified.outcome).toBe("verified");
   expect(verified.code).toBeNull();
+
+  // A verified reply that names a reason contradicts itself: fail closed.
+  const contradictory = await run({ outcome: "verified", code: "VERSION_MISMATCH", summary: "node 24" });
+  expect(contradictory.outcome).toBe("unverified");
+  expect(contradictory.code).toBe("MALFORMED_RESPONSE");
 });
 
 test("keeps a failed or unreadable transport answer unverified", async () => {

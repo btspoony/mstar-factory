@@ -22,6 +22,7 @@
     "src/components/PetDock.test.tsx",
     "probes/**/*.tsx",
     "src/host-proof.probe.test.ts",
+    "probes/host-proof/connect.ts",
     "probes/host-proof/evaluate.ts"
   ],
   "compilerOptions": {
