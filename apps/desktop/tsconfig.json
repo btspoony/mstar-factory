@@ -39,7 +39,11 @@
     "src/components/PetDock.test.tsx",
     "probes/**/*.tsx",
     "src/host-proof.probe.test.ts",
-    "probes/host-proof/evaluate.ts"
+    "probes/host-proof/evaluate.ts",
+    "src/account-check.ts",
+    "src/account-check.test.ts",
+    "src/account-check-controller.ts",
+    "src/account-check-controller.test.ts"
   ],
   "compilerOptions": {
     "resolveJsonModule": true
