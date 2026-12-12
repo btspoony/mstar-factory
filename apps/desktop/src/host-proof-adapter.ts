@@ -113,10 +113,14 @@ async function nodeCheck(bridge: RuntimeProbeBridge, attempt: string, signal: Ab
   if (status === "found") {
     const runtimeId = report["runtimeId"];
     if (typeof runtimeId !== "string" || !/^[0-9a-f]{32}$/.test(runtimeId)) return null;
+    // The discovered node's own version is what a runtime identity selects; without it the
+    // identity names no interpreter, so this is not a verified node.
+    const nodeVersion = report["nodeVersion"];
+    if (typeof nodeVersion !== "string" || !/^v?\d+\.\d+\.\d+$/.test(nodeVersion)) return null;
     return {
       outcome: "verified",
       summary: "the external node and dsh executables resolved in the default shell's PATH order; discovery only",
-      payload: { runtimeId, shell: report["shell"], tools: report["tools"] },
+      payload: { runtimeId, nodeVersion, shell: report["shell"], tools: report["tools"] },
     };
   }
   if (status === "missing") return { outcome: "missing", code: "MISSING_TOOL", summary: "a completed search found no node or dsh candidate" };
@@ -139,7 +143,13 @@ async function dshCheck(
     return {
       outcome: "verified",
       summary: "the DSH runtime reports the locked version through the resolved node",
-      payload: { runtimeId: request.runtimeId, version: report["version"] },
+      payload: {
+        runtimeId: request.runtimeId,
+        version: report["version"],
+        profileId: report["profileId"],
+        dshHome: report["dshHome"],
+        workspaceDir: report["workspaceDir"],
+      },
     };
   }
   if (status === "incompatible") {
@@ -176,7 +186,14 @@ async function accountCheck(
         report.status === "verified"
           ? "one fresh DSH process answered the single getProfile call for this runtime"
           : "one fresh DSH process answered without an account grant; connectivity only",
-      payload: { runtimeId: request.runtimeId, account: report.status, target: report.target },
+      payload: {
+        runtimeId: request.runtimeId,
+        account: report.status,
+        target: report.target,
+        profileId: report.profileId ?? null,
+        dshHome: report.dshHome ?? null,
+        workspaceDir: report.workspaceDir ?? null,
+      },
     };
   }
   switch (report.code) {

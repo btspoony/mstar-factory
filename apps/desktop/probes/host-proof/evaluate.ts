@@ -8,11 +8,13 @@
  * to the runtime identity the environment check issued, counts.
  */
 
+import releaseLock from "../../../../packages/hub/src/release-lock.json";
+
 /** The id of the packaged probe; a receipt written by any other binary is not this run. */
 export const PROBE_BUNDLE = "dev.42ch.mstar-factory.hostproof";
 
 /** The locked DSH release the dedicated profile is proven against. */
-export const LOCKED_DSH_VERSION = "0.2.3-alpha.3";
+export const LOCKED_DSH_VERSION: string = releaseLock.dsh;
 
 /** Every case one packaged run must record. */
 export type ProbeCaseId =
