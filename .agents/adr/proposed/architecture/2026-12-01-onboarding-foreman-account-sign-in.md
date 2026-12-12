@@ -2,6 +2,7 @@
 
 Status: proposed — the dsh sign-in profile and plug-in and the Hub-side bridge are implemented and evidenced, but the desktop sign-in and manual-retry slice they were proved with was deleted by the Native Shell cutover in merged PR #50: `apps/desktop/src` holds no sign-in entry and the console lists sign-in as not migrated (`apps/desktop/src/readiness.ts`), so only the Hub/dsh half stands and the user-facing half is to be re-homed into the Native Shell application under `I-000301`; automatic credential-rejection recovery, a production Foreman turn and an end-to-end onboarding/first-turn proof remain unimplemented, so the broader decision is not yet standing; the remaining Hub bridge is still built on the gateway and the Node runtime that `proposed/architecture/2026-12-08-single-process-factory-runtime.md` and `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md` replace, so it is re-homed rather than extended
 Date: 2026-12-01
+Desktop scope: [External-first onboarding](2026-12-12-external-first-foreman-onboarding.md) takes precedence over the console-triggered sign-in and retry proposed below. DSH retains exclusive custody of grants. The Hub experiment is not permission to port its launcher.
 Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md, implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md, proposed/architecture/2026-12-08-single-process-factory-runtime.md, proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
 
 ## Problem
