@@ -79,12 +79,17 @@ impl RuntimeProbe {
     /// "unverified" | "cancelled", code, reason, attempt, runtimeId, version, nodeVersion,
     /// profileId, dshHome, workspaceDir }`; the last three are the dedicated target's opaque
     /// identities, never a path.
-    pub async fn dsh_check(attempt: String, runtime_id: String) -> String {
+    pub fn dsh_check(attempt: String, runtime_id: String) -> Later<String> {
+        // A synchronous module call runs in the JS call on the engine thread; `Later` starts the
+        // task afterwards. Capturing the engine-context data directory here is what keeps it
+        // available: `nsh_core::data_dir()` is `None` off that thread.
         let options = Options::production_with_data_dir();
-        match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Composition)).await {
-            Some(value) => value.to_string(),
-            None => failed(),
-        }
+        Later::new(async move {
+            match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Composition)).await {
+                Some(value) => Ok::<String, JsError>(value.to_string()),
+                None => Ok::<String, JsError>(failed()),
+            }
+        })
     }
 
     /// Starts the dedicated query-only profile in one fresh DSH process and accepts the official
@@ -94,12 +99,14 @@ impl RuntimeProbe {
     /// attempt, runtimeId, target, profile, plugin, pluginVersion, processes, getProfileCalls,
     /// prefetched, profileId, dshHome, workspaceDir }`; the last three are the dedicated target's
     /// opaque identities, never a path.
-    pub async fn account_check(attempt: String, runtime_id: String) -> String {
+    pub fn account_check(attempt: String, runtime_id: String) -> Later<String> {
         let options = Options::production_with_data_dir();
-        match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Account)).await {
-            Some(value) => value.to_string(),
-            None => failed(),
-        }
+        Later::new(async move {
+            match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Account)).await {
+                Some(value) => Ok::<String, JsError>(value.to_string()),
+                None => Ok::<String, JsError>(failed()),
+            }
+        })
     }
 }
 
@@ -599,7 +606,12 @@ fn discover(options: &Options, stop: &AtomicU8, generation: u64) -> Result<Disco
         return Err(stopped_failure(code));
     }
     match (node, dsh) {
-        (Some(node), Some(dsh)) => Ok(Discovery::Found(RuntimeIdentity { shell, node, dsh })),
+        (Some(node), Some(dsh)) => Ok(Discovery::Found(RuntimeIdentity {
+            shell,
+            node,
+            dsh,
+            path: search.directories,
+        })),
         (node, dsh) => Ok(Discovery::Missing {
             shell,
             node_found: node.is_some(),
@@ -1375,7 +1387,7 @@ fn node_version(
         &identity.node.canonical,
         &[OsString::from("--version")],
         &[
-            ("PATH".into(), OsString::from(BASELINE_PATH)),
+            ("PATH".into(), OsString::from(search_path(&identity.path))),
             ("NO_COLOR".into(), OsString::from("1")),
             ("TERM".into(), OsString::from("dumb")),
         ],
@@ -1867,7 +1879,7 @@ fn validate_effective_composition(
             OsString::from(PROFILE),
             OsString::from("--dump-config"),
         ],
-        &base_env(target),
+        &base_env(target, &identity.path),
         &target.workspace,
         stop,
         generation,
@@ -1945,7 +1957,7 @@ fn locked_versions(
     let node = text_of(&run_child(
         &identity.node.canonical,
         &[OsString::from("--version")],
-        &base_env(target),
+        &base_env(target, &identity.path),
         &target.root,
         stop,
         generation,
@@ -1967,7 +1979,7 @@ fn locked_versions(
             identity.dsh.canonical.as_os_str().to_owned(),
             OsString::from("--version"),
         ],
-        &base_env(target),
+        &base_env(target, &identity.path),
         &target.root,
         stop,
         generation,
@@ -2006,11 +2018,26 @@ fn node_supported(version: &str) -> bool {
     }
 }
 
-fn base_env(target: &ForemanTarget) -> Vec<(String, OsString)> {
+
+/// The child PATH: the directories discovery accepted, then the fixed baseline for system tools.
+fn search_path(directories: &[PathBuf]) -> String {
+    let mut path = directories
+        .iter()
+        .map(|directory| directory.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    if !path.is_empty() {
+        path.push(':');
+    }
+    path.push_str(BASELINE_PATH);
+    path
+}
+
+fn base_env(target: &ForemanTarget, path: &[PathBuf]) -> Vec<(String, OsString)> {
     vec![
         ("HOME".into(), target.root.as_os_str().to_owned()),
         ("DSH_HOME".into(), target.home.as_os_str().to_owned()),
-        ("PATH".into(), OsString::from(BASELINE_PATH)),
+        ("PATH".into(), OsString::from(search_path(path))),
         ("TERM".into(), OsString::from("dumb")),
         ("LANG".into(), OsString::from("en_US.UTF-8")),
         ("NO_COLOR".into(), OsString::from("1")),
@@ -2025,7 +2052,7 @@ fn run_account(
     stop: &AtomicU8,
     generation: u64,
 ) -> Result<Vec<u8>, Failure> {
-    let mut env = base_env(target);
+    let mut env = base_env(target, &identity.path);
     env.push(("MSTAR_BRAIN_ATTEMPT".into(), OsString::from(attempt)));
     env.push(("MSTAR_BRAIN_RUNTIME".into(), OsString::from(runtime_id)));
     run_child(
@@ -2283,6 +2310,8 @@ struct RuntimeIdentity {
     shell: Shell,
     node: ToolIdentity,
     dsh: ToolIdentity,
+    /// The validated directories the pair was resolved through.
+    path: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -2639,6 +2668,20 @@ exit 1\n"
         assert_eq!(value["dshHome"].as_str().unwrap().len(), 16);
         assert_eq!(value["workspaceDir"].as_str().unwrap().len(), 16);
         assert_ne!(value["dshHome"], value["workspaceDir"]);
+    }
+
+    #[test]
+    fn production_options_capture_the_entered_engine_data_dir() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("data-dir");
+        let mut dirs = nsh_core::element::AppDirs::default();
+        dirs.data_dir = Some(sandbox.root.clone());
+        let context = nsh_core::element::EngineContext::default().with(dirs);
+        let _entered = context.enter();
+
+        let options = Options::production_with_data_dir();
+
+        assert_eq!(options.foreman_root, Some(sandbox.root.join("foreman")));
     }
 
     #[test]
