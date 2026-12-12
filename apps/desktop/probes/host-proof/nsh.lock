@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "runtime-probe",
+      "version": "0.1.0",
+      "path": "../../ext/runtime-probe",
+      "module": "runtime-probe"
+    }
+  ]
+}

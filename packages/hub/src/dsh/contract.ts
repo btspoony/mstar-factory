@@ -52,12 +52,17 @@ export function checkContract(contract: ProfileContract, tree: NormalizedTree): 
 export function contractsFor(generation: SnapshotGeneration): Readonly<Record<ProfileId, ProfileContract>> {
   const headless = new Set(rowsOf(generation.snapshots.headless).map((row) => row.id));
   return {
-    headless: { id: "headless", patch: PROFILE_PATCHES.headless, rules: [...FOREMAN_RULES, sessionTitleLlmDisabled] },
+    headless: {
+      id: "headless",
+      patch: PROFILE_PATCHES.headless,
+      rules: [...FOREMAN_RULES, agentPresetRegistry, sessionTitleLlmDisabled],
+    },
     sdk: {
       id: "sdk",
       patch: PROFILE_PATCHES.sdk,
       rules: [
         ...FOREMAN_RULES,
+        sdkPresetRegistryOff,
         sdkAdditionsClosed(generation.closure),
         sdkOnlyRowsClassified(headless, generation.closure),
         sdkStartupWaitZero,
@@ -83,9 +88,25 @@ const l3ToolRows: Rule = {
       .map((row) => ({ row: row.id, message: `row ${row.id} is enabled; an L3 tool stays disabled` })),
 };
 
+/** Headless adoption reads the registry's projection, so its registry stays mounted. */
 const agentPresetRegistry: Rule = {
   name: "agent-preset-registry-enabled",
   check: (tree) => enabledProblems(tree, [AGENT_PRESET_REGISTRY], "agent-preset-registry"),
+};
+
+/**
+ * The SDK profile ships no agent preset roster: an enabled registry that configures no default refuses
+ * every session, so the row stays unmounted and the SDK app reads the model-facing rows from the host.
+ */
+const sdkPresetRegistryOff: Rule = {
+  name: "agent-preset-registry-off",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === AGENT_PRESET_REGISTRY);
+    if (row === undefined) {
+      return [{ row: AGENT_PRESET_REGISTRY, message: `agent-preset-registry row ${AGENT_PRESET_REGISTRY} is absent` }];
+    }
+    return row.disabled ? [] : [{ row: row.id, message: "the sdk profile ships no preset roster, so the registry stays disabled" }];
+  },
 };
 
 const credentialRows: Rule = {
@@ -737,7 +758,6 @@ export function checkLaunchComposition(
 
 const FOREMAN_RULES: readonly Rule[] = [
   l3ToolRows,
-  agentPresetRegistry,
   credentialRows,
   noEvidenceWritableRoot,
   condensationRowsClosed,

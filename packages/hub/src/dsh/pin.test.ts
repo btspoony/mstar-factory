@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { DSH_PIN, satisfiesNodeRange } from "./pin.ts";
 
@@ -32,6 +32,16 @@ describe("satisfiesNodeRange", () => {
   });
 });
 
+describe("the shipped plugin manifest", () => {
+  it("carries the lock's dsh version in engines.dsh", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("./profiles/factory-official-plugin/package.json", import.meta.url), "utf8"),
+    ) as { engines?: { dsh?: unknown } };
+
+    expect(manifest.engines?.dsh).toBe(DSH_PIN.version);
+  });
+});
+
 interface WireEvidence {
   readonly pin: string;
   readonly turnEndReasonKinds: readonly string[];
@@ -41,13 +51,19 @@ interface WireEvidence {
 /** The Phase 0 wire record on the pinned runtime; P22 Task 2 also reads its initialize and prompt shapes. */
 function readWireEvidence(): WireEvidence {
   return JSON.parse(
-    readFileSync(new URL("./wire-evidence/sdk-0.2.3-alpha.3.json", import.meta.url), "utf8"),
+    readFileSync(new URL(`./wire-evidence/sdk-${DSH_PIN.version}.json`, import.meta.url), "utf8"),
   ) as WireEvidence;
 }
 
 describe("tracked wire evidence", () => {
   it("the tracked wire evidence names the pin", () => {
     expect(readWireEvidence().pin).toBe(DSH_PIN.version);
+  });
+
+  it("tracks one generated SDK evidence file, keyed by the current pin", () => {
+    const names = readdirSync(new URL("./wire-evidence/", import.meta.url)).filter((name) => /^sdk-.*\.json$/.test(name));
+
+    expect(names).toEqual([`sdk-${DSH_PIN.version}.json`]);
   });
 
   it("the tracked wire evidence shows an empty tool table on both foreman surfaces", () => {
