@@ -131,7 +131,25 @@ async function nodeCheck(bridge: RuntimeProbeBridge, attempt: string, signal: Ab
       payload: { runtimeId, nodeVersion, shell: report["shell"], tools: report["tools"] },
     };
   }
-  if (status === "missing") return { outcome: "missing", code: "MISSING_TOOL", summary: "a completed search found no node or dsh candidate" };
+  if (status === "missing") {
+    // The native answer names which executable the completed search did not find. A report without
+    // that answer keeps the fields out of the payload, so the console never invents an absence.
+    const tools = objectOf(report["tools"]);
+    const nodeState = tools === null ? undefined : tools["node"];
+    const dshState = tools === null ? undefined : tools["dsh"];
+    const nodeFound = nodeState === "found" ? true : nodeState === "missing" ? false : null;
+    const dshFound = dshState === "found" ? true : dshState === "missing" ? false : null;
+    return {
+      outcome: "missing",
+      code: "MISSING_TOOL",
+      summary: "a completed search did not find every external executable",
+      payload: {
+        ...(nodeFound === null ? {} : { nodeFound }),
+        ...(dshFound === null ? {} : { dshFound }),
+        tools: report["tools"],
+      },
+    };
+  }
   const code = typeof report["code"] === "string" ? report["code"] : "HOST_PATH_UNAVAILABLE";
   return unverified("HOST_PATH_UNAVAILABLE", `the environment probe refused with ${code}`);
 }
