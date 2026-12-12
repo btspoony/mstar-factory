@@ -59,7 +59,7 @@ test("checks once at a time and publishes the current pass", async () => {
   expect(done.attemptId).toBe(1);
   expect(done.observedVersion).toBe("24.23.0");
   expect(done.code).toBeNull();
-  expect(done.previouslyVerified).toBe(true);
+  expect(done.previouslyVerified).toBe(false);
   expect(done.guidance).toBeNull();
   expect(done.verifiedNode).toEqual({
     cycleId: "cycle-1",
@@ -184,7 +184,7 @@ test("keeps a prior pass as history but not as the current verdict", async () =>
 
   const first = await controller.check();
   expect(first.status).toBe("verified");
-  expect(first.previouslyVerified).toBe(true);
+  expect(first.previouslyVerified).toBe(false);
 
   const second = await controller.check();
   expect(second.status).toBe("unverified");

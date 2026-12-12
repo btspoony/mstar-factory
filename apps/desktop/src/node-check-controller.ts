@@ -82,6 +82,9 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
   let previouslyVerified = false;
 
   const snapshotOf = (cycleId: string, attemptId: number, result: NodeCheckResult): NodeControllerSnapshot => {
+    // `previouslyVerified` describes the earlier passes, so this pass reads the sticky flag before
+    // it can claim itself as history.
+    const wasVerified = previouslyVerified;
     if (result.status === "verified") previouslyVerified = true;
     const guidance =
       result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
@@ -103,7 +106,7 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
       observedVersion: result.observedVersion,
       ...(verifiedNode === undefined ? {} : { verifiedNode }),
       code: result.code,
-      previouslyVerified,
+      previouslyVerified: wasVerified,
       guidance,
     };
   };
