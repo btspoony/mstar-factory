@@ -32,8 +32,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// What the nshm exports to TSX, imported from `runtime-probe`.
+/// The engine's data directory, captured by [`Registry::setup`] when the core takes its sets.
+/// `nsh_core::data_dir()` is thread-local engine context; a module task may not run on that
+/// thread, but the setup function does.
+static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 #[native_module("runtime-probe")]
 fn native(registry: &mut Registry) {
+    registry.setup(|| {
+        if let Ok(mut slot) = DATA_DIR.lock() {
+            *slot = nsh_core::data_dir();
+        }
+    });
     registry.module::<RuntimeProbe>();
 }
 
@@ -152,7 +162,11 @@ impl Options {
     /// `off_thread`; `updater-native` likewise resolves its locator before moving the work.
     fn production_with_data_dir() -> Self {
         let mut options = Self::production();
-        options.foreman_root = nsh_core::data_dir().map(|data| data.join("foreman"));
+        let captured = DATA_DIR
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        options.foreman_root = nsh_core::data_dir().or(captured);
         options
     }
 }
@@ -265,7 +279,7 @@ fn check(options: &Options, attempt: &str) -> Value {
                     if code == RUNNING {
                         let id = register_identity(attempt, identity, runtime_id);
                         *active = None;
-                        found_json(attempt, shell, &id, version.as_deref())
+                        found_json(attempt, shell, &id, &version)
                     } else {
                         *active = None;
                         stopped_json(attempt, code)
@@ -1361,7 +1375,12 @@ fn idle_json(attempt: &str) -> Value {
     })
 }
 
-fn found_json(attempt: &str, shell: Shell, runtime_id: &str, node_version: Option<&str>) -> Value {
+fn found_json(
+    attempt: &str,
+    shell: Shell,
+    runtime_id: &str,
+    observation: &NodeVersion,
+) -> Value {
     json!({
         "status": "found",
         "code": Value::Null,
@@ -1370,9 +1389,16 @@ fn found_json(attempt: &str, shell: Shell, runtime_id: &str, node_version: Optio
         "runtimeId": runtime_id,
         "shell": shell.name(),
         "tools": { "node": "found", "dsh": "found" },
-        // The discovered node's own report; `null` when the read yielded no version.
-        "nodeVersion": node_version,
+        // The discovered node's own report; `null` when the read yielded no version, beside a
+        // safe classification of why (never the raw output).
+        "nodeVersion": observation.version,
+        "nodeVersionCode": observation.code,
     })
+}
+
+struct NodeVersion {
+    version: Option<String>,
+    code: Option<&'static str>,
 }
 
 /// One bounded, cancellable `<node> --version` read of a discovered node. Only a `vX.Y.Z`-shaped
@@ -1382,8 +1408,8 @@ fn node_version(
     stop: &AtomicU8,
     generation: u64,
     deadline: Duration,
-) -> Result<Option<String>, Failure> {
-    let output = match run_child(
+) -> Result<NodeVersion, Failure> {
+    let output = run_child(
         &identity.node.canonical,
         &[OsString::from("--version")],
         &[
@@ -1398,26 +1424,39 @@ fn node_version(
         4096,
         true,
         |_| false,
-    ) {
-        Ok(output) => output,
-        // A bounded observation that timed out or was stopped is an unverified check, not a
-        // discovery with no version.
-        Err(failure) if failure.code == "TIMEOUT" || failure.kind == RefusalKind::Cancelled => {
-            return Err(failure);
-        }
-        Err(_) => return Ok(None),
-    };
+    )?;
     let text = match std::str::from_utf8(&output) {
         Ok(text) => text.trim().to_string(),
-        Err(_) => return Ok(None),
+        Err(_) => {
+            return Ok(NodeVersion {
+                version: None,
+                code: Some("VERSION_NON_TEXT"),
+            });
+        }
     };
+    if text.is_empty() {
+        return Ok(NodeVersion {
+            version: None,
+            code: Some("VERSION_EMPTY"),
+        });
+    }
     let digits = text.strip_prefix('v').unwrap_or(&text);
     let parts: Vec<&str> = digits.split('.').collect();
     let shaped = parts.len() == 3
         && parts
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    Ok(shaped.then_some(text))
+    if shaped {
+        Ok(NodeVersion {
+            version: Some(text),
+            code: None,
+        })
+    } else {
+        Ok(NodeVersion {
+            version: None,
+            code: Some("VERSION_MALFORMED"),
+        })
+    }
 }
 
 fn missing_json(attempt: &str, shell: Shell, node_found: bool, dsh_found: bool) -> Value {
@@ -1719,7 +1758,9 @@ struct ForemanTarget {
 fn foreman_target(options: &Options, uid: u32) -> Result<ForemanTarget, Failure> {
     let data = match &options.foreman_root {
         Some(root) => root.clone(),
-        None => nsh_core::data_dir().ok_or_else(target_missing)?,
+        None => nsh_core::data_dir()
+            .or_else(|| DATA_DIR.lock().ok().and_then(|slot| slot.clone()))
+            .ok_or_else(data_dir_unavailable)?,
     };
     let root = data.join("foreman");
     let home = root.join("dsh-home");
@@ -1748,6 +1789,13 @@ fn foreman_target(options: &Options, uid: u32) -> Result<ForemanTarget, Failure>
     })
 }
 
+fn data_dir_unavailable() -> Failure {
+    Failure::unverified(
+        "DATA_DIR_UNAVAILABLE",
+        "the native module has no engine data directory",
+    )
+}
+
 fn target_missing() -> Failure {
     Failure::unverified(
         "FOREMAN_TARGET_MISSING",
@@ -1756,7 +1804,18 @@ fn target_missing() -> Failure {
 }
 
 fn safe_dir(path: &Path, uid: u32) -> Result<(), Failure> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| target_missing())?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(target_missing());
+        }
+        Err(_) => {
+            return Err(Failure::unverified(
+                "FOREMAN_TARGET_UNSAFE",
+                "the dedicated Foreman target cannot be inspected",
+            ));
+        }
+    };
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.mode() & 0o022 != 0
@@ -2681,7 +2740,20 @@ exit 1\n"
 
         let options = Options::production_with_data_dir();
 
-        assert_eq!(options.foreman_root, Some(sandbox.root.join("foreman")));
+        assert_eq!(options.foreman_root, Some(sandbox.root.clone()));
+    }
+
+    #[test]
+    fn production_options_use_the_registry_setup_data_dir() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("setup-data-dir");
+        *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(sandbox.root.clone());
+
+        let options = Options::production_with_data_dir();
+
+        *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        assert_eq!(options.foreman_root, Some(sandbox.root.clone()));
     }
 
     #[test]
@@ -2735,6 +2807,7 @@ exit 1\n"
 
         assert_eq!(status(&value), "found", "{value}");
         assert_eq!(value["nodeVersion"], "v24.23.0");
+        assert!(value["nodeVersionCode"].is_null(), "{value}");
     }
 
     #[test]
@@ -2751,6 +2824,24 @@ exit 1\n"
 
         assert_eq!(status(&value), "found", "{value}");
         assert!(value["nodeVersion"].is_null(), "{value}");
+        assert_eq!(value["nodeVersionCode"], "VERSION_EMPTY", "{value}");
+    }
+
+    #[test]
+    fn a_malformed_node_version_is_discovery_only() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("node-malformed");
+        let bin = sandbox.dir("bin");
+        sandbox.script("bin/node", "#!/bin/sh\necho not-a-version\n");
+        fake_dsh_in(&sandbox, &bin);
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "node-malformed-env");
+
+        assert_eq!(status(&value), "found", "{value}");
+        assert!(value["nodeVersion"].is_null(), "{value}");
+        assert_eq!(value["nodeVersionCode"], "VERSION_MALFORMED", "{value}");
     }
 
     #[test]
@@ -2869,6 +2960,37 @@ exit 1\n"
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "ACCOUNT_ROUTE_MALFORMED");
+    }
+
+    #[test]
+    fn a_target_without_a_data_dir_is_named_unavailable() {
+        let _serial = serial();
+        *DATA_DIR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let options = Options::production();
+
+        let failure = foreman_target(&options, unsafe { libc::getuid() })
+            .err()
+            .expect("the target must refuse");
+
+        assert_eq!(failure.code, "DATA_DIR_UNAVAILABLE");
+    }
+
+    #[test]
+    fn an_unsafe_foreman_target_is_named_unsafe() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("target-unsafe");
+        let foreman = sandbox.dir("foreman");
+        fs::set_permissions(&foreman, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut options = Options::production();
+        options.foreman_root = Some(sandbox.root.clone());
+
+        let failure = foreman_target(&options, unsafe { libc::getuid() })
+            .err()
+            .expect("the target must refuse");
+
+        assert_eq!(failure.code, "FOREMAN_TARGET_UNSAFE");
     }
 
     #[test]
