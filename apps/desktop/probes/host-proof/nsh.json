@@ -1,0 +1,22 @@
+{
+  "name": "host-proof",
+  "id": "dev.42ch.mstar-factory.hostproof",
+  "version": "0.0.0",
+  "build": 1,
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "fs": {
+      "read": ["${dataDir}"],
+      "write": ["${dataDir}"]
+    },
+    "windows": {
+      "kinds": ["normal", "overlay"],
+      "levels": ["normal", "aboveDock"],
+      "overlay": true,
+      "max": 2
+    }
+  }
+}
