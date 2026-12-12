@@ -23,8 +23,20 @@ export type HostProofReasonCode =
   | "PROFILE_MISMATCH";
 
 /** What to prove, named by the caller; this module assumes no host API. */
+export type HostProofCheck = "node" | "dsh" | "account";
+
+/** The caller names the check and, where required, the opaque runtime identity an earlier
+ * `node` attempt registered. The runner adds the cycle and attempt it numbered. */
 export interface HostProofRequest {
-  readonly check: string;
+  readonly check: HostProofCheck;
+  /** The environment pass's opaque target identity; required by `dsh` and `account`. */
+  readonly runtimeId?: string;
+}
+
+/** What the transport sees: the caller's request bound to the attempt that asks it. */
+export interface HostProofTransportRequest extends HostProofRequest {
+  readonly cycleId: string;
+  readonly attemptId: number;
 }
 
 /** What an injected transport may answer; `unverified` and `stopped` are the
@@ -55,7 +67,7 @@ export type HostProofSettlement<T = unknown> =
 
 /** The seam a proven host surface plugs into; the reply is the untrusted JSON
  * report a native module or host probe returns. */
-export type HostProofTransport = (request: HostProofRequest, signal: AbortSignal) => Promise<unknown>;
+export type HostProofTransport = (request: HostProofTransportRequest, signal: AbortSignal) => Promise<unknown>;
 
 export interface HostProofOptions {
   /** One cycle groups the attempts a console check makes (initial, retry). */
@@ -250,7 +262,7 @@ export function createHostProofRunner<T = unknown>(
 
       let answer: Promise<unknown>;
       try {
-        answer = transport(request, controller.signal);
+        answer = transport({ ...request, cycleId, attemptId }, controller.signal);
       } catch (error) {
         answer = Promise.reject(error);
       }

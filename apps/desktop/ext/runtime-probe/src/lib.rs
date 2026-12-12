@@ -7,10 +7,13 @@
 //! name is the only input, and it is only a correlation token.
 //!
 //! The check answers with allowlisted observations and, for one verification cycle, an opaque
-//! [`RuntimeIdentity`] handle. Canonical executable paths and the selected PATH stay native; a
-//! later check, cancellation or process exit invalidates the handle. Nothing survives a launch.
+//! [`RuntimeIdentity`] handle. `dsh_check` and `account_check` consume that handle, revalidate the
+//! canonical executables and their interpreters, and run only fixed invocations against the
+//! dedicated `<data dir>/foreman` target. Canonical paths and the selected PATH stay native; a
+//! later environment check, cancellation or process exit invalidates the handle. Nothing survives
+//! a launch.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -64,6 +67,32 @@ impl RuntimeProbe {
             None => failed(),
         }
     }
+
+    /// Verifies the previously discovered pair at use: both canonical executables and their
+    /// interpreters are unchanged, the DSH installation reports the locked version through the
+    /// resolved node, and the dedicated Factory profile is the exact query-only composition with
+    /// the official plugin installed at the declared version. `runtimeId` is the opaque handle a
+    /// `found` environment check issued. Answers `{ status: "verified" | "incompatible" |
+    /// "unverified" | "cancelled", code, reason, attempt, runtimeId, version, nodeVersion }`.
+    pub async fn dsh_check(attempt: String, runtime_id: String) -> String {
+        match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Composition)).await {
+            Some(value) => value.to_string(),
+            None => failed(),
+        }
+    }
+
+    /// Starts the dedicated query-only profile in one fresh DSH process and accepts the official
+    /// plugin's single report: one process, exactly one `getProfile` call, no prefetch. `runtimeId`
+    /// is revalidated before use and the whole child is bounded and cancellable. Answers
+    /// `{ status: "verified" | "unauthenticated" | "unverified" | "cancelled", code, reason,
+    /// attempt, runtimeId, target, profile, plugin, pluginVersion, processes, getProfileCalls,
+    /// prefetched }`.
+    pub async fn account_check(attempt: String, runtime_id: String) -> String {
+        match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Account)).await {
+            Some(value) => value.to_string(),
+            None => failed(),
+        }
+    }
 }
 
 // --- One attempt ------------------------------------------------------------------------
@@ -81,6 +110,8 @@ struct Options {
     deadline: Duration,
     /// The most result bytes retained from the shell's standard output.
     output_cap: usize,
+    /// The dedicated Foreman root instead of `<data dir>/foreman` (tests only).
+    foreman_root: Option<PathBuf>,
 }
 
 impl Options {
@@ -94,6 +125,7 @@ impl Options {
                 .collect(),
             deadline: Duration::from_secs(10),
             output_cap: 64 * 1024,
+            foreman_root: None,
         }
     }
 }
@@ -110,6 +142,7 @@ struct Failure {
 #[derive(Debug, PartialEq, Eq)]
 enum RefusalKind {
     Unverified,
+    Incompatible,
     Cancelled,
 }
 
@@ -117,6 +150,14 @@ impl Failure {
     fn unverified(code: &'static str, reason: impl Into<String>) -> Self {
         Self {
             kind: RefusalKind::Unverified,
+            code,
+            reason: reason.into(),
+        }
+    }
+
+    fn incompatible(code: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            kind: RefusalKind::Incompatible,
             code,
             reason: reason.into(),
         }
@@ -169,7 +210,7 @@ fn check(options: &Options, attempt: &str) -> Value {
         Ok(id) => id,
         Err(failure) => return refusal_json(attempt, &failure),
     };
-    let (generation, stop) = begin(attempt);
+    let (generation, stop) = begin(attempt, true);
     match discover(options, &stop, generation) {
         Ok(Discovery::Found(identity)) => {
             let shell = identity.shell;
@@ -293,11 +334,14 @@ fn valid_attempt(attempt: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-fn begin(attempt: &str) -> (u64, Arc<AtomicU8>) {
+fn begin(attempt: &str, clear_identity: bool) -> (u64, Arc<AtomicU8>) {
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
     let stop = Arc::new(AtomicU8::new(RUNNING));
     let mut active = active_lock();
-    *identity_lock() = None;
+    // A follow-up check consumes the handle; only a new environment pass invalidates it.
+    if clear_identity {
+        *identity_lock() = None;
+    }
     let old = active.replace(ActiveCheck {
         attempt: attempt.to_string(),
         generation,
@@ -862,9 +906,43 @@ fn validate_candidate(
         uid,
         depth,
     )?;
+    let fingerprint = file_id(&canonical)?;
+    let interpreter_fingerprint = match &interpreter {
+        Some(path) => Some(file_id(path)?),
+        None => None,
+    };
     Ok(ToolIdentity {
         canonical,
         interpreter,
+        fingerprint,
+        interpreter_fingerprint,
+    })
+}
+
+/// The file identity observed at discovery. A later check must find the same one: a replaced
+/// executable or a changed interpreter is a new target, never a silent substitution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+fn file_id(path: &Path) -> Result<FileId, Failure> {
+    let metadata = fs::metadata(path).map_err(|_| {
+        Failure::unverified(
+            "CANDIDATE_UNRESOLVED",
+            "an executable candidate cannot be revalidated",
+        )
+    })?;
+    Ok(FileId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.size(),
+        mtime: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
     })
 }
 
@@ -1030,6 +1108,7 @@ fn invalid_json() -> Value {
 fn refusal_json(attempt: &str, failure: &Failure) -> Value {
     let status = match failure.kind {
         RefusalKind::Unverified => "unverified",
+        RefusalKind::Incompatible => "incompatible",
         RefusalKind::Cancelled => "cancelled",
     };
     let attempt = if attempt.is_empty() {
@@ -1113,6 +1192,605 @@ fn failed() -> String {
     .to_string()
 }
 
+// --- The dedicated DSH target and its fixed checks --------------------------------------
+
+/// The one DSH release the desktop accepts; the Hub pin is evidence, never a runtime import.
+const PINNED_DSH: &str = "0.2.3-alpha.3";
+/// The query-only profile external setup installs under the dedicated DSH home.
+const PROFILE: &str = "factory-brain";
+const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
+const PLUGIN_VERSION: &str = "0.1.0";
+const BRAIN_MARKER: &str = "__MSTAR_BRAIN__";
+const VERSION_DEADLINE: Duration = Duration::from_secs(20);
+const ACCOUNT_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The exact composition the dedicated profile must carry: four rows, no model, turn, tool or
+/// webserver row. The external setup copies this text; any other bytes are a different profile.
+const COMPOSITION: &str = r#"# The Factory brain-check profile: exactly four rows, no model, turn, tool or webserver row.
+# Installed by the user's external setup as $DSH_HOME/profiles/factory-brain/cordis.patch.yml.
+- insert:
+    - id: credentials
+      name: '@deepseek-ai/dsh-credentials-local'
+
+    - id: authorization
+      name: '@deepseek-ai/dsh-authorization'
+
+    - id: deepseek-account
+      name: '@deepseek-ai/dsh-deepseek-account'
+
+    - id: factory-brain-check
+      name: '@mstar-factory/dsh-brain-check'
+"#;
+
+#[derive(Clone, Copy)]
+enum Inspect {
+    Composition,
+    Account,
+}
+
+fn valid_runtime_id(runtime_id: &str) -> bool {
+    runtime_id.len() == 32
+        && runtime_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn registered_identity(runtime_id: &str) -> Option<RuntimeIdentity> {
+    identity_lock()
+        .as_ref()
+        .filter(|registered| registered.id == runtime_id)
+        .map(|registered| registered.identity.clone())
+}
+
+fn inspect_target(options: &Options, attempt: &str, runtime_id: &str, mode: Inspect) -> Value {
+    if !valid_attempt(attempt) {
+        return invalid_json();
+    }
+    if !valid_runtime_id(runtime_id) {
+        return target_refusal(
+            attempt,
+            runtime_id,
+            &Failure::unverified(
+                "RUNTIME_INVALID",
+                "a runtime identity is 32 lowercase hexadecimal characters",
+            ),
+        );
+    }
+    let Some(identity) = registered_identity(runtime_id) else {
+        return target_refusal(
+            attempt,
+            runtime_id,
+            &Failure::unverified(
+                "RUNTIME_STALE",
+                "the runtime identity is not one this process discovered",
+            ),
+        );
+    };
+    let (generation, stop) = begin(attempt, false);
+    match run_inspection(options, &identity, attempt, runtime_id, mode, &stop, generation) {
+        Ok(value) => match settle(generation) {
+            Some(RUNNING) => value,
+            Some(code) => target_cancelled(attempt, code),
+            None => target_cancelled(attempt, REPLACED),
+        },
+        Err(failure) => match settle(generation) {
+            Some(RUNNING) => target_refusal(attempt, runtime_id, &failure),
+            Some(code) => target_cancelled(attempt, code),
+            None => target_cancelled(attempt, REPLACED),
+        },
+    }
+}
+
+fn run_inspection(
+    options: &Options,
+    identity: &RuntimeIdentity,
+    attempt: &str,
+    runtime_id: &str,
+    mode: Inspect,
+    stop: &AtomicU8,
+    generation: u64,
+) -> Result<Value, Failure> {
+    let uid = unsafe { libc::getuid() };
+    revalidate(identity, uid)?;
+    let target = foreman_target(options, uid)?;
+    validate_composition(&target)?;
+    let (node_version, dsh_version) = locked_versions(identity, &target, stop, generation)?;
+    if matches!(mode, Inspect::Composition) {
+        return Ok(json!({
+            "status": "verified",
+            "code": Value::Null,
+            "reason": "the locked DSH release reports its version through the resolved node, and the dedicated profile is the exact query-only composition",
+            "attempt": attempt,
+            "runtimeId": runtime_id,
+            "version": dsh_version,
+            "nodeVersion": node_version,
+        }));
+    }
+    let output = run_account(identity, &target, attempt, runtime_id, stop, generation)?;
+    let report = brain_report(&output, attempt, runtime_id)?;
+    let status = match report["status"].as_str() {
+        Some("verified") => "verified",
+        Some("unauthenticated") => "unauthenticated",
+        _ => {
+            return Err(Failure::unverified(
+                "ACCOUNT_QUERY_FAILED",
+                "the official plugin reported no current account evidence",
+            ))
+        }
+    };
+    Ok(json!({
+        "status": status,
+        "code": Value::Null,
+        "reason": if status == "verified" {
+            "one fresh DSH process answered the single getProfile call for this runtime"
+        } else {
+            "one fresh DSH process answered without an account grant; this proves connectivity only"
+        },
+        "attempt": attempt,
+        "runtimeId": runtime_id,
+        "target": target_identity(&target),
+        "profile": PROFILE,
+        "plugin": PLUGIN_NAME,
+        "pluginVersion": PLUGIN_VERSION,
+        "processes": 1,
+        "getProfileCalls": 1,
+        "prefetched": false,
+    }))
+}
+
+fn target_refusal(attempt: &str, runtime_id: &str, failure: &Failure) -> Value {
+    let status = match failure.kind {
+        RefusalKind::Unverified => "unverified",
+        RefusalKind::Incompatible => "incompatible",
+        RefusalKind::Cancelled => "cancelled",
+    };
+    json!({
+        "status": status,
+        "code": failure.code,
+        "reason": failure.reason,
+        "attempt": attempt,
+        "runtimeId": if failure.kind == RefusalKind::Cancelled { Value::Null } else { Value::String(runtime_id.to_string()) },
+    })
+}
+
+fn target_cancelled(attempt: &str, code: u8) -> Value {
+    target_refusal(attempt, "", &stopped_failure(code))
+}
+
+/// Revalidation is part of the check, not the discovery: a replaced executable, a changed
+/// interpreter or a vanished file invalidates the handle instead of being used.
+fn revalidate(identity: &RuntimeIdentity, uid: u32) -> Result<(), Failure> {
+    let stale = || {
+        Failure::unverified(
+            "RUNTIME_STALE",
+            "the resolved runtime changed since the environment check",
+        )
+    };
+    for tool in [&identity.node, &identity.dsh] {
+        let canonical = fs::canonicalize(&tool.canonical).map_err(|_| stale())?;
+        if canonical != tool.canonical
+            || file_id(&canonical)? != tool.fingerprint
+            || validate_file(&tool.canonical, uid)? != tool.canonical
+        {
+            return Err(stale());
+        }
+        if let Some(interpreter) = &tool.interpreter {
+            let canonical = fs::canonicalize(interpreter).map_err(|_| stale())?;
+            if canonical != *interpreter
+                || Some(file_id(interpreter)?) != tool.interpreter_fingerprint
+            {
+                return Err(stale());
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ForemanTarget {
+    root: PathBuf,
+    home: PathBuf,
+    workspace: PathBuf,
+    profile: PathBuf,
+}
+
+fn foreman_target(options: &Options, uid: u32) -> Result<ForemanTarget, Failure> {
+    let data = match &options.foreman_root {
+        Some(root) => root.clone(),
+        None => nsh_core::data_dir().ok_or_else(target_missing)?,
+    };
+    let root = data.join("foreman");
+    let home = root.join("dsh-home");
+    let workspace = root.join("workspace");
+    let profile = home.join("profiles").join(PROFILE);
+    for path in [&root, &home, &workspace, &profile] {
+        safe_dir(path, uid)?;
+    }
+    let canonical = fs::canonicalize(&root).map_err(|_| target_missing())?;
+    for path in [&home, &workspace, &profile] {
+        if !fs::canonicalize(path).map_err(|_| target_missing())?.starts_with(&canonical) {
+            return Err(Failure::unverified(
+                "FOREMAN_TARGET_UNSAFE",
+                "the dedicated Foreman target resolves outside its own root",
+            ));
+        }
+    }
+    Ok(ForemanTarget {
+        root,
+        home,
+        workspace,
+        profile,
+    })
+}
+
+fn target_missing() -> Failure {
+    Failure::unverified(
+        "FOREMAN_TARGET_MISSING",
+        "the dedicated Foreman target is not prepared",
+    )
+}
+
+fn safe_dir(path: &Path, uid: u32) -> Result<(), Failure> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| target_missing())?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != uid
+    {
+        return Err(Failure::unverified(
+            "FOREMAN_TARGET_UNSAFE",
+            "the dedicated Foreman target is not an owned, non-writable directory",
+        ));
+    }
+    Ok(())
+}
+
+fn read_manifest(path: &Path) -> Result<Value, Failure> {
+    let metadata = fs::metadata(path).map_err(|_| target_missing())?;
+    if metadata.len() > 64 * 1024 {
+        return Err(composition_mismatch());
+    }
+    let bytes = fs::read(path).map_err(|_| target_missing())?;
+    serde_json::from_slice(&bytes).map_err(|_| composition_mismatch())
+}
+
+fn composition_mismatch() -> Failure {
+    Failure::incompatible(
+        "COMPOSITION_MISMATCH",
+        "the dedicated profile is not the exact query-only Factory composition",
+    )
+}
+
+fn validate_composition(target: &ForemanTarget) -> Result<(), Failure> {
+    let patch = fs::read(target.profile.join("cordis.patch.yml")).map_err(|_| composition_mismatch())?;
+    if patch != COMPOSITION.as_bytes() {
+        return Err(composition_mismatch());
+    }
+    let profile = read_manifest(&target.profile.join("package.json"))?;
+    let bundles = profile
+        .get("dsh")
+        .and_then(|dsh| dsh.get("profile"))
+        .and_then(|profile| profile.get("bundles"));
+    if !matches!(bundles, Some(Value::Array(rows)) if rows.is_empty()) {
+        return Err(composition_mismatch());
+    }
+    let package = target
+        .profile
+        .join("node_modules")
+        .join("@mstar-factory")
+        .join("dsh-brain-check");
+    let plugin = read_manifest(&package.join("package.json"))?;
+    if plugin.get("name").and_then(Value::as_str) != Some(PLUGIN_NAME)
+        || plugin.get("version").and_then(Value::as_str) != Some(PLUGIN_VERSION)
+        || plugin
+            .get("engines")
+            .and_then(|engines| engines.get("dsh"))
+            .and_then(Value::as_str)
+            != Some(PINNED_DSH)
+    {
+        return Err(Failure::incompatible(
+            "PLUGIN_MISMATCH",
+            "the official plugin is not the declared name, version and dsh engine",
+        ));
+    }
+    Ok(())
+}
+
+fn locked_versions(
+    identity: &RuntimeIdentity,
+    target: &ForemanTarget,
+    stop: &AtomicU8,
+    generation: u64,
+) -> Result<(String, String), Failure> {
+    let node = text_of(&run_child(
+        &identity.node.canonical,
+        &[OsString::from("--version")],
+        &base_env(target),
+        &target.root,
+        stop,
+        generation,
+        VERSION_DEADLINE,
+        4096,
+        true,
+        |_| false,
+    )?)?;
+    let node = node.trim();
+    if !node_supported(node) {
+        return Err(Failure::incompatible(
+            "NODE_VERSION_MISMATCH",
+            "the resolved node is outside the locked range",
+        ));
+    }
+    let dsh = text_of(&run_child(
+        &identity.node.canonical,
+        &[
+            identity.dsh.canonical.as_os_str().to_owned(),
+            OsString::from("--version"),
+        ],
+        &base_env(target),
+        &target.root,
+        stop,
+        generation,
+        VERSION_DEADLINE,
+        4096,
+        true,
+        |_| false,
+    )?)?;
+    if dsh.trim() != PINNED_DSH {
+        return Err(Failure::incompatible(
+            "DSH_VERSION_MISMATCH",
+            "the resolved dsh does not report the locked release",
+        ));
+    }
+    Ok((node.to_string(), dsh.trim().to_string()))
+}
+
+fn node_supported(version: &str) -> bool {
+    let tuple = version
+        .strip_prefix('v')
+        .unwrap_or(version)
+        .split('.')
+        .map(|part| part.parse::<u64>())
+        .collect::<Result<Vec<_>, _>>();
+    let Ok(tuple) = tuple else {
+        return false;
+    };
+    let [major, minor, patch] = tuple.as_slice() else {
+        return false;
+    };
+    // The Hub pin's range `^24.22.3 || >=26.13.1`, evaluated without a semver dependency.
+    match *major {
+        24 => (*minor, *patch) >= (22, 3),
+        26 => (*minor, *patch) >= (13, 1),
+        major => major > 26,
+    }
+}
+
+fn base_env(target: &ForemanTarget) -> Vec<(String, OsString)> {
+    vec![
+        ("HOME".into(), target.root.as_os_str().to_owned()),
+        ("DSH_HOME".into(), target.home.as_os_str().to_owned()),
+        ("PATH".into(), OsString::from(BASELINE_PATH)),
+        ("TERM".into(), OsString::from("dumb")),
+        ("LANG".into(), OsString::from("en_US.UTF-8")),
+        ("NO_COLOR".into(), OsString::from("1")),
+    ]
+}
+
+fn run_account(
+    identity: &RuntimeIdentity,
+    target: &ForemanTarget,
+    attempt: &str,
+    runtime_id: &str,
+    stop: &AtomicU8,
+    generation: u64,
+) -> Result<Vec<u8>, Failure> {
+    let mut env = base_env(target);
+    env.push(("MSTAR_BRAIN_ATTEMPT".into(), OsString::from(attempt)));
+    env.push(("MSTAR_BRAIN_RUNTIME".into(), OsString::from(runtime_id)));
+    run_child(
+        &identity.node.canonical,
+        &[
+            identity.dsh.canonical.as_os_str().to_owned(),
+            OsString::from("--profile"),
+            OsString::from(PROFILE),
+        ],
+        &env,
+        &target.workspace,
+        stop,
+        generation,
+        ACCOUNT_DEADLINE,
+        64 * 1024,
+        false,
+        brain_complete,
+    )
+}
+
+fn text_of(output: &[u8]) -> Result<String, Failure> {
+    std::str::from_utf8(output)
+        .map(str::to_string)
+        .map_err(|_| {
+            Failure::unverified(
+                "RUNTIME_OUTPUT_MALFORMED",
+                "a fixed runtime check answered with non-text output",
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_child(
+    program: &Path,
+    args: &[OsString],
+    env: &[(String, OsString)],
+    cwd: &Path,
+    stop: &AtomicU8,
+    generation: u64,
+    deadline: Duration,
+    cap: usize,
+    eof_ok: bool,
+    done: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<u8>, Failure> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().map_err(|_| {
+        Failure::unverified(
+            "RUNTIME_UNAVAILABLE",
+            "a fixed runtime check could not be started",
+        )
+    })?;
+    let pid = child.id();
+    if !attach_pid(generation, pid) {
+        terminate_child(&mut child, pid, GRACE);
+        return Err(stopped_failure(stop.load(Ordering::SeqCst)));
+    }
+    let Some(mut stdout) = child.stdout.take() else {
+        detach_pid(generation);
+        terminate_child(&mut child, pid, GRACE);
+        return Err(Failure::unverified(
+            "RUNTIME_UNAVAILABLE",
+            "a fixed runtime check has no result stream",
+        ));
+    };
+    if let Err(failure) = nonblocking(stdout.as_raw_fd()) {
+        detach_pid(generation);
+        terminate_child(&mut child, pid, GRACE);
+        return Err(failure);
+    }
+    let start = Instant::now();
+    let mut output = Vec::new();
+    let outcome = loop {
+        match drain(&mut stdout, &mut output, cap) {
+            Drain::Full => break ChildOutcome::Overflow,
+            Drain::Error => break ChildOutcome::ReadError,
+            Drain::Eof => {
+                if eof_ok || done(&output) {
+                    break ChildOutcome::Complete;
+                }
+                break ChildOutcome::Eof;
+            }
+            Drain::More | Drain::Blocked => {}
+        }
+        if output.len() > cap {
+            break ChildOutcome::Overflow;
+        }
+        if done(&output) {
+            break ChildOutcome::Complete;
+        }
+        let code = stop.load(Ordering::SeqCst);
+        if code != RUNNING {
+            break ChildOutcome::Stopped(code);
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
+            break ChildOutcome::Timeout;
+        }
+        poll_readable(stdout.as_raw_fd(), (deadline - elapsed).min(POLL));
+    };
+    detach_pid(generation);
+    let code = stop.load(Ordering::SeqCst);
+    let grace = deadline
+        .saturating_sub(start.elapsed())
+        .min(GRACE)
+        .max(POLL);
+    terminate_child(&mut child, pid, grace);
+    if code != RUNNING {
+        return Err(stopped_failure(code));
+    }
+    match outcome {
+        ChildOutcome::Complete => Ok(output),
+        ChildOutcome::Overflow => Err(Failure::unverified(
+            "OUTPUT_OVERFLOW",
+            "a fixed runtime check wrote more than the probe retains",
+        )),
+        ChildOutcome::Timeout => Err(Failure::unverified(
+            "TIMEOUT",
+            "a fixed runtime check did not finish within the deadline",
+        )),
+        ChildOutcome::Stopped(code) => Err(stopped_failure(code)),
+        ChildOutcome::Eof | ChildOutcome::ReadError => Err(Failure::unverified(
+            "RUNTIME_OUTPUT_MALFORMED",
+            "a fixed runtime check ended without a complete result",
+        )),
+    }
+}
+
+enum ChildOutcome {
+    Complete,
+    Overflow,
+    Timeout,
+    Stopped(u8),
+    Eof,
+    ReadError,
+}
+
+fn brain_complete(output: &[u8]) -> bool {
+    let marker = BRAIN_MARKER.as_bytes();
+    output
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .is_some_and(|at| output[at..].contains(&b'\n'))
+}
+
+fn brain_report(output: &[u8], attempt: &str, runtime_id: &str) -> Result<Value, Failure> {
+    let malformed = || {
+        Failure::unverified(
+            "ACCOUNT_ROUTE_MALFORMED",
+            "the official plugin did not answer one allowlisted report",
+        )
+    };
+    let text = std::str::from_utf8(output).map_err(|_| malformed())?;
+    let mut found: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(BRAIN_MARKER) {
+            if found.replace(rest.trim()).is_some() {
+                return Err(malformed());
+            }
+        }
+    }
+    let report: Value = serde_json::from_str(found.ok_or_else(malformed)?).map_err(|_| malformed())?;
+    if report["attempt"].as_str() != Some(attempt)
+        || report["runtimeId"].as_str() != Some(runtime_id)
+        || report["profile"].as_str() != Some(PROFILE)
+        || report["plugin"].as_str() != Some(PLUGIN_NAME)
+        || report["pluginVersion"].as_str() != Some(PLUGIN_VERSION)
+        || report["processes"].as_u64() != Some(1)
+        || report["getProfileCalls"].as_u64() != Some(1)
+        || report["prefetched"].as_bool() != Some(false)
+    {
+        return Err(malformed());
+    }
+    let status = report["status"].as_str().ok_or_else(malformed)?;
+    if !matches!(status, "verified" | "unauthenticated" | "unverified") {
+        return Err(malformed());
+    }
+    Ok(report)
+}
+
+fn target_identity(target: &ForemanTarget) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in target
+        .home
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .chain(b"/".iter())
+        .chain(target.workspace.as_os_str().as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 // --- Discovery result ------------------------------------------------------------------
 
 enum Discovery {
@@ -1125,6 +1803,7 @@ enum Discovery {
 }
 
 /// The bound executables of one verification cycle. Paths are canonical and stay in this process.
+#[derive(Clone)]
 #[allow(dead_code)]
 struct RuntimeIdentity {
     shell: Shell,
@@ -1132,10 +1811,13 @@ struct RuntimeIdentity {
     dsh: ToolIdentity,
 }
 
+#[derive(Clone)]
 #[allow(dead_code)]
 struct ToolIdentity {
     canonical: PathBuf,
     interpreter: Option<PathBuf>,
+    fingerprint: FileId,
+    interpreter_fingerprint: Option<FileId>,
 }
 
 // The handle and canonical paths are read by the checks that follow discovery in the same
@@ -1290,6 +1972,7 @@ mod tests {
             standard_paths: standards.to_vec(),
             deadline: Duration::from_millis(deadline_ms),
             output_cap: 64 * 1024,
+            foreman_root: None,
         }
     }
 
@@ -1344,6 +2027,176 @@ mod tests {
             &format!("{}/dsh", dir.display()),
             "#!/usr/bin/env node\nexit 0\n",
         )
+    }
+
+    /// A node shim and a dsh whose shebang resolves to it; both answer the fixed probes.
+    fn versioned_runtime(sandbox: &Sandbox, dir: &Path, status: &str, calls: u64, processes: u64) -> (PathBuf, PathBuf) {
+        let node = sandbox.script(
+            &format!("{}/node", dir.display()),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v24.23.0\\n'; exit 0; fi\nexec /bin/sh \"$@\"\n",
+        );
+        let code = if status == "unverified" { "\"ACCOUNT_QUERY_FAILED\"" } else { "null" };
+        let body = format!(
+            "#!/usr/bin/env node\nif [ \"$1\" = \"--version\" ]; then printf '0.2.3-alpha.3\\n'; exit 0; fi\nif [ \"$1\" = \"--profile\" ]; then printf '__MSTAR_BRAIN__ {{\"attempt\":\"%s\",\"runtimeId\":\"%s\",\"profile\":\"factory-brain\",\"plugin\":\"@mstar-factory/dsh-brain-check\",\"pluginVersion\":\"0.1.0\",\"processes\":{processes},\"getProfileCalls\":{calls},\"prefetched\":false,\"status\":\"{status}\",\"code\":{code}}}\\n' \"$MSTAR_BRAIN_ATTEMPT\" \"$MSTAR_BRAIN_RUNTIME\"; exit 0; fi\nexit 1\n"
+        );
+        let dsh = sandbox.script(&format!("{}/dsh", dir.display()), &body);
+        (node, dsh)
+    }
+
+    /// The dedicated target as the external setup would leave it.
+    fn foreman_fixture(sandbox: &Sandbox) -> PathBuf {
+        let data = sandbox.dir("data");
+        let root = data.join("foreman");
+        let profile = root.join("dsh-home/profiles/factory-brain");
+        let plugin = profile.join("node_modules/@mstar-factory/dsh-brain-check");
+        for dir in [root.join("workspace"), plugin.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+        }
+        fs::write(
+            profile.join("package.json"),
+            "{\"name\":\"dsh-profile-factory-brain\",\"private\":true,\"dependencies\":{},\"dsh\":{\"profile\":{\"bundles\":[]}}}\n",
+        )
+        .unwrap();
+        fs::write(profile.join("cordis.patch.yml"), COMPOSITION).unwrap();
+        fs::write(
+            plugin.join("package.json"),
+            "{\"name\":\"@mstar-factory/dsh-brain-check\",\"version\":\"0.1.0\",\"type\":\"module\",\"main\":\"index.js\",\"engines\":{\"dsh\":\"0.2.3-alpha.3\"}}\n",
+        )
+        .unwrap();
+        data
+    }
+
+    fn found_runtime(sandbox: &Sandbox, dir: &Path, tag: &str) -> (Options, String) {
+        let (_, _) = versioned_runtime(sandbox, dir, "unauthenticated", 1, 1);
+        let home = home_with(sandbox, &path_of(&[&dir.to_path_buf()]), "");
+        let mut options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        options.foreman_root = Some(foreman_fixture(sandbox));
+        let found = check(&options, tag);
+        assert_eq!(status(&found), "found");
+        let runtime_id = found["runtimeId"].as_str().unwrap().to_string();
+        (options, runtime_id)
+    }
+
+    #[test]
+    fn the_shipped_composition_and_plugin_match_the_native_expectation() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../packages/hub/src/dsh/profiles/factory-official-plugin");
+        assert_eq!(
+            fs::read(shipped.join("cordis.patch.yml")).unwrap(),
+            COMPOSITION.as_bytes()
+        );
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(shipped.join("package.json")).unwrap()).unwrap();
+        assert_eq!(manifest["name"], PLUGIN_NAME);
+        assert_eq!(manifest["version"], PLUGIN_VERSION);
+        assert_eq!(manifest["engines"]["dsh"], PINNED_DSH);
+    }
+
+    #[test]
+    fn the_node_range_is_the_locked_caret_or_at_least() {
+        assert!(node_supported("v24.23.0"));
+        assert!(node_supported("24.22.3"));
+        assert!(!node_supported("v24.22.2"));
+        assert!(!node_supported("v25.0.0"));
+        assert!(!node_supported("v26.13.0"));
+        assert!(node_supported("v26.13.1"));
+        assert!(node_supported("v27.0.0"));
+        assert!(!node_supported("v23.9.0"));
+    }
+
+    #[test]
+    fn the_fixed_dsh_check_verifies_the_locked_pair_and_composition() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("dsh-check");
+        let bin = sandbox.dir("bin");
+        let (options, runtime_id) = found_runtime(&sandbox, &bin, "dsh-check-env");
+
+        let value = inspect_target(&options, "dsh-check-attempt", &runtime_id, Inspect::Composition);
+
+        assert_eq!(status(&value), "verified", "{value}");
+        assert_eq!(value["version"], "0.2.3-alpha.3");
+        assert_eq!(value["nodeVersion"], "v24.23.0");
+        assert_eq!(value["runtimeId"], runtime_id);
+    }
+
+    #[test]
+    fn a_replaced_executable_invalidates_the_runtime_identity() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("dsh-replaced");
+        let bin = sandbox.dir("bin");
+        let (options, runtime_id) = found_runtime(&sandbox, &bin, "dsh-replaced-env");
+        // A different, longer script at the same canonical path is a new target.
+        sandbox.script(
+            &format!("{}/dsh", bin.display()),
+            "#!/usr/bin/env node\n# replaced after discovery\nexit 0\n",
+        );
+
+        let value = inspect_target(&options, "dsh-replaced-attempt", &runtime_id, Inspect::Composition);
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "RUNTIME_STALE");
+    }
+
+    #[test]
+    fn the_account_check_accepts_one_fresh_plugin_answer() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("account-fresh");
+        let bin = sandbox.dir("bin");
+        let (options, runtime_id) = found_runtime(&sandbox, &bin, "account-env");
+
+        let value = inspect_target(&options, "account-attempt", &runtime_id, Inspect::Account);
+
+        assert_eq!(status(&value), "unauthenticated");
+        assert_eq!(value["processes"], 1);
+        assert_eq!(value["getProfileCalls"], 1);
+        assert_eq!(value["prefetched"], false);
+        assert_eq!(value["profile"], "factory-brain");
+        assert_eq!(value["target"].as_str().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn a_second_profile_call_in_one_process_is_not_current_evidence() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("account-twice");
+        let bin = sandbox.dir("bin");
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        versioned_runtime(&sandbox, &bin, "verified", 2, 1);
+        let mut options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        options.foreman_root = Some(foreman_fixture(&sandbox));
+        let found = check(&options, "account-twice-env");
+        let runtime_id = found["runtimeId"].as_str().unwrap().to_string();
+
+        let value = inspect_target(&options, "account-twice-attempt", &runtime_id, Inspect::Account);
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "ACCOUNT_ROUTE_MALFORMED");
+    }
+
+    #[test]
+    fn a_missing_dedicated_target_is_unverified_not_missing() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("target-missing");
+        let bin = sandbox.dir("bin");
+        let (mut options, runtime_id) = found_runtime(&sandbox, &bin, "target-missing-env");
+        options.foreman_root = Some(sandbox.dir("empty"));
+
+        let value = inspect_target(&options, "target-missing-attempt", &runtime_id, Inspect::Composition);
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "FOREMAN_TARGET_MISSING");
+    }
+
+    #[test]
+    fn an_unknown_runtime_identity_is_refused() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("stale-runtime");
+        let bin = sandbox.dir("bin");
+        let (options, _) = found_runtime(&sandbox, &bin, "stale-runtime-env");
+
+        let value = inspect_target(&options, "stale-runtime-attempt", "0123456789abcdef0123456789abcdef", Inspect::Composition);
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "RUNTIME_STALE");
     }
 
     #[test]

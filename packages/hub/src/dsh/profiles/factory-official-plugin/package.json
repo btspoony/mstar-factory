@@ -1,0 +1,10 @@
+{
+  "name": "@mstar-factory/dsh-brain-check",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "dsh": "0.2.3-alpha.3"
+  }
+}
