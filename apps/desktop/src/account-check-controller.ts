@@ -26,6 +26,10 @@ export interface AccountControllerSnapshot {
   readonly attemptId: number;
   readonly code: HostProofReasonCode | null;
   readonly completion: OnboardingCompletionReceipt | null;
+  /** Whether an earlier attempt in this controller verified; the current pass is not its own history. */
+  readonly previouslyVerified: boolean;
+  /** The redacted diagnosis of the settled attempt; null while no answer has settled. */
+  readonly summary: string | null;
   readonly guidance: AccountGuidance;
 }
 
@@ -69,18 +73,33 @@ export function createExternalAccountController(deps: AccountControllerDeps): Ac
     attemptId: 0,
     code: null,
     completion: null,
+    previouslyVerified: false,
+    summary: null,
     guidance,
   };
   let attempts = 0;
   let active: number | null = null;
+  let everVerified = false;
 
   const publish = (
     status: AccountCheckStatus,
     attemptId: number,
     code: HostProofReasonCode | null,
     completion: OnboardingCompletionReceipt | null,
+    summary: string | null = null,
   ): AccountControllerSnapshot => {
-    snapshot = { status, cycleId: deps.cycleId, attemptId, code, completion, guidance };
+    // The flag describes earlier attempts only, so a verified answer publishes before it is
+    // folded into the history.
+    snapshot = {
+      status,
+      cycleId: deps.cycleId,
+      attemptId,
+      code,
+      completion,
+      previouslyVerified: everVerified,
+      summary,
+      guidance,
+    };
     return snapshot;
   };
 
@@ -111,7 +130,9 @@ export function createExternalAccountController(deps: AccountControllerDeps): Ac
       });
       const completion =
         evaluated.status === "verified" ? evaluateOnboardingCompletion(dshPass, evaluated) : null;
-      return publish(evaluated.status, attemptId, evaluated.code, completion);
+      const settled = publish(evaluated.status, attemptId, evaluated.code, completion, evaluated.summary);
+      if (evaluated.status === "verified") everVerified = true;
+      return settled;
     },
     stop() {
       if (active === null) return;
