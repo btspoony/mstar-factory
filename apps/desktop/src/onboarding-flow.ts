@@ -181,6 +181,8 @@ export interface OnboardingFlow {
   state(): OnboardingViewModel;
   /** Re-syncs from the controllers after the console window is shown again. */
   reopenSnapshot(): OnboardingViewModel;
+  /** Drops transient guidance/completion navigation and any in-flight reply. */
+  reset(): OnboardingViewModel;
   subscribe(listener: () => void): () => void;
 }
 
@@ -336,13 +338,18 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     const seq = ++operation;
     uiPhase = "idle";
     notify();
-    void deps.node.check().then((nodeSnap) => {
+    const nodePending = deps.node.check();
+    // The controller enters `checking` synchronously; show that bounded busy state.
+    notify();
+    void nodePending.then((nodeSnap) => {
       if (seq !== operation) return;
       notify();
       const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
       if (!nodePass || nodePass.cycleId !== nodeSnap.cycleId) return;
       // Discovery verifies Node and DSH only; account verification is a separate user action.
-      void deps.dsh.check(nodePass).then(() => {
+      const dshPending = deps.dsh.check(nodePass);
+      notify();
+      void dshPending.then(() => {
         if (seq === operation) notify();
       });
     });
@@ -369,7 +376,9 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     const seq = ++operation;
     uiPhase = "idle";
     notify();
-    void deps.account.check(pass).then(() => {
+    const pending = deps.account.check(pass);
+    notify();
+    void pending.then(() => {
       if (seq === operation) notify();
     });
   };
@@ -499,6 +508,13 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       deps.node.reopenSnapshot();
       deps.dsh.reopenSnapshot();
       deps.account.reopenSnapshot();
+      const vm = derive();
+      notify();
+      return vm;
+    },
+    reset() {
+      operation += 1;
+      uiPhase = "idle";
       const vm = derive();
       notify();
       return vm;
