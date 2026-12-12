@@ -1,0 +1,25 @@
+{
+  "name": "Morning Star Factory Onboarding Probe",
+  "id": "dev.42ch.mstar-factory.onboarding-probe",
+  "version": "0.1.0",
+  "build": 2,
+  "theme": "../../theme.json",
+  "appearance": "system",
+  "macos": {
+    "activationPolicy": "regular",
+    "infoPlist": {
+      "LSMinimumSystemVersion": "14.0"
+    }
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "kinds": ["normal"],
+      "levels": ["normal"],
+      "max": 1
+    }
+  }
+}

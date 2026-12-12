@@ -11,7 +11,7 @@ import {
   type VerifiedDshPass,
   type VerifiedDshTarget,
 } from "./account-check";
-import { ACCOUNT_EXTERNAL_GUIDANCE, type ExternalGuidance } from "./external-guidance";
+import { ACCOUNT_EXTERNAL_GUIDANCE, type AccountGuidance } from "./external-guidance";
 import {
   createHostProofRunner,
   type HostProofOptions,
@@ -30,7 +30,7 @@ export interface AccountControllerSnapshot {
   readonly previouslyVerified: boolean;
   /** The redacted diagnosis of the settled attempt; null while no answer has settled. */
   readonly summary: string | null;
-  readonly guidance: ExternalGuidance;
+  readonly guidance: AccountGuidance;
 }
 
 export interface AccountController {
