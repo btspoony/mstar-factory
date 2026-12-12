@@ -953,6 +953,20 @@ describe("foreman archive tail", () => {
     }
   });
 
+  it("returns nothing for a zero budget even when every row's text is empty", async () => {
+    const db = await newDb();
+    // Empty texts cost no bytes, but a zero budget still admits nothing.
+    for (const _ of [1, 2]) appendArchiveEntry(db, { ...tailEntry(1), text: "" });
+
+    expect(
+      listArchiveTail(db, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 100,
+        byteBudget: 0,
+      }),
+    ).toEqual([]);
+  });
+
   it("stops at beforeSequence", async () => {
     const db = await newDb();
     for (const n of [1, 2, 3, 4]) appendArchiveEntry(db, tailEntry(n));

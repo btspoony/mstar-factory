@@ -767,23 +767,39 @@ export function appendModelCall(
 /**
  * Whole rows before `beforeSequence`, newest first under `byteBudget`, returned oldest first.
  *
- * The running total of UTF-8 byte lengths is taken in descending `sequence` order, so a row that
- * would cross the budget fails the test together with every older row: the result is exactly one
- * contiguous newest suffix of whole rows.
+ * The recursion starts at the newest eligible row and steps one row older at a time through the
+ * primary-key index, carrying the running UTF-8 byte total; the step that would cross the budget
+ * produces no row, so the recursion ends there and no older row is read. A zero or negative budget
+ * admits nothing, not even a row whose text is empty.
  */
 export function listArchiveTail(
   db: LeaseDb,
   input: { readonly factoryId: FactoryId; readonly beforeSequence: number; readonly byteBudget: number },
 ): readonly ArchiveEntry[] {
+  if (input.byteBudget <= 0) return [];
+
   const rows = db.connection
     .prepare(
-      `WITH tail AS (
-         SELECT ${COLUMNS},
-                SUM(length(CAST(text AS BLOB))) OVER (ORDER BY sequence DESC ROWS UNBOUNDED PRECEDING) AS bytes
+      `WITH RECURSIVE tail(factory_id, sequence, wake_id, attempt, kind, occurred_at, text, bytes) AS (
+         SELECT factory_id, sequence, wake_id, attempt, kind, occurred_at, text,
+                length(CAST(text AS BLOB))
          FROM foreman_archive
-         WHERE factory_id = ? AND sequence < ?
+         WHERE factory_id = ?1 AND sequence = (
+           SELECT MAX(sequence) FROM foreman_archive WHERE factory_id = ?1 AND sequence < ?2
+         )
+           AND length(CAST(text AS BLOB)) <= ?3
+         UNION ALL
+         SELECT older.factory_id, older.sequence, older.wake_id, older.attempt, older.kind,
+                older.occurred_at, older.text, tail.bytes + length(CAST(older.text AS BLOB))
+         FROM tail
+         JOIN foreman_archive AS older
+           ON older.factory_id = ?1
+          AND older.sequence = (
+            SELECT MAX(sequence) FROM foreman_archive WHERE factory_id = ?1 AND sequence < tail.sequence
+          )
+         WHERE tail.bytes + length(CAST(older.text AS BLOB)) <= ?3
        )
-       SELECT ${COLUMNS} FROM tail WHERE bytes <= ? ORDER BY sequence ASC`,
+       SELECT ${COLUMNS} FROM tail ORDER BY sequence ASC`,
     )
     .all(input.factoryId, input.beforeSequence, input.byteBudget) as unknown as ArchiveRow[];
 
