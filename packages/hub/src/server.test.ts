@@ -29,6 +29,7 @@ import {
   type FactoryNotepadDb,
 } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
@@ -96,7 +97,7 @@ async function newRepo(ignore = ".mstar/\n"): Promise<string> {
 async function newDb(): Promise<LeaseDb> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-hub-state-"));
   stateDirs.push(stateDir);
-  const db = await openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir, openStore);
   openedDbs.add(db);
   dbs.push(db);
   return db;
@@ -122,7 +123,8 @@ afterEach(async () => {
   for (const outcome of startedWork) if (outcome.status === "rejected") failures.push(outcome.reason);
   for (const db of dbs.splice(0)) {
     // Identity check: teardown only ever closes a handle this fixture opened, never a wrapper.
-    if (!openedDbs.has(db) || !db.connection.isOpen) continue;
+    // `close` is idempotent, so a handle a failed start already closed is safe to close again.
+    if (!openedDbs.has(db)) continue;
     try {
       db.close();
     } catch (cause) {

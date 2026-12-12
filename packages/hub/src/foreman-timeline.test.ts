@@ -24,6 +24,7 @@ import {
 } from "./foreman-episode.js";
 import { projectTimeline } from "./foreman-timeline.js";
 import { redact } from "./dsh/redact.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const FACTORY = factoryId("factory-1");
 const AT = "2026-12-05T09:00:00.000Z";
@@ -35,7 +36,7 @@ const dbs: LeaseDb[] = [];
 async function newDb(): Promise<LeaseDb> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-hub-timeline-"));
   dirs.push(dir);
-  const db = await openLeaseDb(dir);
+  const db = await openLeaseDb(dir, openStore);
   dbs.push(db);
   return db;
 }

@@ -64,7 +64,7 @@ export interface ArchiveEntry {
   readonly text: string;
 }
 
-/** `node:sqlite` returns untyped rows; these shapes are fixed by this module's own SQL. */
+/** The store returns untyped rows; these shapes are fixed by this module's own SQL. */
 interface ArchiveRow {
   readonly factory_id: string;
   readonly sequence: number;
@@ -764,34 +764,44 @@ export function appendModelCall(
     );
 }
 
-/** Whole rows before `beforeSequence`, newest first under `byteBudget`, returned oldest first. */
+/**
+ * Whole rows before `beforeSequence`, newest first under `byteBudget`, returned oldest first.
+ *
+ * The recursion starts at the newest eligible row and steps one row older at a time through the
+ * primary-key index, carrying the running UTF-8 byte total; the step that would cross the budget
+ * produces no row, so the recursion ends there and no older row is read. A zero or negative budget
+ * admits nothing, not even a row whose text is empty.
+ */
 export function listArchiveTail(
   db: LeaseDb,
   input: { readonly factoryId: FactoryId; readonly beforeSequence: number; readonly byteBudget: number },
 ): readonly ArchiveEntry[] {
-  const statement = db.connection.prepare(
-    `SELECT ${COLUMNS} FROM foreman_archive
-     WHERE factory_id = ? AND sequence < ? ORDER BY sequence DESC`,
-  );
-  const rows = statement.iterate(
-    input.factoryId,
-    input.beforeSequence,
-  ) as unknown as Iterator<ArchiveRow>;
+  if (input.byteBudget <= 0) return [];
 
-  const selected: ArchiveEntry[] = [];
-  let bytes = 0;
-  try {
-    for (let step = rows.next(); !step.done; step = rows.next()) {
-      const row = step.value;
-      const size = Buffer.byteLength(row.text, "utf8");
-      // A row that would cross the budget is left out whole; the rest of the history is never read.
-      if (bytes + size > input.byteBudget) break;
-      bytes += size;
-      selected.push(toEntry(row));
-    }
-  } finally {
-    // Release the cursor when the budget stops the scan before the query's own end.
-    rows.return?.();
-  }
-  return selected.reverse();
+  const rows = db.connection
+    .prepare(
+      `WITH RECURSIVE tail(factory_id, sequence, wake_id, attempt, kind, occurred_at, text, bytes) AS (
+         SELECT factory_id, sequence, wake_id, attempt, kind, occurred_at, text,
+                length(CAST(text AS BLOB))
+         FROM foreman_archive
+         WHERE factory_id = ?1 AND sequence = (
+           SELECT MAX(sequence) FROM foreman_archive WHERE factory_id = ?1 AND sequence < ?2
+         )
+           AND length(CAST(text AS BLOB)) <= ?3
+         UNION ALL
+         SELECT older.factory_id, older.sequence, older.wake_id, older.attempt, older.kind,
+                older.occurred_at, older.text, tail.bytes + length(CAST(older.text AS BLOB))
+         FROM tail
+         JOIN foreman_archive AS older
+           ON older.factory_id = ?1
+          AND older.sequence = (
+            SELECT MAX(sequence) FROM foreman_archive WHERE factory_id = ?1 AND sequence < tail.sequence
+          )
+         WHERE tail.bytes + length(CAST(older.text AS BLOB)) <= ?3
+       )
+       SELECT ${COLUMNS} FROM tail ORDER BY sequence ASC`,
+    )
+    .all(input.factoryId, input.beforeSequence, input.byteBudget) as unknown as ArchiveRow[];
+
+  return rows.map(toEntry);
 }

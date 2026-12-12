@@ -4,6 +4,7 @@ import type { FactoryId } from "../domain/index.ts";
 import type { FactoryRuntimeContext } from "./factory-runtime-context.ts";
 import { ensureAlarmLogSchema } from "./alarm-log.ts";
 import { openFactoryNotepadDb, type FactoryNotepadDb } from "./intent-log.ts";
+import type { StoreOpener } from "./store-contract.ts";
 
 /**
  * The one handle this process holds for a factory's `notepad.sqlite`. It is single-use after
@@ -56,13 +57,16 @@ function prepareNotepadFile(factoryDir: string): string {
  * The context must come from `resolveFactoryRuntimeContext` or `readFactoryRuntimeContextFromEnv`;
  * no other module may open the file, so open/close lifetime has exactly one authority.
  */
-export function openFactoryNotepad(context: FactoryRuntimeContext): FactoryNotepadOwner {
+export function openFactoryNotepad(
+  context: FactoryRuntimeContext,
+  open: StoreOpener,
+): FactoryNotepadOwner {
   const existing = owners.get(context.factoryDir);
   if (existing !== undefined) return existing;
 
   // The file guard runs before the opener; the opener itself still takes the factory root.
   prepareNotepadFile(context.factoryDir);
-  const db = openFactoryNotepadDb(context.factoryDir);
+  const db = openFactoryNotepadDb(context.factoryDir, open);
   try {
     // Every process that holds the owner sees the alarm table beside the intent log.
     ensureAlarmLogSchema(db);

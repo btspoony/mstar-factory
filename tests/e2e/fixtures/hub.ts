@@ -1,4 +1,5 @@
 import { openLeaseDb, type LeaseDb } from "../../../packages/node/src/workspace/lease.js";
+import { openStore } from "../../../packages/node/src/workspace/store-runtime.js";
 import { createBus } from "../../../packages/hub/src/bus.js";
 import { startServer, type ServerHandle } from "../../../packages/hub/src/server.js";
 import { createStore } from "../../../packages/hub/src/store.js";
@@ -26,7 +27,7 @@ export async function startHub(
   stateDir: string,
   deps: { readonly slotCap?: number; readonly ttlMs?: number } = {},
 ): Promise<InProcessHub> {
-  const db = await openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir, openStore);
   try {
     const server = await startServer({
       port: 0,

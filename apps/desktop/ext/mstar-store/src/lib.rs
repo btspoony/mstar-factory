@@ -46,7 +46,8 @@ pub struct OpenOptions {
 impl Bindings {
     /// Opens `path` and answers the store handle. A read-write open creates the file and
     /// installs no busy handler unless `timeoutMs` given; a read-only open neither creates
-    /// nor writes. `SQLITE_OPEN_URI` lets a read-only `ATTACH` resolve its `file:` URI.
+    /// nor writes. The path is a filesystem path, never a URI: `?`, `#` and `%` stay in the
+    /// name, as `node:sqlite` treats them.
     pub fn open(path: String, options: Option<OpenOptions>) -> Result<Store, JsError> {
         Store::open_handle(&path, options.unwrap_or_default())
     }
@@ -81,12 +82,12 @@ impl Store {
         }
         // node:sqlite opens read-write with create and no busy handler; rusqlite's own
         // default is a 5000 ms handler, so the timeout is always written explicitly.
+        // No `SQLITE_OPEN_URI`: the path is the file's name, so a data directory called
+        // `a?b` or `a#b` is not parsed into a URI query or fragment.
         let flags = if options.read_only.unwrap_or(false) {
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI
+            OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_URI
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
         };
         let connection = Connection::open_with_flags(path, flags).map_err(js_error)?;
         connection

@@ -27,6 +27,7 @@ import { openSdkSession } from "../../packages/hub/src/dsh/sdk-runner.ts";
 import { createResidentEpisode } from "../../packages/hub/src/foreman-resident.ts";
 import { createChildLease } from "../../packages/hub/src/foreman-child-lease.ts";
 import { findAlarm, openFactoryNotepad, openLeaseDb } from "../../packages/node/src/index.ts";
+import { openStore } from "../../packages/node/src/workspace/store-runtime.ts";
 import { createFactoryCarrier } from "../../packages/hub/src/factory-carrier.ts";
 
 import { resolveFactoryRuntimeContext } from "../../packages/node/src/index.ts";
@@ -489,9 +490,9 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = await openLeaseDb(state);
+    const db = await openLeaseDb(state, openStore);
     const context = factoryContext(fx);
-    const owner = openFactoryNotepad(context);
+    const owner = openFactoryNotepad(context, openStore);
     const durable = createFactoryCarrier({
       context,
       db: owner.db,
@@ -580,9 +581,9 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = await openLeaseDb(state);
+    const db = await openLeaseDb(state, openStore);
     const context = factoryContext(fx);
-    const owner = openFactoryNotepad(context);
+    const owner = openFactoryNotepad(context, openStore);
     // The overlay is extended with a barrier row that mounts ahead of the carrier plugin and kills
     // the MCP child on the first `agent/pre-step`, so the loss lands inside the gate, not before it.
     const barrierFile = join(fx.dir, "barrier.mjs");
@@ -699,9 +700,9 @@ ${overlayText}`,
     const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = await openLeaseDb(state);
+    const db = await openLeaseDb(state, openStore);
     const context = factoryContext(fx);
-    const owner = openFactoryNotepad(context);
+    const owner = openFactoryNotepad(context, openStore);
     let opened: Awaited<ReturnType<typeof openSdkSession>> | undefined;
     try {
       // Open the session, then kill the MCP child before any prompt: the pre-step gate is the only
@@ -749,9 +750,9 @@ ${overlayText}`,
     const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = await openLeaseDb(state);
+    const db = await openLeaseDb(state, openStore);
     const context = factoryContext(fx);
-    const owner = openFactoryNotepad(context);
+    const owner = openFactoryNotepad(context, openStore);
     const durable = createFactoryCarrier({
       context,
       db: owner.db,

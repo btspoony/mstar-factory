@@ -1,8 +1,8 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { err, ok, type Factory, type FactoryId, type FactoryRunState, type Result } from "../domain/index.ts";
 import type { LeaseDb } from "./lease.ts";
+import type { StoreConnection, StoreOpener } from "./store-contract.ts";
 
 /** Shared by the table's own DDL and the pre-`seq` upgrade, so the two shapes cannot drift. */
 const COLUMN_DDL = `
@@ -18,7 +18,7 @@ export const FACTORY_REGISTRY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS factories (${COLUMN_DDL});
 `;
 
-/** `node:sqlite` returns untyped rows; this shape is fixed by this module's own SQL. */
+/** The store returns untyped rows; this shape is fixed by this module's own SQL. */
 interface FactoryRow {
   readonly factory_id: string;
   readonly name: string;
@@ -97,7 +97,11 @@ const HUB_STATE_DB = "hub-state.sqlite";
  * database, table or row proves no registration; any other read failure is reported as an
  * unavailable registry, because "not registered" would send the operator to create a duplicate.
  */
-export function isRegisteredFactory(stateDir: string, factoryId: string): Result<boolean> {
+export function isRegisteredFactory(
+  stateDir: string,
+  factoryId: string,
+  open: StoreOpener,
+): Result<boolean> {
   if (typeof stateDir !== "string" || stateDir === "" || !isAbsolute(stateDir)) {
     return err("FACTORY_ROOT_UNSAFE", "The Hub state directory must be an absolute path");
   }
@@ -115,9 +119,9 @@ export function isRegisteredFactory(stateDir: string, factoryId: string): Result
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return ok(false);
     return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be read");
   }
-  let db: DatabaseSync;
+  let db: StoreConnection;
   try {
-    db = new DatabaseSync(join(canonical, HUB_STATE_DB), { readOnly: true, timeout: 5_000 });
+    db = open(join(canonical, HUB_STATE_DB), { readOnly: true, timeoutMs: 5_000 });
   } catch {
     return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be opened");
   }

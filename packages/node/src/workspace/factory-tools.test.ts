@@ -1,7 +1,6 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { requestSleep } from "../domain/pipeline.js";
 import type { Factory } from "../domain/factory.js";
@@ -28,6 +27,7 @@ import {
   markIntentCommitted,
   recordIntent,
 } from "./intent-log.js";
+import { openStore } from "./store-runtime.js";
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];
@@ -41,7 +41,7 @@ function newDir(): string {
 function open(): FactoryNotepadOwner {
   const resolved = resolveFactoryRuntimeContext({ stateDir: newDir(), factoryId: "factory-1" });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const owner = openFactoryNotepad(resolved.value);
+  const owner = openFactoryNotepad(resolved.value, openStore);
   owners.push(owner);
   return owner;
 }
@@ -132,7 +132,7 @@ function openLegacy() {
   const stateDir = newDir();
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const legacy = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"));
+  const legacy = openStore(join(resolved.value.factoryDir, "notepad.sqlite"));
   legacy.exec(PRE_CLAIM_SCHEMA);
   legacy
     .prepare(
@@ -147,7 +147,7 @@ function openLegacy() {
       "2026-01-01T00:00:00.000Z",
     );
   legacy.close();
-  const owner = openFactoryNotepad(resolved.value);
+  const owner = openFactoryNotepad(resolved.value, openStore);
   owners.push(owner);
   return { owner, context: resolved.value };
 }
@@ -354,25 +354,27 @@ describe("escalateToHuman", () => {
     // The first insert aborts only; the durable state is untouched, so the in-attempt retry lands
     // one alarm and the escalation succeeds.
     let inserts = 0;
-    owner.db.connection.function("fail_first_insert", () => {
-      inserts += 1;
-      return inserts === 1 ? 1 : 0;
+    const prepare = owner.db.connection.prepare.bind(owner.db.connection);
+    owner.db.connection.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.startsWith("INSERT INTO factory_alarm_log")) return statement;
+      return {
+        ...statement,
+        run: (...params: Parameters<typeof statement.run>) => {
+          inserts += 1;
+          if (inserts === 1) throw new Error("transient");
+          return statement.run(...params);
+        },
+      };
+    };
+    const result = escalateToHuman(owner, { requestId: "req-transient", reasonCode: "BLOCKED" });
+    expect(result.status).toBe("escalated");
+    expect(result.intentId).not.toBeNull();
+    expect(result.alarm).toMatchObject({
+      code: "HUMAN_ACTION_REQUIRED",
+      reasonCode: "BLOCKED",
+      intentId: result.intentId,
     });
-    owner.db.connection.exec(
-      "CREATE TRIGGER fail_first_alarm BEFORE INSERT ON factory_alarm_log WHEN fail_first_insert() = 1 BEGIN SELECT RAISE(ABORT, 'transient'); END",
-    );
-    try {
-      const result = escalateToHuman(owner, { requestId: "req-transient", reasonCode: "BLOCKED" });
-      expect(result.status).toBe("escalated");
-      expect(result.intentId).not.toBeNull();
-      expect(result.alarm).toMatchObject({
-        code: "HUMAN_ACTION_REQUIRED",
-        reasonCode: "BLOCKED",
-        intentId: result.intentId,
-      });
-    } finally {
-      owner.db.connection.exec("DROP TRIGGER fail_first_alarm");
-    }
     expect(inserts).toBe(2);
     const recorded = alarms(owner).filter((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
     expect(recorded).toHaveLength(1);
@@ -696,7 +698,7 @@ describe("pending escalation reconciliation", () => {
 
     // A later open finds the current shape and changes nothing.
     owner.close();
-    const reopened = openFactoryNotepad(context);
+    const reopened = openFactoryNotepad(context, openStore);
     owners.push(reopened);
     const reopenedColumns = (
       reopened.db.connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as {
@@ -891,7 +893,7 @@ describe("claim lease timing", () => {
 
     // A concurrent writer holds the lock for the whole duplicate wait. A probe that took
     // `BEGIN IMMEDIATE` would block here for the full busy timeout on every poll.
-    const blocker = new DatabaseSync(owner.db.path);
+    const blocker = openStore(owner.db.path);
     blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
     try {
@@ -935,7 +937,7 @@ describe("claim lease timing", () => {
       .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
       .run(intentId);
 
-    const blocker = new DatabaseSync(owner.db.path);
+    const blocker = openStore(owner.db.path);
     blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
     // Each read advances 1.6 s, so the takeover sees ~200 ms of budget left when it must wait. The
@@ -977,7 +979,7 @@ describe("claim lease timing", () => {
   it("caps a first-read-miss insert at the remaining deadline", () => {
     const owner = open();
     // Both first deliveries read before the competing insert exists; this one is left ~200 ms.
-    const blocker = new DatabaseSync(owner.db.path);
+    const blocker = openStore(owner.db.path);
     blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
     let virtual = 0;
@@ -1328,7 +1330,7 @@ describe("claim lease timing", () => {
     expect(crashed.status).toBe("reconciliation_required");
 
     // The recovery window is ~30.5 s, but one SQLite write may wait only the configured 5 s.
-    const blocker = new DatabaseSync(owner.db.path);
+    const blocker = openStore(owner.db.path);
     blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
     try {

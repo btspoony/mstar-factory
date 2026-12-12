@@ -12,6 +12,8 @@
     "src/readiness.test.ts",
     "src/shortcut.ts",
     "src/shortcut.test.ts",
+    "src/store-nsh.ts",
+    "src/store-nsh.test.ts",
     "src/design-contract.ts",
     "src/components/ReadinessHull.tsx",
     "src/components/PetDock.tsx",

@@ -3,7 +3,6 @@ import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { listAlarms, recordAlarm } from "./alarm-log.js";
@@ -11,6 +10,7 @@ import { openFactoryNotepad, type FactoryNotepadOwner } from "./factory-notepad.
 import { resolveFactoryRuntimeContext } from "./factory-runtime-context.js";
 import type { EscalationResult } from "./factory-tools.js";
 import { listPendingIntents, markIntentCommitted, recordIntent } from "./intent-log.js";
+import { openStore } from "./store-runtime.js";
 
 const CHILD_PATH = fileURLToPath(new URL("../../test/fixtures/factory-tools.concurrency-child.ts", import.meta.url));
 const MIGRATION_CHILD_PATH = fileURLToPath(new URL("../../test/fixtures/intent-migration-child.ts", import.meta.url));
@@ -27,7 +27,7 @@ function newStateDir(): string {
 function openOwner(stateDir: string): FactoryNotepadOwner {
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const owner = openFactoryNotepad(resolved.value);
+  const owner = openFactoryNotepad(resolved.value, openStore);
   owners.push(owner);
   return owner;
 }
@@ -55,7 +55,7 @@ CREATE TABLE factory_intent_log (
 function seedPreClaimNotepad(stateDir: string): void {
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const legacy = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"));
+  const legacy = openStore(join(resolved.value.factoryDir, "notepad.sqlite"));
   legacy.exec(PRE_CLAIM_SCHEMA);
   legacy
     .prepare(
@@ -282,7 +282,7 @@ describe("same-key escalation across processes", () => {
     expect(code, stderr).toBe(0);
     expect(stdout).toContain("opened");
 
-    const check = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"), {
+    const check = openStore(join(resolved.value.factoryDir, "notepad.sqlite"), {
       readOnly: true,
     });
     try {

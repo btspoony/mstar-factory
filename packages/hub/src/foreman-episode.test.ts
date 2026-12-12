@@ -45,6 +45,7 @@ import {
 } from "./foreman-episode.ts";
 import { createResidentEpisode, EPISODE_BOUNDS, type ResidentEpisode } from "./foreman-resident.ts";
 import type { PromptOutcome, SdkSession } from "./dsh/sdk-runner.ts";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const FACTORY = factoryId("factory-1");
 const NOW = Date.parse("2026-12-05T00:00:00.000Z");
@@ -62,7 +63,7 @@ function newDir(): Promise<string> {
 }
 
 async function open(dir: string): Promise<LeaseDb> {
-  const db = await openLeaseDb(dir);
+  const db = await openLeaseDb(dir, openStore);
   dbs.push(db);
   return db;
 }

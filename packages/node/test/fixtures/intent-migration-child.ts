@@ -6,6 +6,7 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import { openFactoryNotepadDb } from "../../src/workspace/intent-log.ts";
+import { openStore } from "../../src/workspace/store-runtime.ts";
 
 const [factoryDir] = process.argv.slice(2);
 if (factoryDir === undefined) {
@@ -20,7 +21,7 @@ DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string): void {
     injected = true;
     // Between this opener's outer probe and its lock check, another opener finishes the migration.
     // Its backfill is then released, simulating a migrated owner that gave the claim back.
-    const rival = openFactoryNotepadDb(factoryDir);
+    const rival = openFactoryNotepadDb(factoryDir, openStore);
     rival.connection
       .prepare(
         `UPDATE factory_intent_log SET claim_token = NULL, claim_expires_at = NULL
@@ -32,6 +33,6 @@ DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string): void {
   originalExec.call(this, sql);
 };
 
-const db = openFactoryNotepadDb(factoryDir);
+const db = openFactoryNotepadDb(factoryDir, openStore);
 db.close();
 process.stdout.write("opened\n");

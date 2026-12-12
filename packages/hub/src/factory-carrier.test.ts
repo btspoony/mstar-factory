@@ -53,6 +53,7 @@ import {
   type ClosedReason,
   type ReadyReceipt,
 } from "./factory-mcp/readiness.ts";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 let base: string;
 let context: FactoryRuntimeContext;
@@ -63,7 +64,7 @@ beforeEach(() => {
   const resolved = resolveFactoryRuntimeContext({ stateDir: base, factoryId: "factory-1" });
   if (!resolved.ok) throw new Error(resolved.error.message);
   context = resolved.value;
-  owner = openFactoryNotepad(context);
+  owner = openFactoryNotepad(context, openStore);
 });
 
 afterEach(() => {

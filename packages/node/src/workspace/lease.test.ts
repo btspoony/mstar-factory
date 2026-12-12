@@ -1,7 +1,7 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 import { cellId, factoryId, type CellId, type FactoryId } from "../domain/index.js";
@@ -14,6 +14,7 @@ import {
   type LeaseDb,
   type LeaseRecord,
 } from "./lease.js";
+import { openStore } from "./store-runtime.js";
 
 const dirs: string[] = [];
 const openDbs: LeaseDb[] = [];
@@ -25,7 +26,7 @@ async function newStateDir(): Promise<string> {
 }
 
 async function newDb(): Promise<LeaseDb> {
-  const db = await openLeaseDb(await newStateDir());
+  const db = await openLeaseDb(await newStateDir(), openStore);
   openDbs.push(db);
   return db;
 }
@@ -41,6 +42,12 @@ const cell = (n: number): { factoryId: FactoryId; cellId: CellId; pid: number } 
   pid: 4000 + n,
 });
 
+/** The eval'd worker source: a raw second connection, because the holder runs outside vitest. */
+const RIVAL_WORKER = readFileSync(
+  new URL("../../test/fixtures/lease-rival-worker.js", import.meta.url),
+  "utf8",
+);
+
 /**
  * Second connection holding the write lock. `acquireLease` is synchronous, so the holder must
  * release itself from its own thread; the parent decides when by starting the countdown.
@@ -51,18 +58,10 @@ async function holdWriteLock(
 ): Promise<{ startCountdown: () => void; released: Promise<void>; stop: () => Promise<void> }> {
   const { promise: locked, resolve: onLocked } = deferred<void>();
   const { promise: released, resolve: onReleased } = deferred<void>();
-  const worker = new Worker(
-    `const { parentPort, workerData } = require("node:worker_threads");
-     const { DatabaseSync } = require("node:sqlite");
-     const db = new DatabaseSync(workerData.path);
-     db.exec("BEGIN IMMEDIATE");
-     parentPort.postMessage("locked");
-     parentPort.once("message", () => {
-       setTimeout(() => { db.exec("ROLLBACK"); db.close(); parentPort.postMessage("released"); },
-         workerData.holdMs);
-     });`,
-    { eval: true, workerData: { path: pathName, holdMs } },
-  );
+  const worker = new Worker(RIVAL_WORKER, {
+    eval: true,
+    workerData: { path: pathName, holdMs },
+  });
   // `on` not `once`: the helper waits for two messages (locked, then released).
   worker.on("message", (message: string) => {
     if (message === "locked") onLocked();
@@ -95,10 +94,10 @@ const granted = (result: { ok: true; value: LeaseRecord } | { ok: false }): Leas
 describe("openLeaseDb", () => {
   it("creates hub-state.sqlite with the leases and mounts tables", async () => {
     const dir = await newStateDir();
-    const db = await openLeaseDb(dir);
+    const db = await openLeaseDb(dir, openStore);
     openDbs.push(db);
 
-    const raw = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const raw = openStore(join(dir, "hub-state.sqlite"));
     const tables = raw
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all()
@@ -110,7 +109,7 @@ describe("openLeaseDb", () => {
 
   it("upgrades a pre-human Archive file on open and keeps its rows", async () => {
     const dir = await newStateDir();
-    const raw = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const raw = openStore(join(dir, "hub-state.sqlite"));
     raw.exec(`
       CREATE TABLE foreman_archive (
         factory_id TEXT NOT NULL,
@@ -128,7 +127,7 @@ describe("openLeaseDb", () => {
     `);
     raw.close();
 
-    const db = await openLeaseDb(dir);
+    const db = await openLeaseDb(dir, openStore);
     openDbs.push(db);
 
     expect(
@@ -139,7 +138,7 @@ describe("openLeaseDb", () => {
       { sequence: 1, kind: "event", text: "entry 1" },
       { sequence: 2, kind: "reply", text: "entry 2" },
     ]);
-    // `node:sqlite` returns untyped rows; the shape is fixed by this query.
+    // The store returns untyped rows; the shape is fixed by this query.
     const table = db.connection
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'foreman_archive'")
       .get() as unknown as { readonly sql: string };
@@ -256,10 +255,10 @@ describe("acquireLease validation", () => {
 describe("acquireLease contention", () => {
   it("returns LEASE_REFUSED instead of throwing when another connection holds the write lock", async () => {
     const dir = await newStateDir();
-    const db = await openLeaseDb(dir);
+    const db = await openLeaseDb(dir, openStore);
     openDbs.push(db);
 
-    const rival = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const rival = openStore(join(dir, "hub-state.sqlite"));
     rival.exec("BEGIN IMMEDIATE");
     db.connection.exec("PRAGMA busy_timeout = 10");
     try {
@@ -277,7 +276,7 @@ describe("acquireLease contention", () => {
 
   it("never grants a lease whose deadline already passed while waiting for the lock", async () => {
     const dir = await newStateDir();
-    const db = await openLeaseDb(dir);
+    const db = await openLeaseDb(dir, openStore);
     openDbs.push(db);
     const lock = await holdWriteLock(join(dir, "hub-state.sqlite"), 250);
 
@@ -315,19 +314,23 @@ describe("acquireLease contention", () => {
 describe("acquireLease return contract", () => {
   it("never returns success for a lease that expired during insert/commit", async () => {
     const db = await newDb();
-    // A test-owned slow function inside the trigger stalls the write after the pre-commit
-    // check, so the 5 ms deadline passes before COMMIT returns.
-    // One declared parameter: node:sqlite infers the SQL arity from the function length.
-    db.connection.function("stall", (value) => {
-      const until = Date.now() + 40;
-      while (Date.now() < until) {
-        // busy-wait: the transaction is the only writer, so this cannot deadlock
-      }
-      return value;
-    });
-    db.connection.exec(
-      "CREATE TRIGGER stall_insert BEFORE INSERT ON leases BEGIN SELECT stall(NEW.pid); END",
-    );
+    // A test-owned slow insert stalls the write after the pre-commit check, so the 5 ms deadline
+    // passes before COMMIT returns.
+    const prepare = db.connection.prepare.bind(db.connection);
+    db.connection.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      if (!sql.startsWith("INSERT INTO leases")) return statement;
+      return {
+        ...statement,
+        run: (...params: Parameters<typeof statement.run>) => {
+          const until = Date.now() + 40;
+          while (Date.now() < until) {
+            // busy-wait: the transaction is the only writer, so this cannot deadlock
+          }
+          return statement.run(...params);
+        },
+      };
+    };
 
     // The 40 ms stall is spent many times over by a 5 ms TTL, so this must be refused:
     // returning ok here would hand back a lease that was already dead at the return.
