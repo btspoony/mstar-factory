@@ -9,6 +9,9 @@
     },
     "mstar-store": {
       "path": "ext/mstar-store"
+    },
+    "runtime-probe": {
+      "path": "ext/runtime-probe"
     }
   },
   "updater": {

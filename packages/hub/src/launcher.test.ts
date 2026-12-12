@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { APP_RELEASE_LOCK } from "./release-lock.js";
 
 /** The shipped entry script, as it is installed. */
 const LAUNCHER = readFileSync(fileURLToPath(new URL("../bin/hub", import.meta.url)), "utf8");
@@ -304,7 +305,8 @@ function buildFixture(target: string, lockNode: string, compact = false): Fixtur
   }
   writeFileSync(join(pkg, "src", "node-runtime-release.txt"), `version 24.23.0\n${target} ${archive}\n${target}.node ${digest}\n`);
   const lockText = JSON.stringify(
-    { appVersion: "0.1.0", node: lockNode, dsh: "0.2.3-alpha.3" },
+    // The fixture copies the shipped snapshots, so its lock must name the shipped dsh.
+    { appVersion: "0.1.0", node: lockNode, dsh: APP_RELEASE_LOCK.dsh },
     null,
     compact ? undefined : 2,
   );

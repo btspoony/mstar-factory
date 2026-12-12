@@ -31,17 +31,21 @@ function envelopeOf(settlement: HostProofSettlement<unknown>): HostProofEnvelope
 }
 
 test("publishes a verified envelope with the attempt and cycle it belongs to", async () => {
+  const seen: unknown[] = [];
   const runner = createHostProofRunner(
-    () =>
-      Promise.resolve({
+    (request) => {
+      seen.push(request);
+      return Promise.resolve({
         outcome: "verified",
         code: null,
         summary: "node 24.1.0",
         payload: { version: "24.1.0" },
-      }),
+      });
+    },
     { cycleId: "cycle-1", schedule: manualSchedule().schedule },
   );
   const envelope = envelopeOf(await runner.run({ check: "node" }));
+  expect(seen).toEqual([{ check: "node", cycleId: "cycle-1", attemptId: 1 }]);
   expect(envelope.outcome).toBe("verified");
   expect(envelope.code).toBeNull();
   expect(envelope.attemptId).toBe(1);

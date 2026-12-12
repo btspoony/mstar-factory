@@ -5,10 +5,13 @@ command.
 
 ## Release lock and Hub control metadata
 
-`src/release-lock.json` is the single app-level version lock:
+`src/release-lock.json` is the single app-level version lock: the app version, the owned Node build
+and the `dsh` release, each an exact version. It is the only handwritten copy of any of them; the
+guard, the desktop probe and the generated plugin manifest read it. The document's shape, not a
+version, is what this page can show:
 
 ```json
-{ "appVersion": "0.1.0", "node": "24.23.0", "dsh": "0.2.3-alpha.3" }
+{ "appVersion": "<app>", "node": "<owned node build>", "dsh": "<locked dsh release>" }
 ```
 
 - `src/release-lock.ts` parses it once and exports the frozen `APP_RELEASE_LOCK`. A missing,
@@ -261,8 +264,8 @@ every external command through the one `tool` wrapper and both interpreter hando
 
 ## `hub dsh assert`
 
-Proves that one explicit dsh executable matches the factory's pinned composition
-(`0.2.3-alpha.3` from `src/release-lock.json`, read as `DSH_PIN.version` in `src/dsh/pin.ts`) for
+Proves that one explicit dsh executable matches the factory's pinned composition (the `dsh` version
+in `src/release-lock.json`, read as `DSH_PIN.version` in `src/dsh/pin.ts`) for
 the `headless`, `sdk` and `console` profiles. For each
 requested profile the guard runs `--dump-config` once, normalizes the tree, compares it against
 `src/dsh/snapshots/` and applies the boundary rules in `src/dsh/contract.ts`. The two foreman
@@ -290,9 +293,10 @@ hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <i
 | `--profile <id>` | no | One of `headless`, `sdk`, `console`. Omitted runs all three. |
 | `--json` | no | Print the `GuardReport` as one JSON object instead of the human table. |
 
-Only the complete exact version output is accepted: `0.2.3-alpha.3` passes, while
-`0.2.3-alpha.3-evil`, `dsh 0.2.3-alpha.3` and `v0.2.3-alpha.3` fail as a `version` violation. No
-flag takes a token, and the Hub's token is not passed to the child through its environment.
+Only the complete exact version output is accepted: the lock's `dsh` string alone passes, while
+`<dsh>-evil`, `dsh <dsh>` and `v<dsh>` — with `<dsh>` that same string — fail as a `version`
+violation. No flag takes a token, and the Hub's token is not passed to the child through its
+environment.
 
 Every string that leaves the guard — the `GuardReport` and both output modes — is shape-redacted:
 `sk-` keys, `Bearer` tokens, a 43-character base64url run that is not a hex digest (the Hub token
