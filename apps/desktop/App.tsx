@@ -1,8 +1,13 @@
 import { effect, mount } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
+import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
+import { createDshBrainAdapter } from "./src/dsh-brain";
+import { createHostProofTransport, nativeRuntimeProbeBridge } from "./src/host-proof-adapter";
+import { createHostProofRunner } from "./src/host-proof";
 import { createLoginControl } from "./src/login";
+import { createOnboardingFlow, createP53OnboardingControllers } from "./src/onboarding-flow";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import { holdHubStore } from "./src/store-nsh";
 import { appUpdater } from "./src/updater";
@@ -15,6 +20,19 @@ const PET_SHORTCUT = "mod+alt+p";
 
 const login = createLoginControl(Application);
 const petShortcut = createShortcutRegistration();
+const brain = createDshBrainAdapter((request) => nativeRuntimeProbeBridge().accountCheck(request.attempt, request.runtimeId));
+const onboardingFlow = createOnboardingFlow({
+  ...createP53OnboardingControllers((cycleId) =>
+    createHostProofRunner(createHostProofTransport({ brain, bridge: nativeRuntimeProbeBridge() }), {
+      cycleId,
+      deadlineMs: 35_000,
+    }),
+  ),
+  reference: () => {
+    const lock = appUpdater().state().lock;
+    return { node: lock?.node ?? "未知", dsh: lock?.dsh ?? "未知" };
+  },
+});
 
 let consoleWindow: WindowRef | null = null;
 let petWindow: WindowRef | null = null;
@@ -23,6 +41,7 @@ let petWindow: WindowRef | null = null;
  * reopen both go through here. */
 function openConsole() {
   void login.refresh();
+  onboardingFlow.reopenSnapshot();
   consoleWindow?.show();
   consoleWindow?.focus();
 }
@@ -88,6 +107,7 @@ mount(() => (
         onToggleLogin={login.toggle}
         onHide={() => consoleWindow?.hide()}
         onQuit={() => Application.quit()}
+        onboarding={<OnboardingView flow={onboardingFlow} />}
       />
     </Window>
     <Window

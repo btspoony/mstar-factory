@@ -1,4 +1,5 @@
-import { Scroll, Text, View, type Accessor } from "nsh";
+import { Scroll, Text, View, reduceMotion, signal, type Accessor, type JSX } from "nsh";
+import { Button, Collapsible } from "nsh/base";
 import type { LoginState } from "../login";
 import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
@@ -26,7 +27,7 @@ const LOGIN_TEXT: Record<LoginState, string> = {
 
 const SLICE_STATE: Record<RuntimeSlice["state"], string> = {
   "not-migrated": "未迁移 / Not migrated",
-  "host-pending": "待宿主接入 / Host pending",
+  "external-first": "外部优先接入 / External-first check",
 };
 
 /** What the update line says, per state; every refusal names its code. */
@@ -144,6 +145,8 @@ export interface ReadinessHullProps {
   readonly onToggleLogin: () => void;
   readonly onHide: () => void;
   readonly onQuit: () => void;
+  /** The external-first onboarding surface; shell status and updates stay one tap away. */
+  readonly onboarding?: JSX.Element;
 }
 
 /** The whole console: host readiness, the real shortcut state and the runtime
@@ -151,95 +154,115 @@ export interface ReadinessHullProps {
  * Hub connectivity and no service behind a slice. */
 export function ReadinessHull(props: ReadinessHullProps) {
   const readiness = hostReadiness();
+  const shellOpen = signal(props.onboarding === undefined);
   return (
     <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
-      <Scroll class="flex-1" contentClass="gap-3 p-6">
-        <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
-      <View class="flex-row items-center gap-2">
-        <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
-          <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
-            {HOST_TEXT[readiness.host].badge}
-          </Text>
-        </View>
-        <Text class="text-(length:--text-copy) text-ink-dim">{HOST_TEXT[readiness.host].detail}</Text>
-      </View>
-      <Text class="text-(length:--text-label) text-ink-faint">{`快捷键 ${props.shortcut}`}</Text>
-      <View class="rounded-(--radius-md) border border-edge bg-surface-raised p-3">
-        <Text
-          testID="shortcut"
-          class={`text-(length:--text-copy) ${shortcutState() === "unavailable" ? "text-danger" : "text-ink-dim"}`}
-        >
-          {SHORTCUT_TEXT[shortcutState()]}
-        </Text>
-        <View
-          testID="login"
-          role="button"
-          accessibilityLabel="开机启动"
-          disabled={props.login() !== "on" && props.login() !== "off"}
-          onPress={props.onToggleLogin}
-          class="mt-2 self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
-        >
-          <Text testID="login-state" class="text-(length:--text-copy) text-ink">
-            {LOGIN_TEXT[props.login()]}
-          </Text>
-        </View>
-      </View>
-      <View class="rounded-(--radius-lg) border border-warn bg-bubble p-3">
-        <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
-          宿主接入未完成 (Host integration incomplete)
-        </Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失;更新已接入):</Text>
-      </View>
-      <View class="gap-1">
-        {readiness.slices.map((slice) => (
-          <Text class="text-(length:--text-copy) text-ink-dim">
-            {`${slice.id} ${slice.issue} ${SLICE_STATE[slice.state]}${
-              slice.state === "host-pending" ? `:${slice.detail}` : ""
-            }`}
-          </Text>
-        ))}
-      </View>
-      <View class="rounded-(--radius-lg) border border-edge bg-surface-raised p-3">
-        <Text testID="updates" class="text-(length:--text-label) font-semibold text-ink">
-          更新 (Updates)
-        </Text>
-        <Text testID="update-current" class="text-(length:--text-copy) text-ink-dim">
-          {`当前 / Current: ${props.updater.updater().lock?.appVersion ?? "未知 / Unknown"}`}
-        </Text>
-        <Text testID="update-lock" class="text-(length:--text-copy) text-ink-dim">
-          {`锁定 / Lock: Node ${props.updater.updater().lock?.node ?? "?"}, dsh ${props.updater.updater().lock?.dsh ?? "?"}`}
-        </Text>
-        <Text
-          testID="update-state"
-          class={`text-(length:--text-copy) ${props.updater.updater().status === "error" ? "text-danger" : "text-ink-dim"}`}
-        >
-          {updateText(props.updater.updater())}
-        </Text>
-        {(() => {
-          const rollback = props.updater.updater().rollback;
-          return rollback ? (
-            <Text testID="rollback-state" class="text-(length:--text-copy) text-warn">
-              {rollbackText(rollback)}
-            </Text>
-          ) : null;
-        })()}
-        <View class="mt-2 flex-row gap-3">
-          {(() => {
-            const action = updateAction(props.updater.updater());
-            return action ? (
-              <View
-                testID="update-action"
-                role="button"
-                accessibilityLabel={action.hint}
-                onPress={() => action.run(props.updater)}
-                class="self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
-              >
-                <Text class="text-(length:--text-copy) text-ink">{action.label}</Text>
+      <Scroll class="flex-1" contentClass="gap-3 p-5">
+        {props.onboarding ?? <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>}
+        <Collapsible
+          open={shellOpen()}
+          reveal={!reduceMotion()}
+          class="gap-3"
+          content={
+            <>
+              <View class="flex-row items-center gap-2">
+                <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
+                  <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
+                    {HOST_TEXT[readiness.host].badge}
+                  </Text>
+                </View>
+                <Text class="text-(length:--text-copy) text-ink-dim">{HOST_TEXT[readiness.host].detail}</Text>
               </View>
-            ) : null;
-          })()}
-        </View>
-      </View>
+              <Text class="text-(length:--text-label) text-ink-faint">{`快捷键 ${props.shortcut}`}</Text>
+              <View class="rounded-(--radius-md) border border-edge bg-surface-raised p-3">
+                <Text
+                  testID="shortcut"
+                  class={`text-(length:--text-copy) ${shortcutState() === "unavailable" ? "text-danger" : "text-ink-dim"}`}
+                >
+                  {SHORTCUT_TEXT[shortcutState()]}
+                </Text>
+                <View
+                  testID="login"
+                  role="button"
+                  accessibilityLabel="开机启动"
+                  disabled={props.login() !== "on" && props.login() !== "off"}
+                  onPress={props.onToggleLogin}
+                  class="mt-2 self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <Text testID="login-state" class="text-(length:--text-copy) text-ink">
+                    {LOGIN_TEXT[props.login()]}
+                  </Text>
+                </View>
+              </View>
+              <View class="rounded-(--radius-lg) border border-warn bg-bubble p-3">
+                <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
+                  宿主接入未完成 (Host integration incomplete)
+                </Text>
+                <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失;更新已接入):</Text>
+              </View>
+              <View class="gap-1">
+                {readiness.slices.map((slice) => (
+                  <Text class="text-(length:--text-copy) text-ink-dim">
+                    {`${slice.id} ${slice.issue} ${SLICE_STATE[slice.state]}${
+                      slice.state === "external-first" ? `:${slice.detail}` : ""
+                    }`}
+                  </Text>
+                ))}
+              </View>
+              <View class="rounded-(--radius-lg) border border-edge bg-surface-raised p-3">
+                <Text testID="updates" class="text-(length:--text-label) font-semibold text-ink">
+                  更新 (Updates)
+                </Text>
+                <Text testID="update-current" class="text-(length:--text-copy) text-ink-dim">
+                  {`当前 / Current: ${props.updater.updater().lock?.appVersion ?? "未知 / Unknown"}`}
+                </Text>
+                <Text testID="update-lock" class="text-(length:--text-copy) text-ink-dim">
+                  {`锁定 / Lock: Node ${props.updater.updater().lock?.node ?? "?"}, dsh ${props.updater.updater().lock?.dsh ?? "?"}`}
+                </Text>
+                <Text
+                  testID="update-state"
+                  class={`text-(length:--text-copy) ${props.updater.updater().status === "error" ? "text-danger" : "text-ink-dim"}`}
+                >
+                  {updateText(props.updater.updater())}
+                </Text>
+                {(() => {
+                  const rollback = props.updater.updater().rollback;
+                  return rollback ? (
+                    <Text testID="rollback-state" class="text-(length:--text-copy) text-warn">
+                      {rollbackText(rollback)}
+                    </Text>
+                  ) : null;
+                })()}
+                <View class="mt-2 flex-row gap-3">
+                  {(() => {
+                    const action = updateAction(props.updater.updater());
+                    return action ? (
+                      <View
+                        testID="update-action"
+                        role="button"
+                        accessibilityLabel={action.hint}
+                        onPress={() => action.run(props.updater)}
+                        class="self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
+                      >
+                        <Text class="text-(length:--text-copy) text-ink">{action.label}</Text>
+                      </View>
+                    ) : null;
+                  })()}
+                </View>
+              </View>
+            </>
+          }
+        >
+          <Button
+            testID="shell-details"
+            accessibilityLabel="控制台与更新"
+            expanded={shellOpen()}
+            onPress={() => shellOpen.set(!shellOpen())}
+            class="min-h-9 self-start rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Text class="text-(length:--text-label) text-ink-dim">{`${shellOpen() ? "▾" : "▸"} 控制台与更新`}</Text>
+          </Button>
+        </Collapsible>
       </Scroll>
       {/* Hide and quit stay put: the console is accessory-sized and the
           content above scrolls. */}

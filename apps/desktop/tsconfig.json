@@ -24,6 +24,8 @@
     "src/host-proof-adapter.ts",
     "src/host-proof-adapter.test.ts",
     "src/components/ReadinessHull.tsx",
+    "src/components/FactoryScene.tsx",
+    "src/components/OnboardingView.tsx",
     "src/components/PetDock.tsx",
     "src/components/PetDock.test.tsx",
     "probes/**/*.tsx",
