@@ -27,7 +27,7 @@ export function apply(ctx) {
   const attempt = process.env["MSTAR_BRAIN_ATTEMPT"];
   const runtimeId = process.env["MSTAR_BRAIN_RUNTIME"];
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(attempt ?? "") || !/^[0-9a-f]{32}$/.test(runtimeId ?? "")) {
-    finish(ctx, { status: "unverified", code: "ACCOUNT_ROUTE_MALFORMED" });
+    finish(ctx, { status: "unverified", code: "ACCOUNT_ROUTE_MALFORMED" }, 0);
     return;
   }
   // The one account query of this process: no getState, no watch, no prefetch, no retry.
@@ -41,7 +41,7 @@ export function apply(ctx) {
   );
 }
 
-function finish(ctx, outcome) {
+function finish(ctx, outcome, getProfileCalls = 1) {
   if (answered) return;
   answered = true;
   const report = {
@@ -51,7 +51,7 @@ function finish(ctx, outcome) {
     plugin: PLUGIN,
     pluginVersion: VERSION,
     processes: 1,
-    getProfileCalls: 1,
+    getProfileCalls,
     prefetched: false,
     status: outcome.status,
     code: outcome.code,

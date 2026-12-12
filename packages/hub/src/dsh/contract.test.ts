@@ -232,6 +232,11 @@ describe("headless contract", () => {
     expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["agent-preset-registry-off:agent-preset-registry"]);
   });
 
+  it("fails an absent agent-preset-registry on the roster-less sdk profile", () => {
+    const tree = SDK_TREE.filter((row) => row.id !== "agent-preset-registry");
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["agent-preset-registry-off:agent-preset-registry"]);
+  });
+
   it("fails a missing credential row naming the row", () => {
     const tree = HEADLESS_TREE.filter((row) => row.id !== "credentials");
     expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["credential-rows-enabled:credentials"]);

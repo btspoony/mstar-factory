@@ -1428,7 +1428,7 @@ const PLUGIN_VERSION: &str = "0.1.0";
 /// SHA-256 of the shipped `index.js`; the installed plugin must be those bytes, not only that
 /// manifest. A user-installed package may replace it, and that answer is not this plugin's.
 const PLUGIN_INDEX_SHA256: &str =
-    "55d63bded2afc8cdaa48d3b105e1df2761cd981f5c6ada85280a5401abae989b";
+    "f3aea1be224272906e4e613af9c9066f6429f1b47b0c82739fa00f245debd0c9";
 /// The exact effective four-row tree `--dump-config` must print, in order.
 const ROWS: [(&str, &str); 4] = [
     ("credentials", "@deepseek-ai/dsh-credentials-local"),

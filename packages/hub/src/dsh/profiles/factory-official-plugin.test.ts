@@ -111,7 +111,9 @@ describe("the official Factory DSH brain-check plug-in", () => {
     const made = await run(async () => ({ status: "ready", value: {} }));
     expect(made.calls).toEqual([]);
     expect(made.exits).toEqual([1]);
-    expect(JSON.parse(made.reports[0]!.slice("__MSTAR_BRAIN__ ".length)).code).toBe("ACCOUNT_ROUTE_MALFORMED");
+    const report = JSON.parse(made.reports[0]!.slice("__MSTAR_BRAIN__ ".length));
+    expect(report.code).toBe("ACCOUNT_ROUTE_MALFORMED");
+    expect(report.getProfileCalls).toBe(0);
   });
 
   it("accepts one call even when apply runs twice", async () => {

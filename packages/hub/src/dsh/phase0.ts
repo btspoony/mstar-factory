@@ -1148,8 +1148,11 @@ async function main(): Promise<void> {
 
   // --- Test 4: SDK closure, classification and the same shared boundary --------------------------
   checkSharedBoundary(4, "sdk", sdk);
-  // The sdk profile ships no preset roster: an enabled registry has no default and refuses every session.
-  if (rowsOf(sdk.tree).find((row) => row.id === PRESET_REGISTRY[0])?.disabled !== true) fail(4, "sdk-preset-registry-enabled");
+  // The sdk profile ships no preset roster: the registry row is present-but-disabled. A missing
+  // row is a baseline absence, not an enabled registry.
+  const sdkRegistry = rowsOf(sdk.tree).find((row) => row.id === PRESET_REGISTRY[0]);
+  if (sdkRegistry === undefined) fail(4, `sdk-preset-registry-absent:${PRESET_REGISTRY[0]}`);
+  else if (!sdkRegistry.disabled) fail(4, "sdk-preset-registry-enabled");
   const headlessIds = new Set(rowsOf(headless.tree).map((row) => row.id));
   const sdkOnly = rowsOf(sdk.tree).filter((row) => !headlessIds.has(row.id));
   const closureById = new Map(SDK_CLOSURE.map((rule) => [rule.id, rule]));
