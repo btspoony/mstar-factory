@@ -26,7 +26,7 @@ function verifiedAnswer(version: string) {
     outcome: "verified",
     code: null,
     summary: `node ${version}`,
-    payload: { version, runtimeId: RUNTIME_ID },
+    payload: { nodeVersion: version, runtimeId: RUNTIME_ID },
   };
 }
 

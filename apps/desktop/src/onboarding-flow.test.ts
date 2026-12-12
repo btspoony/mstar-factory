@@ -145,7 +145,6 @@ function harness() {
         status: "verified",
         attemptId: 2,
         verifiedTarget: DSH_PASS.verifiedTarget,
-        verifiedDsh: DSH_PASS,
       });
     },
   };
@@ -220,7 +219,7 @@ test("all 13 r3 scenes derive from current controller snapshots with at most one
   record(); // mismatch
 
   h.setNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, attemptId: 4 }));
-  h.setDsh(dshSnap({ status: "verified", verifiedTarget: DSH_PASS.verifiedTarget, verifiedDsh: DSH_PASS, attemptId: 5 }));
+  h.setDsh(dshSnap({ status: "verified", verifiedTarget: DSH_PASS.verifiedTarget, attemptId: 5 }));
   record(); // login
   h.flow.state().primaryAction!.run();
   record(); // account

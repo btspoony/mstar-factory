@@ -3,13 +3,7 @@
  * and P56 (account) controllers. Pure orchestration: no timers, no simulated
  * progress, no browser/terminal openers and no credential reads.
  */
-import {
-  redactHostText,
-  type HostProofEnvelope,
-  type HostProofReasonCode,
-  type HostProofRunner,
-  type HostProofSettlement,
-} from "./host-proof";
+import { redactHostText, type HostProofReasonCode } from "./host-proof";
 
 export type OnboardingSceneId =
   | "start"
@@ -111,11 +105,11 @@ export interface VerifiedDshPass {
 /** P55's controller snapshot contract (`dsh-check-controller.ts`). */
 export interface DshControllerSnapshot {
   readonly status: EnvironmentCheckStatus;
-  readonly cycleId: string;
-  readonly attemptId: number;
+  readonly cycleId: string | null;
+  readonly attemptId: number | null;
   readonly verifiedTarget?: VerifiedDshTarget;
-  readonly verifiedDsh?: VerifiedDshPass;
-  readonly code?: HostProofReasonCode | null;
+  /** `NODE_PREREQUISITE_MISSING` is the DSH stage's own refusal, never a host result. */
+  readonly code?: string | null;
   readonly previouslyVerified: boolean;
   readonly summary?: string | null;
 }
@@ -315,6 +309,15 @@ function disclosureFor(
   };
 }
 
+/** The current DSH pass, or undefined: only a verified snapshot with the cycle's own target counts. */
+function dshPassOf(snapshot: DshControllerSnapshot): VerifiedDshPass | undefined {
+  const target = snapshot.verifiedTarget;
+  if (snapshot.status !== "verified" || target === undefined || snapshot.cycleId === null || snapshot.attemptId === null) {
+    return undefined;
+  }
+  return { cycleId: snapshot.cycleId, attemptId: snapshot.attemptId, verifiedTarget: target };
+}
+
 /** Builds the onboarding flow over the P54–P56 controller contracts. */
 export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   let uiPhase: UiPhase = "idle";
@@ -358,11 +361,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   const runAccountCheck = () => {
     const dshSnap = deps.dsh.state();
     const nodeSnap = deps.node.state();
-    const pass =
-      dshSnap.verifiedDsh ??
-      (dshSnap.status === "verified" && dshSnap.verifiedTarget
-        ? { cycleId: dshSnap.cycleId, attemptId: dshSnap.attemptId, verifiedTarget: dshSnap.verifiedTarget }
-        : undefined);
+    const pass = dshPassOf(dshSnap);
     if (
       !pass ||
       nodeSnap.status !== "verified" ||
@@ -396,7 +395,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     const accountSnap = deps.account.state();
     const envChecking = nodeSnap.status === "checking" || dshSnap.status === "checking";
     const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
-    const dshPass = dshSnap.status === "verified" ? dshSnap.verifiedDsh : undefined;
+    const dshPass = dshPassOf(dshSnap);
     const envVerified =
       nodePass !== undefined &&
       dshPass !== undefined &&
@@ -522,222 +521,6 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
-    },
-  };
-}
-
-/**
- * Bridges P53's reviewed `HostProofRunner` to the P54–P56 controller contracts
- * so the native console runs today; P54–P56 replace these three instances at
- * integration without changing `createOnboardingFlow`.
- */
-export function createP53OnboardingControllers(
-  createRunner: (cycleId: string) => HostProofRunner<unknown>,
-): { node: NodeCheckController; dsh: DshCheckController; account: AccountCheckController } {
-  let cycleSeq = 0;
-  let cycleId = "c0";
-  let runner: HostProofRunner<unknown> | null = null;
-  let nodeSnap: NodeControllerSnapshot = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
-  let dshSnap: DshControllerSnapshot = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
-  let accountSnap: AccountControllerSnapshot = { status: "idle", cycleId, attemptId: 0, completion: null };
-
-  const envelopeOf = <T>(settlement: HostProofSettlement<T>): HostProofEnvelope<T> | null =>
-    settlement.published ? settlement.envelope : null;
-
-  return {
-    node: {
-      state: () => nodeSnap,
-      reopenSnapshot: () => nodeSnap,
-      async check() {
-        cycleSeq += 1;
-        cycleId = `c${Date.now().toString(36)}${cycleSeq}`;
-        const current = createRunner(cycleId);
-        runner = current;
-        const previouslyVerified = nodeSnap.status === "verified" || nodeSnap.previouslyVerified;
-        nodeSnap = { status: "checking", cycleId, attemptId: 0, previouslyVerified };
-        // A new environment cycle invalidates all downstream DSH and account passes.
-        dshSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
-        accountSnap = { status: "idle", cycleId, attemptId: 0, completion: null };
-        const envelope = envelopeOf(await current.run({ check: "node" }));
-        if (envelope === null || runner !== current) return nodeSnap;
-        if (envelope.outcome === "verified") {
-          const payload = envelope.payload as { runtimeId?: unknown } | undefined;
-          if (typeof payload?.runtimeId !== "string" || !/^[0-9a-f]{32}$/.test(payload.runtimeId)) {
-            nodeSnap = {
-              status: "unverified",
-              cycleId,
-              attemptId: envelope.attemptId,
-              code: "MALFORMED_RESPONSE",
-              previouslyVerified,
-            };
-            return nodeSnap;
-          }
-          const verifiedNode: VerifiedNodeProof = {
-            cycleId,
-            attemptId: envelope.attemptId,
-            runtimeId: payload.runtimeId,
-            observedVersion: "",
-          };
-          nodeSnap = {
-            status: "verified",
-            cycleId,
-            attemptId: envelope.attemptId,
-            verifiedNode,
-            previouslyVerified: true,
-            summary: envelope.summary,
-          };
-        } else {
-          nodeSnap = {
-            status: envelope.outcome,
-            cycleId,
-            attemptId: envelope.attemptId,
-            code: envelope.code,
-            previouslyVerified,
-            summary: envelope.summary,
-          };
-        }
-        return nodeSnap;
-      },
-      stop() {
-        if (runner && nodeSnap.status === "checking") {
-          const envelope = runner.stop();
-          if (envelope) {
-            nodeSnap = {
-              status: "stopped",
-              cycleId,
-              attemptId: envelope.attemptId,
-              code: envelope.code,
-              previouslyVerified: nodeSnap.previouslyVerified,
-            };
-          }
-        }
-      },
-    },
-    dsh: {
-      state: () => dshSnap,
-      reopenSnapshot: () => dshSnap,
-      async check(nodePass) {
-        const current = runner;
-        if (!current || nodeSnap.status !== "verified" || nodePass.cycleId !== cycleId || nodePass.runtimeId !== nodeSnap.verifiedNode?.runtimeId) {
-          dshSnap = { status: "unverified", cycleId, attemptId: 0, code: "STALE_ATTEMPT", previouslyVerified: dshSnap.previouslyVerified };
-          return dshSnap;
-        }
-        const previouslyVerified = dshSnap.status === "verified" || dshSnap.previouslyVerified;
-        dshSnap = { status: "checking", cycleId, attemptId: 0, previouslyVerified };
-        const envelope = envelopeOf(await current.run({ check: "dsh", runtimeId: nodePass.runtimeId }));
-        if (envelope === null || runner !== current || envelope.cycleId !== cycleId) return dshSnap;
-        if (envelope.outcome === "verified") {
-          const payload = envelope.payload as { version?: unknown } | undefined;
-          const version = typeof payload?.version === "string" ? payload.version : "";
-          const verifiedTarget: VerifiedDshTarget = {
-            runtimeId: nodePass.runtimeId,
-            version,
-            profileId: "factory-brain",
-            dshHome: "dedicated",
-            workspaceDir: "dedicated",
-          };
-          dshSnap = {
-            status: "verified",
-            cycleId,
-            attemptId: envelope.attemptId,
-            verifiedTarget,
-            verifiedDsh: { cycleId, attemptId: envelope.attemptId, verifiedTarget },
-            previouslyVerified: true,
-            summary: envelope.summary,
-          };
-        } else {
-          dshSnap = {
-            status: envelope.outcome,
-            cycleId,
-            attemptId: envelope.attemptId,
-            code: envelope.code,
-            previouslyVerified,
-            summary: envelope.summary,
-          };
-        }
-        return dshSnap;
-      },
-      stop() {
-        if (runner && dshSnap.status === "checking") {
-          const envelope = runner.stop();
-          if (envelope) {
-            dshSnap = {
-              status: "stopped",
-              cycleId,
-              attemptId: envelope.attemptId,
-              code: envelope.code,
-              previouslyVerified: dshSnap.previouslyVerified,
-            };
-          }
-        }
-      },
-    },
-    account: {
-      state: () => accountSnap,
-      reopenSnapshot: () => accountSnap,
-      async check(dshPass) {
-        const current = runner;
-        if (!current || dshSnap.status !== "verified" || dshPass.cycleId !== cycleId) {
-          accountSnap = { status: "unverified", cycleId, attemptId: 0, code: "STALE_ATTEMPT", completion: null };
-          return accountSnap;
-        }
-        accountSnap = { status: "checking", cycleId, attemptId: 0, completion: null };
-        const envelope = envelopeOf(await current.run({ check: "account", runtimeId: dshPass.verifiedTarget.runtimeId }));
-        if (envelope === null || runner !== current || envelope.cycleId !== cycleId) return accountSnap;
-        if (envelope.outcome === "verified") {
-          const payload = envelope.payload as { account?: unknown } | undefined;
-          if (payload?.account === "verified") {
-            accountSnap = {
-              status: "verified",
-              cycleId,
-              attemptId: envelope.attemptId,
-              summary: envelope.summary,
-              completion: { complete: true, cycleId, conversationReady: false, dispatchReady: false },
-            };
-          } else {
-            accountSnap = {
-              status: "unauthenticated",
-              cycleId,
-              attemptId: envelope.attemptId,
-              summary: "Foreman 专用 DSH 环境尚未确认账号授权，请在外部登录后重新检查。",
-              completion: null,
-            };
-          }
-        } else if (envelope.outcome === "incompatible" && envelope.code === "PROFILE_MISMATCH") {
-          accountSnap = {
-            status: "profile-mismatch",
-            cycleId,
-            attemptId: envelope.attemptId,
-            code: envelope.code,
-            summary: envelope.summary,
-            completion: null,
-          };
-        } else {
-          accountSnap = {
-            status: envelope.outcome === "stopped" ? "stopped" : "unverified",
-            cycleId,
-            attemptId: envelope.attemptId,
-            code: envelope.code,
-            summary: envelope.summary,
-            completion: null,
-          };
-        }
-        return accountSnap;
-      },
-      stop() {
-        if (runner && accountSnap.status === "checking") {
-          const envelope = runner.stop();
-          if (envelope) {
-            accountSnap = {
-              status: "stopped",
-              cycleId,
-              attemptId: envelope.attemptId,
-              code: envelope.code,
-              completion: null,
-            };
-          }
-        }
-      },
     },
   };
 }

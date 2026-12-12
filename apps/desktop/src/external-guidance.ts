@@ -3,10 +3,11 @@
  * user may act on themselves, with no opener, callback or command runner, so rendering guidance
  * can never execute anything.
  */
+import releaseLock from "../../../packages/hub/src/release-lock.json";
 import { DESKTOP_NODE_RANGE } from "./node-check";
 
-/** Evidence mirrored from the Hub release lock; desktop keeps no Hub runtime dependency. */
-export const EXTERNAL_REFERENCE = { node: "24.23.0", dsh: "0.2.3-alpha.3" } as const;
+/** The Hub release lock this build carries; desktop keeps no Hub runtime dependency. */
+export const EXTERNAL_REFERENCE = { node: releaseLock.node, dsh: releaseLock.dsh } as const;
 
 export type ExternalGuidanceKind = "missing" | "incompatible" | "unverified";
 

@@ -151,11 +151,19 @@ function objectOf(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function parseReceipt(value: unknown): SupportedAccountReceipt | null {
+function parseReceipt(value: unknown, envelope: HostProofEnvelope<unknown>): SupportedAccountReceipt | null {
   const raw = objectOf(value);
   if (raw === null) return null;
-  // A future adapter may wrap the receipt beside its own summary fields; both shapes are strict.
-  return supportedAccountReceipt(objectOf(raw["receipt"]) ?? raw);
+  const receipt = objectOf(raw["receipt"]) ?? raw;
+  // The host-proof path is the one receipt source: the adapter carries the target identities and
+  // the runner numbers the cycle, attempt and observation the wire does not repeat.
+  return supportedAccountReceipt({
+    source: SUPPORTED_ACCOUNT_SOURCE,
+    cycleId: envelope.cycleId,
+    attemptId: envelope.attemptId,
+    observedAt: envelope.observedAt,
+    ...receipt,
+  });
 }
 
 /** Maps one envelope to one verdict; a mismatch in the receipt's target is not a pass. */
@@ -183,7 +191,7 @@ export function evaluateAccountReceipt(
     case "verified":
       break;
   }
-  const receipt = parseReceipt(envelope.payload);
+  const receipt = parseReceipt(envelope.payload, envelope);
   if (receipt === null) {
     return result(
       "unverified",

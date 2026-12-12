@@ -107,7 +107,6 @@ function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = fal
           cycleId,
           attemptId: 2,
           verifiedTarget,
-          verifiedDsh: { cycleId, attemptId: 2, verifiedTarget },
           previouslyVerified: true,
         };
       }

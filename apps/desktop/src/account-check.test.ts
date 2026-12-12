@@ -158,14 +158,34 @@ test("converts only complete native evidence and never fills an absent identity"
   expect(supportedAccountReceipt({ ...evidence, observedAt: Number.NaN })).toBeNull();
 });
 
-test("fails closed on the adapter's current partial account payload", () => {
+test("verifies the adapter's account payload through the envelope bindings", () => {
   const evaluated = evaluateAccountReceipt(
-    envelopeOf({ payload: { runtimeId: target.runtimeId, account: "verified", target: "0123456789abcdef" } }),
+    envelopeOf({
+      payload: {
+        runtimeId: target.runtimeId,
+        account: "verified",
+        target: "0123456789abcdef",
+        profileId: target.profileId,
+        dshHome: target.dshHome,
+        workspaceDir: target.workspaceDir,
+      },
+    }),
     expected,
   );
-  expect(evaluated.status).toBe("unverified");
-  expect(evaluated.code).toBe("MALFORMED_RESPONSE");
-  expect(evaluated.receipt).toBeNull();
+  expect(evaluated.status).toBe("verified");
+  expect(evaluated.receipt).toEqual(receiptOf());
+});
+
+test("fails closed on an account payload without the proven target identities", () => {
+  for (const payload of [
+    { runtimeId: target.runtimeId, account: "verified", target: "0123456789abcdef" },
+    { runtimeId: target.runtimeId, account: "verified", profileId: target.profileId, dshHome: target.dshHome },
+  ]) {
+    const evaluated = evaluateAccountReceipt(envelopeOf({ payload }), expected);
+    expect(evaluated.status).toBe("unverified");
+    expect(evaluated.code).toBe("MALFORMED_RESPONSE");
+    expect(evaluated.receipt).toBeNull();
+  }
 });
 
 test("accepts a strict receipt wrapped beside adapter fields", () => {

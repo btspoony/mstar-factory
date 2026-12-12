@@ -1,13 +1,17 @@
 import { effect, mount } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
+import { createExternalAccountController, type AccountController } from "./src/account-check-controller";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
 import { createDshBrainAdapter } from "./src/dsh-brain";
+import { createExternalDshController } from "./src/dsh-check-controller";
+import { EXTERNAL_REFERENCE } from "./src/external-guidance";
+import type { HostProofTransport } from "./src/host-proof";
 import { createHostProofTransport, nativeRuntimeProbeBridge } from "./src/host-proof-adapter";
-import { createHostProofRunner } from "./src/host-proof";
 import { createLoginControl } from "./src/login";
-import { createOnboardingFlow, createP53OnboardingControllers } from "./src/onboarding-flow";
+import { createExternalNodeController } from "./src/node-check-controller";
+import { createOnboardingFlow } from "./src/onboarding-flow";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import { holdHubStore } from "./src/store-nsh";
 import { appUpdater } from "./src/updater";
@@ -20,18 +24,36 @@ const PET_SHORTCUT = "mod+alt+p";
 
 const login = createLoginControl(Application);
 const petShortcut = createShortcutRegistration();
-const brain = createDshBrainAdapter((request) => nativeRuntimeProbeBridge().accountCheck(request.attempt, request.runtimeId));
+const bridge = nativeRuntimeProbeBridge();
+const brain = createDshBrainAdapter((request) => bridge.accountCheck(request.attempt, request.runtimeId));
+const transport = createHostProofTransport({ brain, bridge });
+const CHECK_DEADLINE_MS = 35_000;
+
+/** P56's account controller owns one verification cycle; a new environment check starts another. */
+function createAccountStage(host: HostProofTransport): AccountController {
+  let controller = createExternalAccountController({ transport: host, cycleId: "", deadlineMs: CHECK_DEADLINE_MS });
+  return {
+    state: () => controller.state(),
+    reopenSnapshot: () => controller.reopenSnapshot(),
+    check(pass) {
+      if (controller.state().cycleId !== pass.cycleId) {
+        controller = createExternalAccountController({
+          transport: host,
+          cycleId: pass.cycleId,
+          deadlineMs: CHECK_DEADLINE_MS,
+        });
+      }
+      return controller.check(pass);
+    },
+    stop: () => controller.stop(),
+  };
+}
+
 const onboardingFlow = createOnboardingFlow({
-  ...createP53OnboardingControllers((cycleId) =>
-    createHostProofRunner(createHostProofTransport({ brain, bridge: nativeRuntimeProbeBridge() }), {
-      cycleId,
-      deadlineMs: 35_000,
-    }),
-  ),
-  reference: () => {
-    const lock = appUpdater().state().lock;
-    return { node: lock?.node ?? "未知", dsh: lock?.dsh ?? "未知" };
-  },
+  node: createExternalNodeController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
+  dsh: createExternalDshController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
+  account: createAccountStage(transport),
+  reference: () => EXTERNAL_REFERENCE,
 });
 
 let consoleWindow: WindowRef | null = null;

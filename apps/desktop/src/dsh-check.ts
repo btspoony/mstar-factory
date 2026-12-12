@@ -7,40 +7,17 @@
  */
 import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from "./host-proof";
 
-/** The L3 rows a Foreman profile may never enable. Copied from the lock-time Hub
- * contract as evidence; the desktop app never imports the Hub package. */
-export const FOREMAN_DISALLOWED_L3_ROWS: readonly string[] = [
-  "tool-bash",
-  "tool-pwsh",
-  "tool-fs",
-  "tool-fs-search",
-  "tool-workflow",
-  "tool-terminal",
-  "tool-cordis",
-];
-
-/** The row families covered by the same rule (`tool-subagent`, `tool-subagent-x`). */
-export const FOREMAN_DISALLOWED_L3_PREFIXES: readonly string[] = ["tool-subagent"];
-
-/** One row of the effective composition as the probe prints it. */
-export interface ExternalCompositionRow {
-  readonly id: string;
-  readonly disabled?: boolean;
-}
-
-/** The opaque identities and effective composition one native `dsh` answer carries.
- * Every field is optional because the wire is untrusted: an answer that omits any of
- * them is `unverified`, never a verified pass with a null target. The identities are
- * what the probe proved, not paths a caller chose. */
+/** The opaque identities one native `dsh` answer carries: the runtime an earlier node
+ * attempt proved, the locked version, and the dedicated profile's target. Every field is
+ * optional because the wire is untrusted: an answer that omits any of them is
+ * `unverified`, never a verified pass with a null target. The composition itself is the
+ * probe's own refusal, so no row data crosses this seam. */
 export interface ExternalDshPayload {
   readonly runtimeId?: string;
   readonly version?: string;
   readonly profileId?: string;
   readonly dshHome?: string;
   readonly workspaceDir?: string;
-  readonly isDedicatedHome?: boolean;
-  readonly isDedicatedWorkspace?: boolean;
-  readonly effectiveRows?: readonly ExternalCompositionRow[];
 }
 
 /** What the current verification cycle expects: the locked release and the opaque node
@@ -181,34 +158,9 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function readableRows(value: unknown): readonly ExternalCompositionRow[] | null {
-  if (!Array.isArray(value) || value.length === 0) return null;
-  const rows: ExternalCompositionRow[] = [];
-  for (const row of value as readonly unknown[]) {
-    if (row === null || typeof row !== "object") return null;
-    const fields = row as Record<string, unknown>;
-    const id = fields["id"];
-    const disabled = fields["disabled"];
-    if (typeof id !== "string" || id.length === 0) return null;
-    if (disabled !== undefined && typeof disabled !== "boolean") return null;
-    rows.push(disabled === undefined ? { id } : { id, disabled });
-  }
-  return rows;
-}
-
-/** The row rule the lock-time contract states: a disallowed L3 row must be absent or disabled. */
-function violatesForemanComposition(rows: readonly ExternalCompositionRow[]): boolean {
-  return rows.some(
-    (row) =>
-      row.disabled !== true &&
-      (FOREMAN_DISALLOWED_L3_ROWS.includes(row.id) ||
-        FOREMAN_DISALLOWED_L3_PREFIXES.some((prefix) => row.id.startsWith(prefix))),
-  );
-}
-
-/** `~/.dsh` and any path ending in `/.dsh` is the ambient personal home, never the target. */
-function isAmbientHome(home: string): boolean {
-  return /(^|\/)\.dsh\/?$/.test(home);
+/** The probe's opaque target identity: 16 hex characters, never a path or a claim. */
+function opaque(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{16}$/.test(value) ? value : null;
 }
 
 /** One `dsh` answer turned into the environment stage's verdict: only a current-cycle,
@@ -237,8 +189,8 @@ export function evaluateExternalDshProof(
   const payload = envelope.payload;
   const version = text(payload?.version);
   const profileId = text(payload?.profileId);
-  const dshHome = text(payload?.dshHome);
-  const workspaceDir = text(payload?.workspaceDir);
+  const dshHome = opaque(payload?.dshHome);
+  const workspaceDir = opaque(payload?.workspaceDir);
   if (
     payload === undefined ||
     version === null ||
@@ -252,20 +204,8 @@ export function evaluateExternalDshProof(
   if (version !== expected.dshVersion) {
     return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version };
   }
-
-  const rows = readableRows(payload.effectiveRows);
-  if (rows === null) return unverified("the dsh answer carried no readable effective composition");
-  if (violatesForemanComposition(rows)) {
-    return { status: "incompatible", code: "COMPOSITION_MISMATCH", summary, observedVersion: version };
-  }
-
-  if (
-    payload.isDedicatedHome === false ||
-    payload.isDedicatedWorkspace === false ||
-    isAmbientHome(dshHome) ||
-    dshHome === workspaceDir
-  ) {
-    return { status: "incompatible", code: "PROFILE_MISMATCH", summary, observedVersion: version };
+  if (dshHome === workspaceDir) {
+    return unverified("the dsh answer names one target identity as both the dedicated home and workspace");
   }
 
   return {

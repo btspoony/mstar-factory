@@ -29,7 +29,7 @@ function envelope(
 }
 
 function verified(version: string) {
-  return envelope("verified", null, `node ${version}`, { version, runtimeId: RUNTIME_ID });
+  return envelope("verified", null, `node ${version}`, { nodeVersion: version, runtimeId: RUNTIME_ID });
 }
 
 function hasFunction(value: unknown): boolean {
@@ -83,7 +83,7 @@ test("reports the selected incompatible version instead of looking for another o
 
   const fromNative = evaluateExternalNodeProof(
     envelope("incompatible", "VERSION_MISMATCH", "selected node 24.22.2", {
-      version: "24.22.2",
+      nodeVersion: "24.22.2",
       runtimeId: RUNTIME_ID,
     }),
     "24.23.0",
@@ -118,11 +118,11 @@ test("never downgrades an unreadable payload to missing", () => {
     null,
     "24.23.0",
     {},
-    { version: "24.23.0" },
+    { nodeVersion: "24.23.0" },
     { runtimeId: RUNTIME_ID },
-    { version: "24.23.0", runtimeId: "" },
-    { version: "24.23.0", runtimeId: "/Users/owner/.nvm/node" },
-    { version: 24.23, runtimeId: RUNTIME_ID },
+    { nodeVersion: "24.23.0", runtimeId: "" },
+    { nodeVersion: "24.23.0", runtimeId: "/Users/owner/.nvm/node" },
+    { nodeVersion: 24.23, runtimeId: RUNTIME_ID },
   ]) {
     const result = evaluateExternalNodeProof(envelope("verified", null, "node", payload), "24.23.0");
     expect(result.status).toBe("unverified");
@@ -134,7 +134,7 @@ test("never downgrades an unreadable payload to missing", () => {
 
 test("treats a non-version payload as an unreadable answer", () => {
   const result = evaluateExternalNodeProof(
-    envelope("verified", null, "node", { version: "node-24", runtimeId: RUNTIME_ID }),
+    envelope("verified", null, "node", { nodeVersion: "node-24", runtimeId: RUNTIME_ID }),
     "24.23.0",
   );
   expect(result.status).toBe("unverified");
