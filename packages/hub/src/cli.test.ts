@@ -13,6 +13,7 @@ import { startServer, type ServerHandle } from "./server.js";
 import type { ServeOptions } from "./serve.js";
 import { createStore } from "./store.js";
 import { generateToken, publishToken, readToken, tokenMatches } from "./token.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -53,7 +54,7 @@ async function newFile(name: string, content: string): Promise<string> {
 async function startHub(): Promise<{ readonly port: number; readonly stateDir: string }> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-state-"));
   stateDirs.push(stateDir);
-  const db = await openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir, openStore);
   dbs.push(db);
   const token = generateToken();
   publishToken(stateDir, token);

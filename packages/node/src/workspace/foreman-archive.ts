@@ -64,7 +64,7 @@ export interface ArchiveEntry {
   readonly text: string;
 }
 
-/** `node:sqlite` returns untyped rows; these shapes are fixed by this module's own SQL. */
+/** The store returns untyped rows; these shapes are fixed by this module's own SQL. */
 interface ArchiveRow {
   readonly factory_id: string;
   readonly sequence: number;

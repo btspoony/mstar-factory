@@ -18,9 +18,11 @@ import {
   type FactoryRuntimeContext,
 } from "./factory-runtime-context.js";
 import { openFactoryNotepad, type FactoryNotepadOwner } from "./factory-notepad.js";
+import { openStore } from "./store-runtime.js";
 
 const OWNER_URL = new URL("./factory-notepad.ts", import.meta.url).href;
 const INTENT_URL = new URL("./intent-log.ts", import.meta.url).href;
+const STORE_URL = new URL("./store-runtime.ts", import.meta.url).href;
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];
@@ -40,7 +42,7 @@ function contextFor(stateDir: string, factoryId = "factory-1"): FactoryRuntimeCo
 
 /** Opens through the process registry and tracks the owner for cleanup. */
 function open(context: FactoryRuntimeContext): FactoryNotepadOwner {
-  const owner = openFactoryNotepad(context);
+  const owner = openFactoryNotepad(context, openStore);
   owners.push(owner);
   return owner;
 }
@@ -156,7 +158,7 @@ describe("openFactoryNotepad", () => {
 
     symlinkSync(join(beta.factoryDir, "notepad.sqlite"), join(alpha.factoryDir, "notepad.sqlite"));
 
-    expect(() => openFactoryNotepad(alpha)).toThrow(/FACTORY_NOTEPAD_UNSAFE/);
+    expect(() => openFactoryNotepad(alpha, openStore)).toThrow(/FACTORY_NOTEPAD_UNSAFE/);
 
     // The redirect target keeps only its own record: nothing was opened through alpha.
     const reopened = open(beta);
@@ -167,7 +169,7 @@ describe("openFactoryNotepad", () => {
     const context = contextFor(newDir("mstar-notepad-"));
     mkdirSync(join(context.factoryDir, "notepad.sqlite"));
 
-    expect(() => openFactoryNotepad(context)).toThrow(/FACTORY_NOTEPAD_UNSAFE/);
+    expect(() => openFactoryNotepad(context, openStore)).toThrow(/FACTORY_NOTEPAD_UNSAFE/);
   });
 
   it("refuses a closed owner and reopens the same file as a new owner", () => {
@@ -210,10 +212,11 @@ describe("two-process notepad contention", () => {
       const barrier = join(newDir("mstar-notepad-barrier-"), "go");
       const script = await writeScript(`
 import { existsSync } from "node:fs";
+import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
 import { recordIntent } from ${JSON.stringify(INTENT_URL)};
 const [factoryDir, key, barrierPath] = process.argv.slice(2);
-const owner = openFactoryNotepad({ factoryId: "factory-1", factoryDir });
+const owner = openFactoryNotepad({ factoryId: "factory-1", factoryDir }, openStore);
 process.stdout.write("ready\\n");
 while (!existsSync(barrierPath)) await new Promise((resolve) => setTimeout(resolve, 5));
 const result = recordIntent(owner.db, { cellId: null, intentType: "tool_call", resourceRef: "tool:fixture", idempotencyKey: key });
@@ -245,10 +248,11 @@ owner.close();
       const context = contextFor(newDir("mstar-notepad-"));
       open(context).close();
       const script = await writeScript(`
+import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
 import { recordIntent } from ${JSON.stringify(INTENT_URL)};
 const [factoryDir, key] = process.argv.slice(2);
-const owner = openFactoryNotepad({ factoryId: "factory-1", factoryDir });
+const owner = openFactoryNotepad({ factoryId: "factory-1", factoryDir }, openStore);
 const result = recordIntent(owner.db, { cellId: null, intentType: "tool_call", resourceRef: "tool:fixture", idempotencyKey: key });
 if (!result.ok) process.exit(2);
 process.kill(process.pid, "SIGKILL");
@@ -271,9 +275,10 @@ process.kill(process.pid, "SIGKILL");
       const context = contextFor(newDir("mstar-notepad-"));
       const owner = open(context);
       const script = await writeScript(`
+import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
 const [factoryDir] = process.argv.slice(2);
-const holder = openFactoryNotepad({ factoryId: "factory-1", factoryDir });
+const holder = openFactoryNotepad({ factoryId: "factory-1", factoryDir }, openStore);
 holder.db.connection.exec("BEGIN IMMEDIATE");
 process.stdout.write("locked\\n");
 setTimeout(() => {}, 60_000);

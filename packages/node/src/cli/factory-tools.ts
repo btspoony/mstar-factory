@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { openFactoryNotepad } from "../workspace/factory-notepad.ts";
 import { isRegisteredFactory } from "../workspace/factory-registry.ts";
 import { resolveFactoryRuntimeContext } from "../workspace/factory-runtime-context.ts";
+import { openStore } from "../workspace/store-runtime.ts";
 import {
   escalateToHuman,
   escalationInput,
@@ -88,7 +89,7 @@ export function cli(argv: readonly string[], out: Output): number {
   }
 
   // Registry identity is the only authority for a factory: the CLI selects one, never creates one.
-  const registered = isRegisteredFactory(stateDir, factoryId);
+  const registered = isRegisteredFactory(stateDir, factoryId, openStore);
   if (!registered.ok) {
     const code =
       registered.error.code === "FACTORY_REGISTRY_UNAVAILABLE"
@@ -109,7 +110,7 @@ export function cli(argv: readonly string[], out: Output): number {
 
   let owner;
   try {
-    owner = openFactoryNotepad(context);
+    owner = openFactoryNotepad(context, openStore);
   } catch (cause) {
     // The opener's own cause crosses: an unusable file and a missing root read differently.
     return emit(

@@ -96,7 +96,7 @@ export interface AlarmPage {
 export const DEFAULT_ALARM_READ_LIMIT = 50;
 export const MAX_ALARM_READ_LIMIT = 200;
 
-/** `node:sqlite` returns untyped rows; this shape is fixed by this module's own SQL. */
+/** The store returns untyped rows; this shape is fixed by this module's own SQL. */
 interface AlarmRow {
   readonly alarm_id: string;
   readonly factory_id: string;

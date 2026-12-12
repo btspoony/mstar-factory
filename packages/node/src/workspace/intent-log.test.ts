@@ -1,7 +1,6 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFactory } from "../domain/factory.js";
 import { cellId } from "../domain/ids.js";
@@ -16,6 +15,7 @@ import {
   type FactoryNotepadDb,
   type IntentType,
 } from "./intent-log.js";
+import { openStore } from "./store-runtime.js";
 
 const dirs: string[] = [];
 const openDbs: FactoryNotepadDb[] = [];
@@ -27,7 +27,7 @@ async function newFactoryDir(): Promise<string> {
 }
 
 function open(dir: string): FactoryNotepadDb {
-  const db = openFactoryNotepadDb(dir);
+  const db = openFactoryNotepadDb(dir, openStore);
   openDbs.push(db);
   return db;
 }
@@ -51,7 +51,7 @@ const domainIntentTypes: readonly IntentType[] = [
 
 afterEach(async () => {
   vi.useRealTimers();
-  for (const db of openDbs.splice(0)) if (db.connection.isOpen) db.close();
+  for (const db of openDbs.splice(0)) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -290,11 +290,11 @@ describe("schema boundary", () => {
 describe("openFactoryNotepadDb setup failure", () => {
   it("rethrows a conflicting schema and closes the failed connection", async () => {
     const dir = await newFactoryDir();
-    const conflicting = new DatabaseSync(join(dir, "notepad.sqlite"));
+    const conflicting = openStore(join(dir, "notepad.sqlite"));
     conflicting.exec("CREATE TABLE factory_intent_log (id TEXT)");
     conflicting.close();
 
-    expect(() => openFactoryNotepadDb(dir)).toThrow(/no such column: state/);
+    expect(() => openFactoryNotepadDb(dir, openStore)).toThrow(/no such column: state/);
     // A leaked connection would keep its WAL sidecars; a closed one removes them.
     expect((await readdir(dir)).sort()).toEqual(["notepad.sqlite"]);
   });

@@ -22,6 +22,7 @@ import {
   FACTORY_ID_ENV,
   failedEscalation,
   openFactoryNotepad,
+  openStore,
   readFactoryRuntimeContextFromEnv,
   refusedEscalation,
   type EscalationResult,
@@ -121,7 +122,7 @@ export async function activateFactoryMcpServer(
   } else {
     const context = resolved.value;
     try {
-      const opened = openFactoryNotepad(context);
+      const opened = openFactoryNotepad(context, openStore);
       owner = opened;
       apply = (args) => escalate(opened, args);
     } catch {

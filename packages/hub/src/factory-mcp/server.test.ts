@@ -12,7 +12,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -38,6 +37,7 @@ import {
   writeServerReadyReceipt,
 } from "./readiness.js";
 import { activateFactoryMcpServer } from "./server.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const SERVER_ENTRY = fileURLToPath(new URL("./server.ts", import.meta.url));
 // Real-timeout integration test: a child process cannot be driven by fake timers. Both bounds only
@@ -96,7 +96,7 @@ function newFactory(): { readonly factoryId: FactoryId; readonly factoryDir: str
 }
 
 function counts(factoryDir: string): { readonly alarms: number; readonly intents: number } {
-  const db = new DatabaseSync(join(factoryDir, "notepad.sqlite"), { readOnly: true });
+  const db = openStore(join(factoryDir, "notepad.sqlite"), { readOnly: true });
   try {
     const alarms = db.prepare("SELECT COUNT(*) AS n FROM factory_alarm_log").get();
     const intents = db.prepare("SELECT COUNT(*) AS n FROM factory_intent_log").get();
@@ -368,7 +368,7 @@ describe("factory MCP stdio server", () => {
 
     // The authenticated operator acknowledges through the same core the Hub route uses; that read
     // keeps the audit actor.
-    const owner = openFactoryNotepad(factory);
+    const owner = openFactoryNotepad(factory, openStore);
     try {
       const acknowledged = acknowledgeAlarm(owner.db, {
         factoryId: factory.factoryId,

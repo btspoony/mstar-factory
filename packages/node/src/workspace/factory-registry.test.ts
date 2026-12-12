@@ -1,11 +1,11 @@
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId, type Factory } from "../domain/index.js";
 import { isRegisteredFactory, readFactories, writeFactory } from "./factory-registry.js";
 import { openLeaseDb, type LeaseDb } from "./lease.js";
+import { openStore } from "./store-runtime.js";
 
 const dirs: string[] = [];
 const openDbs: LeaseDb[] = [];
@@ -17,7 +17,7 @@ async function newStateDir(): Promise<string> {
 }
 
 async function open(dir: string): Promise<LeaseDb> {
-  const db = await openLeaseDb(dir);
+  const db = await openLeaseDb(dir, openStore);
   openDbs.push(db);
   return db;
 }
@@ -36,7 +36,7 @@ function writeLegacyRegistry(
   dir: string,
   rows: readonly (readonly [string, string, string | null, "running" | "sleeping"])[],
 ): void {
-  const connection = new DatabaseSync(join(dir, "hub-state.sqlite"));
+  const connection = openStore(join(dir, "hub-state.sqlite"));
   connection.exec(LEGACY_SCHEMA);
   const insert = connection.prepare(
     "INSERT INTO factories (factory_id, name, charter_path, run_state) VALUES (?, ?, ?, ?)",
@@ -46,7 +46,7 @@ function writeLegacyRegistry(
 }
 
 afterEach(async () => {
-  for (const db of openDbs.splice(0)) if (db.connection.isOpen) db.close();
+  for (const db of openDbs.splice(0)) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -118,7 +118,7 @@ describe("factory registry", () => {
   it("closes the handle and keeps the original error when the upgrade cannot read the legacy table", async () => {
     const dir = await newStateDir();
     // Drifted from the four released columns: the rebuild's copy cannot resolve `charter_path`.
-    const legacy = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const legacy = openStore(join(dir, "hub-state.sqlite"));
     legacy.exec(`
       CREATE TABLE factories (
         factory_id TEXT PRIMARY KEY,
@@ -131,7 +131,7 @@ describe("factory registry", () => {
 
     let failure: Error | undefined;
     try {
-      await openLeaseDb(dir);
+      await openLeaseDb(dir, openStore);
     } catch (cause) {
       failure = cause as Error;
     }
@@ -143,7 +143,7 @@ describe("factory registry", () => {
     expect(await readdir(dir)).toEqual(["hub-state.sqlite"]);
 
     // The failed upgrade rolled back: the legacy table and its row are untouched.
-    const kept = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const kept = openStore(join(dir, "hub-state.sqlite"));
     const columns = kept
       .prepare("SELECT name FROM pragma_table_info('factories')")
       .all()
@@ -186,25 +186,25 @@ describe("factory registry", () => {
 describe("registry membership", () => {
   it("reads a missing database, table or row as unregistered", async () => {
     const dir = await newStateDir();
-    expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: false });
+    expect(isRegisteredFactory(dir, "factory-1", openStore)).toEqual({ ok: true, value: false });
 
-    const unshaped = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const unshaped = openStore(join(dir, "hub-state.sqlite"));
     unshaped.exec("CREATE TABLE other (x TEXT)");
     unshaped.close();
 
     const db = await open(dir);
-    expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: false });
+    expect(isRegisteredFactory(dir, "factory-1", openStore)).toEqual({ ok: true, value: false });
     writeFactory(db, factory());
     db.close();
 
-    expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: true });
-    expect(isRegisteredFactory(dir, "factory-2")).toEqual({ ok: true, value: false });
+    expect(isRegisteredFactory(dir, "factory-1", openStore)).toEqual({ ok: true, value: true });
+    expect(isRegisteredFactory(dir, "factory-2", openStore)).toEqual({ ok: true, value: false });
   });
 
   it("reports a registry that cannot be opened or read as unavailable", async () => {
     const unopenable = await newStateDir();
     await mkdir(join(unopenable, "hub-state.sqlite"));
-    const unopened = isRegisteredFactory(unopenable, "factory-1");
+    const unopened = isRegisteredFactory(unopenable, "factory-1", openStore);
     expect(unopened.ok).toBe(false);
     if (!unopened.ok) expect(unopened.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
 
@@ -213,7 +213,7 @@ describe("registry membership", () => {
     const notADirectory = await newStateDir();
     const stateFile = join(notADirectory, "state-file");
     await writeFile(stateFile, "");
-    const misdirected = isRegisteredFactory(stateFile, "factory-1");
+    const misdirected = isRegisteredFactory(stateFile, "factory-1", openStore);
     expect(misdirected.ok).toBe(false);
     if (!misdirected.ok) {
       expect(misdirected.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
@@ -222,10 +222,10 @@ describe("registry membership", () => {
 
     // A table whose columns drifted from the registry schema fails the membership query.
     const unreadable = await newStateDir();
-    const drifted = new DatabaseSync(join(unreadable, "hub-state.sqlite"));
+    const drifted = openStore(join(unreadable, "hub-state.sqlite"));
     drifted.exec("CREATE TABLE factories (junk TEXT)");
     drifted.close();
-    const unread = isRegisteredFactory(unreadable, "factory-1");
+    const unread = isRegisteredFactory(unreadable, "factory-1", openStore);
     expect(unread.ok).toBe(false);
     if (!unread.ok) expect(unread.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
   });

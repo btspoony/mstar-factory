@@ -1,7 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId } from "../domain/index.js";
 import {
@@ -24,6 +23,7 @@ import {
   type EpisodeTransition,
 } from "./foreman-archive.js";
 import { openLeaseDb, type LeaseDb } from "./lease.js";
+import { openStore } from "./store-runtime.js";
 
 const dirs: string[] = [];
 const openDbs: LeaseDb[] = [];
@@ -35,7 +35,7 @@ async function newDir(): Promise<string> {
 }
 
 async function openDbAt(dir: string): Promise<LeaseDb> {
-  const db = await openLeaseDb(dir);
+  const db = await openLeaseDb(dir, openStore);
   openDbs.push(db);
   return db;
 }
@@ -140,7 +140,7 @@ BEGIN SELECT RAISE(ABORT, 'foreman_archive is append-only'); END;
 async function legacyDb(): Promise<{ readonly dir: string; readonly db: LeaseDb }> {
   const dir = await newDir();
   const path = join(dir, "hub-state.sqlite");
-  const connection = new DatabaseSync(path);
+  const connection = openStore(path);
   const db: LeaseDb = { path, connection, close: () => connection.close() };
   openDbs.push(db);
   connection.exec(LEGACY_ARCHIVE);

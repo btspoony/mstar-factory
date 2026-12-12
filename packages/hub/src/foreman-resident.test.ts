@@ -51,6 +51,7 @@ import {
   type ResidentEpisode,
   type SealInput,
 } from "./foreman-resident.ts";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const FACTORY = factoryId("factory-1");
 const CLOCK = Date.parse("2026-12-06T00:00:00.000Z");
@@ -66,7 +67,7 @@ async function newDir(): Promise<string> {
 }
 
 async function open(dir: string): Promise<LeaseDb> {
-  const db = await openLeaseDb(dir);
+  const db = await openLeaseDb(dir, openStore);
   dbs.push(db);
   return db;
 }
@@ -1493,7 +1494,7 @@ describe("carrier readiness", () => {
     const db = await open(await newDir());
     const resolved = resolveFactoryRuntimeContext({ stateDir: await newDir(), factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
-    const notepad = openFactoryNotepad(resolved.value);
+    const notepad = openFactoryNotepad(resolved.value, openStore);
     try {
       const carrier = createFactoryCarrier({
         context: resolved.value,
@@ -1533,7 +1534,7 @@ describe("carrier readiness", () => {
     const db = await open(await newDir());
     const resolved = resolveFactoryRuntimeContext({ stateDir: await newDir(), factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
-    const notepad = openFactoryNotepad(resolved.value);
+    const notepad = openFactoryNotepad(resolved.value, openStore);
     try {
       const carrier = createFactoryCarrier({
         context: resolved.value,

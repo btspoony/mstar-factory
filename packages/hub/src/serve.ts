@@ -11,6 +11,7 @@ import {
   openFactoryNotepad,
   OPERATOR_ID_PATTERN,
   openLeaseDb,
+  openStore,
   readFactories,
   reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
@@ -269,7 +270,8 @@ function aborted(signal: AbortSignal | undefined): boolean {
 export interface ListenerSeams {
   /** Startup cancellation: a fired signal closes whatever the listener opened and refuses the start. */
   readonly signal?: AbortSignal;
-  readonly openDb?: typeof openLeaseDb;
+  /** The lease database opener; the seam replaces the Node engine for a test. */
+  readonly openDb?: (stateDir: string) => Promise<LeaseDb>;
   readonly generateToken?: typeof generateToken;
   readonly startServer?: typeof startServer;
   readonly publishToken?: typeof publishToken;
@@ -462,7 +464,7 @@ async function productionEpisodes(
     if (!resolved.ok) return resolved;
     let owner: FactoryNotepadOwner;
     try {
-      owner = openFactoryNotepad(resolved.value);
+      owner = openFactoryNotepad(resolved.value, openStore);
     } catch {
       return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be opened");
     }
@@ -672,7 +674,8 @@ export async function startListener(
   if (aborted(signal)) throw cancel();
   // An unsafe state directory is refused before the lease, the bind or any file this start writes.
   await assertStateDirPath(state.dir);
-  const db = await (seams?.openDb ?? openLeaseDb)(state.dir);
+  // The Node host hands its engine to the workspace store modules, which never import one.
+  const db = await (seams?.openDb ?? ((dir: string) => openLeaseDb(dir, openStore)))(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
   // the listener has bound, so a start that fails leaves a running Hub's hub.token untouched.

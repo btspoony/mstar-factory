@@ -7,6 +7,7 @@ import { createBus } from "./bus.js";
 import { installShutdown, portFromEnv, stop } from "./serve.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const dirs: string[] = [];
 const servers: ServerHandle[] = [];
@@ -32,7 +33,7 @@ function ownSignals(): () => void {
 afterEach(async () => {
   for (const cleanup of signalCleanups.splice(0)) cleanup();
   for (const server of servers.splice(0)) await server.close().catch(() => undefined);
-  for (const db of dbs.splice(0)) if (db.connection.isOpen) db.close();
+  for (const db of dbs.splice(0)) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -58,7 +59,7 @@ function fakeDb(): Pick<LeaseDb, "close"> & { closed: () => boolean } {
 async function openDb(): Promise<LeaseDb> {
   const state = await mkdtemp(join(tmpdir(), "mstar-dev-state-"));
   dirs.push(state);
-  const db = await openLeaseDb(state);
+  const db = await openLeaseDb(state, openStore);
   dbs.push(db);
   return db;
 }
@@ -94,7 +95,7 @@ describe("hub dev shutdown", () => {
     const server = await openServer(db);
 
     expect(await stop(server, db)).toBe(true);
-    expect(db.connection.isOpen).toBe(false);
+    expect(() => db.connection.exec("SELECT 1")).toThrow(/database is not open/);
     await expect(fetch(`http://127.0.0.1:${server.port}/health`)).rejects.toThrow();
   });
 

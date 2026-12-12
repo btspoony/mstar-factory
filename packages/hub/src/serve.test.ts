@@ -36,6 +36,7 @@ import {
   type FactoryNotepadOwner,
   type LeaseDb,
 } from "@mstar-factory/node";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome } from "./dsh/managed-home.js";
 import { prepareManagedHome } from "./runtime/managed-home-node.ts";
@@ -92,7 +93,7 @@ const signalCleanups: (() => void)[] = [];
 
 afterEach(() => {
   for (const cleanup of signalCleanups.splice(0)) cleanup();
-  for (const db of opened.splice(0)) if (db.connection.isOpen) db.close();
+  for (const db of opened.splice(0)) db.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -103,12 +104,17 @@ function stateDir(): string {
   return dir;
 }
 
+/** A closed handle refuses every statement, whichever engine opened it. */
+function expectClosed(db: LeaseDb | undefined): void {
+  expect(() => db?.connection.exec("SELECT 1")).toThrow(/database is not open/);
+}
+
 /** Seams carrying the real calls plus a recorder for every lease handle opened. */
 function trackingSeams(overrides: ListenerSeams = {}): ListenerSeams {
   return {
     ...overrides,
     openDb: async (dir) => {
-      const db = await (overrides.openDb ?? openLeaseDb)(dir);
+      const db = await (overrides.openDb ?? ((target: string) => openLeaseDb(target, openStore)))(dir);
       opened.push(db);
       return db;
     },
@@ -151,7 +157,7 @@ describe("hub startListener", () => {
       expect(hub.port).toBe(hub.server.port);
       // Published only once the listener owns the port; the file answers with the live bearer.
       expect(readToken(dir)).toBe(hub.token);
-      expect(hub.db.connection.isOpen).toBe(true);
+      expect(() => hub.db.connection.exec("SELECT 1")).not.toThrow();
       expect(log).toHaveBeenCalledWith(
         `hub: listening on http://127.0.0.1:${hub.port} (state ${dir})`,
       );
@@ -309,7 +315,7 @@ describe("hub startListener", () => {
 
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
   });
 
   it("closes the lease database and opens no listener when token generation fails", async () => {
@@ -336,7 +342,7 @@ describe("hub startListener", () => {
     expect(binds).toBe(0);
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
   });
 
   it("rejects a pre-aborted signal before it opens the lease database", async () => {
@@ -382,7 +388,7 @@ describe("hub startListener", () => {
     expect(closed).toEqual([true]);
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
   });
 
   it("still closes the lease database when the aborted listener's close rejects", async () => {
@@ -407,7 +413,7 @@ describe("hub startListener", () => {
 
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
     // The secondary close cause is observable even though it is not the thrown error.
     expect(error.mock.calls.map((call) => String(call[0])).join("\n")).toContain("CLOSE_REFUSED");
   });
@@ -430,7 +436,7 @@ describe("hub startListener", () => {
     ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: /);
 
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
     expect(error.mock.calls.map((call) => String(call[0])).join("\n")).toContain("CLOSE_REFUSED");
   });
 
@@ -462,7 +468,7 @@ describe("hub startListener", () => {
     expect(statSync(join(dir, "hub.token")).isDirectory()).toBe(true);
     expect(readdirSync(dir).filter((entry) => entry.startsWith("hub.token.new-"))).toEqual([]);
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
   });
 });
 
@@ -1693,7 +1699,7 @@ describe("hub sign-in hand-off", () => {
     ).rejects.toThrow("SIGNIN_BUILD_FAILED");
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
   });
 
   it("stops the acquired service when a later startup step refuses", async () => {
@@ -1725,7 +1731,7 @@ describe("hub sign-in hand-off", () => {
     expect(stops).toEqual([true]);
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
-    expect(opened[0]?.connection.isOpen).toBe(false);
+    expectClosed(opened[0]);
   });
 
   it("leaves sign-in unavailable when no runtime is handed over", async () => {
@@ -1825,7 +1831,7 @@ describe("hub episode wiring", () => {
   /** A lease handle whose close is observable: the episode service must stop before it. */
   function orderedDb(order: string[]): NonNullable<ListenerSeams["openDb"]> {
     return async (dir) => {
-      const db = await openLeaseDb(dir);
+      const db = await openLeaseDb(dir, openStore);
       return {
         path: db.path,
         connection: db.connection,
@@ -1930,7 +1936,7 @@ describe("hub episode wiring", () => {
 
       expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
       const count = (table: string): number => {
-        // node:sqlite returns an untyped row; the aggregate alias is fixed by this query.
+        // The store returns an untyped row; the aggregate alias is fixed by this query.
         const row = hub.db.connection
           .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
           .get(factory) as unknown as { readonly count: number };
@@ -2575,7 +2581,7 @@ describe("hub episode wiring", () => {
       const id = factoryId(created.body["id"] as string);
       const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
       if (!context.ok) throw new Error(context.error.message);
-      notepad = openFactoryNotepad(context.value);
+      notepad = openFactoryNotepad(context.value, openStore);
       const recorded = recordAlarm(notepad.db, {
         factoryId: id,
         source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1", reasonCode: "REVIEW_REQUIRED" },
@@ -2708,7 +2714,7 @@ describe("hub episode wiring", () => {
       const id = factoryId(created.body["id"] as string);
       const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
       if (!context.ok) throw new Error(context.error.message);
-      notepad = openFactoryNotepad(context.value);
+      notepad = openFactoryNotepad(context.value, openStore);
 
       // The normal-path producer: one successful escalation, no crash window and no retry.
       const escalated = escalateToHuman(notepad, { requestId: "served-1", reasonCode: "ACTION_REQUIRED" });
@@ -2769,7 +2775,7 @@ describe("hub episode wiring", () => {
     // never completed. The owner closes before the Hub starts again.
     const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
     if (!context.ok) throw new Error(context.error.message);
-    const crashedOwner = openFactoryNotepad(context.value);
+    const crashedOwner = openFactoryNotepad(context.value, openStore);
     crashedOwner.db.connection.exec(
       "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
     );
@@ -2788,7 +2794,7 @@ describe("hub episode wiring", () => {
     try {
       // Startup reconciliation ran before the listener reported ready: the durable marker is
       // already there, before this factory's first HTTP request.
-      const live = openFactoryNotepad(context.value);
+      const live = openFactoryNotepad(context.value, openStore);
       const startupAlarms = listAlarms(live.db, id).alarms;
       expect(startupAlarms).toHaveLength(2);
       const action = startupAlarms.find((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
@@ -2848,7 +2854,7 @@ describe("hub episode wiring", () => {
       if (!context.ok) throw new Error(context.error.message);
 
       // Added at runtime, so this factory's first request is what finds the live claim.
-      notepad = openFactoryNotepad(context.value);
+      notepad = openFactoryNotepad(context.value, openStore);
       const recorded = recordIntent(notepad.db, {
         cellId: null,
         intentType: "tool_call",
@@ -2871,7 +2877,7 @@ describe("hub episode wiring", () => {
 
       // The refusal is not cached: once the claim lapses, the next request writes its marker.
       // The refused request closed its owner, so this process reopens the same factory's notepad.
-      notepad = openFactoryNotepad(context.value);
+      notepad = openFactoryNotepad(context.value, openStore);
       notepad.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
       const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
       expect(read.status).toBe(200);
@@ -2913,7 +2919,7 @@ describe("hub episode wiring", () => {
 
     const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
     if (!context.ok) throw new Error(context.error.message);
-    const broken = openFactoryNotepad(context.value);
+    const broken = openFactoryNotepad(context.value, openStore);
     // The intent table is replaced by a same-named table with the wrong columns, so reopening cannot
     // recreate a usable schema and the pending read fails rather than reporting an empty queue.
     broken.db.connection.exec("ALTER TABLE factory_intent_log RENAME TO factory_intent_log_hidden");
@@ -2956,7 +2962,7 @@ describe("hub episode wiring", () => {
 
     const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
     if (!context.ok) throw new Error(context.error.message);
-    const unmarked = openFactoryNotepad(context.value);
+    const unmarked = openFactoryNotepad(context.value, openStore);
     unmarked.db.connection.exec(
       "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
     );
@@ -3006,7 +3012,7 @@ describe("hub episode wiring", () => {
 
     const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
     if (!context.ok) throw new Error(context.error.message);
-    const crashedOwner = openFactoryNotepad(context.value);
+    const crashedOwner = openFactoryNotepad(context.value, openStore);
     crashedOwner.db.connection.exec(
       "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
     );
@@ -3053,7 +3059,7 @@ describe("hub episode wiring", () => {
           createSignin: () => stubSignin(),
           operatorId: "operator-a",
           openDb: async (dir) => {
-            const db = await openLeaseDb(dir);
+            const db = await openLeaseDb(dir, openStore);
             // A registry read that throws, rather than returning an empty list, must still refuse.
             db.connection.exec("DROP TABLE factories; CREATE TABLE factories (junk TEXT)");
             return db;
@@ -3063,7 +3069,7 @@ describe("hub episode wiring", () => {
     ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
     expect(readToken(state)).toBe(before);
     // The same cleanup path closes the lease handle the failed start opened.
-    expect(opened.at(-1)?.connection.isOpen).toBe(false);
+    expectClosed(opened.at(-1));
   }, 30_000);
 
   it("projects resolver refusals over HTTP without paths or filesystem details", async () => {
@@ -3182,7 +3188,7 @@ describe("hub episode wiring", () => {
       const id = factoryId(created.body["id"] as string);
       const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
       if (!context.ok) throw new Error(context.error.message);
-      notepad = openFactoryNotepad(context.value);
+      notepad = openFactoryNotepad(context.value, openStore);
       const ids: string[] = [];
       for (let index = 0; index < MAX_ALARM_READ_LIMIT + 1; index += 1) {
         const recorded = recordAlarm(notepad.db, {
@@ -3275,12 +3281,12 @@ describe("factory teardown order", () => {
       `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], String(process.pid));\nsetInterval(() => {}, 1_000);`,
     );
 
-    const db = await openLeaseDb(state);
+    const db = await openLeaseDb(state, openStore);
     opened.push(db);
     const factory = factoryId("factory-1");
     const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: factory });
     if (!context.ok) throw new Error(context.error.message);
-    const notepad = openFactoryNotepad(context.value);
+    const notepad = openFactoryNotepad(context.value, openStore);
     const episodes = createForemanEpisodeService({
       db,
       runner: createRunner({ home, executable, node: process.execPath }),
@@ -3382,7 +3388,7 @@ describe("factoryAlarms", () => {
   it("turns a throw from either core call into the controlled notepad refusal with its cause", () => {
     const resolved = resolveFactoryRuntimeContext({ stateDir: realpathSync(stateDir()), factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
-    const owner = openFactoryNotepad(resolved.value);
+    const owner = openFactoryNotepad(resolved.value, openStore);
     const db = owner.db;
     const alarms = factoryAlarms(() => ok(db));
     expect(alarms.list(owner.factoryId).ok).toBe(true);
@@ -3425,7 +3431,7 @@ describe("factoryAlarms", () => {
   it("keeps a distinct message for a throw that is not a closed handle", () => {
     const resolved = resolveFactoryRuntimeContext({ stateDir: realpathSync(stateDir()), factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
-    const owner = openFactoryNotepad(resolved.value);
+    const owner = openFactoryNotepad(resolved.value, openStore);
     const alarms = factoryAlarms(() => ({ ok: true, value: owner.db }));
 
     owner.db.connection.exec("ALTER TABLE factory_alarm_log RENAME TO factory_alarm_log_hidden");

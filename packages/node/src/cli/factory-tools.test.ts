@@ -11,7 +11,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
@@ -24,6 +23,7 @@ import { escalateToHuman, type EscalationResult } from "../workspace/factory-too
 import { listPendingIntents } from "../workspace/intent-log.js";
 import { openLeaseDb } from "../workspace/lease.js";
 import { cli } from "./factory-tools.js";
+import { openStore } from "../workspace/store-runtime.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = fileURLToPath(new URL("./factory-tools.ts", import.meta.url));
@@ -47,14 +47,14 @@ async function seedFactory(stateDir: string, factoryId = "factory-1"): Promise<v
 function openOwner(stateDir: string, factoryId = "factory-1"): FactoryNotepadOwner {
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const owner = openFactoryNotepad(resolved.value);
+  const owner = openFactoryNotepad(resolved.value, openStore);
   owners.push(owner);
   return owner;
 }
 
 /** The Hub's durable registry entry; the CLI only reads this file. */
 async function registerFactory(stateDir: string, id = "factory-1"): Promise<void> {
-  const db = await openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir, openStore);
   try {
     writeFactory(db, { id: factoryId(id), name: "Cell One", charterPath: null, runState: "running" });
   } finally {
@@ -292,7 +292,7 @@ describe("factory-tools cli", () => {
     });
     // The CLI read the registry; it did not create the factory or write the Hub database.
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
-    const db = await openLeaseDb(stateDir);
+    const db = await openLeaseDb(stateDir, openStore);
     try {
       expect(readFactories(db).map((factory) => factory.id)).toEqual(["factory-1"]);
     } finally {
@@ -368,7 +368,7 @@ describe("factory-tools cli", () => {
 
   it("reports an unreadable registry as unavailable instead of unregistered", async () => {
     const stateDir = newStateDir();
-    const db = new DatabaseSync(join(stateDir, "hub-state.sqlite"));
+    const db = openStore(join(stateDir, "hub-state.sqlite"));
     db.exec("CREATE TABLE factories (junk TEXT)");
     db.close();
 

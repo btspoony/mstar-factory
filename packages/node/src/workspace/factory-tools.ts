@@ -257,7 +257,7 @@ function readAlarm(
 
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
-/** The core is synchronous (`node:sqlite`); this is how a caller waits on another process. */
+/** The core is synchronous (SQLite); this is how a caller waits on another process. */
 function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
 }

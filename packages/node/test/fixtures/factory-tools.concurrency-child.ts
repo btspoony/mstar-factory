@@ -10,6 +10,7 @@
 import { openFactoryNotepad } from "../../src/workspace/factory-notepad.ts";
 import { resolveFactoryRuntimeContext } from "../../src/workspace/factory-runtime-context.ts";
 import { escalateToHuman, type EscalationClock } from "../../src/workspace/factory-tools.ts";
+import { openStore } from "../../src/workspace/store-runtime.ts";
 
 const [stateDir, factoryId, requestId, reasonCode] = process.argv.slice(2);
 if (
@@ -41,7 +42,7 @@ const clock: EscalationClock = {
   },
 };
 
-const owner = openFactoryNotepad(resolved.value);
+const owner = openFactoryNotepad(resolved.value, openStore);
 try {
   process.stdout.write(JSON.stringify(escalateToHuman(owner, { requestId, reasonCode }, clock)));
 } finally {

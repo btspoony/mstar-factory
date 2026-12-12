@@ -12,6 +12,7 @@ import { createBus } from "./bus.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 import { parseUpgradeTarget } from "./ws.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -68,7 +69,7 @@ interface Hub {
 async function startHub(extra: Partial<HubDeps> = {}): Promise<Hub> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-ws-state-"));
   stateDirs.push(stateDir);
-  const db = await openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir, openStore);
   dbs.push(db);
   const deps: HubDeps = {
     store: createStore(),

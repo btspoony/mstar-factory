@@ -17,9 +17,11 @@ import { factoryId } from "../domain/ids.js";
 import { resolveFactoryRuntimeContext } from "./factory-runtime-context.js";
 import { openFactoryNotepad, type FactoryNotepadOwner } from "./factory-notepad.js";
 import { listPendingIntents, recordIntent } from "./intent-log.js";
+import { openStore } from "./store-runtime.js";
 
 const OWNER_URL = new URL("./factory-notepad.ts", import.meta.url).href;
 const ALARM_URL = new URL("./alarm-log.ts", import.meta.url).href;
+const STORE_URL = new URL("./store-runtime.ts", import.meta.url).href;
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];
@@ -35,7 +37,7 @@ function newDir(prefix: string): string {
 function open(stateDir: string, id = "factory-1"): FactoryNotepadOwner {
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: id });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const owner = openFactoryNotepad(resolved.value);
+  const owner = openFactoryNotepad(resolved.value, openStore);
   owners.push(owner);
   return owner;
 }
@@ -550,10 +552,11 @@ describe("two-process alarm contention", () => {
       const barrier = join(newDir("mstar-alarm-barrier-"), "go");
       const script = await writeScript(`
 import { existsSync } from "node:fs";
+import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
 import { recordAlarm } from ${JSON.stringify(ALARM_URL)};
 const [factoryDir, barrierPath] = process.argv.slice(2);
-const owner = openFactoryNotepad({ factoryId: "factory-1", factoryDir });
+const owner = openFactoryNotepad({ factoryId: "factory-1", factoryDir }, openStore);
 process.stdout.write("ready\\n");
 while (!existsSync(barrierPath)) await new Promise((resolve) => setTimeout(resolve, 5));
 const result = recordAlarm(owner.db, {

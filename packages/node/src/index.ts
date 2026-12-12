@@ -1,5 +1,6 @@
 export * from "./domain/index.ts";
 export { openLeaseDb, type LeaseDb } from "./workspace/lease.ts";
+export { openStore } from "./workspace/store-runtime.ts";
 export {
   listPendingIntents,
   markIntentCommitted,

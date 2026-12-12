@@ -1,27 +1,12 @@
 import { DatabaseSync } from "node:sqlite";
+import type { StoreConnection } from "./store-contract.ts";
 
-/**
- * The store's whole SQL surface: schema DDL, migrations and transactions stay in the
- * TypeScript modules that own them, so the engine behind `openStore` can change without
- * any consumer's SQL changing.
- */
-export type StoreParameter = null | number | string;
-
-export interface StoreStatement {
-  /** The first row, or `undefined` when the statement matches none: consumers test that. */
-  get(...params: StoreParameter[]): Record<string, unknown> | undefined;
-  all(...params: StoreParameter[]): Record<string, unknown>[];
-  run(...params: StoreParameter[]): { changes: number };
-}
-
-export interface StoreConnection {
-  exec(sql: string): void;
-  prepare(sql: string): StoreStatement;
-  /** True while a `BEGIN` is open on this connection. */
-  readonly isTransaction: boolean;
-  /** Closing an already closed connection changes nothing. */
-  close(): void;
-}
+export type {
+  StoreConnection,
+  StoreOpener,
+  StoreParameter,
+  StoreStatement,
+} from "./store-contract.ts";
 
 // shortcut: the engine here is Node's, because `mstar-store` is reachable only through a static
 // `import` that this module's Node-hosted typecheck and tests cannot resolve; selecting the host
@@ -47,6 +32,7 @@ export function openStore(
         all: (...params) => statement.all(...params),
         // `node:sqlite` types `changes` as `number | bigint`; this store never reads bigints.
         run: (...params) => ({ changes: Number(statement.run(...params).changes) }),
+        iterate: (...params) => statement.iterate(...params),
       };
     },
     get isTransaction() {

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { err, ok, type Result } from "../domain/errors.ts";
 import type { CellId } from "../domain/ids.ts";
+import type { StoreConnection, StoreOpener } from "./store-contract.ts";
 
 export type IntentType =
   | "tool_call"
@@ -27,11 +27,11 @@ export interface IntentRecord {
 /** Opaque handle over the factory-owned `notepad.sqlite` file. */
 export interface FactoryNotepadDb {
   readonly path: string;
-  readonly connection: DatabaseSync;
+  readonly connection: StoreConnection;
   close(): void;
 }
 
-/** `node:sqlite` returns untyped rows; this shape is fixed by this module's own SQL. */
+/** The store returns untyped rows; this shape is fixed by this module's own SQL. */
 interface IntentRow {
   readonly intent_id: string;
   readonly cell_id: string | null;
@@ -83,7 +83,7 @@ const CLAIM_COLUMNS = [
 ] as const;
 
 /** The current column names of `factory_intent_log`; empty only if the table is somehow absent. */
-function intentColumns(connection: DatabaseSync): ReadonlySet<string> {
+function intentColumns(connection: StoreConnection): ReadonlySet<string> {
   const rows = connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as {
     readonly name: string;
   }[];
@@ -99,7 +99,7 @@ function intentColumns(connection: DatabaseSync): ReadonlySet<string> {
  * under-lock recheck make concurrent first opens idempotent: a second process that waited on the
  * writer lock re-reads the columns and changes nothing.
  */
-function upgradeIntentClaims(connection: DatabaseSync): void {
+function upgradeIntentClaims(connection: StoreConnection): void {
   const present = intentColumns(connection);
   if (CLAIM_COLUMNS.every(([name]) => present.has(name))) return;
   connection.exec("BEGIN IMMEDIATE");
@@ -143,10 +143,10 @@ const CLAIM_SAFETY_MARGIN_MS = 25_000;
 export const INTENT_CLAIM_TTL_MS = BUSY_TIMEOUT_MS + CLAIM_SAFETY_MARGIN_MS;
 
 /** Creates `<factoryDir>/notepad.sqlite`; the Hub-owned `hub-state.sqlite` is never touched. */
-export function openFactoryNotepadDb(factoryDir: string): FactoryNotepadDb {
+export function openFactoryNotepadDb(factoryDir: string, open: StoreOpener): FactoryNotepadDb {
   mkdirSync(factoryDir, { recursive: true });
   const path = join(factoryDir, "notepad.sqlite");
-  const connection = new DatabaseSync(path);
+  const connection = open(path);
   try {
     connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     connection.exec("PRAGMA journal_mode = WAL");

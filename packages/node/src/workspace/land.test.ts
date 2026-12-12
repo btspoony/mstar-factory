@@ -4,7 +4,6 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { cellId, createCell, factoryId, type Cell } from "../domain/index.js";
 import { CHARTER_RELATIVE_PATH } from "./charter.js";
@@ -20,6 +19,7 @@ import {
   worktreePathFor,
   worktreeRootFor,
 } from "./worktree.js";
+import { openStore } from "./store-runtime.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -75,7 +75,7 @@ async function newRepo(options: { ignore?: string; files?: Record<string, string
 async function newDb(): Promise<LeaseDb> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
   stateDirs.push(dir);
-  const db = await openLeaseDb(dir);
+  const db = await openLeaseDb(dir, openStore);
   dbs.push(db);
   return db;
 }
@@ -740,7 +740,7 @@ describe("landCell", () => {
     if (portLease === undefined) return;
 
     // A second connection over the same file: the release happens outside this handle's stack.
-    const other = new DatabaseSync(db.path);
+    const other = openStore(db.path);
     try {
       const { changes } = other
         .prepare("UPDATE leases SET expires_at = ? WHERE lease_id = ?")
@@ -868,8 +868,8 @@ describe("mount registry", () => {
     const repo = await newRepo();
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
     stateDirs.push(stateDir);
-    const first = await openLeaseDb(stateDir);
-    const second = await openLeaseDb(stateDir);
+    const first = await openLeaseDb(stateDir, openStore);
+    const second = await openLeaseDb(stateDir, openStore);
     dbs.push(first, second);
     const cell = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
 
@@ -997,8 +997,8 @@ describe("mount registry", () => {
     const repo = await newRepo();
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
     stateDirs.push(stateDir);
-    const first = await openLeaseDb(stateDir);
-    const second = await openLeaseDb(stateDir);
+    const first = await openLeaseDb(stateDir, openStore);
+    const second = await openLeaseDb(stateDir, openStore);
     dbs.push(first, second);
     const factory = factoryId("factory-1");
 
@@ -1160,7 +1160,7 @@ describe("QC fix round", () => {
       basePort: 3_000,
       portCount: 10,
       beforeReady: () => {
-        const rival = new DatabaseSync(db.path);
+        const rival = openStore(db.path);
         try {
           rival.exec("UPDATE leases SET expires_at = '1970-01-01T00:00:00.000Z'");
         } finally {
@@ -1308,10 +1308,10 @@ describe("QC fix round", () => {
     const repo = await newRepo();
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-race-"));
     stateDirs.push(stateDir);
-    const db = await openLeaseDb(stateDir);
-    const rival = new DatabaseSync(db.path);
+    const db = await openLeaseDb(stateDir, openStore);
+    const rival = openStore(db.path);
     dbs.push(db);
-    dbs.push({ path: db.path, close: () => rival.close(), connection: rival as never });
+    dbs.push({ path: db.path, close: () => rival.close(), connection: rival });
 
     rival.exec("PRAGMA busy_timeout = 10");
     rival.exec("BEGIN IMMEDIATE");

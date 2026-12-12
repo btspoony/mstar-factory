@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
 import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "./factory-registry.ts";
 import { FOREMAN_ARCHIVE_SCHEMA, migrateForemanArchive } from "./foreman-archive.ts";
+import type { StoreConnection, StoreOpener } from "./store-contract.ts";
 
 /** Opaque handle over the `hub-state.sqlite` file; the Hub is its only writer. */
 export interface LeaseDb {
   readonly path: string;
   /** Shared connection so the mount registry (Task 3) writes the same file. */
-  readonly connection: DatabaseSync;
+  readonly connection: StoreConnection;
   close(): void;
 }
 
@@ -49,8 +49,8 @@ export type AcquireLeaseRequest =
     };
 
 /**
- * `node:sqlite` returns `Record<string, SQLOutputValue>`. These row shapes are fixed by
- * this module's own SQL, so each read is asserted once and every field use stays typed.
+ * The store returns `Record<string, unknown>`. These row shapes are fixed by this module's
+ * own SQL, so each read is asserted once and every field use stays typed.
  */
 interface LeaseRow {
   readonly lease_id: string;
@@ -135,10 +135,10 @@ function isBusy(cause: unknown): boolean {
 }
 
 /** Creates `<stateDir>/hub-state.sqlite` (and every module's tables) when absent. */
-export async function openLeaseDb(stateDir: string): Promise<LeaseDb> {
+export async function openLeaseDb(stateDir: string, open: StoreOpener): Promise<LeaseDb> {
   await mkdir(stateDir, { recursive: true });
   const path = join(stateDir, "hub-state.sqlite");
-  const connection = new DatabaseSync(path);
+  const connection = open(path);
   connection.exec("PRAGMA journal_mode = WAL");
   connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   connection.exec(SCHEMA);
