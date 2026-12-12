@@ -5,6 +5,7 @@ import {
   type DshExpectation,
   type ExternalDshPayload,
 } from "./dsh-check";
+import { DSH_BRAIN_PROFILE } from "./dsh-brain";
 import type { HostProofEnvelope } from "./host-proof";
 import releaseLock from "../../../packages/hub/src/release-lock.json";
 
@@ -12,12 +13,17 @@ const LOCKED_DSH: string = releaseLock.dsh;
 const LOCKED_NODE: string = releaseLock.node;
 const RUNTIME = "0123456789abcdef0123456789abcdef";
 const CYCLE = "cycle-1";
-const EXPECTED: DshExpectation = { dshVersion: LOCKED_DSH, cycleId: CYCLE, runtimeId: RUNTIME };
+const EXPECTED: DshExpectation = {
+  dshVersion: LOCKED_DSH,
+  cycleId: CYCLE,
+  runtimeId: RUNTIME,
+  profileId: DSH_BRAIN_PROFILE,
+};
 
 const DEDICATED: ExternalDshPayload = {
   runtimeId: RUNTIME,
   version: LOCKED_DSH,
-  profileId: "factory-brain",
+  profileId: DSH_BRAIN_PROFILE,
   dshHome: "0123456789abcdef",
   workspaceDir: "fedcba9876543210",
 };
@@ -46,7 +52,7 @@ test("a locked version naming the proven profile and dedicated target is verifie
   expect(result.verifiedTarget).toEqual({
     runtimeId: RUNTIME,
     version: LOCKED_DSH,
-    profileId: "factory-brain",
+    profileId: DSH_BRAIN_PROFILE,
     dshHome: "0123456789abcdef",
     workspaceDir: "fedcba9876543210",
   });
@@ -62,6 +68,15 @@ test("a reply that omits the profile or a target identity is unverified", () => 
   ];
   for (const payload of partial) {
     const result = evaluateExternalDshProof(proof(payload), EXPECTED);
+    expect(result.status).toBe("unverified");
+    expect(result.code).toBe("MALFORMED_RESPONSE");
+    expect(result.verifiedTarget).toBeUndefined();
+  }
+});
+
+test("a personal profile that fits every other shape is unverified, not a pass", () => {
+  for (const profileId of ["default", "personal", `${DSH_BRAIN_PROFILE}-copy`]) {
+    const result = evaluateExternalDshProof(proof({ ...DEDICATED, profileId }), EXPECTED);
     expect(result.status).toBe("unverified");
     expect(result.code).toBe("MALFORMED_RESPONSE");
     expect(result.verifiedTarget).toBeUndefined();
@@ -115,7 +130,7 @@ test("a version-only or unreadable reply is unverified rather than ready or abse
 test("an answer from another cycle or another runtime is not evidence", () => {
   const otherCycle = evaluateExternalDshProof(proof(DEDICATED, { cycleId: "cycle-0" }), EXPECTED);
   expect(otherCycle.status).toBe("unverified");
-  expect(otherCycle.code).toBe("MALFORMED_RESPONSE");
+  expect(otherCycle.code).toBe("STALE_ATTEMPT");
 
   const otherRuntime = evaluateExternalDshProof(
     proof({ ...DEDICATED, runtimeId: "fedcba9876543210fedcba9876543210" }),

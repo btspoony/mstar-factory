@@ -13,6 +13,7 @@ import {
   type ExternalDshPayload,
   type VerifiedDshTarget,
 } from "./dsh-check";
+import { DSH_BRAIN_PROFILE } from "./dsh-brain";
 import {
   createHostProofRunner,
   type HostProofEnvelope,
@@ -117,6 +118,8 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
       dshVersion: reference.dsh,
       cycleId: cycle.cycleId,
       runtimeId: cycle.runtimeId,
+      // The locked profile is a dependency of this build, never a field the answer supplies.
+      profileId: DSH_BRAIN_PROFILE,
     });
     // History means an *earlier* pass: the current pass is folded in only after its own
     // snapshot reads the flag, so the first verified answer is not its own history.
