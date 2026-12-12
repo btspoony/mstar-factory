@@ -91,6 +91,16 @@ test("only the complete positive set with intact controls is Go", () => {
   expect(decision.gaps).toEqual([]);
 });
 
+test("an unauthenticated account still proves the account stage", () => {
+  const decision = evaluateProbe(
+    run({ account: { ...positive("account"), outcome: "unauthenticated", account: "unauthenticated" } }),
+  );
+
+  expect(decision.verdict).toBe("go");
+  expect(decision.code).toBe(null);
+  expect(decision.gaps).toEqual([]);
+});
+
 test("partial evidence never becomes Go", () => {
   for (const missing of ["node", "dsh", "account", "home-override", "stop", "denied-fs"] as const) {
     const decision = evaluateProbe(run({ [missing]: null }));
@@ -149,6 +159,18 @@ test("a cached-only account answer is never Go", () => {
 
   const noStatus = evaluateProbe(run({ account: { ...positive("account"), account: null } }));
   expect(noStatus.verdict).toBe("no-go");
+
+  const unauthenticatedCached = evaluateProbe(
+    run({ account: { ...positive("account"), outcome: "unauthenticated", account: "unauthenticated", processes: 2 } }),
+  );
+  expect(unauthenticatedCached.verdict).toBe("no-go");
+  expect(unauthenticatedCached.code).toBe("CACHED_ACCOUNT");
+
+  const inconsistent = evaluateProbe(
+    run({ account: { ...positive("account"), outcome: "unauthenticated", account: "verified" } }),
+  );
+  expect(inconsistent.verdict).toBe("no-go");
+  expect(inconsistent.code).toBe("MALFORMED_RESPONSE");
 });
 
 test("a version outside the locked pair or a malformed answer is not Go", () => {

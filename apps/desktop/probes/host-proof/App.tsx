@@ -186,14 +186,10 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
     });
   }
 
-  // Stop is proven before the discovery it would otherwise invalidate: the pause lets
-  // the native check own its child, so the cancel reaches a live process group.
+  // Stop is proven before the discovery it would otherwise invalidate. `run` installs the
+  // attempt before its first await, so stop immediately; retry once only for a null attempt.
   const stopPending = runner.run({ check: "node" });
-  // The nsh runtime has no Promise.withResolvers; a one-shot timer is the available pause.
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, 100);
-  });
-  const stopped = runner.stop();
+  const stopped = runner.stop() ?? runner.stop();
   await stopPending;
   await cancelInFlight;
   const stopAttempt = stopped === null ? null : nativeAttemptToken("node", stopped.attemptId, stopped.cycleId);
@@ -227,13 +223,24 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
   // A home-level `$DSH_HOME` layer is applied after the profile layer; a stray row must be refused.
   const stray = `${dataDir}/${STRAY_HOME_LAYER}`;
   let override = "the home-level patch could not be written under ${dataDir}";
+  let previous: Uint8Array | null = null;
+  let wrote = false;
   try {
+    try {
+      previous = await readFile(stray);
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "ENOENT") throw error;
+    }
     await writeFile(stray, "- insert:\n    - id: probe-stray\n      name: '@deepseek-ai/dsh-host-webserver'\n");
+    wrote = true;
     const answer = await published(runner.run({ check: "dsh", runtimeId }));
     cases.push(envelopeCase("home-override", "dsh", answer, "the home-override attempt was superseded"));
     override = "";
   } finally {
-    if (override === "") await unlink(stray).catch(() => {});
+    if (wrote) {
+      if (previous === null) await unlink(stray).catch(() => {});
+      else await writeFile(stray, previous).catch(() => {});
+    }
   }
   if (override !== "") cases.push({ id: "home-override", outcome: "skipped", code: null, detail: override });
   return cases;

@@ -80,7 +80,8 @@ impl RuntimeProbe {
     /// profileId, dshHome, workspaceDir }`; the last three are the dedicated target's opaque
     /// identities, never a path.
     pub async fn dsh_check(attempt: String, runtime_id: String) -> String {
-        match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Composition)).await {
+        let options = Options::production_with_data_dir();
+        match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Composition)).await {
             Some(value) => value.to_string(),
             None => failed(),
         }
@@ -94,7 +95,8 @@ impl RuntimeProbe {
     /// prefetched, profileId, dshHome, workspaceDir }`; the last three are the dedicated target's
     /// opaque identities, never a path.
     pub async fn account_check(attempt: String, runtime_id: String) -> String {
-        match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Account)).await {
+        let options = Options::production_with_data_dir();
+        match off_thread(move || inspect_target(&options, &attempt, &runtime_id, Inspect::Account)).await {
             Some(value) => value.to_string(),
             None => failed(),
         }
@@ -114,6 +116,8 @@ struct Options {
     standard_paths: Vec<PathBuf>,
     /// The whole shell attempt, startup files included.
     deadline: Duration,
+    /// The bounded `<node> --version` read of the discovered runtime.
+    version_deadline: Duration,
     /// The most result bytes retained from the shell's standard output.
     output_cap: usize,
     /// The dedicated Foreman root instead of `<data dir>/foreman` (tests only).
@@ -130,9 +134,19 @@ impl Options {
                 .map(PathBuf::from)
                 .collect(),
             deadline: Duration::from_secs(10),
+            version_deadline: VERSION_DEADLINE,
             output_cap: 64 * 1024,
             foreman_root: None,
         }
+    }
+
+    /// [`Options::production`] plus the engine's data directory captured on the caller's thread.
+    /// `nsh_core::data_dir()` reads the engine's thread-local context and returns `None` inside
+    /// `off_thread`; `updater-native` likewise resolves its locator before moving the work.
+    fn production_with_data_dir() -> Self {
+        let mut options = Self::production();
+        options.foreman_root = nsh_core::data_dir().map(|data| data.join("foreman"));
+        options
     }
 }
 
@@ -222,7 +236,21 @@ fn check(options: &Options, attempt: &str) -> Value {
             let shell = identity.shell;
             // One bounded version read of the discovered node, outside the active lock so a cancel
             // still reaches it: the allowlisted observation the node check reports.
-            let version = node_version(&identity, &stop, generation);
+            let version = match node_version(
+                &identity,
+                &stop,
+                generation,
+                options.version_deadline,
+            ) {
+                Ok(version) => version,
+                Err(failure) => {
+                    return match settle(generation) {
+                        Some(RUNNING) => refusal_json(attempt, &failure),
+                        Some(code) => stopped_json(attempt, code),
+                        None => stopped_json(attempt, REPLACED),
+                    };
+                }
+            };
             let mut active = active_lock();
             match active.as_mut() {
                 Some(live) if live.generation == generation => {
@@ -1337,8 +1365,13 @@ fn found_json(attempt: &str, shell: Shell, runtime_id: &str, node_version: Optio
 
 /// One bounded, cancellable `<node> --version` read of a discovered node. Only a `vX.Y.Z`-shaped
 /// answer is returned; anything else stays `None`, so a caller can never read a claim it did not see.
-fn node_version(identity: &RuntimeIdentity, stop: &AtomicU8, generation: u64) -> Option<String> {
-    let output = run_child(
+fn node_version(
+    identity: &RuntimeIdentity,
+    stop: &AtomicU8,
+    generation: u64,
+    deadline: Duration,
+) -> Result<Option<String>, Failure> {
+    let output = match run_child(
         &identity.node.canonical,
         &[OsString::from("--version")],
         &[
@@ -1349,20 +1382,30 @@ fn node_version(identity: &RuntimeIdentity, stop: &AtomicU8, generation: u64) ->
         &std::env::temp_dir(),
         stop,
         generation,
-        VERSION_DEADLINE,
+        deadline,
         4096,
         true,
         |_| false,
-    )
-    .ok()?;
-    let text = std::str::from_utf8(&output).ok()?.trim().to_string();
+    ) {
+        Ok(output) => output,
+        // A bounded observation that timed out or was stopped is an unverified check, not a
+        // discovery with no version.
+        Err(failure) if failure.code == "TIMEOUT" || failure.kind == RefusalKind::Cancelled => {
+            return Err(failure);
+        }
+        Err(_) => return Ok(None),
+    };
+    let text = match std::str::from_utf8(&output) {
+        Ok(text) => text.trim().to_string(),
+        Err(_) => return Ok(None),
+    };
     let digits = text.strip_prefix('v').unwrap_or(&text);
     let parts: Vec<&str> = digits.split('.').collect();
     let shaped = parts.len() == 3
         && parts
             .iter()
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    shaped.then_some(text)
+    Ok(shaped.then_some(text))
 }
 
 fn missing_json(attempt: &str, shell: Shell, node_found: bool, dsh_found: bool) -> Value {
@@ -1428,7 +1471,7 @@ const PLUGIN_VERSION: &str = "0.1.0";
 /// SHA-256 of the shipped `index.js`; the installed plugin must be those bytes, not only that
 /// manifest. A user-installed package may replace it, and that answer is not this plugin's.
 const PLUGIN_INDEX_SHA256: &str =
-    "55d63bded2afc8cdaa48d3b105e1df2761cd981f5c6ada85280a5401abae989b";
+    "f3aea1be224272906e4e613af9c9066f6429f1b47b0c82739fa00f245debd0c9";
 /// The exact effective four-row tree `--dump-config` must print, in order.
 const ROWS: [(&str, &str); 4] = [
     ("credentials", "@deepseek-ai/dsh-credentials-local"),
@@ -1539,7 +1582,8 @@ fn run_inspection(
     *ids = Some(target_ids(&target));
     validate_composition(&target, uid)?;
     validate_effective_composition(identity, &target, stop, generation)?;
-    let (node_version, dsh_version) = locked_versions(identity, &target, stop, generation)?;
+    let (node_version, dsh_version) =
+        locked_versions(identity, &target, options.version_deadline, stop, generation)?;
     let opaque = target_ids(&target);
     if matches!(mode, Inspect::Composition) {
         return Ok(json!({
@@ -1894,6 +1938,7 @@ fn parse_dump(text: &str) -> Result<(), Failure> {
 fn locked_versions(
     identity: &RuntimeIdentity,
     target: &ForemanTarget,
+    deadline: Duration,
     stop: &AtomicU8,
     generation: u64,
 ) -> Result<(String, String), Failure> {
@@ -1904,7 +1949,7 @@ fn locked_versions(
         &target.root,
         stop,
         generation,
-        VERSION_DEADLINE,
+        deadline,
         4096,
         true,
         |_| false,
@@ -1926,7 +1971,7 @@ fn locked_versions(
         &target.root,
         stop,
         generation,
-        VERSION_DEADLINE,
+        deadline,
         4096,
         true,
         |_| false,
@@ -2110,10 +2155,13 @@ fn run_child(
             "OUTPUT_OVERFLOW",
             "a fixed runtime check wrote more than the probe retains",
         )),
-        ChildOutcome::Timeout => Err(Failure::unverified(
-            "TIMEOUT",
-            "a fixed runtime check did not finish within the deadline",
-        )),
+        ChildOutcome::Timeout => {
+            let _ = stop.compare_exchange(RUNNING, TIMEOUT, Ordering::SeqCst, Ordering::SeqCst);
+            Err(Failure::unverified(
+                "TIMEOUT",
+                "a fixed runtime check did not finish within the deadline",
+            ))
+        }
         ChildOutcome::Stopped(code) => Err(stopped_failure(code)),
         ChildOutcome::Eof | ChildOutcome::ReadError => Err(Failure::unverified(
             "RUNTIME_OUTPUT_MALFORMED",
@@ -2397,6 +2445,7 @@ mod tests {
             home: Some(home.to_path_buf()),
             standard_paths: standards.to_vec(),
             deadline: Duration::from_millis(deadline_ms),
+            version_deadline: VERSION_DEADLINE,
             output_cap: 64 * 1024,
             foreman_root: None,
         }
@@ -2590,6 +2639,44 @@ exit 1\n"
         assert_eq!(value["dshHome"].as_str().unwrap().len(), 16);
         assert_eq!(value["workspaceDir"].as_str().unwrap().len(), 16);
         assert_ne!(value["dshHome"], value["workspaceDir"]);
+    }
+
+    #[test]
+    fn a_node_version_timeout_is_unverified_without_an_identity() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("version-stall");
+        let bin = sandbox.dir("bin");
+        sandbox.script(
+            "bin/node",
+            "#!/bin/sh\ntrap '' TERM\nwhile :; do /bin/sleep 0.2; done\n",
+        );
+        fake_dsh_in(&sandbox, &bin);
+        let home = home_with(&sandbox, &bin.to_string_lossy(), "");
+        let mut options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        options.version_deadline = Duration::from_millis(300);
+        let started = Instant::now();
+
+        let handle = thread::spawn(move || check(&options, "version-stall-attempt"));
+        let mut last_pid = None;
+        while !handle.is_finished() {
+            if let Some(pid) = active_pid("version-stall-attempt") {
+                last_pid = Some(pid);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let value = handle.join().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(status(&value), "unverified");
+        assert_eq!(code(&value), "TIMEOUT");
+        assert!(value["runtimeId"].is_null());
+        assert!(active_pid("version-stall-attempt").is_none());
+        assert!(elapsed < Duration::from_secs(3), "timeout read took {elapsed:?}");
+        let pid = last_pid.expect("the version read owned a child");
+        assert!(
+            !process_alive(pid),
+            "the version-read child survived the bounded cleanup"
+        );
     }
 
     #[test]

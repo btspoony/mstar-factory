@@ -38,6 +38,16 @@ describe("satisfiesNodeRange", () => {
   });
 });
 
+describe("the shipped plugin manifest", () => {
+  it("carries the lock's dsh version in engines.dsh", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("./profiles/factory-official-plugin/package.json", import.meta.url), "utf8"),
+    ) as { engines?: { dsh?: unknown } };
+
+    expect(manifest.engines?.dsh).toBe(DSH_PIN.version);
+  });
+});
+
 interface WireEvidence {
   readonly pin: string;
   readonly turnEndReasonKinds: readonly string[];
