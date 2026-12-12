@@ -44,20 +44,57 @@ async function attempt(surface: ProbeSurface, check: string, work: () => Promise
   }
 }
 
-function environment() {
-  const env = process.env;
-  return {
-    keys: Object.keys(env).sort(),
-    path: env["PATH"] ?? null,
-    home: env["HOME"] ?? null,
-    dshHome: env["DSH_HOME"] ?? null,
-    mstarDshHome: env["MSTAR_DSH_HOME"] ?? null,
-  };
+interface EnvView {
+  readonly keys: readonly string[];
+  readonly path: string | null;
+  readonly home: string | null;
+  readonly dshHome: string | null;
+  readonly mstarDshHome: string | null;
 }
 
-async function collect(): Promise<ProbeAttempt[]> {
+/** A readable `process.env`, or the refusal that stopped it: a refused read is one row, not a dead probe. */
+type EnvRead = { readonly view: EnvView } | { readonly refusal: { readonly code: string; readonly detail: string } };
+
+function environment(): EnvRead {
+  try {
+    const env = process.env;
+    return {
+      view: {
+        keys: Object.keys(env).sort(),
+        path: env["PATH"] ?? null,
+        home: env["HOME"] ?? null,
+        dshHome: env["DSH_HOME"] ?? null,
+        mstarDshHome: env["MSTAR_DSH_HOME"] ?? null,
+      },
+    };
+  } catch (error) {
+    const { code, detail } = errorOf(error);
+    return { refusal: { code, detail: redactHostText(`${code}: ${detail}`) } };
+  }
+}
+
+/** The `process-env` row: the app's own view, or the host's refusal recorded as that row. */
+function environmentAttempt(env: EnvRead): Promise<ProbeAttempt> {
+  if ("refusal" in env) {
+    return Promise.resolve({
+      surface: "process-env",
+      check: "process.env",
+      status: env.refusal.code === "ERR_ACCESS_DENIED" ? "refused" : "failed",
+      detail: env.refusal.detail,
+    });
+  }
+  const { keys, path, home, dshHome, mstarDshHome } = env.view;
+  return attempt(
+    "process-env",
+    "process.env",
+    async () =>
+      `keys=${keys.join(",")} path=${path ?? "absent"} home=${home === null ? "absent" : "present"} ` +
+      `dsh_home=${dshHome ?? "absent"} mstar_dsh_home=${mstarDshHome ?? "absent"}`,
+  );
+}
+
+async function collect(env: EnvRead): Promise<ProbeAttempt[]> {
   const dataDir = process.dataDir;
-  const env = environment();
   const outside = "/etc/hosts";
   return [
     await attempt("runtime", "bundle", async () => `nsh bundle runs on ${process.platform}/${process.arch}`),
@@ -86,13 +123,7 @@ async function collect(): Promise<ProbeAttempt[]> {
     }),
     await attempt("fs-outside", `read ${outside}`, async () => `${(await readFile(outside, "utf8")).length} bytes`),
     await attempt("home-dir", "homedir()", async () => homedir()),
-    await attempt(
-      "process-env",
-      "process.env",
-      async () =>
-        `keys=${env.keys.join(",")} path=${env.path ?? "absent"} home=${env.home === null ? "absent" : "present"} ` +
-        `dsh_home=${env.dshHome ?? "absent"} mstar_dsh_home=${env.mstarDshHome ?? "absent"}`,
-    ),
+    await environmentAttempt(env),
   ];
 }
 
@@ -100,7 +131,7 @@ function summarize(attempts: readonly ProbeAttempt[]): string[] {
   return attempts.map((entry) => `${entry.surface} ${entry.check} → ${entry.status}: ${entry.detail}`);
 }
 
-async function writeReceipt(attempts: readonly ProbeAttempt[], decision: ProbeDecision): Promise<void> {
+async function writeReceipt(attempts: readonly ProbeAttempt[], decision: ProbeDecision, env: EnvRead): Promise<void> {
   const dataDir = process.dataDir;
   if (dataDir === null) throw new Error("the host configured no data directory");
   await mkdir(`${dataDir}/${PROBE_DIR}`, { recursive: true });
@@ -111,7 +142,7 @@ async function writeReceipt(attempts: readonly ProbeAttempt[], decision: ProbeDe
       dataDir,
       platform: process.platform,
       arch: process.arch,
-      environment: environment(),
+      environment: "view" in env ? env.view : { refused: env.refusal.detail },
     },
     attempts,
     decision,
@@ -120,11 +151,12 @@ async function writeReceipt(attempts: readonly ProbeAttempt[], decision: ProbeDe
 }
 
 async function run() {
-  const attempts = await collect();
+  const env = environment();
+  const attempts = await collect(env);
   const decision = evaluateProbe({ attempts, receiptWritten: true });
   let written = true;
   try {
-    await writeReceipt(attempts, decision);
+    await writeReceipt(attempts, decision, env);
   } catch {
     written = false;
   }

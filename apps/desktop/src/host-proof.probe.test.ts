@@ -14,7 +14,6 @@ const PROBE_CAPABILITIES = probeManifest.capabilities;
 const GAP_PROCESS = "capabilities.process.execute is empty: the app cannot run an external node or dsh";
 const GAP_NETWORK = "capabilities.network is empty: the app cannot reach a local DSH control endpoint";
 const GAP_FS = "capabilities.fs is ${dataDir} only: the app cannot read an external Node or DSH install";
-const GAP_HOME = "capabilities.homeDir is not granted: the app cannot resolve a home-relative DSH_HOME";
 
 test("the probe manifest never exceeds the app's capability ceiling", () => {
   expect(Object.keys(PROBE_CAPABILITIES).sort()).toEqual(["application", "fs", "windows"]);
@@ -83,8 +82,40 @@ test("every decisive surface refused is a No-Go naming each gap", () => {
   expect(decision.gaps).toContain(GAP_PROCESS);
   expect(decision.gaps).toContain(GAP_NETWORK);
   expect(decision.gaps).toContain(GAP_FS);
-  expect(decision.gaps).toContain(GAP_HOME);
-  expect(decision.gaps.length).toBe(4);
+  // A refused non-decisive surface is a row in the receipt, not a gap in the verdict.
+  expect(decision.gaps.length).toBe(3);
+});
+
+test("a partial run leaves the verdict unverified", () => {
+  const decision = evaluate({
+    attempts: [refused("process-execute", "node --version"), refused("network-connect", "tcp 127.0.0.1:4270")],
+  });
+  expect(decision.verdict).toBe("unverified");
+  expect(decision.reason).toContain("network-fetch");
+  expect(decision.reason).toContain("fs-outside");
+  expect(decision.gaps).toEqual([]);
+});
+
+test("a non-decisive refusal never decides No-Go", () => {
+  const decided = evaluate({
+    attempts: [
+      answered("process-execute"),
+      answered("network-connect"),
+      answered("network-fetch"),
+      answered("fs-outside"),
+      refused("home-dir", "homedir()"),
+      refused("fs-data", "read/write host-proof-probe"),
+      refused("process-env", "process.env"),
+    ],
+  });
+  expect(decided.verdict).toBe("go");
+  expect(decided.gaps).toEqual([]);
+
+  const alone = evaluate({
+    attempts: [answered("runtime"), refused("home-dir"), refused("fs-data"), refused("process-env")],
+  });
+  expect(alone.verdict).toBe("unverified");
+  expect(alone.gaps).toEqual([]);
 });
 
 test("one decisive surface that answered is the only path to Go", () => {

@@ -65,7 +65,6 @@ const GAPS: Record<string, string> = {
   "network-connect": "capabilities.network is empty: the app cannot reach a local DSH control endpoint",
   "network-fetch": "capabilities.network is empty: the app cannot reach a local DSH control endpoint",
   "fs-outside": "capabilities.fs is ${dataDir} only: the app cannot read an external Node or DSH install",
-  "home-dir": "capabilities.homeDir is not granted: the app cannot resolve a home-relative DSH_HOME",
 };
 
 function isAttempt(value: unknown): value is ProbeAttempt {
@@ -86,9 +85,11 @@ function unverified(reason: string): ProbeDecision {
 }
 
 /**
- * The one decision: `go` needs a decisive surface that answered; every decisive
- * surface refused is `no-go` with the exact gaps; anything unreadable, errored or
- * unretained is `unverified`, never a claim that the host lacks the capability.
+ * The one decision: `go` needs a decisive surface that answered; `no-go` needs
+ * every decisive surface asked and refused, with the exact gaps; a decisive
+ * surface left unasked, and anything unreadable, errored or unretained, is
+ * `unverified`, never a claim that the host lacks the capability. A refused
+ * non-decisive surface (a home dir, the data dir, `process.env`) decides nothing.
  */
 export function evaluateProbe(run: ProbeRun | null | undefined): ProbeDecision {
   if (run === null || run === undefined || !Array.isArray(run.attempts)) {
@@ -107,7 +108,8 @@ export function evaluateProbe(run: ProbeRun | null | undefined): ProbeDecision {
   if (failed !== undefined) {
     return unverified(`UNKNOWN_ERROR: ${failed.surface} ended without a capability answer (${failed.detail})`);
   }
-  const answered = run.attempts.filter((attempt) => attempt.status === "answered" && DECISIVE.includes(attempt.surface));
+  const decisive = run.attempts.filter((attempt) => DECISIVE.includes(attempt.surface));
+  const answered = decisive.filter((attempt) => attempt.status === "answered");
   if (answered.length > 0) {
     return {
       verdict: "go",
@@ -115,14 +117,14 @@ export function evaluateProbe(run: ProbeRun | null | undefined): ProbeDecision {
       gaps: [],
     };
   }
-  const refused = run.attempts.filter((attempt) => attempt.status === "refused");
-  if (refused.length === 0) {
-    return unverified("HOST_PATH_UNAVAILABLE: no decisive surface was asked");
+  const unasked = DECISIVE.filter((surface) => !decisive.some((attempt) => attempt.surface === surface));
+  if (unasked.length > 0) {
+    return unverified(`HOST_PATH_UNAVAILABLE: no answer for ${unasked.join(", ")}; a partial run decides nothing`);
   }
-  const gaps = [...new Set(refused.map((attempt) => GAPS[attempt.surface]).filter((gap) => gap !== undefined))];
+  const gaps = [...new Set(decisive.map((attempt) => GAPS[attempt.surface]).filter((gap) => gap !== undefined))];
   return {
     verdict: "no-go",
-    reason: `every decisive surface refused: ${refused.map((attempt) => `${attempt.surface} ${attempt.detail}`).join(", ")}`,
+    reason: `every decisive surface refused: ${decisive.map((attempt) => `${attempt.surface} ${attempt.detail}`).join(", ")}`,
     gaps,
   };
 }

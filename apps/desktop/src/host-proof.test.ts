@@ -231,6 +231,31 @@ test("drops a superseded attempt and lets no late answer override the retry", as
   expect(runner.current()).toBe(live);
 });
 
+test("redacts credentials inside a published payload without changing its shape", async () => {
+  const runner = createHostProofRunner(
+    () =>
+      Promise.resolve({
+        outcome: "verified",
+        code: null,
+        summary: "node 24.1.0",
+        payload: {
+          version: "24.1.0",
+          build: 42,
+          ok: true,
+          nested: { token: "sk-live-abcdefghijklmnopqrstuvwx", list: ["plain", "api_key=abcdefgh1234"] },
+        },
+      }),
+    { schedule: manualSchedule().schedule },
+  );
+  const envelope = envelopeOf(await runner.run({ check: "node" }));
+  expect(envelope.payload).toEqual({
+    version: "24.1.0",
+    build: 42,
+    ok: true,
+    nested: { token: "[redacted]", list: ["plain", "api_key=[redacted]"] },
+  });
+});
+
 test("redacts credential shapes from every summary that leaves HostProof", async () => {
   const base64url43 = `Zx9_${"A".repeat(39)}`;
   const bearer = `Bearer ${"fake-credential-value-".repeat(2)}`;
