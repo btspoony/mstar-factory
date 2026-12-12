@@ -161,7 +161,8 @@ Shared code never sees either adapter:
 ```ts
 export async function openLeaseDb(stateDir: string, open: StoreOpener): Promise<LeaseDb> {
   await mkdir(stateDir, { recursive: true });
-  const connection = open(join(stateDir, "hub-state.sqlite"));
+  const path = join(stateDir, "hub-state.sqlite");
+  const connection = open(path);
   connection.exec("PRAGMA journal_mode = WAL");
   // schema, migrations, close-on-failure...
   return { path, connection, close: () => connection.close() };
