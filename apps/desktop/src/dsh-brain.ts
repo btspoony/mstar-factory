@@ -12,6 +12,7 @@ import type {
   BrainCheckRequest,
   BrainDescriptor,
 } from "./brain-check";
+import { nativeAttemptToken } from "./host-proof";
 
 /** The dedicated query-only profile external setup installs. */
 export const DSH_BRAIN_PROFILE = "factory-brain";
@@ -37,10 +38,10 @@ export const DSH_BRAIN_DESCRIPTOR: BrainDescriptor = {
   plugin: DSH_BRAIN_PLUGIN,
 };
 
-/** The attempt token the native side echoes; only letters, digits, `-` and `_` are accepted. */
+/** The attempt token the native side echoes; the account stage's own prefix keeps it apart from
+ * the node and DSH attempts of the same cycle. */
 export function attemptOf(request: Pick<BrainCheckRequest, "cycleId" | "attemptId">): string | null {
-  const attempt = `a${request.attemptId}-${request.cycleId}`;
-  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(attempt) ? attempt : null;
+  return nativeAttemptToken("account", request.attemptId, request.cycleId);
 }
 
 interface Parsed {
@@ -62,8 +63,12 @@ const NATIVE_ACCOUNT_CODES: Readonly<Record<string, BrainAccountCode>> = {
   RUNTIME_STALE: "ACCOUNT_STALE_RUNTIME",
   RUNTIME_INVALID: "ACCOUNT_STALE_RUNTIME",
   STALE_ATTEMPT: "ACCOUNT_STALE_RUNTIME",
+  NODE_VERSION_MISMATCH: "ACCOUNT_STALE_RUNTIME",
+  DSH_VERSION_MISMATCH: "ACCOUNT_STALE_RUNTIME",
   FOREMAN_TARGET_MISSING: "FOREMAN_TARGET_MISSING",
   FOREMAN_TARGET_UNSAFE: "FOREMAN_TARGET_UNSAFE",
+  CANDIDATE_UNRESOLVED: "FOREMAN_TARGET_MISSING",
+  CANDIDATE_UNSAFE: "FOREMAN_TARGET_UNSAFE",
   COMPOSITION_MISMATCH: "ACCOUNT_COMPOSITION_MISMATCH",
   PLUGIN_MISMATCH: "ACCOUNT_PLUGIN_MISSING",
   TIMEOUT: "ACCOUNT_ROUTE_UNAVAILABLE",

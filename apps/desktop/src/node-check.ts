@@ -3,14 +3,14 @@
  * no environment, starts nothing and exposes no path, so the console has one way to turn an
  * attempt into a verdict.
  *
- * The range and the reference version mirror the Hub pin and its release lock. Desktop keeps that
- * evidence as its own constants: a Hub runtime dependency would couple the console to the CLI's
- * install layout.
+ * The range and the reference version come from the Hub release lock, the same JSON the probe and
+ * the guidance read: one re-pin moves every reader, and nothing here restates a version.
  */
+import releaseLock from "../../../packages/hub/src/release-lock.json";
 import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from "./host-proof";
 
-/** The compatibility evidence every verdict uses. */
-export const DESKTOP_NODE_RANGE = "^24.22.3 || >=26.13.1";
+/** The compatibility evidence every verdict uses; the release lock owns the range. */
+export const DESKTOP_NODE_RANGE: string = releaseLock.nodeRange;
 
 /** What a proven `node` attempt must carry: the selected runtime's version and the opaque identity
  * the native pass registered. Either one missing proves no runtime. */

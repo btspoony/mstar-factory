@@ -65,6 +65,8 @@ test("refuses a DSH check without a current-cycle node pass and never probes", a
   const covered = await controller.check();
   expect(covered.status).toBe("unverified");
   expect(covered.code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(covered.cycleId).toBeNull();
+  expect(covered.attemptId).toBeNull();
   expect(covered.verifiedTarget).toBeUndefined();
   expect(covered.guidance).toBeNull();
   expect(requests).toEqual([]);
@@ -86,7 +88,8 @@ test("binds the pass to the node cycle and the proven runtime", async () => {
   expect(snapshot.attemptId).toBe(1);
   expect(snapshot.verifiedTarget?.runtimeId).toBe(RUNTIME);
   expect(snapshot.verifiedTarget?.version).toBe(LOCKED_DSH);
-  expect(snapshot.previouslyVerified).toBe(true);
+  // The current answer is not its own history: only an earlier pass sets this.
+  expect(snapshot.previouslyVerified).toBe(false);
   expect(snapshot.guidance).toBeNull();
 });
 
@@ -158,10 +161,57 @@ test("a superseded node cycle invalidates the earlier pass and retires its bindi
   const stale = await controller.check(NODE_PASS);
   expect(stale.status).toBe("unverified");
   expect(stale.code).toBe("NODE_PREREQUISITE_MISSING");
+  // A refusal names the cycle it refused, not the identity of the pass that was on screen.
+  expect(stale.cycleId).toBe("cycle-1");
+  expect(stale.attemptId).toBeNull();
+  expect(stale.verifiedTarget).toBeUndefined();
 
   const changedRuntime = await controller.check({ ...nextCycle, runtimeId: "fedcba9876543210fedcba9876543210" });
   expect(changedRuntime.status).toBe("unverified");
   expect(changedRuntime.code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(changedRuntime.cycleId).toBe("cycle-2");
+  expect(changedRuntime.attemptId).toBeNull();
+});
+
+test("a settled pass is final: a later stop keeps its verdict and target", async () => {
+  const { transport, requests, release } = heldTransport();
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  const pending = controller.check(NODE_PASS);
+  await flush();
+  release(0, verify(requests[0]));
+  const settled = await pending;
+  expect(settled.status).toBe("verified");
+
+  controller.stop();
+  const state = controller.state();
+  expect(state).toBe(settled);
+  expect(state.status).toBe("verified");
+  expect(state.code).toBeNull();
+  expect(state.verifiedTarget?.runtimeId).toBe(RUNTIME);
+});
+
+test("a settled refusal is final too: a later stop does not rewrite it", async () => {
+  const { transport, requests, release } = heldTransport();
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  const pending = controller.check(NODE_PASS);
+  await flush();
+  release(0, verify(requests[0], "0.3.0-rc.2"));
+  const settled = await pending;
+  expect(settled.status).toBe("incompatible");
+  expect(settled.code).toBe("VERSION_MISMATCH");
+
+  controller.stop();
+  expect(controller.state()).toBe(settled);
+  expect(controller.state().status).toBe("incompatible");
+});
+
+test("a second pass in the same cycle reports the earlier one as history", async () => {
+  const transport: HostProofTransport = (request) => Promise.resolve(verify(request));
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  expect((await controller.check(NODE_PASS)).previouslyVerified).toBe(false);
+  const again = await controller.check(NODE_PASS);
+  expect(again.status).toBe("verified");
+  expect(again.previouslyVerified).toBe(true);
 });
 
 test("hide and reopen restores the live check without cancelling or restarting it", async () => {
