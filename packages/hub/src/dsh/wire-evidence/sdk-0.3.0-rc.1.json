@@ -1,5 +1,5 @@
 {
-  "pin": "0.2.3-alpha.3",
+  "pin": "0.3.0-rc.1",
   "initialize": {
     "paramsKeys": [
       "cwd",
@@ -14,6 +14,9 @@
     "messageId"
   ],
   "eventTypes": [
+    "permission/preset",
+    "sandbox/mode",
+    "approval/policy",
     "agent/inbox/spliced",
     "turn/start",
     "step/start",

@@ -23,7 +23,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,7 +76,9 @@ impl RuntimeProbe {
     /// `$DSH_HOME/cordis.patch.yml` home layer) is exactly the query-only four-row tree. The
     /// official plugin must be the shipped manifest and source bytes. `runtimeId` is the opaque
     /// handle a `found` environment check issued. Answers `{ status: "verified" | "incompatible" |
-    /// "unverified" | "cancelled", code, reason, attempt, runtimeId, version, nodeVersion }`.
+    /// "unverified" | "cancelled", code, reason, attempt, runtimeId, version, nodeVersion,
+    /// profileId, dshHome, workspaceDir }`; the last three are the dedicated target's opaque
+    /// identities, never a path.
     pub async fn dsh_check(attempt: String, runtime_id: String) -> String {
         match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Composition)).await {
             Some(value) => value.to_string(),
@@ -89,7 +91,8 @@ impl RuntimeProbe {
     /// is revalidated before use and the whole child is bounded and cancellable. Answers
     /// `{ status: "verified" | "unauthenticated" | "unverified" | "cancelled", code, reason,
     /// attempt, runtimeId, target, profile, plugin, pluginVersion, processes, getProfileCalls,
-    /// prefetched }`.
+    /// prefetched, profileId, dshHome, workspaceDir }`; the last three are the dedicated target's
+    /// opaque identities, never a path.
     pub async fn account_check(attempt: String, runtime_id: String) -> String {
         match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Account)).await {
             Some(value) => value.to_string(),
@@ -217,6 +220,9 @@ fn check(options: &Options, attempt: &str) -> Value {
     match discover(options, &stop, generation) {
         Ok(Discovery::Found(identity)) => {
             let shell = identity.shell;
+            // One bounded version read of the discovered node, outside the active lock so a cancel
+            // still reaches it: the allowlisted observation the node check reports.
+            let version = node_version(&identity, &stop, generation);
             let mut active = active_lock();
             match active.as_mut() {
                 Some(live) if live.generation == generation => {
@@ -224,7 +230,7 @@ fn check(options: &Options, attempt: &str) -> Value {
                     if code == RUNNING {
                         let id = register_identity(attempt, identity, runtime_id);
                         *active = None;
-                        found_json(attempt, shell, &id)
+                        found_json(attempt, shell, &id, version.as_deref())
                     } else {
                         *active = None;
                         stopped_json(attempt, code)
@@ -1178,7 +1184,7 @@ fn idle_json(attempt: &str) -> Value {
     })
 }
 
-fn found_json(attempt: &str, shell: Shell, runtime_id: &str) -> Value {
+fn found_json(attempt: &str, shell: Shell, runtime_id: &str, node_version: Option<&str>) -> Value {
     json!({
         "status": "found",
         "code": Value::Null,
@@ -1187,7 +1193,39 @@ fn found_json(attempt: &str, shell: Shell, runtime_id: &str) -> Value {
         "runtimeId": runtime_id,
         "shell": shell.name(),
         "tools": { "node": "found", "dsh": "found" },
+        // The discovered node's own report; `null` when the read yielded no version.
+        "nodeVersion": node_version,
     })
+}
+
+/// One bounded, cancellable `<node> --version` read of a discovered node. Only a `vX.Y.Z`-shaped
+/// answer is returned; anything else stays `None`, so a caller can never read a claim it did not see.
+fn node_version(identity: &RuntimeIdentity, stop: &AtomicU8, generation: u64) -> Option<String> {
+    let output = run_child(
+        &identity.node.canonical,
+        &[OsString::from("--version")],
+        &[
+            ("PATH".into(), OsString::from(BASELINE_PATH)),
+            ("NO_COLOR".into(), OsString::from("1")),
+            ("TERM".into(), OsString::from("dumb")),
+        ],
+        &std::env::temp_dir(),
+        stop,
+        generation,
+        VERSION_DEADLINE,
+        4096,
+        true,
+        |_| false,
+    )
+    .ok()?;
+    let text = std::str::from_utf8(&output).ok()?.trim().to_string();
+    let digits = text.strip_prefix('v').unwrap_or(&text);
+    let parts: Vec<&str> = digits.split('.').collect();
+    let shaped = parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    shaped.then_some(text)
 }
 
 fn missing_json(attempt: &str, shell: Shell, node_found: bool, dsh_found: bool) -> Value {
@@ -1232,8 +1270,20 @@ fn failed() -> String {
 
 // --- The dedicated DSH target and its fixed checks --------------------------------------
 
-/// The one DSH release the desktop accepts; the Hub pin is evidence, never a runtime import.
-const PINNED_DSH: &str = "0.2.3-alpha.3";
+/// The one app release lock (`packages/hub/src/release-lock.json`): read at build time, so the
+/// desktop can never accept a DSH release the Hub does not ship. The version is derived from it.
+const RELEASE_LOCK: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../packages/hub/src/release-lock.json"
+));
+
+/// The one DSH release the desktop accepts; the Hub lock is the only handwriting, never a copy.
+static PINNED_DSH: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(RELEASE_LOCK)
+        .ok()
+        .and_then(|lock| lock.get("dsh").and_then(Value::as_str).map(str::to_owned))
+        .expect("release-lock.json must name the dsh version")
+});
 /// The query-only profile external setup installs under the dedicated DSH home.
 const PROFILE: &str = "factory-brain";
 const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
@@ -1302,6 +1352,7 @@ fn inspect_target(options: &Options, attempt: &str, runtime_id: &str, mode: Insp
                 "RUNTIME_INVALID",
                 "a runtime identity is 32 lowercase hexadecimal characters",
             ),
+            None,
         );
     }
     let Some(identity) = registered_identity(runtime_id) else {
@@ -1312,17 +1363,20 @@ fn inspect_target(options: &Options, attempt: &str, runtime_id: &str, mode: Insp
                 "RUNTIME_STALE",
                 "the runtime identity is not one this process discovered",
             ),
+            None,
         );
     };
     let (generation, stop) = begin(attempt, false);
-    match run_inspection(options, &identity, attempt, runtime_id, mode, &stop, generation) {
+    // Once the dedicated target resolves, even a refusal names it by the same opaque identities.
+    let mut ids: Option<TargetIds> = None;
+    match run_inspection(options, &identity, attempt, runtime_id, mode, &stop, generation, &mut ids) {
         Ok(value) => match settle(generation) {
             Some(RUNNING) => value,
             Some(code) => target_cancelled(attempt, code),
             None => target_cancelled(attempt, REPLACED),
         },
         Err(failure) => match settle(generation) {
-            Some(RUNNING) => target_refusal(attempt, runtime_id, &failure),
+            Some(RUNNING) => target_refusal(attempt, runtime_id, &failure, ids.as_ref()),
             Some(code) => target_cancelled(attempt, code),
             None => target_cancelled(attempt, REPLACED),
         },
@@ -1337,13 +1391,16 @@ fn run_inspection(
     mode: Inspect,
     stop: &AtomicU8,
     generation: u64,
+    ids: &mut Option<TargetIds>,
 ) -> Result<Value, Failure> {
     let uid = unsafe { libc::getuid() };
     revalidate(identity, uid)?;
     let target = foreman_target(options, uid)?;
+    *ids = Some(target_ids(&target));
     validate_composition(&target, uid)?;
     validate_effective_composition(identity, &target, stop, generation)?;
     let (node_version, dsh_version) = locked_versions(identity, &target, stop, generation)?;
+    let opaque = target_ids(&target);
     if matches!(mode, Inspect::Composition) {
         return Ok(json!({
             "status": "verified",
@@ -1353,6 +1410,9 @@ fn run_inspection(
             "runtimeId": runtime_id,
             "version": dsh_version,
             "nodeVersion": node_version,
+            "profileId": opaque.profile,
+            "dshHome": opaque.dsh_home,
+            "workspaceDir": opaque.workspace,
         }));
     }
     let output = run_account(identity, &target, attempt, runtime_id, stop, generation)?;
@@ -1378,6 +1438,9 @@ fn run_inspection(
         "attempt": attempt,
         "runtimeId": runtime_id,
         "target": target_identity(&target),
+        "profileId": opaque.profile,
+        "dshHome": opaque.dsh_home,
+        "workspaceDir": opaque.workspace,
         "profile": PROFILE,
         "plugin": PLUGIN_NAME,
         "pluginVersion": PLUGIN_VERSION,
@@ -1387,23 +1450,33 @@ fn run_inspection(
     }))
 }
 
-fn target_refusal(attempt: &str, runtime_id: &str, failure: &Failure) -> Value {
+fn target_refusal(attempt: &str, runtime_id: &str, failure: &Failure, ids: Option<&TargetIds>) -> Value {
     let status = match failure.kind {
         RefusalKind::Unverified => "unverified",
         RefusalKind::Incompatible => "incompatible",
         RefusalKind::Cancelled => "cancelled",
     };
-    json!({
+    let mut value = json!({
         "status": status,
         "code": failure.code,
         "reason": failure.reason,
         "attempt": attempt,
         "runtimeId": if failure.kind == RefusalKind::Cancelled { Value::Null } else { Value::String(runtime_id.to_string()) },
-    })
+        // A refusal before the target resolves names no target; the fields stay present and null.
+        "profileId": Value::Null,
+        "dshHome": Value::Null,
+        "workspaceDir": Value::Null,
+    });
+    if let Some(ids) = ids {
+        value["profileId"] = Value::String(ids.profile.to_string());
+        value["dshHome"] = Value::String(ids.dsh_home.clone());
+        value["workspaceDir"] = Value::String(ids.workspace.clone());
+    }
+    value
 }
 
 fn target_cancelled(attempt: &str, code: u8) -> Value {
-    target_refusal(attempt, "", &stopped_failure(code))
+    target_refusal(attempt, "", &stopped_failure(code), None)
 }
 
 /// Revalidation is part of the check, not the discovery: a replaced executable, a changed
@@ -1534,7 +1607,7 @@ fn validate_composition(target: &ForemanTarget, uid: u32) -> Result<(), Failure>
             .get("engines")
             .and_then(|engines| engines.get("dsh"))
             .and_then(Value::as_str)
-            != Some(PINNED_DSH)
+            != Some(PINNED_DSH.as_str())
     {
         return Err(Failure::incompatible(
             "PLUGIN_MISMATCH",
@@ -1703,7 +1776,7 @@ fn locked_versions(
         true,
         |_| false,
     )?)?;
-    if dsh.trim() != PINNED_DSH {
+    if dsh.trim() != PINNED_DSH.as_str() {
         return Err(Failure::incompatible(
             "DSH_VERSION_MISMATCH",
             "the resolved dsh does not report the locked release",
@@ -1959,6 +2032,32 @@ fn target_identity(target: &ForemanTarget) -> String {
     format!("{hash:016x}")
 }
 
+/// One dedicated target's opaque identities: the profile the checks run and a 16-hex hash of each
+/// directory. No path leaves the process, so a caller can correlate a cycle without learning one.
+struct TargetIds {
+    profile: &'static str,
+    dsh_home: String,
+    workspace: String,
+}
+
+fn target_ids(target: &ForemanTarget) -> TargetIds {
+    TargetIds {
+        profile: PROFILE,
+        dsh_home: path_identity(&target.home),
+        workspace: path_identity(&target.workspace),
+    }
+}
+
+/// One path as a 16-hex opaque identity: FNV-1a 64 of its own bytes, never the path itself.
+fn path_identity(path: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_os_str().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 // --- Discovery result ------------------------------------------------------------------
 
 enum Discovery {
@@ -2204,9 +2303,10 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v24.23.0\\n'; exit 0; fi\nexec /bin/sh \"$@\"\n",
         );
         let code = if status == "unverified" { "\"ACCOUNT_QUERY_FAILED\"" } else { "null" };
+        let pinned = PINNED_DSH.as_str();
         let body = format!(
             "#!/usr/bin/env node\n\
-if [ \"$1\" = \"--version\" ]; then printf '0.2.3-alpha.3\\n'; exit 0; fi\n\
+if [ \"$1\" = \"--version\" ]; then printf '{pinned}\\n'; exit 0; fi\n\
 if [ \"$1\" = \"--profile\" ] && [ \"$3\" = \"--dump-config\" ]; then\n\
   if [ -f \"$DSH_HOME/dump.txt\" ]; then cat \"$DSH_HOME/dump.txt\"; exit 0; fi\n\
   printf '# == %s\\n' \"$DSH_HOME/profiles/factory-brain/cordis.patch.yml\"\n\
@@ -2241,7 +2341,10 @@ exit 1\n"
         fs::write(profile.join("cordis.patch.yml"), COMPOSITION).unwrap();
         fs::write(
             plugin.join("package.json"),
-            "{\"name\":\"@mstar-factory/dsh-brain-check\",\"version\":\"0.1.0\",\"type\":\"module\",\"main\":\"index.js\",\"engines\":{\"dsh\":\"0.2.3-alpha.3\"}}\n",
+            &format!(
+                "{{\"name\":\"@mstar-factory/dsh-brain-check\",\"version\":\"0.1.0\",\"type\":\"module\",\"main\":\"index.js\",\"engines\":{{\"dsh\":\"{}\"}}}}\n",
+                PINNED_DSH.as_str()
+            ),
         )
         .unwrap();
         let shipped = shipped_plugin();
@@ -2280,7 +2383,7 @@ exit 1\n"
             serde_json::from_slice(&fs::read(shipped.join("package.json")).unwrap()).unwrap();
         assert_eq!(manifest["name"], PLUGIN_NAME);
         assert_eq!(manifest["version"], PLUGIN_VERSION);
-        assert_eq!(manifest["engines"]["dsh"], PINNED_DSH);
+        assert_eq!(manifest["engines"]["dsh"], PINNED_DSH.as_str());
     }
 
     #[test]
@@ -2305,9 +2408,45 @@ exit 1\n"
         let value = inspect_target(&options, "dsh-check-attempt", &runtime_id, Inspect::Composition);
 
         assert_eq!(status(&value), "verified", "{value}");
-        assert_eq!(value["version"], "0.2.3-alpha.3");
+        assert_eq!(value["version"], PINNED_DSH.as_str());
         assert_eq!(value["nodeVersion"], "v24.23.0");
         assert_eq!(value["runtimeId"], runtime_id);
+        // The dedicated target's opaque identities: a profile id and two 16-hex path hashes.
+        assert_eq!(value["profileId"], "factory-brain");
+        assert_eq!(value["dshHome"].as_str().unwrap().len(), 16);
+        assert_eq!(value["workspaceDir"].as_str().unwrap().len(), 16);
+        assert_ne!(value["dshHome"], value["workspaceDir"]);
+    }
+
+    #[test]
+    fn the_found_result_carries_the_discovered_node_version() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("node-version");
+        let bin = sandbox.dir("bin");
+        versioned_runtime(&sandbox, &bin, "unauthenticated", 1, 1);
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "node-version-env");
+
+        assert_eq!(status(&value), "found", "{value}");
+        assert_eq!(value["nodeVersion"], "v24.23.0");
+    }
+
+    #[test]
+    fn a_node_that_reports_no_version_is_discovery_only() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("node-unversioned");
+        let bin = sandbox.dir("bin");
+        fake_node_in(&sandbox, &bin);
+        fake_dsh_in(&sandbox, &bin);
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "node-unversioned-env");
+
+        assert_eq!(status(&value), "found", "{value}");
+        assert!(value["nodeVersion"].is_null(), "{value}");
     }
 
     #[test]
@@ -2385,6 +2524,9 @@ exit 1\n"
         assert_eq!(value["prefetched"], false);
         assert_eq!(value["profile"], "factory-brain");
         assert_eq!(value["target"].as_str().unwrap().len(), 16);
+        assert_eq!(value["profileId"], "factory-brain");
+        assert_eq!(value["dshHome"].as_str().unwrap().len(), 16);
+        assert_eq!(value["workspaceDir"].as_str().unwrap().len(), 16);
     }
 
     #[test]

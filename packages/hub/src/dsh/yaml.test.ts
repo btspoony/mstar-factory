@@ -35,6 +35,19 @@ describe("normalizeDump", () => {
     ]);
   });
 
+  it("returns a plugin the loader resolved against the overlay's directory to its relative name", () => {
+    const tree = normalizeDump(
+      `- name: file:///checkout/profiles/factory-carrier-plugin.ts\n- name: file:///checkout/profiles-other/plugin.ts\n`,
+      HOME,
+      "/checkout/profiles/foreman-sdk.yml",
+    );
+
+    expect(tree).toEqual([
+      { name: "./factory-carrier-plugin.ts" },
+      { name: "file:///checkout/profiles-other/plugin.ts" },
+    ]);
+  });
+
   it("serializes with two-space indentation and one trailing newline", () => {
     const text = serializeTree(normalizeDump("- id: a\n", HOME));
 
