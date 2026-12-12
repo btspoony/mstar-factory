@@ -7,28 +7,17 @@ import {
 } from "./dsh-check";
 import type { HostProofEnvelope } from "./host-proof";
 
-const LOCKED_DSH = "0.2.3-alpha.3";
+const LOCKED_DSH = "0.3.0-rc.1";
 const RUNTIME = "0123456789abcdef0123456789abcdef";
 const CYCLE = "cycle-1";
 const EXPECTED: DshExpectation = { dshVersion: LOCKED_DSH, cycleId: CYCLE, runtimeId: RUNTIME };
-
-/** The query-only four-row tree the dedicated profile carries. */
-const QUERY_ONLY_ROWS = [
-  { id: "credentials" },
-  { id: "authorization" },
-  { id: "deepseek-account" },
-  { id: "factory-brain-check" },
-];
 
 const DEDICATED: ExternalDshPayload = {
   runtimeId: RUNTIME,
   version: LOCKED_DSH,
   profileId: "factory-brain",
-  dshHome: "foreman-home-1",
-  workspaceDir: "foreman-workspace-1",
-  isDedicatedHome: true,
-  isDedicatedWorkspace: true,
-  effectiveRows: QUERY_ONLY_ROWS,
+  dshHome: "0123456789abcdef",
+  workspaceDir: "fedcba9876543210",
 };
 
 function proof(
@@ -47,7 +36,7 @@ function proof(
   };
 }
 
-test("a locked version in the query-only composition on a dedicated home and workspace is verified", () => {
+test("a locked version naming the proven profile and dedicated target is verified", () => {
   const result = evaluateExternalDshProof(proof(DEDICATED), EXPECTED);
   expect(result.status).toBe("verified");
   expect(result.code).toBeNull();
@@ -56,18 +45,18 @@ test("a locked version in the query-only composition on a dedicated home and wor
     runtimeId: RUNTIME,
     version: LOCKED_DSH,
     profileId: "factory-brain",
-    dshHome: "foreman-home-1",
-    workspaceDir: "foreman-workspace-1",
+    dshHome: "0123456789abcdef",
+    workspaceDir: "fedcba9876543210",
   });
 });
 
-test("a reply that omits the profile, a target identity or the composition is unverified", () => {
+test("a reply that omits the profile or a target identity is unverified", () => {
   const partial: ExternalDshPayload[] = [
-    { runtimeId: RUNTIME, version: LOCKED_DSH, dshHome: "foreman-home-1", workspaceDir: "foreman-workspace-1", effectiveRows: QUERY_ONLY_ROWS },
-    { runtimeId: RUNTIME, version: LOCKED_DSH, profileId: "factory-brain", workspaceDir: "foreman-workspace-1", effectiveRows: QUERY_ONLY_ROWS },
-    { runtimeId: RUNTIME, version: LOCKED_DSH, profileId: "factory-brain", dshHome: "foreman-home-1", effectiveRows: QUERY_ONLY_ROWS },
-    { ...DEDICATED, effectiveRows: undefined },
+    { runtimeId: RUNTIME, version: LOCKED_DSH, dshHome: "0123456789abcdef", workspaceDir: "fedcba9876543210" },
+    { runtimeId: RUNTIME, version: LOCKED_DSH, profileId: "factory-brain", workspaceDir: "fedcba9876543210" },
+    { runtimeId: RUNTIME, version: LOCKED_DSH, profileId: "factory-brain", dshHome: "0123456789abcdef" },
     { ...DEDICATED, profileId: "" },
+    { ...DEDICATED, dshHome: "/home/me/.dsh" },
   ];
   for (const payload of partial) {
     const result = evaluateExternalDshProof(proof(payload), EXPECTED);
@@ -78,40 +67,22 @@ test("a reply that omits the profile, a target identity or the composition is un
 });
 
 test("a lock-time version that differs from the locked pair is incompatible", () => {
-  const result = evaluateExternalDshProof(proof({ ...DEDICATED, version: "0.2.3-alpha.2" }), EXPECTED);
+  const result = evaluateExternalDshProof(proof({ ...DEDICATED, version: "0.3.0-rc.0" }), EXPECTED);
   expect(result.status).toBe("incompatible");
   expect(result.code).toBe("VERSION_MISMATCH");
-  expect(result.observedVersion).toBe("0.2.3-alpha.2");
+  expect(result.observedVersion).toBe("0.3.0-rc.0");
   expect(result.verifiedTarget).toBeUndefined();
 });
 
-test("an enabled L3 tool row is a composition mismatch and a disabled one is not", () => {
-  for (const id of ["tool-bash", "tool-subagent-x", "tool-cordis"]) {
-    const enabled = evaluateExternalDshProof(
-      proof({ ...DEDICATED, effectiveRows: [...QUERY_ONLY_ROWS, { id }] }),
-      EXPECTED,
-    );
-    expect(enabled.status).toBe("incompatible");
-    expect(enabled.code).toBe("COMPOSITION_MISMATCH");
-  }
-  const disabled = evaluateExternalDshProof(
-    proof({ ...DEDICATED, effectiveRows: [...QUERY_ONLY_ROWS, { id: "tool-bash", disabled: true }] }),
-    EXPECTED,
-  );
-  expect(disabled.status).toBe("verified");
-});
-
-test("an ambient home or a shared personal target is a profile mismatch", () => {
+test("one identity for both target directories, or a path, is unverified", () => {
   for (const payload of [
-    { ...DEDICATED, dshHome: "~/.dsh", isDedicatedHome: false },
-    { ...DEDICATED, dshHome: "~/.dsh" },
-    { ...DEDICATED, isDedicatedHome: false },
-    { ...DEDICATED, isDedicatedWorkspace: false },
-    { ...DEDICATED, workspaceDir: "foreman-home-1" },
+    { ...DEDICATED, workspaceDir: "0123456789abcdef" },
+    { ...DEDICATED, dshHome: "0123456789abcde" },
+    { ...DEDICATED, workspaceDir: "FEDCBA9876543210" },
   ]) {
     const result = evaluateExternalDshProof(proof(payload), EXPECTED);
-    expect(result.status).toBe("incompatible");
-    expect(result.code).toBe("PROFILE_MISMATCH");
+    expect(result.status).toBe("unverified");
+    expect(result.code).toBe("MALFORMED_RESPONSE");
     expect(result.verifiedTarget).toBeUndefined();
   }
 });
@@ -130,10 +101,6 @@ test("a version-only or unreadable reply is unverified rather than ready or abse
   const versionOnly = evaluateExternalDshProof(proof({ version: LOCKED_DSH }), EXPECTED);
   expect(versionOnly.status).toBe("unverified");
   expect(versionOnly.code).toBe("MALFORMED_RESPONSE");
-
-  const emptyRows = evaluateExternalDshProof(proof({ ...DEDICATED, effectiveRows: [] }), EXPECTED);
-  expect(emptyRows.status).toBe("unverified");
-  expect(emptyRows.code).toBe("MALFORMED_RESPONSE");
 
   const noPayload = evaluateExternalDshProof(
     { attemptId: 1, cycleId: CYCLE, outcome: "verified", code: null, summary: "ok", observedAt: 1 },

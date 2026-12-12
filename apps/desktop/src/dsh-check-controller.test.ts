@@ -2,7 +2,7 @@ import { expect, test } from "nsh/test";
 import { createExternalDshController, type VerifiedNodePrerequisite } from "./dsh-check-controller";
 import type { HostProofTransport, HostProofTransportRequest } from "./host-proof";
 
-const LOCKED_DSH = "0.2.3-alpha.3";
+const LOCKED_DSH = "0.3.0-rc.1";
 const RUNTIME = "0123456789abcdef0123456789abcdef";
 const REFERENCE = { node: "24.23.0", dsh: LOCKED_DSH };
 
@@ -30,14 +30,8 @@ const answer = (version = LOCKED_DSH) => ({
     runtimeId: RUNTIME,
     version,
     profileId: "factory-brain",
-    dshHome: "foreman-home-1",
-    workspaceDir: "foreman-workspace-1",
-    effectiveRows: [
-      { id: "credentials" },
-      { id: "authorization" },
-      { id: "deepseek-account" },
-      { id: "factory-brain-check" },
-    ],
+    dshHome: "0123456789abcdef",
+    workspaceDir: "fedcba9876543210",
   },
 });
 
@@ -185,8 +179,8 @@ test("hide and reopen restores the live check without cancelling or restarting i
   expect(controller.reopenSnapshot()).toBe(controller.state());
 });
 
-test("an incompatible composition surfaces read-only guidance and keeps the target unset", async () => {
-  const transport: HostProofTransport = (request) => Promise.resolve(verify(request, "0.2.3-alpha.9"));
+test("an incompatible version surfaces read-only guidance and keeps the target unset", async () => {
+  const transport: HostProofTransport = (request) => Promise.resolve(verify(request, "0.3.0-rc.2"));
   const controller = createExternalDshController({ transport, reference: REFERENCE });
   const snapshot = await controller.check(NODE_PASS);
   expect(snapshot.status).toBe("incompatible");
