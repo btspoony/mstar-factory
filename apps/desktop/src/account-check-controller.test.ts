@@ -109,6 +109,46 @@ test("runs one single-flight 检查账号 and completes in the same cycle", asyn
   });
 });
 
+test("the first pass is not its own history and later attempts remember it", async () => {
+  const fake = deferredTransport();
+  const controller = createExternalAccountController({ transport: fake.transport, cycleId: "cycle-1" });
+
+  const first = controller.check(pass());
+  fake.reply(0, answer(1));
+  const settled = await first;
+  expect(settled.status).toBe("verified");
+  expect(settled.previouslyVerified).toBe(false);
+  expect(settled.summary).toBe("one fresh DSH process answered the single account query");
+
+  const again = controller.check(pass());
+  fake.reply(1, answer(2));
+  const repeated = await again;
+  expect(repeated.status).toBe("verified");
+  expect(repeated.previouslyVerified).toBe(true);
+
+  const failing = controller.check(pass());
+  fake.reply(2, { outcome: "missing", code: "MISSING_TOOL", summary: "the external setup has no dsh" });
+  const failed = await failing;
+  expect(failed.status).toBe("unverified");
+  expect(failed.previouslyVerified).toBe(true);
+  expect(failed.completion).toBeNull();
+});
+
+test("the settled snapshot carries only the redacted diagnosis", async () => {
+  const fake = deferredTransport();
+  const controller = createExternalAccountController({ transport: fake.transport, cycleId: "cycle-1" });
+
+  const pending = controller.check(pass());
+  fake.reply(0, {
+    ...answer(1),
+    summary: "profile read failed: api_key=abcdefgh12345 for sk-abcdefghijklmnopqrst",
+  });
+  const settled = await pending;
+  expect(settled.summary).not.toContain("abcdefgh12345");
+  expect(settled.summary).not.toContain("sk-abcdefghijklmnopqrst");
+  expect(settled.summary).toContain("[redacted]");
+});
+
 test("turns a missed deadline into unverified and keeps the late answer out", async () => {
   const fake = deferredTransport();
   const clock = manualSchedule();
@@ -214,6 +254,8 @@ test("restart starts clean with no persisted pass and stop is a no-op when idle"
   expect(restarted.state().status).toBe("idle");
   expect(restarted.state().attemptId).toBe(0);
   expect(restarted.state().completion).toBeNull();
+  expect(restarted.state().previouslyVerified).toBe(false);
+  expect(restarted.state().summary).toBeNull();
   restarted.stop();
   expect(restarted.state().status).toBe("idle");
 });
