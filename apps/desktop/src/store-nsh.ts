@@ -57,3 +57,33 @@ export async function openHubStore(): Promise<HubStore> {
   if (!(await exists(path))) return null;
   return openStore(path);
 }
+
+/** The console line is the app's only error surface today; the original error stays with it. */
+function reportHubStoreFailure(cause: unknown): void {
+  console.error("HUB_STORE_OPEN_FAILED: the app's store could not be opened", cause);
+}
+
+/**
+ * Takes the app's store handle for as long as its caller lives and answers the teardown. A handle
+ * that arrives after the teardown is closed at once, so it closes exactly once, and a failed open
+ * is reported with its original error instead of becoming an unhandled rejection.
+ */
+export function holdHubStore(
+  open: () => Promise<HubStore> = openHubStore,
+  report: (cause: unknown) => void = reportHubStoreFailure,
+): () => void {
+  let mounted = true;
+  let store: HubStore = null;
+  void open().then(
+    (handle) => {
+      if (mounted) store = handle;
+      else handle?.close();
+    },
+    (cause: unknown) => report(cause),
+  );
+  return () => {
+    mounted = false;
+    store?.close();
+    store = null;
+  };
+}

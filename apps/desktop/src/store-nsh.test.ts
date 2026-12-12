@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
-import { openHubStore, openStore } from "./store-nsh";
+import type { StoreConnection } from "../../../packages/node/src/workspace/store-contract.ts";
+import { holdHubStore, openHubStore, openStore } from "./store-nsh";
 
 // `nsh test` gives no engine an app data directory (`process.dataDir` is null headless and on
 // `--target macos`), so no test has a granted filesystem root to put a store file in. The
@@ -53,6 +54,43 @@ test("a host without an app data directory opens no store and checks no file", a
   // here: that gap is recorded in the task report rather than faked with a path.
   if (process.dataDir !== null) return;
   expect(await openHubStore()).toBeNull();
+});
+
+test("a failed open is reported with its original error, never treated as no store", async () => {
+  const cause = new Error("file is not a database");
+  let signalReported = (_cause: unknown): void => {};
+  const reported = new Promise<unknown>((resolve) => {
+    signalReported = resolve;
+  });
+  const release = holdHubStore(
+    () => Promise.reject(cause),
+    (error) => signalReported(error),
+  );
+  expect(await reported).toBe(cause);
+  release();
+});
+
+test("a handle that arrives after the teardown is closed at once, exactly once", async () => {
+  const closed: string[] = [];
+  let signalClosed = (_closed: string): void => {};
+  const closedSignal = new Promise<string>((resolve) => {
+    signalClosed = resolve;
+  });
+  const handle: StoreConnection = {
+    exec: () => {},
+    prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }),
+    get isTransaction() {
+      return false;
+    },
+    close: () => {
+      closed.push("closed");
+      signalClosed("closed");
+    },
+  };
+  const release = holdHubStore(() => Promise.resolve(handle));
+  release();
+  expect(await closedSignal).toBe("closed");
+  expect(closed.length).toBe(1);
 });
 
 test("closing twice changes nothing, and a statement taken before the close is refused", () => {
