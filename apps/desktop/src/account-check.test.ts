@@ -252,17 +252,22 @@ test("keeps the transport's non-verified outcomes distinct and claims nothing ex
   expect(unavailable.status).toBe("unverified");
   expect(unavailable.code).toBe("TIMEOUT");
 
-  const incompatible = evaluateAccountReceipt(
-    envelopeOf({ outcome: "incompatible", code: "PROFILE_MISMATCH", summary: "wrong profile", payload: undefined }),
-    expected,
-  );
-  expect(incompatible.status).toBe("profile-mismatch");
-
-  const missing = evaluateAccountReceipt(
-    envelopeOf({ outcome: "missing", code: "MISSING_TOOL", summary: "no route", payload: undefined }),
-    expected,
-  );
-  expect(missing.status).toBe("unverified");
+  const verdicts = [
+    { outcome: "incompatible", code: "PROFILE_MISMATCH", status: "profile-mismatch" },
+    { outcome: "incompatible", code: "VERSION_MISMATCH", status: "incompatible" },
+    { outcome: "incompatible", code: "COMPOSITION_MISMATCH", status: "incompatible" },
+    { outcome: "missing", code: "MISSING_TOOL", status: "unverified" },
+  ] as const;
+  for (const verdict of verdicts) {
+    const evaluated = evaluateAccountReceipt(
+      envelopeOf({ outcome: verdict.outcome, code: verdict.code, summary: `refused: ${verdict.code}`, payload: undefined }),
+      expected,
+    );
+    expect(`${verdict.code}:${evaluated.status}:${evaluated.code}`).toBe(
+      `${verdict.code}:${verdict.status}:${verdict.code}`,
+    );
+    expect(evaluated.receipt).toBeNull();
+  }
 });
 
 test("completes only on the same cycle and target, and never opens conversation or dispatch", () => {
