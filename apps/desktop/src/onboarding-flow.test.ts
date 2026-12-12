@@ -1,5 +1,10 @@
 import { expect, test } from "nsh/test";
+import { createExternalDshController } from "./dsh-check-controller";
+import { EXTERNAL_REFERENCE } from "./external-guidance";
+import type { HostProofTransport } from "./host-proof";
+import { createExternalNodeController } from "./node-check-controller";
 import {
+  createCycleBoundAccountController,
   createOnboardingFlow,
   type AccountCheckController,
   type AccountControllerSnapshot,
@@ -362,4 +367,182 @@ test("secret-shaped diagnostic text never reaches the view model", () => {
 
 test("the flow exposes no timer, preview or replay controls", () => {
   assertActionCardinality(harness().flow);
+});
+
+const PROVEN_RUNTIME = "a".repeat(32);
+const PROVEN_HOME = "0123456789abcdef";
+const PROVEN_WORKSPACE = "fedcba9876543210";
+
+type ScriptedAnswer = "hold" | null | { readonly [key: string]: unknown };
+
+/** One transport over the real controllers; `hold` answers only the stop this app can send. */
+function scriptedTransport(script: {
+  readonly node: readonly ScriptedAnswer[];
+  readonly dsh: readonly ScriptedAnswer[];
+  readonly account: readonly ScriptedAnswer[];
+}): HostProofTransport {
+  const queues = { node: [...script.node], dsh: [...script.dsh], account: [...script.account] };
+  return (request) => {
+    const next = queues[request.check].shift();
+    if (next === "hold") return new Promise<unknown>(() => {});
+    return Promise.resolve(next ?? null);
+  };
+}
+
+function nodeVerifiedAnswer() {
+  return {
+    outcome: "verified",
+    summary: "external node is compatible",
+    payload: { nodeVersion: EXTERNAL_REFERENCE.node, runtimeId: PROVEN_RUNTIME },
+  };
+}
+
+function nodeMissingAnswer() {
+  return { outcome: "missing", code: "MISSING_TOOL", summary: "no node candidate" };
+}
+
+function dshVerifiedAnswer() {
+  return {
+    outcome: "verified",
+    summary: "the dedicated DSH target answers",
+    payload: {
+      runtimeId: PROVEN_RUNTIME,
+      version: EXTERNAL_REFERENCE.dsh,
+      profileId: "factory-brain",
+      dshHome: PROVEN_HOME,
+      workspaceDir: PROVEN_WORKSPACE,
+    },
+  };
+}
+
+function dshMissingAnswer() {
+  return { outcome: "missing", code: "MISSING_TOOL", summary: "no dsh candidate" };
+}
+
+function dshIncompatibleAnswer() {
+  return { outcome: "incompatible", code: "COMPOSITION_MISMATCH", summary: "the composition is not Foreman's" };
+}
+
+function accountEvidence(extra: Record<string, unknown>) {
+  return {
+    runtimeId: PROVEN_RUNTIME,
+    profileId: "factory-brain",
+    dshHome: PROVEN_HOME,
+    workspaceDir: PROVEN_WORKSPACE,
+    ...extra,
+  };
+}
+
+const ACCOUNT_VERIFIED_ANSWER = {
+  outcome: "verified",
+  summary: "one fresh account query answered",
+  payload: accountEvidence({ account: "verified" }),
+};
+
+/** A real-controller console: the account stage is the one App runs, not a fixture. */
+function realControllers(script: {
+  readonly node: readonly ScriptedAnswer[];
+  readonly dsh: readonly ScriptedAnswer[];
+  readonly account: readonly ScriptedAnswer[];
+}) {
+  const transport = scriptedTransport(script);
+  let cycles = 0;
+  const node = createExternalNodeController({
+    transport,
+    reference: EXTERNAL_REFERENCE,
+    newCycleId: () => `c${(cycles += 1)}`,
+  });
+  const dsh = createExternalDshController({ transport, reference: EXTERNAL_REFERENCE });
+  const account = createCycleBoundAccountController({ transport });
+  const flow = createOnboardingFlow({ node, dsh, account, reference: () => EXTERNAL_REFERENCE });
+  return { flow, node, dsh, account };
+}
+
+async function settle(turns = 32): Promise<void> {
+  for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+}
+
+test("an account verdict from a superseded cycle never blocks the next cycle's login", async () => {
+  const failures: readonly { readonly name: string; readonly answer: ScriptedAnswer }[] = [
+    { name: "unverified", answer: null },
+    {
+      name: "profile-mismatch",
+      answer: { outcome: "incompatible", code: "PROFILE_MISMATCH", summary: "the answer names another profile" },
+    },
+    { name: "expired", answer: { outcome: "verified", summary: "expired grant", payload: accountEvidence({ status: "expired" }) } },
+    { name: "stopped", answer: "hold" },
+    {
+      name: "unauthenticated",
+      answer: { outcome: "verified", summary: "no grant", payload: accountEvidence({ account: "unauthenticated" }) },
+    },
+  ];
+
+  for (const failure of failures) {
+    const { flow, node, dsh } = realControllers({
+      node: [nodeVerifiedAnswer(), nodeVerifiedAnswer()],
+      dsh: [dshVerifiedAnswer(), dshVerifiedAnswer()],
+      account: [failure.answer, ACCOUNT_VERIFIED_ANSWER],
+    });
+
+    flow.state().primaryAction!.run(); // 检查已有环境
+    await settle();
+    expect(flow.state().scene).toBe("login");
+
+    flow.state().primaryAction!.run(); // 检查账号
+    await settle();
+    if (failure.answer === "hold") {
+      expect(flow.state().scene).toBe("account");
+      flow.state().secondaryAction!.run(); // 停止检查
+      await settle();
+    }
+    expect(flow.state().scene).not.toBe("ok");
+
+    // The environment is checked again: a new cycle with its own node and DSH passes.
+    const c2 = await node.check();
+    await dsh.check(c2.verifiedNode!);
+    const reopened = flow.state();
+    expect(reopened.scene).toBe("login");
+    expect(reopened.primaryAction?.label).toBe("检查账号");
+
+    // 检查账号 now runs in the new cycle instead of refusing the old account snapshot.
+    reopened.primaryAction!.run();
+    await settle();
+    expect(flow.state().scene).toBe("ok");
+  }
+});
+
+test("a superseded DSH verdict never masks the current node failure", async () => {
+  const cases: readonly {
+    readonly name: string;
+    readonly dsh: ScriptedAnswer;
+    readonly node: ScriptedAnswer;
+    readonly firstScene: string;
+    readonly scene: string;
+  }[] = [
+    { name: "stopped", dsh: "hold", node: nodeMissingAnswer(), firstScene: "stopped", scene: "missing" },
+    { name: "missing", dsh: dshMissingAnswer(), node: null, firstScene: "missing", scene: "pending" },
+    { name: "incompatible", dsh: dshIncompatibleAnswer(), node: null, firstScene: "mismatch", scene: "pending" },
+  ];
+
+  for (const failure of cases) {
+    const { flow, node } = realControllers({
+      node: [nodeVerifiedAnswer(), failure.node],
+      dsh: [failure.dsh],
+      account: [],
+    });
+
+    flow.state().primaryAction!.run(); // 检查已有环境
+    await settle();
+    if (failure.dsh === "hold") {
+      expect(flow.state().scene).toBe("check");
+      flow.state().secondaryAction!.run(); // 停止检查
+      await settle();
+    }
+    expect(flow.state().scene).toBe(failure.firstScene);
+
+    // The next cycle fails at the node while the earlier cycle's DSH verdict is still present.
+    const c2 = await node.check();
+    expect(c2.status).not.toBe("verified");
+    expect(flow.state().scene).toBe(failure.scene);
+  }
 });

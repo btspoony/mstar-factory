@@ -1,17 +1,15 @@
 import { effect, mount } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
-import { createExternalAccountController, type AccountController } from "./src/account-check-controller";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
 import { createDshBrainAdapter } from "./src/dsh-brain";
 import { createExternalDshController } from "./src/dsh-check-controller";
 import { EXTERNAL_REFERENCE } from "./src/external-guidance";
-import type { HostProofTransport } from "./src/host-proof";
 import { createHostProofTransport, nativeRuntimeProbeBridge } from "./src/host-proof-adapter";
 import { createLoginControl } from "./src/login";
 import { createExternalNodeController } from "./src/node-check-controller";
-import { createOnboardingFlow } from "./src/onboarding-flow";
+import { createCycleBoundAccountController, createOnboardingFlow } from "./src/onboarding-flow";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import { holdHubStore } from "./src/store-nsh";
 import { appUpdater } from "./src/updater";
@@ -29,30 +27,10 @@ const brain = createDshBrainAdapter((request) => bridge.accountCheck(request.att
 const transport = createHostProofTransport({ brain, bridge });
 const CHECK_DEADLINE_MS = 35_000;
 
-/** P56's account controller owns one verification cycle; a new environment check starts another. */
-function createAccountStage(host: HostProofTransport): AccountController {
-  let controller = createExternalAccountController({ transport: host, cycleId: "", deadlineMs: CHECK_DEADLINE_MS });
-  return {
-    state: () => controller.state(),
-    reopenSnapshot: () => controller.reopenSnapshot(),
-    check(pass) {
-      if (controller.state().cycleId !== pass.cycleId) {
-        controller = createExternalAccountController({
-          transport: host,
-          cycleId: pass.cycleId,
-          deadlineMs: CHECK_DEADLINE_MS,
-        });
-      }
-      return controller.check(pass);
-    },
-    stop: () => controller.stop(),
-  };
-}
-
 const onboardingFlow = createOnboardingFlow({
   node: createExternalNodeController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
   dsh: createExternalDshController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
-  account: createAccountStage(transport),
+  account: createCycleBoundAccountController({ transport, deadlineMs: CHECK_DEADLINE_MS }),
   reference: () => EXTERNAL_REFERENCE,
 });
 

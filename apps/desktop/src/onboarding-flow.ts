@@ -3,7 +3,8 @@
  * and P56 (account) controllers. Pure orchestration: no timers, no simulated
  * progress, no browser/terminal openers and no credential reads.
  */
-import { redactHostText, type HostProofReasonCode } from "./host-proof";
+import { createExternalAccountController } from "./account-check-controller";
+import { redactHostText, type HostProofReasonCode, type HostProofTransport } from "./host-proof";
 
 export type OnboardingSceneId =
   | "start"
@@ -318,6 +319,38 @@ function dshPassOf(snapshot: DshControllerSnapshot): VerifiedDshPass | undefined
   return { cycleId: snapshot.cycleId, attemptId: snapshot.attemptId, verifiedTarget: target };
 }
 
+export interface CycleBoundAccountControllerOptions {
+  readonly transport: HostProofTransport;
+  readonly deadlineMs?: number;
+}
+
+/**
+ * P56's account controller owns one verification cycle; a new environment check starts another.
+ * The old instance is stopped before it is replaced, so its wait never outlives its cycle.
+ */
+export function createCycleBoundAccountController(
+  options: CycleBoundAccountControllerOptions,
+): AccountCheckController {
+  let controller: AccountCheckController | null = null;
+  const idle: AccountControllerSnapshot = { status: "idle", cycleId: "", attemptId: 0, completion: null };
+  return {
+    state: () => controller?.state() ?? idle,
+    reopenSnapshot: () => controller?.reopenSnapshot() ?? idle,
+    check(pass) {
+      if (controller === null || controller.state().cycleId !== pass.cycleId) {
+        controller?.stop();
+        controller = createExternalAccountController({
+          transport: options.transport,
+          cycleId: pass.cycleId,
+          ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
+        });
+      }
+      return controller.check(pass);
+    },
+    stop: () => controller?.stop(),
+  };
+}
+
 /** Builds the onboarding flow over the P54–P56 controller contracts. */
 export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   let uiPhase: UiPhase = "idle";
@@ -393,15 +426,20 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     const nodeSnap = deps.node.state();
     const dshSnap = deps.dsh.state();
     const accountSnap = deps.account.state();
-    const envChecking = nodeSnap.status === "checking" || dshSnap.status === "checking";
     const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
     const dshPass = dshPassOf(dshSnap);
+    // Only the same cycle's DSH snapshot may describe this environment: an old cycle's
+    // stopped/missing/incompatible/unverified state never masks the current node result.
+    const dshCurrent = dshSnap.cycleId !== null && dshSnap.cycleId === nodeSnap.cycleId;
+    const envChecking = nodeSnap.status === "checking" || (dshSnap.status === "checking" && dshCurrent);
     const envVerified =
       nodePass !== undefined &&
       dshPass !== undefined &&
       nodeSnap.cycleId === dshPass.cycleId &&
       dshSnap.cycleId === nodePass.cycleId &&
       dshPass.verifiedTarget.runtimeId === nodePass.runtimeId;
+    // An account snapshot from an earlier cycle cannot block this cycle's login or account stage.
+    const accountCurrent = envVerified && accountSnap.cycleId === nodeSnap.cycleId;
     const sameCycleCompletion =
       envVerified &&
       accountSnap.status === "verified" &&
@@ -414,46 +452,48 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     let summary: string | null = null;
     if (envChecking) {
       scene = "check";
-    } else if (accountSnap.status === "checking" && envVerified) {
+    } else if (accountSnap.status === "checking" && accountCurrent) {
       scene = "account";
-    } else if (nodeSnap.status === "stopped" || dshSnap.status === "stopped") {
+    } else if (nodeSnap.status === "stopped" || (dshCurrent && dshSnap.status === "stopped")) {
       scene = "stopped";
     } else if (uiPhase === "guide") {
       scene = "guide";
       summary =
         (nodeSnap.status !== "idle" && nodeSnap.status !== "verified"
           ? nodeSnap.summary
-          : dshSnap.status !== "idle" && dshSnap.status !== "verified"
+          : dshCurrent && dshSnap.status !== "idle" && dshSnap.status !== "verified"
             ? dshSnap.summary
-            : accountSnap.summary) ?? null;
-    } else if (nodeSnap.status === "missing" || dshSnap.status === "missing") {
+            : accountCurrent
+              ? accountSnap.summary
+              : undefined) ?? null;
+    } else if (nodeSnap.status === "missing" || (dshCurrent && dshSnap.status === "missing")) {
       scene = "missing";
       summary = (nodeSnap.status === "missing" ? nodeSnap.summary : dshSnap.summary) ?? null;
-    } else if (nodeSnap.status === "incompatible" || dshSnap.status === "incompatible") {
+    } else if (nodeSnap.status === "incompatible" || (dshCurrent && dshSnap.status === "incompatible")) {
       scene = "mismatch";
       summary = (nodeSnap.status === "incompatible" ? nodeSnap.summary : dshSnap.summary) ?? null;
-    } else if (nodeSnap.status === "unverified" || dshSnap.status === "unverified") {
-      const previously = nodeSnap.previouslyVerified || dshSnap.previouslyVerified;
+    } else if (nodeSnap.status === "unverified" || (dshCurrent && dshSnap.status === "unverified")) {
+      const previously = nodeSnap.previouslyVerified || (dshCurrent && dshSnap.previouslyVerified);
       scene = previously ? "pending" : "unavailable";
       summary = (nodeSnap.status === "unverified" ? nodeSnap.summary : dshSnap.summary) ?? null;
     } else if (!envVerified) {
       scene = "start";
-    } else if (accountSnap.status === "profile-mismatch") {
+    } else if (accountSnap.status === "profile-mismatch" && accountCurrent) {
       scene = "mismatch";
       summary = accountSnap.summary ?? null;
-    } else if (accountSnap.status === "unverified") {
+    } else if (accountSnap.status === "unverified" && accountCurrent) {
       scene = accountSnap.previouslyVerified ? "pending" : "unavailable";
       summary = accountSnap.summary ?? null;
     } else if (sameCycleCompletion && uiPhase === "finished") {
       scene = "finish";
     } else if (sameCycleCompletion) {
       scene = "ok";
-    } else if (accountSnap.status === "expired") {
+    } else if (accountSnap.status === "expired" && accountCurrent) {
       scene = "expired";
     } else {
-      if (accountSnap.status === "stopped") {
+      if (accountCurrent && accountSnap.status === "stopped") {
         summary = "账号检查已停止，没有读取或更改你的外部登录。";
-      } else if (accountSnap.status === "unauthenticated") {
+      } else if (accountCurrent && accountSnap.status === "unauthenticated") {
         summary = "Foreman 专用 DSH 环境尚未确认账号授权。请在外部完成登录后再检查。";
       }
       scene = "login";
@@ -472,7 +512,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
           : scene === "missing" || scene === "mismatch" || scene === "unavailable"
             ? { label: "查看终端指引", run: showGuide }
             : scene === "login"
-              ? { label: accountSnap.status === "idle" ? "检查账号" : "重新检查账号", run: runAccountCheck }
+              ? { label: accountCurrent && accountSnap.status !== "idle" ? "重新检查账号" : "检查账号", run: runAccountCheck }
               : scene === "expired"
                 ? { label: "重新检查账号", run: runAccountCheck }
                 : scene === "ok"
