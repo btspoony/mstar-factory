@@ -50,6 +50,11 @@ export interface BrainAccountReport {
   readonly code: BrainAccountCode | null;
   /** An allowlisted target identity from the route; never a path, profile content or secret. */
   readonly target: string | null;
+  /** The dedicated profile the route proved; absent on a refusal that never reached one. */
+  readonly profileId?: string | null;
+  /** The target's opaque 16-hex home and workspace identities; never a path. */
+  readonly dshHome?: string | null;
+  readonly workspaceDir?: string | null;
 }
 
 /** The interface onboarding depends on; another brain later implements its own adapter. */

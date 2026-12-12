@@ -47,6 +47,14 @@ interface Parsed {
   readonly status: BrainAccountStatus;
   readonly code: BrainAccountCode | null;
   readonly target: string | null;
+  readonly profileId: string | null;
+  readonly dshHome: string | null;
+  readonly workspaceDir: string | null;
+}
+
+/** A 16-hex opaque identity, or `null`: a path, a claim or another shape is not one. */
+function opaque(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{16}$/.test(value) ? value : null;
 }
 
 /** The native refusal vocabulary, translated once so onboarding never sees a native-only code. */
@@ -86,13 +94,22 @@ function parse(value: unknown, request: BrainCheckRequest, attempt: string): Par
   const report = raw as Record<string, unknown>;
   if (report["attempt"] !== attempt) return null;
   const status = report["status"];
-  if (status === "cancelled") return { status: "stopped", code: "STOPPED_BY_USER", target: null };
+  if (status === "cancelled") {
+    return { status: "stopped", code: "STOPPED_BY_USER", target: null, profileId: null, dshHome: null, workspaceDir: null };
+  }
   if (status === "unverified" || status === "incompatible") {
     if (report["runtimeId"] !== request.runtimeId) return null;
     const native = report["code"];
     const code = typeof native === "string" ? NATIVE_ACCOUNT_CODES[native] : undefined;
     if (code === undefined) return null;
-    return { status: "unverified", code, target: null };
+    return {
+      status: "unverified",
+      code,
+      target: null,
+      profileId: typeof report["profileId"] === "string" ? report["profileId"] : null,
+      dshHome: opaque(report["dshHome"]),
+      workspaceDir: opaque(report["workspaceDir"]),
+    };
   }
   if (status !== "verified" && status !== "unauthenticated") return null;
   if (report["runtimeId"] !== request.runtimeId) return null;
@@ -102,11 +119,14 @@ function parse(value: unknown, request: BrainCheckRequest, attempt: string): Par
   if (report["processes"] !== 1 || report["getProfileCalls"] !== 1 || report["prefetched"] !== false) return null;
   const code = report["code"];
   if (code !== null) return null;
-  const target = report["target"];
+  const profileId = report["profileId"];
   return {
     status,
     code: null,
-    target: typeof target === "string" && /^[0-9a-f]{16}$/.test(target) ? target : null,
+    target: opaque(report["target"]),
+    profileId: profileId === DSH_BRAIN_PROFILE ? profileId : null,
+    dshHome: opaque(report["dshHome"]),
+    workspaceDir: opaque(report["workspaceDir"]),
   };
 }
 
