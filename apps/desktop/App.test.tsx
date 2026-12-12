@@ -17,7 +17,14 @@ test("the console opens on the external-first onboarding start scene and keeps h
   expect(texts).toContain("账号");
   expect(texts).toContain("完成");
   expect(texts).toContain("检查已有环境");
-  expect(texts).not.toContain("安装");
+  // The start scene may negate installation; it must never offer, claim or simulate one.
+  const installClaims = texts
+    .join("\n")
+    .replaceAll("不会安装", "")
+    .replaceAll("不安装", "")
+    .replaceAll("无需安装", "")
+    .replaceAll("未安装", "");
+  expect(installClaims).not.toContain("安装");
   expect(texts).not.toContain("登录");
   expect(texts.join("\n")).not.toContain("in-app install/onboarding pending");
 

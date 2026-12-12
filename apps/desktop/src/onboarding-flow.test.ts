@@ -366,7 +366,28 @@ test("secret-shaped diagnostic text never reaches the view model", () => {
 });
 
 test("the flow exposes no timer, preview or replay controls", () => {
-  assertActionCardinality(harness().flow);
+  const { flow } = harness();
+  assertActionCardinality(flow);
+  const state = flow.state();
+  const serialized = JSON.stringify(state);
+  expect(serialized).toContain('"scene"');
+  expect(serialized.toLowerCase()).not.toMatch(/timer|preview|replay/);
+  const keys: string[] = [];
+  const collect = (value: unknown): void => {
+    if (value === null || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      keys.push(key);
+      collect(child);
+    }
+  };
+  collect(state);
+  expect(keys.length).toBeGreaterThan(0);
+  for (const key of keys) expect(key.toLowerCase()).not.toMatch(/timer|preview|replay/);
+  for (const action of [state.primaryAction, state.secondaryAction]) {
+    if (action === null) continue;
+    expect(action.label.toLowerCase()).not.toMatch(/timer|preview|replay/);
+    expect(typeof action.run).toBe("function");
+  }
 });
 
 const PROVEN_RUNTIME = "a".repeat(32);

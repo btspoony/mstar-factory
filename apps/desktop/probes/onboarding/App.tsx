@@ -152,6 +152,7 @@ function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = fal
     select(next: FixtureOutcome) {
       outcome = next;
       hold = false;
+      holdAccountCheck = false;
       const previouslyVerified = next === "pending";
       nodeSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified };
       dshSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified };
@@ -161,6 +162,7 @@ function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = fal
     holdCheck() {
       outcome = "happy";
       hold = true;
+      holdAccountCheck = false;
       nodeSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
       dshSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
       accountSnap = { status: "idle", cycleId, attemptId: 0, completion: null };
