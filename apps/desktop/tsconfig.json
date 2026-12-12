@@ -20,6 +20,11 @@
     "src/components/ReadinessHull.tsx",
     "src/components/PetDock.tsx",
     "src/components/PetDock.test.tsx",
-    "probes/**/*.tsx"
-  ]
+    "probes/**/*.tsx",
+    "src/host-proof.probe.test.ts",
+    "probes/host-proof/evaluate.ts"
+  ],
+  "compilerOptions": {
+    "resolveJsonModule": true
+  }
 }
