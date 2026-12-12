@@ -1,0 +1,176 @@
+/**
+ * The pure external-Node verdict: one HostProof answer becomes exactly one of five states. It reads
+ * no environment, starts nothing and exposes no path, so the console has one way to turn an
+ * attempt into a verdict.
+ *
+ * The range and the reference version mirror the Hub pin and its release lock. Desktop keeps that
+ * evidence as its own constants: a Hub runtime dependency would couple the console to the CLI's
+ * install layout.
+ */
+import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from "./host-proof";
+
+/** The compatibility evidence every verdict uses. */
+export const DESKTOP_NODE_RANGE = "^24.22.3 || >=26.13.1";
+
+/** What a proven `node` attempt must carry: the selected runtime's version and the opaque identity
+ * the native pass registered. Either one missing proves no runtime. */
+export interface ExternalNodePayload {
+  readonly version: string;
+  readonly runtimeId: string;
+}
+
+export type ExternalNodeStatus = "verified" | "missing" | "incompatible" | "unverified" | "stopped";
+
+export interface NodeCheckResult {
+  readonly status: ExternalNodeStatus;
+  readonly code: HostProofReasonCode | null;
+  /** The selected runtime's version, kept only when it has a version shape. */
+  readonly observedVersion: string | null;
+  readonly runtimeId: string | null;
+  /** Redacted, path-free text for disclosure; never a command or a host path. */
+  readonly summary: string;
+}
+
+type Tuple = readonly [number, number, number];
+
+const VERSION = /^v?(\d+)\.(\d+)\.(\d+)$/;
+
+/** An opaque native identity, not a path or a credential. */
+const RUNTIME_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+
+function tupleOf(match: RegExpExecArray): Tuple {
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function parseVersion(version: string): Tuple | null {
+  const match = VERSION.exec(version);
+  return match === null ? null : tupleOf(match);
+}
+
+/** The normal spelling of an observed version, or `null` when the text is not a version. */
+export function normalizeNodeVersion(version: string): string | null {
+  const match = VERSION.exec(version);
+  return match === null ? null : `${Number(match[1])}.${Number(match[2])}.${Number(match[3])}`;
+}
+
+function compareTuples(left: Tuple, right: Tuple): number {
+  for (let index = 0; index < 3; index += 1) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+/**
+ * The Hub pin's range semantics: `^X.Y.Z` and `>=X.Y.Z` alternatives on the numeric tuple. Any
+ * other syntax is unsupported instead of silently accepted, as in the Hub pin.
+ */
+export function satisfiesExternalNodeRange(version: string, range: string = DESKTOP_NODE_RANGE): boolean {
+  const tuple = parseVersion(version);
+  if (tuple === null) return false;
+  for (const alternative of range.split("||").map((part) => part.trim())) {
+    const caret = /^\^(\d+)\.(\d+)\.(\d+)$/.exec(alternative);
+    if (caret !== null) {
+      const floor = tupleOf(caret);
+      const ceiling: Tuple = [floor[0] + 1, 0, 0];
+      if (compareTuples(tuple, floor) >= 0 && compareTuples(tuple, ceiling) < 0) return true;
+      continue;
+    }
+    const atLeast = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(alternative);
+    if (atLeast !== null) {
+      if (compareTuples(tuple, tupleOf(atLeast)) >= 0) return true;
+      continue;
+    }
+    throw new Error(`NODE_RANGE_UNSUPPORTED: ${range}`);
+  }
+  return false;
+}
+
+function payloadOf(value: unknown): ExternalNodePayload | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const version = record["version"];
+  const runtimeId = record["runtimeId"];
+  if (typeof version !== "string" || typeof runtimeId !== "string" || !RUNTIME_ID.test(runtimeId)) return null;
+  return { version, runtimeId };
+}
+
+function verdict(
+  status: ExternalNodeStatus,
+  code: HostProofReasonCode | null,
+  observedVersion: string | null,
+  runtimeId: string | null,
+  summary: string,
+): NodeCheckResult {
+  return { status, code, observedVersion, runtimeId, summary: redactHostText(summary) };
+}
+
+/**
+ * Turns one `node` attempt into the console's verdict. A `verified` report is only a claim until
+ * its payload names the selected runtime and that runtime's version satisfies the range; an
+ * unreadable or incomplete answer is `unverified`, never `missing`.
+ */
+export function evaluateExternalNodeProof(
+  envelope: HostProofEnvelope<ExternalNodePayload>,
+  referenceNode: string,
+): NodeCheckResult {
+  const payload = payloadOf(envelope.payload);
+
+  if (envelope.outcome === "stopped") {
+    return verdict("stopped", "STOPPED_BY_USER", null, null, envelope.summary);
+  }
+  if (envelope.outcome === "unverified") {
+    return verdict("unverified", envelope.code ?? "MALFORMED_RESPONSE", null, null, envelope.summary);
+  }
+  if (envelope.outcome === "missing") {
+    return verdict("missing", "MISSING_TOOL", null, null, "no external node was found on the host path");
+  }
+  if (envelope.outcome === "incompatible") {
+    const observed = payload === null ? null : normalizeNodeVersion(payload.version);
+    return verdict(
+      "incompatible",
+      envelope.code ?? "VERSION_MISMATCH",
+      observed,
+      null,
+      observed === null
+        ? `the selected external node is outside ${DESKTOP_NODE_RANGE}; the application's reference is node ${referenceNode}`
+        : `the selected external node ${observed} is outside ${DESKTOP_NODE_RANGE}; the application's reference is node ${referenceNode}`,
+    );
+  }
+
+  if (payload === null) {
+    return verdict(
+      "unverified",
+      "MALFORMED_RESPONSE",
+      null,
+      null,
+      "the host path reported a node without a readable runtime identity and version",
+    );
+  }
+  const observed = normalizeNodeVersion(payload.version);
+  if (observed === null) {
+    return verdict(
+      "unverified",
+      "MALFORMED_RESPONSE",
+      null,
+      null,
+      "the host path reported a node version without a version shape",
+    );
+  }
+  if (!satisfiesExternalNodeRange(observed)) {
+    return verdict(
+      "incompatible",
+      "VERSION_MISMATCH",
+      observed,
+      null,
+      `the selected external node ${observed} is outside ${DESKTOP_NODE_RANGE}; the application's reference is node ${referenceNode}`,
+    );
+  }
+  return verdict(
+    "verified",
+    null,
+    observed,
+    payload.runtimeId,
+    `external node ${observed} is compatible with ${DESKTOP_NODE_RANGE}`,
+  );
+}
