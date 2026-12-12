@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { APP_RELEASE_LOCK } from "../release-lock.ts";
 import { DSH_PIN, satisfiesNodeRange } from "./pin.ts";
 
 describe("satisfiesNodeRange", () => {
@@ -22,6 +23,11 @@ describe("satisfiesNodeRange", () => {
     expect(satisfiesNodeRange("24.22.3", "^24.22.3 || >=26.13.1")).toBe(true);
     expect(satisfiesNodeRange("25.0.0", "^24.22.3 || >=26.13.1")).toBe(false);
     expect(satisfiesNodeRange("27.0.0", "^24.0.0 || >=26.13.1")).toBe(true);
+  });
+
+  it("pins a Node range the locked Node satisfies", () => {
+    // The lock names one Node and one range; a re-pin that moves either alone must fail here.
+    expect(satisfiesNodeRange(APP_RELEASE_LOCK.node, DSH_PIN.nodeRange)).toBe(true);
   });
 
   it("uses DSH_PIN.nodeRange as the default range", () => {
