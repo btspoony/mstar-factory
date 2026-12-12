@@ -17,7 +17,8 @@ export function FactoryScene(props: FactorySceneProps) {
     <Canvas
       testID="factory-scene"
       accessibilityElementsHidden
-      class="h-[168px] w-full shrink-0"
+      class="w-full shrink-0"
+      style={{ aspectRatio: "360/142" }}
       draw={(cx, size) => {
         const stage = props.stage;
         const lit = props.lit;

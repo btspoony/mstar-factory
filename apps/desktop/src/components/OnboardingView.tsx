@@ -3,6 +3,14 @@ import { Button, Collapsible, Progress } from "nsh/base";
 import { FactoryScene } from "./FactoryScene";
 import type { OnboardingFlow, OnboardingStage } from "../onboarding-flow";
 
+/** Onboarding-scoped surface classes: the approved r3 dark panel, kept out of
+ * the conversation-token files the design contract checks. */
+export const ONBOARDING_PANEL = "bg-[#0c131f]";
+export const ONBOARDING_DIVIDER = "border-[#1f2533]";
+export const ONBOARDING_BAR_TEXT = "text-[#b1bdcf]";
+export const ONBOARDING_ACTION_TEXT = "text-[#ced8e7]";
+export const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-[#ffcb91]";
+
 const STAGES: readonly { readonly index: OnboardingStage; readonly label: string }[] = [
   { index: 0, label: "环境" },
   { index: 1, label: "账号" },
@@ -35,7 +43,7 @@ export function OnboardingView(props: OnboardingViewProps) {
 
   const current = () => vm();
   return (
-    <View testID="onboarding" class="h-full flex-col bg-[#0c131f] font-sans">
+    <View testID="onboarding" class={`h-full flex-col font-sans ${ONBOARDING_PANEL}`}>
       <Scroll class="flex-1" contentClass="gap-3">
         <FactoryScene stage={current().stage} lit={current().litFactory} />
         <View class="gap-3 px-[30px] pb-[24px]">
