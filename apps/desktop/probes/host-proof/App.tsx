@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "fs/promises";
 import { connect } from "net";
 import { homedir } from "os";
 import { redactHostText } from "../../src/host-proof";
+import { connectOnce } from "./connect";
 import { evaluateProbe, type ProbeAttempt, type ProbeDecision, type ProbeSurface } from "./evaluate";
 
 // This probe declares the same capability ceiling as `apps/desktop/nsh.json`: no
@@ -69,8 +70,7 @@ async function collect(): Promise<ProbeAttempt[]> {
       return `exit=${out.code ?? "signal"} stdout=${out.stdout.trim()}`;
     }),
     await attempt("network-connect", `tcp 127.0.0.1:4270`, async () => {
-      const socket = await connect({ host: "127.0.0.1", port: 4270 });
-      socket.close();
+      await connectOnce(connect, { host: "127.0.0.1", port: 4270 });
       return "connected";
     }),
     await attempt("network-fetch", `GET ${HUB_HEALTH}`, async () => {

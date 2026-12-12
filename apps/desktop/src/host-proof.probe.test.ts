@@ -1,11 +1,12 @@
 import { expect, test } from "nsh/test";
 import appManifest from "../nsh.json";
 import probeManifest from "../probes/host-proof/nsh.json";
+import { connectOnce, type ProbeSocket } from "../probes/host-proof/connect";
 import { evaluateProbe, type ProbeAttempt, type ProbeDecision, type ProbeRun } from "../probes/host-proof/evaluate";
 
-// Unit evidence only: this file pins the probe's capability ceiling and the pure
-// fail-closed gate. It is never cold-launch evidence; the packaged launch lives in
-// task-2-report.md.
+// Unit evidence only: this file pins the probe's capability ceiling, the pure
+// fail-closed gate and the network-connect settle rule. It is never cold-launch
+// evidence; the packaged launch lives in task-2-report.md.
 
 const APP_CAPABILITIES = appManifest.capabilities;
 const PROBE_CAPABILITIES = probeManifest.capabilities;
@@ -96,5 +97,53 @@ test("one decisive surface that answered is the only path to Go", () => {
   expect(decision.verdict).toBe("go");
   expect(decision.reason).toContain("node --version");
   expect(decision.gaps).toEqual([]);
+});
+
+const HUB = { host: "127.0.0.1", port: 4270 };
+
+test("the network-connect probe closes the socket it was granted, and stays bounded", async () => {
+  let deliver = (_socket: ProbeSocket) => {};
+  const closes: boolean[] = [];
+  const connect = () =>
+    new Promise<ProbeSocket>((resolve) => {
+      deliver = resolve;
+    });
+
+  const opened = connectOnce(connect, HUB, 1_000);
+  deliver({ close: () => closes.push(true) });
+  await opened;
+  await Promise.resolve();
+  expect(closes.length).toBe(1);
+
+  const refused = connectOnce(() => Promise.reject(new Error("ECONNREFUSED")), HUB, 1_000);
+  let refusal: unknown = null;
+  try {
+    await refused;
+  } catch (error) {
+    refusal = error;
+  }
+  expect(String(refusal)).toContain("ECONNREFUSED");
+
+  let late = (_socket: ProbeSocket) => {};
+  const silent = connectOnce(
+    () =>
+      new Promise<ProbeSocket>((resolve) => {
+        late = resolve;
+      }),
+    HUB,
+    5,
+  );
+  let expired: unknown = null;
+  try {
+    await silent;
+  } catch (error) {
+    expired = error;
+  }
+  expect(String(expired)).toContain("no connect within 5 ms");
+
+  // A socket that is only granted after the bound still closes.
+  late({ close: () => closes.push(true) });
+  await Promise.resolve();
+  expect(closes.length).toBe(2);
 });
 

@@ -140,7 +140,12 @@ function parseReport(value: unknown): ParsedReport | null {
   const summary = report["summary"];
   if (typeof summary !== "string") return null;
   const code = report["code"];
-  if (outcome !== "verified" && !(isReasonCode(code) && OUTCOME_CODES[outcome].includes(code))) return null;
+  // Only `verified` carries no code: a verified reply that names a reason contradicts itself.
+  const codeAllowed =
+    outcome === "verified"
+      ? code === null || code === undefined
+      : isReasonCode(code) && OUTCOME_CODES[outcome].includes(code);
+  if (!codeAllowed) return null;
   return {
     outcome,
     code: outcome === "verified" ? null : (code as HostProofReasonCode),
