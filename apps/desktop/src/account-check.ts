@@ -18,6 +18,7 @@ export const ACCOUNT_CHECK_STATUSES = [
   "unauthenticated",
   "expired",
   "profile-mismatch",
+  "incompatible",
   "unverified",
   "stopped",
 ] as const;
@@ -188,10 +189,15 @@ export function evaluateAccountReceipt(
       );
     case "unverified":
       return result("unverified", null, envelope.code ?? "HOST_PATH_UNAVAILABLE", envelope.summary);
+    // A conclusive absence says the host route is absent, never what the profile is.
     case "missing":
       return result("unverified", null, "MISSING_TOOL", envelope.summary);
+    // Only a profile verdict is `profile-mismatch`; a version or composition refusal keeps its
+    // own code under `incompatible`, so the two conclusions are never conflated.
     case "incompatible":
-      return result("profile-mismatch", null, envelope.code ?? "PROFILE_MISMATCH", envelope.summary);
+      return envelope.code === "PROFILE_MISMATCH"
+        ? result("profile-mismatch", null, "PROFILE_MISMATCH", envelope.summary)
+        : result("incompatible", null, envelope.code ?? "COMPOSITION_MISMATCH", envelope.summary);
     case "verified":
       break;
   }
