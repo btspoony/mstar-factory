@@ -7,7 +7,8 @@ import {
   satisfiesExternalNodeRange,
   type ExternalNodePayload,
 } from "./node-check";
-import type { HostProofEnvelope } from "./host-proof";
+import { createHostProofTransport } from "./host-proof-adapter";
+import type { HostProofEnvelope, HostProofReport } from "./host-proof";
 
 const RUNTIME_ID = "0123456789abcdef0123456789abcdef";
 
@@ -29,7 +30,7 @@ function envelope(
 }
 
 function verified(version: string) {
-  return envelope("verified", null, `node ${version}`, { version, runtimeId: RUNTIME_ID });
+  return envelope("verified", null, `node ${version}`, { nodeVersion: version, runtimeId: RUNTIME_ID });
 }
 
 function hasFunction(value: unknown): boolean {
@@ -83,7 +84,7 @@ test("reports the selected incompatible version instead of looking for another o
 
   const fromNative = evaluateExternalNodeProof(
     envelope("incompatible", "VERSION_MISMATCH", "selected node 24.22.2", {
-      version: "24.22.2",
+      nodeVersion: "24.22.2",
       runtimeId: RUNTIME_ID,
     }),
     "24.23.0",
@@ -118,11 +119,11 @@ test("never downgrades an unreadable payload to missing", () => {
     null,
     "24.23.0",
     {},
-    { version: "24.23.0" },
+    { nodeVersion: "24.23.0" },
     { runtimeId: RUNTIME_ID },
-    { version: "24.23.0", runtimeId: "" },
-    { version: "24.23.0", runtimeId: "/Users/owner/.nvm/node" },
-    { version: 24.23, runtimeId: RUNTIME_ID },
+    { nodeVersion: "24.23.0", runtimeId: "" },
+    { nodeVersion: "24.23.0", runtimeId: "/Users/owner/.nvm/node" },
+    { nodeVersion: 24.23, runtimeId: RUNTIME_ID },
   ]) {
     const result = evaluateExternalNodeProof(envelope("verified", null, "node", payload), "24.23.0");
     expect(result.status).toBe("unverified");
@@ -134,7 +135,7 @@ test("never downgrades an unreadable payload to missing", () => {
 
 test("treats a non-version payload as an unreadable answer", () => {
   const result = evaluateExternalNodeProof(
-    envelope("verified", null, "node", { version: "node-24", runtimeId: RUNTIME_ID }),
+    envelope("verified", null, "node", { nodeVersion: "node-24", runtimeId: RUNTIME_ID }),
     "24.23.0",
   );
   expect(result.status).toBe("unverified");
@@ -153,9 +154,9 @@ test("redacts credential shapes from a diagnostic summary", () => {
 
 test("offers read-only guidance data with no callback, opener or secret", () => {
   for (const kind of ["missing", "incompatible", "unverified"] as const) {
-    const guidance: ExternalGuidance = buildEnvironmentGuidance(kind, { node: "24.23.0", dsh: "0.2.3-alpha.3" });
+    const guidance: ExternalGuidance = buildEnvironmentGuidance(kind, { node: "24.23.0", dsh: "0.3.0-rc.1" });
     expect(guidance.kind).toBe(kind);
-    expect(guidance.references).toEqual({ node: "24.23.0", dsh: "0.2.3-alpha.3" });
+    expect(guidance.references).toEqual({ node: "24.23.0", dsh: "0.3.0-rc.1" });
     expect(guidance.steps.length).toBeGreaterThan(0);
     expect(guidance.note).toContain("不会");
     expect(hasFunction(guidance)).toBe(false);
@@ -170,4 +171,47 @@ test("offers read-only guidance data with no callback, opener or secret", () => 
     expect(serialized).not.toMatch(/Bearer\s/);
   }
   expect(buildEnvironmentGuidance("missing").references).toEqual(EXTERNAL_REFERENCE);
+});
+
+test("accepts the node payload the shipped transport reports", async () => {
+  const transport = createHostProofTransport({
+    bridge: {
+      environmentCheck: async (attempt) =>
+        JSON.stringify({
+          attempt,
+          status: "found",
+          runtimeId: RUNTIME_ID,
+          nodeVersion: "v24.23.0",
+          shell: "/bin/zsh",
+          tools: ["node", "dsh"],
+        }),
+      dshCheck: async () => "",
+      accountCheck: async () => "",
+      cancel: async () => "",
+    },
+    brain: {
+      descriptor: {
+        id: "dsh",
+        label: "DSH",
+        profile: "factory",
+        plugin: { name: "@deepseek-ai/dsh-foreman-sdk", version: "0.3.0-rc.1" },
+      },
+      checkAccount: async () => {
+        throw new Error("the node check never asks the account route");
+      },
+    },
+  });
+
+  // The transport answers `unknown` on purpose; the runner is what validates it.
+  const report = (await transport({ check: "node", cycleId: "cycle-1", attemptId: 1 }, new AbortController().signal)) as
+    | HostProofReport<ExternalNodePayload>
+    | null;
+  if (report === null) throw new Error("the shipped transport refused the node check");
+  const result = evaluateExternalNodeProof(
+    envelope(report.outcome, report.code ?? null, report.summary, report.payload),
+    "24.23.0",
+  );
+  expect(result.status).toBe("verified");
+  expect(result.observedVersion).toBe("24.23.0");
+  expect(result.runtimeId).toBe(RUNTIME_ID);
 });

@@ -6,7 +6,7 @@
 import { DESKTOP_NODE_RANGE } from "./node-check";
 
 /** Evidence mirrored from the Hub release lock; desktop keeps no Hub runtime dependency. */
-export const EXTERNAL_REFERENCE = { node: "24.23.0", dsh: "0.2.3-alpha.3" } as const;
+export const EXTERNAL_REFERENCE = { node: "24.23.0", dsh: "0.3.0-rc.1" } as const;
 
 export type ExternalGuidanceKind = "missing" | "incompatible" | "unverified";
 

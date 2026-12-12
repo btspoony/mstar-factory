@@ -15,7 +15,7 @@ export const DESKTOP_NODE_RANGE = "^24.22.3 || >=26.13.1";
 /** What a proven `node` attempt must carry: the selected runtime's version and the opaque identity
  * the native pass registered. Either one missing proves no runtime. */
 export interface ExternalNodePayload {
-  readonly version: string;
+  readonly nodeVersion: string;
   readonly runtimeId: string;
 }
 
@@ -89,10 +89,10 @@ export function satisfiesExternalNodeRange(version: string, range: string = DESK
 function payloadOf(value: unknown): ExternalNodePayload | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  const version = record["version"];
+  const nodeVersion = record["nodeVersion"];
   const runtimeId = record["runtimeId"];
-  if (typeof version !== "string" || typeof runtimeId !== "string" || !RUNTIME_ID.test(runtimeId)) return null;
-  return { version, runtimeId };
+  if (typeof nodeVersion !== "string" || typeof runtimeId !== "string" || !RUNTIME_ID.test(runtimeId)) return null;
+  return { nodeVersion, runtimeId };
 }
 
 function verdict(
@@ -126,7 +126,7 @@ export function evaluateExternalNodeProof(
     return verdict("missing", "MISSING_TOOL", null, null, "no external node was found on the host path");
   }
   if (envelope.outcome === "incompatible") {
-    const observed = payload === null ? null : normalizeNodeVersion(payload.version);
+    const observed = payload === null ? null : normalizeNodeVersion(payload.nodeVersion);
     return verdict(
       "incompatible",
       envelope.code ?? "VERSION_MISMATCH",
@@ -147,7 +147,7 @@ export function evaluateExternalNodeProof(
       "the host path reported a node without a readable runtime identity and version",
     );
   }
-  const observed = normalizeNodeVersion(payload.version);
+  const observed = normalizeNodeVersion(payload.nodeVersion);
   if (observed === null) {
     return verdict(
       "unverified",

@@ -80,15 +80,39 @@ test("binds one discovered runtime to the check that consumes it", async () => {
       runtimeId: RUNTIME,
       shell: "zsh",
       tools: { node: "found", dsh: "found" },
+      nodeVersion: "v24.23.0",
     }),
   });
   const settlement = await envelopes(transport).run({ check: "node" });
   expect(settlement.published).toBe(true);
   if (settlement.published) {
     expect(settlement.envelope.outcome).toBe("verified");
-    expect(settlement.envelope.payload).toEqual({ runtimeId: RUNTIME, shell: "zsh", tools: { node: "found", dsh: "found" } });
+    expect(settlement.envelope.payload).toEqual({
+      runtimeId: RUNTIME,
+      nodeVersion: "v24.23.0",
+      shell: "zsh",
+      tools: { node: "found", dsh: "found" },
+    });
   }
   expect(calls.environment).toEqual(["a1-cycle-1"]);
+});
+
+test("a discovered node without its own version is not a verified node", async () => {
+  for (const nodeVersion of [undefined, "", "node 24.23.0", "24.x"]) {
+    const unversioned = probe({
+      environment: (attempt) => ({
+        status: "found",
+        attempt,
+        runtimeId: RUNTIME,
+        shell: "zsh",
+        tools: { node: "found", dsh: "found" },
+        ...(nodeVersion === undefined ? {} : { nodeVersion }),
+      }),
+    });
+    const settlement = await envelopes(unversioned.transport).run({ check: "node" });
+    expect(settlement.published && settlement.envelope.outcome).toBe("unverified");
+    expect(settlement.published && settlement.envelope.code).toBe("MALFORMED_RESPONSE");
+  }
 });
 
 test("keeps a conclusive absence missing and an unreadable answer unverified", async () => {
@@ -222,6 +246,44 @@ test("a supported unauthenticated answer proves connectivity only", async () => 
     expect(settlement.envelope.outcome).toBe("verified");
     expect(settlement.envelope.payload).toMatchObject({ runtimeId: RUNTIME, account: "unauthenticated" });
   }
+});
+
+test("carries the dedicated target's opaque identities through every payload", async () => {
+  const home = "0123456789abcdef";
+  const workspace = "fedcba9876543210";
+  const target = { profileId: "factory-brain", dshHome: home, workspaceDir: workspace };
+  const { transport } = probe({
+    dsh: (attempt, runtimeId) => ({
+      status: "verified",
+      attempt,
+      runtimeId,
+      version: "0.3.0-rc.1",
+      nodeVersion: "v24.23.0",
+      ...target,
+    }),
+    account: (attempt, runtimeId) => ({
+      attempt,
+      runtimeId,
+      profile: "factory-brain",
+      plugin: "@mstar-factory/dsh-brain-check",
+      pluginVersion: "0.1.0",
+      processes: 1,
+      getProfileCalls: 1,
+      prefetched: false,
+      status: "verified",
+      code: null,
+      target: home,
+      ...target,
+    }),
+  });
+
+  const dsh = await envelopes(transport).run({ check: "dsh", runtimeId: RUNTIME });
+  expect(dsh.published && dsh.envelope.outcome).toBe("verified");
+  if (dsh.published) expect(dsh.envelope.payload).toMatchObject({ runtimeId: RUNTIME, ...target });
+
+  const account = await envelopes(transport).run({ check: "account", runtimeId: RUNTIME });
+  expect(account.published && account.envelope.outcome).toBe("verified");
+  if (account.published) expect(account.envelope.payload).toMatchObject({ runtimeId: RUNTIME, ...target });
 });
 
 test("stopping aborts the owned native check and claims no host result", async () => {
