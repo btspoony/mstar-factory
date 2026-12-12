@@ -15,6 +15,7 @@ import {
   loadGeneration,
   materializeConsoleProfile,
   openHome,
+  PROFILE_PATCHES,
   SnapshotGenerationError,
   TargetInvalidError,
   verifyRetainedHomePath,
@@ -335,7 +336,11 @@ async function assertApproved(
     try {
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
-      const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
+      const dumped = normalizeDump(
+        typeof result === "string" ? result : result.stdout,
+        canonical.dshHome,
+        PROFILE_PATCHES[id] ?? undefined,
+      );
       for (const drift of compareSnapshot(generation.snapshots[id], dumped)) {
         violations.push({ kind: "snapshot", profile: id, path: drift.path, expected: drift.expected, found: drift.found });
       }

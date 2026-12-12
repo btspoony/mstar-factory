@@ -152,8 +152,11 @@ const HEADLESS_TREE = [
   { disabled: true, id: "mcp-resources", name: "@deepseek-ai/dsh-mcp-resources" },
 ];
 
+/** The headless tree with the registry unmounted, as the roster-less sdk profile ships it. */
+const SDK_BASE = HEADLESS_TREE.map((row) => (row.id === "agent-preset-registry" ? { ...row, disabled: true } : row));
+
 const SDK_TREE = [
-  ...HEADLESS_TREE,
+  ...SDK_BASE,
   { id: "sdk-app-startup" },
   { id: "action-cards", disabled: true },
   {
@@ -222,6 +225,11 @@ describe("headless contract", () => {
   it("fails a disabled agent-preset-registry naming the row", () => {
     const tree = HEADLESS_TREE.map((row) => (row.id === "agent-preset-registry" ? { ...row, disabled: true } : row));
     expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["agent-preset-registry-enabled:agent-preset-registry"]);
+  });
+
+  it("fails an enabled agent-preset-registry on the roster-less sdk profile", () => {
+    const tree = SDK_TREE.map((row) => (row.id === "agent-preset-registry" ? { ...row, disabled: false } : row));
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["agent-preset-registry-off:agent-preset-registry"]);
   });
 
   it("fails a missing credential row naming the row", () => {
@@ -352,7 +360,7 @@ describe("sdk contract", () => {
 
   it("binds the closure table and headless baseline to the supplied generation", () => {
     const enabled = [
-      ...HEADLESS_TREE,
+      ...SDK_BASE,
       { id: "sdk-app-startup" },
       { id: "sdk-jsonrpc-server", config: { startupWaitMs: 0 } },
       { id: "action-cards" },

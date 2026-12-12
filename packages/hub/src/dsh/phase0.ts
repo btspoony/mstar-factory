@@ -141,8 +141,10 @@ const CONSOLE_ROWS = ["credentials", "authorization", "webserver", "deepseek-acc
 /** No row of these shapes may appear in the console profile: nothing there runs a turn. */
 const CONSOLE_TURN_ROWS = [/^agent/, /^tool-/, /persistence/, /sandbox/];
 
-/** The rows both foreman profiles must keep enabled: the preset registry plus the three credential rows. */
-const REQUIRED_ROWS = ["agent-preset-registry", "credentials", "authorization", "deepseek-account"];
+/** The three credential rows both foreman profiles keep enabled. */
+const REQUIRED_ROWS = ["credentials", "authorization", "deepseek-account"];
+/** Headless session adoption reads the registry's projection; the sdk profile mounts no roster. */
+const PRESET_REGISTRY = ["agent-preset-registry"] as const;
 
 /**
  * The complete `sdkRows − headlessRows` inventory (Phase 0's 22-row measurement, not A-11's 14-row list).
@@ -283,6 +285,11 @@ function requiredAbsolute(name: string): string {
 
 const rawOutDir = process.env["DSH_PHASE0_OUT"];
 
+// Both modes take a shared lock: publication needs the snapshots lock root, validation the evidence
+// slot beside it. An unset value is a refusal, never a guess.
+const lockOverride = process.env["MSTAR_LOCK_DIR"];
+if (lockOverride !== undefined && lockOverride !== "") configureLockRoot(lockOverride);
+
 // Publish mode: the only writer of the current generation. It never validates, never reports, and
 // starts no dsh child of its own.
 if (process.argv.includes("--publish")) {
@@ -319,10 +326,6 @@ if (!resolvedOutDir.ok) {
   process.exit(1);
 }
 const outDir = resolvedOutDir.path;
-
-// This procedure's own boundary: its shared lock root is explicit, and an unset value is a refusal.
-const lockOverride = process.env["MSTAR_LOCK_DIR"];
-if (lockOverride !== undefined && lockOverride !== "") configureLockRoot(lockOverride);
 
 // The external lock is the first operation that can contend: no other validation may race this evidence.
 const lock = acquireLock(outDir, "validate");
@@ -454,10 +457,11 @@ async function dumpProfile(profile: ProfileId): Promise<Dump> {
   const second = await runDsh("dump", args);
   writeFileSync(join(outDir, `${profile}.1.yml`), first);
   writeFileSync(join(outDir, `${profile}.2.yml`), second);
-  const tree = normalizeDump(first, home);
+  const overlay = PROFILE_PATCHES[profile] ?? undefined;
+  const tree = normalizeDump(first, home, overlay);
   const canonical = serializeTree(tree);
   writeFileSync(join(outDir, `${profile}.json`), canonical);
-  return { tree, raw: first, rawIdentical: first === second, canonicalIdentical: canonical === serializeTree(normalizeDump(second, home)) };
+  return { tree, raw: first, rawIdentical: first === second, canonicalIdentical: canonical === serializeTree(normalizeDump(second, home, overlay)) };
 }
 
 /** The installed package directory of a resolved `…/lib/bin.js`; any other path is scanned as its own directory. */
@@ -1139,10 +1143,13 @@ async function main(): Promise<void> {
 
   // --- Test 3: headless boundary -----------------------------------------------------------------
   checkSharedBoundary(3, "headless", headless);
+  if (missingOrDisabled(headless.tree, PRESET_REGISTRY).length > 0) fail(3, `headless-required-row:${PRESET_REGISTRY[0]}`);
   evaluated.add(3);
 
   // --- Test 4: SDK closure, classification and the same shared boundary --------------------------
   checkSharedBoundary(4, "sdk", sdk);
+  // The sdk profile ships no preset roster: an enabled registry has no default and refuses every session.
+  if (rowsOf(sdk.tree).find((row) => row.id === PRESET_REGISTRY[0])?.disabled !== true) fail(4, "sdk-preset-registry-enabled");
   const headlessIds = new Set(rowsOf(headless.tree).map((row) => row.id));
   const sdkOnly = rowsOf(sdk.tree).filter((row) => !headlessIds.has(row.id));
   const closureById = new Map(SDK_CLOSURE.map((rule) => [rule.id, rule]));

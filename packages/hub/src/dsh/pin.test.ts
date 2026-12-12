@@ -41,7 +41,7 @@ interface WireEvidence {
 /** The Phase 0 wire record on the pinned runtime; P22 Task 2 also reads its initialize and prompt shapes. */
 function readWireEvidence(): WireEvidence {
   return JSON.parse(
-    readFileSync(new URL("./wire-evidence/sdk-0.2.3-alpha.3.json", import.meta.url), "utf8"),
+    readFileSync(new URL(`./wire-evidence/sdk-${DSH_PIN.version}.json`, import.meta.url), "utf8"),
   ) as WireEvidence;
 }
 

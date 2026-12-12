@@ -23,7 +23,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1232,8 +1232,20 @@ fn failed() -> String {
 
 // --- The dedicated DSH target and its fixed checks --------------------------------------
 
-/// The one DSH release the desktop accepts; the Hub pin is evidence, never a runtime import.
-const PINNED_DSH: &str = "0.2.3-alpha.3";
+/// The one app release lock (`packages/hub/src/release-lock.json`): read at build time, so the
+/// desktop can never accept a DSH release the Hub does not ship. The version is derived from it.
+const RELEASE_LOCK: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../packages/hub/src/release-lock.json"
+));
+
+/// The one DSH release the desktop accepts; the Hub lock is the only handwriting, never a copy.
+static PINNED_DSH: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(RELEASE_LOCK)
+        .ok()
+        .and_then(|lock| lock.get("dsh").and_then(Value::as_str).map(str::to_owned))
+        .expect("release-lock.json must name the dsh version")
+});
 /// The query-only profile external setup installs under the dedicated DSH home.
 const PROFILE: &str = "factory-brain";
 const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
@@ -1534,7 +1546,7 @@ fn validate_composition(target: &ForemanTarget, uid: u32) -> Result<(), Failure>
             .get("engines")
             .and_then(|engines| engines.get("dsh"))
             .and_then(Value::as_str)
-            != Some(PINNED_DSH)
+            != Some(PINNED_DSH.as_str())
     {
         return Err(Failure::incompatible(
             "PLUGIN_MISMATCH",
@@ -1703,7 +1715,7 @@ fn locked_versions(
         true,
         |_| false,
     )?)?;
-    if dsh.trim() != PINNED_DSH {
+    if dsh.trim() != PINNED_DSH.as_str() {
         return Err(Failure::incompatible(
             "DSH_VERSION_MISMATCH",
             "the resolved dsh does not report the locked release",
@@ -2204,9 +2216,10 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v24.23.0\\n'; exit 0; fi\nexec /bin/sh \"$@\"\n",
         );
         let code = if status == "unverified" { "\"ACCOUNT_QUERY_FAILED\"" } else { "null" };
+        let pinned = PINNED_DSH.as_str();
         let body = format!(
             "#!/usr/bin/env node\n\
-if [ \"$1\" = \"--version\" ]; then printf '0.2.3-alpha.3\\n'; exit 0; fi\n\
+if [ \"$1\" = \"--version\" ]; then printf '{pinned}\\n'; exit 0; fi\n\
 if [ \"$1\" = \"--profile\" ] && [ \"$3\" = \"--dump-config\" ]; then\n\
   if [ -f \"$DSH_HOME/dump.txt\" ]; then cat \"$DSH_HOME/dump.txt\"; exit 0; fi\n\
   printf '# == %s\\n' \"$DSH_HOME/profiles/factory-brain/cordis.patch.yml\"\n\
@@ -2241,7 +2254,10 @@ exit 1\n"
         fs::write(profile.join("cordis.patch.yml"), COMPOSITION).unwrap();
         fs::write(
             plugin.join("package.json"),
-            "{\"name\":\"@mstar-factory/dsh-brain-check\",\"version\":\"0.1.0\",\"type\":\"module\",\"main\":\"index.js\",\"engines\":{\"dsh\":\"0.2.3-alpha.3\"}}\n",
+            &format!(
+                "{{\"name\":\"@mstar-factory/dsh-brain-check\",\"version\":\"0.1.0\",\"type\":\"module\",\"main\":\"index.js\",\"engines\":{{\"dsh\":\"{}\"}}}}\n",
+                PINNED_DSH.as_str()
+            ),
         )
         .unwrap();
         let shipped = shipped_plugin();
@@ -2280,7 +2296,7 @@ exit 1\n"
             serde_json::from_slice(&fs::read(shipped.join("package.json")).unwrap()).unwrap();
         assert_eq!(manifest["name"], PLUGIN_NAME);
         assert_eq!(manifest["version"], PLUGIN_VERSION);
-        assert_eq!(manifest["engines"]["dsh"], PINNED_DSH);
+        assert_eq!(manifest["engines"]["dsh"], PINNED_DSH.as_str());
     }
 
     #[test]
@@ -2305,7 +2321,7 @@ exit 1\n"
         let value = inspect_target(&options, "dsh-check-attempt", &runtime_id, Inspect::Composition);
 
         assert_eq!(status(&value), "verified", "{value}");
-        assert_eq!(value["version"], "0.2.3-alpha.3");
+        assert_eq!(value["version"], PINNED_DSH.as_str());
         assert_eq!(value["nodeVersion"], "v24.23.0");
         assert_eq!(value["runtimeId"], runtime_id);
     }

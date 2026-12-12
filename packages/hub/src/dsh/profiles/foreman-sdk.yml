@@ -10,9 +10,10 @@
 - id: deepseek-account
   disabled: false
 
-# Session adoption and persistence read the registry's projection; the sdk bundle leaves it disabled.
+# The SDK profile ships no agent preset roster, so the registry stays unmounted: 0.3.0 refuses
+# every session of an enabled registry that configures no default preset.
 - id: agent-preset-registry
-  disabled: false
+  disabled: true
 
 - id: tool-plugin-manager
   disabled: true
