@@ -8,7 +8,7 @@ It does not define the wire format of a worker report, the Mindcore API, the tra
 
 ## Current state
 
-- The Hub runs as a Node service owning the factory state store and the Foreman conversation routes (`packages/hub/src/foreman-conversation.ts`, `foreman-resident.ts`, `foreman-episode.ts`; `packages/node/src/workspace/foreman-archive.ts`). The single-process record decides that the Hub and the factory tasks move into the application process; that migration is not delivered.
+- The Hub runs as a Node service owning the factory state store and the Foreman conversation routes (`packages/hub/src/foreman-conversation.ts`, `foreman-resident.ts`, `foreman-episode.ts`; `packages/node/src/workspace/foreman-archive.ts`). Shared store consumers already target a Node-free store contract with static host adapters (an isolated Node `node:sqlite` compatibility adapter for Node hosts and a static `mstar-store` adapter for the NSH desktop's read-only handle); the remaining Node runtime, filesystem, process and gateway migration into the single application process is still pending.
 - DSH runs as a managed child of the Hub under a pinned profile, and the Foreman's turns use the resident `sdk` episode or the single-turn `headless` channel (`packages/hub/src/dsh/`, `.agents/specs/architecture/managed-dsh-runtime.md`).
 - The cleanup change removes the in-repo read-only HC port and `mstar-proc` residue; HC remains the external herdr-core program, and no in-repo adapter is part of the target.
 - Mindcore exists only as a port with a fake adapter (`packages/node/src/ports/mindcore.ts`); the readiness console reports it as not migrated.
@@ -91,11 +91,13 @@ The external bot identity is a transport concern: one Foreman, one timeline, one
 - Factory identity lives in `<app-data>/hub-state/hub-state.sqlite`, table `factories` (`factory_id`, `name`, `charter_path`, `run_state`). `charterPath` records where the per-work-order charter lives; the charter itself is runtime input, not configuration.
 - Per-factory business state lives in `<factoryDir>/notepad.sqlite`: the intent log, alarms, the Foreman archive and the other factory-owned tables. `<factoryDir>` is `<stateDir>/factories/<factoryId>`.
 - Runtime and bootstrap values come from the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` inputs passed by the host. Only the standalone CLI resolves flags or environment variables into those values; the application graph does not scatter path environment variables.
-- The current Hub store code uses Node's built-in `node:sqlite` `DatabaseSync` in `packages/node/src/workspace/{lease,intent-log,factory-registry,foreman-archive}.ts` and, through the node package, in `packages/hub/src/store.ts`. NSH does not expose `node:sqlite`, so this code cannot run in the NSH application runtime; it is legacy and must be removed. SQLite is the decided store, and NSH runtime access is via the Rust native binding (`mstar-store`, `apps/desktop/ext/mstar-store/`).
+- Shared store consumers (`packages/node/src/workspace/{lease,intent-log,alarm-log,factory-notepad,factory-registry,foreman-archive}.ts` and `packages/hub/src/store.ts`) depend only on the Node-free store contract (`packages/node/src/workspace/store-contract.ts`) and do not import `node:sqlite`.
+- Each host binds SQLite statically through its own adapter: Node hosts use the isolated `node:sqlite` compatibility adapter (`packages/node/src/workspace/store-runtime.ts`), while NSH statically imports the Rust native binding `mstar-store` (`apps/desktop/ext/mstar-store/`) through `apps/desktop/src/store-nsh.ts`.
+- The NSH desktop opens the existing `<app-data>/hub-state/hub-state.sqlite` read-only with a 5 s timeout (`HUB_STORE_OPTIONS`, returning `null` when the data directory or store file does not yet exist). The Node Hub remains the sole writer while the remaining Node runtime, filesystem, process and gateway migration is pending.
 
 **Target rules.**
 
-- Persistence is settled: one application-owned SQLite file with one writer, reached through the Rust native binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. It holds business state and the ledger, not Mindcore and not user configuration.
+- Persistence is settled: one application-owned SQLite file with one writer, reached through the Rust native binding (`mstar-store`); the isolated Node `node:sqlite` compatibility adapter is legacy and is removed once the remaining Node runtime, filesystem, process and gateway migration finishes. It holds business state and the ledger, not Mindcore and not user configuration.
 - The configuration carrier is not settled. The existing proposed ADRs mention a tracked repository-level provisioning file, but owner confirmation and the exact carrier are open; no file is named as the authority here.
 - The per-work-order charter is gitignored runtime input read by the cell. It is not configuration.
 - Roles, skills and evaluation definitions are tracked declarative definitions, read-only to the runtime. They are not configuration.
@@ -162,9 +164,10 @@ The following designs are superseded by this model. They must not be reintroduce
 | HC | the external herdr-core program (`hc`); no in-repo adapter remains after the cleanup change |
 | Task state, ledger, alarms | `packages/node/src/workspace/intent-log.ts`, `alarm-log.ts`, `factory-notepad.ts`, `factory-registry.ts` |
 | Mindcore port | `packages/node/src/ports/mindcore.ts` |
-| Factory registry and hub state | `<app-data>/hub-state/hub-state.sqlite`, `packages/node/src/workspace/factory-registry.ts`, `packages/hub/src/store.ts` (legacy Node implementation; to remove) |
-| Per-factory business state | `<factoryDir>/notepad.sqlite`, `packages/node/src/workspace/{lease,intent-log,alarm-log,foreman-archive}.ts` (legacy Node implementation; to remove) |
-| SQLite runtime state | one application-owned file, one writer; `apps/desktop/ext/mstar-store/` is the NSH binding |
+| Store contract and host adapters | `packages/node/src/workspace/store-contract.ts` (Node-free contract); `packages/node/src/workspace/store-runtime.ts` (isolated Node `node:sqlite` compatibility adapter, legacy); `apps/desktop/src/store-nsh.ts` and `apps/desktop/ext/mstar-store/` (static NSH `mstar-store` adapter and native binding) |
+| Factory registry and hub state | `<app-data>/hub-state/hub-state.sqlite`, `packages/node/src/workspace/factory-registry.ts`, `packages/hub/src/store.ts` (shared contract consumers; Node Hub currently sole writer, NSH desktop opens read-only with 5 s timeout) |
+| Per-factory business state | `<factoryDir>/notepad.sqlite`, `packages/node/src/workspace/{lease,intent-log,alarm-log,factory-notepad,foreman-archive}.ts` (shared contract consumers; remaining Node runtime/FS/process/gateway migration pending) |
+| SQLite runtime state | one application-owned file, one writer; NSH reaches it statically via `apps/desktop/src/store-nsh.ts` and `apps/desktop/ext/mstar-store/` |
 | Runtime paths | `apps/desktop/src/app-data.ts`, `packages/hub/src/state-dir.ts`, `packages/node/src/workspace/factory-runtime-context.ts` |
 | Interaction surfaces | `packages/hub/src/server.ts`, `apps/desktop/App.tsx`, pet components under `apps/desktop/src/components/` |
 
