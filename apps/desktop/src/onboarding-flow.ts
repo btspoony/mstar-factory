@@ -130,6 +130,7 @@ export type AccountCheckStatus =
   | "unauthenticated"
   | "expired"
   | "profile-mismatch"
+  | "incompatible"
   | "unverified"
   | "stopped";
 
@@ -345,7 +346,8 @@ export function createCycleBoundAccountController(
           ...(options.deadlineMs === undefined ? {} : { deadlineMs: options.deadlineMs }),
         });
       }
-      return controller.check(pass);
+      const current = controller;
+      return current.check(pass);
     },
     stop: () => controller?.stop(),
   };
@@ -478,7 +480,10 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       summary = (nodeSnap.status === "unverified" ? nodeSnap.summary : dshSnap.summary) ?? null;
     } else if (!envVerified) {
       scene = "start";
-    } else if (accountSnap.status === "profile-mismatch" && accountCurrent) {
+    } else if (
+      (accountSnap.status === "profile-mismatch" || accountSnap.status === "incompatible") &&
+      accountCurrent
+    ) {
       scene = "mismatch";
       summary = accountSnap.summary ?? null;
     } else if (accountSnap.status === "unverified" && accountCurrent) {
