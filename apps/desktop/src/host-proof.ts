@@ -12,7 +12,6 @@ export type HostProofOutcome = "verified" | "missing" | "incompatible" | "unveri
 /** Why an outcome was reported; only `verified` carries no code. */
 export type HostProofReasonCode =
   | "HOST_PATH_UNAVAILABLE"
-  | "COLD_LAUNCH_UNREACHABLE"
   | "TIMEOUT"
   | "MALFORMED_RESPONSE"
   | "STALE_ATTEMPT"
@@ -99,7 +98,6 @@ const OUTCOME_CODES: Record<"missing" | "incompatible", readonly HostProofReason
 
 const REASON_CODES: readonly string[] = [
   "HOST_PATH_UNAVAILABLE",
-  "COLD_LAUNCH_UNREACHABLE",
   "TIMEOUT",
   "MALFORMED_RESPONSE",
   "STALE_ATTEMPT",
@@ -129,6 +127,16 @@ export function redactHostText(input: string): string {
     .replace(/(\b(?:api[_-]?key|token|secret|password)\b\s*["']?\s*[:=]\s*["']?)([^\s{[][^\s"']{7,})/gi, "$1[redacted]");
 }
 
+/** Every string in `value` redacted; arrays and plain objects keep their shape, other values pass through. */
+function redactValue(value: unknown): unknown {
+  if (typeof value === "string") return redactHostText(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value === null || typeof value !== "object") return value;
+  const redacted: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) redacted[key] = redactValue(entry);
+  return redacted;
+}
+
 interface ParsedReport {
   readonly outcome: "verified" | "missing" | "incompatible";
   readonly code: HostProofReasonCode | null;
@@ -152,7 +160,12 @@ function parseReport(value: unknown): ParsedReport | null {
   const summary = report["summary"];
   if (typeof summary !== "string") return null;
   const code = report["code"];
-  if (outcome !== "verified" && !(isReasonCode(code) && OUTCOME_CODES[outcome].includes(code))) return null;
+  // Only `verified` carries no code: a verified reply that names a reason contradicts itself.
+  const codeAllowed =
+    outcome === "verified"
+      ? code === null || code === undefined
+      : isReasonCode(code) && OUTCOME_CODES[outcome].includes(code);
+  if (!codeAllowed) return null;
   return {
     outcome,
     code: outcome === "verified" ? null : (code as HostProofReasonCode),
@@ -176,7 +189,7 @@ function envelopeOf<T>(
     code,
     summary: redactHostText(summary),
     observedAt: Date.now(),
-    ...(payload === undefined ? {} : { payload }),
+    ...(payload === undefined ? {} : { payload: redactValue(payload) as T }),
   };
 }
 
@@ -193,7 +206,7 @@ const defaultSchedule: NonNullable<HostProofOptions["schedule"]> = (fire, ms) =>
 };
 
 /** One single-flight runner: attempts are numbered monotonically, only the
- * newest may publish, and every summary leaves redacted. */
+ * newest may publish, and every summary and payload string leaves redacted. */
 export function createHostProofRunner<T = unknown>(
   transport: HostProofTransport,
   options: HostProofOptions = {},

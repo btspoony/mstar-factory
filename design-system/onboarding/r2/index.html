@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>晨星工厂 · 首次设置</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100svh;background:radial-gradient(ellipse at 50% 40%,#1b2d48,#0c131f 70%);color:#f4f7fb;font:15px/1.65 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;display:grid;place-items:center;padding:24px 12px;color-scheme:dark}main{width:min(100%,630px);min-width:0}article{position:relative;isolation:isolate;border-radius:26px;background:#171b25;overflow:hidden;border:1px solid #ffffff21;box-shadow:0 28px 70px #03081280}header,footer,summary,nav{display:flex;align-items:center;justify-content:space-between;gap:8px}header{position:absolute;inset:0 0 auto;padding:20px 26px;font-weight:600;font-size:15px;letter-spacing:-.25px;color:#fff}header svg{vertical-align:-5px;margin-right:7px}canvas{display:block;width:100%;height:clamp(200px,38vw,248px);object-fit:cover;object-position:50% 62%;image-rendering:pixelated}section{padding:27px 42px 34px}h1{font-size:clamp(24px,5vw,30px);letter-spacing:-.7px;margin:12px 0 6px;line-height:1.35}p{margin:0;color:#b4bece;text-wrap:pretty;min-height:3.3em}nav{justify-content:start;gap:20px;font-size:13px;color:#99a7be}nav span{display:flex;align-items:center;gap:7px}nav span+span:before{content:'';display:inline-block;height:1px;width:30px;background:#404859;margin-right:10px}i{display:inline-grid;place-items:center;border:1px solid #5e6c83;border-radius:50%;width:21px;height:21px;font:600 12px system-ui;font-style:normal}.now{color:#bedaff}.now i,.done i{background:#a8d4ff;border:none;color:#0b2644}.done{color:#bccbdf}details{margin-top:12px;font-size:13px;color:#b1bdcf}summary{cursor:pointer;justify-content:start;min-height:36px;width:fit-content}summary::-webkit-details-marker{display:none}summary:before{content:'';width:6px;height:6px;border-top:1.6px solid;border-right:1.6px solid;transform:rotate(45deg);margin:0 5px 0 2px}details[open] summary:before{transform:rotate(135deg)}dl{margin:4px 0 16px;padding:12px 16px;border-left:2px solid #445776}dd{margin:2px 0 7px;color:#aab6ca}dt{color:white}footer{margin-top:22px;gap:16px}button,select{border:0;font:inherit;color:inherit;cursor:pointer;background:none;border-radius:12px;min-height:44px;padding:0 10px}button{font-weight:600;transition:transform .15s,background .15s}button:active{transform:scale(.985)}:focus-visible{outline:3px solid #ffcb91;outline-offset:3px}#action{flex:1;min-height:50px;background:#a9d5ff;color:#11243d;font-size:16px}#action:hover{background:#c4e4ff;transform:translateY(-1px)}#action:after{content:' →';margin-left:6px}#cancel{color:#ced8e7}#cancel:hover,select:hover,aside button:hover{background:#ffffff10}aside{font-size:12px;color:#a5b3c9;margin:10px auto 0;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:4px}select{font-size:13px;color:#ccdcf1;max-width:175px}option{background:#171b25}progress{width:100%;height:6px;accent-color:#92ceff}#signal{font-size:13px;color:#ffcb93;margin:12px 0}#signal:empty{display:none}section.enter{animation:arrive .32s ease-out}@keyframes arrive{from{opacity:0;transform:translateY(6px)}}@media(max-width:520px){body{padding:12px}section{padding:22px}header{padding:14px 18px}nav{gap:10px}nav span+span:before{width:12px;margin-right:4px}nav span{gap:5px}footer{gap:6px}article{border-radius:20px}}@media(max-width:358px){nav span+span:before{display:none}section{padding:18px}nav{gap:8px;font-size:12px}footer{flex-wrap:wrap}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+[hidden]{display:none}summary{min-height:44px}p{text-wrap:balance}footer:has(#action[hidden]){justify-content:center}#cancel{min-height:50px}#signal:empty{margin:0}#signal{margin:8px 0 0}progress{display:block;margin:16px 0 0}section:has(progress:not([hidden])) details{margin-top:4px}section:has(progress:not([hidden])) footer{margin-top:6px}button:active#action{transform:scale(.985)}
+</style>
+<main><aside role="note"><strong>Retired r2 · historical visual study.</strong> The installer and browser-login scenes below are superseded by <a href="../../../.agents/adr/proposed/architecture/2026-12-12-external-first-foreman-onboarding.md">external-first onboarding</a>. They remain only to contextualize the retained artwork and are not product behavior or acceptance criteria.</aside><article><canvas width="360" height="142" aria-hidden="true"></canvas><header><span><svg width="22" height="22" viewBox="0 0 24 24" fill="#ffdc9b" aria-hidden="true"><path d="M12 0 14 9 23 12 14 14 12 24 9 14 0 12 9 9Z"/></svg>Morning Star</span></header>
+<section><nav aria-label="设置步骤"><span><i>1</i>安装</span><span><i>2</i>登录</span><span><i>3</i>完成</span></nav>
+<div aria-live="polite"><h1></h1><p></p><div id="signal"></div></div><progress hidden aria-label="正在处理"></progress>
+<details><summary>会安装什么？</summary><dl></dl></details><footer><button id="action"></button><button id="cancel" hidden></button></footer></section></article>
+<aside>Retired r2 · 历史视觉研究 · 不会下载或登录 <select aria-label="预览场景"></select><button id="reset">重播</button></aside>
+</main>
+<script>
+const $=q=>document.querySelector(q), canvas=$('canvas'), c=canvas.getContext('2d');
+function paint(stage,lit){
+ let seed=537,rand=()=>((seed=seed*16807%2147483647)/2147483647);
+ function rect(x,y,w,h,color){c.fillStyle=color;c.fillRect(Math.round(x),Math.round(y),w,h)}
+ function dot(x,y,r,color){for(let j=-r;j<=r;j++){const a=Math.round(Math.sqrt(r*r-j*j));rect(x-a,y+j,2*a+1,1,color)}}
+ function star(x,y,r){rect(x-r,y,2*r+1,1,'#ffeac5');rect(x,y-r-1,1,2*r+3,'#fff5cb');if(r>2)rect(x-1,y-1,3,3,'#fff9df')}
+ const sky=c.createLinearGradient(0,0,0,120);[stage===2?'#194879':'#102548','#294c86','#618bc0','#ffac91','#ffe2ab'].forEach((v,i)=>sky.addColorStop([0,.34,.59,.83,1][i],v));rect(0,0,360,142,sky);
+ for(let i=0;i<110;i++)rect(rand()*360,rand()*68,1,1,rand()>.45?'#b2daff':'#7298c8');
+ const glow=c.createRadialGradient(177,39,0,177,39,25);glow.addColorStop(0,'#ffeaad88');glow.addColorStop(1,'#ffc56600');rect(152,14,50,50,glow);star(177,39,7);star(251,24,2);star(312,43,2);star(77,50,2);star(135,29,1);star(188,30,1);
+ dot(226,stage===2?77:94,22,'#ffe3af');
+ for(let i=0;i<24;i++){const x=rand()*380-35,y=55+rand()*39;rect(x,y,rand()*48|0,1,'#f3c1ad88');rect(x+10,y+2,rand()*24|0,1,'#ffc9ab66')}
+ for(let j=0;j<3;j++){for(let x=0;x<360;x+=2){const y=86+j*12+9*Math.sin(.045*x+3*j)+4*Math.sin(.12*x)+rand()*3;rect(x,y,2,55,['#526e9d','#324d78','#1d355b'][j])}}
+ const ink='#0b1931',shade='#172d51',blue='#365a88',steel='#6387aa',sun='#ffbb78',lamp=lit?'#ffe6a5':'#81bbdf';
+ for(let i=0;i<55;i++){const x=rand()*360,y=95+rand()*18;rect(x,y,5+rand()*8|0,25,'#243e65');rect(x+1,y+2,1,1,sun)}
+ function chimney(x,y,w){rect(x,y,w,115-y,ink);rect(x+2,y,w-4,112-y,blue);rect(x+w-3,y,2,108-y,sun);for(let i=0;i<2;i++)rect(x+1,y+5+i*9,w-2,4,'#d57455');rect(x-2,y,w+4,3,ink);rect(x-1,y,w+2,1,steel);rect(x+2,y-2,2,2,'#ff9166');for(let j=0;j<11;j++){const a=x+3+j*j*.35,b=y-j*2-6;dot(a,b,2+(j/2|0),'#a3bddc45')}}
+ chimney(276,56,10);chimney(301,68,8);
+ for(let i=0;i<3;i++){const x=236+i*28;rect(x,92,30,36,ink);for(let k=0;k<14;k++){rect(x+2*k,92-k,2,k+6,shade);rect(x+k*2,91-k,2,1,sun)}rect(x+3,98,24,28,blue);for(let j=0;j<4;j++){rect(x+5+j*5,101,4,10,ink);rect(x+5+j*5,102,3,7,j===1&&!lit?steel:lamp);rect(x+5+j*5,105,3,1,shade)}}
+ for(let j=0;j<3;j++){rect(318,92+j*9,45,5,ink);rect(319,93+j*9,45,2,steel)}
+ for(let x=0;x<361;x++){const y=114+Math.floor(4*Math.sin(x*.019));rect(x,y,1,40,shade);if(x%8===0)rect(x,y,2,1,sun)}
+ function pine(x,y,h){rect(x,y,2,h,ink);for(let j=0;j<4;j++){for(let a=0;a<h*.35;a++){const w=a*.45|0;rect(x-w,y+a+j*h*.21,2*w+1,1,ink)}}}
+ for(let i=0;i<42;i++){const x=rand()*360,h=10+rand()*(x>220?16:36);pine(x,140-h*.79,h)}pine(15,71,63);pine(39,88,50);pine(349,80,57);
+ rect(0,128,360,14,ink);for(let i=0;i<55;i++)rect(rand()*360,130+rand()*10,rand()*15|0,1,'#1b3151');
+ // The console's small factory guide, built on an integer grid.
+ const x=141,y=80;
+ const block=(a,b,w,h,col)=>rect(x+a,y+b,w,h,col);
+ block(-19,24,38,21,ink);block(-11,30,22,18,ink);block(-9,34,19,12,'#6b95ba');block(-8,34,16,6,'#e0edf3');block(-17,33,6,10,steel);block(12,32,5,11,'#e4d4af');block(-11,44,8,5,ink);block(4,44,8,5,ink);
+ block(-20,9,42,20,ink);block(-16,6,34,26,ink);block(-17,10,36,17,'#92b5cf');block(-14,13,33,15,'#ecf3ec');block(-10,13,27,13,ink);block(-8,12,23,15,ink);block(-5,16,3,6,'#87e3ff');block(10,16,3,6,'#87e3ff');block(-20,16,5,8,blue);block(-20,18,3,4,sun);
+ block(-18,-1,36,13,ink);block(-13,-5,26,8,ink);block(-8,-8,16,5,ink);block(-15,1,31,7,'#d97734');block(-11,-3,22,9,'#ffb94f');block(-7,-6,13,12,'#ffcf63');block(0,-5,3,8,'#ffe898');block(-22,6,45,6,ink);block(-20,7,41,3,'#ffbc4b');block(-12,7,30,1,'#fff0a9');
+ block(15,34,12,3,'#ffc265');block(22,37,8,3,'#f8984c');block(28,35,6,3,'#ffbe50');
+ if(lit){star(115,75,3);star(172,82,2);star(105,96,1)}
+ for(let i=0;i<16;i++){const a=rand()*360;rect(a,124+rand()*15,3,1,'#e7a068')}
+}
+const scenes={
+ start:[0,'欢迎来到晨星工厂','先安装 Foreman 的运行环境，再登录 DeepSeek 账号。无需打开终端。','开始安装','node'],
+ node:[0,'正在准备运行环境','正在下载并校验专用的 Node。你可以隐藏窗口，稍后从托盘回来查看。',null,'dsh','取消安装','resume'],
+ dsh:[0,'正在配置 Foreman','Node 已通过校验。现在安装 DSH，并检查登录配置。',null,'login','取消安装','resume'],
+ resume:[0,'继续上次的安装','我们会先检查已安装的组件，只补齐缺失或未通过校验的部分。','检查并继续','check'],
+ check:[0,'检查本地组件','正在核对版本和文件完整性。',null,'dsh','取消安装','resume'],
+ bad:[0,'安装文件未通过校验','文件没有运行，原来的版本也没有被替换。请检查网络后重新下载。','重新下载','node'],
+ profile:[0,'登录组件需要修复','安装的 DSH 与当前应用不匹配。重新检查不会清除你的账号凭证。','重新检查','check'],
+ login:[1,'登录 DeepSeek 账号','运行环境已准备好。接下来会打开默认浏览器，授权后回到这里。','在浏览器中登录','wait'],
+ wait:[1,'等待浏览器授权','请在浏览器中完成登录。收到确认后，这里会自动更新。',null,'ok','取消登录','cancel'],
+ cancel:[1,'已取消登录','已保留安装好的组件。准备好后，可以重新打开浏览器授权。','重新登录','wait'],
+ expired:[1,'授权链接已过期','旧链接不能继续使用。重新登录会打开新的授权页面。','重新登录','wait'],
+ pending:[1,'正在确认登录结果','暂时无法确认上一次登录是否结束。请退出并重新打开应用后再检查，避免重复授权。',null,null],
+ ok:[2,'登录成功','Foreman 的首次设置已完成。对话和工单尚未开放。','完成设置','finish'],
+ finish:[2,'已完成设置','运行环境已就绪，本次登录已确认。你可以关闭这个窗口。','重新登录','login']};
+const labels=['首次启动','下载与校验','安装 DSH','中断恢复','重新检查','校验失败','配置不匹配','账号登录','等待授权','已取消','授权过期','结果未确认','登录成功','设置完成'];
+Object.keys(scenes).forEach((id,i)=>$('select').add(new Option(labels[i],id)));
+let timer;
+function show(id){clearTimeout(timer);const [stage,title,hint,action,next,other,back]=scenes[id];const busy=!action&&next;$('select').value=id;paint(stage,stage===2);$('h1').textContent=title;$('p').textContent=hint;$('progress').hidden=!busy;$('#signal').textContent=['bad','profile','expired','pending'].includes(id)?'需要处理':'';
+ document.querySelectorAll('nav span').forEach((el,i)=>{el.className=stage===i?'now':stage>i?'done':'';el.querySelector('i').textContent=i<stage||stage===2?'✓':i+1;el.setAttribute('aria-current',i===stage?'step':'false')});
+ $('summary').textContent=stage?'账号凭证如何保管？':'会安装什么？';$('dl').innerHTML=stage?'<dt>凭证只交给 DSH</dt><dd>应用只接收登录结果，不读取或保存你的账号凭证。</dd>':'<dt>Node 和 DSH</dt><dd>只安装在应用自己的数据目录，不改动电脑上已有的开发环境。</dd><dt>可以中断</dt><dd>重新打开后会先检查本地组件，不重复安装可用版本。</dd>';
+ $('details').open=false;$('#action').hidden=!action;$('#action').textContent=action||'';$('#action').onclick=()=>show(next);$('#cancel').hidden=!other;$('#cancel').textContent=other||'';$('#cancel').onclick=()=>show(back);$('footer').hidden=!action&&!other;
+ if(busy)timer=setTimeout(()=>show(next),id==='wait'?5400:2600);
+ if(document.activeElement===$('body')||document.activeElement.closest('footer')){const focus=action?$('#action'):other?$('#cancel'):$('summary');focus.focus({preventScroll:true})}
+ $('section').classList.remove('enter');requestAnimationFrame(()=>$('section').classList.add('enter'))}
+$('select').onchange=e=>show(e.target.value);$('#reset').onclick=()=>show('start');show('start');
+</script></html>
