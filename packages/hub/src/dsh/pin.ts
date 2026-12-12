@@ -2,12 +2,12 @@ import { APP_RELEASE_LOCK } from "../release-lock.ts";
 
 /**
  * The single pin carrier (A-11). The guard, the snapshots and the Phase 0 procedure all read the
- * version from here; `version` comes from the application release lock, and nothing else in the Hub
- * may hard-code it.
+ * version from here; `version` and `nodeRange` come from the application release lock, and nothing
+ * else in the Hub may hard-code them.
  */
 export const DSH_PIN = {
   version: APP_RELEASE_LOCK.dsh,
-  nodeRange: "^24.22.3 || >=26.13.1",
+  nodeRange: APP_RELEASE_LOCK.nodeRange,
 } as const;
 
 /**

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { APP_RELEASE_LOCK } from "./release-lock.js";
 
 /** The shipped entry script, as it is installed. */
 const LAUNCHER = readFileSync(fileURLToPath(new URL("../bin/hub", import.meta.url)), "utf8");
@@ -303,8 +304,14 @@ function buildFixture(target: string, lockNode: string, compact = false): Fixtur
     copyFileSync(join(shippedSnapshots, name), join(snapshots, name));
   }
   writeFileSync(join(pkg, "src", "node-runtime-release.txt"), `version 24.23.0\n${target} ${archive}\n${target}.node ${digest}\n`);
+  // The fixture copies the shipped snapshots, so its lock must name the shipped dsh and range.
   const lockText = JSON.stringify(
-    { appVersion: "0.1.0", node: lockNode, dsh: "0.2.3-alpha.3" },
+    {
+      appVersion: "0.1.0",
+      node: lockNode,
+      dsh: APP_RELEASE_LOCK.dsh,
+      nodeRange: APP_RELEASE_LOCK.nodeRange,
+    },
     null,
     compact ? undefined : 2,
   );
@@ -419,15 +426,32 @@ if (hostTargetName !== undefined) {
     it.each([
       {
         label: "malformed JSON with a matching node line",
-        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3",}\n',
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"^24.22.3 || >=26.13.1",}\n',
       },
-      { label: "a missing appVersion", lock: '{"node":"24.23.0","dsh":"0.2.3-alpha.3"}\n' },
-      { label: "a missing dsh", lock: '{"appVersion":"0.1.0","node":"24.23.0"}\n' },
+      {
+        label: "a missing appVersion",
+        lock: '{"node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"^24.22.3 || >=26.13.1"}\n',
+      },
+      {
+        label: "a missing dsh",
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","nodeRange":"^24.22.3 || >=26.13.1"}\n',
+      },
+      {
+        label: "a missing nodeRange",
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3"}\n',
+      },
+      {
+        label: "a non-range nodeRange",
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"~24.22.3"}\n',
+      },
       {
         label: "an unknown key",
-        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","extra":"x"}\n',
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"^24.22.3","extra":"x"}\n',
       },
-      { label: "a non-exact dsh version", lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2"}\n' },
+      {
+        label: "a non-exact dsh version",
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2","nodeRange":"^24.22.3"}\n',
+      },
     ])("refuses $label before any Node candidate runs", ({ lock }) => {
       const fixture = buildFixture(hostTargetName, "24.23.0", true);
       writeFileSync(fixture.lock, lock);
