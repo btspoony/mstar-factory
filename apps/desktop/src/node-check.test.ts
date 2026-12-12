@@ -7,6 +7,7 @@ import {
   satisfiesExternalNodeRange,
   type ExternalNodePayload,
 } from "./node-check";
+import releaseLock from "../../../packages/hub/src/release-lock.json";
 import { createHostProofTransport } from "./host-proof-adapter";
 import type { HostProofEnvelope, HostProofReport } from "./host-proof";
 
@@ -40,14 +41,20 @@ function hasFunction(value: unknown): boolean {
   return false;
 }
 
-test("accepts exactly the range the Hub pin carries", () => {
-  expect(DESKTOP_NODE_RANGE).toBe("^24.22.3 || >=26.13.1");
-  for (const version of ["24.22.3", "24.23.0", "24.99.0", "26.13.1", "27.0.0", "v24.23.0"]) {
-    expect(satisfiesExternalNodeRange(version)).toBe(true);
+test("holds the range the release lock carries", () => {
+  expect(DESKTOP_NODE_RANGE).toBe(releaseLock.nodeRange);
+  expect(satisfiesExternalNodeRange(releaseLock.node)).toBe(true);
+});
+
+test("evaluates only the ^ and >= alternatives it supports", () => {
+  const range = "^1.2.3 || >=2.0.0";
+  for (const version of ["1.2.3", "1.9.0", "2.0.0", "3.1.0", "v1.2.3"]) {
+    expect(satisfiesExternalNodeRange(version, range)).toBe(true);
   }
-  for (const version of ["24.22.2", "25.0.0", "25.9.0", "26.13.0", "23.9.9", "24.23", "not-a-version", ""]) {
-    expect(satisfiesExternalNodeRange(version)).toBe(false);
+  for (const version of ["1.2.2", "0.9.9", "1.3", "not-a-version", ""]) {
+    expect(satisfiesExternalNodeRange(version, range)).toBe(false);
   }
+  expect(() => satisfiesExternalNodeRange("1.2.3", "~1.2.3")).toThrow("NODE_RANGE_UNSUPPORTED");
 });
 
 test("normalizes only a version-shaped string", () => {
