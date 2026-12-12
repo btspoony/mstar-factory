@@ -32,7 +32,6 @@ export function openStore(
         all: (...params) => statement.all(...params),
         // `node:sqlite` types `changes` as `number | bigint`; this store never reads bigints.
         run: (...params) => ({ changes: Number(statement.run(...params).changes) }),
-        iterate: (...params) => statement.iterate(...params),
       };
     },
     get isTransaction() {

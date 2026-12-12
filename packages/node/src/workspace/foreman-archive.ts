@@ -764,34 +764,28 @@ export function appendModelCall(
     );
 }
 
-/** Whole rows before `beforeSequence`, newest first under `byteBudget`, returned oldest first. */
+/**
+ * Whole rows before `beforeSequence`, newest first under `byteBudget`, returned oldest first.
+ *
+ * The running total of UTF-8 byte lengths is taken in descending `sequence` order, so a row that
+ * would cross the budget fails the test together with every older row: the result is exactly one
+ * contiguous newest suffix of whole rows.
+ */
 export function listArchiveTail(
   db: LeaseDb,
   input: { readonly factoryId: FactoryId; readonly beforeSequence: number; readonly byteBudget: number },
 ): readonly ArchiveEntry[] {
-  const statement = db.connection.prepare(
-    `SELECT ${COLUMNS} FROM foreman_archive
-     WHERE factory_id = ? AND sequence < ? ORDER BY sequence DESC`,
-  );
-  const rows = statement.iterate(
-    input.factoryId,
-    input.beforeSequence,
-  ) as unknown as Iterator<ArchiveRow>;
+  const rows = db.connection
+    .prepare(
+      `WITH tail AS (
+         SELECT ${COLUMNS},
+                SUM(length(CAST(text AS BLOB))) OVER (ORDER BY sequence DESC ROWS UNBOUNDED PRECEDING) AS bytes
+         FROM foreman_archive
+         WHERE factory_id = ? AND sequence < ?
+       )
+       SELECT ${COLUMNS} FROM tail WHERE bytes <= ? ORDER BY sequence ASC`,
+    )
+    .all(input.factoryId, input.beforeSequence, input.byteBudget) as unknown as ArchiveRow[];
 
-  const selected: ArchiveEntry[] = [];
-  let bytes = 0;
-  try {
-    for (let step = rows.next(); !step.done; step = rows.next()) {
-      const row = step.value;
-      const size = Buffer.byteLength(row.text, "utf8");
-      // A row that would cross the budget is left out whole; the rest of the history is never read.
-      if (bytes + size > input.byteBudget) break;
-      bytes += size;
-      selected.push(toEntry(row));
-    }
-  } finally {
-    // Release the cursor when the budget stops the scan before the query's own end.
-    rows.return?.();
-  }
-  return selected.reverse();
+  return rows.map(toEntry);
 }

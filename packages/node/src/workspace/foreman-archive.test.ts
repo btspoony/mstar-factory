@@ -907,11 +907,11 @@ describe("foreman archive tail", () => {
     expect(tail.map((entry) => entry.text)).toEqual(["row4", "row5"]);
   });
 
-  it("never returns a partial row", async () => {
+  it("excludes the crossing row and every older row", async () => {
     const db = await newDb();
     for (const n of [1, 2, 3, 4, 5]) appendArchiveEntry(db, tailEntry(n));
 
-    // 8 selected bytes plus a 4-byte row is 12, so the third row does not fit and is dropped whole.
+    // 8 selected bytes plus a 4-byte row is 12, so row3 crosses and rows 1 and 2 stay out too.
     expect(
       listArchiveTail(db, {
         factoryId: factoryId("factory-a"),
@@ -919,18 +919,78 @@ describe("foreman archive tail", () => {
         byteBudget: 11,
       }).map((entry) => entry.text),
     ).toEqual(["row4", "row5"]);
+  });
 
-    // A single row larger than the whole budget yields nothing rather than a truncated row.
+  it("returns nothing when a row alone exceeds the budget", async () => {
+    const db = await newDb();
+    for (const n of [1, 2, 3]) appendArchiveEntry(db, tailEntry(n));
+
     expect(
       listArchiveTail(db, {
         factoryId: factoryId("factory-a"),
-        beforeSequence: 6,
+        beforeSequence: 100,
         byteBudget: 3,
       }),
     ).toEqual([]);
   });
 
-  it("reads only the rows the budget admits from a large history", async () => {
+  it("returns nothing for an empty archive, a zero budget or a negative budget", async () => {
+    const empty = await newDb();
+    expect(
+      listArchiveTail(empty, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 100,
+        byteBudget: 100,
+      }),
+    ).toEqual([]);
+
+    const db = await newDb();
+    for (const n of [1, 2]) appendArchiveEntry(db, tailEntry(n));
+    for (const byteBudget of [0, -8]) {
+      expect(
+        listArchiveTail(db, { factoryId: factoryId("factory-a"), beforeSequence: 100, byteBudget }),
+      ).toEqual([]);
+    }
+  });
+
+  it("stops at beforeSequence", async () => {
+    const db = await newDb();
+    for (const n of [1, 2, 3, 4]) appendArchiveEntry(db, tailEntry(n));
+
+    expect(
+      listArchiveTail(db, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 4,
+        byteBudget: 100,
+      }).map((entry) => entry.sequence),
+    ).toEqual([1, 2, 3]);
+    expect(
+      listArchiveTail(db, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 1,
+        byteBudget: 100,
+      }),
+    ).toEqual([]);
+  });
+
+  it("counts UTF-8 bytes rather than characters", async () => {
+    const db = await newDb();
+    // Appended oldest first: "a" (1 byte), "中文" (6 bytes), "é" (2 bytes).
+    for (const text of ["a", "\u4e2d\u6587", "\u00e9"]) {
+      appendArchiveEntry(db, { ...tailEntry(1), text });
+    }
+
+    // 2 + 6 bytes fit exactly; a character count would have admitted the older "a" as well.
+    expect(
+      listArchiveTail(db, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 100,
+        byteBudget: 8,
+      }).map((entry) => entry.text),
+    ).toEqual(["\u4e2d\u6587", "\u00e9"]);
+  });
+
+  it("returns only the newest whole rows the budget admits from a large history", async () => {
     const db = await newDb();
     const values = Array.from({ length: 5_000 }, (_, index) => {
       const sequence = index + 1;
@@ -938,38 +998,16 @@ describe("foreman archive tail", () => {
     }).join(",");
     db.connection.exec(`INSERT INTO foreman_archive VALUES ${values}`);
 
-    const prepare = db.connection.prepare.bind(db.connection);
-    let stepped = 0;
-    // The tail statement is the only one this call prepares; count the rows it actually steps.
-    db.connection.prepare = (sql: string) => {
-      const statement = prepare(sql);
-      const iterate = statement.iterate.bind(statement);
-      const counting = (...params: Parameters<typeof iterate>): Iterator<Record<string, unknown>> => {
-        const rows = iterate(...params);
-        return {
-          next: () => {
-            const step = rows.next();
-            if (!step.done) stepped += 1;
-            return step;
-          },
-          return: () => rows.return?.() ?? { done: true, value: undefined },
-        };
-      };
-      statement.iterate = counting as unknown as typeof statement.iterate;
-      return statement;
-    };
-
     const tail = listArchiveTail(db, {
       factoryId: factoryId("factory-a"),
       beforeSequence: 5_001,
       byteBudget: 40,
     });
 
+    // Ten 4-byte rows fit under 40 bytes; the eleventh would cross, so the other 4,990 stay out.
     expect(tail.map((entry) => entry.sequence)).toEqual([
       4_991, 4_992, 4_993, 4_994, 4_995, 4_996, 4_997, 4_998, 4_999, 5_000,
     ]);
-    // Ten admitted rows plus the one row that crossed the budget; the other 4,989 were never read.
-    expect(stepped).toBe(11);
   });
 });
 

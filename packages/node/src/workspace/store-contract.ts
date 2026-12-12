@@ -13,13 +13,6 @@ export interface StoreStatement {
   get(...params: StoreParameter[]): Record<string, unknown> | undefined;
   all(...params: StoreParameter[]): Record<string, unknown>[];
   run(...params: StoreParameter[]): { changes: number };
-  /**
-   * Row cursor, so a scan can stop without materializing every row it would have read.
-   *
-   * shortcut: kept only while `listArchiveTail` reads a cursor; task 3 replaces that scan with
-   * bounded SQL selection and removes this member, since the NSH engine keeps no cursor.
-   */
-  iterate(...params: StoreParameter[]): Iterator<Record<string, unknown>>;
 }
 
 export interface StoreConnection {
