@@ -8,7 +8,7 @@
 
 Show the factory before asking for technical decisions. Give one clear next action. Keep environment details behind a disclosure. Tell the user what the next action opens, what it changes and when to return. Never imply that account authorization enables conversations or dispatch.
 
-The [external setup decision](../../.agents/adr/proposed/architecture/2026-12-12-external-first-foreman-onboarding.md) governs r3. The user opens Terminal or DSH independently. The app shows instructions on request, then checks the result. The [r2 study](r2/index.html) and its [sample](r2/samples/welcome.png) preserve the artwork, not the retired installer or login behavior.
+The [external setup decision](../../.agents/adr/proposed/architecture/2026-12-12-external-first-foreman-onboarding.md) governs r3. The user opens Terminal or DSH independently. The app shows instructions on request, then checks the result. The [r2 study](r2/index.html) and its [sample](r2/samples/welcome.png) are a historical visual study: the installer and browser-login scenes remain only as context for the artwork and are not a reference for behavior.
 
 ## Composition
 
