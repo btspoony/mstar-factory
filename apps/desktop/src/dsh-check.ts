@@ -20,12 +20,14 @@ export interface ExternalDshPayload {
   readonly workspaceDir?: string;
 }
 
-/** What the current verification cycle expects: the locked release and the opaque node
- * target an earlier `node` attempt proved. */
+/** What the current verification cycle expects: the locked release, the query-only profile the
+ * build ships, and the opaque node target an earlier `node` attempt proved. */
 export interface DshExpectation {
   readonly dshVersion: string;
   readonly cycleId: string;
   readonly runtimeId: string;
+  /** The locked profile identity, supplied by the caller's dependency block. */
+  readonly profileId: string;
 }
 
 /** `NODE_PREREQUISITE_MISSING` is this stage's own refusal: no host answered it. */
@@ -171,7 +173,7 @@ export function evaluateExternalDshProof(
 ): DshCheckResult {
   const summary = redactHostText(envelope.summary);
   if (envelope.cycleId !== expected.cycleId) {
-    return unverified("the dsh answer belongs to another verification cycle");
+    return { status: "unverified", code: "STALE_ATTEMPT", summary, observedVersion: null };
   }
   if (envelope.outcome === "missing") {
     return { status: "missing", code: envelope.code ?? "MISSING_TOOL", summary, observedVersion: null };
@@ -200,6 +202,11 @@ export function evaluateExternalDshProof(
     payload.runtimeId !== expected.runtimeId
   ) {
     return unverified("the dsh answer does not name the locked version, profile and dedicated target of the proven runtime");
+  }
+  // A personal profile can satisfy every other shape; it is not the locked query-only profile,
+  // so it is malformed evidence for this check and never a verified target.
+  if (profileId !== expected.profileId) {
+    return unverified("the dsh answer names a profile other than the locked query-only profile");
   }
   if (version !== expected.dshVersion) {
     return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version };
