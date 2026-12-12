@@ -94,7 +94,7 @@ test("binds one discovered runtime to the check that consumes it", async () => {
       tools: { node: "found", dsh: "found" },
     });
   }
-  expect(calls.environment).toEqual(["a1-cycle-1"]);
+  expect(calls.environment).toEqual(["n1-cycle-1"]);
 });
 
 test("a discovered node without its own version is not a verified node", async () => {
@@ -153,6 +153,60 @@ test("separates a version mismatch from a composition mismatch", async () => {
   }
 });
 
+test("the three stages of one cycle never share a native attempt token", async () => {
+  const { transport, calls } = probe({});
+  // One controller per stage, each numbering its own attempts from one.
+  await createHostProofRunner(transport, { cycleId: "cycle-1" }).run({ check: "node" });
+  await createHostProofRunner(transport, { cycleId: "cycle-1" }).run({ check: "dsh", runtimeId: RUNTIME });
+  await createHostProofRunner(transport, { cycleId: "cycle-1" }).run({ check: "account", runtimeId: RUNTIME });
+  expect(calls.environment).toEqual(["n1-cycle-1"]);
+  expect(calls.dsh.map((call) => call.attempt)).toEqual(["d1-cycle-1"]);
+  expect(calls.account.map((call) => call.attempt)).toEqual(["a1-cycle-1"]);
+});
+
+test("stopping the DSH attempt cancels its own token and never the node attempt", async () => {
+  const seen: string[] = [];
+  const node = { status: "found", runtimeId: RUNTIME, nodeVersion: "v24.23.0", shell: "zsh", tools: { node: "found", dsh: "found" } };
+  const hanging: RuntimeProbeBridge = {
+    environmentCheck: async (attempt) => {
+      seen.push(`node:${attempt}`);
+      return JSON.stringify({ ...node, attempt });
+    },
+    dshCheck: (attempt) => {
+      seen.push(`dsh:${attempt}`);
+      return new Promise<string>(() => {});
+    },
+    accountCheck: async (attempt) => {
+      seen.push(`account:${attempt}`);
+      return JSON.stringify({ attempt, status: "unauthenticated", code: null });
+    },
+    cancel: async (attempt) => {
+      seen.push(`cancel:${attempt}`);
+      return JSON.stringify({ status: "cancelled" });
+    },
+  };
+  const transport = createHostProofTransport({ bridge: hanging, brain: createDshBrainAdapter(async () => "{}") });
+  const nodeRunner = createHostProofRunner(transport, { cycleId: "cycle-1" });
+  const dshRunner = createHostProofRunner(transport, { cycleId: "cycle-1" });
+  await nodeRunner.run({ check: "node" });
+  const pending = dshRunner.run({ check: "dsh", runtimeId: RUNTIME });
+  for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
+  dshRunner.stop();
+  await pending;
+  expect(seen).toContain("node:n1-cycle-1");
+  expect(seen).toContain("dsh:d1-cycle-1");
+  expect(seen.filter((entry) => entry.startsWith("cancel:"))).toEqual(["cancel:d1-cycle-1"]);
+});
+
+test("an unprepared or unsafe dedicated target is a profile mismatch, not an absent probe", async () => {
+  for (const code of ["FOREMAN_TARGET_MISSING", "FOREMAN_TARGET_UNSAFE"]) {
+    const refused = probe({ dsh: (attempt, runtimeId) => ({ status: "unverified", code, attempt, runtimeId }) });
+    const settlement = await envelopes(refused.transport).run({ check: "dsh", runtimeId: RUNTIME });
+    expect(settlement.published && settlement.envelope.outcome).toBe("incompatible");
+    expect(settlement.published && settlement.envelope.code).toBe("PROFILE_MISMATCH");
+  }
+});
+
 test("refuses a check name outside the allowlist instead of running the account query", async () => {
   const { transport, calls } = probe({});
   const refused = await envelopes(transport).run({ check: "root" as unknown as "account" });
@@ -166,6 +220,10 @@ test("refuses a check name outside the allowlist instead of running the account 
 test("keeps every native account refusal distinguishable", async () => {
   const cases: { native: string; outcome: string; code: string }[] = [
     { native: "RUNTIME_STALE", outcome: "unverified", code: "HOST_PATH_UNAVAILABLE" },
+    { native: "NODE_VERSION_MISMATCH", outcome: "unverified", code: "HOST_PATH_UNAVAILABLE" },
+    { native: "DSH_VERSION_MISMATCH", outcome: "unverified", code: "HOST_PATH_UNAVAILABLE" },
+    { native: "CANDIDATE_UNRESOLVED", outcome: "incompatible", code: "PROFILE_MISMATCH" },
+    { native: "CANDIDATE_UNSAFE", outcome: "incompatible", code: "PROFILE_MISMATCH" },
     { native: "FOREMAN_TARGET_MISSING", outcome: "incompatible", code: "PROFILE_MISMATCH" },
     { native: "FOREMAN_TARGET_UNSAFE", outcome: "incompatible", code: "PROFILE_MISMATCH" },
     { native: "COMPOSITION_MISMATCH", outcome: "incompatible", code: "PROFILE_MISMATCH" },
