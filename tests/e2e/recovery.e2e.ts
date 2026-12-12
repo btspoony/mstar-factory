@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Factory, FactoryId } from "../../packages/node/src/domain/index.js";
 import { worktreePathFor } from "../../packages/node/src/workspace/worktree.js";
+import { openStore } from "../../packages/node/src/workspace/store-runtime.js";
 import { authedRequest, request } from "./fixtures/http.js";
 import {
   expireAllLeases,
@@ -77,7 +78,7 @@ describe("recovery", () => {
     }
 
     // A lease is judged by its TTL, never by a pid: the dead hub's rows are still live.
-    const leasesDb = await openLeaseDb(repo.stateDir);
+    const leasesDb = await openLeaseDb(repo.stateDir, openStore);
     db = leasesDb;
     const leases = cells.flatMap((cell) => listLeases(leasesDb, cell.id as CellId));
     expect(leases).toHaveLength(4);
