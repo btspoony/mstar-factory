@@ -7,3 +7,4 @@
 - [Architecture: Factory alarm and escalation result](architecture/factory-alarm-and-escalation-result.md)
 - [Architecture: Foreman MCP carrier readiness](architecture/foreman-mcp-carrier-readiness.md)
 - [Architecture: Foreman, DSH, Hub, HC and Mindcore boundaries](architecture/foreman-dsh-hc-boundary.md)
+- [Architecture: Desktop Foreman onboarding](architecture/onboarding.md)
