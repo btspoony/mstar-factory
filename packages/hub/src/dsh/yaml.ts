@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { JSON_SCHEMA, defineScalarTag, load } from "js-yaml";
 
 export type NormalizedValue =
@@ -25,9 +26,14 @@ export function loadOverlay(yamlText: string): NormalizedValue {
   return load(yamlText, { schema: SCHEMA }) as NormalizedValue;
 }
 
-/** Parses a `--dump-config` dump: `!!js` expressions kept as data, keys sorted, this home's paths made relative. */
-export function normalizeDump(yamlText: string, dshHome: string): NormalizedTree {
-  return normalize(load(yamlText, { schema: SCHEMA }), dshHome.replace(/\/+$/, ""));
+/**
+ * Parses a `--dump-config` dump: `!!js` expressions kept as data, keys sorted, this home's paths made
+ * relative. A row named by a relative plugin path dumps as `file://<overlay dir>/<name>`, so the
+ * overlay's own directory becomes `./` and a snapshot never carries a checkout path.
+ */
+export function normalizeDump(yamlText: string, dshHome: string, overlayPath?: string): NormalizedTree {
+  const overlayDir = overlayPath === undefined ? undefined : dirname(overlayPath);
+  return normalize(load(yamlText, { schema: SCHEMA }), dshHome.replace(/\/+$/, ""), overlayDir);
 }
 
 /** Two-space JSON with one trailing newline: the only serialized form a snapshot is stored in. */
@@ -35,13 +41,13 @@ export function serializeTree(tree: NormalizedTree): string {
   return `${JSON.stringify(tree, null, 2)}\n`;
 }
 
-function normalize(value: unknown, dshHome: string): NormalizedValue {
-  if (typeof value === "string") return normalizeString(value, dshHome);
-  if (Array.isArray(value)) return value.map((item) => normalize(item, dshHome));
+function normalize(value: unknown, dshHome: string, overlayDir: string | undefined): NormalizedValue {
+  if (typeof value === "string") return normalizeString(value, dshHome, overlayDir);
+  if (Array.isArray(value)) return value.map((item) => normalize(item, dshHome, overlayDir));
   if (value !== null && typeof value === "object") {
     const sorted: Record<string, NormalizedValue> = {};
     for (const key of Object.keys(value).sort()) {
-      sorted[key] = normalize((value as Record<string, unknown>)[key], dshHome);
+      sorted[key] = normalize((value as Record<string, unknown>)[key], dshHome, overlayDir);
     }
     return sorted;
   }
@@ -50,10 +56,12 @@ function normalize(value: unknown, dshHome: string): NormalizedValue {
 
 /**
  * Rewrites the isolated home wherever it appears: standalone, embedded (`prefix <home>/a`), repeated,
- * and inside dsh's `file://` form. A longer name (`<home>-other`) keeps its own path.
+ * and inside dsh's `file://` form. A longer name (`<home>-other`) keeps its own path. A plugin the
+ * loader resolved against the overlay's directory returns to the relative name the overlay declares.
  */
-function normalizeString(value: string, dshHome: string): string {
+function normalizeString(value: string, dshHome: string, overlayDir: string | undefined): string {
+  const relative = overlayDir === undefined ? value : value.split(`file://${overlayDir}/`).join("./");
   const home = dshHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return value.replace(new RegExp(`(?<![\\w.-])${home}(?![\\w.-])`, "g"), "$DSH_HOME");
+  return relative.replace(new RegExp(`(?<![\\w.-])${home}(?![\\w.-])`, "g"), "$DSH_HOME");
 }
 

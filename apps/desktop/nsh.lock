@@ -8,6 +8,12 @@
       "module": "mstar-store"
     },
     {
+      "name": "runtime-probe",
+      "version": "0.1.0",
+      "path": "ext/runtime-probe",
+      "module": "runtime-probe"
+    },
+    {
       "name": "updater-native",
       "version": "0.1.0",
       "path": "ext/updater-native",

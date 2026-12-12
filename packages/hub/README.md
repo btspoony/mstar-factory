@@ -5,21 +5,27 @@ command.
 
 ## Release lock and Hub control metadata
 
-`src/release-lock.json` is the single app-level version lock:
+`src/release-lock.json` is the single app-level version lock: the app version, the owned Node build
+and the `dsh` release, each an exact version, plus the Node range that release accepts. It is the
+only handwritten copy of any of them; the guard, the desktop probe, the console's compatibility
+verdict and the generated plugin manifest read it. The document's shape, not a version, is what this
+page can show:
 
 ```json
-{ "appVersion": "0.1.0", "node": "24.23.0", "dsh": "0.2.3-alpha.3" }
+{ "appVersion": "<app>", "node": "<owned node build>", "dsh": "<locked dsh release>", "nodeRange": "^(>= alternatives)" }
 ```
 
 - `src/release-lock.ts` parses it once and exports the frozen `APP_RELEASE_LOCK`. A missing,
   malformed, non-exact or unknown key fails closed as `RELEASE_LOCK_INVALID`.
-- `DSH_PIN.version` (`src/dsh/pin.ts`) is read from this lock; `DSH_PIN.nodeRange` stays the dsh
-  compatibility range. The detailed manifests keep their own evidence: `src/node-runtime-release.txt`
+- `DSH_PIN.version` and `DSH_PIN.nodeRange` (`src/dsh/pin.ts`) are both read from this lock, so a
+  re-pin moves the guard, the console and the launcher together. The detailed manifests keep their
+  own evidence: `src/node-runtime-release.txt`
   holds the Node archives and digests, and `src/dsh/snapshots/` holds the pinned composition.
 - The shipped launcher (`bin/hub`) makes the same check before it selects or downloads anything:
   `src/release-lock.json` is decoded as JSON by the system Perl in the tool environment and must be
-  one object whose only keys are `appVersion`, `node` and `dsh`, each an exact version; anything
-  else exits `RELEASE_LOCK_INVALID`, and a `node` value the manifest does not pin exits
+  one object whose keys are `appVersion`, `node` and `dsh`, each an exact version, plus
+  `nodeRange`, a `^x.y.z` / `>=x.y.z` alternative list; anything else exits
+  `RELEASE_LOCK_INVALID`, and a `node` value the manifest does not pin exits
   `VERSION_LOCK_MISMATCH`. Both `hub serve` and `hub runtime install` therefore refuse before a Node
   candidate runs or an archive is fetched. `serveMain` repeats the Node check against the compiled
   `NODE_RUNTIME_PIN.version` before the Node/dsh install, the managed home and the listener, so a
@@ -261,8 +267,8 @@ every external command through the one `tool` wrapper and both interpreter hando
 
 ## `hub dsh assert`
 
-Proves that one explicit dsh executable matches the factory's pinned composition
-(`0.2.3-alpha.3` from `src/release-lock.json`, read as `DSH_PIN.version` in `src/dsh/pin.ts`) for
+Proves that one explicit dsh executable matches the factory's pinned composition (the `dsh` version
+in `src/release-lock.json`, read as `DSH_PIN.version` in `src/dsh/pin.ts`) for
 the `headless`, `sdk` and `console` profiles. For each
 requested profile the guard runs `--dump-config` once, normalizes the tree, compares it against
 `src/dsh/snapshots/` and applies the boundary rules in `src/dsh/contract.ts`. The two foreman
@@ -290,9 +296,10 @@ hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <i
 | `--profile <id>` | no | One of `headless`, `sdk`, `console`. Omitted runs all three. |
 | `--json` | no | Print the `GuardReport` as one JSON object instead of the human table. |
 
-Only the complete exact version output is accepted: `0.2.3-alpha.3` passes, while
-`0.2.3-alpha.3-evil`, `dsh 0.2.3-alpha.3` and `v0.2.3-alpha.3` fail as a `version` violation. No
-flag takes a token, and the Hub's token is not passed to the child through its environment.
+Only the complete exact version output is accepted: the lock's `dsh` string alone passes, while
+`<dsh>-evil`, `dsh <dsh>` and `v<dsh>` — with `<dsh>` that same string — fail as a `version`
+violation. No flag takes a token, and the Hub's token is not passed to the child through its
+environment.
 
 Every string that leaves the guard — the `GuardReport` and both output modes — is shape-redacted:
 `sk-` keys, `Bearer` tokens, a 43-character base64url run that is not a hex digest (the Hub token
@@ -366,9 +373,9 @@ There is no other exit code. The command contacts no Hub.
 
 ### Re-pinning the composition (one script, one transaction)
 
-`src/release-lock.json` (`dsh`, and `node` when the owned Node moves) and `DSH_PIN.nodeRange` in
-`src/dsh/pin.ts` are the only inputs. The copied console fixture's `engines.dsh` and the Node range
-check are derived from the pin at run time; no second copy of either exists.
+`src/release-lock.json` (`dsh`, `nodeRange` when the floor moves, and `node` when the owned Node
+moves) is the only input. The copied console fixture's `engines.dsh` and the Node range check are
+derived from the pin at run time; no second copy of either exists.
 
 Prerequisites: `dsh` on `PATH` resolving to the same install as `DSH_PHASE0_EXECUTABLE` (the pre-
 and post-run fingerprint compares `readlink -f "$(command -v dsh)"` and `dsh --version`; a changed
@@ -381,8 +388,7 @@ materialized, any profile is dumped or any turn starts.
 
 The pin and the snapshots move together. Re-pin in one change:
 
-1. Edit `src/release-lock.json` (`dsh`), and `DSH_PIN.nodeRange` in `src/dsh/pin.ts` when the floor
-   moves.
+1. Edit `src/release-lock.json` (`dsh`, and `nodeRange` when the floor moves).
 2. Regenerate and validate. Validate mode runs the Phase 0 must-tests and writes a candidate
    generation — `headless.json`, `sdk.json`, `console.json` and `sdk-closure.json` — plus
    `phase0-report.json` under `DSH_PHASE0_OUT`; it never writes `snapshots/`.

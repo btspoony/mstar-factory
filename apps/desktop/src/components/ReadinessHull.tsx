@@ -1,8 +1,16 @@
-import { Scroll, Text, View, type Accessor } from "nsh";
+import { Scroll, Text, View, reduceMotion, signal, type Accessor, type JSX } from "nsh";
+import { Button, Collapsible } from "nsh/base";
 import type { LoginState } from "../login";
 import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
 import type { RollbackStatus, UpdaterState } from "../updater";
+import {
+  ONBOARDING_ACTION_TEXT,
+  ONBOARDING_BAR_TEXT,
+  ONBOARDING_DIVIDER,
+  ONBOARDING_FOCUS,
+  ONBOARDING_PANEL,
+} from "./OnboardingView";
 
 const TITLE = "Morning Star Factory";
 
@@ -26,7 +34,7 @@ const LOGIN_TEXT: Record<LoginState, string> = {
 
 const SLICE_STATE: Record<RuntimeSlice["state"], string> = {
   "not-migrated": "未迁移 / Not migrated",
-  "host-pending": "待宿主接入 / Host pending",
+  "external-first": "外部优先接入 / External-first check",
 };
 
 /** What the update line says, per state; every refusal names its code. */
@@ -62,9 +70,7 @@ function updateText(updater: UpdaterState): string {
   }
 }
 
-/** The one action a state offers; busy states offer none. Error states
- * offer the recovery their failure needs — retrying the health settle or
- * the withdrawal — before falling back to a fresh check. */
+/** The one action a state offers; busy states offer none. */
 function updateAction(
   updater: UpdaterState,
 ): { label: string; hint: string; run: (updater: ShellUpdaterProps) => void } | null {
@@ -90,10 +96,6 @@ function updateAction(
   }
 }
 
-/** The persistent rollback/trial line: what the helper did with the last
- * attempt, with the versions and the failed-copy/restored facts when the
- * native report carries them — after marker removal a rolled-back report
- * has no version details, and the line says so instead of claiming them. */
 function rollbackText(rollback: RollbackStatus): string {
   const restored =
     rollback.restored === null
@@ -102,14 +104,9 @@ function rollbackText(rollback: RollbackStatus): string {
         ? "已恢复 / restored"
         : "恢复未完成 / restore incomplete";
   const failedCopy =
-    rollback.failedCopy != null
-      ? `,失败副本 ${rollback.failedCopy} / failed copy: ${rollback.failedCopy}`
-      : "";
+    rollback.failedCopy != null ? `,失败副本 ${rollback.failedCopy} / failed copy: ${rollback.failedCopy}` : "";
   if (rollback.status === "rolled-back") {
-    const from =
-      rollback.previousVersion != null
-        ? `到 ${rollback.previousVersion} / to ${rollback.previousVersion}`
-        : "";
+    const from = rollback.previousVersion != null ? `到 ${rollback.previousVersion} / to ${rollback.previousVersion}` : "";
     const trial =
       rollback.target != null
         ? `试用 ${rollback.target} 失败 / trial of ${rollback.target} failed`
@@ -144,17 +141,18 @@ export interface ReadinessHullProps {
   readonly onToggleLogin: () => void;
   readonly onHide: () => void;
   readonly onQuit: () => void;
+  /** The external-first onboarding surface; shell status and updates stay one tap away. */
+  readonly onboarding?: JSX.Element;
 }
 
-/** The whole console: host readiness, the real shortcut state and the runtime
- * slices the native-shell migration has not carried over yet. It claims no
- * Hub connectivity and no service behind a slice. */
+/** The whole console: the onboarding surface keeps r3's edge-to-edge dark panel,
+ * with host status, shortcut, start-at-login and updates in a collapsed drawer. */
 export function ReadinessHull(props: ReadinessHullProps) {
   const readiness = hostReadiness();
-  return (
-    <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
-      <Scroll class="flex-1" contentClass="gap-3 p-6">
-        <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+  const shellOpen = signal(props.onboarding === undefined);
+
+  const shellPanel = () => (
+    <>
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
           <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
@@ -194,7 +192,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
         {readiness.slices.map((slice) => (
           <Text class="text-(length:--text-copy) text-ink-dim">
             {`${slice.id} ${slice.issue} ${SLICE_STATE[slice.state]}${
-              slice.state === "host-pending" ? `:${slice.detail}` : ""
+              slice.state === "external-first" ? `:${slice.detail}` : ""
             }`}
           </Text>
         ))}
@@ -240,9 +238,73 @@ export function ReadinessHull(props: ReadinessHullProps) {
           })()}
         </View>
       </View>
+    </>
+  );
+
+  if (props.onboarding) {
+    return (
+      <View class={`flex-1 flex-col font-sans ${ONBOARDING_PANEL}`}>
+        <View class="flex-1">{props.onboarding}</View>
+        {shellOpen() ? (
+          <Scroll class="max-h-[220px] shrink-0 bg-surface" contentClass="gap-3 p-4">
+            {shellPanel()}
+          </Scroll>
+        ) : null}
+        <View class={`flex-row items-center gap-4 border-t px-6 py-2 ${ONBOARDING_DIVIDER}`}>
+          <Button
+            testID="shell-details"
+            accessibilityLabel="控制台与更新"
+            expanded={shellOpen()}
+            onPress={() => shellOpen.set(!shellOpen())}
+            class={`min-h-9 rounded-[12px] px-2 ${ONBOARDING_FOCUS}`}
+          >
+            <Text class={`text-[13px] ${ONBOARDING_BAR_TEXT}`}>{`${shellOpen() ? "▾" : "▸"} 控制台与更新`}</Text>
+          </Button>
+          <View class="flex-1" />
+          <View
+            testID="hide"
+            role="button"
+            accessibilityLabel="隐藏控制台"
+            onPress={props.onHide}
+            class={`rounded-[12px] px-3 py-2 ${ONBOARDING_FOCUS}`}
+          >
+            <Text class={`text-[13px] ${ONBOARDING_ACTION_TEXT}`}>隐藏控制台</Text>
+          </View>
+          <View
+            testID="quit"
+            role="button"
+            accessibilityLabel="退出"
+            onPress={props.onQuit}
+            class={`rounded-[12px] px-3 py-2 ${ONBOARDING_FOCUS}`}
+          >
+            <Text class={`text-[13px] ${ONBOARDING_ACTION_TEXT}`}>退出</Text>
+          </View>
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
+      <Scroll class="flex-1" contentClass="gap-3 p-5">
+        <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+        <Collapsible
+          open={shellOpen()}
+          reveal={!reduceMotion()}
+          class="gap-3"
+          content={shellPanel()}
+        >
+          <Button
+            testID="shell-details"
+            accessibilityLabel="控制台与更新"
+            expanded={shellOpen()}
+            onPress={() => shellOpen.set(!shellOpen())}
+            class="min-h-9 self-start rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <Text class="text-(length:--text-label) text-ink-dim">{`${shellOpen() ? "▾" : "▸"} 控制台与更新`}</Text>
+          </Button>
+        </Collapsible>
       </Scroll>
-      {/* Hide and quit stay put: the console is accessory-sized and the
-          content above scrolls. */}
       <View class="flex-row gap-4 border-t border-edge px-6 py-3">
         <View
           testID="hide"

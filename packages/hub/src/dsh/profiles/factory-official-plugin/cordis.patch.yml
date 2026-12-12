@@ -1,0 +1,14 @@
+# The Factory brain-check profile: exactly four rows, no model, turn, tool or webserver row.
+# Installed by the user's external setup as $DSH_HOME/profiles/factory-brain/cordis.patch.yml.
+- insert:
+    - id: credentials
+      name: '@deepseek-ai/dsh-credentials-local'
+
+    - id: authorization
+      name: '@deepseek-ai/dsh-authorization'
+
+    - id: deepseek-account
+      name: '@deepseek-ai/dsh-deepseek-account'
+
+    - id: factory-brain-check
+      name: '@mstar-factory/dsh-brain-check'
