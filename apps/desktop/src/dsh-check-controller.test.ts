@@ -26,13 +26,25 @@ const answer = (version = LOCKED_DSH) => ({
   outcome: "verified" as const,
   code: null,
   summary: "the DSH runtime reports the locked version through the resolved node",
-  payload: { runtimeId: RUNTIME, version },
+  payload: {
+    runtimeId: RUNTIME,
+    version,
+    profileId: "factory-brain",
+    dshHome: "foreman-home-1",
+    workspaceDir: "foreman-workspace-1",
+    effectiveRows: [
+      { id: "credentials" },
+      { id: "authorization" },
+      { id: "deepseek-account" },
+      { id: "factory-brain-check" },
+    ],
+  },
 });
 
-const verify = (request: HostProofTransportRequest, version = LOCKED_DSH) => ({
-  ...answer(version),
-  payload: { runtimeId: request.runtimeId, version },
-});
+const verify = (request: HostProofTransportRequest, version = LOCKED_DSH) => {
+  const report = answer(version);
+  return { ...report, payload: { ...report.payload, runtimeId: request.runtimeId } };
+};
 
 /** A transport whose every answer waits for the test to release it. */
 function heldTransport() {

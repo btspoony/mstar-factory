@@ -61,11 +61,20 @@ test("a locked version in the query-only composition on a dedicated home and wor
   });
 });
 
-test("verifies the payload the native probe attests when it carries no row tree", () => {
-  const result = evaluateExternalDshProof(proof({ runtimeId: RUNTIME, version: LOCKED_DSH }), EXPECTED);
-  expect(result.status).toBe("verified");
-  expect(result.verifiedTarget?.runtimeId).toBe(RUNTIME);
-  expect(result.verifiedTarget?.profileId).toBeNull();
+test("a reply that omits the profile, a target identity or the composition is unverified", () => {
+  const partial: ExternalDshPayload[] = [
+    { runtimeId: RUNTIME, version: LOCKED_DSH, dshHome: "foreman-home-1", workspaceDir: "foreman-workspace-1", effectiveRows: QUERY_ONLY_ROWS },
+    { runtimeId: RUNTIME, version: LOCKED_DSH, profileId: "factory-brain", workspaceDir: "foreman-workspace-1", effectiveRows: QUERY_ONLY_ROWS },
+    { runtimeId: RUNTIME, version: LOCKED_DSH, profileId: "factory-brain", dshHome: "foreman-home-1", effectiveRows: QUERY_ONLY_ROWS },
+    { ...DEDICATED, effectiveRows: undefined },
+    { ...DEDICATED, profileId: "" },
+  ];
+  for (const payload of partial) {
+    const result = evaluateExternalDshProof(proof(payload), EXPECTED);
+    expect(result.status).toBe("unverified");
+    expect(result.code).toBe("MALFORMED_RESPONSE");
+    expect(result.verifiedTarget).toBeUndefined();
+  }
 });
 
 test("a lock-time version that differs from the locked pair is incompatible", () => {

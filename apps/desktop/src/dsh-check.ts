@@ -28,10 +28,10 @@ export interface ExternalCompositionRow {
   readonly disabled?: boolean;
 }
 
-/** The opaque identities and effective composition one native `dsh` answer may carry.
- * Every field is optional: the wire is untrusted, and P53's probe validates canonical
- * paths and isolation natively before it answers `verified`, so an answer that omits a
- * row tree is still the probe's own attestation rather than a lock-file echo. */
+/** The opaque identities and effective composition one native `dsh` answer carries.
+ * Every field is optional because the wire is untrusted: an answer that omits any of
+ * them is `unverified`, never a verified pass with a null target. The identities are
+ * what the probe proved, not paths a caller chose. */
 export interface ExternalDshPayload {
   readonly runtimeId?: string;
   readonly version?: string;
@@ -49,8 +49,6 @@ export interface DshExpectation {
   readonly dshVersion: string;
   readonly cycleId: string;
   readonly runtimeId: string;
-  /** The profile the setup targets; enforced only when the answer names one. */
-  readonly profileId?: string;
 }
 
 /** `NODE_PREREQUISITE_MISSING` is this stage's own refusal: no host answered it. */
@@ -58,13 +56,14 @@ export type DshCheckCode = HostProofReasonCode | "NODE_PREREQUISITE_MISSING";
 
 export type DshCheckStatus = "verified" | "missing" | "incompatible" | "unverified" | "stopped";
 
-/** What a current pass binds for the account stage: opaque identities, never paths. */
+/** What a current pass binds for the account stage: opaque identities, never paths, and
+ * never null — a receipt that cannot name them is unverified. */
 export interface VerifiedDshTarget {
   readonly runtimeId: string;
   readonly version: string;
-  readonly profileId: string | null;
-  readonly dshHome: string | null;
-  readonly workspaceDir: string | null;
+  readonly profileId: string;
+  readonly dshHome: string;
+  readonly workspaceDir: string;
 }
 
 export interface DshCheckResult {
@@ -237,32 +236,34 @@ export function evaluateExternalDshProof(
 
   const payload = envelope.payload;
   const version = text(payload?.version);
-  if (payload === undefined || version === null || payload.runtimeId !== expected.runtimeId) {
-    return unverified("the dsh answer names no locked version for the proven runtime");
+  const profileId = text(payload?.profileId);
+  const dshHome = text(payload?.dshHome);
+  const workspaceDir = text(payload?.workspaceDir);
+  if (
+    payload === undefined ||
+    version === null ||
+    profileId === null ||
+    dshHome === null ||
+    workspaceDir === null ||
+    payload.runtimeId !== expected.runtimeId
+  ) {
+    return unverified("the dsh answer does not name the locked version, profile and dedicated target of the proven runtime");
   }
   if (version !== expected.dshVersion) {
     return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version };
   }
 
-  if (payload.effectiveRows !== undefined) {
-    const rows = readableRows(payload.effectiveRows);
-    if (rows === null) return unverified("the dsh answer carried no readable effective composition");
-    if (violatesForemanComposition(rows)) {
-      return { status: "incompatible", code: "COMPOSITION_MISMATCH", summary, observedVersion: version };
-    }
+  const rows = readableRows(payload.effectiveRows);
+  if (rows === null) return unverified("the dsh answer carried no readable effective composition");
+  if (violatesForemanComposition(rows)) {
+    return { status: "incompatible", code: "COMPOSITION_MISMATCH", summary, observedVersion: version };
   }
 
-  const profileId = text(payload.profileId);
-  const dshHome = text(payload.dshHome);
-  const workspaceDir = text(payload.workspaceDir);
-  const sharedTarget = dshHome !== null && workspaceDir !== null && dshHome === workspaceDir;
-  const wrongProfile = profileId !== null && expected.profileId !== undefined && profileId !== expected.profileId;
   if (
     payload.isDedicatedHome === false ||
     payload.isDedicatedWorkspace === false ||
-    (dshHome !== null && isAmbientHome(dshHome)) ||
-    sharedTarget ||
-    wrongProfile
+    isAmbientHome(dshHome) ||
+    dshHome === workspaceDir
   ) {
     return { status: "incompatible", code: "PROFILE_MISMATCH", summary, observedVersion: version };
   }
