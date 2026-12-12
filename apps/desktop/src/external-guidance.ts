@@ -43,26 +43,23 @@ export function buildEnvironmentGuidance(
   const references = { node: lock.node, dsh: lock.dsh };
 
   if (kind === "missing") {
+    // Only the Node verdict is known here, so this text never claims a DSH is absent; the DSH steps
+    // belong to a check that actually probed it.
     return {
       kind,
-      heading: "没有找到可用的 Node 和 DSH",
+      heading: "没有找到可用的 Node",
       references,
       note: NOTE,
       steps: [
         {
-          title: "确认默认 shell 能找到两个工具",
-          detail: "在终端里手动运行下面的命令,两个都能看到路径即可。",
-          command: "command -v node; command -v dsh",
+          title: "确认默认 shell 能找到 Node",
+          detail: "在终端里手动运行下面的命令,能看到路径即可。",
+          command: "command -v node",
         },
         {
           title: "准备兼容的 Node",
           detail: `安装或切换到一个满足 ${DESKTOP_NODE_RANGE} 的 Node;参考版本是 ${lock.node}。`,
           command: "node --version",
-        },
-        {
-          title: "准备 DSH",
-          detail: `安装锁定的 DSH ${lock.dsh},并保持专用 profile 不变。`,
-          command: "dsh --version",
         },
         RECHECK,
       ],

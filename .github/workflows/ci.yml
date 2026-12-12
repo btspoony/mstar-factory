@@ -34,6 +34,8 @@ jobs:
           nsh test App.lifecycle.test.ts
           nsh test src/shortcut.test.ts
           nsh test src/login.test.ts
+          nsh test src/node-check.test.ts
+          nsh test src/node-check-controller.test.ts
       - run: pnpm typecheck
       # The desktop package is skipped here: its headless files ran above, and `nsh test` also
       # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
