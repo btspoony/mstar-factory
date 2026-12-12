@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// What the nshm exports to TSX, imported from `runtime-probe`.
 #[native_module("runtime-probe")]
@@ -48,8 +49,9 @@ impl RuntimeProbe {
     /// most 64 ASCII letters, digits, `-` or `_`; it cannot select a shell, command, path,
     /// environment or URL. Answers `{ status: "found" | "missing" | "unverified" | "cancelled",
     /// code, reason, attempt, runtimeId, shell, tools }`. `found` means only that both executables
-    /// resolved safely; it is not onboarding success. A `runtimeId` is issued only for `found` and
-    /// is invalidated by the next check, cancellation or process exit.
+    /// resolved safely; it is not onboarding success. A `runtimeId` is issued only for `found`;
+    /// a later environment check, a matching cancellation or process exit invalidates it, while
+    /// `dsh_check` and `account_check` consume it without clearing it.
     pub async fn environment_check(attempt: String) -> String {
         match off_thread(move || check(&Options::production(), &attempt)).await {
             Some(value) => value.to_string(),
@@ -70,9 +72,10 @@ impl RuntimeProbe {
 
     /// Verifies the previously discovered pair at use: both canonical executables and their
     /// interpreters are unchanged, the DSH installation reports the locked version through the
-    /// resolved node, and the dedicated Factory profile is the exact query-only composition with
-    /// the official plugin installed at the declared version. `runtimeId` is the opaque handle a
-    /// `found` environment check issued. Answers `{ status: "verified" | "incompatible" |
+    /// resolved node, and the dedicated Factory profile's **effective** composition (including the
+    /// `$DSH_HOME/cordis.patch.yml` home layer) is exactly the query-only four-row tree. The
+    /// official plugin must be the shipped manifest and source bytes. `runtimeId` is the opaque
+    /// handle a `found` environment check issued. Answers `{ status: "verified" | "incompatible" |
     /// "unverified" | "cancelled", code, reason, attempt, runtimeId, version, nodeVersion }`.
     pub async fn dsh_check(attempt: String, runtime_id: String) -> String {
         match off_thread(move || inspect_target(&Options::production(), &attempt, &runtime_id, Inspect::Composition)).await {
@@ -1200,6 +1203,16 @@ const PINNED_DSH: &str = "0.2.3-alpha.3";
 const PROFILE: &str = "factory-brain";
 const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
 const PLUGIN_VERSION: &str = "0.1.0";
+/// SHA-256 of the shipped `index.js`; the installed plugin must be those bytes, not only that
+/// manifest. A user-installed package may replace it, and that answer is not this plugin's.
+const PLUGIN_INDEX_SHA256: &str = "55d63bded2afc8cdaa48d3b105e1df2761cd981f5c6ada85280a5401abae989b";
+/// The exact effective four-row tree `--dump-config` must print, in order.
+const ROWS: [(&str, &str); 4] = [
+    ("credentials", "@deepseek-ai/dsh-credentials-local"),
+    ("authorization", "@deepseek-ai/dsh-authorization"),
+    ("deepseek-account", "@deepseek-ai/dsh-deepseek-account"),
+    ("factory-brain-check", "@mstar-factory/dsh-brain-check"),
+];
 const BRAIN_MARKER: &str = "__MSTAR_BRAIN__";
 const VERSION_DEADLINE: Duration = Duration::from_secs(20);
 const ACCOUNT_DEADLINE: Duration = Duration::from_secs(30);
@@ -1293,7 +1306,8 @@ fn run_inspection(
     let uid = unsafe { libc::getuid() };
     revalidate(identity, uid)?;
     let target = foreman_target(options, uid)?;
-    validate_composition(&target)?;
+    validate_composition(&target, uid)?;
+    validate_effective_composition(identity, &target, stop, generation)?;
     let (node_version, dsh_version) = locked_versions(identity, &target, stop, generation)?;
     if matches!(mode, Inspect::Composition) {
         return Ok(json!({
@@ -1460,7 +1474,7 @@ fn composition_mismatch() -> Failure {
     )
 }
 
-fn validate_composition(target: &ForemanTarget) -> Result<(), Failure> {
+fn validate_composition(target: &ForemanTarget, uid: u32) -> Result<(), Failure> {
     let patch = fs::read(target.profile.join("cordis.patch.yml")).map_err(|_| composition_mismatch())?;
     if patch != COMPOSITION.as_bytes() {
         return Err(composition_mismatch());
@@ -1491,6 +1505,125 @@ fn validate_composition(target: &ForemanTarget) -> Result<(), Failure> {
             "PLUGIN_MISMATCH",
             "the official plugin is not the declared name, version and dsh engine",
         ));
+    }
+    validate_plugin_source(&package.join("index.js"), uid)
+}
+
+/// The loaded marker proves the plugin that ran; the source digest proves it is the shipped
+/// plugin, not another package that kept the manifest. The package directory may be a link
+/// created by the user's installer; the entry file itself must be an owned, non-writable regular
+/// file with exactly the shipped bytes.
+fn validate_plugin_source(path: &Path, uid: u32) -> Result<(), Failure> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| plugin_mismatch())?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o022 != 0
+        || (metadata.uid() != 0 && metadata.uid() != uid)
+        || metadata.len() > 64 * 1024
+    {
+        return Err(plugin_mismatch());
+    }
+    let bytes = fs::read(path).map_err(|_| plugin_mismatch())?;
+    if sha256_hex(&bytes) != PLUGIN_INDEX_SHA256 {
+        return Err(plugin_mismatch());
+    }
+    Ok(())
+}
+
+fn plugin_mismatch() -> Failure {
+    Failure::incompatible(
+        "PLUGIN_MISMATCH",
+        "the official plugin is not the declared name, version and source",
+    )
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// The profile files are only the layer external setup installs. DSH also applies the
+/// `$DSH_HOME/cordis.patch.yml` home layer over every profile, so the check composes the
+/// effective tree with the fixed `--dump-config` and accepts exactly four allowlisted rows in
+/// order. `--dump-config` prints the composed entry list and exits without mounting a plugin or
+/// starting a model.
+fn validate_effective_composition(
+    identity: &RuntimeIdentity,
+    target: &ForemanTarget,
+    stop: &AtomicU8,
+    generation: u64,
+) -> Result<(), Failure> {
+    let output = run_child(
+        &identity.node.canonical,
+        &[
+            identity.dsh.canonical.as_os_str().to_owned(),
+            OsString::from("--profile"),
+            OsString::from(PROFILE),
+            OsString::from("--dump-config"),
+        ],
+        &base_env(target),
+        &target.workspace,
+        stop,
+        generation,
+        VERSION_DEADLINE,
+        16 * 1024,
+        true,
+        |_| false,
+    )?;
+    let text = std::str::from_utf8(&output).map_err(|_| composition_mismatch())?;
+    parse_dump(text)
+}
+
+fn yaml_scalar(value: &str) -> &str {
+    let value = value.trim();
+    if let Some(inner) = value.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')) {
+        return inner;
+    }
+    if let Some(inner) = value.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')) {
+        return inner;
+    }
+    value
+}
+
+/// One YAML list entry is `- id: <id>` followed by `  name: <name>`. Comments and blank lines
+/// are the dump's own framing. Any config field, duplicate id, missing row, extra row (including
+/// one from the home layer) or reordered pair is a different composition.
+fn parse_dump(text: &str) -> Result<(), Failure> {
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    let mut pending: Option<&str> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- id: ") {
+            if pending.is_some() || rows.iter().any(|(id, _)| *id == yaml_scalar(rest)) {
+                return Err(composition_mismatch());
+            }
+            pending = Some(yaml_scalar(rest));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name: ") {
+            let Some(id) = pending.take() else {
+                return Err(composition_mismatch());
+            };
+            rows.push((id, yaml_scalar(rest)));
+            continue;
+        }
+        return Err(composition_mismatch());
+    }
+    if pending.is_some() || rows.len() != ROWS.len() {
+        return Err(composition_mismatch());
+    }
+    for (index, (id, name)) in ROWS.iter().enumerate() {
+        if rows[index].0 != *id || rows[index].1 != *name {
+            return Err(composition_mismatch());
+        }
     }
     Ok(())
 }
@@ -2037,7 +2170,20 @@ mod tests {
         );
         let code = if status == "unverified" { "\"ACCOUNT_QUERY_FAILED\"" } else { "null" };
         let body = format!(
-            "#!/usr/bin/env node\nif [ \"$1\" = \"--version\" ]; then printf '0.2.3-alpha.3\\n'; exit 0; fi\nif [ \"$1\" = \"--profile\" ]; then printf '__MSTAR_BRAIN__ {{\"attempt\":\"%s\",\"runtimeId\":\"%s\",\"profile\":\"factory-brain\",\"plugin\":\"@mstar-factory/dsh-brain-check\",\"pluginVersion\":\"0.1.0\",\"processes\":{processes},\"getProfileCalls\":{calls},\"prefetched\":false,\"status\":\"{status}\",\"code\":{code}}}\\n' \"$MSTAR_BRAIN_ATTEMPT\" \"$MSTAR_BRAIN_RUNTIME\"; exit 0; fi\nexit 1\n"
+            "#!/usr/bin/env node\n\
+if [ \"$1\" = \"--version\" ]; then printf '0.2.3-alpha.3\\n'; exit 0; fi\n\
+if [ \"$1\" = \"--profile\" ] && [ \"$3\" = \"--dump-config\" ]; then\n\
+  if [ -f \"$DSH_HOME/dump.txt\" ]; then cat \"$DSH_HOME/dump.txt\"; exit 0; fi\n\
+  printf '# == %s\\n' \"$DSH_HOME/profiles/factory-brain/cordis.patch.yml\"\n\
+  printf -- \"- id: credentials\\n  name: '@deepseek-ai/dsh-credentials-local'\\n\"\n\
+  printf -- \"- id: authorization\\n  name: '@deepseek-ai/dsh-authorization'\\n\"\n\
+  printf -- \"- id: deepseek-account\\n  name: '@deepseek-ai/dsh-deepseek-account'\\n\"\n\
+  printf -- \"- id: factory-brain-check\\n  name: '@mstar-factory/dsh-brain-check'\\n\"\n\
+  if [ -f \"$DSH_HOME/cordis.patch.yml\" ]; then printf -- \"- id: webserver\\n  name: '@deepseek-ai/dsh-host-webserver'\\n\"; fi\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"--profile\" ]; then printf '__MSTAR_BRAIN__ {{\"attempt\":\"%s\",\"runtimeId\":\"%s\",\"profile\":\"factory-brain\",\"plugin\":\"@mstar-factory/dsh-brain-check\",\"pluginVersion\":\"0.1.0\",\"processes\":{processes},\"getProfileCalls\":{calls},\"prefetched\":false,\"status\":\"{status}\",\"code\":{code}}}\\n' \"$MSTAR_BRAIN_ATTEMPT\" \"$MSTAR_BRAIN_RUNTIME\"; exit 0; fi\n\
+exit 1\n"
         );
         let dsh = sandbox.script(&format!("{}/dsh", dir.display()), &body);
         (node, dsh)
@@ -2063,7 +2209,14 @@ mod tests {
             "{\"name\":\"@mstar-factory/dsh-brain-check\",\"version\":\"0.1.0\",\"type\":\"module\",\"main\":\"index.js\",\"engines\":{\"dsh\":\"0.2.3-alpha.3\"}}\n",
         )
         .unwrap();
+        let shipped = shipped_plugin();
+        fs::copy(shipped.join("index.js"), plugin.join("index.js")).unwrap();
         data
+    }
+
+    fn shipped_plugin() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../packages/hub/src/dsh/profiles/factory-official-plugin")
     }
 
     fn found_runtime(sandbox: &Sandbox, dir: &Path, tag: &str) -> (Options, String) {
@@ -2079,11 +2232,14 @@ mod tests {
 
     #[test]
     fn the_shipped_composition_and_plugin_match_the_native_expectation() {
-        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../packages/hub/src/dsh/profiles/factory-official-plugin");
+        let shipped = shipped_plugin();
         assert_eq!(
             fs::read(shipped.join("cordis.patch.yml")).unwrap(),
             COMPOSITION.as_bytes()
+        );
+        assert_eq!(
+            sha256_hex(&fs::read(shipped.join("index.js")).unwrap()),
+            PLUGIN_INDEX_SHA256
         );
         let manifest: Value =
             serde_json::from_slice(&fs::read(shipped.join("package.json")).unwrap()).unwrap();
@@ -2117,6 +2273,48 @@ mod tests {
         assert_eq!(value["version"], "0.2.3-alpha.3");
         assert_eq!(value["nodeVersion"], "v24.23.0");
         assert_eq!(value["runtimeId"], runtime_id);
+    }
+
+    #[test]
+    fn a_home_level_patch_cannot_add_rows_to_the_effective_composition() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("home-patch");
+        let bin = sandbox.dir("bin");
+        let (options, runtime_id) = found_runtime(&sandbox, &bin, "home-patch-env");
+        let home = options
+            .foreman_root
+            .as_ref()
+            .unwrap()
+            .join("foreman/dsh-home");
+        fs::write(home.join("cordis.patch.yml"), "- insert: []\n").unwrap();
+
+        let value = inspect_target(&options, "home-patch-attempt", &runtime_id, Inspect::Composition);
+
+        assert_eq!(status(&value), "incompatible", "{value}");
+        assert_eq!(code(&value), "COMPOSITION_MISMATCH");
+    }
+
+    #[test]
+    fn a_reordered_or_extra_dump_row_is_not_the_factory_composition() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("dump-order");
+        let bin = sandbox.dir("bin");
+        let (options, runtime_id) = found_runtime(&sandbox, &bin, "dump-order-env");
+        let home = options
+            .foreman_root
+            .as_ref()
+            .unwrap()
+            .join("foreman/dsh-home");
+        fs::write(
+            home.join("dump.txt"),
+            "# reordered\n- id: authorization\n  name: '@deepseek-ai/dsh-authorization'\n- id: credentials\n  name: '@deepseek-ai/dsh-credentials-local'\n- id: deepseek-account\n  name: '@deepseek-ai/dsh-deepseek-account'\n- id: factory-brain-check\n  name: '@mstar-factory/dsh-brain-check'\n",
+        )
+        .unwrap();
+
+        let value = inspect_target(&options, "dump-order-attempt", &runtime_id, Inspect::Composition);
+
+        assert_eq!(status(&value), "incompatible", "{value}");
+        assert_eq!(code(&value), "COMPOSITION_MISMATCH");
     }
 
     #[test]

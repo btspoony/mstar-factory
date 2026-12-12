@@ -112,17 +112,54 @@ test("keeps a conclusive absence missing and an unreadable answer unverified", a
 });
 
 test("separates a version mismatch from a composition mismatch", async () => {
-  const version = probe({
-    dsh: (attempt, runtimeId) => ({ status: "incompatible", code: "NODE_VERSION_MISMATCH", attempt, runtimeId }),
-  });
-  const older = await envelopes(version.transport).run({ check: "dsh", runtimeId: RUNTIME });
-  expect(older.published && older.envelope.code).toBe("VERSION_MISMATCH");
+  for (const code of ["NODE_VERSION_MISMATCH", "DSH_VERSION_MISMATCH"]) {
+    const version = probe({
+      dsh: (attempt, runtimeId) => ({ status: "incompatible", code, attempt, runtimeId }),
+    });
+    const older = await envelopes(version.transport).run({ check: "dsh", runtimeId: RUNTIME });
+    expect(older.published && older.envelope.code).toBe("VERSION_MISMATCH");
+  }
 
-  const composition = probe({
-    dsh: (attempt, runtimeId) => ({ status: "incompatible", code: "COMPOSITION_MISMATCH", attempt, runtimeId }),
-  });
-  const wider = await envelopes(composition.transport).run({ check: "dsh", runtimeId: RUNTIME });
-  expect(wider.published && wider.envelope.code).toBe("COMPOSITION_MISMATCH");
+  for (const code of ["COMPOSITION_MISMATCH", "PLUGIN_MISMATCH"]) {
+    const composition = probe({
+      dsh: (attempt, runtimeId) => ({ status: "incompatible", code, attempt, runtimeId }),
+    });
+    const wider = await envelopes(composition.transport).run({ check: "dsh", runtimeId: RUNTIME });
+    expect(wider.published && wider.envelope.code).toBe("COMPOSITION_MISMATCH");
+  }
+});
+
+test("refuses a check name outside the allowlist instead of running the account query", async () => {
+  const { transport, calls } = probe({});
+  const refused = await envelopes(transport).run({ check: "root" as unknown as "account" });
+  expect(refused.published && refused.envelope.outcome).toBe("unverified");
+  expect(refused.published && refused.envelope.code).toBe("MALFORMED_RESPONSE");
+  expect(calls.account).toEqual([]);
+  expect(calls.dsh).toEqual([]);
+  expect(calls.environment).toEqual([]);
+});
+
+test("keeps every native account refusal distinguishable", async () => {
+  const cases: { native: string; outcome: string; code: string }[] = [
+    { native: "RUNTIME_STALE", outcome: "unverified", code: "HOST_PATH_UNAVAILABLE" },
+    { native: "FOREMAN_TARGET_MISSING", outcome: "incompatible", code: "PROFILE_MISMATCH" },
+    { native: "FOREMAN_TARGET_UNSAFE", outcome: "incompatible", code: "PROFILE_MISMATCH" },
+    { native: "COMPOSITION_MISMATCH", outcome: "incompatible", code: "PROFILE_MISMATCH" },
+    { native: "PLUGIN_MISMATCH", outcome: "incompatible", code: "PROFILE_MISMATCH" },
+    { native: "TIMEOUT", outcome: "unverified", code: "HOST_PATH_UNAVAILABLE" },
+    { native: "ACCOUNT_QUERY_FAILED", outcome: "unverified", code: "HOST_PATH_UNAVAILABLE" },
+  ];
+  for (const candidate of cases) {
+    const refused = probe({
+      account: (attempt, runtimeId) => ({ status: "unverified", code: candidate.native, attempt, runtimeId }),
+    });
+    const settlement = await envelopes(refused.transport).run({ check: "account", runtimeId: RUNTIME });
+    expect(settlement.published).toBe(true);
+    if (settlement.published) {
+      expect(`${candidate.native}:${settlement.envelope.outcome}`).toBe(`${candidate.native}:${candidate.outcome}`);
+      expect(`${candidate.native}:${settlement.envelope.code}`).toBe(`${candidate.native}:${candidate.code}`);
+    }
+  }
 });
 
 test("refuses a report for another runtime or attempt", async () => {

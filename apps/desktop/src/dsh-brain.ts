@@ -4,15 +4,13 @@
  * `getProfile()` call in it. This module never starts a process, reads a profile or a credential;
  * it binds the report to the request and narrows it to allowlisted status.
  */
-import {
-  BRAIN_ACCOUNT_CODES,
-  BRAIN_ACCOUNT_STATUSES,
-  type BrainAccountCode,
-  type BrainAccountReport,
-  type BrainAccountStatus,
-  type BrainCheck,
-  type BrainCheckRequest,
-  type BrainDescriptor,
+import type {
+  BrainAccountCode,
+  BrainAccountReport,
+  BrainAccountStatus,
+  BrainCheck,
+  BrainCheckRequest,
+  BrainDescriptor,
 } from "./brain-check";
 
 /** The dedicated query-only profile external setup installs. */
@@ -51,10 +49,29 @@ interface Parsed {
   readonly target: string | null;
 }
 
+/** The native refusal vocabulary, translated once so onboarding never sees a native-only code. */
+const NATIVE_ACCOUNT_CODES: Readonly<Record<string, BrainAccountCode>> = {
+  RUNTIME_STALE: "ACCOUNT_STALE_RUNTIME",
+  RUNTIME_INVALID: "ACCOUNT_STALE_RUNTIME",
+  STALE_ATTEMPT: "ACCOUNT_STALE_RUNTIME",
+  FOREMAN_TARGET_MISSING: "FOREMAN_TARGET_MISSING",
+  FOREMAN_TARGET_UNSAFE: "FOREMAN_TARGET_UNSAFE",
+  COMPOSITION_MISMATCH: "ACCOUNT_COMPOSITION_MISMATCH",
+  PLUGIN_MISMATCH: "ACCOUNT_PLUGIN_MISSING",
+  TIMEOUT: "ACCOUNT_ROUTE_UNAVAILABLE",
+  OUTPUT_OVERFLOW: "ACCOUNT_ROUTE_UNAVAILABLE",
+  RUNTIME_UNAVAILABLE: "ACCOUNT_ROUTE_UNAVAILABLE",
+  RUNTIME_OUTPUT_MALFORMED: "ACCOUNT_ROUTE_MALFORMED",
+  ACCOUNT_QUERY_FAILED: "ACCOUNT_QUERY_FAILED",
+  ACCOUNT_ROUTE_MALFORMED: "ACCOUNT_ROUTE_MALFORMED",
+  STOPPED_BY_USER: "STOPPED_BY_USER",
+};
+
 /**
- * The one-shot construction this adapter accepts: a report may only answer the request that ran
- * it. A report for another cycle, attempt or runtime is a stale or substituted target, and a
- * report that does not carry the one-process/one-call construction is not current evidence.
+ * The one-shot construction this adapter accepts: a success report may only answer the request
+ * that ran it. A refusal is a smaller shape — status, code, attempt and runtime — because the
+ * route never reached the plugin's construction fields; it is ambiguous otherwise. A report for
+ * another cycle, attempt or runtime is a stale or substituted target.
  */
 function parse(value: unknown, request: BrainCheckRequest, attempt: string): Parsed | null {
   let raw = value;
@@ -68,19 +85,27 @@ function parse(value: unknown, request: BrainCheckRequest, attempt: string): Par
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const report = raw as Record<string, unknown>;
   if (report["attempt"] !== attempt) return null;
+  const status = report["status"];
+  if (status === "cancelled") return { status: "stopped", code: "STOPPED_BY_USER", target: null };
+  if (status === "unverified" || status === "incompatible") {
+    if (report["runtimeId"] !== request.runtimeId) return null;
+    const native = report["code"];
+    const code = typeof native === "string" ? NATIVE_ACCOUNT_CODES[native] : undefined;
+    if (code === undefined) return null;
+    return { status: "unverified", code, target: null };
+  }
+  if (status !== "verified" && status !== "unauthenticated") return null;
   if (report["runtimeId"] !== request.runtimeId) return null;
   if (report["profile"] !== DSH_BRAIN_PROFILE) return null;
   if (report["plugin"] !== DSH_BRAIN_PLUGIN.name || report["pluginVersion"] !== DSH_BRAIN_PLUGIN.version) return null;
   // The construction, not a claim: one fresh process and exactly one profile call.
   if (report["processes"] !== 1 || report["getProfileCalls"] !== 1 || report["prefetched"] !== false) return null;
-  const status = report["status"];
-  if (typeof status !== "string" || !(BRAIN_ACCOUNT_STATUSES as readonly string[]).includes(status)) return null;
   const code = report["code"];
-  if (code !== null && (typeof code !== "string" || !(BRAIN_ACCOUNT_CODES as readonly string[]).includes(code))) return null;
+  if (code !== null) return null;
   const target = report["target"];
   return {
-    status: status as BrainAccountStatus,
-    code: (code ?? null) as BrainAccountCode | null,
+    status,
+    code: null,
     target: typeof target === "string" && /^[0-9a-f]{16}$/.test(target) ? target : null,
   };
 }

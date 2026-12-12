@@ -88,9 +88,17 @@ export function createHostProofTransport(options: HostProofAdapterOptions): Host
     };
     signal.addEventListener("abort", cancelOnAbort, { once: true });
     try {
-      if (request.check === "node") return await nodeCheck(options.bridge, attempt, signal);
-      if (request.check === "dsh") return await dshCheck(options.bridge, request, attempt, signal);
-      return await accountCheck(options, request, attempt, signal);
+      // A caller that is not the typed one (a probe, a stale bundle) gets no surface at all;
+      // in particular an unknown check must never fall through to the account query.
+      if (!HOST_PROOF_CHECKS.includes(request.check)) return null;
+      switch (request.check) {
+        case "node":
+          return await nodeCheck(options.bridge, attempt, signal);
+        case "dsh":
+          return await dshCheck(options.bridge, request, attempt, signal);
+        case "account":
+          return await accountCheck(options, request, attempt, signal);
+      }
     } finally {
       signal.removeEventListener("abort", cancelOnAbort);
     }
@@ -135,7 +143,9 @@ async function dshCheck(
     };
   }
   if (status === "incompatible") {
-    const code: HostProofReasonCode = report["code"] === "NODE_VERSION_MISMATCH" ? "VERSION_MISMATCH" : "COMPOSITION_MISMATCH";
+    const nativeCode = report["code"];
+    const code: HostProofReasonCode =
+      nativeCode === "NODE_VERSION_MISMATCH" || nativeCode === "DSH_VERSION_MISMATCH" ? "VERSION_MISMATCH" : "COMPOSITION_MISMATCH";
     return {
       outcome: "incompatible",
       code,
@@ -169,16 +179,27 @@ async function accountCheck(
       payload: { runtimeId: request.runtimeId, account: report.status, target: report.target },
     };
   }
-  // A report for another target or construction is not evidence; it is not an availability claim.
-  if (
-    report.code === "ACCOUNT_ROUTE_MALFORMED" ||
-    report.code === "ACCOUNT_STALE_RUNTIME" ||
-    report.code === "ACCOUNT_PLUGIN_MISSING" ||
-    report.code === "ACCOUNT_COMPOSITION_MISMATCH"
-  ) {
-    return null;
+  switch (report.code) {
+    case "FOREMAN_TARGET_MISSING":
+    case "FOREMAN_TARGET_UNSAFE":
+    case "ACCOUNT_COMPOSITION_MISMATCH":
+    case "ACCOUNT_PLUGIN_MISSING":
+      return {
+        outcome: "incompatible",
+        code: "PROFILE_MISMATCH",
+        summary: `the dedicated Factory profile cannot be used: ${report.code}`,
+      };
+    case "ACCOUNT_ROUTE_MALFORMED":
+      // A report for another attempt or construction is not evidence of availability either.
+      return null;
+    case "ACCOUNT_STALE_RUNTIME":
+      return unverified("HOST_PATH_UNAVAILABLE", "the runtime identity is stale; run the environment check again");
+    default:
+      return unverified(
+        "HOST_PATH_UNAVAILABLE",
+        `the account route refused with ${report.code ?? "no code"}; the environment check may need to run again`,
+      );
   }
-  return unverified("HOST_PATH_UNAVAILABLE", "the account route did not answer current evidence");
 }
 
 /** The checks the adapter accepts; a caller cannot ask for another surface. */
