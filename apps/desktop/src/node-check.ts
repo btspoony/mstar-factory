@@ -27,9 +27,20 @@ export interface NodeCheckResult {
   /** The selected runtime's version, kept only when it has a version shape. */
   readonly observedVersion: string | null;
   readonly runtimeId: string | null;
+  /** What the search answered about each executable; `null` when the report never named it. */
+  readonly nodeFound: boolean | null;
+  readonly dshFound: boolean | null;
   /** Redacted, path-free text for disclosure; never a command or a host path. */
   readonly summary: string;
 }
+
+/** The executables a `missing` answer names, when the report carries that distinction. */
+interface ToolAvailability {
+  readonly nodeFound: boolean | null;
+  readonly dshFound: boolean | null;
+}
+
+const UNKNOWN_AVAILABILITY: ToolAvailability = { nodeFound: null, dshFound: null };
 
 type Tuple = readonly [number, number, number];
 
@@ -95,14 +106,34 @@ function payloadOf(value: unknown): ExternalNodePayload | null {
   return { nodeVersion, runtimeId };
 }
 
+function availabilityOf(value: unknown): ToolAvailability {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return UNKNOWN_AVAILABILITY;
+  const record = value as Record<string, unknown>;
+  const nodeFound = record["nodeFound"];
+  const dshFound = record["dshFound"];
+  return {
+    nodeFound: typeof nodeFound === "boolean" ? nodeFound : null,
+    dshFound: typeof dshFound === "boolean" ? dshFound : null,
+  };
+}
+
 function verdict(
   status: ExternalNodeStatus,
   code: HostProofReasonCode | null,
   observedVersion: string | null,
   runtimeId: string | null,
   summary: string,
+  availability: ToolAvailability = UNKNOWN_AVAILABILITY,
 ): NodeCheckResult {
-  return { status, code, observedVersion, runtimeId, summary: redactHostText(summary) };
+  return {
+    status,
+    code,
+    observedVersion,
+    runtimeId,
+    nodeFound: availability.nodeFound,
+    dshFound: availability.dshFound,
+    summary: redactHostText(summary),
+  };
 }
 
 /**
@@ -123,7 +154,18 @@ export function evaluateExternalNodeProof(
     return verdict("unverified", envelope.code ?? "MALFORMED_RESPONSE", null, null, envelope.summary);
   }
   if (envelope.outcome === "missing") {
-    return verdict("missing", "MISSING_TOOL", null, null, "no external node was found on the host path");
+    // The native search says which executable it did not find; without that answer the console
+    // must not turn one missing tool into two, so the summary stays neutral.
+    const availability = availabilityOf(envelope.payload);
+    const summary =
+      availability.nodeFound === false && availability.dshFound === false
+        ? "no external node or dsh was found on the host path"
+        : availability.nodeFound === false
+          ? "no external node was found on the host path"
+          : availability.dshFound === false
+            ? "no external dsh was found on the host path"
+            : "the host path reported no usable external runtime";
+    return verdict("missing", "MISSING_TOOL", null, null, summary, availability);
   }
   if (envelope.outcome === "incompatible") {
     const observed = payload === null ? null : normalizeNodeVersion(payload.nodeVersion);
