@@ -2,6 +2,7 @@ import { expect, test } from "nsh/test";
 import {
   evaluateAccountReceipt,
   evaluateOnboardingCompletion,
+  supportedAccountReceipt,
   type AccountExpectation,
   type SupportedAccountReceipt,
   type VerifiedDshTarget,
@@ -133,6 +134,47 @@ test("strips extra fields and keeps a secret or authorization URL out of the res
   );
   expect(urlBearing.status).toBe("unverified");
   expect(JSON.stringify(urlBearing)).not.toContain("https://");
+});
+
+test("converts only complete native evidence and never fills an absent identity", () => {
+  const evidence = {
+    source: "dsh-host-proof",
+    account: "verified",
+    runtimeId: target.runtimeId,
+    profileId: target.profileId,
+    dshHome: target.dshHome,
+    workspaceDir: target.workspaceDir,
+    observedAt: 1_700_000_000_000,
+    cycleId: "cycle-1",
+    attemptId: 2,
+  };
+  expect(supportedAccountReceipt(evidence)).toEqual(receiptOf());
+  expect(supportedAccountReceipt({ ...evidence, dshHome: undefined })).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, profileId: null })).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, workspaceDir: undefined })).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, source: undefined })).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, account: "authenticated" })).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, dshHome: "https://example.test/home" })).toBeNull();
+  expect(supportedAccountReceipt({ ...evidence, observedAt: Number.NaN })).toBeNull();
+});
+
+test("fails closed on the adapter's current partial account payload", () => {
+  const evaluated = evaluateAccountReceipt(
+    envelopeOf({ payload: { runtimeId: target.runtimeId, account: "verified", target: "0123456789abcdef" } }),
+    expected,
+  );
+  expect(evaluated.status).toBe("unverified");
+  expect(evaluated.code).toBe("MALFORMED_RESPONSE");
+  expect(evaluated.receipt).toBeNull();
+});
+
+test("accepts a strict receipt wrapped beside adapter fields", () => {
+  const evaluated = evaluateAccountReceipt(
+    envelopeOf({ payload: { runtimeId: target.runtimeId, account: "verified", receipt: receiptOf() } }),
+    expected,
+  );
+  expect(evaluated.status).toBe("verified");
+  expect(evaluated.receipt).toEqual(receiptOf());
 });
 
 test("keeps the transport's non-verified outcomes distinct and claims nothing externally", () => {

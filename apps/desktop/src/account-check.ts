@@ -4,7 +4,12 @@
  * profile and workspace, may pass. A cached profile, a saved grant, a credential file or a
  * cached prior pass is not evidence, and `unverified` claims nothing about the host.
  */
+import type { VerifiedDshTarget } from "./dsh-check";
+import type { VerifiedDshPass } from "./dsh-check-controller";
 import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from "./host-proof";
+
+/** P55 owns these shapes; re-exported so this layer's consumers name one import. */
+export type { VerifiedDshTarget, VerifiedDshPass };
 
 export const ACCOUNT_CHECK_STATUSES = [
   "idle",
@@ -21,25 +26,6 @@ export type AccountCheckStatus = (typeof ACCOUNT_CHECK_STATUSES)[number];
 
 /** The settled account states a receipt evaluation can produce. */
 export type AccountVerdict = Exclude<AccountCheckStatus, "idle" | "checking">;
-
-/**
- * P55's reviewed environment target, declared structurally so this layer compiles before
- * `dsh-check-controller.ts` merges. Its `VerifiedDshTarget` is the same shape.
- */
-export interface VerifiedDshTarget {
-  readonly runtimeId: string;
-  readonly version: string;
-  readonly profileId: string;
-  readonly dshHome: string;
-  readonly workspaceDir: string;
-}
-
-/** P55's reviewed same-cycle environment pass; the account check binds to its target. */
-export interface VerifiedDshPass {
-  readonly cycleId: string;
-  readonly attemptId: number;
-  readonly verifiedTarget: VerifiedDshTarget;
-}
 
 /** The one supported account source; a source label alone is never proof. */
 export const SUPPORTED_ACCOUNT_SOURCE = "dsh-host-proof";
@@ -95,17 +81,38 @@ function isIdentity(value: unknown): value is string {
 }
 
 
+/** The untrusted fields one account answer may carry, including the adapter's own payload. */
+export interface AccountReceiptEvidence {
+  readonly source?: unknown;
+  readonly status?: unknown;
+  /** The adapter's allowlisted answer; `verified` means the plugin answered authenticated. */
+  readonly account?: unknown;
+  readonly runtimeId?: unknown;
+  readonly profileId?: unknown;
+  readonly dshHome?: unknown;
+  readonly workspaceDir?: unknown;
+  readonly observedAt?: unknown;
+  readonly cycleId?: unknown;
+  readonly attemptId?: unknown;
+}
+
 /**
- * Projects the untrusted payload onto the allowlisted receipt. Missing, malformed,
- * credential-shaped or URL-bearing fields are rejected before output; extra fields are dropped.
+ * Strictly projects evidence onto the allowlisted receipt. Every binding field must be present
+ * and safe; an absent identity is never filled from a constant, the environment or a timestamp,
+ * so incomplete native evidence yields null rather than a synthesized pass.
  */
-function parseReceipt(value: unknown): SupportedAccountReceipt | null {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-  const raw = value as Record<string, unknown>;
-  if (raw["source"] !== SUPPORTED_ACCOUNT_SOURCE) return null;
-  const status = raw["status"];
-  if (status !== "authenticated" && status !== "unauthenticated" && status !== "expired") return null;
-  const { runtimeId, profileId, dshHome, workspaceDir, cycleId, observedAt, attemptId } = raw;
+export function supportedAccountReceipt(evidence: AccountReceiptEvidence): SupportedAccountReceipt | null {
+  if (evidence.source !== SUPPORTED_ACCOUNT_SOURCE) return null;
+  const status =
+    evidence.status === "authenticated" || evidence.status === "unauthenticated" || evidence.status === "expired"
+      ? evidence.status
+      : evidence.account === "verified"
+        ? "authenticated"
+        : evidence.account === "unauthenticated"
+          ? "unauthenticated"
+          : null;
+  if (status === null) return null;
+  const { runtimeId, profileId, dshHome, workspaceDir, cycleId, observedAt, attemptId } = evidence;
   if (
     !isIdentity(runtimeId) ||
     !isIdentity(profileId) ||
@@ -136,6 +143,19 @@ function parseReceipt(value: unknown): SupportedAccountReceipt | null {
     if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(field) || redactHostText(field) !== field) return null;
   }
   return receipt;
+}
+
+function objectOf(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseReceipt(value: unknown): SupportedAccountReceipt | null {
+  const raw = objectOf(value);
+  if (raw === null) return null;
+  // A future adapter may wrap the receipt beside its own summary fields; both shapes are strict.
+  return supportedAccountReceipt(objectOf(raw["receipt"]) ?? raw);
 }
 
 /** Maps one envelope to one verdict; a mismatch in the receipt's target is not a pass. */
