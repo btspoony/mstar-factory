@@ -111,9 +111,14 @@ test("accepts only the reason codes the transport's outcome may claim", async ()
     expect(envelope.code).toBe("MALFORMED_RESPONSE");
   }
 
-  const verified = await run({ outcome: "verified", code: "VERSION_MISMATCH", summary: "node 24" });
+  const verified = await run({ outcome: "verified", code: null, summary: "node 24" });
   expect(verified.outcome).toBe("verified");
   expect(verified.code).toBeNull();
+
+  // A verified reply that names a reason contradicts itself: fail closed.
+  const contradictory = await run({ outcome: "verified", code: "VERSION_MISMATCH", summary: "node 24" });
+  expect(contradictory.outcome).toBe("unverified");
+  expect(contradictory.code).toBe("MALFORMED_RESPONSE");
 });
 
 test("keeps a failed or unreadable transport answer unverified", async () => {
@@ -228,6 +233,31 @@ test("drops a superseded attempt and lets no late answer override the retry", as
   expect(live.attemptId).toBe(2);
   expect(live.summary).toBe("fresh node");
   expect(runner.current()).toBe(live);
+});
+
+test("redacts credentials inside a published payload without changing its shape", async () => {
+  const runner = createHostProofRunner(
+    () =>
+      Promise.resolve({
+        outcome: "verified",
+        code: null,
+        summary: "node 24.1.0",
+        payload: {
+          version: "24.1.0",
+          build: 42,
+          ok: true,
+          nested: { token: "sk-live-abcdefghijklmnopqrstuvwx", list: ["plain", "api_key=abcdefgh1234"] },
+        },
+      }),
+    { schedule: manualSchedule().schedule },
+  );
+  const envelope = envelopeOf(await runner.run({ check: "node" }));
+  expect(envelope.payload).toEqual({
+    version: "24.1.0",
+    build: 42,
+    ok: true,
+    nested: { token: "[redacted]", list: ["plain", "api_key=[redacted]"] },
+  });
 });
 
 test("redacts credential shapes from every summary that leaves HostProof", async () => {
