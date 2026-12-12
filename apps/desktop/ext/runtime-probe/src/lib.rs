@@ -584,8 +584,10 @@ const BASELINE_PATH: &str = "/usr/bin:/bin";
 const PRINTF: &str = "/usr/bin/printf";
 const PRINTENV: &str = "/usr/bin/printenv";
 const KILL: &str = "/bin/kill";
+const PS: &str = "/bin/ps";
 const POLL: Duration = Duration::from_millis(20);
 const GRACE: Duration = Duration::from_millis(500);
+const KILL_GRACE: Duration = Duration::from_millis(250);
 const MAX_SHIM: usize = 4;
 
 fn run_shell(
@@ -620,12 +622,15 @@ fn run_shell(
     })?;
     let pid = child.id();
     if !attach_pid(generation, pid) {
-        terminate_child(&mut child, pid, GRACE);
+        // attach_pid stores the pid before it reports a concurrent stop: remove it before the
+        // child is reaped so no later cancel can signal a recycled pid.
+        detach_pid(generation);
+        terminate_child(&mut child, pid, GRACE)?;
         return Err(stopped_failure(stop.load(Ordering::SeqCst)));
     }
     let Some(mut stdout) = child.stdout.take() else {
         detach_pid(generation);
-        terminate_child(&mut child, pid, GRACE);
+        terminate_child(&mut child, pid, GRACE)?;
         return Err(Failure::unverified(
             "SHELL_UNAVAILABLE",
             "the default shell's result stream is unavailable",
@@ -633,7 +638,7 @@ fn run_shell(
     };
     if let Err(failure) = nonblocking(stdout.as_raw_fd()) {
         detach_pid(generation);
-        terminate_child(&mut child, pid, GRACE);
+        terminate_child(&mut child, pid, GRACE)?;
         return Err(failure);
     }
 
@@ -676,7 +681,7 @@ fn run_shell(
         .saturating_sub(start.elapsed())
         .min(GRACE)
         .max(POLL);
-    terminate_child(&mut child, pid, grace);
+    terminate_child(&mut child, pid, grace)?;
     if code != RUNNING {
         return Err(stopped_failure(code));
     }
@@ -780,20 +785,150 @@ fn poll_readable(fd: RawFd, timeout: Duration) {
     let _ = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
 }
 
-/// Terminates and reaps the shell's process group. The pid is signalled before the child is
-/// reaped, so a later cancel can never target a recycled pid.
-fn terminate_child(child: &mut Child, pid: u32, grace: Duration) {
-    signal_group(pid, "-TERM");
-    let start = Instant::now();
-    while start.elapsed() < grace {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(POLL),
-            Err(_) => break,
+/// How many live processes the owned process group still has. Zombies are terminated but not
+/// yet reaped by their parent or launchd; they are not a reason to keep waiting.
+#[derive(PartialEq, Eq)]
+enum GroupState {
+    Gone,
+    ZombiesOnly,
+    Alive,
+}
+
+fn group_state(pgid: u32) -> GroupState {
+    // The process table distinguishes zombies; `kill(-pgid, 0)` alone reports EPERM for a
+    // zombie-only group in a sandboxed host, which would read as "alive" forever. When the
+    // table shows members, trust it. When it shows none (or cannot be read), fall back to the
+    // signal probe: only ESRCH is proof the group is gone.
+    match process_group_states(pgid) {
+        Some(states) if !states.is_empty() => {
+            if states.iter().all(|state| state.starts_with('Z')) {
+                GroupState::ZombiesOnly
+            } else {
+                GroupState::Alive
+            }
+        }
+        _ => {
+            let result = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+            if result == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                GroupState::Gone
+            } else {
+                GroupState::Alive
+            }
         }
     }
+}
+
+/// The process states of `pgid`'s members, or `None` when the process table cannot be read.
+/// Only the group id and state are read; no command line or personal path is retained.
+fn process_group_states(pgid: u32) -> Option<Vec<String>> {
+    let output = Command::new(PS)
+        .args(["-axo", "pgid=,stat="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut states = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(group) = fields.next() else {
+            continue;
+        };
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if group.parse::<u32>().ok() == Some(pgid) {
+            states.push(state.to_string());
+        }
+    }
+    Some(states)
+}
+
+/// Terminates and reaps the shell's whole process group. The leader stays unreaped until the
+/// group is gone (or only zombies remain), so its pid cannot be recycled while signals are
+/// being sent. A TERM-ignoring descendant is escalated to KILL within the grace; if any live
+/// member remains, the check reports a cleanup failure rather than an unclean success.
+fn terminate_child(child: &mut Child, pid: u32, grace: Duration) -> Result<(), Failure> {
+    signal_group(pid, "-TERM");
+    let start = Instant::now();
+    loop {
+        match group_state(pid) {
+            GroupState::Gone | GroupState::ZombiesOnly => {
+                return if reap_leader(child) {
+                    Ok(())
+                } else {
+                    Err(Failure::unverified(
+                        "CLEANUP_FAILED",
+                        "the default shell's process could not be reaped",
+                    ))
+                };
+            }
+            GroupState::Alive => {
+                if start.elapsed() >= grace {
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+        }
+    }
+
     signal_group(pid, "-KILL");
-    let _ = child.wait();
+    let killed = Instant::now();
+    loop {
+        match group_state(pid) {
+            GroupState::Gone | GroupState::ZombiesOnly => {
+                return if reap_leader(child) {
+                    Ok(())
+                } else {
+                    Err(Failure::unverified(
+                        "CLEANUP_FAILED",
+                        "the default shell's process could not be reaped",
+                    ))
+                };
+            }
+            GroupState::Alive => {
+                if killed.elapsed() >= KILL_GRACE {
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+        }
+    }
+
+    // The leader must not be left running or unreaped: wait for it, but never without a bound.
+    let reaped = reap_leader(child);
+    if reaped {
+        Err(Failure::unverified(
+            "CLEANUP_FAILED",
+            "an owned process in the shell's process group survived termination",
+        ))
+    } else {
+        Err(Failure::unverified(
+            "CLEANUP_FAILED",
+            "the default shell's process group could not be reaped",
+        ))
+    }
+}
+
+/// Reaps the shell leader within the kill grace; false when it is still not waitable.
+fn reap_leader(child: &mut Child) -> bool {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if start.elapsed() >= KILL_GRACE {
+                    return false;
+                }
+                thread::sleep(POLL);
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 fn signal_group(pid: u32, signal: &str) {
@@ -854,7 +989,9 @@ fn validate_path(payload: &str, uid: u32) -> Result<SearchPath, Failure> {
                     return Err(untrusted("a PATH entry is writable by any user"));
                 }
                 if metadata.mode() & 0o020 != 0 && metadata.uid() != uid {
-                    return Err(untrusted("a PATH entry is writable by another user's group"));
+                    return Err(untrusted(
+                        "a PATH entry is writable by another user's group",
+                    ));
                 }
                 if metadata.uid() != 0 && metadata.uid() != uid {
                     return Err(untrusted("a PATH entry belongs to another user"));
@@ -1290,7 +1427,8 @@ const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
 const PLUGIN_VERSION: &str = "0.1.0";
 /// SHA-256 of the shipped `index.js`; the installed plugin must be those bytes, not only that
 /// manifest. A user-installed package may replace it, and that answer is not this plugin's.
-const PLUGIN_INDEX_SHA256: &str = "55d63bded2afc8cdaa48d3b105e1df2761cd981f5c6ada85280a5401abae989b";
+const PLUGIN_INDEX_SHA256: &str =
+    "55d63bded2afc8cdaa48d3b105e1df2761cd981f5c6ada85280a5401abae989b";
 /// The exact effective four-row tree `--dump-config` must print, in order.
 const ROWS: [(&str, &str); 4] = [
     ("credentials", "@deepseek-ai/dsh-credentials-local"),
@@ -1369,7 +1507,9 @@ fn inspect_target(options: &Options, attempt: &str, runtime_id: &str, mode: Insp
     let (generation, stop) = begin(attempt, false);
     // Once the dedicated target resolves, even a refusal names it by the same opaque identities.
     let mut ids: Option<TargetIds> = None;
-    match run_inspection(options, &identity, attempt, runtime_id, mode, &stop, generation, &mut ids) {
+    match run_inspection(
+        options, &identity, attempt, runtime_id, mode, &stop, generation, &mut ids,
+    ) {
         Ok(value) => match settle(generation) {
             Some(RUNNING) => value,
             Some(code) => target_cancelled(attempt, code),
@@ -1424,7 +1564,7 @@ fn run_inspection(
             return Err(Failure::unverified(
                 "ACCOUNT_QUERY_FAILED",
                 "the official plugin reported no current account evidence",
-            ))
+            ));
         }
     };
     Ok(json!({
@@ -1450,7 +1590,12 @@ fn run_inspection(
     }))
 }
 
-fn target_refusal(attempt: &str, runtime_id: &str, failure: &Failure, ids: Option<&TargetIds>) -> Value {
+fn target_refusal(
+    attempt: &str,
+    runtime_id: &str,
+    failure: &Failure,
+    ids: Option<&TargetIds>,
+) -> Value {
     let status = match failure.kind {
         RefusalKind::Unverified => "unverified",
         RefusalKind::Incompatible => "incompatible",
@@ -1529,7 +1674,10 @@ fn foreman_target(options: &Options, uid: u32) -> Result<ForemanTarget, Failure>
     }
     let canonical = fs::canonicalize(&root).map_err(|_| target_missing())?;
     for path in [&home, &workspace, &profile] {
-        if !fs::canonicalize(path).map_err(|_| target_missing())?.starts_with(&canonical) {
+        if !fs::canonicalize(path)
+            .map_err(|_| target_missing())?
+            .starts_with(&canonical)
+        {
             return Err(Failure::unverified(
                 "FOREMAN_TARGET_UNSAFE",
                 "the dedicated Foreman target resolves outside its own root",
@@ -1583,7 +1731,8 @@ fn composition_mismatch() -> Failure {
 }
 
 fn validate_composition(target: &ForemanTarget, uid: u32) -> Result<(), Failure> {
-    let patch = fs::read(target.profile.join("cordis.patch.yml")).map_err(|_| composition_mismatch())?;
+    let patch =
+        fs::read(target.profile.join("cordis.patch.yml")).map_err(|_| composition_mismatch())?;
     if patch != COMPOSITION.as_bytes() {
         return Err(composition_mismatch());
     }
@@ -1689,10 +1838,16 @@ fn validate_effective_composition(
 
 fn yaml_scalar(value: &str) -> &str {
     let value = value.trim();
-    if let Some(inner) = value.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')) {
+    if let Some(inner) = value
+        .strip_prefix('\'')
+        .and_then(|inner| inner.strip_suffix('\''))
+    {
         return inner;
     }
-    if let Some(inner) = value.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')) {
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+    {
         return inner;
     }
     value
@@ -1890,12 +2045,15 @@ fn run_child(
     })?;
     let pid = child.id();
     if !attach_pid(generation, pid) {
-        terminate_child(&mut child, pid, GRACE);
+        // attach_pid stores the pid before it reports a concurrent stop: remove it before the
+        // child is reaped so no later cancel can signal a recycled pid.
+        detach_pid(generation);
+        terminate_child(&mut child, pid, GRACE)?;
         return Err(stopped_failure(stop.load(Ordering::SeqCst)));
     }
     let Some(mut stdout) = child.stdout.take() else {
         detach_pid(generation);
-        terminate_child(&mut child, pid, GRACE);
+        terminate_child(&mut child, pid, GRACE)?;
         return Err(Failure::unverified(
             "RUNTIME_UNAVAILABLE",
             "a fixed runtime check has no result stream",
@@ -1903,7 +2061,7 @@ fn run_child(
     };
     if let Err(failure) = nonblocking(stdout.as_raw_fd()) {
         detach_pid(generation);
-        terminate_child(&mut child, pid, GRACE);
+        terminate_child(&mut child, pid, GRACE)?;
         return Err(failure);
     }
     let start = Instant::now();
@@ -1942,7 +2100,7 @@ fn run_child(
         .saturating_sub(start.elapsed())
         .min(GRACE)
         .max(POLL);
-    terminate_child(&mut child, pid, grace);
+    terminate_child(&mut child, pid, grace)?;
     if code != RUNNING {
         return Err(stopped_failure(code));
     }
@@ -1997,7 +2155,8 @@ fn brain_report(output: &[u8], attempt: &str, runtime_id: &str) -> Result<Value,
             }
         }
     }
-    let report: Value = serde_json::from_str(found.ok_or_else(malformed)?).map_err(|_| malformed())?;
+    let report: Value =
+        serde_json::from_str(found.ok_or_else(malformed)?).map_err(|_| malformed())?;
     if report["attempt"].as_str() != Some(attempt)
         || report["runtimeId"].as_str() != Some(runtime_id)
         || report["profile"].as_str() != Some(PROFILE)
@@ -2297,12 +2456,22 @@ mod tests {
     }
 
     /// A node shim and a dsh whose shebang resolves to it; both answer the fixed probes.
-    fn versioned_runtime(sandbox: &Sandbox, dir: &Path, status: &str, calls: u64, processes: u64) -> (PathBuf, PathBuf) {
+    fn versioned_runtime(
+        sandbox: &Sandbox,
+        dir: &Path,
+        status: &str,
+        calls: u64,
+        processes: u64,
+    ) -> (PathBuf, PathBuf) {
         let node = sandbox.script(
             &format!("{}/node", dir.display()),
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v24.23.0\\n'; exit 0; fi\nexec /bin/sh \"$@\"\n",
         );
-        let code = if status == "unverified" { "\"ACCOUNT_QUERY_FAILED\"" } else { "null" };
+        let code = if status == "unverified" {
+            "\"ACCOUNT_QUERY_FAILED\""
+        } else {
+            "null"
+        };
         let pinned = PINNED_DSH.as_str();
         let body = format!(
             "#!/usr/bin/env node\n\
@@ -2405,7 +2574,12 @@ exit 1\n"
         let bin = sandbox.dir("bin");
         let (options, runtime_id) = found_runtime(&sandbox, &bin, "dsh-check-env");
 
-        let value = inspect_target(&options, "dsh-check-attempt", &runtime_id, Inspect::Composition);
+        let value = inspect_target(
+            &options,
+            "dsh-check-attempt",
+            &runtime_id,
+            Inspect::Composition,
+        );
 
         assert_eq!(status(&value), "verified", "{value}");
         assert_eq!(value["version"], PINNED_DSH.as_str());
@@ -2462,7 +2636,12 @@ exit 1\n"
             .join("foreman/dsh-home");
         fs::write(home.join("cordis.patch.yml"), "- insert: []\n").unwrap();
 
-        let value = inspect_target(&options, "home-patch-attempt", &runtime_id, Inspect::Composition);
+        let value = inspect_target(
+            &options,
+            "home-patch-attempt",
+            &runtime_id,
+            Inspect::Composition,
+        );
 
         assert_eq!(status(&value), "incompatible", "{value}");
         assert_eq!(code(&value), "COMPOSITION_MISMATCH");
@@ -2485,7 +2664,12 @@ exit 1\n"
         )
         .unwrap();
 
-        let value = inspect_target(&options, "dump-order-attempt", &runtime_id, Inspect::Composition);
+        let value = inspect_target(
+            &options,
+            "dump-order-attempt",
+            &runtime_id,
+            Inspect::Composition,
+        );
 
         assert_eq!(status(&value), "incompatible", "{value}");
         assert_eq!(code(&value), "COMPOSITION_MISMATCH");
@@ -2503,7 +2687,12 @@ exit 1\n"
             "#!/usr/bin/env node\n# replaced after discovery\nexit 0\n",
         );
 
-        let value = inspect_target(&options, "dsh-replaced-attempt", &runtime_id, Inspect::Composition);
+        let value = inspect_target(
+            &options,
+            "dsh-replaced-attempt",
+            &runtime_id,
+            Inspect::Composition,
+        );
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "RUNTIME_STALE");
@@ -2541,7 +2730,12 @@ exit 1\n"
         let found = check(&options, "account-twice-env");
         let runtime_id = found["runtimeId"].as_str().unwrap().to_string();
 
-        let value = inspect_target(&options, "account-twice-attempt", &runtime_id, Inspect::Account);
+        let value = inspect_target(
+            &options,
+            "account-twice-attempt",
+            &runtime_id,
+            Inspect::Account,
+        );
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "ACCOUNT_ROUTE_MALFORMED");
@@ -2555,7 +2749,12 @@ exit 1\n"
         let (mut options, runtime_id) = found_runtime(&sandbox, &bin, "target-missing-env");
         options.foreman_root = Some(sandbox.dir("empty"));
 
-        let value = inspect_target(&options, "target-missing-attempt", &runtime_id, Inspect::Composition);
+        let value = inspect_target(
+            &options,
+            "target-missing-attempt",
+            &runtime_id,
+            Inspect::Composition,
+        );
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "FOREMAN_TARGET_MISSING");
@@ -2568,7 +2767,12 @@ exit 1\n"
         let bin = sandbox.dir("bin");
         let (options, _) = found_runtime(&sandbox, &bin, "stale-runtime-env");
 
-        let value = inspect_target(&options, "stale-runtime-attempt", "0123456789abcdef0123456789abcdef", Inspect::Composition);
+        let value = inspect_target(
+            &options,
+            "stale-runtime-attempt",
+            "0123456789abcdef0123456789abcdef",
+            Inspect::Composition,
+        );
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "RUNTIME_STALE");
@@ -2599,8 +2803,6 @@ exit 1\n"
             Some(fs::canonicalize(node).unwrap())
         );
     }
-
-
 
     #[test]
     fn standard_locations_are_consulted_only_after_a_path_miss() {
@@ -2660,7 +2862,6 @@ exit 1\n"
         assert_eq!(tool(&value, "dsh"), "missing");
         assert!(value["runtimeId"].is_null());
     }
-
 
     #[test]
     fn startup_chatter_is_not_read_as_the_path() {
@@ -2948,6 +3149,41 @@ exit 1\n"
             "the owned background process survived the check"
         );
         assert!(active_pid("descendant-attempt").is_none());
+    }
+
+    #[test]
+    fn a_term_ignoring_descendant_is_killed_within_the_bounded_cleanup() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("stubborn");
+        let bin = sandbox.dir("bin");
+        fake_node(&sandbox, "bin");
+        fake_dsh(&sandbox, "bin");
+        let home = home_with(
+            &sandbox,
+            &bin.to_string_lossy(),
+            "sh -c 'trap \"\" TERM; while :; do sleep 1; done' & echo $! > \"$HOME/stubborn.pid\"",
+        );
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        let started = Instant::now();
+
+        let value = check(&options, "stubborn-attempt");
+        let elapsed = started.elapsed();
+
+        assert_eq!(status(&value), "found");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cleanup must stay bounded: {elapsed:?}"
+        );
+        let stubborn = fs::read_to_string(home.join("stubborn.pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(
+            !process_alive(stubborn),
+            "a TERM-ignoring descendant must be killed before the check returns"
+        );
+        assert!(active_pid("stubborn-attempt").is_none());
     }
 
     #[test]
