@@ -19,6 +19,8 @@
     "src/host-proof.test.ts",
     "src/node-check.ts",
     "src/node-check.test.ts",
+    "src/node-check-controller.ts",
+    "src/node-check-controller.test.ts",
     "src/external-guidance.ts",
     "src/brain-check.ts",
     "src/dsh-brain.ts",
