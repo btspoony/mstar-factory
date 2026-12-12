@@ -17,7 +17,7 @@ export function FactoryScene(props: FactorySceneProps) {
     <Canvas
       testID="factory-scene"
       accessibilityElementsHidden
-      class="h-36 w-full shrink-0"
+      class="h-[168px] w-full shrink-0"
       draw={(cx, size) => {
         const stage = props.stage;
         const lit = props.lit;
@@ -40,11 +40,20 @@ export function FactoryScene(props: FactorySceneProps) {
         };
 
         cx.save();
-        cx.scale(size.width / 360, size.height / 142);
-        const sky = cx.createLinearGradient(0, 0, 0, 120);
-        [stage === 2 ? "#194879" : "#102548", "#294c86", "#618bc0", "#ffac91", "#ffe2ab"].forEach((value, i) =>
-          sky.addColorStop([0, 0.34, 0.59, 0.83, 1][i], value),
-        );
+        // The approved 360 x 142 artwork keeps its aspect ratio: uniform scale, centered
+        // letterbox, and the sky gradient fills the frame behind it.
+        const scale = Math.min(size.width / 360, size.height / 142);
+        const top = (size.height - 142 * scale) / 2;
+        const skyStops = [stage === 2 ? "#194879" : "#102548", "#294c86", "#618bc0", "#ffac91", "#ffe2ab"];
+        // The letterbox bands keep the content's own sky at the same height, so no seam shows.
+        const backdrop = cx.createLinearGradient(0, top, 0, top + 142 * scale);
+        skyStops.forEach((value, i) => backdrop.addColorStop([0, 0.34, 0.59, 0.83, 1][i], value));
+        cx.fillStyle = backdrop;
+        cx.fillRect(0, 0, size.width, size.height);
+        cx.translate((size.width - 360 * scale) / 2, top);
+        cx.scale(scale, scale);
+        const sky = cx.createLinearGradient(0, 0, 0, 142);
+        skyStops.forEach((value, i) => sky.addColorStop([0, 0.34, 0.59, 0.83, 1][i], value));
         rect(0, 0, 360, 142, sky);
         for (let i = 0; i < 110; i++) rect(rand() * 360, rand() * 68, 1, 1, rand() > 0.45 ? "#b2daff" : "#7298c8");
         const glow = cx.createRadialGradient(177, 39, 0, 177, 39, 25);

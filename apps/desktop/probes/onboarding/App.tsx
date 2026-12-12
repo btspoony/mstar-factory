@@ -33,9 +33,10 @@ function fixtureGate<T>() {
   return { promise, resolve };
 }
 
-function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = false) {
+function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = false, holdAccount = false) {
   let outcome = initialOutcome;
   let hold = holdCheck;
+  let holdAccountCheck = holdAccount;
   let cycleSeq = 0;
   let cycleId = "fixture-1";
   let nodeSnap: NodeControllerSnapshot = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
@@ -122,7 +123,13 @@ function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = fal
     reopenSnapshot: () => accountSnap,
     check: async () => {
       accountSnap = { status: "checking", cycleId, attemptId: 3, completion: null };
-      await fixturePause();
+      if (holdAccountCheck) {
+        holdAccountCheck = false;
+        pending = fixtureGate();
+        await pending.promise;
+      } else {
+        await fixturePause();
+      }
       if (outcome === "expired") {
         accountSnap = { status: "expired", cycleId, attemptId: 3, code: "ACCOUNT_QUERY_FAILED", completion: null };
       } else {
@@ -160,6 +167,15 @@ function createFixture(initialOutcome: FixtureOutcome = "happy", holdCheck = fal
       accountSnap = { status: "idle", cycleId, attemptId: 0, completion: null };
       flow.reset();
     },
+    holdAccount() {
+      outcome = "happy";
+      hold = false;
+      holdAccountCheck = true;
+      nodeSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
+      dshSnap = { status: "idle", cycleId, attemptId: 0, previouslyVerified: false };
+      accountSnap = { status: "idle", cycleId, attemptId: 0, completion: null };
+      flow.reset();
+    },
   };
 }
 
@@ -182,7 +198,7 @@ effect(() => {
 mount(() => (
   <Window
     id="console"
-    defaultSize={{ width: 720, height: 560 }}
+    defaultSize={{ width: 720, height: 620 }}
     activate={false}
     closeOnPress={false}
     ref={(node) => {
@@ -190,11 +206,11 @@ mount(() => (
     }}
     onClosePress={() => consoleWindow?.hide()}
   >
-    <View class="flex-1 gap-2 bg-surface p-4">
-      <View class="flex-1">
+    <View class="flex-1 flex-col bg-[#0c131f]">
+      <View class="h-[560px]">
         <OnboardingView flow={fixture.flow} />
       </View>
-      <View class="flex-row flex-wrap gap-2 border-t border-edge pt-2">
+      <View class="flex-1 flex-row flex-wrap content-start gap-2 border-t border-edge px-3 py-2">
         <Text testID="probe-outcome-happy" onPress={() => fixture.select("happy")} class="text-(length:--text-label) text-ink-dim">
           探针:通过
         </Text>
@@ -215,6 +231,9 @@ mount(() => (
         </Text>
         <Text testID="probe-hold-check" onPress={() => fixture.holdCheck()} class="text-(length:--text-label) text-ink-dim">
           探针:保持检查
+        </Text>
+        <Text testID="probe-hold-account" onPress={() => fixture.holdAccount()} class="text-(length:--text-label) text-ink-dim">
+          探针:保持账号
         </Text>
       </View>
     </View>

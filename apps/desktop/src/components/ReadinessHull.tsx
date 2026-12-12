@@ -157,8 +157,9 @@ export function ReadinessHull(props: ReadinessHullProps) {
   const shellOpen = signal(props.onboarding === undefined);
   return (
     <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
-      <Scroll class="flex-1" contentClass="gap-3 p-5">
-        {props.onboarding ?? <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>}
+      {props.onboarding ? <View class="flex-1">{props.onboarding}</View> : null}
+      <Scroll class={props.onboarding ? "max-h-[190px] shrink-0" : "flex-1"} contentClass="gap-3 p-5">
+        {props.onboarding ? null : <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>}
         <Collapsible
           open={shellOpen()}
           reveal={!reduceMotion()}
