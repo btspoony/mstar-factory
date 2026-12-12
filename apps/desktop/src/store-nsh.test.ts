@@ -1,0 +1,58 @@
+import { expect, test } from "nsh/test";
+import { openStore } from "./store-nsh";
+
+// `nsh test` gives no engine an app data directory (`process.dataDir` is null headless and on
+// `--target macos`), so no test has a granted filesystem root to put a store file in. The
+// binding's contract is therefore proven on SQLite's own in-memory database, which needs no path
+// at all and leaves nothing behind; the app's own file open is the mount effect in App.tsx.
+const MEMORY = ":memory:";
+
+test("the adapter creates, writes and reads one table through the binding", () => {
+  const store = openStore(MEMORY);
+  try {
+    store.exec("CREATE TABLE adapter (id INTEGER PRIMARY KEY, name TEXT)");
+
+    expect(store.prepare("INSERT INTO adapter (name) VALUES (?)").run("first")).toEqual({ changes: 1 });
+    store.prepare("INSERT INTO adapter (name) VALUES (?)").run("second");
+
+    expect(store.prepare("SELECT id, name FROM adapter WHERE name = ?").get("first")).toEqual({
+      id: 1,
+      name: "first",
+    });
+    expect(store.prepare("SELECT id FROM adapter WHERE name = ?").get("absent")).toBeUndefined();
+    expect(store.prepare("SELECT id FROM adapter ORDER BY id").all()).toEqual([{ id: 1 }, { id: 2 }]);
+  } finally {
+    store.close();
+  }
+});
+
+test("a transaction is visible through the adapter's isTransaction", () => {
+  const store = openStore(MEMORY);
+  try {
+    expect(store.isTransaction).toBe(false);
+    store.exec("BEGIN");
+    expect(store.isTransaction).toBe(true);
+    store.exec("ROLLBACK");
+    expect(store.isTransaction).toBe(false);
+  } finally {
+    store.close();
+  }
+});
+
+test("the opening options reach the engine: a read-only store refuses every write", () => {
+  const store = openStore(MEMORY, { readOnly: true, timeoutMs: 250 });
+  try {
+    expect(() => store.exec("CREATE TABLE refused (id INTEGER)")).toThrow("readonly");
+  } finally {
+    store.close();
+  }
+});
+
+test("closing twice changes nothing, and a statement taken before the close is refused", () => {
+  const store = openStore(MEMORY);
+  const prepared = store.prepare("SELECT 1 AS one");
+  expect(prepared.get()).toEqual({ one: 1 });
+  store.close();
+  store.close();
+  expect(() => prepared.all()).toThrow("closed");
+});

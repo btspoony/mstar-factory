@@ -4,6 +4,7 @@ import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
 import { createLoginControl } from "./src/login";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
+import { openHubStore } from "./src/store-nsh";
 import { appUpdater } from "./src/updater";
 
 const TITLE = "Morning Star Factory";
@@ -52,6 +53,9 @@ function Shell() {
     // The app has mounted once the shell renders: settle a pending update
     // attempt (the health file) and read the rollback state for the panel.
     void appUpdater().onAppMount();
+    // The app's one handle on the Hub's store lives as long as the mount.
+    const store = openHubStore();
+    return () => store?.close();
   });
   return null;
 }
