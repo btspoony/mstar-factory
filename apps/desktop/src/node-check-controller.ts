@@ -88,7 +88,10 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
     if (result.status === "verified") previouslyVerified = true;
     const guidance =
       result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
-        ? buildEnvironmentGuidance(result.status, reference)
+        ? buildEnvironmentGuidance(result.status, reference, {
+            nodeFound: result.nodeFound,
+            dshFound: result.dshFound,
+          })
         : null;
     const verifiedNode =
       result.status === "verified" && result.runtimeId !== null && result.observedVersion !== null

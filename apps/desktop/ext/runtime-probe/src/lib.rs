@@ -2035,7 +2035,7 @@ fn locked_versions(
         |_| false,
     )?)?;
     let node = node.trim();
-    if !node_supported(node) {
+    if !node_supported(node, &node_range_alternatives(NODE_RANGE.as_str())?) {
         return Err(Failure::incompatible(
             "NODE_VERSION_MISMATCH",
             "the resolved node is outside the locked range",
@@ -2065,32 +2065,50 @@ fn locked_versions(
     Ok((node.to_string(), dsh.trim().to_string()))
 }
 
-fn node_supported(version: &str) -> bool {
+/// One `^X.Y.Z` or `>=X.Y.Z` alternative of the lock's Node range.
+#[derive(Clone, Copy, Debug)]
+enum NodeAlternative {
+    Caret((u64, u64, u64)),
+    AtLeast((u64, u64, u64)),
+}
+
+/// The lock's range as alternatives. An alternative this build cannot read is a named refusal:
+/// skipping it would refuse a Node the lock accepts, or accept one it refuses, with no trace.
+fn node_range_alternatives(range: &str) -> Result<Vec<NodeAlternative>, Failure> {
+    let unsupported = || {
+        Failure::unverified(
+            "NODE_RANGE_UNSUPPORTED",
+            "the lock's node range is not ^X.Y.Z or >=X.Y.Z alternatives",
+        )
+    };
+    let mut alternatives = Vec::new();
+    for alternative in range.split("||").map(str::trim) {
+        if let Some(rest) = alternative.strip_prefix('^') {
+            alternatives.push(NodeAlternative::Caret(
+                parse_version(rest).ok_or_else(unsupported)?,
+            ));
+        } else if let Some(rest) = alternative.strip_prefix(">=") {
+            alternatives.push(NodeAlternative::AtLeast(
+                parse_version(rest).ok_or_else(unsupported)?,
+            ));
+        } else {
+            return Err(unsupported());
+        }
+    }
+    if alternatives.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(alternatives)
+}
+
+fn node_supported(version: &str, alternatives: &[NodeAlternative]) -> bool {
     let Some(tuple) = parse_version(version.strip_prefix('v').unwrap_or(version)) else {
         return false;
     };
-    // The lock's `^X.Y.Z` and `>=X.Y.Z` alternatives, evaluated without a semver dependency.
-    for alternative in NODE_RANGE.split("||").map(str::trim) {
-        if let Some(rest) = alternative.strip_prefix('^') {
-            let Some(floor) = parse_version(rest) else {
-                continue;
-            };
-            let ceiling = (floor.0 + 1, 0, 0);
-            if tuple >= floor && tuple < ceiling {
-                return true;
-            }
-            continue;
-        }
-        if let Some(rest) = alternative.strip_prefix(">=") {
-            let Some(floor) = parse_version(rest) else {
-                continue;
-            };
-            if tuple >= floor {
-                return true;
-            }
-        }
-    }
-    false
+    alternatives.iter().any(|alternative| match *alternative {
+        NodeAlternative::Caret(floor) => tuple >= floor && tuple < (floor.0 + 1, 0, 0),
+        NodeAlternative::AtLeast(floor) => tuple >= floor,
+    })
 }
 
 fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
@@ -2721,14 +2739,30 @@ exit 1\n"
 
     #[test]
     fn the_node_range_is_the_locked_caret_or_at_least() {
-        assert!(node_supported("v24.23.0"));
-        assert!(node_supported("24.22.3"));
-        assert!(!node_supported("v24.22.2"));
-        assert!(!node_supported("v25.0.0"));
-        assert!(!node_supported("v26.13.0"));
-        assert!(node_supported("v26.13.1"));
-        assert!(node_supported("v27.0.0"));
-        assert!(!node_supported("v23.9.0"));
+        let alternatives = node_range_alternatives(NODE_RANGE.as_str()).unwrap();
+        assert!(node_supported("v24.23.0", &alternatives));
+        assert!(node_supported("24.22.3", &alternatives));
+        assert!(!node_supported("v24.22.2", &alternatives));
+        assert!(!node_supported("v25.0.0", &alternatives));
+        assert!(!node_supported("v26.13.0", &alternatives));
+        assert!(node_supported("v26.13.1", &alternatives));
+        assert!(node_supported("v27.0.0", &alternatives));
+        assert!(!node_supported("v23.9.0", &alternatives));
+        assert!(!node_supported("24.x", &alternatives));
+    }
+
+    #[test]
+    fn an_unreadable_node_range_is_a_named_refusal() {
+        let alternatives = node_range_alternatives("^1.2.3 || >=2.0.0").unwrap();
+        assert!(node_supported("1.2.3", &alternatives));
+        assert!(node_supported("1.9.9", &alternatives));
+        assert!(node_supported("2.0.0", &alternatives));
+        assert!(!node_supported("1.2.2", &alternatives));
+
+        for range in ["~24.22.3", "^24.x", "24.22.3", "", "^24.22.3 || ~26.0.0"] {
+            let failure = node_range_alternatives(range).expect_err(range);
+            assert_eq!(failure.code, "NODE_RANGE_UNSUPPORTED", "{range}");
+        }
     }
 
     #[test]
