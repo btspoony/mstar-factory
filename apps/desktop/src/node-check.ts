@@ -12,8 +12,8 @@ import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from
 /** The compatibility evidence every verdict uses; the release lock owns the range. */
 export const DESKTOP_NODE_RANGE: string = releaseLock.nodeRange;
 
-/** What a proven `node` attempt must carry: the selected runtime's version and the opaque identity
- * the native pass registered. Either one missing proves no runtime. */
+/** What a proven `node` attempt must carry: the selected runtime's own `--version` report and the
+ * opaque identity the native pass registered. Either one missing proves no runtime. */
 export interface ExternalNodePayload {
   readonly nodeVersion: string;
   readonly runtimeId: string;

@@ -100,10 +100,13 @@ const agentPresetRegistry: Rule = {
  */
 const sdkPresetRegistryOff: Rule = {
   name: "agent-preset-registry-off",
-  check: (tree) =>
-    rowsOf(tree)
-      .filter((row) => row.id === AGENT_PRESET_REGISTRY && !row.disabled)
-      .map((row) => ({ row: row.id, message: "the sdk profile ships no preset roster, so the registry stays disabled" })),
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === AGENT_PRESET_REGISTRY);
+    if (row === undefined) {
+      return [{ row: AGENT_PRESET_REGISTRY, message: `agent-preset-registry row ${AGENT_PRESET_REGISTRY} is absent` }];
+    }
+    return row.disabled ? [] : [{ row: row.id, message: "the sdk profile ships no preset roster, so the registry stays disabled" }];
+  },
 };
 
 const credentialRows: Rule = {

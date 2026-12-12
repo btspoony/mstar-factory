@@ -4,27 +4,46 @@ import { expect, open, test } from "nsh/test";
 // and on `nsh test App.test.tsx --target macos`.
 const DESKTOP = { platform: "macos" } as const;
 const NOT_MIGRATED = " 未迁移 / Not migrated";
-const HOST_PENDING = " 待宿主接入 / Host pending:";
-const NODE_RUNTIME_DETAIL =
-  "CLI 运行期已就绪;应用内安装/引导待接入 / CLI runtime ready; in-app install/onboarding pending";
+const EXTERNAL_FIRST = " 外部优先接入 / External-first check:";
+const NODE_EXTERNAL_DETAIL =
+  "优先复用外部 Node 与 DSH；应用只检查，不安装或改动环境 / Reuses external Node and DSH; check only, never installs or mutates";
 
-test("the hull reports a ready host and names every pending runtime slice", async () => {
+
+test("the console opens on the external-first onboarding start scene and keeps host status truthful", async () => {
   const app = await open("./App.tsx", DESKTOP);
   const texts = app.texts();
-  expect(texts).toContain("Host ready");
-  expect(texts).toContain("主机:NSH 已就绪");
-  expect(texts).toContain("宿主接入未完成 (Host integration incomplete)");
-  expect(texts).toContain("node-runtime I-000301" + HOST_PENDING + NODE_RUNTIME_DETAIL);
-  expect(texts).toContain("sign-in I-000301" + NOT_MIGRATED);
-  expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(6);
-  expect(texts.filter((text) => text.includes(HOST_PENDING))).toHaveLength(1);
-  expect(texts.join("\n")).not.toMatch(/hub|connect|online/i);
+  expect(texts).toContain("连接你的 Foreman");
+  expect(texts).toContain("环境");
+  expect(texts).toContain("账号");
+  expect(texts).toContain("完成");
+  expect(texts).toContain("检查已有环境");
+  // The start scene may negate installation; it must never offer, claim or simulate one.
+  const installClaims = texts
+    .join("\n")
+    .replaceAll("不会安装", "")
+    .replaceAll("不安装", "")
+    .replaceAll("无需安装", "")
+    .replaceAll("未安装", "");
+  expect(installClaims).not.toContain("安装");
+  expect(texts).not.toContain("登录");
+  expect(texts.join("\n")).not.toContain("in-app install/onboarding pending");
+
+  await app.press("id:shell-details");
+  await app.waitUntil(() => app.texts().includes("Host ready"), { timeout: 15000 });
+  const expanded = app.texts();
+  expect(expanded).toContain("主机:NSH 已就绪");
+  expect(expanded).toContain("宿主接入未完成 (Host integration incomplete)");
+  expect(expanded).toContain("node-runtime iter-10" + EXTERNAL_FIRST + NODE_EXTERNAL_DETAIL);
+  expect(expanded.some((text) => text.startsWith("sign-in iter-10" + EXTERNAL_FIRST))).toBe(true);
+  expect(expanded.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(5);
+  expect(expanded.join("\n")).not.toContain("I-000301");
 });
 
 const ACTIONS = ["检查更新", "重试完成更新", "重试撤回", "下载更新", "立即重启安装"] as const;
 
 test("the update panel offers exactly one action and accepts its press", async () => {
   const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
   // The hull scrolls on the native viewport: bring the update panel into
   // view, as a user would, before asserting and pressing it.
   await app.scroll("id:updates", 800);
@@ -107,6 +126,7 @@ test("an install failure shows the withdrawal refusal beside it, with its retry"
 
 test("the shortcut shows what the system answered, never a bare claim", async () => {
   const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
   await app.waitUntil(
     () => app.texts().some((text) => text.startsWith("快捷键:") && text !== "快捷键:正在向系统注册"),
     { timeout: 15000 },
@@ -117,6 +137,7 @@ test("the shortcut shows what the system answered, never a bare claim", async ()
 
 test("the login state is read from the system", async () => {
   const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
   await app.waitUntil(
     () => app.texts().some((text) => text.startsWith("开机启动:") && text !== "开机启动:读取中"),
     { timeout: 15000 },
@@ -140,6 +161,83 @@ test("closing the console hides it without ending the app", async () => {
   await app.wait(200);
   expect(app.window("console").state()).toMatchObject({ visible: false });
   expect(app.windowIds()).toEqual(["console", "pet"]);
+});
+
+test("the deterministic onboarding probe walks the r3 journey with one primary action per state", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  const primaryLabels = [
+    "检查已有环境",
+    "重新检查",
+    "查看终端指引",
+    "检查账号",
+    "重新检查账号",
+    "完成设置",
+  ] as const;
+  const countPrimary = () => app.texts().filter((text) => (primaryLabels as readonly string[]).includes(text));
+  const countStop = () => app.texts().filter((text) => text === "停止检查");
+
+  await app.waitUntil(() => app.texts().includes("连接你的 Foreman"), { timeout: 15000 });
+  expect(countPrimary()).toHaveLength(1);
+
+  await app.press("id:probe-hold-check");
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("正在检查环境"), { timeout: 15000 });
+  expect(countPrimary()).toHaveLength(0);
+  expect(countStop()).toHaveLength(1);
+  await app.press("id:onboarding-stop");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
+  expect(countPrimary()).toHaveLength(1);
+  expect(countStop()).toHaveLength(0);
+
+  await app.press("id:probe-outcome-missing");
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("需要配置运行环境"), { timeout: 15000 });
+  expect(countPrimary()).toHaveLength(1);
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("在终端中准备环境"), { timeout: 15000 });
+  expect(app.texts().some((text) => text.includes("command -v node; command -v dsh"))).toBe(true);
+
+  await app.press("id:probe-outcome-incompatible");
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("当前环境不匹配"), { timeout: 15000 });
+  expect(countPrimary()).toHaveLength(1);
+
+  await app.press("id:probe-outcome-happy");
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
+  expect(app.texts().some((text) => text.includes("对话和工单尚未开放"))).toBe(false);
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("本次检查通过"), { timeout: 15000 });
+  expect(countPrimary()).toHaveLength(1);
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("已完成设置"), { timeout: 15000 });
+  expect(app.texts().some((text) => text.includes("对话和工单尚未开放"))).toBe(true);
+  expect(app.texts().join("\n")).not.toMatch(/预览|重播|preview|replay/i);
+});
+
+test("the real App starts a bounded environment check and restores it after hide/reopen", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().includes("检查已有环境"), { timeout: 15000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(
+    () =>
+      app.texts().includes("正在检查环境") ||
+      app.texts().includes("暂时无法验证") ||
+      app.texts().includes("当前环境未验证") ||
+      app.texts().includes("需要配置运行环境") ||
+      app.texts().includes("确认 DeepSeek 账号"),
+    { timeout: 15000 },
+  );
+  if (app.texts().includes("正在检查环境")) {
+    await app.window("console").pressClose();
+    expect(app.window("console").state()).toMatchObject({ visible: false });
+    await app.reopen();
+    expect(app.window("console").state()).toMatchObject({ visible: true });
+    expect(app.texts()).toContain("正在检查环境");
+    expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
+    await app.press("id:onboarding-stop");
+    await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
+  }
 });
 
 test("without the application capability the shortcut, login and quit are refused", async () => {

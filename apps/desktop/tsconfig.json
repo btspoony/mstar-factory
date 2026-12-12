@@ -15,6 +15,8 @@
     "src/store-nsh.ts",
     "src/store-nsh.test.ts",
     "src/design-contract.ts",
+    "src/onboarding-flow.ts",
+    "src/onboarding-flow.test.ts",
     "src/host-proof.ts",
     "src/host-proof.test.ts",
     "src/node-check.ts",
@@ -26,13 +28,22 @@
     "src/dsh-brain.ts",
     "src/host-proof-adapter.ts",
     "src/host-proof-adapter.test.ts",
+    "src/dsh-check.ts",
+    "src/dsh-check.test.ts",
+    "src/dsh-check-controller.ts",
+    "src/dsh-check-controller.test.ts",
     "src/components/ReadinessHull.tsx",
+    "src/components/FactoryScene.tsx",
+    "src/components/OnboardingView.tsx",
     "src/components/PetDock.tsx",
     "src/components/PetDock.test.tsx",
     "probes/**/*.tsx",
     "src/host-proof.probe.test.ts",
-    "probes/host-proof/connect.ts",
-    "probes/host-proof/evaluate.ts"
+    "probes/host-proof/evaluate.ts",
+    "src/account-check.ts",
+    "src/account-check.test.ts",
+    "src/account-check-controller.ts",
+    "src/account-check-controller.test.ts"
   ],
   "compilerOptions": {
     "resolveJsonModule": true

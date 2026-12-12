@@ -8,12 +8,13 @@ import { createDshBrainAdapter } from "../../src/dsh-brain";
 import {
   createHostProofTransport,
   nativeRuntimeProbeBridge,
-  probeAttemptOf,
   type RuntimeProbeBridge,
 } from "../../src/host-proof-adapter";
 import {
   createHostProofRunner,
+  nativeAttemptToken,
   redactHostText,
+  type HostProofCheck,
   type HostProofEnvelope,
   type HostProofSettlement,
 } from "../../src/host-proof";
@@ -124,19 +125,34 @@ async function published(
 }
 
 /** The envelope plus the native answer bound to its attempt; a null envelope is a skipped case. */
-function envelopeCase(id: ProbeCaseId, envelope: HostProofEnvelope<ProbePayload> | null, absent: string): ProbeCase {
+function envelopeCase(
+  id: ProbeCaseId,
+  check: HostProofCheck,
+  envelope: HostProofEnvelope<ProbePayload> | null,
+  absent: string,
+): ProbeCase {
   if (envelope === null) return { id, outcome: "skipped", code: "STALE_ATTEMPT", detail: absent };
-  const attempt = probeAttemptOf(envelope);
+  const attempt = nativeAttemptToken(check, envelope.attemptId, envelope.cycleId);
   const report = attempt === null ? null : (reports.get(attempt) ?? null);
   const payload = envelope.payload ?? {};
   const account = payload.account;
+  const nativeCode = report !== null && typeof report["code"] === "string" ? report["code"] : null;
+  const nodeVersion = report !== null && typeof report["nodeVersion"] === "string" ? report["nodeVersion"] : null;
+  const nodeVersionCode =
+    report !== null && typeof report["nodeVersionCode"] === "string" ? report["nodeVersionCode"] : null;
   return {
     id,
     outcome: envelope.outcome,
-    code: (report !== null && typeof report["code"] === "string" ? report["code"] : null) ?? envelope.code,
-    detail: redactHostText(`${envelope.outcome}${envelope.code === null ? "" : ` ${envelope.code}`}: ${envelope.summary}`).slice(0, 240),
+    code: nativeCode ?? envelope.code,
+    detail: redactHostText(
+      `${envelope.outcome}${envelope.code === null ? "" : ` ${envelope.code}`}: ${envelope.summary}` +
+        `${nativeCode === null ? "" : ` native=${nativeCode}`}` +
+        `${nodeVersionCode === null ? "" : ` node=${nodeVersionCode}`}`,
+    ).slice(0, 240),
     runtimeId: typeof payload.runtimeId === "string" ? payload.runtimeId : null,
     version: typeof payload.version === "string" ? payload.version : null,
+    nodeVersion,
+    nodeVersionCode,
     account: account === "verified" || account === "unauthenticated" ? account : null,
     target: typeof payload.target === "string" ? payload.target : null,
     processes: report !== null && typeof report["processes"] === "number" ? report["processes"] : null,
@@ -180,17 +196,13 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
     });
   }
 
-  // Stop is proven before the discovery it would otherwise invalidate: the pause lets
-  // the native check own its child, so the cancel reaches a live process group.
+  // Stop is proven before the discovery it would otherwise invalidate. `run` installs the
+  // attempt before its first await, so stop immediately; retry once only for a null attempt.
   const stopPending = runner.run({ check: "node" });
-  // The nsh runtime has no Promise.withResolvers; a one-shot timer is the available pause.
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, 100);
-  });
-  const stopped = runner.stop();
+  const stopped = runner.stop() ?? runner.stop();
   await stopPending;
   await cancelInFlight;
-  const stopAttempt = stopped === null ? null : probeAttemptOf(stopped);
+  const stopAttempt = stopped === null ? null : nativeAttemptToken("node", stopped.attemptId, stopped.cycleId);
   const cancelled = stopAttempt === null ? null : (cancels.get(stopAttempt) ?? null);
   cases.push({
     id: "stop",
@@ -200,12 +212,12 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
   });
 
   const node = await published(runner.run({ check: "node" }));
-  cases.push(envelopeCase("node", node, "the environment attempt was superseded before it published"));
+  cases.push(envelopeCase("node", "node", node, "the environment attempt was superseded before it published"));
   const runtimeId = typeof node?.payload?.runtimeId === "string" ? node.payload.runtimeId : null;
 
   // A runtime identity this process never discovered must never verify.
   const stale = await published(runner.run({ check: "dsh", runtimeId: "0".repeat(32) }));
-  cases.push(envelopeCase("stale-runtime", stale, "the fabricated-runtime attempt was superseded"));
+  cases.push(envelopeCase("stale-runtime", "dsh", stale, "the fabricated-runtime attempt was superseded"));
 
   if (runtimeId === null) {
     const absent = "no runtime identity was issued, so this stage could not be asked";
@@ -215,19 +227,30 @@ async function collect(dataDir: string): Promise<ProbeCase[]> {
     return cases;
   }
 
-  cases.push(envelopeCase("dsh", await published(runner.run({ check: "dsh", runtimeId })), "the composition attempt was superseded"));
-  cases.push(envelopeCase("account", await published(runner.run({ check: "account", runtimeId })), "the account attempt was superseded"));
+  cases.push(envelopeCase("dsh", "dsh", await published(runner.run({ check: "dsh", runtimeId })), "the composition attempt was superseded"));
+  cases.push(envelopeCase("account", "account", await published(runner.run({ check: "account", runtimeId })), "the account attempt was superseded"));
 
   // A home-level `$DSH_HOME` layer is applied after the profile layer; a stray row must be refused.
   const stray = `${dataDir}/${STRAY_HOME_LAYER}`;
   let override = "the home-level patch could not be written under ${dataDir}";
+  let previous: Uint8Array | null = null;
+  let wrote = false;
   try {
+    try {
+      previous = await readFile(stray);
+    } catch (error) {
+      if ((error as { code?: unknown }).code !== "ENOENT") throw error;
+    }
     await writeFile(stray, "- insert:\n    - id: probe-stray\n      name: '@deepseek-ai/dsh-host-webserver'\n");
+    wrote = true;
     const answer = await published(runner.run({ check: "dsh", runtimeId }));
-    cases.push(envelopeCase("home-override", answer, "the home-override attempt was superseded"));
+    cases.push(envelopeCase("home-override", "dsh", answer, "the home-override attempt was superseded"));
     override = "";
   } finally {
-    if (override === "") await unlink(stray).catch(() => {});
+    if (wrote) {
+      if (previous === null) await unlink(stray).catch(() => {});
+      else await writeFile(stray, previous).catch(() => {});
+    }
   }
   if (override !== "") cases.push({ id: "home-override", outcome: "skipped", code: null, detail: override });
   return cases;
