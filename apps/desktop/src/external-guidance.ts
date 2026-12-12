@@ -85,7 +85,7 @@ export function buildEnvironmentGuidance(
         },
         {
           title: "确认 DSH 仍然可用",
-          detail: `DSH ${lock.dsh} 会随当前 Node 一起使用。`,
+          detail: `DSH ${lock.dsh} 的 Node 兼容范围与此相同,切换到一个兼容版本后再确认。`,
           command: "dsh --version",
         },
         RECHECK,

@@ -1515,6 +1515,15 @@ static PINNED_DSH: LazyLock<String> = LazyLock::new(|| {
         .and_then(|lock| lock.get("dsh").and_then(Value::as_str).map(str::to_owned))
         .expect("release-lock.json must name the dsh version")
 });
+
+/// The supported Node range, from the same lock and the same `^X.Y.Z` / `>=X.Y.Z` alternatives
+/// `release-lock.ts` evaluates. A re-pin edits the lock only.
+static NODE_RANGE: LazyLock<String> = LazyLock::new(|| {
+    serde_json::from_str::<Value>(RELEASE_LOCK)
+        .ok()
+        .and_then(|lock| lock.get("nodeRange").and_then(Value::as_str).map(str::to_owned))
+        .expect("release-lock.json must name the supported node range")
+});
 /// The query-only profile external setup installs under the dedicated DSH home.
 const PROFILE: &str = "factory-brain";
 const PLUGIN_NAME: &str = "@mstar-factory/dsh-brain-check";
@@ -2057,24 +2066,42 @@ fn locked_versions(
 }
 
 fn node_supported(version: &str) -> bool {
-    let tuple = version
-        .strip_prefix('v')
-        .unwrap_or(version)
-        .split('.')
-        .map(|part| part.parse::<u64>())
-        .collect::<Result<Vec<_>, _>>();
-    let Ok(tuple) = tuple else {
+    let Some(tuple) = parse_version(version.strip_prefix('v').unwrap_or(version)) else {
         return false;
     };
-    let [major, minor, patch] = tuple.as_slice() else {
-        return false;
-    };
-    // The Hub pin's range `^24.22.3 || >=26.13.1`, evaluated without a semver dependency.
-    match *major {
-        24 => (*minor, *patch) >= (22, 3),
-        26 => (*minor, *patch) >= (13, 1),
-        major => major > 26,
+    // The lock's `^X.Y.Z` and `>=X.Y.Z` alternatives, evaluated without a semver dependency.
+    for alternative in NODE_RANGE.split("||").map(str::trim) {
+        if let Some(rest) = alternative.strip_prefix('^') {
+            let Some(floor) = parse_version(rest) else {
+                continue;
+            };
+            let ceiling = (floor.0 + 1, 0, 0);
+            if tuple >= floor && tuple < ceiling {
+                return true;
+            }
+            continue;
+        }
+        if let Some(rest) = alternative.strip_prefix(">=") {
+            let Some(floor) = parse_version(rest) else {
+                continue;
+            };
+            if tuple >= floor {
+                return true;
+            }
+        }
     }
+    false
+}
+
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
 
