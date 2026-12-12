@@ -81,7 +81,8 @@ test("refuses a check without a verified same-cycle DSH target and calls no tran
     verifiedTarget: { ...target, profileId: "" },
   });
   expect(emptyTarget.status).toBe("unverified");
-  expect(emptyTarget.code).toBe("PROFILE_MISMATCH");
+  expect(emptyTarget.code).toBe("STALE_ATTEMPT");
+  expect(emptyTarget.summary).toContain("current-cycle DSH target");
   expect(fake.calls.length).toBe(0);
   expect(controller.state().attemptId).toBe(0);
 });

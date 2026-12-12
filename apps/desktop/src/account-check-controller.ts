@@ -109,7 +109,15 @@ export function createExternalAccountController(deps: AccountControllerDeps): Ac
     async check(dshPass) {
       if (active !== null) return snapshot;
       const target = verifiedTargetOf(dshPass);
-      if (target === null) return publish("unverified", snapshot.attemptId, "PROFILE_MISMATCH", null);
+      if (target === null) {
+        return publish(
+          "unverified",
+          snapshot.attemptId,
+          "STALE_ATTEMPT",
+          null,
+          "the account check needs a current-cycle DSH target; check the environment and DSH again",
+        );
+      }
       if (dshPass.cycleId !== deps.cycleId) {
         // A pass from another cycle cannot complete this one; its old completion is not evidence.
         return publish("unverified", snapshot.attemptId, "STALE_ATTEMPT", null);
