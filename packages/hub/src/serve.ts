@@ -11,7 +11,6 @@ import {
   openFactoryNotepad,
   OPERATOR_ID_PATTERN,
   openLeaseDb,
-  openStore,
   readFactories,
   reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
@@ -23,6 +22,7 @@ import {
   type Result,
   type SettlementMode,
 } from "@mstar-factory/node";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import { createBus, type Bus } from "./bus.ts";
 import { acquireControlLease, publishControlFiles, removeOwnedMetadata, type ControlLease } from "./control-lease.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";

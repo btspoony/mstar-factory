@@ -22,12 +22,12 @@ import {
   FACTORY_ID_ENV,
   failedEscalation,
   openFactoryNotepad,
-  openStore,
   readFactoryRuntimeContextFromEnv,
   refusedEscalation,
   type EscalationResult,
   type FactoryNotepadOwner,
 } from "@mstar-factory/node";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import {
   FACTORY_READY_DIR_ENV,
   MCP_SERVER_NAME,
