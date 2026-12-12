@@ -118,6 +118,9 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
       cycleId: cycle.cycleId,
       runtimeId: cycle.runtimeId,
     });
+    // History means an *earlier* pass: the current pass is folded in only after its own
+    // snapshot reads the flag, so the first verified answer is not its own history.
+    const previouslyVerified = everVerified;
     if (result.status === "verified") everVerified = true;
     const guidance =
       result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
@@ -130,16 +133,17 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
       ...(result.verifiedTarget === undefined ? {} : { verifiedTarget: result.verifiedTarget }),
       code: result.code,
       summary: result.summary,
-      previouslyVerified: everVerified,
+      previouslyVerified,
       guidance,
     };
   };
 
-  const refuse = (summary: string): DshControllerSnapshot => {
+  // A refusal answers the request it refused, never the identity of an earlier pass.
+  const refuse = (cycleId: string | null, summary: string): DshControllerSnapshot => {
     snapshot = {
       status: "unverified",
-      cycleId: snapshot.cycleId,
-      attemptId: snapshot.attemptId,
+      cycleId,
+      attemptId: null,
       code: "NODE_PREREQUISITE_MISSING",
       summary,
       previouslyVerified: everVerified,
@@ -153,13 +157,13 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
     reopenSnapshot: () => snapshot,
     async check(nodePass) {
       if (!usablePass(nodePass)) {
-        return refuse("the environment check has not verified a node in this cycle");
+        return refuse(null, "the environment check has not verified a node in this cycle");
       }
       if (retired.has(nodePass.cycleId)) {
-        return refuse("that node pass belongs to a superseded verification cycle");
+        return refuse(nodePass.cycleId, "that node pass belongs to a superseded verification cycle");
       }
       if (bound !== null && bound.cycleId === nodePass.cycleId && bound.runtimeId !== nodePass.runtimeId) {
-        return refuse("the node target changed within one cycle; check the environment again");
+        return refuse(nodePass.cycleId, "the node target changed within one cycle; check the environment again");
       }
       if (bound !== null && bound.cycleId !== nodePass.cycleId) {
         // The environment was rechecked: the earlier cycle's target and its in-flight
@@ -207,6 +211,9 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
       const pending: Promise<DshControllerSnapshot> = cycle.runner
         .run({ check: "dsh", runtimeId: cycle.runtimeId })
         .then((settlement) => {
+          // The attempt is settled: it is no longer waiting, so a later stop has nothing to
+          // cancel and must leave the published verdict alone.
+          if (active === pending) active = null;
           // A superseded attempt, or one a stop or a new cycle already replaced, decides nothing.
           if (!settlement.published || own !== generation) return snapshot;
           snapshot = apply(settlement.envelope, cycle);
