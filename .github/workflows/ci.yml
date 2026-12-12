@@ -40,7 +40,9 @@ jobs:
           nsh test src/dsh-check-controller.test.ts
           nsh test src/account-check.test.ts
           nsh test src/account-check-controller.test.ts
+          nsh test src/host-proof.test.ts
           nsh test src/host-proof-adapter.test.ts
+          nsh test src/host-proof.probe.test.ts
           nsh test src/onboarding-flow.test.ts
       - run: pnpm typecheck
       # The desktop package is skipped here: its headless files ran above, and `nsh test` also

@@ -1665,10 +1665,20 @@ fn run_inspection(
         Some("verified") => "verified",
         Some("unauthenticated") => "unauthenticated",
         _ => {
-            return Err(Failure::unverified(
-                "ACCOUNT_QUERY_FAILED",
-                "the official plugin reported no current account evidence",
-            ));
+            let malformed_correlation =
+                report["code"].as_str() == Some("ACCOUNT_ROUTE_MALFORMED");
+            let (code, reason) = if malformed_correlation {
+                (
+                    "ACCOUNT_ROUTE_MALFORMED",
+                    "the official plugin refused the correlation environment",
+                )
+            } else {
+                (
+                    "ACCOUNT_QUERY_FAILED",
+                    "the official plugin reported no current account evidence",
+                )
+            };
+            return Err(Failure::unverified(code, reason));
         }
     };
     Ok(json!({
@@ -2342,13 +2352,20 @@ fn brain_report(output: &[u8], attempt: &str, runtime_id: &str) -> Result<Value,
         || report["plugin"].as_str() != Some(PLUGIN_NAME)
         || report["pluginVersion"].as_str() != Some(PLUGIN_VERSION)
         || report["processes"].as_u64() != Some(1)
-        || report["getProfileCalls"].as_u64() != Some(1)
         || report["prefetched"].as_bool() != Some(false)
     {
         return Err(malformed());
     }
     let status = report["status"].as_str().ok_or_else(malformed)?;
     if !matches!(status, "verified" | "unauthenticated" | "unverified") {
+        return Err(malformed());
+    }
+    // The plugin's one explicit correlation refusal made no profile call; every other report
+    // must be exactly one fresh call.
+    let malformed_correlation = status == "unverified"
+        && report["code"].as_str() == Some("ACCOUNT_ROUTE_MALFORMED");
+    let expected_calls = if malformed_correlation { 0 } else { 1 };
+    if report["getProfileCalls"].as_u64() != Some(expected_calls) {
         return Err(malformed());
     }
     Ok(report)
@@ -2978,6 +2995,32 @@ exit 1\n"
 
         assert_eq!(status(&value), "unverified");
         assert_eq!(code(&value), "RUNTIME_STALE");
+    }
+
+    #[test]
+    fn the_malformed_correlation_refusal_is_the_only_zero_call_report() {
+        let attempt = "a1-cycle-1";
+        let runtime = "0123456789abcdef0123456789abcdef";
+        let report = |calls: u64, code: &str| {
+            let value = serde_json::json!({
+                "attempt": attempt,
+                "runtimeId": runtime,
+                "profile": PROFILE,
+                "plugin": PLUGIN_NAME,
+                "pluginVersion": PLUGIN_VERSION,
+                "processes": 1,
+                "getProfileCalls": calls,
+                "prefetched": false,
+                "status": "unverified",
+                "code": code,
+            });
+            format!("{BRAIN_MARKER} {value}\n").into_bytes()
+        };
+
+        assert!(brain_report(&report(0, "ACCOUNT_ROUTE_MALFORMED"), attempt, runtime).is_ok());
+        assert!(brain_report(&report(1, "ACCOUNT_ROUTE_MALFORMED"), attempt, runtime).is_err());
+        assert!(brain_report(&report(0, "ACCOUNT_QUERY_FAILED"), attempt, runtime).is_err());
+        assert!(brain_report(&report(1, "ACCOUNT_QUERY_FAILED"), attempt, runtime).is_ok());
     }
 
     #[test]
