@@ -3,6 +3,8 @@ packages:
   - apps/*
 allowBuilds:
   esbuild: true
+# The RC packages are newer than this host's pnpm minimumReleaseAge cutoff. Each exclusion is
+# one exact lock version, so a stray newer resolution is still refused.
 minimumReleaseAgeExclude:
   - '@deepseek-ai/cordis@4.2.0'
   - '@deepseek-ai/cosmokit@1.10.0'

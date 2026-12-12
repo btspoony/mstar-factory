@@ -6,7 +6,7 @@
  *
  *   node src/dsh/write-wire-evidence.mjs <phase0 evidence dir>
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
@@ -16,6 +16,11 @@ if (evidenceDir === undefined) {
   process.exit(2);
 }
 const shape = JSON.parse(readFileSync(join(evidenceDir, "sdk-wire-shape.json"), "utf8"));
+const { dsh } = JSON.parse(readFileSync(new URL("../release-lock.json", import.meta.url), "utf8"));
+if (shape.pin !== dsh) {
+  console.error(`write-wire-evidence: the run proved ${shape.pin}, the lock ships ${dsh}; not writing`);
+  process.exit(1);
+}
 const requests = {};
 const transcript = readFileSync(join(evidenceDir, "smoke-requests.jsonl"), "utf8").trim();
 for (const line of transcript.length === 0 ? [] : transcript.split("\n")) {
@@ -24,6 +29,14 @@ for (const line of transcript.length === 0 ? [] : transcript.split("\n")) {
   const list = (requests[episode] ??= []);
   list.push({ model: request.model, tools: request.tools ?? [], stream: request.stream });
 }
-const target = fileURLToPath(new URL(`./wire-evidence/sdk-${shape.pin}.json`, import.meta.url));
+const directory = fileURLToPath(new URL("./wire-evidence/", import.meta.url));
+const target = join(directory, `sdk-${shape.pin}.json`);
 writeFileSync(target, `${JSON.stringify({ ...shape, requests }, null, 2)}\n`);
+// The tracked SDK evidence answers one pin: an earlier file beside it is stale, never a second pin.
+for (const name of readdirSync(directory)) {
+  if (/^sdk-.*\.json$/.test(name) && join(directory, name) !== target) {
+    rmSync(join(directory, name));
+    console.log(`write-wire-evidence: removed stale ${name}`);
+  }
+}
 console.log(`write-wire-evidence: ${target}`);
