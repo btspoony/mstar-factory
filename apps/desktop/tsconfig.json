@@ -15,9 +15,17 @@
     "src/store-nsh.ts",
     "src/store-nsh.test.ts",
     "src/design-contract.ts",
+    "src/host-proof.ts",
+    "src/host-proof.test.ts",
     "src/components/ReadinessHull.tsx",
     "src/components/PetDock.tsx",
     "src/components/PetDock.test.tsx",
-    "probes/**/*.tsx"
-  ]
+    "probes/**/*.tsx",
+    "src/host-proof.probe.test.ts",
+    "probes/host-proof/connect.ts",
+    "probes/host-proof/evaluate.ts"
+  ],
+  "compilerOptions": {
+    "resolveJsonModule": true
+  }
 }
