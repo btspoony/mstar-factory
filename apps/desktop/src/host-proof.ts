@@ -12,7 +12,6 @@ export type HostProofOutcome = "verified" | "missing" | "incompatible" | "unveri
 /** Why an outcome was reported; only `verified` carries no code. */
 export type HostProofReasonCode =
   | "HOST_PATH_UNAVAILABLE"
-  | "COLD_LAUNCH_UNREACHABLE"
   | "TIMEOUT"
   | "MALFORMED_RESPONSE"
   | "STALE_ATTEMPT"
@@ -113,7 +112,6 @@ const OUTCOME_CODES: Record<"missing" | "incompatible", readonly HostProofReason
 
 const REASON_CODES: readonly string[] = [
   "HOST_PATH_UNAVAILABLE",
-  "COLD_LAUNCH_UNREACHABLE",
   "TIMEOUT",
   "MALFORMED_RESPONSE",
   "STALE_ATTEMPT",
@@ -222,7 +220,7 @@ const defaultSchedule: NonNullable<HostProofOptions["schedule"]> = (fire, ms) =>
 };
 
 /** One single-flight runner: attempts are numbered monotonically, only the
- * newest may publish, and every summary leaves redacted. */
+ * newest may publish, and every summary and payload string leaves redacted. */
 export function createHostProofRunner<T = unknown>(
   transport: HostProofTransport,
   options: HostProofOptions = {},

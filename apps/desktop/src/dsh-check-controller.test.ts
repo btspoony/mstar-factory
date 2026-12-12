@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { createExternalDshController, type VerifiedNodePrerequisite } from "./dsh-check-controller";
+import { createExternalDshController, verifiedDshPass, type VerifiedNodePrerequisite } from "./dsh-check-controller";
 import type { HostProofTransport, HostProofTransportRequest } from "./host-proof";
 import releaseLock from "../../../packages/hub/src/release-lock.json";
 
@@ -203,6 +203,78 @@ test("a settled refusal is final too: a later stop does not rewrite it", async (
   controller.stop();
   expect(controller.state()).toBe(settled);
   expect(controller.state().status).toBe("incompatible");
+});
+
+test("a refusal supersedes the attempt it had in flight and its late answer cannot win", async () => {
+  const { transport, requests, release } = heldTransport();
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  const inFlight = controller.check(NODE_PASS);
+  await flush();
+  expect(requests.length).toBe(1);
+
+  const refused = await controller.check(null);
+  expect(refused.status).toBe("unverified");
+  expect(refused.code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(verifiedDshPass(controller.state())).toBeNull();
+
+  release(0, verify(requests[0]));
+  expect((await inFlight).status).toBe("unverified");
+  expect(controller.state().code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(controller.state().verifiedTarget).toBeUndefined();
+  expect(verifiedDshPass(controller.state())).toBeNull();
+
+  controller.stop();
+  expect(controller.state().status).toBe("unverified");
+  expect(controller.state().code).toBe("NODE_PREREQUISITE_MISSING");
+});
+
+test("a changed runtime refuses and voids the attempt it had in flight", async () => {
+  const { transport, requests, release } = heldTransport();
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  const inFlight = controller.check(NODE_PASS);
+  await flush();
+
+  const other = { ...NODE_PASS, runtimeId: "fedcba9876543210fedcba9876543210" };
+  const refused = await controller.check(other);
+  expect(refused.code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(refused.cycleId).toBe("cycle-1");
+  expect(refused.attemptId).toBeNull();
+
+  release(0, verify(requests[0]));
+  expect((await inFlight).status).toBe("unverified");
+  expect(controller.state().code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(verifiedDshPass(controller.state())).toBeNull();
+
+  controller.stop();
+  expect(controller.state().code).toBe("NODE_PREREQUISITE_MISSING");
+});
+
+test("a stale cycle refusal stops the live attempt and the live cycle can still probe again", async () => {
+  const { transport, requests, release } = heldTransport();
+  const controller = createExternalDshController({ transport, reference: REFERENCE });
+  const first = controller.check(NODE_PASS);
+  await flush();
+  release(0, verify(requests[0]));
+  expect((await first).status).toBe("verified");
+
+  const nextCycle: VerifiedNodePrerequisite = { ...NODE_PASS, cycleId: "cycle-2", attemptId: 4 };
+  const second = controller.check(nextCycle);
+  await flush();
+  expect(requests.length).toBe(2);
+
+  const stale = await controller.check(NODE_PASS);
+  expect(stale.code).toBe("NODE_PREREQUISITE_MISSING");
+  expect(stale.cycleId).toBe("cycle-1");
+
+  release(1, verify(requests[1]));
+  expect((await second).status).toBe("unverified");
+  expect(verifiedDshPass(controller.state())).toBeNull();
+
+  const retried = controller.check(nextCycle);
+  await flush();
+  expect(requests.length).toBe(3);
+  release(2, verify(requests[2]));
+  expect((await retried).status).toBe("verified");
 });
 
 test("a second pass in the same cycle reports the earlier one as history", async () => {

@@ -138,8 +138,18 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
     };
   };
 
-  // A refusal answers the request it refused, never the identity of an earlier pass.
-  const refuse = (cycleId: string | null, summary: string): DshControllerSnapshot => {
+  // A refusal answers the request it refused, never the identity of an earlier pass, and it
+  // supersedes whatever was still waiting: a late answer to a request the controller no longer
+  // stands behind must not overwrite the refusal.
+  const refuse = (cycleId: string | null, retiredCycle: boolean, summary: string): DshControllerSnapshot => {
+    generation += 1;
+    active = null;
+    if (bound !== null) {
+      bound.runner.stop();
+      // A retired cycle's own binding is dead; a newer cycle's binding stays, so its proven
+      // runtime identity still guards against a target change within one cycle.
+      if (retiredCycle && bound.cycleId === cycleId) bound = null;
+    }
     snapshot = {
       status: "unverified",
       cycleId,
@@ -157,13 +167,13 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
     reopenSnapshot: () => snapshot,
     async check(nodePass) {
       if (!usablePass(nodePass)) {
-        return refuse(null, "the environment check has not verified a node in this cycle");
+        return refuse(null, false, "the environment check has not verified a node in this cycle");
       }
       if (retired.has(nodePass.cycleId)) {
-        return refuse(nodePass.cycleId, "that node pass belongs to a superseded verification cycle");
+        return refuse(nodePass.cycleId, true, "that node pass belongs to a superseded verification cycle");
       }
       if (bound !== null && bound.cycleId === nodePass.cycleId && bound.runtimeId !== nodePass.runtimeId) {
-        return refuse(nodePass.cycleId, "the node target changed within one cycle; check the environment again");
+        return refuse(nodePass.cycleId, false, "the node target changed within one cycle; check the environment again");
       }
       if (bound !== null && bound.cycleId !== nodePass.cycleId) {
         // The environment was rechecked: the earlier cycle's target and its in-flight
