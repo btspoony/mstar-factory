@@ -12,7 +12,7 @@ Run `git lfs install` once, then clone normally. This repository keeps the two t
 
 Show the factory before asking for technical decisions. Give one clear next action. Keep environment details behind a disclosure. Tell the user what the next action opens, what it changes and when to return. Never imply that account authorization enables conversations or dispatch.
 
-The [external setup decision](../../.agents/adr/implemented/architecture/2026-12-12-external-first-foreman-onboarding.md) governs r3. The user opens Terminal or DSH independently. The app shows instructions on request, then checks the result. The [r2 study](r2/index.html) is a historical visual study kept as text only: the installer and browser-login scenes remain as context for the artwork and are not a reference for behavior.
+The [external setup decision](../../.agents/adr/proposed/architecture/2026-12-12-external-first-foreman-onboarding.md) governs r3. The user opens Terminal or DSH independently. The app shows instructions on request, then checks the result. The [r2 study](r2/index.html) is a historical visual study kept as text only: the installer and browser-login scenes remain as context for the artwork and are not a reference for behavior.
 
 ## Composition
 
