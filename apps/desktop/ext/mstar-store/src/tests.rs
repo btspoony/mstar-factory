@@ -383,6 +383,42 @@ fn read_only_open_reads_and_refuses_a_write() {
 }
 
 #[test]
+fn ordinary_open_treats_uri_significant_paths_literally() {
+    let temp = Temp::new();
+    let path = temp.file("state?mode=ro#frag%2e.sqlite");
+    {
+        let store = open_rw(&path);
+        store
+            .exec_sql(
+                "CREATE TABLE rows (id INTEGER PRIMARY KEY);
+                 INSERT INTO rows (id) VALUES (7)",
+            )
+            .unwrap();
+    }
+
+    // The whole name is the file: no URI query, fragment or escape was cut off it.
+    assert!(path.exists(), "the literal path holds the database");
+    assert!(
+        !temp.file("state").exists(),
+        "a URI-parsed prefix must not become the file"
+    );
+
+    let reader = open_at(
+        &path,
+        OpenOptions {
+            read_only: Some(true),
+            timeout_ms: Some(5_000),
+        },
+    )
+    .unwrap();
+    let one = reader
+        .prepare_handle("SELECT id FROM rows")
+        .query_one(&[])
+        .unwrap();
+    assert_eq!(row(one)["id"], json!(7));
+}
+
+#[test]
 fn read_only_attach_resolves_a_file_uri_and_refuses_a_write_to_its_source() {
     let temp = Temp::new();
     let source = temp.file("source.sqlite");

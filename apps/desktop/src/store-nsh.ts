@@ -3,6 +3,7 @@ import { Bindings, type Statement } from "mstar-store";
 import type {
   StoreConnection,
   StoreOpener,
+  StoreParameter,
   StoreStatement,
 } from "../../../packages/node/src/workspace/store-contract.ts";
 import { appDataPaths } from "./app-data";
@@ -28,13 +29,29 @@ export const openStore: StoreOpener = (path, options) => {
   };
 };
 
+/** The native member's fixed argument list: eleven positional parameters, and no more. */
+const MAX_PARAMETERS = 11;
+
+/**
+ * The binding drops every argument past its fixed list, so a wider call is refused here instead
+ * of losing parameters silently.
+ */
+function withinArity(params: StoreParameter[]): StoreParameter[] {
+  if (params.length > MAX_PARAMETERS) {
+    throw new RangeError(
+      `SQL parameter count ${params.length} is above the binding's ${MAX_PARAMETERS}; nothing was executed`,
+    );
+  }
+  return params;
+}
+
 /** The binding takes a fixed argument list; the contract's rest parameter arrives through one cast. */
 function statement(native: Statement): StoreStatement {
   const prepared = native as unknown as StoreStatement;
   return {
-    get: (...params) => prepared.get(...params),
-    all: (...params) => prepared.all(...params),
-    run: (...params) => prepared.run(...params),
+    get: (...params) => prepared.get(...withinArity(params)),
+    all: (...params) => prepared.all(...withinArity(params)),
+    run: (...params) => prepared.run(...withinArity(params)),
   };
 }
 
@@ -43,6 +60,15 @@ function statement(native: Statement): StoreStatement {
  * does not exist yet.
  */
 export type HubStore = StoreConnection | null;
+
+/**
+ * The Hub owns this file and is its only writer, so the app's handle never creates or writes it;
+ * a read that meets a Hub write waits on the lock for a bounded 5 s rather than failing at once.
+ */
+export const HUB_STORE_OPTIONS = {
+  readOnly: true,
+  timeoutMs: 5_000,
+} as const;
 
 /**
  * The app's one handle on the existing `<app-data>/hub-state/hub-state.sqlite`, for the
@@ -55,7 +81,7 @@ export async function openHubStore(): Promise<HubStore> {
   if (paths === null) return null;
   const path = `${paths.hubState}/${HUB_STORE}`;
   if (!(await exists(path))) return null;
-  return openStore(path);
+  return openStore(path, HUB_STORE_OPTIONS);
 }
 
 /** The console line is the app's only error surface today; the original error stays with it. */

@@ -1,6 +1,6 @@
 import { expect, test } from "nsh/test";
 import type { StoreConnection } from "../../../packages/node/src/workspace/store-contract.ts";
-import { holdHubStore, openHubStore, openStore } from "./store-nsh";
+import { HUB_STORE_OPTIONS, holdHubStore, openHubStore, openStore } from "./store-nsh";
 
 // `nsh test` gives no engine an app data directory (`process.dataDir` is null headless and on
 // `--target macos`), so no test has a granted filesystem root to put a store file in. The
@@ -44,6 +44,34 @@ test("the opening options reach the engine: a read-only store refuses every writ
   const store = openStore(MEMORY, { readOnly: true, timeoutMs: 250 });
   try {
     expect(() => store.exec("CREATE TABLE refused (id INTEGER)")).toThrow("readonly");
+  } finally {
+    store.close();
+  }
+});
+
+test("the app's handle on the Hub store is read-only with a five-second busy timeout", () => {
+  expect(HUB_STORE_OPTIONS).toEqual({ readOnly: true, timeoutMs: 5_000 });
+  // The production options are what the engine enforces, not a separate copy of them.
+  const store = openStore(MEMORY, HUB_STORE_OPTIONS);
+  try {
+    expect(() => store.exec("CREATE TABLE refused (id INTEGER)")).toThrow("readonly");
+  } finally {
+    store.close();
+  }
+});
+
+test("a call above the binding's eleven parameters is refused before the engine runs it", () => {
+  const store = openStore(MEMORY);
+  try {
+    // Eleven placeholders: without the guard the twelfth argument would be dropped and this
+    // insert would silently succeed with eleven values.
+    store.exec("CREATE TABLE kept (c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10)");
+    const insert = store.prepare("INSERT INTO kept VALUES (?,?,?,?,?,?,?,?,?,?,?)");
+    const twelve = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    expect(() => insert.run(...twelve)).toThrow("above the binding's 11");
+    expect(() => insert.get(...twelve)).toThrow("above the binding's 11");
+    expect(() => insert.all(...twelve)).toThrow("above the binding's 11");
+    expect(store.prepare("SELECT COUNT(*) AS n FROM kept").get()).toEqual({ n: 0 });
   } finally {
     store.close();
   }
