@@ -6,8 +6,10 @@ import {
   type ExternalDshPayload,
 } from "./dsh-check";
 import type { HostProofEnvelope } from "./host-proof";
+import releaseLock from "../../../packages/hub/src/release-lock.json";
 
-const LOCKED_DSH = "0.3.0-rc.1";
+const LOCKED_DSH: string = releaseLock.dsh;
+const LOCKED_NODE: string = releaseLock.node;
 const RUNTIME = "0123456789abcdef0123456789abcdef";
 const CYCLE = "cycle-1";
 const EXPECTED: DshExpectation = { dshVersion: LOCKED_DSH, cycleId: CYCLE, runtimeId: RUNTIME };
@@ -152,16 +154,16 @@ test("diagnostics leave redacted", () => {
 
 test("guidance is structured read-only text with no execution hook", () => {
   for (const kind of ["missing", "incompatible", "unverified"] as const) {
-    const guidance = buildDshGuidance(kind, { node: "24.23.0", dsh: LOCKED_DSH });
+    const guidance = buildDshGuidance(kind, { node: LOCKED_NODE, dsh: LOCKED_DSH });
     expect(guidance.kind).toBe(kind);
     expect(guidance.heading.length).toBeGreaterThan(0);
     expect(guidance.steps.length).toBeGreaterThan(0);
-    expect(guidance.references).toEqual({ node: "24.23.0", dsh: LOCKED_DSH });
+    expect(guidance.references).toEqual({ node: LOCKED_NODE, dsh: LOCKED_DSH });
     expect(guidance.note.length).toBeGreaterThan(0);
     const nested = [...Object.values(guidance), ...guidance.steps.flatMap((step) => Object.values(step))];
     expect(nested.some((value) => typeof value === "function")).toBe(false);
   }
-  const detail = buildDshGuidance("incompatible", { node: "24.23.0", dsh: LOCKED_DSH })
+  const detail = buildDshGuidance("incompatible", { node: LOCKED_NODE, dsh: LOCKED_DSH })
     .steps.map((step) => `${step.detail} ${step.command ?? ""}`)
     .join(" ");
   expect(detail).toContain("DSH_HOME");

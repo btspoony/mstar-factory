@@ -1,16 +1,18 @@
 import { expect, test } from "nsh/test";
 import { createExternalDshController, type VerifiedNodePrerequisite } from "./dsh-check-controller";
 import type { HostProofTransport, HostProofTransportRequest } from "./host-proof";
+import releaseLock from "../../../packages/hub/src/release-lock.json";
 
-const LOCKED_DSH = "0.3.0-rc.1";
+const LOCKED_DSH: string = releaseLock.dsh;
+const LOCKED_NODE: string = releaseLock.node;
 const RUNTIME = "0123456789abcdef0123456789abcdef";
-const REFERENCE = { node: "24.23.0", dsh: LOCKED_DSH };
+const REFERENCE = { node: LOCKED_NODE, dsh: LOCKED_DSH };
 
 const NODE_PASS: VerifiedNodePrerequisite = {
   cycleId: "cycle-1",
   attemptId: 1,
   runtimeId: RUNTIME,
-  observedVersion: "24.23.0",
+  observedVersion: LOCKED_NODE,
 };
 
 function manualSchedule() {
