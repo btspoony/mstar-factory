@@ -32,8 +32,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// What the nshm exports to TSX, imported from `runtime-probe`.
+/// The engine's data directory, captured by [`Registry::setup`] when the core takes its sets.
+/// `nsh_core::data_dir()` is thread-local engine context; a module task may not run on that
+/// thread, but the setup function does.
+static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 #[native_module("runtime-probe")]
 fn native(registry: &mut Registry) {
+    registry.setup(|| {
+        if let Ok(mut slot) = DATA_DIR.lock() {
+            *slot = nsh_core::data_dir();
+        }
+    });
     registry.module::<RuntimeProbe>();
 }
 
@@ -152,7 +162,13 @@ impl Options {
     /// `off_thread`; `updater-native` likewise resolves its locator before moving the work.
     fn production_with_data_dir() -> Self {
         let mut options = Self::production();
-        options.foreman_root = nsh_core::data_dir().map(|data| data.join("foreman"));
+        let captured = DATA_DIR
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        options.foreman_root = nsh_core::data_dir()
+            .or(captured)
+            .map(|data| data.join("foreman"));
         options
     }
 }
@@ -1402,10 +1418,7 @@ fn node_version(
         Ok(output) => output,
         // A bounded observation that timed out or was stopped is an unverified check, not a
         // discovery with no version.
-        Err(failure) if failure.code == "TIMEOUT" || failure.kind == RefusalKind::Cancelled => {
-            return Err(failure);
-        }
-        Err(_) => return Ok(None),
+        Err(failure) => return Err(failure),
     };
     let text = match std::str::from_utf8(&output) {
         Ok(text) => text.trim().to_string(),
@@ -2681,6 +2694,19 @@ exit 1\n"
 
         let options = Options::production_with_data_dir();
 
+        assert_eq!(options.foreman_root, Some(sandbox.root.join("foreman")));
+    }
+
+    #[test]
+    fn production_options_use_the_registry_setup_data_dir() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("setup-data-dir");
+        *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(sandbox.root.clone());
+
+        let options = Options::production_with_data_dir();
+
+        *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         assert_eq!(options.foreman_root, Some(sandbox.root.join("foreman")));
     }
 
