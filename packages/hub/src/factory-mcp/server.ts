@@ -27,7 +27,7 @@ import {
   type EscalationResult,
   type FactoryNotepadOwner,
 } from "@mstar-factory/node";
-import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.ts";
 import {
   FACTORY_READY_DIR_ENV,
   MCP_SERVER_NAME,

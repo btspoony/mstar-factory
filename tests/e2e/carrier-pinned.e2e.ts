@@ -27,7 +27,7 @@ import { openSdkSession } from "../../packages/hub/src/dsh/sdk-runner.ts";
 import { createResidentEpisode } from "../../packages/hub/src/foreman-resident.ts";
 import { createChildLease } from "../../packages/hub/src/foreman-child-lease.ts";
 import { findAlarm, openFactoryNotepad, openLeaseDb } from "../../packages/node/src/index.ts";
-import { openStore } from "../../packages/node/src/workspace/store-runtime.js";
+import { openStore } from "../../packages/node/src/workspace/store-runtime.ts";
 import { createFactoryCarrier } from "../../packages/hub/src/factory-carrier.ts";
 
 import { resolveFactoryRuntimeContext } from "../../packages/node/src/index.ts";

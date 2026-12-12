@@ -22,7 +22,7 @@ import {
   type Result,
   type SettlementMode,
 } from "@mstar-factory/node";
-import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
+import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.ts";
 import { createBus, type Bus } from "./bus.ts";
 import { acquireControlLease, publishControlFiles, removeOwnedMetadata, type ControlLease } from "./control-lease.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
