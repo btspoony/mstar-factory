@@ -166,9 +166,7 @@ impl Options {
             .lock()
             .ok()
             .and_then(|slot| slot.clone());
-        options.foreman_root = nsh_core::data_dir()
-            .or(captured)
-            .map(|data| data.join("foreman"));
+        options.foreman_root = nsh_core::data_dir().or(captured);
         options
     }
 }
@@ -2742,7 +2740,7 @@ exit 1\n"
 
         let options = Options::production_with_data_dir();
 
-        assert_eq!(options.foreman_root, Some(sandbox.root.join("foreman")));
+        assert_eq!(options.foreman_root, Some(sandbox.root.clone()));
     }
 
     #[test]
@@ -2755,7 +2753,7 @@ exit 1\n"
         let options = Options::production_with_data_dir();
 
         *DATA_DIR.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        assert_eq!(options.foreman_root, Some(sandbox.root.join("foreman")));
+        assert_eq!(options.foreman_root, Some(sandbox.root.clone()));
     }
 
     #[test]
@@ -2809,6 +2807,7 @@ exit 1\n"
 
         assert_eq!(status(&value), "found", "{value}");
         assert_eq!(value["nodeVersion"], "v24.23.0");
+        assert!(value["nodeVersionCode"].is_null(), "{value}");
     }
 
     #[test]

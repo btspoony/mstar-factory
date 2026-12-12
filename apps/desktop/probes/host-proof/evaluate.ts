@@ -54,6 +54,10 @@ export interface ProbeCase {
   readonly runtimeId?: string | null;
   /** The DSH release the composition check reported. */
   readonly version?: string | null;
+  /** The node's reported version, when one was observed. */
+  readonly nodeVersion?: string | null;
+  /** Why a node version is absent: VERSION_EMPTY / VERSION_MALFORMED / VERSION_NON_TEXT. */
+  readonly nodeVersionCode?: string | null;
   /** The account status the one-shot route observed. */
   readonly account?: "verified" | "unauthenticated" | null;
   /** The opaque dedicated-target identity. */

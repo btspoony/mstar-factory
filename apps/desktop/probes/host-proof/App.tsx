@@ -130,13 +130,23 @@ function envelopeCase(id: ProbeCaseId, envelope: HostProofEnvelope<ProbePayload>
   const report = attempt === null ? null : (reports.get(attempt) ?? null);
   const payload = envelope.payload ?? {};
   const account = payload.account;
+  const nativeCode = report !== null && typeof report["code"] === "string" ? report["code"] : null;
+  const nodeVersion = report !== null && typeof report["nodeVersion"] === "string" ? report["nodeVersion"] : null;
+  const nodeVersionCode =
+    report !== null && typeof report["nodeVersionCode"] === "string" ? report["nodeVersionCode"] : null;
   return {
     id,
     outcome: envelope.outcome,
-    code: (report !== null && typeof report["code"] === "string" ? report["code"] : null) ?? envelope.code,
-    detail: redactHostText(`${envelope.outcome}${envelope.code === null ? "" : ` ${envelope.code}`}: ${envelope.summary}`).slice(0, 240),
+    code: nativeCode ?? envelope.code,
+    detail: redactHostText(
+      `${envelope.outcome}${envelope.code === null ? "" : ` ${envelope.code}`}: ${envelope.summary}` +
+        `${nativeCode === null ? "" : ` native=${nativeCode}`}` +
+        `${nodeVersionCode === null ? "" : ` node=${nodeVersionCode}`}`,
+    ).slice(0, 240),
     runtimeId: typeof payload.runtimeId === "string" ? payload.runtimeId : null,
     version: typeof payload.version === "string" ? payload.version : null,
+    nodeVersion,
+    nodeVersionCode,
     account: account === "verified" || account === "unauthenticated" ? account : null,
     target: typeof payload.target === "string" ? payload.target : null,
     processes: report !== null && typeof report["processes"] === "number" ? report["processes"] : null,
