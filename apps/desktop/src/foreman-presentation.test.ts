@@ -20,6 +20,7 @@ import {
   updateMessageDraft,
   type ForemanDecision,
   type ForemanFactory,
+  type ForemanState,
 } from "./foreman-presentation";
 
 const DECISION: ForemanDecision = {
@@ -399,4 +400,76 @@ test("the decision stage belongs to the current decision turn", () => {
   };
   expect(selectedOptionId(movedOn, "a")).toBeNull();
   expect(captureDecision(movedOn, "a").failure).toBe("no-selection");
+});
+
+test("a turn change voids the old answer state and receipts before the first interaction", () => {
+  const NEXT: ForemanDecision = { ...DECISION, decisionId: "d3", turnId: "t3" };
+  const advance = (state: ForemanState): ForemanState => ({
+    ...state,
+    factories: state.factories.map((item) =>
+      item.factoryId === "a" ? { ...item, decision: NEXT } : item,
+    ),
+  });
+
+  // A resolved turn: the first selection starts the next turn open, not resolved.
+  const pendingBeforeResolve = pendingAnswer();
+  const resolved = applyDecisionReceipt(pendingBeforeResolve, {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: sessionOf(pendingBeforeResolve, "a").pending!.attemptId,
+    kind: "confirmed",
+  }).state;
+  const afterResolved = advance(resolved);
+  const selectedNext = selectDecisionOption(afterResolved, "a", "core");
+  expect(decisionStage(selectedNext, "a")).toBe("open");
+  expect(resolvedOptionId(selectedNext, "a")).toBeNull();
+  expect(selectedOptionId(selectedNext, "a")).toBe("core");
+  const capturedNext = captureDecision(selectedNext, "a");
+  expect(capturedNext.command).toMatchObject({ decisionId: "d3", turnId: "t3", optionId: "core" });
+  expect(decisionStage(capturedNext.state, "a")).toBe("answered");
+
+  // The first acknowledgment also starts the next turn clean.
+  const acknowledgedNext = acknowledgeDecision(afterResolved, "a");
+  expect(decisionStage(acknowledgedNext, "a")).toBe("acknowledged");
+  expect(isAcknowledged(acknowledgedNext, "a")).toBe(true);
+  expect(resolvedOptionId(acknowledgedNext, "a")).toBeNull();
+
+  // A pending turn the model moved past: its late receipt is stale untouched, and
+  // the first selection still belongs to the new turn.
+  const pendingOld = pendingAnswer();
+  const oldAttempt = sessionOf(pendingOld, "a").pending!.attemptId;
+  const afterPending = advance(pendingOld);
+  const oldReceipt = {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: oldAttempt,
+    kind: "confirmed" as const,
+  };
+  const late = applyDecisionReceipt(afterPending, oldReceipt);
+  expect(late.outcome).toBe("stale");
+  expect(late.state).toBe(afterPending);
+  expect(decisionStage(late.state, "a")).toBe("open");
+
+  const selectedAfterPending = selectDecisionOption(late.state, "a", "all");
+  expect(decisionStage(selectedAfterPending, "a")).toBe("open");
+  expect(sessionOf(selectedAfterPending, "a").pending).toBeNull();
+  const lateAfterSelection = applyDecisionReceipt(selectedAfterPending, oldReceipt);
+  expect(lateAfterSelection.outcome).toBe("stale");
+  expect(lateAfterSelection.state).toBe(selectedAfterPending);
+  expect(selectedOptionId(lateAfterSelection.state, "a")).toBe("all");
+
+  const captured = captureDecision(selectedAfterPending, "a");
+  expect(captured.command).toMatchObject({ decisionId: "d3", turnId: "t3", optionId: "all" });
+  const settled = applyDecisionReceipt(captured.state, {
+    factoryId: "a",
+    decisionId: "d3",
+    turnId: "t3",
+    attemptId: sessionOf(captured.state, "a").pending!.attemptId,
+    kind: "confirmed",
+  });
+  expect(settled.outcome).toBe("applied");
+  expect(decisionStage(settled.state, "a")).toBe("resolved");
+  expect(resolvedOptionId(settled.state, "a")).toBe("all");
 });

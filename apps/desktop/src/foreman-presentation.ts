@@ -288,11 +288,14 @@ export function selectDecisionOption(state: ForemanState, factoryId: string, opt
   if (stage === "answered" || stage === "resolved") return state;
   if (!decision.options.some((option) => option.optionId === optionId)) return state;
   const session = sessionOf(state, factoryId);
+  const sameTurn = currentMark(session, decision) !== null;
   return withSession(state, factoryId, {
     selectedOptionId: optionId,
     answerFor: { decisionId: decision.decisionId, turnId: decision.turnId },
-    // A new turn clears the old turn's acknowledgement.
-    acknowledged: currentMark(session, decision) === null ? false : session.acknowledged,
+    // A new turn clears every answer field that belonged to the old turn.
+    acknowledged: sameTurn ? session.acknowledged : false,
+    resolvedOptionId: sameTurn ? session.resolvedOptionId : null,
+    pending: sameTurn ? session.pending : null,
     refusalReason: null,
   });
 }
@@ -304,6 +307,10 @@ export function acknowledgeDecision(state: ForemanState, factoryId: string): For
   return withSession(state, factoryId, {
     acknowledged: true,
     answerFor: { decisionId: decision.decisionId, turnId: decision.turnId },
+    // A new turn clears the old turn's answer fields; an acknowledgment is not
+    // an answer.
+    resolvedOptionId: null,
+    pending: null,
   });
 }
 
@@ -398,6 +405,15 @@ export function applyDecisionReceipt(state: ForemanState, receipt: DecisionRecei
     return { state, outcome: "stale" };
   }
   if (pending.attemptId !== receipt.attemptId) return { state, outcome: "stale" };
+  // The model advanced past the pending turn: its receipt can no longer settle
+  // anything, even before the next turn has an interaction.
+  if (
+    factory.decision === null ||
+    factory.decision.decisionId !== pending.decisionId ||
+    factory.decision.turnId !== pending.turnId
+  ) {
+    return { state, outcome: "stale" };
+  }
   if (receipt.kind === "confirmed") {
     return {
       state: withSession(state, pending.factoryId, {
