@@ -1,6 +1,5 @@
 import { mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
-import { createAppearanceController } from "../../src/appearance";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
 import type { UpdaterState } from "../../src/updater";
 
@@ -23,7 +22,6 @@ const state = signal<UpdaterState>({
 });
 
 const noop = () => {};
-const appearance = createAppearanceController();
 const settingsOpen = signal(false);
 
 mount(() => (
@@ -42,7 +40,6 @@ mount(() => (
       onToggleLogin={noop}
       onHide={noop}
       onQuit={noop}
-      appearance={appearance}
       settingsOpen={settingsOpen}
       onToggleSettings={() => settingsOpen.set(!settingsOpen())}
     />

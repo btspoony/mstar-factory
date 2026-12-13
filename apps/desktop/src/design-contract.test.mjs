@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,14 @@ function checkManifest(config) {
   assert.equal(config.appearance, "dark", "nsh.json appearance must start dark");
   return reportWith({ config });
 }
+
+test("the packaged manifest keeps the fixed dark appearance, the regular Dock and a branded icon", () => {
+  const config = manifest();
+  assert.equal(config.appearance, "dark");
+  assert.equal(config.macos.activationPolicy, "regular");
+  assert.equal(config.icon, "assets/app-icon.png");
+  assert.ok(existsSync(join(app, config.icon)), `${config.icon} ships with the app`);
+});
 
 test("the runtime theme, the hull's token usage and both DESIGN files agree", () => {
   const report = checkManifest(manifest());

@@ -1,45 +1,53 @@
-import { Text, View, type Accessor } from "nsh";
+import { Image, Text, View, type Accessor, type ImageAsset } from "nsh";
 import type { ShortcutState } from "../shortcut";
 
 export interface PetDockProps {
   shortcut: Accessor<ShortcutState>;
-  /** Raises the console and opens the one shared appearance console. */
-  onOpenAppearance: () => void;
+  /** The packaged app mark; probes without a bundled copy get the plain plate. */
+  mark?: ImageAsset;
+  /** Raises the existing console; it never opens settings or resets navigation. */
+  onOpenConsole: () => void;
 }
 
-/** The static Pet overlay card: app-local status only, with no factory
- * identity, connection claim or animation. Its margins pass the pointer
- * through; the appearance entry is the one native boxed hit target. */
+/** The non-activating Pet overlay: the card's header is the native drag
+ * surface, its action raises the console with a single click. Pointers on the
+ * transparent margins pass through to the app below. */
 export function PetDock(props: PetDockProps) {
   return (
-    <View
-      testID="pet-dock"
-      accessible
-      accessibilityLabel="Morning Star Pet dock"
-      style={{ pointerEvents: "none" }}
-      class="flex-row items-center gap-3 self-start rounded-(--radius-lg) border border-edge bg-surface px-4 py-3 font-sans"
-    >
-      <View accessibilityElementsHidden>
-        <Text class="text-(length:--text-heading) font-semibold text-ink">M</Text>
-      </View>
-      <View class="gap-1">
-        <Text class="text-(length:--text-copy) font-semibold text-ink">Morning Star</Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">Console ready</Text>
+    <View style={{ pointerEvents: "box-none" }} class="flex-1 items-start justify-end p-2 font-sans">
+      <View
+        testID="pet-dock"
+        desktop={{ windowDrag: true }}
+        class="w-full rounded-(--radius-lg) border border-edge bg-surface p-3"
+      >
+        <View testID="pet-drag" class="flex-row items-center gap-3">
+          {props.mark ? (
+            <Image src={props.mark} style={{ width: 40, height: 40 }} accessibilityElementsHidden />
+          ) : (
+            <View accessibilityElementsHidden style={{ width: 40, height: 40 }} class="rounded-(--radius-sm) bg-bubble" />
+          )}
+          <View class="flex-1 gap-1">
+            <Text class="text-(length:--text-copy) font-semibold text-ink">Morning Star</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">晨星工厂 · 拖动移动</Text>
+          </View>
+          <Text accessibilityElementsHidden class="text-(length:--text-heading) text-ink-faint">
+            ⠿
+          </Text>
+        </View>
+        <View
+          testID="pet-open"
+          role="button"
+          accessibilityLabel="打开控制台"
+          onPress={props.onOpenConsole}
+          class="mt-2 min-h-11 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-2 focus-visible:ring-2 focus-visible:ring-focus"
+        >
+          <Text class="text-(length:--text-copy) font-semibold text-primary-ink">打开控制台</Text>
+        </View>
         {props.shortcut() === "unavailable" ? (
-          <Text testID="pet-shortcut-unavailable" class="text-(length:--text-label) text-danger">
+          <Text testID="pet-shortcut-unavailable" class="mt-1 text-(length:--text-label) text-danger">
             Shortcut unavailable
           </Text>
         ) : null}
-      </View>
-      <View
-        testID="pet-appearance"
-        role="button"
-        accessibilityLabel="外观"
-        style={{ pointerEvents: "auto" }}
-        onPress={props.onOpenAppearance}
-        class="ml-auto min-h-11 min-w-11 items-center justify-center rounded-(--radius-sm) border border-edge px-3 py-2 focus-visible:ring-2 focus-visible:ring-focus"
-      >
-        <Text class="text-(length:--text-copy) text-ink">外观</Text>
       </View>
     </View>
   );

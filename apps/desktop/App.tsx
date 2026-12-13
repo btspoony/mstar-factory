@@ -1,6 +1,7 @@
 import { effect, mount, signal } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
-import { createAppearanceController } from "./src/appearance";
+import appMark from "./assets/app-icon.svg";
+import statusIcon from "./assets/status-helmet.svg";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
@@ -28,8 +29,6 @@ const brain = createDshBrainAdapter((request) => bridge.accountCheck(request.att
 const transport = createHostProofTransport({ brain, bridge });
 const CHECK_DEADLINE_MS = 35_000;
 
-const appearance = createAppearanceController();
-void appearance.ready;
 const settingsOpen = signal(false);
 
 const onboardingFlow = createOnboardingFlow({
@@ -63,6 +62,7 @@ function Shell() {
   effect(() => {
     Tray.set({
       tooltip: TITLE,
+      icon: statusIcon,
       menu: [
         { label: "打开控制台", onSelect: openConsole },
         { label: "检查更新", onSelect: () => void appUpdater().check() },
@@ -91,7 +91,6 @@ mount(() => (
       id={CONSOLE}
       title={TITLE}
       defaultSize={{ width: 720, height: 560 }}
-      activate={false}
       closeOnPress={false}
       ref={(node) => {
         consoleWindow = node;
@@ -113,7 +112,6 @@ mount(() => (
         onHide={() => consoleWindow?.hide()}
         onQuit={() => Application.quit()}
         onboarding={<OnboardingView flow={onboardingFlow} />}
-        appearance={appearance}
         settingsOpen={settingsOpen}
         onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       />
@@ -121,19 +119,16 @@ mount(() => (
     <Window
       id={PET}
       kind="overlay"
-      defaultSize={{ width: 300, height: 160 }}
+      defaultSize={{ width: 320, height: 190 }}
+      resizable={false}
+      minimizable={false}
+      maximizable={false}
       pointerEvents="box-none"
       ref={(node) => {
         petWindow = node;
       }}
     >
-      <PetDock
-        shortcut={petShortcut.state}
-        onOpenAppearance={() => {
-          settingsOpen.set(true);
-          openConsole();
-        }}
-      />
+      <PetDock shortcut={petShortcut.state} mark={appMark} onOpenConsole={openConsole} />
     </Window>
   </>
 ));

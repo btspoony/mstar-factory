@@ -1,6 +1,5 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { createAppearanceController } from "../../src/appearance";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
 import { createUpdater, type NativeUpdaterModule, type NshUpdaterApi, type UpdaterState } from "../../src/updater";
 
@@ -92,7 +91,6 @@ async function settleNow() {
 }
 
 const noop = () => {};
-const appearance = createAppearanceController();
 const settingsOpen = signal(false);
 
 mount(() => (
@@ -112,7 +110,6 @@ mount(() => (
         onToggleLogin={noop}
         onHide={noop}
         onQuit={noop}
-        appearance={appearance}
         settingsOpen={settingsOpen}
         onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       />

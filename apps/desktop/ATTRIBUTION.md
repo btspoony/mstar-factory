@@ -4,7 +4,7 @@ Factory Soft adapts the interaction, shape and state decisions of DesignMe · So
 (`https://github.com/bydesignme/designme-dev`, commit
 `4af23ba27e97c8df09dd8acde2e8dd5f71e11771`) into first-party NSH views. No upstream runtime,
 photos, avatars, fonts, brand marks or sounds are included. The same notice is shown inside the
-app under Appearance → Sources and license, so it travels in the packaged bundle.
+app under Settings → Sources and licence, so it travels in the packaged bundle.
 
 ## DesignMe · Soft
 

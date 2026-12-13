@@ -1,14 +1,14 @@
 # apps/desktop
 
 The Morning Star Factory desktop host (`@mstar-factory/desktop`), an [NSH](https://nsh.dev)
-TSX app: one accessory console window, a tray with Open Console and Quit, a global
-shortcut and start-at-login, with explicit quit mode so closing the console only hides it.
+TSX app: one regular console window with a branded Dock icon, a monochrome menu-bar item, a
+non-activating Pet overlay, a global shortcut and start-at-login, with explicit quit mode so
+closing the console only hides it.
 
-`nsh.json` declares macOS 14, the accessory activation policy and the `application`
-capability plus normal/overlay windows. It names `theme.json` as the runtime theme and sets
-`appearance: "system"`, so light and dark follow the system. It grants no network,
-filesystem or process capability. The overlay kind is declared for later use; this host
-mounts no overlay.
+`nsh.json` declares macOS 14, the regular activation policy, a square first-party app icon
+and the `application` capability plus normal/overlay windows. It names `theme.json` as the
+runtime theme and sets `appearance: "dark"`, the fixed appearance: the shell has no mode
+switching or stored preference. It grants no network, filesystem or process capability.
 
 `theme.json` carries the `DESIGN.md`/`DESIGN.dark.md` colors and measured tokens under
 runtime token names, because Tailwind's palette would win over a same-named theme color.

@@ -152,7 +152,7 @@ test("mounts one production pet overlay that never takes focus", async () => {
   const pet = app.window("pet").state();
   expect(pet).toMatchObject({ visible: true, focused: false });
   expect(app.texts()).toContain("Morning Star");
-  expect(app.texts()).toContain("Console ready");
+  expect(app.texts()).toContain("打开控制台");
 });
 
 test("closing the console hides it without ending the app", async () => {
@@ -215,7 +215,7 @@ test("the deterministic onboarding probe walks the r3 journey with one primary a
   expect(app.texts().join("\n")).not.toMatch(/预览|重播|preview|replay/i);
 });
 
-test("the real App starts a bounded environment check and restores it after hide/reopen", async () => {
+test("the real App starts a bounded environment check and keeps its live state after hiding", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => app.texts().includes("检查已有环境"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
@@ -229,75 +229,55 @@ test("the real App starts a bounded environment check and restores it after hide
     { timeout: 15000 },
   );
   if (app.texts().includes("正在检查环境")) {
-    await app.window("console").pressClose();
-    expect(app.window("console").state()).toMatchObject({ visible: false });
-    await app.reopen();
-    expect(app.window("console").state()).toMatchObject({ visible: true });
-    expect(app.texts()).toContain("正在检查环境");
     expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
     await app.press("id:onboarding-stop");
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   }
+  // Reopen is headless-only; the lifecycle suite carries that assertion.
+  await app.window("console").pressClose();
+  expect(app.window("console").state()).toMatchObject({ visible: false });
 });
 
-test("the shared appearance console restores, applies and persists one device preference", async () => {
-  const app = await open("./App.tsx", { ...DESKTOP, storage: { "factory-soft.appearance": "light" } });
-  await app.press("id:appearance-open");
-  await app.waitUntil(() => app.texts().includes("当前为浅色 / Currently light"), { timeout: 15000 });
-  expect(app.texts()).toContain("已保存到本机 / Saved on this device");
+test("Settings shows the fixed Factory Soft dark default and the shipped MIT notice", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
+  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
+  await app.press("id:settings-open");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  const texts = app.texts();
+  expect(texts).toContain("深色 / Dark");
+  expect(texts).toContain("晨星柔光 · Factory Soft");
+  expect(texts).not.toContain("浅色");
+  expect(texts).not.toContain("跟随系统");
+  expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
 
-  await app.press("id:appearance-dark");
-  await app.waitUntil(() => app.texts().includes("当前为深色 / Currently dark"), { timeout: 15000 });
-  expect(app.texts()).toContain("已保存到本机 / Saved on this device");
-  expect(app.storage()["factory-soft.appearance"]).toBe("dark");
-
+  await app.scroll("id:settings-panel", 800);
   await app.press("id:appearance-license-toggle");
   await app.waitUntil(
     () => app.texts().some((text) => text.includes("Copyright (c) 2026 DesignMe")),
     { timeout: 15000 },
   );
   expect(app.texts().some((text) => text.includes("Permission is hereby granted"))).toBe(true);
+  expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
 });
 
-test("a malformed stored appearance is repaired to Factory Soft dark", async () => {
-  const app = await open("./App.tsx", { ...DESKTOP, storage: { "factory-soft.appearance": "sepia" } });
-  await app.press("id:appearance-open");
-  await app.waitUntil(() => app.texts().includes("当前为深色 / Currently dark"), { timeout: 15000 });
-  await app.waitUntil(() => app.texts().includes("已保存到本机 / Saved on this device"), { timeout: 15000 });
-  expect(app.storage()["factory-soft.appearance"]).toBe("dark");
-});
-
-test("system follows the OS while an explicit mode keeps its scheme", async () => {
-  const app = await open("./App.tsx", {
-    ...DESKTOP,
-    storage: { "factory-soft.appearance": "system" },
-    colorScheme: "dark",
-  });
-  await app.press("id:appearance-open");
-  await app.waitUntil(
-    () => app.texts().includes("跟随系统：当前为深色 / Following the system: currently dark"),
-    { timeout: 15000 },
-  );
-  await app.setColorScheme("light");
-  await app.waitUntil(
-    () => app.texts().includes("跟随系统：当前为浅色 / Following the system: currently light"),
-    { timeout: 15000 },
-  );
-
-  await app.press("id:appearance-light");
-  await app.waitUntil(() => app.texts().includes("当前为浅色 / Currently light"), { timeout: 15000 });
-  await app.setColorScheme("dark");
-  expect(app.texts()).toContain("当前为浅色 / Currently light");
-});
-
-test("Hub and Pet open one shared settings console and the Pet entry raises the console", async () => {
+test("the Pet entry raises the console without opening settings", async () => {
   const app = await open("./App.tsx", DESKTOP);
-  expect(app.window("console").state()).toMatchObject({ visible: true });
-  await app.press("id:pet-appearance");
-  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
-  expect(app.count("id:appearance-settings")).toBe(1);
-  expect(app.window("console").state()).toMatchObject({ visible: true });
+  await app.window("console").pressClose();
+  expect(app.window("console").state()).toMatchObject({ visible: false });
+  await app.press("id:pet-open");
+  await app.waitUntil(() => app.window("console").state()?.visible === true, { timeout: 15000 });
+  expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.window("pet").state()).toMatchObject({ focused: false });
+});
+
+test("dragging the Pet card does not open the console", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.window("console").pressClose();
+  await app.drag("id:pet-drag", { x: 28, y: 20 });
+  await app.wait(150);
+  expect(app.window("console").state()).toMatchObject({ visible: false });
+  expect(app.shows("id:appearance-settings")).toBe(false);
 });
 
 test("without the application capability the shortcut, login and quit are refused", async () => {

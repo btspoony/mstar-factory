@@ -97,11 +97,16 @@ jobs:
           set -euo pipefail
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
           PLIST="$APP/Contents/Info.plist"
-          test "$(plutil -extract LSUIElement raw "$PLIST")" = "true"
+          # A regular Dock app: the icon and reopen are the user's entry points.
+          test "$(plutil -extract LSUIElement raw "$PLIST" 2>/dev/null || echo false)" = "false"
           test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
           test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "dev.42ch.mstar-factory"
+          test "$(plutil -extract CFBundleIconFile raw "$PLIST")" = "AppIcon"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
           # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
           test "$(find "$APP" -type f -exec file {} \; | grep -c 'Mach-O')" -eq 1
+          # The DesignMe MIT notice ships in the app's own bundle, not only in the repository.
+          test -n "$(grep -a -o 'Copyright (c) 2026 DesignMe' "$APP/Contents/Resources/nsh/bundle.nshc" | head -1)"
           python3 - "$APP/Contents/Resources/nsh/capabilities.json" <<'PY'
           import json, sys
           caps = json.load(open(sys.argv[1]))

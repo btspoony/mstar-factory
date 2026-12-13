@@ -21,13 +21,13 @@ colors:
 typography:
   copy-15:
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
-    fontSize: 14.5px
+    fontSize: 15px
     fontWeight: 400
     lineHeight: 1.5
     letterSpacing: 0
   heading-15:
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
-    fontSize: 14.5px
+    fontSize: 15px
     fontWeight: 600
     lineHeight: 1.5
     letterSpacing: 0
@@ -75,8 +75,10 @@ runtime. The retained pixel skyline, gold helmet, lamp states and native system 
 Factory identity.
 
 Factory Soft is a style family, not a synonym for light mode. The family owns spacing, radii, typography,
-motion, disabled, focus and selected states; appearance (`dark`, `light`, `system`) only changes color
-values. Controls present state through text and shape as well as color.
+motion, disabled, focus and selected states. The shell exposes Factory Soft dark as its fixed appearance:
+there is no mode switching, stored preference or per-window override. The light values stay recorded as
+the paired half of the family for a future appearance, not as an active mode. Controls present state
+through text and shape as well as color.
 
 All concrete token values live in the YAML frontmatter above. The Dark theme uses the same token
 names with the approved dark values and lives at `/DESIGN.dark.md`. The current runtime theme is
@@ -118,9 +120,9 @@ Light-theme decisions (the dark file carries the approved dark values):
 | `background-100` | `#171b25` | `#ffffff` | white page and panel surface |
 | `background-200` | `#202632` | `#f4f7fb` | one neutral step above the page |
 | `background-300` | `#223950` | `#e0efff` | selected control and bubble surface |
-| `gray-400` | `#242a36` | `#dbe3ef` | default border weight on light surfaces |
-| `gray-500` | `#333c4d` | `#c3cfdf` | stronger border weight on light surfaces |
-| `gray-800` | `#8b97ab` | `#536784` | quiet metadata that keeps contrast on white |
+| `gray-400` | `#2e323b` | `#dbe3ef` | default border weight on light surfaces |
+| `gray-500` | `#454c5c` | `#c3cfdf` | stronger border weight on light surfaces |
+| `gray-800` | `#a5b2c8` | `#536784` | quiet metadata that keeps contrast on white |
 | `gray-900` | `#c4cede` | `#344966` | secondary text at body contrast |
 | `gray-1000` | `#f4f7fb` | `#11243d` | primary text, the inverted dark value |
 | `blue-700` | `#a9d5ff` | `#15599c` | the Soft accent darkened for white backgrounds |
@@ -135,8 +137,8 @@ Light-theme decisions (the dark file carries the approved dark values):
 Token values are defined in the frontmatter `typography:` map. The one font stack is the native
 system stack: `-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif`.
 
-- `copy-15` is the 14.5px body and bubble copy at a 1.5 line height.
-- `heading-15` is the 14.5px panel heading at 600 weight.
+- `copy-15` is the 15px body and bubble copy at a 1.5 line height.
+- `heading-15` is the 15px panel heading at 600 weight.
 - `label-12` is the 12px status and metadata label at 600 weight.
 - `button-12` is the 12px control label at 600 weight.
 

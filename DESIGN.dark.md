@@ -6,9 +6,9 @@ colors:
   background-100: "#171b25"
   background-200: "#202632"
   background-300: "#223950"
-  gray-400: "#242a36"
-  gray-500: "#333c4d"
-  gray-800: "#8b97ab"
+  gray-400: "#2e323b"
+  gray-500: "#454c5c"
+  gray-800: "#a5b2c8"
   gray-900: "#c4cede"
   gray-1000: "#f4f7fb"
   blue-700: "#a9d5ff"
@@ -21,13 +21,13 @@ colors:
 typography:
   copy-15:
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
-    fontSize: 14.5px
+    fontSize: 15px
     fontWeight: 400
     lineHeight: 1.5
     letterSpacing: 0
   heading-15:
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
-    fontSize: 14.5px
+    fontSize: 15px
     fontWeight: 600
     lineHeight: 1.5
     letterSpacing: 0
@@ -68,9 +68,11 @@ rounded:
 
 ## Overview
 
-Factory Soft Dark is the dark theme companion to `/DESIGN.md`. Token names are identical to the light
-file; only the values change. Every active token in the YAML frontmatter above has a corresponding
-entry in `DESIGN.md`.
+Factory Soft Dark is the fixed appearance of the shipped desktop shell and the dark companion to
+`/DESIGN.md`. Token names are identical to the light file; only the values change. Every active token in
+the YAML frontmatter above has a corresponding entry in `DESIGN.md`. The shell does not switch modes or
+store an appearance preference; the light file records the paired half of the family for a future
+appearance.
 
 This file carries the approved dark values. `apps/desktop/theme.json` is the current runtime theme:
 `apps/desktop/src/design-contract.ts` checks both DESIGN files and the token classes of the hull and
@@ -85,9 +87,9 @@ Token values are defined in the frontmatter `colors:` map. The design roles map 
 | panel surface | `#171b25` | `background-100` |
 | raised card | `#202632` | `background-200` |
 | selected / bubble | `#223950` | `background-300` |
-| border | `#242a36` | `gray-400` |
-| strong border | `#333c4d` | `gray-500` |
-| quiet metadata | `#8b97ab` | `gray-800` |
+| border | `#2e323b` | `gray-400` |
+| strong border | `#454c5c` | `gray-500` |
+| quiet metadata | `#a5b2c8` | `gray-800` |
 | secondary text | `#c4cede` | `gray-900` |
 | primary text | `#f4f7fb` | `gray-1000` |
 | primary action | `#a9d5ff` | `blue-700` |

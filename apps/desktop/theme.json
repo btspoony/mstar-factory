@@ -2,8 +2,8 @@
   "cssVars": {
     "theme": {
       "font-sans": "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Arial, sans-serif",
-      "text-copy": "14.5px",
-      "text-heading": "14.5px",
+      "text-copy": "15px",
+      "text-heading": "15px",
       "text-label": "12px",
       "radius-sm": "12px",
       "radius-md": "16px",
@@ -30,9 +30,9 @@
       "surface": "#171b25",
       "surface-raised": "#202632",
       "bubble": "#223950",
-      "edge": "#242a36",
-      "edge-strong": "#333c4d",
-      "ink-faint": "#8b97ab",
+      "edge": "#2e323b",
+      "edge-strong": "#454c5c",
+      "ink-faint": "#a5b2c8",
       "ink-dim": "#c4cede",
       "ink": "#f4f7fb",
       "accent": "#a9d5ff",

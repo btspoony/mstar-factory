@@ -1,6 +1,5 @@
 import { Scroll, Text, View, reduceMotion, signal, type Accessor, type JSX } from "nsh";
 import { Button, Collapsible } from "nsh/base";
-import type { AppearanceController } from "../appearance";
 import { AppearanceSettings } from "./AppearanceSettings";
 import type { LoginState } from "../login";
 import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
@@ -145,9 +144,7 @@ export interface ReadinessHullProps {
   readonly onQuit: () => void;
   /** The external-first onboarding surface; shell status and updates stay one tap away. */
   readonly onboarding?: JSX.Element;
-  /** The one appearance owner shared with the Pet overlay. */
-  readonly appearance: AppearanceController;
-  /** Whether the shared appearance console is open, wherever it was opened from. */
+  /** Whether the fixed settings surface is open in this console. */
   readonly settingsOpen: Accessor<boolean>;
   readonly onToggleSettings: () => void;
 }
@@ -160,12 +157,31 @@ export function ReadinessHull(props: ReadinessHullProps) {
   const showPanel = () => shellOpen() || props.settingsOpen();
 
   const openShell = () => {
-    if (props.settingsOpen()) props.onToggleSettings();
+    if (props.settingsOpen()) {
+      props.onToggleSettings();
+      shellOpen.set(true);
+      return;
+    }
     shellOpen.set(!shellOpen());
   };
 
   const shellPanel = () => (
     <>
+      <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
+        <Text class="text-(length:--text-label) font-semibold text-ink">设置 (Settings)</Text>
+        <Text class="text-(length:--text-copy) text-ink-dim">
+          外观固定为 Factory Soft 深色，不提供切换或偏好保存；设计来源与完整 MIT 许可在此查看。
+        </Text>
+        <View
+          testID="settings-open"
+          role="button"
+          accessibilityLabel="打开设置"
+          onPress={props.onToggleSettings}
+          class="min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-focus"
+        >
+          <Text class="text-(length:--text-copy) text-ink">打开设置</Text>
+        </View>
+      </View>
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
           <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
@@ -259,24 +275,11 @@ export function ReadinessHull(props: ReadinessHullProps) {
       <View class={`flex-1 flex-col font-sans ${ONBOARDING_PANEL}`}>
         <View class="flex-1">{props.onboarding}</View>
         {showPanel() ? (
-          <Scroll class="max-h-[220px] shrink-0 bg-surface" contentClass="gap-3 p-4">
-            {props.settingsOpen() ? (
-              <AppearanceSettings appearance={props.appearance} />
-            ) : (
-              shellPanel()
-            )}
+          <Scroll testID="settings-panel" class="max-h-[280px] min-h-[150px] shrink-0 bg-surface" contentClass="gap-3 p-4">
+            {props.settingsOpen() ? <AppearanceSettings /> : shellPanel()}
           </Scroll>
         ) : null}
-        <View class={`flex-row items-center gap-4 border-t px-6 py-2 ${ONBOARDING_DIVIDER}`}>
-          <Button
-            testID="appearance-open"
-            accessibilityLabel="外观"
-            expanded={props.settingsOpen()}
-            onPress={props.onToggleSettings}
-            class={`min-h-9 rounded-[12px] px-2 ${ONBOARDING_FOCUS}`}
-          >
-            <Text class={`text-[13px] ${ONBOARDING_ACTION_TEXT}`}>外观</Text>
-          </Button>
+        <View class={`flex-row flex-wrap items-center gap-2 border-t px-6 py-2 ${ONBOARDING_DIVIDER}`}>
           <Button
             testID="shell-details"
             accessibilityLabel="控制台与更新"
@@ -316,15 +319,6 @@ export function ReadinessHull(props: ReadinessHullProps) {
         <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
         <View class="flex-row items-center gap-2">
           <Button
-            testID="appearance-open"
-            accessibilityLabel="外观"
-            expanded={props.settingsOpen()}
-            onPress={props.onToggleSettings}
-            class="min-h-9 rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
-          >
-            <Text class="text-(length:--text-label) text-ink-dim">外观</Text>
-          </Button>
-          <Button
             testID="shell-details"
             accessibilityLabel="控制台与更新"
             expanded={showPanel()}
@@ -338,7 +332,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
           open={showPanel()}
           reveal={!reduceMotion()}
           class="gap-3"
-          content={props.settingsOpen() ? <AppearanceSettings appearance={props.appearance} /> : shellPanel()}
+          content={props.settingsOpen() ? <AppearanceSettings /> : shellPanel()}
         />
       </Scroll>
       <View class="flex-row gap-4 border-t border-edge px-6 py-3">
