@@ -1,8 +1,8 @@
 # ADR: Adopt DesignMe Soft as the Factory's interaction and control language, from a pinned source
 
-Status: implemented — the Factory Soft decision, its full pinned component catalog and its MIT attribution are published in `design-system/`; adaptation of the four named controls into Factory components is P59's implementation of this record. No upstream runtime, CLI, webview, font, photo, sound or brand asset is imported.
+Status: implemented — the accepted design decision and its full pinned 55-component catalog live in this record; `design-system/README.md` is the navigation entry point and `design-system/THIRD-PARTY-NOTICES.md` carries the MIT attribution. Adapting the four named controls into Factory components is a requirement for later UI implementation, not a shipped change. No upstream runtime, CLI, webview, font, photo, sound or brand asset is imported.
 Date: 2026-12-13
-Scope: Presentation of the NSH desktop console and Pet overlay; component provenance for later UI plans. Runtime appearance authority is not re-decided here.
+Scope: Design requirements for the presentation of the NSH desktop console and Pet overlay — the single Factory Soft style family, its dark default, the Settings-only attribution and the two-window shell — plus component provenance for later UI plans. The record sets requirements only and changes no shipped runtime behavior.
 Source: [designme-dev @ 4af23ba27e97c8df09dd8acde2e8dd5f71e11771](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771)
 Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md) carries the exact MIT text and the third-party exclusions.
 Related: [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) covers Workspace, Canvas, Charts and playful rendering as later directions.
@@ -21,7 +21,7 @@ DesignMe's Soft family is a working reference for exactly the missing controls: 
 
 **The pinned snapshot is a source of interaction, shape and state decisions, not a dependency.** Factory Soft is a Factory-owned style family translated from that source. Components are written or adapted into Factory sources; no package is installed, no script is loaded at runtime, and no new capability, storage root or permission is introduced.
 
-Factory Soft dark is the only exposed appearance today: Settings states it as the default with attribution and no theme or family switch, and the paired roles for a future family stay contract only. The two-window shell keeps regular dock activation and the tray; a Pet click opens the existing Hub, and a drag repositions it without taking keyboard focus.
+The design requires one exposed style family, Factory Soft, dark by default, with no theme or family switch; Settings is the only surface that states the default and carries the DesignMe attribution, and the paired roles for a future family stay contract only. The two-window shell requires regular Dock activation and the tray; a Pet click opens the existing Hub, and a drag repositions it without taking keyboard focus. These are requirements for the implementation that adapts the controls. At this head the desktop manifest follows the system appearance, the shell runs as an accessory app with a tray, and no Settings attribution surface exists; that current state is not the contract this record sets.
 
 ### What is adopted now
 
@@ -57,7 +57,7 @@ A static fetch uses the same path under
 
 | Slug | What it is | Factory use and disposition |
 | --- | --- | --- |
-| [live-answer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/live-answer.md) | Streaming answer with numbered sources | Foreman turn reply; **Candidate** for P59 conversation, sources only when events back them |
+| [live-answer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/live-answer.md) | Streaming answer with numbered sources | Foreman turn reply; **Candidate** for later conversation work, sources only when events back them |
 | [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Message box with scope, attachments, mode, dictation | Scoped reply box; **Adopted**, attachments/mode/dictation dropped; visible recipient and IME guard are Factory additions |
 | [answer-action-bar](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/answer-action-bar.md) | Copy, regenerate, rate, listen under an answer | Copy/retry row; **Reference only** until retry semantics exist |
 | [response-versions](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/response-versions.md) | Flip between regenerated answers | **Not applicable**: no regeneration contract |
@@ -130,7 +130,7 @@ A static fetch uses the same path under
 | Slug | What it is | Factory use and disposition |
 | --- | --- | --- |
 | [date-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/date-picker.md) | Field, calendar, quick picks | **Not applicable** now |
-| [segmented-control](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/segmented-control.md) | Sliding view switch | **Reference only**: Settings shows the single Factory Soft dark default without a switch |
+| [segmented-control](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/segmented-control.md) | Sliding view switch | **Reference only**: the design requires a single Factory Soft dark default with no switch |
 | [event-calendar](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/event-calendar.md) | Week view with free-slot search | **Not applicable** |
 | [meeting-card](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/meeting-card.md) | Countdown to next meeting | **Not applicable** |
 
@@ -169,7 +169,7 @@ A static fetch uses the same path under
 
 | Page | Use | Disposition |
 | --- | --- | --- |
-| [docs/theming.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/theming.md) | Style/theme attributes, accent roles, contrast targets | **Adopted as method**: role-named tokens and the style/appearance split; the Factory exposes one dark default with no switch |
+| [docs/theming.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/theming.md) | Style/theme attributes, accent roles, contrast targets | **Adopted as method**: role-named tokens and the style/appearance split; the design requires one dark default with no switch |
 | [docs/accessibility.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/accessibility.md) | ARIA patterns, keyboard model, tap areas, reduced motion, contrast | **Adopted as method** and as the parity checklist |
 | [docs/introduction.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/introduction.md) | Family and category overview | **Reference only** |
 | [docs/installation.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/installation.md) | CLI, React, Astro, shadcn installation | **Not applicable**: no installation path is used |
@@ -211,8 +211,8 @@ The upstream code is MIT, Copyright (c) 2026 DesignMe, verified byte-for-byte ag
 ## Consequences
 
 - **Manual adaptation cost.** Each adopted control is re-derived and reviewed against the pinned source; there is no upgrade path except a new pinned commit and a record that names what changed. That is the price of not taking a dependency.
-- **Licence obligation is a shipping obligation.** The complete upstream MIT notice and its copyright line must reach the packaged application's notices entry point; repository-only notices do not satisfy the grant. P59 ships them under `apps/desktop/`, and their absence is a release blocker rather than a documentation task.
+- **Licence obligation is a shipping obligation.** The complete upstream MIT notice and its copyright line must reach the packaged application's notices entry point; repository-only notices do not satisfy the grant. The implementation that adapts the controls must ship them under `apps/desktop/`, and their absence is a release blocker rather than a documentation task.
 - **Asset discipline.** Brand marks, flags, photos, fonts, sounds and wall images are excluded at the source, including the `BRAND`/`FLAGS` constants inside `core.js`. A future copy of core code without that strip would distribute third-party material; the exclusion is written into the notice so a reviewer can check it.
 - **Accessibility parity is a checklist, not a claim.** The adopted controls must reproduce live-region announcements, one `:focus-visible` ring, 40 px coarse-pointer targets, keyboard navigation and reduced-motion behavior; the upstream pages describe what their code does, not what Factory's adaptation does, so each adaptation is checked in its own surface.
-- **One family now.** Factory Soft dark is the only exposed style: Settings shows it as the default with no switch. A second family later must provide both complete palettes and pass the same geometry, contrast, text, keyboard and reduced-motion contract; nothing in this record pre-approves one.
+- **One family now.** The design requires Factory Soft dark as the only exposed style, with the default shown in Settings and no switch. A second family later must provide both complete palettes and pass the same geometry, contrast, text, keyboard and reduced-motion contract; nothing in this record pre-approves one.
 - **Catalog drift is bounded by the pin.** The catalog is valid for `4af23ba` only. A later refresh is a new pinned commit, a diff of slugs and a change to this record and the notice, never an unpinned fetch.
