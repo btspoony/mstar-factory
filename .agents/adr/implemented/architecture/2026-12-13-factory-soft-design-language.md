@@ -5,7 +5,7 @@ Date: 2026-12-13
 Scope: Design requirements for the presentation of the NSH desktop console and Pet overlay — the single Factory Soft style family, its dark default, the Settings-only attribution and the two-window shell — plus component provenance for later UI plans. The record sets requirements only and changes no shipped runtime behavior.
 Source: [designme-dev @ 4af23ba27e97c8df09dd8acde2e8dd5f71e11771](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771)
 Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md) carries the exact MIT text and the third-party exclusions.
-Related: [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) covers Workspace, Canvas, Charts and playful rendering as later directions.
+Related: [Start first use as guided checks and tie quit versus hide to setup completion](2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs guided onboarding startup, post-setup Hub Settings placement and close behavior; [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) covers Workspace, Canvas, Charts and playful rendering as later directions.
 
 ## Problem
 
@@ -21,7 +21,7 @@ DesignMe's Soft family is a working reference for exactly the missing controls: 
 
 **The pinned snapshot is a source of interaction, shape and state decisions, not a dependency.** Factory Soft is a Factory-owned style family translated from that source. Components are written or adapted into Factory sources; no package is installed, no script is loaded at runtime, and no new capability, storage root or permission is introduced.
 
-The design requires one exposed style family, Factory Soft, dark by default, with no theme or family switch; Settings is the only surface that states the default and carries the DesignMe attribution, and the paired roles for a future family stay contract only. The two-window shell requires regular Dock activation and the tray; a Pet click opens the existing Hub, and a drag repositions it without taking keyboard focus. These are requirements for the implementation that adapts the controls. Before this decision, the ITER 10 baseline (`283c778e`) followed the system appearance, ran as an accessory app with a tray, and had no Settings attribution surface.
+The design requires one exposed style family, Factory Soft, dark by default, with no theme or family switch; independent post-setup Hub Settings is the only surface that states the default and carries the DesignMe attribution (alongside app updates), and the paired roles for a future family stay contract only. The two-window shell requires regular Dock activation and the tray; a Pet click opens the existing Hub, and a drag repositions it without taking keyboard focus. These are requirements for the implementation that adapts the controls. Before this decision, the ITER 10 baseline (`283c778e`) followed the system appearance, ran as an accessory app with a tray, and had no Settings attribution surface.
 
 ### What is adopted
 
@@ -82,8 +82,8 @@ A static fetch uses the same path under
 | [run-cost](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/run-cost.md) | Live spend with a pausing cap | **Reference only**: display only if a meter exists; never estimate |
 | [toast-stack](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/toast-stack.md) | Stacking notifications | **Reference only**: OS notifications own this |
 | [toast](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/toast.md) | One background job summary | **Reference only** |
-| [status-pill](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/status-pill.md) | Live state line, optional action | Factory status line; **Adopted**, six states map to roster/conversation |
-| [step-loader](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/step-loader.md) | Named steps with progress | **Candidate** for event-backed setup/run steps |
+| [status-pill](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/status-pill.md) | Live state line, optional action | Factory status line; **Adopted**, six states map to roster/conversation; also credited as a design reference for guided onboarding row status without shipping upstream code |
+| [step-loader](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/step-loader.md) | Named steps with progress | **Candidate** for event-backed setup/run steps; credited as a design reference for guided onboarding's ordered rows without shipping upstream code |
 | [thinking-states](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/thinking-states.md) | Six motion indicators | **Reference only**: motion is decoration, not meaning |
 
 #### Review and approve

@@ -62,7 +62,7 @@ rounded:
 # LEVEL2_PLACEHOLDER: mirror the component scales when DESIGN.md reaches Level 2. See references/completeness-checklist.md § Level 2.
 ---
 
-<!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-06 -->
+<!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-13 -->
 
 # Factory Soft — Dark
 
@@ -72,7 +72,9 @@ Factory Soft Dark is the fixed appearance of the shipped desktop shell and the d
 `/DESIGN.md`. Token names are identical to the light file; only the values change. Every active token in
 the YAML frontmatter above has a corresponding entry in `DESIGN.md`. The shell does not switch modes or
 store an appearance preference; the light file records the paired half of the family for a future
-appearance.
+appearance. Guided first-run setup cites the pinned DesignMe **Step Loader** (`step-loader`) and
+**Status Pill** (`status-pill`) components (`4af23ba27e97c8df09dd8acde2e8dd5f71e11771`) as design
+references without claiming native implementation of upstream code.
 
 This file carries the approved dark values. `apps/desktop/theme.json` is the current runtime theme:
 `apps/desktop/src/design-contract.ts` checks both DESIGN files and the token classes of the hull and
@@ -116,6 +118,10 @@ Token values are defined in the frontmatter `spacing:` and `rounded:` maps and a
 light theme. The base unit is 4px. Radii: `sm` 12px controls, `md` 16px cards and bubbles, `lg` 22px
 panel, `full` 9999px pills and round controls.
 
+Adaptive content sizing matches `DESIGN.md`: start at a `720 × 560` point content area, grow and shrink
+with inline guidance within the current work area, preserve deliberate manual resizing, keep readable
+text and a visible primary action at compact sizes and never loop resize measurements.
+
 ### Breakpoints
 
 The breakpoints are identical to `DESIGN.md`; do not duplicate them here. In short: `sm: 560px` is
@@ -136,19 +142,28 @@ surface tone, as recorded in `DESIGN.md`.
 
 ## Motion
 
-The thinking indicator loops at `1.2s` under `prefers-reduced-motion: no-preference` and stops under
-reduced motion, where `Foreman is thinking…` remains sufficient. This is the recorded override in
-`DESIGN.md`; all other motion defaults to instant.
+Event-backed in-place row transitions, inline guidance reveal, window-height fitting and live pending
+indicators (`1.2s` thinking dots and active setup check spinner) run only under
+`prefers-reduced-motion: no-preference`. Reduced motion removes all transitions and loops across guided
+setup and Settings so state and layout changes apply directly with readable text and static marks. No
+progress is simulated by a timer.
 
 ## Layout & Interaction
 
-The default layout-discipline set applies unchanged: no cards in cards, no extra dividers, accent on
-roughly one tenth of the view, spacing on whole multiples of `spacing.base`, and secondary actions
-revealed with their context. Soft interaction states are identical to the light theme: border,
-focus ring, selected surface and disabled text stay readable and never carry meaning by color alone.
+The default layout-discipline set applies unchanged: no cards in cards, no extra dividers or routine
+title subtitles, accent on roughly one tenth of the view, spacing on whole multiples of `spacing.base`,
+and secondary actions revealed with their context. Soft interaction states are identical to the light
+theme: border, focus ring, selected surface and disabled text stay readable and never carry meaning by
+color alone.
+
+Guided setup boundaries match `DESIGN.md`: automatic ordered checks (`Node.js · 运行 DSH`,
+`DSH · 连接 Foreman`) with immediate ticks for proven requirements, inline actionable recovery beside
+the affected row (distinct for missing tools vs. version/profile/timeout/uncertain states), no developer
+diagnostics or retired console footer/drawer, post-setup Hub Settings only, and stage-aware close
+behavior (exit with the Pet before completion; hide the Hub after completion).
 
 ## Voice & Content
 
-The current readiness console and appearance settings own their displayed copy. Errors state what
-happened and what to do next; in-progress states use the ellipsis character; no live tool result is
-claimed.
+User-facing desktop copy is concise, intent-based Chinese for novices—no routine title descriptions or
+default negative assurances. Errors state what happened and the next step in plain language; in-progress
+states indicate real ongoing checks; no background install, live login or unverified result is claimed.

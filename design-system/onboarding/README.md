@@ -1,61 +1,70 @@
-# Morning Star · Foreman onboarding
+# Morning Star · Guided Foreman onboarding reference (r1)
 
-[Open the r3 interactive reference](index.html) locally. It has no external assets, installer, login flow or network requests. Use the scene picker to inspect 13 states. **Only the framed content is product UI.** Never ship the picker, replay control, simulated delays or automatic success.
+[Open the r1 interactive reference](index.html) locally. It runs completely offline under a strict `default-src 'none'` CSP with no external assets, installer, login flow, clipboard mutation or network requests. **Only the framed window (`<article id="window">`) is product UI.** The dashed `<aside>` preview panel, scene selector, simulated return trigger, reduced-motion checkbox and simulated timers exist strictly for inspection and must never ship in the desktop app.
 
-![First launch](samples/welcome.png)
+The retired r3 static screenshots (`samples/welcome.png`, `samples/console.png`) have been removed rather than kept as current guidance. The [r2 visual study](r2/index.html) remains tracked as historical context for the pixel artwork only and is not a behavioral reference.
 
-## Prerequisites
+## Intent and authority
 
-Run `git lfs install` once, then clone normally. This repository keeps the two tracked sample PNGs in Git LFS; a clone without LFS receives only pointers, so `samples/welcome.png` and `samples/console.png` will not render.
+First launch opens directly into ordered automatic environment checks (`Node.js · 运行 DSH`, then `DSH · 连接 Foreman`) with concise, intent-based Chinese copy suited to a novice—no manual start button, no routine title descriptions, no default negative assurances and no developer diagnostic lists or console footer.
 
-## Intent
+- **Decision authority:** [external-first onboarding trust boundaries](../../.agents/adr/implemented/architecture/2026-12-12-external-first-foreman-onboarding.md) (external installation, bounded native probe, single release lock, independent account proof and cold-launch containment) plus [guided startup and window lifecycle](../../.agents/adr/implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) (automatic ordered startup, inline guidance, adaptive sizing, post-setup Settings boundary and stage-aware close).
+- **Design references:** Ordered step rows and textual status lines credit pinned DesignMe **Step Loader** (`step-loader`) and **Status Pill** (`status-pill`) at commit `4af23ba27e97c8df09dd8acde2e8dd5f71e11771` as design references without claiming native implementation of upstream code.
+- **Version lock:** `Node.js 24.23.0` (compatible range `^24.22.3 || >=26.13.1`) and `DSH 0.3.0-rc.1` (`packages/hub/src/release-lock.json`).
 
-Show the factory before asking for technical decisions. Give one clear next action. Keep environment details behind a disclosure. Tell the user what the next action opens, what it changes and when to return. Never imply that account authorization enables conversations or dispatch.
+## Composition, sizing and motion
 
-The [external setup decision](../../.agents/adr/implemented/architecture/2026-12-12-external-first-foreman-onboarding.md) governs r3. The user opens Terminal or DSH independently. The app shows instructions on request, then checks the result. The [r2 study](r2/index.html) is a historical visual study kept as text only: the installer and browser-login scenes remain as context for the artwork and are not a reference for behavior.
-
-## Composition
-
-- Use one surface with edge-to-edge pixel art, the Morning Star signature, an ordered three-stage indicator, one heading, one short explanation, an optional recovery message, one disclosure and the action area. Stages are status, not tabs.
-- The reference panel is at most 630 px wide. Its 360 × 142 source artwork uses nearest-neighbor scaling, centered horizontally with a 62% vertical focal point. Keep the yellow helmet, morning star and factory skyline legible. Light the windows and raise the sun only at confirmed completion. Never convey status through the illustration alone.
-- At full size use 42 px side insets and 27/34 px top/bottom content padding. Below 520 px use 22 px insets; below 358 px use 18 px and remove stage connectors. Keep the action at least 50 px high and other targets at least 44 px.
-- In the [720 × 560 console](samples/console.png), crop the sky to 176 px and use 30 px side insets. Keep the primary action visible at default text size. Let expanded help or larger text scroll without clipping controls.
+- **Retained artwork & stages:** Keep the 360 × 142 edge-to-edge pixel factory skyline and worker (`image-rendering: pixelated`), Morning Star header signature, three-stage indicator (`1 环境` — `2 账号` — `3 完成`) and 64 × 64 Pet sprite. Light the factory windows and raise the sun only at confirmed stage-2 completion (`ready`, `hub`, `settings`). Hide the stage indicator once setup is complete (`hub`, `settings`). Never convey status through illustration or color alone.
+- **Adaptive window sizing & manual resize:** Start at a `720 × 560` point minimum content area. In the desktop shell, measure intrinsic content height and adjust window bounds via animated `setBounds` clamped to the active display work area (falling back to a single scroll container above the clamp) without resize loops. Deliberate manual resizing takes precedence over automatic fitting. Keep text readable, focus visible and the primary action reachable at both compact (`720 × 560`) and default sizes.
+- **Motion & reduced motion:** Animate in-place row state transitions, inline guidance reveal, window-height fitting and live pending spinners only under `prefers-reduced-motion: no-preference`. Never fake progress with timers in production. Under `prefers-reduced-motion: reduce`, disable all animations and transitions across onboarding and Settings (`animated: false`, direct state cuts) while keeping textual labels and static marks complete.
+- **Stage-aware close & post-setup Settings:** Closing the window before setup completes (`stage 0`, `stage 1`, `ready`) exits the application together with the Pet. After completion (`hub`, `settings`), closing hides the Hub while keeping the Pet, Dock and menu-bar entries active to restore it. Independent **Hub 设置** (app updates, fixed Factory Soft dark appearance declaration and scrollable full DesignMe MIT licence) is reachable only from the completed Hub and never during setup.
 
 ## Surface palette and typography
 
-These values describe the dark onboarding surface only. [Conversation tokens](../../DESIGN.md) and [their dark variant](../../DESIGN.dark.md) remain scoped to conversation. Do not recolor unrelated windows.
+This reference reuses the Factory Soft Dark tokens defined in [`DESIGN.dark.md`](../../DESIGN.dark.md) (paired light contract in [`DESIGN.md`](../../DESIGN.md), checked against `apps/desktop/theme.json` by `pnpm --filter @mstar-factory/desktop design:check`):
 
-| Role | Reference |
-|---|---|
-| Surround / panel | `#0c131f` with `#1b2d48` ambient light / `#171b25` |
-| Heading / body / secondary | `#f4f7fb` / `#b4bece` / `#b1bdcf` |
-| Primary fill / text / hover | `#a9d5ff` / `#11243d` / `#c4e4ff` |
-| Focus / recovery | 3 px `#ffcb91`, 3 px offset / `#ffcb93` plus explanatory text |
-| Corners | Panel 26 px, compact 20 px, controls 12 px |
-| Type | Platform system sans, PingFang SC for Chinese; heading 24–30 px at 1.35; body 15 px at 1.65; stage and help 13 px; primary action 16 px semibold |
+| Role | Token | Dark value |
+| --- | --- | --- |
+| Window surface / raised inline card / selected | `background-100` / `background-200` / `background-300` | `#171b25` / `#202632` / `#223950` |
+| Borders | `gray-400` / `gray-500` | `#2e323b` / `#454c5c` |
+| Text (primary / secondary / metadata) | `gray-1000` / `gray-900` / `gray-800` | `#f4f7fb` / `#c4cede` / `#a5b2c8` |
+| Primary action fill / ink | `blue-700` / `primary-ink` | `#a9d5ff` / `#11243d` |
+| Focus / action warning / verified / uncertain | `focus` / `amber-700` / `positive` / `red-700` | `#ffcb91` / `#ffcb93` / `#90e1c5` / `#ff9c9c` |
+| Radii | `sm` / `md` / `lg` / `full` | `12px` / `16px` / `22px` / `9999px` |
 
-## State and interaction rules
+Keep primary action targets at least `50px` tall and interactive controls at least `44px` tall, with a visible `3px` warm focus ring (`#ffcb91`) on `:focus-visible`.
 
-[`fixtures/scenes.json`](fixtures/scenes.json) is the machine-checked expectation for all 13 states; `node design-system/onboarding/validate.mjs` proves it against the inline copy in `index.html`.
+## Scene contract and machine-checked expectations
 
-| Scene | Required behavior |
-|---|---|
-| `start` | One primary action (`检查已有环境`), the current stage stays visible, and no technical checklist is exposed by default. |
-| `check` | One indeterminate progress. `停止检查` is the only action; stopping invalidates late results and hiding the console must not restart or cancel the check. |
-| `stopped` | Offer `重新检查`; the environment and any external login are unchanged. |
-| `missing` | State that no usable environment was found; offer Terminal guidance, never an automatic install or global replacement. |
-| `guide` | Keep the manual Terminal steps open in the disclosure; the only action is `重新检查`. |
-| `mismatch` | Name the DSH profile mismatch and keep the daily version untouched; offer Terminal guidance. |
-| `login` | Name the dedicated DSH profile before asking for `检查账号`; never show tokens, callback parameters or credentials. |
-| `account` | One indeterminate progress with `停止检查` as the only action; no credential value is read. |
-| `expired` | Offer `重新检查账号`; a cached grant is not evidence. |
-| `pending` | Distinguish missing evidence from a known missing tool, offer `重新检查`, and never light the factory from a cached result. |
-| `unavailable` | Say the terminal result proves nothing about the app; offer Terminal guidance. |
-| `ok` | Require authoritative confirmation for the current attempt; offer `完成设置`; conversation and dispatch stay closed. |
-| `finish` | Offer `重新检查`; conversation and dispatch stay explicitly closed; a stale result cannot turn the lights on. |
+`index.html` embeds the single source of truth (`<script type="application/json" id="scenes">`) for all 20 guided states. [`fixtures/scenes.json`](fixtures/scenes.json) is derived directly from it (`node design-system/onboarding/validate.mjs --generate`), and `node design-system/onboarding/validate.mjs` proves exact parity plus all product invariants.
 
-Use a 320 ms entrance with at most 6 px vertical travel and 150 ms button feedback. Respect reduced motion. Keep focus on a visible action after transitions, label the current step, and announce status changes politely without reading every progress update. Use text as well as color; never disable the only path to instructions.
+| Scene | Stage | Required behavior |
+| --- | --- | --- |
+| `check-node` | 0 | Auto-started Node check (`working`); DSH stays `idle` (`等待检查`); only `停止检查` is shown. |
+| `check-dsh` | 0 | Node ticked (`done`, `已通过`); DSH active (`working`); only `停止检查` is shown. |
+| `missing-node` | 0 | Node `action` (`缺少 Node.js`), DSH `idle`; inline install guide with `open "https://nodejs.org/dist/v24.23.0/"` (`node-v24.23.0.pkg`), no `sudo` or self-diagnosis; `recheckOnReturn: true`. |
+| `missing-both` | 0 | Both absent: stops at Node first without ticking Node; shows only the applicable Node install step; returning after Node install rechecks once and advances to `missing-dsh`. |
+| `missing-dsh` | 0 | Node ticked immediately via independent compatible version evidence (`nodeTickProof: "independent-node-version"`, never bare `found` or fake `runtimeId`); DSH inline install guide with `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`, no `sudo`; `recheckOnReturn: true`. |
+| `unsupported-node` | 0 | Node `action` (`版本不适用`), DSH `idle`; explains impact on other projects using older Node; no `sudo` or self-diagnosis; manual `重新检查` (`recheckOnReturn: false`). |
+| `unsupported-dsh` | 0 | Node `done`, DSH `action` (`版本不适用`); explains overwrite impact in active Node prefix before offering `npm install -g @deepseek-ai/dsh@0.3.0-rc.1`; no `sudo`; manual `重新检查` (`recheckOnReturn: false`). |
+| `profile` | 0 | Node `done`, DSH `action` (`需要专用配置`); explicitly distinguished from version mismatch; notes dedicated profile distribution channel is pending confirmation; no install command. |
+| `timeout` | 0 | Node `done`, DSH `uncertain` (`检查超时`); routes to recovery copy rather than an install claim; no command. |
+| `unverified` | 0 | Node `uncertain` (`待确认`), DSH `idle`; Node does not tick; routes to `重新检查` without an install command. |
+| `stopped-node` / `stopped-dsh` | 0 | Bounded check cancelled cleanly; offers `重新检查` without side effects. |
+| `env-passed` | 0 | Both rows `done` (`已通过`) on verified paired runtime; advances to stage 1 (`继续确认账号`). |
+| `login` | 1 | Separate explicit account step (`检查账号`); notes dedicated isolated DSH sign-in channel is pending confirmation; reads no credentials. |
+| `checking-account` | 1 | Live one-shot account verification (`正在确认本次账号授权…`); only `停止检查` is shown. |
+| `account-stopped` / `expired` | 1 | Stopped or expired authorization recovery offering `重新检查账号`; cached grants never pass. |
+| `ready` | 2 | Confirmed environment + account pass (`litFactory: true`), `conversationReady: false`, `dispatchReady: false`; offers `完成设置`; closing still exits with Pet until setup completes. |
+| `hub` | 2 | Completed Hub (`litFactory: true`, stage indicator hidden); offers `重新检查` and independent `Hub 设置`; closing hides Hub (`hide-hub`). |
+| `settings` | 2 | Independent post-setup `Hub 设置` with `返回 Hub`, app updates, fixed Factory Soft dark declaration and full scrollable DesignMe MIT notice (`hide-hub`). |
 
 ## Reviewing a change
 
-Open `index.html` in a fresh local browser context with reduced motion. Inspect the welcome and console layouts at 790 × 712 and 720 × 560, the compact layout at 390 × 844, and the `mismatch`, `login`, `pending` and `ok` scenes at 790 × 712. Inspect the hero, headline wrapping, action visibility, focus order, cancellation, retry and the completion cue. Compare the native console separately. Do not commit review captures: only `samples/welcome.png` and `samples/console.png` are tracked. Run `node design-system/onboarding/validate.mjs` to prove `fixtures/scenes.json` matches the inline states. Prototype images are visual references, never proof of a successful environment check or authorization.
+1. Run `node design-system/onboarding/validate.mjs` to prove `fixtures/scenes.json` matches the embedded `index.html` source and satisfies all invariants (use `--generate` after updating scenes in `index.html`).
+2. Open `design-system/onboarding/index.html` in a fresh, throwaway local browser context and inspect:
+   - Compact (`720 × 560`) and default/expanded layouts with inline guidance open (`missing-dsh`, `missing-node`, `unsupported-dsh`, `timeout`, `profile`) and Settings (`settings`);
+   - Focus ring visibility, keyboard toggle/copy feedback, absence of developer UI or pre-setup Settings, and stage-aware close simulation (`quit-with-pet` before completion vs. `hide-hub` after);
+   - Reduced-motion mode (both via OS/emulated `prefers-reduced-motion: reduce` and the preview toggle) confirming instant transitions and static indicators.
+3. Run `pnpm --filter @mstar-factory/desktop design:check` and `mstar design-md validate .` to verify `DESIGN.md`, `DESIGN.dark.md` and `apps/desktop/theme.json` stay in parity.
+4. Never commit browser review captures or treat the HTML preview as proof of native runtime checks, real installation or live login.

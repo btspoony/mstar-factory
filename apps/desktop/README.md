@@ -1,9 +1,10 @@
 # apps/desktop
 
 The Morning Star Factory desktop host (`@mstar-factory/desktop`), an [NSH](https://nsh.dev)
-TSX app: one regular console window with a branded Dock icon, a monochrome menu-bar item, a
-non-activating Pet overlay, a global shortcut and start-at-login, with explicit quit mode so
-closing the console only hides it.
+TSX app: one regular window with a branded Dock icon, a monochrome menu-bar item, a
+non-activating Pet overlay, a global shortcut and start-at-login. Before first-run setup
+completes, closing the window exits the app together with the Pet; after setup completes,
+closing hides the Hub while the Pet, Dock and menu-bar item remain available to restore it.
 
 `nsh.json` declares macOS 14, the regular activation policy, a square first-party app icon
 and the `application` capability plus normal/overlay windows. It names `theme.json` as the
@@ -15,16 +16,24 @@ runtime token names, because Tailwind's palette would win over a same-named them
 `src/design-contract.ts` checks that theme, the hull's token classes and both DESIGN files
 agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
-`src/components/ReadinessHull.tsx` renders the console: `Host ready`, the real shortcut
-registration state, the start-at-login state and every runtime slice whose host integration is
-still owed — never calling the shipped CLI runtime unmigrated — each with its issue and a visible
-marker. Six slices with no host implementation say `Not migrated`; the updater has migrated into
-the console's update panel below; `node-runtime` says
-`Host pending` because its CLI runtime is ready while the in-app installation/onboarding entry
-belongs to I-000301, the issue that also owns sign-in.
-`src/readiness.ts` is the deterministic readiness report; `src/shortcut.ts` holds the
-shortcut's real registration state (`pending`, `registered`, `unavailable`). Neither
-reports Hub connectivity or a service that does not exist.
+First launch enters guided external-first Foreman onboarding directly: bounded native runtime
+discovery (`ext/runtime-probe`) checks the user's external `Node.js` (`24.23.0`, range
+`^24.22.3 || >=26.13.1`) and `DSH` (`0.3.0-rc.1`) in order, marks each proven requirement
+immediately (including Node via independent compatible version evidence when DSH is absent, while
+keeping the verified pair mandatory for runtime identity and later checks), expands actionable
+setup or recovery guidance inline beside the affected row, rechecks once when returning to an already-shown installation guide, and keeps account
+verification explicit and separate. Incompatible-version guidance explains impact on existing
+setups, dedicated-profile and account recovery stay distinct from version mismatches, and no
+`sudo` instructions, self-diagnosis commands, raw developer diagnostic list, default negative
+disclaimer, retired console drawer or pre-setup Settings surface is exposed during onboarding.
+
+The window starts at a `720 × 560` point minimum content area, measures intrinsic content height
+and animates `setBounds` within the active display work area, preserves deliberate manual
+resizing, and disables animations under reduced motion. Once setup completes, the window moves to the Hub and exposes independent **Hub Settings**
+for app updates (`src/updater.ts`), the fixed Factory Soft dark appearance notice and the shipped
+DesignMe MIT licence (`src/components/AppearanceSettings.tsx`). `src/shortcut.ts` holds the
+shortcut's real registration state (`pending`, `registered`, `unavailable`) without claiming Hub
+connectivity or a service that does not exist.
 
 ## Commands
 
@@ -90,8 +99,7 @@ which the host resolves through `nsh_core::data_dir()`: the Hub, the CLI and thi
 the same directory, and no environment variable selects another one. That directory must exist and
 be a readable directory before its missing control files may mean "no Hub": an absent,
 non-directory or unreadable association refuses `HUB_STATE_UNVERIFIED` and prepares nothing, so
-this app never installs over a Hub it cannot locate — it is created by the Hub's first start (the
-in-app onboarding in I-000301 establishes it). A Hub with a verifiable state directory is
+this app never installs over a Hub it cannot locate — it is created by the Hub's first start. A Hub with a verifiable state directory is
 otherwise only treated as absent when
 its recorded pid is dead and its port is closed; a timeout, a malformed `/status` or a live pid
 that says nothing refuses `HUB_CONTROL_UNVERIFIED`, so an unresponsive Hub is never installed
@@ -176,23 +184,20 @@ both off-thread paths against throwaway bundles, and one app's whole life in seq
 cell defers, the same Hub drains for a healthy install, and the next install that never starts is
 restored.
 
-The readiness hull is the current console. Every runtime slice still owed is owned by the issue
-the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for
-the owned Node, while pet (I-000296), in-process-bus (I-000297), terminal-adapter (I-000298),
-panic-isolation (I-000299) and mindcore (I-000300) keep their own — six slices, now that the
-updater has migrated into the console below. This host does not claim or bridge them. The CLI Hub
-already installs and launches its own Node runtime, and no application code resolves Node or dsh
-from PATH.
+Guided onboarding verifies the user's external Node and DSH solely through the bounded native
+`ext/runtime-probe` extension (`apps/desktop/nsh.json` keeps empty TypeScript `execute`, `env`
+and `network` grants and no `homeDir`). Conversation and worker dispatch remain closed after setup
+completes, and no unmigrated Hub runtime surface is claimed.
 
 ## The update flow
 
-`src/updater.ts` is the typed controller the console and tray use. The tray's `检查更新` and the
-console panel's action drive the same `check → download → restart` flow over NSH's `nsh/updater`
-(`checkForUpdate`, `downloadUpdate`, `installAndRestart`; `installOnQuit` is deliberately not
-used — the user restarts explicitly from the ready state), and the panel always shows the
-current app version, the locked Node and dsh of this build's release lock, and the update state
-(`idle`, `checking`, `available`, `downloading`, `ready`, `deferred`, `installing`, `verifying`,
-`error`) with download progress and every refusal's named code.
+`src/updater.ts` is the typed controller post-setup Hub Settings and the tray use. The tray's
+`检查更新` and the Hub Settings update action drive the same `check → download → restart` flow over
+NSH's `nsh/updater` (`checkForUpdate`, `downloadUpdate`, `installAndRestart`; `installOnQuit` is
+deliberately not used — the user restarts explicitly from the ready state), and Settings always
+shows the current app version, the locked Node and dsh of this build's release lock, and the
+update state (`idle`, `checking`, `available`, `downloading`, `ready`, `deferred`, `installing`,
+`verifying`, `error`) with download progress and every refusal's named code.
 
 Restarting is guarded by the native coordinator: the controller calls
 `prepareUpdate(AppUpdate.version)` — the version is the update identity, NSH's `AppUpdate` names

@@ -1,169 +1,696 @@
 [
   {
-    "id": "start",
+    "id": "check-node",
+    "label": "正在检查 · Node.js",
     "stage": 0,
-    "title": "连接你的 Foreman",
-    "hint": "优先使用已有的 Node 和 DSH。晨星工厂只检查环境，不会安装软件或改动你的配置。",
-    "primaryAction": "检查已有环境",
-    "busy": false,
-    "stopLabel": null,
-    "attention": false,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "check",
-    "stage": 0,
-    "title": "正在检查环境",
-    "hint": "正在确认 Foreman 的运行环境和工作区是否匹配。",
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "working",
+        "label": "正在检查"
+      },
+      {
+        "id": "dsh",
+        "state": "idle",
+        "label": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": null,
+    "message": null,
     "primaryAction": null,
+    "secondaryAction": null,
     "busy": true,
     "stopLabel": "停止检查",
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "stopped",
+    "id": "check-dsh",
+    "label": "正在检查 · DSH",
     "stage": 0,
-    "title": "检查已停止",
-    "hint": "没有更改你的环境。你可以随时重新检查。",
-    "primaryAction": "重新检查",
-    "busy": false,
-    "stopLabel": null,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "working",
+        "label": "正在检查"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": null,
+    "primaryAction": null,
+    "secondaryAction": null,
+    "busy": true,
+    "stopLabel": "停止检查",
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "missing",
+    "id": "missing-node",
+    "label": "缺少 Node.js",
     "stage": 0,
-    "title": "需要配置运行环境",
-    "hint": "没有找到可用的环境。请在终端完成配置，再回来检查。",
-    "primaryAction": "查看终端指引",
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "action",
+        "label": "缺少 Node.js"
+      },
+      {
+        "id": "dsh",
+        "state": "idle",
+        "label": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "install",
+      "toggle": "缺少 Node.js",
+      "purpose": "Node.js 用来运行 DSH。",
+      "steps": [
+        {
+          "keys": true,
+          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+        },
+        {
+          "text": "打开下方链接，下载并双击 node-v24.23.0.pkg，按提示完成安装（会要求输入 Mac 密码）。",
+          "command": "open \"https://nodejs.org/dist/v24.23.0/\"",
+          "explain": "在浏览器打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
+        }
+      ],
+      "when": "安装完成后回到晨星工厂，会自动再检查一次。"
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": true,
+    "recheckOnReturn": true,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "guide",
+    "id": "missing-both",
+    "label": "两项都缺少",
     "stage": 0,
-    "title": "在终端中准备环境",
-    "hint": "打开 Terminal，按下方指引检查 Node 和 DSH。完成后回到这里，重新检查。",
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "action",
+        "label": "缺少 Node.js"
+      },
+      {
+        "id": "dsh",
+        "state": "idle",
+        "label": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "install",
+      "toggle": "缺少 Node.js",
+      "purpose": "先安装 Node.js（用来运行 DSH），通过后再继续安装 DSH。",
+      "steps": [
+        {
+          "keys": true,
+          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+        },
+        {
+          "text": "打开下方链接，下载并双击 node-v24.23.0.pkg，按提示完成安装（会要求输入 Mac 密码）。",
+          "command": "open \"https://nodejs.org/dist/v24.23.0/\"",
+          "explain": "在浏览器打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
+        }
+      ],
+      "when": "安装完成后回到晨星工厂，会自动再检查一次并继续引导安装 DSH。"
+    },
+    "message": null,
     "primaryAction": "重新检查",
-    "busy": false,
-    "stopLabel": null,
-    "attention": false,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "mismatch",
-    "stage": 0,
-    "title": "当前 DSH 不匹配",
-    "hint": "请在外部为 Foreman 单独配置兼容的 DSH，保留日常使用的版本。",
-    "primaryAction": "查看终端指引",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": true,
+    "recheckOnReturn": true,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "missing-dsh",
+    "label": "缺少 DSH",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "action",
+        "label": "缺少 DSH"
+      }
+    ],
+    "nodeTickProof": "independent-node-version",
+    "guide": {
+      "row": "dsh",
+      "kind": "install",
+      "toggle": "缺少 DSH",
+      "purpose": "DSH 负责连接 Foreman 账号。",
+      "steps": [
+        {
+          "keys": true,
+          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+        },
+        {
+          "text": "粘贴命令并按回车，在当前 Node.js 环境下全局安装锁定版本 DSH 0.3.0-rc.1。",
+          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1",
+          "explain": "在当前 Node.js 全局目录安装锁定版本 DSH 0.3.0-rc.1。"
+        }
+      ],
+      "when": "安装完成后回到晨星工厂，会自动再检查一次。"
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": true,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "unsupported-node",
+    "label": "Node.js 版本不适用",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "action",
+        "label": "版本不适用"
+      },
+      {
+        "id": "dsh",
+        "state": "idle",
+        "label": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "incompatible",
+      "toggle": "版本不适用",
+      "purpose": "需要兼容的 Node.js，推荐 24.23.0。",
+      "steps": [
+        {
+          "text": "切换默认 Node.js 版本可能影响依赖旧版本的其他项目。请用现有的版本管理工具为 Foreman 选用 24.23.0，并保留日常使用的版本。"
+        }
+      ],
+      "when": "切换完成后回到这里，点「重新检查」。"
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "unsupported-dsh",
+    "label": "DSH 版本不适用",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "action",
+        "label": "版本不适用"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "incompatible",
+      "toggle": "版本不适用",
+      "purpose": "Foreman 需要锁定版本 DSH 0.3.0-rc.1。",
+      "steps": [
+        {
+          "text": "在当前 Node.js 下全局安装 0.3.0-rc.1 会覆盖同一目录中已有的 DSH，可能影响依赖旧版本的日常项目；如需保留旧版本，请使用独立的 Node.js 环境。"
+        },
+        {
+          "text": "确认不影响现有项目后，可在终端运行下方命令安装 0.3.0-rc.1。",
+          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1",
+          "explain": "在当前 Node.js 全局目录替换为锁定版本 DSH 0.3.0-rc.1。"
+        }
+      ],
+      "when": "调整完成后回到这里，点「重新检查」。"
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "profile",
+    "label": "专用配置待准备",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "action",
+        "label": "需要专用配置"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "profile",
+      "toggle": "需要专用配置",
+      "purpose": "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
+      "steps": [
+        {
+          "text": "按 Foreman 的说明准备好专用配置后，回到这里点「重新检查」。"
+        }
+      ],
+      "when": null
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "timeout",
+    "label": "检查超时",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "uncertain",
+        "label": "检查超时"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "recovery",
+      "toggle": "检查超时",
+      "purpose": "等待 DSH 响应超时。",
+      "steps": [
+        {
+          "text": "超时不代表缺少安装，请稍后点「重新检查」。"
+        }
+      ],
+      "when": null
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "unverified",
+    "label": "结果待确认",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "uncertain",
+        "label": "待确认"
+      },
+      {
+        "id": "dsh",
+        "state": "idle",
+        "label": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "recovery",
+      "toggle": "待确认",
+      "purpose": "这次未能确认 Node.js 是否可用。",
+      "steps": [
+        {
+          "text": "点「重新检查」获取本次真实结果。"
+        }
+      ],
+      "when": null
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "stopped-node",
+    "label": "检查已停止 · Node.js",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "uncertain",
+        "label": "已停止"
+      },
+      {
+        "id": "dsh",
+        "state": "idle",
+        "label": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "stopped",
+      "toggle": "已停止",
+      "purpose": "环境检查已停止。",
+      "steps": [
+        {
+          "text": "准备好后点「重新检查」。"
+        }
+      ],
+      "when": null
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "stopped-dsh",
+    "label": "检查已停止 · DSH",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "uncertain",
+        "label": "已停止"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "stopped",
+      "toggle": "已停止",
+      "purpose": "DSH 检查已停止。",
+      "steps": [
+        {
+          "text": "准备好后点「重新检查」。"
+        }
+      ],
+      "when": null
+    },
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "env-passed",
+    "label": "环境已通过",
+    "stage": 0,
+    "title": "准备运行环境",
+    "rows": [
+      {
+        "id": "node",
+        "state": "done",
+        "label": "已通过"
+      },
+      {
+        "id": "dsh",
+        "state": "done",
+        "label": "已通过"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": null,
+    "primaryAction": "继续确认账号",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
     "id": "login",
+    "label": "账号授权",
     "stage": 1,
     "title": "确认 DeepSeek 账号",
-    "hint": "环境检查通过。请在 Foreman 专用的 DSH 环境中确认登录，再回来检查账号。",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": "请在 Foreman 专用的 DSH 环境中登录 DeepSeek 并确认授权。完成后回到这里，点「检查账号」。",
     "primaryAction": "检查账号",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "account",
+    "id": "checking-account",
+    "label": "正在确认账号",
     "stage": 1,
-    "title": "正在确认账号",
-    "hint": "正在等待 Foreman 返回本次账号检查结果。不读取你的凭证。",
+    "title": "确认 DeepSeek 账号",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": "正在确认本次账号授权…",
     "primaryAction": null,
+    "secondaryAction": null,
     "busy": true,
     "stopLabel": "停止检查",
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "account-stopped",
+    "label": "账号检查已停止",
+    "stage": 1,
+    "title": "确认 DeepSeek 账号",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": "账号检查已停止。完成授权后可以重新检查账号。",
+    "primaryAction": "重新检查账号",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
     "id": "expired",
+    "label": "授权已过期",
     "stage": 1,
-    "title": "需要重新登录",
-    "hint": "请在 Foreman 的 DSH 环境中重新登录，再回到这里检查。",
+    "title": "确认 DeepSeek 账号",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": "上次账号授权已过期。请在 Foreman 专用的 DSH 环境中重新登录并确认授权，再回来点「重新检查账号」。",
     "primaryAction": "重新检查账号",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "pending",
-    "stage": 0,
-    "title": "当前环境未验证",
-    "hint": "上次检查通过，但本次没有收到有效响应。请确认外部环境可用后再试。",
-    "primaryAction": "重新检查",
-    "busy": false,
-    "stopLabel": null,
-    "attention": true,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "unavailable",
-    "stage": 0,
-    "title": "暂时无法验证",
-    "hint": "终端里的检查结果不能证明应用能连接 Foreman。请检查外部配置，稍后再试。",
-    "primaryAction": "查看终端指引",
-    "busy": false,
-    "stopLabel": null,
-    "attention": true,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "ok",
+    "id": "ready",
+    "label": "检查通过 · 待完成",
     "stage": 2,
-    "title": "本次检查通过",
-    "hint": "Foreman 的环境和账号已确认。对话和工单尚未开放。",
+    "title": "Foreman 已就绪",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": "运行环境和 DeepSeek 账号均已通过检查。",
     "primaryAction": "完成设置",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": true,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "finish",
+    "id": "hub",
+    "label": "完成后 · Hub",
     "stage": 2,
     "title": "已完成设置",
-    "hint": "你可以关闭窗口。下次打开应用时，我们会重新确认环境。",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": null,
     "primaryAction": "重新检查",
+    "secondaryAction": "Hub 设置",
     "busy": false,
     "stopLabel": null,
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "hide-hub",
+    "settingsVisible": true,
+    "litFactory": true,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "settings",
+    "label": "完成后 · Hub 设置",
+    "stage": 2,
+    "title": "Hub 设置",
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "message": null,
+    "primaryAction": null,
+    "secondaryAction": "返回 Hub",
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "hide-hub",
+    "settingsVisible": true,
     "litFactory": true,
     "conversationReady": false,
     "dispatchReady": false
