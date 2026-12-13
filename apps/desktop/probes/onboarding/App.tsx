@@ -7,6 +7,7 @@ import { buildDshGuidance } from "../../src/dsh-check";
 import { DSH_ENGINE_DESCRIPTOR } from "../../src/dsh-engine";
 import { createEngineFlow, type FactoryEngine } from "../../src/engine-flow";
 import { buildEnvironmentGuidance, EXTERNAL_REFERENCE } from "../../src/external-guidance";
+import { closeDisposition } from "../../src/onboarding-window";
 import type { LoginState } from "../../src/login";
 import {
   createOnboardingFlow,
@@ -304,7 +305,11 @@ mount(() => (
     ref={(node) => {
       consoleWindow = node;
     }}
-    onClosePress={() => consoleWindow?.hide()}
+    // The probe answers close with the product's own decision: quit before the Hub, hide after.
+    onClosePress={() => {
+      if (closeDisposition(journey().finished) === "quit") Application.quit();
+      else consoleWindow?.hide();
+    }}
   >
     <View class="flex-1 flex-col bg-[#0c131f]">
       <View testID="probe-surface" class="h-[560px]">

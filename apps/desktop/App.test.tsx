@@ -296,8 +296,6 @@ test("the real App starts a bounded environment check on its own and offers one 
     await app.press("id:onboarding-stop");
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   }
-  // Closing while setup runs exits the app; the lifecycle suite owns that assertion.
-  expect(app.quit()).toBe(false);
 });
 
 test("the compact 720 x 560 surface keeps the rows, guide and one action reachable", async () => {

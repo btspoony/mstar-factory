@@ -1,4 +1,4 @@
-import { Scroll, Text, View, type Accessor, type JSX } from "nsh";
+import { Scroll, Text, View, type Accessor } from "nsh";
 import { Button } from "nsh/base";
 import { AppearanceSettings } from "./AppearanceSettings";
 import type { LoginState } from "../login";
@@ -15,8 +15,6 @@ export interface ReadinessHullProps {
   readonly login: Accessor<LoginState>;
   readonly updater: HubUpdaterProps;
   readonly onToggleLogin: () => void;
-  /** The onboarding surface; while it is here it is the whole view. */
-  readonly onboarding?: JSX.Element;
   /** Whether this Hub shows its Settings view. */
   readonly settingsOpen: Accessor<boolean>;
   readonly onToggleSettings: () => void;
@@ -26,12 +24,9 @@ export interface ReadinessHullProps {
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
 
-/** The post-setup Hub: one honest landing and one Settings destination. While
- * setup runs the onboarding element replaces all of it, and no settings,
- * status, update or close control renders. */
+/** The post-setup Hub: one honest landing and one Settings destination, with no
+ * settings, status, update or close control leaking into setup. */
 export function ReadinessHull(props: ReadinessHullProps) {
-  if (props.onboarding) return props.onboarding;
-
   const hub = (
     <View testID="hub" class="gap-4">
       <View class="gap-2">

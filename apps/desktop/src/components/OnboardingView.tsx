@@ -339,6 +339,8 @@ export function OnboardingView(props: OnboardingViewProps) {
     </View>
   );
 
+  // Journey contract: a journey publishes at most one attention row, and the guide belongs to it.
+  // The sign-in guide has no attention row and renders below the rows instead.
   const guideAtRow = (view: EngineViewModel) =>
     view.guide === null ? null : (view.rows.find((row) => row.state === "attention")?.id ?? null);
 
@@ -390,7 +392,6 @@ export function OnboardingView(props: OnboardingViewProps) {
                       <View class="gap-1" testID={`onboarding-row-${row.id}`}>
                         <View
                           testID={`row-${row.id}`}
-                          role="row"
                           accessibilityLabel={`${row.label} · ${row.purpose}：${row.status}`}
                           accessibilityState={{ busy: row.state === "checking" }}
                           class="min-h-[48px] flex-row items-center gap-3"

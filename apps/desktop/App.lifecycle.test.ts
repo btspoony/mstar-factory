@@ -12,6 +12,14 @@ test("closing the console during setup ends the app, its Pet included", async ()
   expect(app.quit()).toBe(true);
 });
 
+test("the probe's setup close follows the same quit decision as the app", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.window("console").pressClose();
+  await app.wait(200);
+  expect(app.quit()).toBe(true);
+});
+
 test("after completion closing hides the Hub, and reopen restores it warmly", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   // Drive the real journey through its own actions to a completed Hub.
@@ -24,8 +32,8 @@ test("after completion closing hides the Hub, and reopen restores it warmly", as
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 
-  // Settings is a warm destination: closing the finished Hub keeps the app alive
-  // and reopening returns to where the person was.
+  // The probe's close handler is the product's own decision: finished hides, Settings is
+  // a warm destination, and reopening returns to where the person was.
   await app.press("id:hub-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
   await app.window("console").pressClose();
