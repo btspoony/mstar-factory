@@ -58,10 +58,12 @@ impl RuntimeProbe {
     /// order that shell's startup files select. `attempt` is a caller correlation token of at
     /// most 64 ASCII letters, digits, `-` or `_`; it cannot select a shell, command, path,
     /// environment or URL. Answers `{ status: "found" | "missing" | "unverified" | "cancelled",
-    /// code, reason, attempt, runtimeId, shell, tools }`. `found` means only that both executables
-    /// resolved safely; it is not onboarding success. A `runtimeId` is issued only for `found`;
-    /// a later environment check, a matching cancellation or process exit invalidates it, while
-    /// `dsh_check` and `account_check` consume it without clearing it.
+    /// code, reason, attempt, runtimeId, shell, tools, nodeVersion, nodeVersionCode }`. `found`
+    /// means only that both executables resolved safely; it is not onboarding success. A
+    /// `runtimeId` is issued only for `found`; a later environment check, a matching cancellation
+    /// or process exit invalidates it, while `dsh_check` and `account_check` consume it without
+    /// clearing it. A `missing` answer still carries the lone discovered node's own bounded
+    /// version, and no runtime identity, so one absent partner never hides the other's evidence.
     pub async fn environment_check(attempt: String) -> String {
         match off_thread(move || check(&Options::production(), &attempt)).await {
             Some(value) => value.to_string(),
@@ -258,7 +260,8 @@ fn check(options: &Options, attempt: &str) -> Value {
             // One bounded version read of the discovered node, outside the active lock so a cancel
             // still reaches it: the allowlisted observation the node check reports.
             let version = match node_version(
-                &identity,
+                &identity.node.canonical,
+                &identity.path,
                 &stop,
                 generation,
                 options.version_deadline,
@@ -290,13 +293,38 @@ fn check(options: &Options, attempt: &str) -> Value {
         }
         Ok(Discovery::Missing {
             shell,
-            node_found,
+            node,
             dsh_found,
-        }) => match settle(generation) {
-            Some(RUNNING) => missing_json(attempt, shell, node_found, dsh_found),
-            Some(code) => stopped_json(attempt, code),
-            None => stopped_json(attempt, REPLACED),
-        },
+            path,
+        }) => {
+            let node_found = node.is_some();
+            // A lone discovered node is independent evidence: read the same bounded version the
+            // full pair gets, so a missing partner never hides a version a person can act on.
+            let version = match node {
+                Some(node) => match node_version(
+                    &node.canonical,
+                    &path,
+                    &stop,
+                    generation,
+                    options.version_deadline,
+                ) {
+                    Ok(version) => Some(version),
+                    Err(failure) => {
+                        return match settle(generation) {
+                            Some(RUNNING) => refusal_json(attempt, &failure),
+                            Some(code) => stopped_json(attempt, code),
+                            None => stopped_json(attempt, REPLACED),
+                        };
+                    }
+                },
+                None => None,
+            };
+            match settle(generation) {
+                Some(RUNNING) => missing_json(attempt, shell, node_found, dsh_found, version.as_ref()),
+                Some(code) => stopped_json(attempt, code),
+                None => stopped_json(attempt, REPLACED),
+            }
+        }
         Err(failure) => match settle(generation) {
             Some(RUNNING) => refusal_json(attempt, &failure),
             Some(code) => stopped_json(attempt, code),
@@ -628,8 +656,9 @@ fn discover(options: &Options, stop: &AtomicU8, generation: u64) -> Result<Disco
         })),
         (node, dsh) => Ok(Discovery::Missing {
             shell,
-            node_found: node.is_some(),
+            node,
             dsh_found: dsh.is_some(),
+            path: search.directories,
         }),
     }
 }
@@ -1404,16 +1433,17 @@ struct NodeVersion {
 /// One bounded, cancellable `<node> --version` read of a discovered node. Only a `vX.Y.Z`-shaped
 /// answer is returned; anything else stays `None`, so a caller can never read a claim it did not see.
 fn node_version(
-    identity: &RuntimeIdentity,
+    node: &Path,
+    path: &[PathBuf],
     stop: &AtomicU8,
     generation: u64,
     deadline: Duration,
 ) -> Result<NodeVersion, Failure> {
     let output = run_child(
-        &identity.node.canonical,
+        node,
         &[OsString::from("--version")],
         &[
-            ("PATH".into(), OsString::from(search_path(&identity.path))),
+            ("PATH".into(), OsString::from(search_path(path))),
             ("NO_COLOR".into(), OsString::from("1")),
             ("TERM".into(), OsString::from("dumb")),
         ],
@@ -1459,7 +1489,13 @@ fn node_version(
     }
 }
 
-fn missing_json(attempt: &str, shell: Shell, node_found: bool, dsh_found: bool) -> Value {
+fn missing_json(
+    attempt: &str,
+    shell: Shell,
+    node_found: bool,
+    dsh_found: bool,
+    version: Option<&NodeVersion>,
+) -> Value {
     let reason = match (node_found, dsh_found) {
         (false, false) => {
             "node and dsh were not found in the discovered PATH or the trusted standard locations"
@@ -1483,6 +1519,10 @@ fn missing_json(attempt: &str, shell: Shell, node_found: bool, dsh_found: bool) 
             "node": if node_found { "found" } else { "missing" },
             "dsh": if dsh_found { "found" } else { "missing" },
         },
+        // The lone node's own bounded report, null when the search found no node or the read
+        // yielded no version-shaped answer.
+        "nodeVersion": version.and_then(|version| version.version.clone()),
+        "nodeVersionCode": version.and_then(|version| version.code),
     })
 }
 
@@ -2419,8 +2459,12 @@ enum Discovery {
     Found(RuntimeIdentity),
     Missing {
         shell: Shell,
-        node_found: bool,
+        /// The discovered node when only its partner was missing: its own version is
+        /// independent evidence, still bounded by this attempt.
+        node: Option<ToolIdentity>,
         dsh_found: bool,
+        /// The validated directories the search resolved through, for the node's own read.
+        path: Vec<PathBuf>,
     },
 }
 
@@ -2923,6 +2967,48 @@ exit 1\n"
     }
 
     #[test]
+    fn a_lone_discovered_node_reports_its_own_version() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("lone-node-version");
+        let bin = sandbox.dir("bin");
+        sandbox.script(
+            "bin/node",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v24.23.0\\n'; exit 0; fi\nexit 1\n",
+        );
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "lone-node-version-env");
+
+        assert_eq!(status(&value), "missing", "{value}");
+        assert_eq!(code(&value), "MISSING_TOOL", "{value}");
+        assert_eq!(tool(&value, "node"), "found", "{value}");
+        assert_eq!(tool(&value, "dsh"), "missing", "{value}");
+        assert_eq!(value["nodeVersion"], "v24.23.0", "{value}");
+        assert!(value["nodeVersionCode"].is_null(), "{value}");
+        assert!(value["runtimeId"].is_null(), "{value}");
+    }
+
+    #[test]
+    fn a_lone_discovered_node_without_a_version_keeps_the_missing_answer() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("lone-node-malformed");
+        let bin = sandbox.dir("bin");
+        sandbox.script("bin/node", "#!/bin/sh\necho not-a-version\n");
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+
+        let value = check(&options, "lone-node-malformed-env");
+
+        assert_eq!(status(&value), "missing", "{value}");
+        assert_eq!(tool(&value, "node"), "found", "{value}");
+        assert_eq!(tool(&value, "dsh"), "missing", "{value}");
+        assert!(value["nodeVersion"].is_null(), "{value}");
+        assert_eq!(value["nodeVersionCode"], "VERSION_MALFORMED", "{value}");
+        assert!(value["runtimeId"].is_null(), "{value}");
+    }
+
+    #[test]
     fn a_home_level_patch_cannot_add_rows_to_the_effective_composition() {
         let _serial = serial();
         let sandbox = Sandbox::new("home-patch");
@@ -3216,6 +3302,8 @@ exit 1\n"
         assert_eq!(code(&value), "MISSING_TOOL");
         assert_eq!(tool(&value, "node"), "missing");
         assert_eq!(tool(&value, "dsh"), "missing");
+        assert!(value["nodeVersion"].is_null(), "{value}");
+        assert!(value["nodeVersionCode"].is_null(), "{value}");
         assert!(value["runtimeId"].is_null());
     }
 

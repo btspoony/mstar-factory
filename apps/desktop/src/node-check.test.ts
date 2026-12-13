@@ -138,6 +138,31 @@ test("never downgrades an unreadable payload to missing", () => {
   }
 });
 
+test("keeps a lone discovered node's own version as standalone evidence", () => {
+  const missing = (payload: Record<string, unknown>) =>
+    evaluateExternalNodeProof(envelope("missing", "MISSING_TOOL", "search finished", payload), "24.23.0");
+
+  const matching = missing({ nodeFound: true, dshFound: false, nodeVersion: "v24.23.0" });
+  expect(matching.status).toBe("missing");
+  expect(matching.code).toBe("MISSING_TOOL");
+  expect(matching.nodeFound).toBe(true);
+  expect(matching.dshFound).toBe(false);
+  expect(matching.observedVersion).toBe("24.23.0");
+  expect(matching.runtimeId).toBeNull();
+
+  const tooOld = missing({ nodeFound: true, dshFound: false, nodeVersion: "22.14.0" });
+  expect(tooOld.status).toBe("missing");
+  expect(tooOld.observedVersion).toBe("22.14.0");
+  expect(satisfiesExternalNodeRange(tooOld.observedVersion ?? "")).toBe(false);
+
+  const malformed = missing({ nodeFound: true, dshFound: false, nodeVersion: "node v24" });
+  expect(malformed.observedVersion).toBeNull();
+
+  // The search never said node was found, so a version beside it proves nothing.
+  const unattributed = missing({ nodeFound: false, dshFound: true, nodeVersion: "v24.23.0" });
+  expect(unattributed.observedVersion).toBeNull();
+});
+
 test("keeps the executables the missing answer named", () => {
   const missing = (payload?: unknown) =>
     evaluateExternalNodeProof(envelope("missing", "MISSING_TOOL", "search finished", payload), "24.23.0");
@@ -290,10 +315,37 @@ test("keeps the native search's answer through the shipped transport", async () 
   expect(nodeOnly.dshFound).toBe(true);
 
   const dshOnly = await nodeReportOf(async (attempt) =>
-    JSON.stringify({ attempt, status: "missing", tools: { node: "found", dsh: "missing" } }),
+    JSON.stringify({
+      attempt,
+      status: "missing",
+      tools: { node: "found", dsh: "missing" },
+      nodeVersion: "v24.23.0",
+    }),
   );
   expect(dshOnly.nodeFound).toBe(true);
   expect(dshOnly.dshFound).toBe(false);
+  expect(dshOnly.observedVersion).toBe("24.23.0");
+  expect(dshOnly.runtimeId).toBeNull();
+
+  const unversionedLoneNode = await nodeReportOf(async (attempt) =>
+    JSON.stringify({
+      attempt,
+      status: "missing",
+      tools: { node: "found", dsh: "missing" },
+      nodeVersion: "node v24.23.0",
+    }),
+  );
+  expect(unversionedLoneNode.observedVersion).toBeNull();
+
+  const unattributed = await nodeReportOf(async (attempt) =>
+    JSON.stringify({
+      attempt,
+      status: "missing",
+      tools: { node: "missing", dsh: "found" },
+      nodeVersion: "v24.23.0",
+    }),
+  );
+  expect(unattributed.observedVersion).toBeNull();
 
   const both = await nodeReportOf(async (attempt) =>
     JSON.stringify({ attempt, status: "missing", tools: { node: "missing", dsh: "missing" } }),

@@ -135,6 +135,48 @@ test("keeps a conclusive absence missing and an unreadable answer unverified", a
   }
 });
 
+test("keeps a lone discovered node's own version in the missing answer", async () => {
+  const missing = (toolAnswers: Record<string, string>, nodeVersion?: string) =>
+    probe({
+      environment: (attempt) => ({
+        status: "missing",
+        code: "MISSING_TOOL",
+        attempt,
+        tools: toolAnswers,
+        ...(nodeVersion === undefined ? {} : { nodeVersion }),
+      }),
+    });
+
+  const lone = await envelopes(missing({ node: "found", dsh: "missing" }, "v24.23.0").transport).run({ check: "node" });
+  expect(lone.published && lone.envelope.outcome).toBe("missing");
+  if (lone.published) {
+    expect(lone.envelope.payload).toMatchObject({
+      nodeFound: true,
+      dshFound: false,
+      nodeVersion: "v24.23.0",
+      tools: { node: "found", dsh: "missing" },
+    });
+    expect((lone.envelope.payload as Record<string, unknown>)["runtimeId"]).toBeUndefined();
+  }
+
+  const malformed = await envelopes(missing({ node: "found", dsh: "missing" }, "node v24.23.0").transport).run({
+    check: "node",
+  });
+  expect(malformed.published).toBe(true);
+  if (malformed.published) {
+    expect((malformed.envelope.payload as Record<string, unknown>)["nodeVersion"]).toBeUndefined();
+  }
+
+  // A version the search did not attribute to a found node is not evidence.
+  const unattributed = await envelopes(missing({ node: "missing", dsh: "found" }, "v24.23.0").transport).run({
+    check: "node",
+  });
+  expect(unattributed.published).toBe(true);
+  if (unattributed.published) {
+    expect((unattributed.envelope.payload as Record<string, unknown>)["nodeVersion"]).toBeUndefined();
+  }
+});
+
 test("separates a version mismatch from a composition mismatch", async () => {
   for (const code of ["NODE_VERSION_MISMATCH", "DSH_VERSION_MISMATCH"]) {
     const version = probe({

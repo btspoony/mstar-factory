@@ -13,6 +13,7 @@ import {
 } from "./host-proof";
 import {
   evaluateExternalNodeProof,
+  satisfiesExternalNodeRange,
   type ExternalNodePayload,
   type ExternalNodeStatus,
   type NodeCheckResult,
@@ -32,13 +33,27 @@ export interface NodeControllerSnapshot {
   readonly status: NodeControllerStatus;
   readonly cycleId: string;
   readonly attemptId: number;
+  /** The node version this attempt observed; for a pair that is the only standalone proof,
+   * because `verifiedNode` needs the runtime identity only a complete pair earns. */
   readonly observedVersion: string | null;
+  /** What the completed search answered about each executable; absent when it never named it. */
+  readonly nodeFound?: boolean;
+  readonly dshFound?: boolean;
   /** Present only while the newest attempt is a current pass. */
   readonly verifiedNode?: VerifiedNodeProof;
   readonly code: HostProofReasonCode | null;
   /** A prior pass in this console session: history, never a substitute for the current check. */
   readonly previouslyVerified: boolean;
   readonly guidance: ExternalGuidance | null;
+}
+
+/** Whether this check's evidence ticks the Node row: a compatible validated version and, for a
+ * missing pair, the search's own answer that node was found. Presence alone is never a tick. */
+export function nodeTickEvidence(snapshot: NodeControllerSnapshot): boolean {
+  if (snapshot.observedVersion === null || !satisfiesExternalNodeRange(snapshot.observedVersion)) {
+    return false;
+  }
+  return snapshot.status === "verified" || (snapshot.status === "missing" && snapshot.nodeFound === true);
 }
 
 export interface ExternalNodeController {
@@ -107,6 +122,8 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
       cycleId,
       attemptId,
       observedVersion: result.observedVersion,
+      ...(result.nodeFound === null ? {} : { nodeFound: result.nodeFound }),
+      ...(result.dshFound === null ? {} : { dshFound: result.dshFound }),
       ...(verifiedNode === undefined ? {} : { verifiedNode }),
       code: result.code,
       previouslyVerified: wasVerified,

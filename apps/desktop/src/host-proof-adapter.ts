@@ -139,6 +139,14 @@ async function nodeCheck(bridge: RuntimeProbeBridge, attempt: string, signal: Ab
     const dshState = tools === null ? undefined : tools["dsh"];
     const nodeFound = nodeState === "found" ? true : nodeState === "missing" ? false : null;
     const dshFound = dshState === "found" ? true : dshState === "missing" ? false : null;
+    // A lone discovered node keeps its own bounded version as standalone evidence, but only when
+    // the same answer says the search found it: a version the answer did not attribute to a found
+    // node proves nothing, and the missing answer still never carries a runtime identity.
+    const nodeVersion = report["nodeVersion"];
+    const observedVersion =
+      nodeFound === true && typeof nodeVersion === "string" && /^v?\d+\.\d+\.\d+$/.test(nodeVersion)
+        ? nodeVersion
+        : null;
     return {
       outcome: "missing",
       code: "MISSING_TOOL",
@@ -146,6 +154,7 @@ async function nodeCheck(bridge: RuntimeProbeBridge, attempt: string, signal: Ab
       payload: {
         ...(nodeFound === null ? {} : { nodeFound }),
         ...(dshFound === null ? {} : { dshFound }),
+        ...(observedVersion === null ? {} : { nodeVersion: observedVersion }),
         tools: report["tools"],
       },
     };
