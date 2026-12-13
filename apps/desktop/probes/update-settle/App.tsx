@@ -91,14 +91,19 @@ async function settleNow() {
 }
 
 const noop = () => {};
-const settingsOpen = signal(false);
+const settingsOpen = signal(true);
 
 mount(() => (
   <Window id="console" defaultSize={{ width: 720, height: 860 }} activate={false}>
     <View class="flex-1">
+      <View class="flex-row gap-2 p-2">
+        <Text testID="settle-marker">{settleMarker() ? "settle-complete" : "settle-running"}</Text>
+        <Text testID="settle-now" onPress={() => void settleNow()}>
+          settle-now
+        </Text>
+      </View>
       <ReadinessHull
         login={() => "off"}
-        shortcut="mod+alt+m"
         updater={{
           updater: state,
           onCheckUpdate: noop,
@@ -108,15 +113,9 @@ mount(() => (
           onWithdrawUpdate: noop,
         }}
         onToggleLogin={noop}
-        onHide={noop}
-        onQuit={noop}
         settingsOpen={settingsOpen}
         onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       />
-      <Text testID="settle-marker">{settleMarker() ? "settle-complete" : "settle-running"}</Text>
-      <Text testID="settle-now" onPress={() => void settleNow()}>
-        settle-now
-      </Text>
     </View>
   </Window>
 ));

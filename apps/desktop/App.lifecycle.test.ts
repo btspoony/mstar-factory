@@ -47,14 +47,6 @@ test("reopening the real App keeps a live onboarding check and one stop action",
   }
 });
 
-test("the hide control hides the console without ending the app", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:hide");
-  await app.wait(200);
-  expect(app.window("console").state()).toMatchObject({ visible: false });
-  expect(app.quit()).toBe(false);
-});
-
 test("hiding and reopening during an onboarding check keeps the live check without duplicating actions", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   await app.waitUntil(() => app.texts().includes("检查已有环境"), { timeout: 15000 });
@@ -70,12 +62,6 @@ test("hiding and reopening during an onboarding check keeps the live check witho
   expect(app.texts()).toContain("正在检查环境");
   expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
   expect(app.texts().filter((text) => text === "检查已有环境")).toHaveLength(0);
-});
-
-test("the quit control ends the app, as the tray's Quit does", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:quit");
-  expect(app.quit()).toBe(true);
 });
 
 test("without the application capability quit is refused", async () => {

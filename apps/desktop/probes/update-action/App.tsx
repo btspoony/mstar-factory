@@ -1,6 +1,7 @@
-import { mount, signal } from "nsh";
+import { mount, signal, Text } from "nsh";
 import { Window } from "nsh/desktop";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
+import type { LoginState } from "../../src/login";
 import { createUpdater, type NativeUpdaterModule, type NshUpdaterApi } from "../../src/updater";
 
 // Drives the real updater controller with fake NSH and native modules, so
@@ -40,14 +41,14 @@ const native: NativeUpdaterModule = {
 const control = createUpdater({ updater, native });
 void control.onAppMount();
 
-const noop = () => {};
 const settingsOpen = signal(false);
+const login = signal<LoginState>("off");
+const measured = signal(0);
 
 mount(() => (
   <Window id="console" defaultSize={{ width: 720, height: 560 }} activate={false}>
     <ReadinessHull
-      login={() => "off"}
-      shortcut="mod+alt+m"
+      login={login}
       updater={{
         updater: control.state,
         onCheckUpdate: () => void control.check(),
@@ -56,11 +57,11 @@ mount(() => (
         onSettleUpdate: () => void control.settle(),
         onWithdrawUpdate: () => void control.withdraw(),
       }}
-      onToggleLogin={noop}
-      onHide={noop}
-      onQuit={noop}
+      onToggleLogin={() => login.set(login() === "on" ? "off" : "on")}
       settingsOpen={settingsOpen}
       onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+      onMeasureContent={(height) => measured.set(height)}
     />
+    <Text testID="measured-height">{`measured=${measured()}`}</Text>
   </Window>
 ));
