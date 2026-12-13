@@ -43,8 +43,9 @@ Run from this directory; install the latest stable NSH first
 | `pnpm e2e tests/e2e/signed-updater.e2e.ts` (repo root) | packages the app (macOS; the first run builds the release host) and asserts its identity, one Mach-O with no Node/dsh/`hc` payload, the updater config and public key, and unchanged capabilities |
 
 The local package is the acceptance artifact: `Contents/Info.plist` must keep
-`LSMinimumSystemVersion` 14.0, `LSUIElement` and bundle id `dev.42ch.mstar-factory`; the
-bundle must hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
+`LSMinimumSystemVersion` 14.0, omit `LSUIElement` (the regular Dock policy), name
+`CFBundleIconFile` `AppIcon`, and keep bundle id `dev.42ch.mstar-factory`; the bundle must
+hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
 `application` grant with normal/overlay windows, the filesystem grant at the host app-data
 root (`${dataDir}` for read and write), and empty process and network grants. The `package` job in `.github/workflows/ci.yml` asserts exactly those
 things. `tests/e2e/signed-updater.e2e.ts` adds the parts CI does not check — the payload

@@ -165,6 +165,21 @@ export function ReadinessHull(props: ReadinessHullProps) {
     shellOpen.set(!shellOpen());
   };
 
+  // Both non-onboarding destinations keep this toolbar, so Settings always has a way back.
+  const shellToolbar = () => (
+    <View class="flex-row items-center gap-2">
+      <Button
+        testID="shell-details"
+        accessibilityLabel="控制台与更新"
+        expanded={showPanel()}
+        onPress={openShell}
+        class="min-h-9 rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
+      >
+        <Text class="text-(length:--text-label) text-ink-dim">{`${showPanel() ? "▾" : "▸"} 控制台与更新`}</Text>
+      </Button>
+    </View>
+  );
+
   const shellPanel = () => (
     <>
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
@@ -324,22 +339,13 @@ export function ReadinessHull(props: ReadinessHullProps) {
       {props.settingsOpen() ? (
         <Scroll class="flex-1" contentClass="gap-3 p-5">
           <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+          {shellToolbar()}
           <AppearanceSettings />
         </Scroll>
       ) : (
         <Scroll class="flex-1" contentClass="gap-3 p-5">
           <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
-          <View class="flex-row items-center gap-2">
-            <Button
-              testID="shell-details"
-              accessibilityLabel="控制台与更新"
-              expanded={showPanel()}
-              onPress={openShell}
-              class="min-h-9 rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
-            >
-              <Text class="text-(length:--text-label) text-ink-dim">{`${showPanel() ? "▾" : "▸"} 控制台与更新`}</Text>
-            </Button>
-          </View>
+          {shellToolbar()}
           <Collapsible
             open={showPanel()}
             reveal={!reduceMotion()}

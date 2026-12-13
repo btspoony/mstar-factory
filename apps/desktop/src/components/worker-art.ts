@@ -1,8 +1,8 @@
 import type { CanvasRenderingContext2D } from "nsh";
 
 /** The worker's pixel grid: the blocks span left..right and top..bottom from the
- * drawing origin, in the artwork's own units. */
-export const WORKER_ART = { left: -22, right: 33, top: -8, bottom: 49 } as const;
+ * drawing origin, in the artwork's own units; right and bottom are exclusive. */
+export const WORKER_ART = { left: -22, right: 34, top: -8, bottom: 49 } as const;
 
 /**
  * The onboarding scene's worker, reused as the Pet's only visible element so

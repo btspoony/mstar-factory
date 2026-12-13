@@ -86,6 +86,23 @@ test("the panel action drives a real controller through check, download and rest
   expect(app.texts().some((text) => (ACTIONS as readonly string[]).includes(text))).toBe(false);
 });
 
+test("a non-onboarding console returns from Settings to the updates panel", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
+  await app.press("id:settings-open");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+
+  // The console toolbar stays in the Settings destination, so Settings never
+  // traps a non-onboarding user away from the update controls.
+  await app.press("id:shell-details");
+  await app.scroll("id:updates", 800);
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:发现新版本 0.2.0")), {
+    timeout: 15000,
+  });
+});
+
 test("a restored rollback stays visible in the update panel, honestly reported", async () => {
   const app = await open("./probes/update-panel/App.tsx", DESKTOP);
   const texts = app.texts();

@@ -46,6 +46,10 @@ jobs:
           nsh test src/host-proof-adapter.test.ts
           nsh test src/host-proof.probe.test.ts
           nsh test src/onboarding-flow.test.ts
+          nsh test src/appearance.test.ts
+          nsh test src/components/PetDock.test.tsx
+          nsh test src/foreman-presentation.test.ts
+          nsh test probes/factory-soft/App.test.tsx
       - run: pnpm typecheck
       # The desktop package is skipped here: its headless files ran above, and `nsh test` also
       # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
