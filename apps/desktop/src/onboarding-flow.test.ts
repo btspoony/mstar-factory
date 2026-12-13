@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
+import { buildDshGuidance } from "./dsh-check";
 import { createExternalDshController } from "./dsh-check-controller";
-import { EXTERNAL_REFERENCE } from "./external-guidance";
+import { buildEnvironmentGuidance, EXTERNAL_REFERENCE } from "./external-guidance";
 import type { HostProofTransport } from "./host-proof";
 import { createExternalNodeController } from "./node-check-controller";
 import {
@@ -36,6 +37,8 @@ const DSH_PASS: VerifiedDshPass = {
     workspaceDir: "opaque-workspace",
   },
 };
+const DSH_INSTALL = `npm install -g @deepseek-ai/dsh@${LOCK.dsh}`;
+const NODE_INSTALL = `open "https://nodejs.org/dist/v${LOCK.node}/"`;
 
 interface Gate<T> {
   promise: Promise<T>;
@@ -62,6 +65,12 @@ function accountSnap(overrides: Partial<AccountControllerSnapshot> = {}): Accoun
   return { status: "idle", cycleId: "c1", attemptId: 0, completion: null, ...overrides };
 }
 
+const nodeMissingGuide = (nodeFound: boolean, dshFound: boolean) =>
+  buildEnvironmentGuidance("missing", LOCK, { nodeFound, dshFound });
+
+const nodeRangeGuide = () =>
+  buildEnvironmentGuidance("incompatible", LOCK, { nodeFound: true, dshFound: false });
+
 function harness() {
   let nodeState = nodeSnap();
   let dshState = dshSnap();
@@ -69,61 +78,89 @@ function harness() {
   let nodeGate: Gate<NodeControllerSnapshot> | null = null;
   let dshGate: Gate<DshControllerSnapshot> | null = null;
   let accountGate: Gate<AccountControllerSnapshot> | null = null;
+  let cycles = 0;
   const calls = { node: 0, dsh: 0, account: 0, stop: 0, reopen: 0 };
 
+  // Each gate publishes only while it is still the controller's newest attempt, as the real
+  // controllers' attempt tokens do.
   const node: NodeCheckController = {
     state: () => nodeState,
     reopenSnapshot: () => (calls.reopen++, nodeState),
     check: () => {
       calls.node += 1;
-      nodeGate = deferred<NodeControllerSnapshot>();
-      nodeState = nodeSnap({ status: "checking", attemptId: calls.node });
-      return nodeGate.promise.then((next) => {
-        nodeState = next;
+      const gate = deferred<NodeControllerSnapshot>();
+      nodeGate = gate;
+      const cycleId = `cycle-${(cycles += 1)}`;
+      nodeState = nodeSnap({ status: "checking", cycleId, attemptId: calls.node });
+      return gate.promise.then((next) => {
+        if (nodeGate === gate) nodeState = next;
         return next;
       });
     },
     stop: () => {
       calls.stop += 1;
-      nodeState = nodeSnap({ status: "stopped", attemptId: nodeState.attemptId });
+      nodeGate = null;
+      nodeState = nodeSnap({ status: "stopped", cycleId: nodeState.cycleId, attemptId: nodeState.attemptId });
     },
   };
   const dsh: DshCheckController = {
     state: () => dshState,
     reopenSnapshot: () => (calls.reopen++, dshState),
-    check: () => {
+    check: (pass) => {
       calls.dsh += 1;
-      dshGate = deferred<DshControllerSnapshot>();
-      dshState = dshSnap({ status: "checking", attemptId: calls.dsh });
-      return dshGate.promise.then((next) => {
-        dshState = next;
+      const gate = deferred<DshControllerSnapshot>();
+      dshGate = gate;
+      dshState = dshSnap({ status: "checking", cycleId: pass.cycleId, attemptId: calls.dsh });
+      return gate.promise.then((next) => {
+        if (dshGate === gate) dshState = next;
         return next;
       });
     },
     stop: () => {
       calls.stop += 1;
-      dshState = dshSnap({ status: "stopped", attemptId: dshState.attemptId });
+      dshGate = null;
+      dshState = dshSnap({ status: "stopped", cycleId: dshState.cycleId, attemptId: dshState.attemptId });
     },
   };
   const account: AccountCheckController = {
     state: () => accountState,
     reopenSnapshot: () => (calls.reopen++, accountState),
-    check: () => {
+    check: (pass) => {
       calls.account += 1;
-      accountGate = deferred<AccountControllerSnapshot>();
-      accountState = accountSnap({ status: "checking", attemptId: calls.account });
-      return accountGate.promise.then((next) => {
-        accountState = next;
+      const gate = deferred<AccountControllerSnapshot>();
+      accountGate = gate;
+      accountState = accountSnap({ status: "checking", cycleId: pass.cycleId, attemptId: calls.account });
+      return gate.promise.then((next) => {
+        if (accountGate === gate) accountState = next;
         return next;
       });
     },
     stop: () => {
       calls.stop += 1;
-      accountState = accountSnap({ status: "stopped", attemptId: accountState.attemptId });
+      accountGate = null;
+      accountState = accountSnap({ status: "stopped", cycleId: accountState.cycleId, attemptId: accountState.attemptId });
     },
   };
 
   const flow = createOnboardingFlow({ node, dsh, account, reference: () => LOCK });
+  const stampNode = (next: NodeControllerSnapshot): NodeControllerSnapshot => {
+    const cycleId = nodeState.cycleId;
+    return {
+      ...next,
+      cycleId,
+      ...(next.verifiedNode === undefined ? {} : { verifiedNode: { ...next.verifiedNode, cycleId } }),
+    };
+  };
+  const stampAccount = (next: AccountControllerSnapshot): AccountControllerSnapshot => {
+    const cycleId = accountState.cycleId;
+    return {
+      ...next,
+      cycleId,
+      ...(next.completion === undefined || next.completion === null
+        ? {}
+        : { completion: { ...next.completion, cycleId } }),
+    };
+  };
   return {
     flow,
     calls,
@@ -136,18 +173,21 @@ function harness() {
     setAccount: (next: AccountControllerSnapshot) => {
       accountState = next;
     },
-    resolveNode: (next: NodeControllerSnapshot) => nodeGate?.resolve(next),
-    resolveDsh: (next: DshControllerSnapshot) => dshGate?.resolve(next),
-    resolveAccount: (next: AccountControllerSnapshot) => accountGate?.resolve(next),
+    resolveNode: (next: NodeControllerSnapshot) => nodeGate?.resolve(stampNode(next)),
+    resolveDsh: (next: DshControllerSnapshot) => dshGate?.resolve({ ...next, cycleId: dshState.cycleId }),
+    resolveAccount: (next: AccountControllerSnapshot) => accountGate?.resolve(stampAccount(next)),
     verifiedEnv: () => {
+      const cycleId = nodeState.cycleId;
       nodeState = nodeSnap({
         status: "verified",
+        cycleId,
         attemptId: 1,
         observedVersion: LOCK.node,
-        verifiedNode: NODE_PASS,
+        verifiedNode: { ...NODE_PASS, cycleId },
       });
       dshState = dshSnap({
         status: "verified",
+        cycleId,
         attemptId: 2,
         verifiedTarget: DSH_PASS.verifiedTarget,
       });
@@ -155,15 +195,33 @@ function harness() {
   };
 }
 
-function assertActionCardinality(flow: OnboardingFlow) {
+const COMPLETION = { complete: true, cycleId: "c1", conversationReady: false, dispatchReady: false } as const;
+
+function assertViewModel(flow: OnboardingFlow) {
   const vm = flow.state();
-  if (vm.primaryAction) expect(typeof vm.primaryAction.label).toBe("string");
+  expect(vm.rows.map((row) => row.id)).toEqual(["node", "dsh"]);
+  for (const row of vm.rows) {
+    expect(row.label.length).toBeGreaterThan(0);
+    expect(row.purpose.length).toBeGreaterThan(0);
+    expect(["waiting", "checking", "verified", "attention", "stopped"].includes(row.state)).toBe(true);
+    expect(row.status.length).toBeGreaterThan(0);
+  }
   if (vm.busy) {
     expect(vm.primaryAction).toBeNull();
     expect(vm.secondaryAction?.label).toBe("停止检查");
   } else {
     expect(vm.secondaryAction).toBeNull();
+    if (vm.scene === "start" || vm.finished) {
+      expect(vm.primaryAction).toBeNull();
+    } else {
+      expect(vm.primaryAction).not.toBeNull();
+    }
   }
+  expect(vm.needsAttention).toBe(["missing", "mismatch", "expired", "pending", "unavailable"].includes(vm.scene));
+  expect(vm.litFactory).toBe(vm.scene === "ok" || vm.scene === "finish");
+  expect(vm.finished).toBe(vm.scene === "finish");
+  expect(vm.conversationReady).toBe(false);
+  expect(vm.dispatchReady).toBe(false);
 }
 
 const SCENES: readonly OnboardingSceneId[] = [
@@ -171,7 +229,6 @@ const SCENES: readonly OnboardingSceneId[] = [
   "check",
   "stopped",
   "missing",
-  "guide",
   "mismatch",
   "login",
   "account",
@@ -182,90 +239,389 @@ const SCENES: readonly OnboardingSceneId[] = [
   "finish",
 ];
 
-test("all 13 r3 scenes derive from current controller snapshots with at most one primary action", async () => {
+async function settle(turns = 32): Promise<void> {
+  for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
+}
+
+test("every guided scene derives from current controller snapshots with one primary action", async () => {
   const h = harness();
   const seen = new Set<OnboardingSceneId>();
   const record = () => {
-    const vm = h.flow.state();
-    seen.add(vm.scene);
-    if (vm.busy) {
-      expect(vm.primaryAction).toBeNull();
-      expect(vm.secondaryAction?.label).toBe("停止检查");
-    } else {
-      expect(vm.primaryAction).not.toBeNull();
-      expect(vm.secondaryAction).toBeNull();
-    }
-    expect(vm.litFactory).toBe(vm.scene === "ok" || vm.scene === "finish");
-    expect(vm.conversationReady).toBe(false);
-    expect(vm.dispatchReady).toBe(false);
+    assertViewModel(h.flow);
+    seen.add(h.flow.state().scene);
   };
 
   record(); // start
-  h.flow.state().primaryAction!.run();
+  h.flow.start();
   record(); // check
   expect(h.calls.account).toBe(0);
   h.flow.state().secondaryAction!.run();
   record(); // stopped
 
   h.flow.state().primaryAction!.run();
-  h.resolveNode(nodeSnap({ status: "missing", code: "MISSING_TOOL", attemptId: 2 }));
-  await Promise.resolve();
-  await Promise.resolve();
+  h.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: false,
+      dshFound: false,
+      guidance: nodeMissingGuide(false, false),
+    }),
+  );
+  await settle();
   record(); // missing
-  expect(h.flow.state().disclosure.defaultOpen).toBe(false);
-  h.flow.state().primaryAction!.run();
-  record(); // guide
-  expect(h.flow.state().disclosure.defaultOpen).toBe(true);
+  expect(h.flow.state().rows[0]?.state).toBe("attention");
+  expect(h.flow.state().rows[1]?.state).toBe("waiting");
+  expect(h.flow.state().guide?.title).toBe("安装 Node.js");
 
   h.flow.state().primaryAction!.run();
-  h.resolveNode(nodeSnap({ status: "incompatible", code: "VERSION_MISMATCH", observedVersion: "22.0.0", attemptId: 3 }));
-  await Promise.resolve();
-  await Promise.resolve();
+  h.resolveNode(
+    nodeSnap({
+      status: "incompatible",
+      code: "VERSION_MISMATCH",
+      observedVersion: "22.0.0",
+      guidance: nodeRangeGuide(),
+    }),
+  );
+  await settle();
   record(); // mismatch
 
-  h.setNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, attemptId: 4 }));
-  h.setDsh(dshSnap({ status: "verified", verifiedTarget: DSH_PASS.verifiedTarget, attemptId: 5 }));
+  h.verifiedEnv();
   record(); // login
   h.flow.state().primaryAction!.run();
   record(); // account
-  h.resolveAccount(accountSnap({ status: "expired", attemptId: 6 }));
-  await Promise.resolve();
-  await Promise.resolve();
+  h.resolveAccount(accountSnap({ status: "expired", code: "ACCOUNT_QUERY_FAILED" }));
+  await settle();
   record(); // expired
   h.flow.state().primaryAction!.run();
   record(); // account retry
   h.resolveAccount(
     accountSnap({
       status: "verified",
-      attemptId: 7,
       completion: { complete: true, cycleId: "c1", conversationReady: false, dispatchReady: false },
     }),
   );
-  await Promise.resolve();
-  await Promise.resolve();
+  await settle();
   record(); // ok
   h.flow.state().primaryAction!.run();
   record(); // finish
 
-  h.flow.state().primaryAction!.run();
-  record(); // check again
-  h.resolveNode(nodeSnap({ status: "unverified", code: "TIMEOUT", attemptId: 7, previouslyVerified: true }));
-  await Promise.resolve();
-  await Promise.resolve();
+  h.setNode(nodeSnap({ status: "unverified", code: "TIMEOUT", previouslyVerified: true }));
   record(); // pending
-
-  h.flow.state().primaryAction!.run();
-  h.resolveNode(nodeSnap({ status: "stopped", attemptId: 8 }));
-  await Promise.resolve();
-  await Promise.resolve();
   h.setNode(nodeSnap({ status: "unverified", code: "HOST_PATH_UNAVAILABLE", previouslyVerified: false }));
-  h.setDsh(dshSnap());
   record(); // unavailable
 
   expect([...seen].sort()).toEqual([...SCENES].sort());
 });
 
-test("a prior verified pass followed by an unverified recheck renders pending, never missing or ok", async () => {
+test("start launches once and neither a second start nor a reopen spawns another probe", () => {
+  const h = harness();
+
+  h.flow.start();
+  h.flow.start();
+  h.flow.reopenSnapshot();
+
+  expect(h.calls.node).toBe(1);
+  expect(h.calls.dsh).toBe(0);
+  expect(h.flow.state().scene).toBe("check");
+  expect(h.flow.state().rows[0]?.state).toBe("checking");
+  expect(h.flow.state().rows[1]?.state).toBe("waiting");
+});
+
+test("a lone compatible Node ticks immediately while only DSH gets the guide", async () => {
+  const h = harness();
+  h.flow.start();
+  h.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: true,
+      dshFound: false,
+      observedVersion: LOCK.node,
+      guidance: nodeMissingGuide(true, false),
+    }),
+  );
+  await settle();
+
+  const vm = h.flow.state();
+  expect(vm.scene).toBe("missing");
+  expect(h.calls.dsh).toBe(0);
+  expect(h.calls.account).toBe(0);
+  expect(vm.rows[0]).toMatchObject({ id: "node", label: "Node.js", purpose: "运行 DSH", state: "verified" });
+  expect(vm.rows[1]).toMatchObject({ id: "dsh", label: "DSH", purpose: "连接 Foreman", state: "attention" });
+  expect(vm.guide?.title).toBe("安装 DSH");
+  expect(vm.guide?.steps.some((step) => step.command === DSH_INSTALL)).toBe(true);
+
+  // Installing DSH and rechecking now proves the pair; the account stays an explicit action.
+  h.flow.state().primaryAction!.run();
+  h.resolveNode(
+    nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node, attemptId: 1 }),
+  );
+  await settle();
+  expect(h.calls.dsh).toBe(1);
+  h.resolveDsh(dshSnap({ status: "verified", verifiedTarget: DSH_PASS.verifiedTarget, attemptId: 2 }));
+  await settle();
+
+  const login = h.flow.state();
+  expect(login.scene).toBe("login");
+  expect(login.rows.map((row) => row.state)).toEqual(["verified", "verified"]);
+  expect(login.guide).toBeNull();
+  expect(login.primaryAction?.label).toBe("检查账号");
+  expect(h.calls.account).toBe(0);
+  expect(h.calls.node).toBe(2);
+});
+
+test("a too-old lone Node is a version blocker, not a DSH installation", async () => {
+  const h = harness();
+  h.flow.start();
+  h.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: true,
+      dshFound: false,
+      observedVersion: "22.14.0",
+      guidance: nodeRangeGuide(),
+    }),
+  );
+  await settle();
+
+  const vm = h.flow.state();
+  expect(vm.scene).toBe("mismatch");
+  expect(vm.rows[0]).toMatchObject({ state: "attention", status: "版本不兼容" });
+  expect(vm.rows[1]).toMatchObject({ state: "waiting", status: "等待 Node 通过" });
+  expect(vm.guide?.title).toBe("更换兼容的 Node.js");
+  expect(vm.guide?.steps.some((step) => step.command !== undefined)).toBe(false);
+  expect(JSON.stringify(vm.guide)).not.toContain("npm install");
+  expect(h.calls.dsh).toBe(0);
+});
+
+test("both missing names Node first and never offers a DSH install yet", async () => {
+  const h = harness();
+  h.flow.start();
+  h.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: false,
+      dshFound: false,
+      guidance: nodeMissingGuide(false, false),
+    }),
+  );
+  await settle();
+
+  const vm = h.flow.state();
+  expect(vm.scene).toBe("missing");
+  expect(vm.rows[0]?.state).toBe("attention");
+  expect(vm.rows[1]?.state).toBe("waiting");
+  expect(vm.guide?.title).toBe("安装 Node.js");
+  expect(vm.guide?.steps.some((step) => step.command === NODE_INSTALL)).toBe(true);
+  expect(JSON.stringify(vm.guide)).not.toContain("npm install");
+});
+
+test("DSH version, profile and transient failures stay distinct", async () => {
+  const cases = [
+    {
+      code: "VERSION_MISMATCH",
+      status: "incompatible" as const,
+      guide: buildDshGuidance("incompatible", LOCK, "VERSION_MISMATCH"),
+      title: "更换 DSH 版本",
+      statusText: "版本不兼容",
+      hasCommand: true,
+    },
+    {
+      code: "PROFILE_MISMATCH",
+      status: "incompatible" as const,
+      guide: buildDshGuidance("incompatible", LOCK, "PROFILE_MISMATCH"),
+      title: "准备 Foreman 专用配置",
+      statusText: "缺少专用配置",
+      hasCommand: false,
+    },
+    {
+      code: "TIMEOUT",
+      status: "unverified" as const,
+      guide: buildDshGuidance("unverified", LOCK, "TIMEOUT"),
+      title: "重新确认 DSH",
+      statusText: "暂时无法确认",
+      hasCommand: false,
+    },
+  ];
+
+  for (const candidate of cases) {
+    const h = harness();
+    h.flow.start();
+    h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+    await settle();
+    h.resolveDsh(
+      dshSnap({
+        status: candidate.status,
+        code: candidate.code,
+        guidance: candidate.guide,
+        attemptId: 1,
+      }),
+    );
+    await settle();
+
+    const vm = h.flow.state();
+    expect(vm.scene).toBe(candidate.status === "unverified" ? "unavailable" : "mismatch");
+    expect(vm.rows[0]?.state).toBe("verified");
+    expect(vm.rows[1]?.state).toBe("attention");
+    expect(vm.rows[1]?.status).toBe(candidate.statusText);
+    expect(vm.guide?.title).toBe(candidate.title);
+    expect(vm.guide?.steps.some((step) => step.command !== undefined)).toBe(candidate.hasCommand);
+    if (candidate.hasCommand) {
+      expect(vm.guide?.steps.some((step) => step.command === DSH_INSTALL)).toBe(true);
+    }
+    expect(JSON.stringify(vm.guide)).not.toContain("不会");
+  }
+});
+
+test("a Node timeout is recovery, never an install claim", async () => {
+  const h = harness();
+  h.flow.start();
+  h.resolveNode(
+    nodeSnap({
+      status: "unverified",
+      code: "TIMEOUT",
+      guidance: buildEnvironmentGuidance("unverified", LOCK),
+    }),
+  );
+  await settle();
+
+  const vm = h.flow.state();
+  expect(vm.scene).toBe("unavailable");
+  expect(vm.rows[0]?.state).toBe("attention");
+  expect(vm.rows[1]?.state).toBe("waiting");
+  expect(vm.guide?.title).toBe("重新确认环境");
+  expect(vm.guide?.steps.some((step) => step.command !== undefined)).toBe(false);
+});
+
+test("stopping drops the late reply and never grants a completion", async () => {
+  const h = harness();
+  h.flow.start();
+  h.flow.state().secondaryAction!.run();
+  expect(h.flow.state().scene).toBe("stopped");
+  expect(h.flow.state().rows[0]?.state).toBe("stopped");
+  expect(h.flow.state().rows[1]?.state).toBe("waiting");
+  expect(h.flow.state().guide).toBeNull();
+
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS }));
+  await settle();
+
+  expect(h.flow.state().scene).toBe("stopped");
+  expect(h.calls.dsh).toBe(0);
+  expect(h.flow.state().finished).toBe(false);
+});
+
+test("a real away and return retries an installation wait exactly once", async () => {
+  const h = harness();
+  h.flow.start();
+  h.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: false,
+      dshFound: false,
+      guidance: nodeMissingGuide(false, false),
+    }),
+  );
+  await settle();
+  expect(h.calls.node).toBe(1);
+
+  h.flow.setFocused(false);
+  h.flow.setFocused(true);
+  expect(h.calls.node).toBe(2);
+  h.flow.setFocused(true);
+  expect(h.calls.node).toBe(2);
+
+  // The one retry settles back on the same blocker, so a fresh edge can retry again.
+  h.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: false,
+      dshFound: false,
+      guidance: nodeMissingGuide(false, false),
+    }),
+  );
+  await settle();
+  // An in-app retry supersedes the edge; the return after it does not recheck again.
+  h.flow.setFocused(false);
+  h.flow.state().primaryAction!.run();
+  expect(h.calls.node).toBe(3);
+  h.flow.setFocused(true);
+  expect(h.calls.node).toBe(3);
+});
+
+test("a timeout and an in-flight check never open a return recheck", async () => {
+  const timedOut = harness();
+  timedOut.flow.start();
+  timedOut.resolveNode(
+    nodeSnap({
+      status: "unverified",
+      code: "TIMEOUT",
+      guidance: buildEnvironmentGuidance("unverified", LOCK),
+    }),
+  );
+  await settle();
+  timedOut.flow.setFocused(false);
+  timedOut.flow.setFocused(true);
+  expect(timedOut.calls.node).toBe(1);
+
+  const inFlight = harness();
+  inFlight.flow.start();
+  inFlight.flow.setFocused(false);
+  inFlight.resolveNode(
+    nodeSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      nodeFound: false,
+      dshFound: false,
+      guidance: nodeMissingGuide(false, false),
+    }),
+  );
+  await settle();
+  inFlight.flow.setFocused(true);
+  expect(inFlight.calls.node).toBe(1);
+});
+
+test("a DSH installation wait rechecks only DSH in the same cycle", async () => {
+  const h = harness();
+  h.flow.start();
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  h.resolveDsh(
+    dshSnap({
+      status: "missing",
+      code: "MISSING_TOOL",
+      guidance: buildDshGuidance("missing", LOCK),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+  expect(h.flow.state().rows[0]?.state).toBe("verified");
+  expect(h.flow.state().rows[1]?.state).toBe("attention");
+  expect(h.calls.dsh).toBe(1);
+
+  h.flow.setFocused(false);
+  h.flow.setFocused(true);
+
+  expect(h.calls.node).toBe(1);
+  expect(h.calls.dsh).toBe(2);
+});
+
+test("waiting for the account never opens an environment recheck on focus", async () => {
+  const h = harness();
+  h.verifiedEnv();
+  expect(h.flow.state().scene).toBe("login");
+  h.flow.setFocused(false);
+  h.flow.setFocused(true);
+  expect(h.calls.node).toBe(0);
+  expect(h.calls.dsh).toBe(0);
+  expect(h.calls.account).toBe(0);
+});
+
+test("the Hub opens only from a valid completion, and reset leaves it", async () => {
   const h = harness();
   h.verifiedEnv();
   h.flow.state().primaryAction!.run(); // 检查账号
@@ -275,103 +631,47 @@ test("a prior verified pass followed by an unverified recheck renders pending, n
       completion: { complete: true, cycleId: "c1", conversationReady: false, dispatchReady: false },
     }),
   );
-  await Promise.resolve();
-  await Promise.resolve();
+  await settle();
   expect(h.flow.state().scene).toBe("ok");
+  expect(h.flow.state().finished).toBe(false);
 
   h.flow.state().primaryAction!.run(); // 完成设置
   expect(h.flow.state().scene).toBe("finish");
-  h.flow.state().primaryAction!.run(); // 重新检查
-  expect(h.flow.state().scene).toBe("check");
-  h.resolveNode(nodeSnap({ status: "unverified", code: "HOST_PATH_UNAVAILABLE", previouslyVerified: true }));
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(h.flow.state().scene).toBe("pending");
-  expect(h.flow.state().litFactory).toBe(false);
+  expect(h.flow.state().finished).toBe(true);
+  expect(h.flow.state().primaryAction).toBeNull();
+
+  h.flow.reset();
+  expect(h.flow.state().finished).toBe(false);
+  expect(h.flow.state().scene).toBe("ok");
 });
 
-test("an unauthenticated account answer stays on the account stage and never opens a login URL", async () => {
+test("a stale completion never opens the Hub", () => {
   const h = harness();
-  h.verifiedEnv();
-  expect(h.flow.state().scene).toBe("login");
-  expect(h.flow.state().primaryAction?.label).toBe("检查账号");
-  h.flow.state().primaryAction!.run();
-  h.resolveAccount(accountSnap({ status: "unauthenticated", code: "ACCOUNT_ROUTE_UNAVAILABLE" }));
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(h.flow.state().scene).toBe("login");
-  expect(h.flow.state().stage).toBe(1);
-  expect(h.flow.state().primaryAction?.label).toBe("重新检查账号");
-
-  h.flow.state().primaryAction!.run();
-  h.resolveAccount(accountSnap({ status: "expired", code: "ACCOUNT_QUERY_FAILED" }));
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(h.flow.state().scene).toBe("expired");
-  expect(h.flow.state().needsAttention).toBe(true);
-  expect(h.flow.state().primaryAction?.label).toBe("重新检查账号");
-});
-
-test("stopping an in-flight check drops its late reply, and retry isolates the newer attempt", async () => {
-  const h = harness();
-  h.flow.state().primaryAction!.run();
-  const firstVm = h.flow.state();
-  expect(firstVm.scene).toBe("check");
-  firstVm.secondaryAction!.run();
-  expect(h.calls.stop).toBeGreaterThan(0);
-  expect(h.flow.state().scene).toBe("stopped");
-
-  h.flow.state().primaryAction!.run();
-  expect(h.flow.state().scene).toBe("check");
-  // Late resolution from the superseded controller call must not advance the flow.
-  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS }));
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(h.calls.dsh).toBe(1);
-});
-
-test("hide/reopen preserves an active check without spawning duplicate probes", () => {
-  const h = harness();
-  h.flow.state().primaryAction!.run();
-  expect(h.flow.state().scene).toBe("check");
-  const reopened = h.flow.reopenSnapshot();
-  expect(reopened.scene).toBe("check");
-  expect(reopened.busy).toBe(true);
-  expect(reopened.secondaryAction?.label).toBe("停止检查");
-  expect(h.calls.node).toBe(1);
-  expect(h.calls.reopen).toBeGreaterThan(0);
-});
-
-test("account stale-runtime refusal requires rechecking the environment rather than switching runtimes", async () => {
-  const h = harness();
-  h.verifiedEnv();
-  h.flow.state().primaryAction!.run();
-  h.resolveAccount(accountSnap({ status: "unverified", code: "ACCOUNT_STALE_RUNTIME" }));
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(h.flow.state().scene).toBe("unavailable");
-  h.flow.state().primaryAction!.run(); // 查看终端指引
-  expect(h.flow.state().scene).toBe("guide");
-  h.flow.state().primaryAction!.run(); // 重新检查
-  expect(h.flow.state().scene).toBe("check");
-  expect(h.calls.account).toBe(1);
+  h.setAccount(
+    accountSnap({ status: "verified", cycleId: "other", completion: { ...COMPLETION, cycleId: "other" } }),
+  );
+  expect(h.flow.state().scene).toBe("start");
+  expect(h.flow.state().finished).toBe(false);
 });
 
 test("secret-shaped diagnostic text never reaches the view model", () => {
   const h = harness();
-  h.setNode(nodeSnap({ status: "unverified", summary: "failed with sk-1234567890abcdef1234567890abcdef" }));
+  h.setNode({
+    ...nodeSnap({ status: "unverified", code: "HOST_PATH_UNAVAILABLE" }),
+    summary: "failed with sk-1234567890abcdef1234567890abcdef",
+  } as NodeControllerSnapshot);
   const serialized = JSON.stringify(h.flow.state());
   expect(serialized).not.toContain("sk-1234567890abcdef");
-  expect(serialized).toContain("[redacted]");
 });
 
-test("the flow exposes no timer, preview or replay controls", () => {
-  const { flow } = harness();
-  assertActionCardinality(flow);
-  const state = flow.state();
+test("the view model exposes no timer, preview, replay, hint or disclosure", () => {
+  const h = harness();
+  const state = h.flow.state();
   const serialized = JSON.stringify(state);
-  expect(serialized).toContain('"scene"');
-  expect(serialized.toLowerCase()).not.toMatch(/timer|preview|replay/);
+  expect(serialized).toContain('"rows"');
+  expect(serialized).toContain('"guide"');
+  expect(serialized).not.toContain("disclosure");
+  expect(serialized).not.toContain("hint");
   const keys: string[] = [];
   const collect = (value: unknown): void => {
     if (value === null || typeof value !== "object") return;
@@ -387,6 +687,31 @@ test("the flow exposes no timer, preview or replay controls", () => {
     if (action === null) continue;
     expect(action.label.toLowerCase()).not.toMatch(/timer|preview|replay/);
     expect(typeof action.run).toBe("function");
+  }
+});
+
+test("visible commands are built from the lock and never ask for a self-check", async () => {
+  const cases = [
+    { nodeFound: false, dshFound: true, command: NODE_INSTALL },
+    { nodeFound: true, dshFound: false, command: DSH_INSTALL },
+  ];
+  for (const candidate of cases) {
+    const h = harness();
+    h.flow.start();
+    h.resolveNode(
+      nodeSnap({
+        status: "missing",
+        code: "MISSING_TOOL",
+        nodeFound: candidate.nodeFound,
+        dshFound: candidate.dshFound,
+        guidance: nodeMissingGuide(candidate.nodeFound, candidate.dshFound),
+      }),
+    );
+    await settle();
+    const vm = h.flow.state();
+    expect(vm.guide?.steps.some((step) => step.command === candidate.command)).toBe(true);
+    const serialized = JSON.stringify(vm);
+    expect(serialized).not.toMatch(/command -v|--version|sudo|不会/);
   }
 });
 
@@ -479,10 +804,6 @@ function realControllers(script: {
   return { flow, node, dsh, account };
 }
 
-async function settle(turns = 32): Promise<void> {
-  for (let turn = 0; turn < turns; turn += 1) await Promise.resolve();
-}
-
 test("an account verdict from a superseded cycle never blocks the next cycle's login", async () => {
   const failures: readonly { readonly name: string; readonly answer: ScriptedAnswer }[] = [
     { name: "unverified", answer: null },
@@ -516,7 +837,7 @@ test("an account verdict from a superseded cycle never blocks the next cycle's l
       account: [failure.answer, ACCOUNT_VERIFIED_ANSWER],
     });
 
-    flow.state().primaryAction!.run(); // 检查已有环境
+    flow.start();
     await settle();
     expect(flow.state().scene).toBe("login");
 
@@ -554,7 +875,7 @@ test("a superseded DSH verdict never masks the current node failure", async () =
     readonly firstScene: string;
     readonly scene: string;
   }[] = [
-    { name: "stopped", dsh: "hold", node: nodeMissingAnswer(), firstScene: "stopped", scene: "missing" },
+    { name: "stopped", dsh: "hold", node: nodeMissingAnswer(), firstScene: "stopped", scene: "pending" },
     { name: "missing", dsh: dshMissingAnswer(), node: null, firstScene: "missing", scene: "pending" },
     { name: "incompatible", dsh: dshIncompatibleAnswer(), node: null, firstScene: "mismatch", scene: "pending" },
   ];
@@ -566,7 +887,7 @@ test("a superseded DSH verdict never masks the current node failure", async () =
       account: [],
     });
 
-    flow.state().primaryAction!.run(); // 检查已有环境
+    flow.start();
     await settle();
     if (failure.dsh === "hold") {
       expect(flow.state().scene).toBe("check");

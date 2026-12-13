@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { DESKTOP_NODE_RANGE } from "./node-check";
 import { createExternalNodeController, nodeTickEvidence } from "./node-check-controller";
 import type { HostProofTransport } from "./host-proof";
 
@@ -107,6 +108,34 @@ test("ticks a standalone Node only for a compatible version the search validated
     expect(snapshot.verifiedNode).toBeUndefined();
     expect(snapshot.nodeFound).toBe(candidate.nodeFound);
     expect(nodeTickEvidence(snapshot)).toBe(candidate.tick);
+  }
+});
+
+test("a missing DSH beside a lone node guides the version the person can act on", async () => {
+  const cases = [
+    { version: "v24.23.0", kind: "missing", heading: "安装 DSH", command: true },
+    { version: "v22.14.0", kind: "incompatible", heading: "更换兼容的 Node.js", command: false },
+  ] as const;
+  for (const candidate of cases) {
+    const controller = createExternalNodeController({
+      transport: () =>
+        Promise.resolve(missingAnswer({ nodeFound: true, dshFound: false, nodeVersion: candidate.version })),
+      schedule: manualSchedule().schedule,
+      newCycleId: () => "cycle-1",
+    });
+
+    const snapshot = await controller.check();
+
+    expect(snapshot.observedVersion).toBe(candidate.version.slice(1));
+    expect(snapshot.guidance?.kind).toBe(candidate.kind);
+    expect(snapshot.guidance?.heading).toBe(candidate.heading);
+    const serialized = JSON.stringify(snapshot.guidance);
+    expect(serialized.includes("npm install")).toBe(candidate.command);
+    if (!candidate.command) {
+      // The too-old lone node must not be sent to install DSH before its Node works.
+      expect(serialized).toContain(DESKTOP_NODE_RANGE);
+      expect(serialized).not.toContain("nodejs.org");
+    }
   }
 });
 

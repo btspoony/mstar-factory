@@ -168,20 +168,28 @@ test("diagnostics leave redacted", () => {
 });
 
 test("guidance is structured read-only text with no execution hook", () => {
+  const reference = { node: LOCKED_NODE, dsh: LOCKED_DSH };
   for (const kind of ["missing", "incompatible", "unverified"] as const) {
-    const guidance = buildDshGuidance(kind, { node: LOCKED_NODE, dsh: LOCKED_DSH });
+    const guidance = buildDshGuidance(kind, reference);
     expect(guidance.kind).toBe(kind);
     expect(guidance.heading.length).toBeGreaterThan(0);
     expect(guidance.steps.length).toBeGreaterThan(0);
-    expect(guidance.references).toEqual({ node: LOCKED_NODE, dsh: LOCKED_DSH });
-    expect(guidance.note.length).toBeGreaterThan(0);
+    expect(guidance.references).toEqual(reference);
     const nested = [...Object.values(guidance), ...guidance.steps.flatMap((step) => Object.values(step))];
     expect(nested.some((value) => typeof value === "function")).toBe(false);
+    const serialized = JSON.stringify(guidance);
+    expect(serialized).not.toContain("不会");
+    expect(serialized).not.toMatch(/command -v|--version|sudo/);
   }
-  const detail = buildDshGuidance("incompatible", { node: LOCKED_NODE, dsh: LOCKED_DSH })
-    .steps.map((step) => `${step.detail} ${step.command ?? ""}`)
-    .join(" ");
-  expect(detail).toContain("DSH_HOME");
-  expect(detail).toContain("~/.dsh");
-  expect(detail).toContain("tool-subagent");
+
+  // A version replacement names the exact pin; a profile gap has its own heading and no command.
+  const version = buildDshGuidance("incompatible", reference, "VERSION_MISMATCH");
+  expect(version.heading).toBe("更换 DSH 版本");
+  expect(version.steps.some((step) => step.command === `npm install -g @deepseek-ai/dsh@${LOCKED_DSH}`)).toBe(true);
+
+  const profile = buildDshGuidance("incompatible", reference, "PROFILE_MISMATCH");
+  expect(profile.heading).toBe("准备 Foreman 专用配置");
+  expect(profile.heading).not.toBe(version.heading);
+  expect(profile.steps.some((step) => step.command !== undefined)).toBe(false);
+  expect(JSON.stringify(profile)).toContain("Foreman 专用配置");
 });

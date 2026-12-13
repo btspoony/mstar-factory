@@ -287,7 +287,7 @@ test("guidance names the dedicated Foreman DSH environment without a URL or cred
   const fake = deferredTransport();
   const controller = createExternalAccountController({ transport: fake.transport, cycleId: "cycle-1" });
   const guidance = controller.state().guidance;
-  expect(guidance.summary).toContain("Foreman DSH");
+  expect(guidance.summary).toContain("Foreman 专用的 DSH");
   expect(guidance.items.length).toBeGreaterThan(0);
   expect(JSON.stringify(guidance)).not.toContain("http");
   expect(/密码|口令|token|凭据值/i.test(guidance.summary)).toBe(false);

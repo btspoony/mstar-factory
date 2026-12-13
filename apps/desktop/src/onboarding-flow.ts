@@ -1,17 +1,21 @@
 /**
- * The 13-scene external-first onboarding view model over P54 (Node), P55 (DSH)
- * and P56 (account) controllers. Pure orchestration: no timers, no simulated
- * progress, no browser/terminal openers and no credential reads.
+ * The guided setup view model over P54 (Node), P55 (DSH) and P56 (account) controllers.
+ * It starts once, follows the two real checks in order, and publishes a row per component plus
+ * one guide for the first blocker. Pure orchestration: no timers, no simulated progress, no
+ * browser/terminal openers and no credential reads.
  */
 import { createExternalAccountController } from "./account-check-controller";
-import { redactHostText, type HostProofReasonCode, type HostProofTransport } from "./host-proof";
+import type { DshGuidance } from "./dsh-check";
+import type { ExternalGuidance } from "./external-guidance";
+import { satisfiesExternalNodeRange } from "./node-check";
+import { nodeTickEvidence } from "./node-check-controller";
+import type { HostProofReasonCode, HostProofTransport } from "./host-proof";
 
 export type OnboardingSceneId =
   | "start"
   | "check"
   | "stopped"
   | "missing"
-  | "guide"
   | "mismatch"
   | "login"
   | "account"
@@ -28,10 +32,29 @@ export interface OnboardingAction {
   readonly run: () => void;
 }
 
-export interface OnboardingDisclosure {
-  readonly summary: string;
-  readonly defaultOpen: boolean;
-  readonly items: readonly { readonly term: string; readonly detail: string }[];
+export type OnboardingRowId = "node" | "dsh";
+
+export type OnboardingRowState = "waiting" | "checking" | "verified" | "attention" | "stopped";
+
+/** One always-visible setup row: the component, what it does, and this cycle's true state. */
+export interface OnboardingRow {
+  readonly id: OnboardingRowId;
+  readonly label: string;
+  readonly purpose: string;
+  readonly state: OnboardingRowState;
+  readonly status: string;
+}
+
+export interface OnboardingGuideStep {
+  readonly title: string;
+  readonly detail: string;
+  /** The exact line the copy control duplicates; never executed by the application. */
+  readonly command?: string;
+}
+
+export interface OnboardingGuide {
+  readonly title: string;
+  readonly steps: readonly OnboardingGuideStep[];
 }
 
 export interface OnboardingViewModel {
@@ -40,13 +63,16 @@ export interface OnboardingViewModel {
   /** Lit only when environment and account both hold fresh same-cycle proof. */
   readonly litFactory: boolean;
   readonly title: string;
-  readonly hint: string;
   readonly busy: boolean;
   readonly needsAttention: boolean;
+  readonly rows: readonly OnboardingRow[];
+  /** The first blocker's actionable steps; null once nothing blocks setup. */
+  readonly guide: OnboardingGuide | null;
+  /** Only after the user enters the Hub from a valid completion. */
+  readonly finished: boolean;
   readonly primaryAction: OnboardingAction | null;
   /** Only a running check offers 停止检查, alongside no primary action. */
   readonly secondaryAction: OnboardingAction | null;
-  readonly disclosure: OnboardingDisclosure;
   readonly conversationReady: false;
   readonly dispatchReady: false;
 }
@@ -73,11 +99,16 @@ export interface NodeControllerSnapshot {
   readonly status: EnvironmentCheckStatus;
   readonly cycleId: string;
   readonly attemptId: number;
+  /** The node version this attempt observed; for a pair that is the only standalone proof. */
   readonly observedVersion?: string | null;
+  /** What the completed search answered about each executable; absent when it never named it. */
+  readonly nodeFound?: boolean;
+  readonly dshFound?: boolean;
   readonly verifiedNode?: VerifiedNodeProof;
   readonly code?: HostProofReasonCode | null;
   readonly previouslyVerified: boolean;
-  readonly summary?: string | null;
+  /** Read-only guidance the controller published for its own blocking state. */
+  readonly guidance?: ExternalGuidance | null;
 }
 
 /** P54's controller contract; structurally satisfied by `createExternalNodeController`. */
@@ -113,6 +144,8 @@ export interface DshControllerSnapshot {
   readonly code?: string | null;
   readonly previouslyVerified: boolean;
   readonly summary?: string | null;
+  /** Read-only guidance the controller published for its own blocking state. */
+  readonly guidance?: DshGuidance | null;
 }
 
 /** P55's controller contract; structurally satisfied by `createExternalDshController`. */
@@ -175,18 +208,28 @@ export interface OnboardingFlowDeps {
 
 export interface OnboardingFlow {
   state(): OnboardingViewModel;
+  /** The shell's one automatic launch; later calls are no-ops. */
+  start(): void;
+  /** A real away/return edge; only an installation wait rechecks, and only once. */
+  setFocused(focused: boolean): void;
   /** Re-syncs from the controllers after the console window is shown again. */
   reopenSnapshot(): OnboardingViewModel;
-  /** Drops transient guidance/completion navigation and any in-flight reply. */
+  /** Drops transient completion navigation and any in-flight reply. */
   reset(): OnboardingViewModel;
   subscribe(listener: () => void): () => void;
 }
 
-type UiPhase = "idle" | "guide" | "finished";
+type UiPhase = "idle" | "finished";
+
+type BlockerReason = "missing" | "version" | "profile" | "unverified";
+
+interface Blocker {
+  readonly row: OnboardingRowId;
+  readonly reason: BlockerReason;
+}
 
 const ATTENTION_SCENES: Readonly<Record<string, true>> = {
   missing: true,
-  guide: true,
   mismatch: true,
   expired: true,
   pending: true,
@@ -194,122 +237,19 @@ const ATTENTION_SCENES: Readonly<Record<string, true>> = {
 };
 
 const TITLE: Record<OnboardingSceneId, string> = {
-  start: "连接你的 Foreman",
+  start: "准备运行环境",
   check: "正在检查环境",
   stopped: "检查已停止",
-  missing: "需要配置运行环境",
-  guide: "在终端中准备环境",
-  mismatch: "当前环境不匹配",
+  missing: "安装缺少的组件",
+  mismatch: "调整当前环境",
   login: "确认 DeepSeek 账号",
   account: "正在确认账号",
   expired: "需要重新登录",
-  pending: "当前环境未验证",
+  pending: "本次检查未通过",
   unavailable: "暂时无法验证",
-  ok: "本次检查通过",
+  ok: "运行环境已就绪",
   finish: "已完成设置",
 };
-
-function environmentDisclosure(reference: ReleaseReference, open: boolean): OnboardingDisclosure {
-  const version = safeVersion(reference.node);
-  const dsh = safeVersion(reference.dsh);
-  return {
-    summary: "终端检查步骤",
-    defaultOpen: open,
-    items: [
-      { term: "1 · 查看已有工具", detail: "可在终端手动运行 command -v node; command -v dsh。命令仅供查看，应用不会执行。" },
-      {
-        term: "2 · 对照当前版本",
-        detail: `参考环境：Node ${version}、DSH ${dsh}。缺少兼容版本时请为 Foreman 单独配置，保留日常使用的版本，不必覆盖全局安装。`,
-      },
-      {
-        term: "3 · 返回复检",
-        detail:
-          "检查会自动加载默认 shell 的启动文件并读取 PATH；旧标签页里临时切换的版本，新开终端可能不生效。终端找到命令不代表应用已验证，完成后请回到这里重新检查。",
-      },
-    ],
-  };
-}
-
-function safeVersion(value: string): string {
-  return /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/.test(value) ? value : "未知";
-}
-
-function hintFor(scene: OnboardingSceneId, summary?: string | null): string {
-  const detail = summary ? redactHostText(summary) : "";
-  switch (scene) {
-    case "start":
-      return "优先使用已有的 Node 和 DSH。晨星工厂只检查环境，不会安装软件或改动你的配置。";
-    case "check":
-      return "正在自动读取默认终端的启动配置，确认 Node、DSH 和 Foreman 专用工作区是否匹配。不会打开终端窗口。";
-    case "stopped":
-      return "没有更改你的环境或外部登录。你可以随时重新检查。";
-    case "missing":
-      return "没有找到可用的环境。请在终端完成配置，再回来检查。";
-    case "guide":
-      return "打开终端，按下方指引检查 Node 和 DSH。完成后回到这里，重新检查。";
-    case "mismatch":
-      return "已找到的运行环境版本、组合或专用配置与 Foreman 不兼容。请在外部单独配置兼容环境，保留日常使用的版本。";
-    case "login":
-      return detail
-        ? `环境检查通过。${detail}`
-        : "环境检查通过。请在 Foreman 专用的 DSH 环境中确认登录，再回来检查账号。应用不会打开浏览器或读取凭证。";
-    case "account":
-      return "正在等待 Foreman 返回本次账号检查结果。不读取你的凭证。";
-    case "expired":
-      return "请在 Foreman 的 DSH 环境中重新登录，再回到这里检查。";
-    case "pending":
-      return "上次检查通过，但本次没有收到有效响应（可能是启动脚本提示、超时或运行时发生变化）。请确认外部环境可用后重新检查环境。";
-    case "unavailable":
-      return detail
-        ? `暂时无法取得有效响应。${detail}`
-        : "终端里的检查结果不能证明应用能连接 Foreman。请检查外部配置，稍后再试。";
-    case "ok":
-      return "Foreman 的环境和账号已确认。对话和工单尚未开放。";
-    case "finish":
-      return "你可以关闭窗口。下次打开应用时，我们会重新确认环境。对话和工单尚未开放。";
-  }
-}
-
-function disclosureFor(
-  scene: OnboardingSceneId,
-  stage: OnboardingStage,
-  reference: ReleaseReference,
-): OnboardingDisclosure {
-  if (scene === "guide") return environmentDisclosure(reference, true);
-  if (scene === "missing" || scene === "mismatch" || scene === "unavailable" || scene === "pending") {
-    return environmentDisclosure(reference, false);
-  }
-  if (stage === 1 || stage === 2) {
-    return {
-      summary: stage === 1 ? "为什么要在 DSH 中登录？" : "检查范围说明",
-      defaultOpen: false,
-      items: [
-        {
-          term: "凭证只交给 DSH",
-          detail: "请在 Foreman 专用的 DSH 环境中完成外部登录。个人 DSH 的登录状态不能代替本次确认，应用不读取凭证文件。",
-        },
-        {
-          term: "停止与关闭的边界",
-          detail: "停止检查或关闭窗口只结束应用的本次检查，不会取消、接管或清理你在外部终端中的登录操作。",
-        },
-      ],
-    };
-  }
-  return {
-    summary: "会检查什么？",
-    defaultOpen: false,
-    items: [
-      {
-        term: "运行环境",
-        detail: "自动检查默认 shell 启动配置中的 Node、DSH 和 Foreman 专用配置，不打开终端窗口，也不安装或修改软件。",
-      },
-      {
-        term: "当前参考版本",
-        detail: `Node ${safeVersion(reference.node)}、DSH ${safeVersion(reference.dsh)}。只有缺少或不兼容时才需要手动配置。`,
-      },
-    ],
-  };
-}
 
 /** The current DSH pass, or undefined: only a verified snapshot with the cycle's own target counts. */
 function dshPassOf(snapshot: DshControllerSnapshot): VerifiedDshPass | undefined {
@@ -318,6 +258,122 @@ function dshPassOf(snapshot: DshControllerSnapshot): VerifiedDshPass | undefined
     return undefined;
   }
   return { cycleId: snapshot.cycleId, attemptId: snapshot.attemptId, verifiedTarget: target };
+}
+
+/** The first Node blocker, or null when the row can tick. Node is always handled before DSH. */
+function nodeBlocker(snapshot: NodeControllerSnapshot): Blocker | null {
+  if (nodeTickEvidence(snapshot)) return null;
+  if (snapshot.status === "incompatible") return { row: "node", reason: "version" };
+  if (snapshot.status === "unverified") return { row: "node", reason: "unverified" };
+  if (snapshot.status !== "missing") return null;
+  if (snapshot.nodeFound === false) return { row: "node", reason: "missing" };
+  const version = snapshot.observedVersion ?? null;
+  if (version !== null && !satisfiesExternalNodeRange(version)) return { row: "node", reason: "version" };
+  // A lone node the search named but could not prove, and an older answer that named no tool,
+  // are both unconfirmed rather than absent.
+  return { row: "node", reason: "unverified" };
+}
+
+/** The DSH blocker, only once Node can actually run it. */
+function dshBlocker(
+  nodeSnap: NodeControllerSnapshot,
+  dshSnap: DshControllerSnapshot,
+  current: boolean,
+): Blocker | null {
+  if (!nodeTickEvidence(nodeSnap)) return null;
+  if (current) {
+    if (dshSnap.status === "missing") return { row: "dsh", reason: "missing" };
+    if (dshSnap.status === "incompatible") {
+      return { row: "dsh", reason: dshSnap.code === "VERSION_MISMATCH" ? "version" : "profile" };
+    }
+    if (dshSnap.status === "unverified") return { row: "dsh", reason: "unverified" };
+    return null;
+  }
+  // The environment search itself named a missing DSH beside the node it did find.
+  return nodeSnap.dshFound === false ? { row: "dsh", reason: "missing" } : null;
+}
+
+function sceneFor(blocker: Blocker, previouslyVerified: boolean): OnboardingSceneId {
+  if (blocker.reason === "missing") return "missing";
+  if (blocker.reason === "version" || blocker.reason === "profile") return "mismatch";
+  return previouslyVerified ? "pending" : "unavailable";
+}
+
+function guideOf(guidance: ExternalGuidance | DshGuidance | null | undefined): OnboardingGuide | null {
+  return guidance === undefined || guidance === null
+    ? null
+    : { title: guidance.heading, steps: guidance.steps };
+}
+
+function setupRows(
+  nodeSnap: NodeControllerSnapshot,
+  dshSnap: DshControllerSnapshot,
+  current: boolean,
+  nodeB: Blocker | null,
+  dshB: Blocker | null,
+): readonly OnboardingRow[] {
+  const nodeTick = nodeTickEvidence(nodeSnap);
+  const nodeState: OnboardingRowState =
+    nodeSnap.status === "checking"
+      ? "checking"
+      : nodeSnap.status === "stopped"
+        ? "stopped"
+        : nodeTick
+          ? "verified"
+          : nodeSnap.status === "idle"
+            ? "waiting"
+            : "attention";
+  const dshState: OnboardingRowState = !nodeTick
+    ? "waiting"
+    : dshB !== null
+      ? "attention"
+      : current && dshSnap.status === "checking"
+        ? "checking"
+        : current && dshSnap.status === "stopped"
+          ? "stopped"
+          : current && dshSnap.status === "verified"
+            ? "verified"
+            : "waiting";
+
+  const nodeStatus =
+    nodeState === "checking"
+      ? "正在检查"
+      : nodeState === "stopped"
+        ? "已停止"
+        : nodeState === "verified"
+          ? nodeSnap.observedVersion
+            ? `已通过 · ${nodeSnap.observedVersion}`
+            : "已通过"
+          : nodeState === "waiting"
+            ? "等待检查"
+            : nodeB?.reason === "missing"
+              ? "未找到"
+              : nodeB?.reason === "version"
+                ? "版本不兼容"
+                : "暂时无法确认";
+  const dshStatus =
+    dshState === "waiting"
+      ? nodeTick
+        ? "等待检查"
+        : "等待 Node 通过"
+      : dshState === "checking"
+        ? "正在检查"
+        : dshState === "stopped"
+          ? "已停止"
+          : dshState === "verified"
+            ? "已通过"
+            : dshB?.reason === "missing"
+              ? "未找到"
+              : dshB?.reason === "version"
+                ? "版本不兼容"
+                : dshB?.reason === "profile"
+                  ? "缺少专用配置"
+                  : "暂时无法确认";
+
+  return [
+    { id: "node", label: "Node.js", purpose: "运行 DSH", state: nodeState, status: nodeStatus },
+    { id: "dsh", label: "DSH", purpose: "连接 Foreman", state: dshState, status: dshStatus },
+  ];
 }
 
 export interface CycleBoundAccountControllerOptions {
@@ -357,43 +413,68 @@ export function createCycleBoundAccountController(
 export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   let uiPhase: UiPhase = "idle";
   let operation = 0;
+  let started = false;
+  /** The installation step a real focus loss left from; one return consumes it. */
+  let away: { readonly row: OnboardingRowId; readonly cycleId: string } | null = null;
   const listeners = new Set<() => void>();
 
   const notify = () => {
     for (const listener of listeners) listener();
   };
 
+  const blockers = () => {
+    const nodeSnap = deps.node.state();
+    const dshSnap = deps.dsh.state();
+    const current = dshSnap.cycleId !== null && dshSnap.cycleId === nodeSnap.cycleId;
+    return {
+      nodeSnap,
+      dshSnap,
+      current,
+      nodeB: nodeBlocker(nodeSnap),
+      dshB: dshBlocker(nodeSnap, dshSnap, current),
+    };
+  };
+
   const stopActive = () => {
     operation += 1;
     uiPhase = "idle";
+    away = null;
     if (deps.node.state().status === "checking") deps.node.stop();
     if (deps.dsh.state().status === "checking") deps.dsh.stop();
     if (deps.account.state().status === "checking") deps.account.stop();
     notify();
   };
 
+  const startDsh = (seq: number, nodePass: VerifiedNodeProof): void => {
+    const pending = deps.dsh.check(nodePass);
+    notify();
+    void pending.then(() => {
+      if (seq === operation) notify();
+    });
+  };
+
   const runEnvironmentCheck = () => {
     const seq = ++operation;
     uiPhase = "idle";
-    notify();
+    away = null;
     const nodePending = deps.node.check();
     // The controller enters `checking` synchronously; show that bounded busy state.
     notify();
     void nodePending.then((nodeSnap) => {
       if (seq !== operation) return;
-      notify();
       const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
-      if (!nodePass || nodePass.cycleId !== nodeSnap.cycleId) return;
+      if (nodePass === undefined || nodePass.cycleId !== nodeSnap.cycleId) {
+        // A lone compatible Node still ticks its own row; DSH waits for a proven pair.
+        notify();
+        return;
+      }
       // Discovery verifies Node and DSH only; account verification is a separate user action.
-      const dshPending = deps.dsh.check(nodePass);
-      notify();
-      void dshPending.then(() => {
-        if (seq === operation) notify();
-      });
+      startDsh(seq, nodePass);
     });
   };
 
   const runAccountCheck = () => {
+    away = null;
     const dshSnap = deps.dsh.state();
     const nodeSnap = deps.node.state();
     const pass = dshPassOf(dshSnap);
@@ -409,7 +490,6 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     }
     const seq = ++operation;
     uiPhase = "idle";
-    notify();
     const pending = deps.account.check(pass);
     notify();
     void pending.then(() => {
@@ -417,14 +497,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     });
   };
 
-  const showGuide = () => {
-    operation += 1;
-    uiPhase = "guide";
-    notify();
-  };
-
   const derive = (): OnboardingViewModel => {
-    const reference = deps.reference();
     const nodeSnap = deps.node.state();
     const dshSnap = deps.dsh.state();
     const accountSnap = deps.account.state();
@@ -450,34 +523,19 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       accountSnap.completion.cycleId === nodePass.cycleId &&
       accountSnap.completion.conversationReady === false;
 
+    const nodeB = nodeBlocker(nodeSnap);
+    const dshB = dshBlocker(nodeSnap, dshSnap, dshCurrent);
+    const blocker = nodeB ?? dshB;
+
     let scene: OnboardingSceneId;
-    let summary: string | null = null;
     if (envChecking) {
       scene = "check";
     } else if (accountSnap.status === "checking" && accountCurrent) {
       scene = "account";
     } else if (nodeSnap.status === "stopped" || (dshCurrent && dshSnap.status === "stopped")) {
       scene = "stopped";
-    } else if (uiPhase === "guide") {
-      scene = "guide";
-      summary =
-        (nodeSnap.status !== "idle" && nodeSnap.status !== "verified"
-          ? nodeSnap.summary
-          : dshCurrent && dshSnap.status !== "idle" && dshSnap.status !== "verified"
-            ? dshSnap.summary
-            : accountCurrent
-              ? accountSnap.summary
-              : undefined) ?? null;
-    } else if (nodeSnap.status === "missing" || (dshCurrent && dshSnap.status === "missing")) {
-      scene = "missing";
-      summary = (nodeSnap.status === "missing" ? nodeSnap.summary : dshSnap.summary) ?? null;
-    } else if (nodeSnap.status === "incompatible" || (dshCurrent && dshSnap.status === "incompatible")) {
-      scene = "mismatch";
-      summary = (nodeSnap.status === "incompatible" ? nodeSnap.summary : dshSnap.summary) ?? null;
-    } else if (nodeSnap.status === "unverified" || (dshCurrent && dshSnap.status === "unverified")) {
-      const previously = nodeSnap.previouslyVerified || (dshCurrent && dshSnap.previouslyVerified);
-      scene = previously ? "pending" : "unavailable";
-      summary = (nodeSnap.status === "unverified" ? nodeSnap.summary : dshSnap.summary) ?? null;
+    } else if (blocker !== null) {
+      scene = sceneFor(blocker, blocker.row === "node" ? nodeSnap.previouslyVerified : dshSnap.previouslyVerified);
     } else if (!envVerified) {
       scene = "start";
     } else if (
@@ -485,10 +543,8 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       accountCurrent
     ) {
       scene = "mismatch";
-      summary = accountSnap.summary ?? null;
     } else if (accountSnap.status === "unverified" && accountCurrent) {
       scene = accountSnap.previouslyVerified ? "pending" : "unavailable";
-      summary = accountSnap.summary ?? null;
     } else if (sameCycleCompletion && uiPhase === "finished") {
       scene = "finish";
     } else if (sameCycleCompletion) {
@@ -496,51 +552,64 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     } else if (accountSnap.status === "expired" && accountCurrent) {
       scene = "expired";
     } else {
-      if (accountCurrent && accountSnap.status === "stopped") {
-        summary = "账号检查已停止，没有读取或更改你的外部登录。";
-      } else if (accountCurrent && accountSnap.status === "unauthenticated") {
-        summary = "Foreman 专用 DSH 环境尚未确认账号授权。请在外部完成登录后再检查。";
-      }
       scene = "login";
     }
 
-    const stage: OnboardingStage = scene === "login" || scene === "account" || scene === "expired" ? 1 : scene === "ok" || scene === "finish" ? 2 : 0;
+    const stage: OnboardingStage =
+      scene === "login" || scene === "account" || scene === "expired"
+        ? 1
+        : scene === "ok" || scene === "finish"
+          ? 2
+          : 0;
     const busy = scene === "check" || scene === "account";
-    const litFactory = scene === "ok" || scene === "finish";
     const recheckEnv: OnboardingAction = { label: "重新检查", run: runEnvironmentCheck };
+    const checkAccount: OnboardingAction = {
+      label: accountCurrent && accountSnap.status !== "idle" ? "重新检查账号" : "检查账号",
+      run: runAccountCheck,
+    };
     const primaryAction: OnboardingAction | null = busy
       ? null
       : scene === "start"
-        ? { label: "检查已有环境", run: runEnvironmentCheck }
-        : scene === "stopped" || scene === "guide" || scene === "pending"
-          ? recheckEnv
-          : scene === "missing" || scene === "mismatch" || scene === "unavailable"
-            ? { label: "查看终端指引", run: showGuide }
-            : scene === "login"
-              ? { label: accountCurrent && accountSnap.status !== "idle" ? "重新检查账号" : "检查账号", run: runAccountCheck }
-              : scene === "expired"
-                ? { label: "重新检查账号", run: runAccountCheck }
-                : scene === "ok"
-                  ? {
-                      label: "完成设置",
-                      run: () => {
-                        uiPhase = "finished";
-                        notify();
-                      },
-                    }
-                  : recheckEnv;
+        ? null
+        : scene === "login"
+          ? checkAccount
+          : scene === "expired"
+            ? { label: "重新检查账号", run: runAccountCheck }
+            : scene === "ok"
+              ? {
+                  label: "完成设置",
+                  run: () => {
+                    away = null;
+                    uiPhase = "finished";
+                    notify();
+                  },
+                }
+              : scene === "finish"
+                ? null
+                : recheckEnv;
+
+    // Only the first blocker gets a guide, and it is the controller's own published guidance for
+    // that row: no install claim is manufactured here.
+    const guide = busy
+      ? null
+      : blocker === null
+        ? null
+        : blocker.row === "node"
+          ? guideOf(nodeSnap.guidance)
+          : guideOf(dshCurrent ? dshSnap.guidance : nodeSnap.guidance);
 
     return {
       scene,
       stage,
-      litFactory,
+      litFactory: scene === "ok" || scene === "finish",
       title: TITLE[scene],
-      hint: scene === "guide" ? hintFor(scene) : hintFor(scene, summary),
       busy,
       needsAttention: scene in ATTENTION_SCENES,
+      rows: setupRows(nodeSnap, dshSnap, dshCurrent, nodeB, dshB),
+      guide,
+      finished: scene === "finish",
       primaryAction,
       secondaryAction: busy ? { label: "停止检查", run: stopActive } : null,
-      disclosure: disclosureFor(scene, stage, reference),
       conversationReady: false,
       dispatchReady: false,
     };
@@ -548,6 +617,45 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
 
   return {
     state: derive,
+    start() {
+      if (started) return;
+      started = true;
+      // A console shown again after a check began keeps that check, not a second probe.
+      if (deps.node.state().status === "checking") return;
+      runEnvironmentCheck();
+    },
+    setFocused(focused) {
+      if (focused) {
+        const edge = away;
+        away = null;
+        if (edge === null) return;
+        const { nodeSnap, dshSnap, current, nodeB, dshB } = blockers();
+        if (nodeSnap.status === "checking" || (dshSnap.status === "checking" && current)) return;
+        const blocker = nodeB ?? dshB;
+        if (blocker === null || blocker.row !== edge.row) return;
+        if (blocker.reason !== "missing" && blocker.reason !== "version") return;
+        if (nodeSnap.cycleId !== edge.cycleId) return;
+        const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
+        if (blocker.row === "dsh" && nodePass !== undefined && nodePass.cycleId === nodeSnap.cycleId) {
+          // The same cycle's Node pass still stands; only DSH is checked again.
+          const seq = ++operation;
+          uiPhase = "idle";
+          startDsh(seq, nodePass);
+          return;
+        }
+        runEnvironmentCheck();
+        return;
+      }
+
+      away = null;
+      const { nodeSnap, dshSnap, current, nodeB, dshB } = blockers();
+      if (nodeSnap.status === "checking" || (dshSnap.status === "checking" && current)) return;
+      const blocker = nodeB ?? dshB;
+      if (blocker === null) return;
+      // A timeout or an unmatched profile is recovery, not an installation wait.
+      if (blocker.reason !== "missing" && blocker.reason !== "version") return;
+      away = { row: blocker.row, cycleId: nodeSnap.cycleId };
+    },
     reopenSnapshot() {
       deps.node.reopenSnapshot();
       deps.dsh.reopenSnapshot();
@@ -559,6 +667,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     reset() {
       operation += 1;
       uiPhase = "idle";
+      away = null;
       const vm = derive();
       notify();
       return vm;

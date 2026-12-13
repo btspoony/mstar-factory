@@ -193,26 +193,26 @@ test("keeps the executables the missing answer named", () => {
   expect(unnamed.summary).not.toContain("dsh");
 });
 
-test("scopes the missing guidance to the executable the search missed", () => {
+test("scopes the missing guidance to the first blocker the search named", () => {
   const nodeOnly = buildEnvironmentGuidance("missing", undefined, { nodeFound: false, dshFound: true });
-  expect(nodeOnly.heading).toContain("Node");
-  expect(nodeOnly.heading).not.toContain("DSH");
-  expect(nodeOnly.steps.some((step) => step.command?.includes("dsh") ?? false)).toBe(false);
+  expect(nodeOnly.heading).toBe("安装 Node.js");
+  expect(nodeOnly.steps.some((step) => step.command?.includes("npm") ?? false)).toBe(false);
+  expect(nodeOnly.steps.some((step) => step.command === `open "https://nodejs.org/dist/v${EXTERNAL_REFERENCE.node}/"`)).toBe(true);
 
   const dshOnly = buildEnvironmentGuidance("missing", undefined, { nodeFound: true, dshFound: false });
-  expect(dshOnly.heading).toContain("DSH");
-  expect(dshOnly.heading).not.toContain("Node");
-  expect(dshOnly.steps.some((step) => step.command?.includes("node") ?? false)).toBe(false);
-  expect(dshOnly.steps.some((step) => step.command === "command -v dsh")).toBe(true);
+  expect(dshOnly.heading).toBe("安装 DSH");
+  expect(dshOnly.steps.some((step) => step.command?.includes("nodejs.org") ?? false)).toBe(false);
+  expect(dshOnly.steps.some((step) => step.command === `npm install -g @deepseek-ai/dsh@${EXTERNAL_REFERENCE.dsh}`)).toBe(true);
 
+  // Both absent still names Node first; the DSH install waits for a proven Node.
   const both = buildEnvironmentGuidance("missing", undefined, { nodeFound: false, dshFound: false });
-  expect(both.heading).toContain("Node");
-  expect(both.heading).toContain("DSH");
-  expect(both.steps.some((step) => step.command === "command -v node; command -v dsh")).toBe(true);
+  expect(both.heading).toBe("安装 Node.js");
+  expect(both.steps.some((step) => step.command?.includes("npm") ?? false)).toBe(false);
 
+  // An answer that never named a tool claims no installation at all.
   const unnamed = buildEnvironmentGuidance("missing");
-  expect(unnamed.heading).toBe("没有找到可用的外部运行时");
-  expect(unnamed.steps.some((step) => step.title.startsWith("准备"))).toBe(false);
+  expect(unnamed.heading).toBe("重新确认环境");
+  expect(unnamed.steps.some((step) => step.command !== undefined)).toBe(false);
 });
 
 test("treats a non-version payload as an unreadable answer", () => {
@@ -240,7 +240,6 @@ test("offers read-only guidance data with no callback, opener or secret", () => 
     expect(guidance.kind).toBe(kind);
     expect(guidance.references).toEqual({ node: "24.23.0", dsh: "0.2.0" });
     expect(guidance.steps.length).toBeGreaterThan(0);
-    expect(guidance.note).toContain("不会");
     expect(hasFunction(guidance)).toBe(false);
     for (const step of guidance.steps) {
       expect(Object.keys(step).every((key) => ["title", "detail", "command"].includes(key))).toBe(true);
@@ -251,6 +250,8 @@ test("offers read-only guidance data with no callback, opener or secret", () => 
     const serialized = JSON.stringify(guidance);
     expect(serialized).not.toMatch(/sk-[A-Za-z0-9]{16,}/);
     expect(serialized).not.toMatch(/Bearer\s/);
+    expect(serialized).not.toContain("不会");
+    expect(serialized).not.toMatch(/command -v|--version|sudo/);
   }
   expect(buildEnvironmentGuidance("missing").references).toEqual(EXTERNAL_REFERENCE);
 });

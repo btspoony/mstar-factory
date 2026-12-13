@@ -127,7 +127,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
     if (result.status === "verified") everVerified = true;
     const guidance =
       result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
-        ? buildDshGuidance(result.status, reference)
+        ? buildDshGuidance(result.status, reference, result.code)
         : null;
     return {
       status: result.status,

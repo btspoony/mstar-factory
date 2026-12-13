@@ -3009,6 +3009,47 @@ exit 1\n"
     }
 
     #[test]
+    fn a_lone_node_version_timeout_drops_the_tool_attribution() {
+        let _serial = serial();
+        let sandbox = Sandbox::new("lone-node-stall");
+        let bin = sandbox.dir("bin");
+        sandbox.script(
+            "bin/node",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then trap '' TERM; while :; do /bin/sleep 0.2; done; fi\nexit 1\n",
+        );
+        let home = home_with(&sandbox, &path_of(&[&bin]), "");
+        let mut options = probe_options(Path::new("/bin/zsh"), &home, &[], 10_000);
+        options.version_deadline = Duration::from_millis(300);
+        let started = Instant::now();
+
+        let handle = thread::spawn(move || check(&options, "lone-node-stall-attempt"));
+        let mut last_pid = None;
+        while !handle.is_finished() {
+            if let Some(pid) = active_pid("lone-node-stall-attempt") {
+                last_pid = Some(pid);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let value = handle.join().unwrap();
+        let elapsed = started.elapsed();
+
+        // A hanging version read cannot leave a missing-pair answer behind: the tools that were
+        // discovered with it are dropped too, so the console never guides from stale attribution.
+        assert_eq!(status(&value), "unverified", "{value}");
+        assert_eq!(code(&value), "TIMEOUT", "{value}");
+        assert!(value["tools"].is_null(), "{value}");
+        assert!(value["nodeVersion"].is_null(), "{value}");
+        assert!(value["runtimeId"].is_null(), "{value}");
+        assert!(active_pid("lone-node-stall-attempt").is_none());
+        assert!(elapsed < Duration::from_secs(3), "timeout read took {elapsed:?}");
+        let pid = last_pid.expect("the version read owned a child");
+        assert!(
+            !process_alive(pid),
+            "the version-read child survived the bounded cleanup"
+        );
+    }
+
+    #[test]
     fn a_home_level_patch_cannot_add_rows_to_the_effective_composition() {
         let _serial = serial();
         let sandbox = Sandbox::new("home-patch");
