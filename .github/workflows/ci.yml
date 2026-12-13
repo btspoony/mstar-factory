@@ -100,28 +100,106 @@ jobs:
         run: |
           set -euo pipefail
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
-          PLIST="$APP/Contents/Info.plist"
+          python3 - "$APP" <<'PY'
+          import json
+          import plistlib
+          import struct
+          import sys
+          from pathlib import Path
+
+          THIN_MACHO = (b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe")
+
+
+          def fail(field, detail):
+              sys.exit(f"FAIL {field}: {detail}")
+
+
+          def read_bytes(field, path):
+              try:
+                  return path.read_bytes()
+              except OSError as err:
+                  fail(field, f"{path}: {err.strerror or err}")
+
+
+          def is_mach_o(path):
+              try:
+                  with path.open("rb") as fh:
+                      head = fh.read(8)
+              except OSError as err:
+                  fail("bundle.macho", f"{path}: {err.strerror or err}")
+              if head[:4] in THIN_MACHO:
+                  return True
+              # FAT_MAGIC; Java class files share it, but a fat header count is small.
+              return len(head) == 8 and head[:4] == b"\xca\xfe\xba\xbe" and 1 <= struct.unpack(">I", head[4:8])[0] <= 32
+
+
+          app = Path(sys.argv[1])
+          resources = app / "Contents/Resources"
+          plist_path = app / "Contents/Info.plist"
+          try:
+              with plist_path.open("rb") as fh:
+                  info = plistlib.load(fh)
+          except Exception as err:  # any read or parse failure must name itself, not trace back
+              fail("plist.read", f"{plist_path}: {err}")
+          if not isinstance(info, dict):
+              fail("plist.read", f"{plist_path}: expected a dictionary")
+
           # A regular Dock app: the icon and reopen are the user's entry points.
-          test "$(plutil -extract LSUIElement raw "$PLIST" 2>/dev/null || echo false)" = "false"
-          test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
-          test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "dev.42ch.mstar-factory"
+          lui = info.get("LSUIElement", False)
+          if lui is not False:
+              fail("plist.LSUIElement", f"expected absent or boolean false, got {lui!r}")
+          for key, expected in (
+              ("LSMinimumSystemVersion", "14.0"),
+              ("CFBundleIdentifier", "dev.42ch.mstar-factory"),
+              ("CFBundleIconFile", "AppIcon"),
+          ):
+              if info.get(key) != expected:
+                  fail(f"plist.{key}", f"expected {expected!r}, got {info.get(key)!r}")
+
           # The icon must arrive as real bytes, not an LFS pointer, before it reaches the bundle.
-          file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'
-          test "$(plutil -extract CFBundleIconFile raw "$PLIST")" = "AppIcon"
-          test -f "$APP/Contents/Resources/AppIcon.icns"
+          source_icon = Path("apps/desktop/assets/app-icon.png")
+          source_png = read_bytes("icon.source", source_icon)
+          if source_png[:8] != b"\x89PNG\r\n\x1a\n":
+              fail("icon.source", f"{source_icon}: not a PNG (size {len(source_png)})")
+
+          icns = resources / "AppIcon.icns"
+          icon = read_bytes("icon.icns", icns)
+          if len(icon) < 8 or icon[:4] != b"icns" or struct.unpack(">I", icon[4:8])[0] != len(icon):
+              fail("icon.icns", f"{icns}: invalid icns container (size {len(icon)})")
+
           # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
-          test "$(find "$APP" -type f -exec file {} \; | grep -c 'Mach-O')" -eq 1
+          macho = sorted(str(path.relative_to(app)) for path in app.rglob("*") if path.is_file() and is_mach_o(path))
+          if len(macho) != 1:
+              fail("bundle.macho", f"expected exactly 1 Mach-O file, found {len(macho)}: {', '.join(macho) or 'none'}")
+
           # The DesignMe MIT notice ships in the app's own bundle, not only in the repository.
-          test -n "$(grep -a -o 'Copyright (c) 2026 DesignMe' "$APP/Contents/Resources/nsh/bundle.nshc" | head -1)"
-          python3 - "$APP/Contents/Resources/nsh/capabilities.json" <<'PY'
-          import json, sys
-          caps = json.load(open(sys.argv[1]))
-          assert caps["application"] is True, caps
-          assert caps["windows"]["kinds"] == ["normal", "overlay"], caps["windows"]
-          assert caps["windows"]["overlay"] is True, caps["windows"]
-          assert caps["process"] == {"execute": [], "exit": False, "env": []}, caps["process"]
-          assert caps["fs"] == {"read": ["${dataDir}"], "write": ["${dataDir}"]}, caps["fs"]
-          assert caps["network"] == {"hosts": [], "http": []}, caps["network"]
+          notice = read_bytes("bundle.notice", resources / "nsh/bundle.nshc")
+          if b"Copyright (c) 2026 DesignMe" not in notice:
+              fail("bundle.notice", f"MIT notice missing from nsh/bundle.nshc (size {len(notice)})")
+
+          caps_path = resources / "nsh/capabilities.json"
+          try:
+              caps = json.loads(read_bytes("capabilities.read", caps_path))
+          except json.JSONDecodeError as err:
+              fail("capabilities.read", f"{caps_path}: invalid JSON: {err}")
+          if not isinstance(caps, dict):
+              fail("capabilities.read", f"{caps_path}: expected an object")
+          if caps.get("application") is not True:
+              fail("capabilities.application", f"expected true, got {caps.get('application')!r}")
+          windows = caps.get("windows")
+          if not isinstance(windows, dict):
+              fail("capabilities.windows", f"expected object, got {windows!r}")
+          if windows.get("kinds") != ["normal", "overlay"]:
+              fail("capabilities.windows.kinds", f"expected ['normal', 'overlay'], got {windows.get('kinds')!r}")
+          if windows.get("overlay") is not True:
+              fail("capabilities.windows.overlay", f"expected true, got {windows.get('overlay')!r}")
+          for key, expected in (
+              ("process", {"execute": [], "exit": False, "env": []}),
+              ("fs", {"read": ["${dataDir}"], "write": ["${dataDir}"]}),
+              ("network", {"hosts": [], "http": []}),
+          ):
+              if caps.get(key) != expected:
+                  fail(f"capabilities.{key}", f"expected {expected!r}, got {caps.get(key)!r}")
           PY
       - name: Archive and verify the local ad-hoc signed app
         run: |
