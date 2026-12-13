@@ -8,3 +8,4 @@
 - [Architecture: Foreman MCP carrier readiness](architecture/foreman-mcp-carrier-readiness.md)
 - [Architecture: Foreman, DSH, Hub, HC and Mindcore boundaries](architecture/foreman-dsh-hc-boundary.md)
 - [Architecture: Desktop Foreman onboarding](architecture/onboarding.md)
+- [Architecture: Factory Soft desktop surfaces](architecture/factory-soft.md)
