@@ -12,10 +12,10 @@ export interface GuideClipboard {
   writeText(text: string): Promise<"written" | "failed" | "requested">;
 }
 
-export const COPY_COMMAND_LABEL = "复制命令";
+export const COPY_COMMAND_LABEL = "复制";
 export const COPIED_LABEL = "已复制";
-export const COPY_UNCONFIRMED_LABEL = "已请求复制，请手动确认";
-export const COPY_FAILED_LABEL = "复制失败，请手动选择命令";
+export const COPY_UNCONFIRMED_LABEL = "已请求复制，请确认";
+export const COPY_FAILED_LABEL = "复制失败，请手动选择";
 
 /**
  * Copies the step's own command: an absent or empty command writes nothing and reports

@@ -66,6 +66,8 @@ test("the guide shows the exact command it would copy, and recovery copy when it
   const commands = guide.steps.flatMap((step) => (step.command === undefined ? [] : [step.command]));
   expect(commands).toEqual([signInCommand(environment())!]);
   expect(JSON.stringify(guide)).toContain("账号菜单");
+  expect(JSON.stringify(guide)).toContain("Ctrl+C");
+  expect(JSON.stringify(guide)).not.toContain("不会");
   expect(JSON.stringify(guide)).not.toContain(FIXTURE_HOME);
   expect(JSON.stringify(guide)).not.toContain("~/.dsh");
 

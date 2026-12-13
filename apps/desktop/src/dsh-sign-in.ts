@@ -54,7 +54,7 @@ export function currentSignInEnvironment(): SignInEnvironment {
   return { platform: process.platform, dataDir: process.dataDir };
 }
 
-export const SIGN_IN_HEADING = "在浏览器中授权 Foreman 专用账号";
+export const SIGN_IN_HEADING = "登录 Foreman 账号";
 
 /** The account stage's steps when an answer says authorization is required or expired. */
 export function buildSignInGuide(environment: SignInEnvironment): FactoryGuide {
@@ -63,14 +63,8 @@ export function buildSignInGuide(environment: SignInEnvironment): FactoryGuide {
     return {
       title: SIGN_IN_HEADING,
       steps: [
-        {
-          title: "确认应用数据目录",
-          detail: "应用的数据目录不在标准位置，因此这里只显示恢复步骤，以免在错误的目录中授权。请退出并重新打开应用；如果仍然出现，请重新安装应用。",
-        },
-        {
-          title: "重新检查账号",
-          detail: "重新打开应用后，回到这里选择「检查账号」。",
-        },
+        { detail: "应用数据目录位置异常，请退出并重新打开应用；若仍异常请重装。" },
+        { detail: "重新打开应用后，回到这里点击「重新检查账号」。" },
       ],
     };
   }
@@ -79,17 +73,14 @@ export function buildSignInGuide(environment: SignInEnvironment): FactoryGuide {
     steps: [
       TERMINAL_STEP,
       {
-        title: "启动专用 DSH 网页",
-        detail: "复制下面这一行到终端；括号只在这次运行中生效，不会改变你原来的目录和环境。",
+        detail: "粘贴下方命令并按回车，在独立环境中启动 DSH 登录页。",
         command,
       },
       {
-        title: "在网页中登录",
-        detail: "网页界面启动后，如果浏览器没有自动打开，请按终端提示的地址在浏览器中打开；然后打开页面里的账号菜单或账户设置，选择登录，确认使用的是 Foreman 专用账号后完成授权。",
+        detail: "在浏览器打开登录页，经账号菜单确认 Foreman 专用账号并完成登录。",
       },
       {
-        title: "回到这里",
-        detail: "看到网页里已登录后，回到终端按 Ctrl+C 退出，再回到这里选择「检查账号」。",
+        detail: "登录后回到终端按 Ctrl+C 退出，再点击「重新检查账号」。",
       },
     ],
   };

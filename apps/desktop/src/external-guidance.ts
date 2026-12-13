@@ -22,7 +22,6 @@ export interface ExternalAvailability {
 const UNKNOWN_AVAILABILITY: ExternalAvailability = { nodeFound: null, dshFound: null };
 
 export interface ExternalGuidanceStep {
-  readonly title: string;
   readonly detail: string;
   /** A line the user may copy into their own terminal; the application only displays it. */
   readonly command?: string;
@@ -36,21 +35,16 @@ export interface ExternalGuidance {
 }
 
 export const TERMINAL_STEP: ExternalGuidanceStep = {
-  title: "打开终端",
-  detail: "按 ⌘ 空格，输入“终端”，再按回车。",
+  detail: "按 ⌘ 空格，输入「终端」，按回车。",
 };
 
 export const RETURN_STEP: ExternalGuidanceStep = {
-  title: "回到这里",
-  detail: "完成后回到应用，选择「重新检查」；应用会重新确认一次。",
+  detail: "装好后回到晨星工厂，自动复检。",
 };
 
 export const RECOVERY_STEPS: readonly ExternalGuidanceStep[] = [
-  {
-    title: "换一个新的终端窗口",
-    detail: "刚安装或切换过 Node 时，请打开一个新的终端窗口，让新的配置生效。",
-  },
-  RETURN_STEP,
+  { detail: "若刚安装或切换过组件，请新开终端使其生效。" },
+  { detail: "回到晨星工厂，点击「重新检查」。" },
 ];
 
 /** The exact pin both DSH stages install, built from the lock they already read. */
@@ -62,8 +56,7 @@ export function dshInstallSteps(lock: { readonly dsh: string }): readonly Extern
   return [
     TERMINAL_STEP,
     {
-      title: "安装 DSH",
-      detail: `DSH 负责连接 Foreman 账号。把 DSH ${lock.dsh} 安装到当前 Node 的全局目录。`,
+      detail: `粘贴下方命令，按回车全局安装 DSH ${lock.dsh}。`,
       command: dshInstallCommand(lock),
     },
     RETURN_STEP,
@@ -74,13 +67,11 @@ function nodeInstallSteps(lock: { readonly node: string }): readonly ExternalGui
   return [
     TERMINAL_STEP,
     {
-      title: "打开 Node.js 下载页",
-      detail: `Node.js 用来运行 DSH。在终端里运行这一行，会用浏览器打开 ${lock.node} 的下载页。`,
+      detail: `粘贴下方命令，按回车打开 Node.js ${lock.node} 下载页。`,
       command: `open "https://nodejs.org/dist/v${lock.node}/"`,
     },
     {
-      title: "安装下载好的安装包",
-      detail: `选择 node-v${lock.node}.pkg，下载后双击，按提示完成；安装时会要求输入 Mac 密码。`,
+      detail: `下载 node-v${lock.node}.pkg 并双击安装（需输入 Mac 密码）。`,
     },
     RETURN_STEP,
   ];
@@ -90,24 +81,11 @@ function incompatibleNodeSteps(
   lock: { readonly node: string; readonly dsh: string },
   availability: ExternalAvailability,
 ): readonly ExternalGuidanceStep[] {
-  const steps: ExternalGuidanceStep[] = [
-    {
-      title: "确认兼容范围",
-      detail: `Node 需要 ${DESKTOP_NODE_RANGE}，参考版本是 ${lock.node}；当前选中的版本不在这个范围内。`,
-    },
-    {
-      title: "切换或替换 Node.js",
-      detail: `在你自己的版本管理器里切换到范围内的版本，或安装 ${lock.node} 替换当前版本。换了 Node 之后，DSH 也会在新的 Node 下运行。`,
-    },
-  ];
-  if (availability.dshFound === true) {
-    steps.push({
-      title: "确认 DSH 仍然可用",
-      detail: `DSH ${lock.dsh} 使用同一个 Node；切换后回到应用重新检查，DSH 需要在新版本下通过。`,
-    });
-  }
-  steps.push(RETURN_STEP);
-  return steps;
+  const detail =
+    availability.dshFound === true
+      ? `将 Node.js 切换或替换为 ${DESKTOP_NODE_RANGE}（参考 ${lock.node}）；替换后 DSH ${lock.dsh} 也会改用新 Node。`
+      : `将 Node.js 切换或替换为 ${DESKTOP_NODE_RANGE}（参考 ${lock.node}）；新版本会替换当前环境。`;
+  return [{ detail }, { detail: "切换后回到晨星工厂，自动复检。" }];
 }
 
 /** The manual steps for one non-usable state; the reference versions are the lock's evidence. */
@@ -133,7 +111,7 @@ export function buildEnvironmentGuidance(
   if (kind === "incompatible") {
     return {
       kind,
-      heading: "更换兼容的 Node.js",
+      heading: "更换 Node.js",
       references,
       steps: incompatibleNodeSteps(lock, availability),
     };
@@ -159,19 +137,19 @@ export interface AccountGuidance {
 
 /** Where account authorization happens, and what the application does not own. */
 export const ACCOUNT_EXTERNAL_GUIDANCE: AccountGuidance = {
-  summary: "账号授权在 Foreman 专用的 DSH 环境中由你本人完成。",
+  summary: "请在 Foreman 专用的 DSH 环境中完成账号授权。",
   items: [
     {
       term: "专用环境",
-      detail: "请使用 Foreman 专用的 DSH 配置与工作区；日常使用的 DSH 不受影响。",
+      detail: "使用 Foreman 专用的 DSH 配置与工作区。",
     },
     {
       term: "完成授权",
-      detail: "按 DSH 的提示完成 DeepSeek 账号授权，账号信息由 DSH 保存。",
+      detail: "在 DSH 中完成 DeepSeek 账号登录。",
     },
     {
       term: "返回检查",
-      detail: "回到这里选择「检查账号」；只有本次检查拿到的应答才算通过。",
+      detail: "回到晨星工厂点击「检查账号」。",
     },
   ],
 };

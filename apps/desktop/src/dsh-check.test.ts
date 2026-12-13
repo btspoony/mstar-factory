@@ -189,7 +189,7 @@ test("guidance is structured read-only text with no execution hook", () => {
   expect(version.steps.some((step) => step.command === `npm install -g @deepseek-ai/dsh@${LOCKED_DSH}`)).toBe(true);
 
   const missing = buildDshGuidance("incompatible", reference, "PROFILE_MISSING");
-  expect(missing.heading).toBe("创建 Foreman 专用配置");
+  expect(missing.heading).toBe("缺少 Foreman 配置");
   expect(missing.steps.some((step) => step.command !== undefined)).toBe(false);
   expect(JSON.stringify(missing)).toContain("创建 Foreman 配置");
 
@@ -200,12 +200,12 @@ test("guidance is structured read-only text with no execution hook", () => {
   expect(JSON.stringify(unsafe)).not.toContain("创建 Foreman 配置");
 
   const composition = buildDshGuidance("incompatible", reference, "COMPOSITION_MISMATCH");
-  expect(composition.heading).toBe("检查现有专用配置");
+  expect(composition.heading).toBe("检查专用配置");
   expect(composition.heading).not.toBe(missing.heading);
   expect(composition.steps.some((step) => step.command !== undefined)).toBe(false);
 
   const genericProfile = buildDshGuidance("incompatible", reference, "PROFILE_MISMATCH");
-  expect(genericProfile.heading).toBe("检查现有专用配置");
+  expect(genericProfile.heading).toBe("检查专用配置");
   expect(JSON.stringify(genericProfile)).not.toContain("创建 Foreman 配置");
 });
 

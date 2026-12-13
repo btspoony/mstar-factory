@@ -96,8 +96,7 @@ function guidanceFor(
       steps: [
         TERMINAL_STEP,
         {
-          title: "替换为锁定版本",
-          detail: `用 DSH ${reference.dsh} 替换当前安装；这会覆盖当前 Node 全局目录里的 dsh 命令。`,
+          detail: `粘贴下方命令全局安装 DSH ${reference.dsh}，将覆盖当前 Node 全局的 dsh 命令。`,
           command: dshInstallCommand(reference),
         },
         RETURN_STEP,
@@ -108,53 +107,28 @@ function guidanceFor(
     return {
       heading: "修复专用配置目录",
       steps: [
-        {
-          title: "检查专用配置目录",
-          detail: "专用配置目录可能被其他用户或链接占用，应用无法安全使用它；请先修复目录归属，再回到应用重新检查。",
-        },
-        RETURN_STEP,
+        { detail: "专用配置目录归属或链接异常，请在外部修复权限与归属。" },
+        { detail: "修复后回到晨星工厂，点击「重新检查」。" },
       ],
     };
   }
   if (code === "COMPOSITION_MISMATCH") {
     return {
-      heading: "检查现有专用配置",
-      steps: [
-        {
-          title: "确认现有配置",
-          detail: "现有 Foreman 专用配置不符合要求；请在外部准备符合要求的专用配置，应用只读取检查结果。",
-        },
-        RETURN_STEP,
-      ],
+      heading: "检查专用配置",
+      steps: [{ detail: "现有 Foreman 专用配置不符合要求，请在外部调整后点击「重新检查」。" }],
     };
   }
   if (code === "PROFILE_MISSING") {
     // The target itself is missing: the journey may offer its deliberate one-click creation.
     return {
-      heading: "创建 Foreman 专用配置",
-      steps: [
-        {
-          title: "确认已有组件",
-          detail: "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
-        },
-        {
-          title: "创建专用配置",
-          detail: "点击下方「创建 Foreman 配置」；应用只创建缺少的专用配置，已有文件保持不变。",
-        },
-        RETURN_STEP,
-      ],
+      heading: "缺少 Foreman 配置",
+      steps: [{ detail: "点击下方「创建 Foreman 配置」，完成后自动复检。" }],
     };
   }
   // Any other configured-but-unusable profile is not offered for automatic creation.
   return {
-    heading: "检查现有专用配置",
-    steps: [
-      {
-        title: "确认现有配置",
-        detail: "现有 Foreman 专用配置不符合要求；请在外部准备符合要求的专用配置，应用只读取检查结果。",
-      },
-      RETURN_STEP,
-    ],
+    heading: "检查专用配置",
+    steps: [{ detail: "现有 Foreman 专用配置不符合要求，请在外部调整后点击「重新检查」。" }],
   };
 }
 

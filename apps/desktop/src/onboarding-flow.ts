@@ -208,7 +208,7 @@ interface Blocker {
 }
 
 export const CREATE_PROFILE_LABEL = "创建 Foreman 配置";
-export const PROFILE_CREATE_FAILED = "创建专用配置失败，请确认磁盘空间和权限后重试。";
+export const PROFILE_CREATE_FAILED = "创建失败，请检查磁盘空间与权限后重试。";
 
 const ATTENTION_SCENES: Readonly<Record<string, true>> = {
   missing: true,
@@ -219,7 +219,7 @@ const ATTENTION_SCENES: Readonly<Record<string, true>> = {
 };
 
 const TITLE: Record<OnboardingSceneId, string> = {
-  start: "准备运行环境",
+  start: "准备环境",
   check: "正在检查环境",
   stopped: "检查已停止",
   missing: "安装缺少的组件",
@@ -229,7 +229,7 @@ const TITLE: Record<OnboardingSceneId, string> = {
   expired: "需要重新登录",
   pending: "本次检查未通过",
   unavailable: "暂时无法验证",
-  ok: "运行环境已就绪",
+  ok: "环境已就绪",
   finish: "已完成设置",
 };
 
@@ -319,38 +319,44 @@ function setupRows(
 
   const nodeStatus =
     nodeState === "checking"
-      ? "正在检查"
+      ? "检查中"
       : nodeState === "stopped"
         ? "已停止"
         : nodeState === "verified"
-          ? nodeSnap.observedVersion
-            ? `已通过 · ${nodeSnap.observedVersion}`
-            : "已通过"
+          ? (nodeSnap.observedVersion ?? "")
           : nodeState === "waiting"
-            ? "等待检查"
+            ? "等待"
             : nodeB?.reason === "missing"
               ? "未找到"
               : nodeB?.reason === "version"
-                ? "版本不兼容"
-                : "暂时无法确认";
+                ? nodeSnap.observedVersion
+                  ? `版本不兼容 · ${nodeSnap.observedVersion}`
+                  : "版本不兼容"
+                : "无法确认";
+  const dshProfileStatus =
+    dshSnap.profile === "unsafe"
+      ? "目录异常"
+      : dshSnap.profile === "composition"
+        ? "配置不符"
+        : "缺少配置";
   const dshStatus =
     dshState === "waiting"
       ? nodeTick
-        ? "等待检查"
-        : "等待 Node 通过"
+        ? "等待"
+        : "等待 Node"
       : dshState === "checking"
-        ? "正在检查"
+        ? "检查中"
         : dshState === "stopped"
           ? "已停止"
           : dshState === "verified"
-            ? "已通过"
+            ? ""
             : dshB?.reason === "missing"
               ? "未找到"
               : dshB?.reason === "version"
                 ? "版本不兼容"
                 : dshB?.reason === "profile"
-                  ? "缺少专用配置"
-                  : "暂时无法确认";
+                  ? dshProfileStatus
+                  : "无法确认";
 
   return [
     { id: "node", label: "Node.js", purpose: "运行 DSH", state: nodeState, status: nodeStatus },
@@ -674,11 +680,15 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       };
     }
 
+    // One visible heading per stage: when a blocker or sign-in guide is active, the stage heading
+    // takes its specific title directly instead of repeating a second heading inside the guide.
+    const title = guide !== null && scene !== "expired" ? guide.title : TITLE[scene];
+
     return {
       scene,
       stage,
       litFactory: scene === "ok" || scene === "finish",
-      title: TITLE[scene],
+      title,
       busy,
       needsAttention: scene in ATTENTION_SCENES,
       rows: setupRows(nodeSnap, dshSnap, dshCurrent, nodeB, dshB),

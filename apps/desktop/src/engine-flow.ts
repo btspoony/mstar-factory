@@ -17,7 +17,6 @@ export interface FactoryRow {
 }
 
 export interface FactoryGuideStep {
-  readonly title: string;
   readonly detail: string;
   /** The exact line the copy control duplicates; never executed by the application. */
   readonly command?: string;

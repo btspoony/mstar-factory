@@ -37,14 +37,13 @@ export function ReadinessHull(props: ReadinessHullProps) {
               设置已完成
             </Text>
           </View>
-          <Text class="text-(length:--text-copy) text-ink-dim">外观、应用更新和开机启动都在设置里。</Text>
         </View>
       </View>
       <Button
         testID="hub-settings"
         accessibilityLabel="打开设置"
         onPress={props.onToggleSettings}
-        class={`min-h-11 self-start rounded-(--radius-sm) border border-edge-strong px-4 py-2 ${focusRing}`}
+        class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-4 py-2 ${focusRing}`}
       >
         <Text class="text-(length:--text-copy) text-ink">打开设置</Text>
       </Button>
@@ -64,7 +63,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
             testID="settings-back"
             accessibilityLabel="返回 Hub"
             onPress={props.onToggleSettings}
-            class={`min-h-9 self-start rounded-(--radius-sm) border border-edge px-3 py-1 ${focusRing}`}
+            class={`min-h-9 self-start items-center justify-center rounded-(--radius-sm) border border-edge px-3 py-1 ${focusRing}`}
           >
             <Text class="text-(length:--text-label) text-ink-dim">‹ 返回</Text>
           </Button>
@@ -99,7 +98,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
               testID="update-action"
               accessibilityLabel={action.label}
               onPress={() => action.run(props.updater)}
-              class={`mt-1 min-h-11 self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 ${focusRing}`}
+              class={`mt-1 min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 ${focusRing}`}
             >
               <Text class="text-(length:--text-copy) text-ink">{action.label}</Text>
             </Button>
@@ -116,7 +115,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
             accessibilityLabel={toggle.label}
             disabled={!toggle.enabled}
             onPress={props.onToggleLogin}
-            class={`min-h-11 self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 disabled:opacity-40 ${focusRing}`}
+            class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 disabled:opacity-40 ${focusRing}`}
           >
             <Text class="text-(length:--text-copy) text-ink">{toggle.label}</Text>
           </Button>

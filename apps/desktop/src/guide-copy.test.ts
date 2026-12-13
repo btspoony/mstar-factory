@@ -53,8 +53,8 @@ test("a step without a command writes nothing", async () => {
 });
 
 test("the copy control's copy is stable for the view", () => {
-  expect(COPY_COMMAND_LABEL).toBe("复制命令");
+  expect(COPY_COMMAND_LABEL).toBe("复制");
   expect(COPIED_LABEL).toBe("已复制");
-  expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请手动确认");
-  expect(COPY_FAILED_LABEL).toBe("复制失败，请手动选择命令");
+  expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请确认");
+  expect(COPY_FAILED_LABEL).toBe("复制失败，请手动选择");
 });

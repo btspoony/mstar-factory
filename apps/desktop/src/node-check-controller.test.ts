@@ -114,7 +114,7 @@ test("ticks a standalone Node only for a compatible version the search validated
 test("a missing DSH beside a lone node guides the version the person can act on", async () => {
   const cases = [
     { version: "v24.23.0", kind: "missing", heading: "安装 DSH", command: true },
-    { version: "v22.14.0", kind: "incompatible", heading: "更换兼容的 Node.js", command: false },
+    { version: "v22.14.0", kind: "incompatible", heading: "更换 Node.js", command: false },
   ] as const;
   for (const candidate of cases) {
     const controller = createExternalNodeController({

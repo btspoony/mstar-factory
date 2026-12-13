@@ -28,7 +28,7 @@ test("after completion closing hides the Hub, and reopen restores it warmly", as
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("运行环境已就绪"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("环境已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 

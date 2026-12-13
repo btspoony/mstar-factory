@@ -6,13 +6,21 @@ const DESKTOP = { platform: "macos" } as const;
 
 /** The guided journey's own titles: whichever one the real probe answers, setup has started. */
 const SETUP_TITLES = [
-  "准备运行环境",
+  "准备环境",
   "正在检查环境",
   "暂时无法验证",
-  "安装缺少的组件",
-  "调整当前环境",
+  "安装 Node.js",
+  "安装 DSH",
+  "更换 Node.js",
+  "更换 DSH 版本",
+  "缺少 Foreman 配置",
+  "修复专用配置目录",
+  "检查专用配置",
+  "重新确认环境",
+  "重新确认 DSH",
   "确认 DeepSeek 账号",
-  "运行环境已就绪",
+  "登录 Foreman 账号",
+  "环境已就绪",
 ] as const;
 
 const started = (app: { texts(): string[] }) =>
@@ -55,6 +63,14 @@ test("the inline engine selector shows the one real option and closes without ch
   await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
   expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
   expect(app.texts()).toContain("DSH ▾");
+
+  // Escape closes an opened list because opening moves keyboard focus into the selector.
+  await app.press("id:engine-trigger");
+  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  expect(app.texts()).toContain("DSH ▾");
+  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
 
   // The trigger closes the list again and the selection stays exactly as it was.
   await app.press("id:engine-trigger");
@@ -187,23 +203,31 @@ test("the guided probe advances from missing DSH through profile creation, accou
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   // The journey starts itself: Node passes, DSH is missing, and its recovery path is inline.
   await app.waitUntil(() => app.texts().includes("安装 DSH"), { timeout: 15000 });
-  expect(app.texts()).toContain("未找到");
+  const initialTexts = app.texts();
+  // One heading for the stage, no repeated guide heading, no full-row expander label, and no redundant 已通过 next to the Node tick.
+  expect(initialTexts.filter((text) => text === "安装 DSH")).toHaveLength(1);
+  expect(initialTexts).not.toContain("安装缺少的组件");
+  expect(initialTexts).not.toContain("收起指引");
+  expect(initialTexts.some((text) => text.includes("已通过"))).toBe(false);
+  expect(initialTexts).toContain("未找到");
+  expect(initialTexts).toContain("复制");
   expect(app.shows("id:engine-trigger")).toBe(true);
   expect(app.shows("id:guide-copy-1")).toBe(true);
-  const command = app.texts().find((text) => text.startsWith("npm install -g @deepseek-ai/dsh@"));
+  const command = initialTexts.find((text) => text.startsWith("npm install -g @deepseek-ai/dsh@"));
   expect(command).toBeDefined();
 
   // The headless clipboard answers "requested": the text is written, but the platform cannot
   // confirm it, so no success is claimed.
   await app.press("id:guide-copy-1");
   await app.waitUntil(() => app.clipboard() === command, { timeout: 10000 });
-  await app.waitUntil(() => app.texts().includes("已请求复制，请手动确认"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("已请求复制，请确认"), { timeout: 10000 });
   expect(app.texts()).not.toContain("已复制上方命令。");
   expect(app.texts().filter((text) => text === "已复制")).toHaveLength(0);
 
-  // The guide collapses and reopens in place without losing the blocking row.
+  // The compact expander at the blocking row collapses and reopens without losing the row.
   await app.press("id:guide-toggle");
   await app.waitUntil(() => !app.shows("id:guide-copy-1"), { timeout: 10000 });
+  expect(app.shows("id:row-status-dsh")).toBe(true);
   await app.press("id:guide-toggle");
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 10000 });
 
@@ -212,7 +236,7 @@ test("the guided probe advances from missing DSH through profile creation, accou
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   expect(app.texts()).toContain("重新检查");
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("创建 Foreman 专用配置"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("缺少 Foreman 配置"), { timeout: 15000 });
   expect(app.texts()).toContain("创建 Foreman 配置");
   await app.press("id:guide-action");
   await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
@@ -229,6 +253,14 @@ test("the guided probe advances from missing DSH through profile creation, accou
   expect(app.texts()).toContain("确认 DeepSeek 账号");
   expect(app.texts()).toContain("检查账号");
 
+  // Escape dismisses the account selector too and keeps the account stage intact.
+  await app.press("id:engine-change");
+  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
+  expect(app.texts()).toContain("确认 DeepSeek 账号");
+  expect(app.texts()).toContain("检查账号");
+
   // Closing the single-option list keeps the account stage and its proof exactly as they were.
   await app.press("id:engine-change");
   await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
@@ -238,10 +270,11 @@ test("the guided probe advances from missing DSH through profile creation, accou
   expect(app.texts()).toContain("检查账号");
 
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("运行环境已就绪"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("环境已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
   expect(app.texts()).toContain("设置已完成");
+  expect(app.texts()).not.toContain("外观、应用更新和开机启动都在设置里。");
   expect(app.shows("id:onboarding")).toBe(false);
   expect(app.shows("id:appearance-settings")).toBe(false);
 
@@ -251,6 +284,23 @@ test("the guided probe advances from missing DSH through profile creation, accou
   await app.press("id:settings-back");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
   expect(app.shows("id:appearance-settings")).toBe(false);
+});
+
+test("a confirmed clipboard write toggles the copy button in place once without a second banner", async () => {
+  const app = await open("./probes/onboarding/App.tsx", {
+    ...DESKTOP,
+    modules: {
+      nsh: {
+        "Clipboard.writeText": () => Promise.resolve("written"),
+      },
+    },
+  });
+  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  await app.press("id:guide-copy-1");
+  await app.waitUntil(() => app.texts().includes("已复制"), { timeout: 10000 });
+  expect(app.texts().filter((text) => text === "已复制")).toHaveLength(1);
+  expect(app.shows("id:guide-copy-feedback-1")).toBe(false);
+  expect(app.texts()).not.toContain("已复制上方命令。");
 });
 
 test("a refused clipboard write reports failure and writes nothing", async () => {
@@ -267,7 +317,7 @@ test("a refused clipboard write reports failure and writes nothing", async () =>
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
   const before = app.clipboard();
   await app.press("id:guide-copy-1");
-  await app.waitUntil(() => app.texts().includes("复制失败，请手动选择命令"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("复制失败，请手动选择"), { timeout: 10000 });
   expect(app.clipboard()).toBe(before);
   expect(app.texts()).not.toContain("已复制上方命令。");
 });

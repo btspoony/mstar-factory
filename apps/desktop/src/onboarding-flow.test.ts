@@ -224,7 +224,11 @@ function assertViewModel(flow: OnboardingFlow) {
     expect(row.label.length).toBeGreaterThan(0);
     expect(row.purpose.length).toBeGreaterThan(0);
     expect(["waiting", "checking", "verified", "attention", "stopped"].includes(row.state)).toBe(true);
-    expect(row.status.length).toBeGreaterThan(0);
+    if (row.state === "verified") {
+      expect(row.status).not.toContain("已通过");
+    } else {
+      expect(row.status.length).toBeGreaterThan(0);
+    }
   }
   if (vm.busy) {
     expect(vm.primaryAction).toBeNull();
@@ -367,7 +371,14 @@ test("a lone compatible Node ticks immediately while only DSH gets the guide", a
   expect(vm.scene).toBe("missing");
   expect(h.calls.dsh).toBe(0);
   expect(h.calls.account).toBe(0);
-  expect(vm.rows[0]).toMatchObject({ id: "node", label: "Node.js", purpose: "运行 DSH", state: "verified" });
+  expect(vm.title).toBe("安装 DSH");
+  expect(vm.rows[0]).toMatchObject({
+    id: "node",
+    label: "Node.js",
+    purpose: "运行 DSH",
+    state: "verified",
+    status: LOCK.node,
+  });
   expect(vm.rows[1]).toMatchObject({ id: "dsh", label: "DSH", purpose: "连接 Foreman", state: "attention" });
   expect(vm.guide?.title).toBe("安装 DSH");
   expect(vm.guide?.steps.some((step) => step.command === DSH_INSTALL)).toBe(true);
@@ -408,9 +419,10 @@ test("a too-old lone Node is a version blocker, not a DSH installation", async (
 
   const vm = h.flow.state();
   expect(vm.scene).toBe("mismatch");
-  expect(vm.rows[0]).toMatchObject({ state: "attention", status: "版本不兼容" });
-  expect(vm.rows[1]).toMatchObject({ state: "waiting", status: "等待 Node 通过" });
-  expect(vm.guide?.title).toBe("更换兼容的 Node.js");
+  expect(vm.title).toBe("更换 Node.js");
+  expect(vm.rows[0]).toMatchObject({ state: "attention", status: "版本不兼容 · 22.14.0" });
+  expect(vm.rows[1]).toMatchObject({ state: "waiting", status: "等待 Node" });
+  expect(vm.guide?.title).toBe("更换 Node.js");
   expect(vm.guide?.steps.some((step) => step.command !== undefined)).toBe(false);
   expect(JSON.stringify(vm.guide)).not.toContain("npm install");
   expect(h.calls.dsh).toBe(0);
@@ -455,8 +467,8 @@ test("DSH version, missing, unsafe, composition and transient failures stay dist
       status: "incompatible" as const,
       profile: "missing" as const,
       guide: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
-      title: "创建 Foreman 专用配置",
-      statusText: "缺少专用配置",
+      title: "缺少 Foreman 配置",
+      statusText: "缺少配置",
       hasCommand: false,
     },
     {
@@ -465,7 +477,7 @@ test("DSH version, missing, unsafe, composition and transient failures stay dist
       profile: "unsafe" as const,
       guide: buildDshGuidance("incompatible", LOCK, "PROFILE_UNSAFE"),
       title: "修复专用配置目录",
-      statusText: "缺少专用配置",
+      statusText: "目录异常",
       hasCommand: false,
     },
     {
@@ -473,8 +485,8 @@ test("DSH version, missing, unsafe, composition and transient failures stay dist
       status: "incompatible" as const,
       profile: "composition" as const,
       guide: buildDshGuidance("incompatible", LOCK, "COMPOSITION_MISMATCH"),
-      title: "检查现有专用配置",
-      statusText: "缺少专用配置",
+      title: "检查专用配置",
+      statusText: "配置不符",
       hasCommand: false,
     },
     {
@@ -483,7 +495,7 @@ test("DSH version, missing, unsafe, composition and transient failures stay dist
       profile: null,
       guide: buildDshGuidance("unverified", LOCK, "TIMEOUT"),
       title: "重新确认 DSH",
-      statusText: "暂时无法确认",
+      statusText: "无法确认",
       hasCommand: false,
     },
   ];
@@ -545,7 +557,8 @@ test("a missing dedicated target offers one deliberate creation and rechecks onc
 
   const vm = h.flow.state();
   expect(vm.scene).toBe("mismatch");
-  expect(vm.guide?.title).toBe("创建 Foreman 专用配置");
+  expect(vm.title).toBe("缺少 Foreman 配置");
+  expect(vm.guide?.title).toBe("缺少 Foreman 配置");
   expect(vm.guide?.action?.label).toBe(CREATE_PROFILE_LABEL);
   expect(vm.guide?.action?.busy).toBe(false);
   expect(vm.guide?.action?.failure).toBeNull();
@@ -710,6 +723,7 @@ test("sign-in steps appear only after an answer asks for authorization", async (
   await settle();
   const unauthorized = h.flow.state();
   expect(unauthorized.scene).toBe("login");
+  expect(unauthorized.title).toBe(SIGN_IN_HEADING);
   expect(unauthorized.primaryAction?.label).toBe("重新检查账号");
   expect(unauthorized.guide?.title).toBe(SIGN_IN_HEADING);
   const command = unauthorized.guide?.steps.find((step) => step.command !== undefined)?.command;

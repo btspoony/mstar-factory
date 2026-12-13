@@ -242,9 +242,9 @@ test("offers read-only guidance data with no callback, opener or secret", () => 
     expect(guidance.steps.length).toBeGreaterThan(0);
     expect(hasFunction(guidance)).toBe(false);
     for (const step of guidance.steps) {
-      expect(Object.keys(step).every((key) => ["title", "detail", "command"].includes(key))).toBe(true);
-      expect(typeof step.title).toBe("string");
+      expect(Object.keys(step).every((key) => ["detail", "command"].includes(key))).toBe(true);
       expect(typeof step.detail).toBe("string");
+      expect(step.detail.length).toBeGreaterThan(0);
       expect(step.command === undefined || typeof step.command === "string").toBe(true);
     }
     const serialized = JSON.stringify(guidance);
