@@ -44,9 +44,9 @@ export function OnboardingView(props: OnboardingViewProps) {
   const current = () => vm();
   return (
     <View testID="onboarding" class={`h-full flex-col font-sans ${ONBOARDING_PANEL}`}>
-      <Scroll class="flex-1" contentClass="gap-3">
+      <Scroll class="flex-1" contentClass="gap-2">
         <FactoryScene stage={current().stage} lit={current().litFactory} />
-        <View class="gap-3 px-[30px] pb-[24px]">
+        <View class="gap-2 px-[30px] pb-[4px]">
           <View class="flex-row items-center gap-5" accessibilityLabel="设置步骤" testID="onboarding-stages">
             {STAGES.map((item, position) => {
               const active = current().stage === item.index;
@@ -122,36 +122,38 @@ export function OnboardingView(props: OnboardingViewProps) {
               </Text>
             </Button>
           </Collapsible>
-          <View class="flex-row items-center gap-3">
-            {(() => {
-              const action = current().primaryAction;
-              return action ? (
-                <Button
-                  testID="onboarding-primary"
-                  accessibilityLabel={action.label}
-                  onPress={action.run}
-                  class="min-h-[50px] flex-1 items-center justify-center rounded-[12px] bg-[#a9d5ff] px-4 py-2 focus-visible:ring-2 focus-visible:ring-[#ffcb91]"
-                >
-                  <Text class="text-[16px] font-semibold text-[#11243d]">{action.label}</Text>
-                </Button>
-              ) : null;
-            })()}
-            {(() => {
-              const action = current().secondaryAction;
-              return action ? (
-                <Button
-                  testID="onboarding-stop"
-                  accessibilityLabel={action.label}
-                  onPress={action.run}
-                  class="min-h-[44px] flex-1 items-center justify-center rounded-[12px] px-4 py-2 focus-visible:ring-2 focus-visible:ring-[#ffcb91]"
-                >
-                  <Text class="text-[15px] text-[#ced8e7]">{action.label}</Text>
-                </Button>
-              ) : null;
-            })()}
-          </View>
         </View>
       </Scroll>
+      {current().primaryAction || current().secondaryAction ? (
+        <View testID="onboarding-actions" class="shrink-0 flex-row items-center gap-3 px-[30px] pt-1 pb-2">
+          {(() => {
+            const action = current().primaryAction;
+            return action ? (
+              <Button
+                testID="onboarding-primary"
+                accessibilityLabel={action.label}
+                onPress={action.run}
+                class="min-h-[50px] flex-1 items-center justify-center rounded-[12px] bg-[#a9d5ff] px-4 py-2 focus-visible:ring-2 focus-visible:ring-[#ffcb91]"
+              >
+                <Text class="text-[16px] font-semibold text-[#11243d]">{action.label}</Text>
+              </Button>
+            ) : null;
+          })()}
+          {(() => {
+            const action = current().secondaryAction;
+            return action ? (
+              <Button
+                testID="onboarding-stop"
+                accessibilityLabel={action.label}
+                onPress={action.run}
+                class="min-h-[44px] flex-1 items-center justify-center rounded-[12px] px-4 py-2 focus-visible:ring-2 focus-visible:ring-[#ffcb91]"
+              >
+                <Text class="text-[15px] text-[#ced8e7]">{action.label}</Text>
+              </Button>
+            ) : null;
+          })()}
+        </View>
+      ) : null}
     </View>
   );
 }

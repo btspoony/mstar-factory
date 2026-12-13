@@ -29,6 +29,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # The Dock icon is LFS-tracked; the default checkout leaves its pointer, which `nsh package`
+          # cannot convert into `AppIcon.icns`.
+          lfs: true
           # Previous tags are the patch base and the release notes range.
           fetch-depth: 0
       - uses: pnpm/action-setup@v4
@@ -225,10 +228,15 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
+          # The tracked icon must arrive as real bytes, not an LFS pointer, or the branded Dock icon
+          # cannot ship.
+          file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'
           (cd apps/desktop && nsh package --target macos --app-version "$VERSION" --sign "$APPLE_SIGNING_IDENTITY")
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
           test -d "$APP"
           test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
+          test "$(plutil -extract CFBundleIconFile raw "$APP/Contents/Info.plist")" = "AppIcon"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
           codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -d --verbose=4 "$APP" 2>&1 | grep -q '(runtime)'

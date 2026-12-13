@@ -3,6 +3,7 @@
   "id": "dev.42ch.mstar-factory",
   "version": "0.1.0",
   "build": 2,
+  "icon": "assets/app-icon.png",
   "dependencies": {
     "updater-native": {
       "path": "ext/updater-native"
@@ -19,9 +20,9 @@
     "publicKey": "cw13PFxDUdTxW2qpJrru/uiBHZ7IpG31eIviI6lIT3A="
   },
   "theme": "theme.json",
-  "appearance": "system",
+  "appearance": "dark",
   "macos": {
-    "activationPolicy": "accessory",
+    "activationPolicy": "regular",
     "infoPlist": {
       "LSMinimumSystemVersion": "14.0"
     }

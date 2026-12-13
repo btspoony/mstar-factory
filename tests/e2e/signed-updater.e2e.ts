@@ -7,7 +7,8 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 /**
  * The app `nsh package --target macos` builds locally: its exact file set (one executable, two
- * plists, three JSON configs and the app's bytecode), the updater config and public key a
+ * plists, three JSON configs, the app's bytecode, its Dock icon and one imported runtime asset),
+ * the updater config and public key a
  * release is verified with, and the unchanged TSX capabilities.
  *
  * The release workflow re-signs, notarizes and staples this bundle and builds its own archive
@@ -48,14 +49,17 @@ function files(dir: string): string[] {
 }
 
 /**
- * The files a packaged app may hold: the one executable, the two plists, the three JSON configs
- * and the app's own bytecode. An extra path is a payload — a renamed runtime, a bundled JS tool,
- * a script or an archive — and fails the comparison.
+ * The files a packaged app may hold: the one executable, the two plists, the three JSON configs,
+ * the app's bytecode, the Dock icon and the status-helmet asset the app imports. An extra path
+ * is a payload — a renamed runtime, a bundled JS tool, a script or an archive — and fails the
+ * comparison.
  */
 const EXPECTED_FILES = [
   "Contents/Info.plist",
   "Contents/MacOS/MorningStarFactory",
+  "Contents/Resources/AppIcon.icns",
   "Contents/Resources/nsh/app.json",
+  "Contents/Resources/nsh/assets/assets/status-helmet.svg",
   "Contents/Resources/nsh/assets/nsh-updater.json",
   "Contents/Resources/nsh/bundle.nshc",
   "Contents/Resources/nsh/capabilities.json",
