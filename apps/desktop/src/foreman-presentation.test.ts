@@ -12,6 +12,7 @@ import {
   isAcknowledged,
   needsAttention,
   readOnlyReason,
+  refusalReason,
   resolvedOptionId,
   selectDecisionOption,
   selectedOptionId,
@@ -191,6 +192,57 @@ test("acknowledged, answered and resolved are different states", () => {
   }).state;
   expect(decisionStage(resolved, "a")).toBe("resolved");
   expect(sessionOf(resolved, "a").resolvedOptionId).toBe("core");
+});
+
+test("acknowledging a new turn drops the previous turn's selection and refusal", () => {
+  const NEXT: ForemanDecision = { ...DECISION, decisionId: "d3", turnId: "t3" };
+  const advance = (state: ForemanState): ForemanState => ({
+    ...state,
+    factories: state.factories.map((item) =>
+      item.factoryId === "a" ? { ...item, decision: NEXT } : item,
+    ),
+  });
+
+  // A prior turn that was selected but not sent must not answer the new one.
+  const afterSelected = advance(selectDecisionOption(base(), "a", "core"));
+  const acknowledgedAfterSelection = acknowledgeDecision(afterSelected, "a");
+  expect(decisionStage(acknowledgedAfterSelection, "a")).toBe("acknowledged");
+  expect(selectedOptionId(acknowledgedAfterSelection, "a")).toBeNull();
+  expect(refusalReason(acknowledgedAfterSelection, "a")).toBeNull();
+  expect(captureDecision(acknowledgedAfterSelection, "a").failure).toBe("no-selection");
+
+  // A prior turn that was resolved must not resurrect its choice either.
+  const pending = pendingAnswer();
+  const resolved = applyDecisionReceipt(pending, {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: sessionOf(pending, "a").pending!.attemptId,
+    kind: "confirmed",
+  }).state;
+  const acknowledgedAfterResolved = acknowledgeDecision(advance(resolved), "a");
+  expect(decisionStage(acknowledgedAfterResolved, "a")).toBe("acknowledged");
+  expect(selectedOptionId(acknowledgedAfterResolved, "a")).toBeNull();
+  expect(refusalReason(acknowledgedAfterResolved, "a")).toBeNull();
+  expect(captureDecision(acknowledgedAfterResolved, "a").failure).toBe("no-selection");
+
+  // A prior turn that was refused must not revive its refusal or choice.
+  const refused = applyDecisionReceipt(pending, {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: sessionOf(pending, "a").pending!.attemptId,
+    kind: "refused",
+    reason: "BUSY",
+  }).state;
+  const acknowledgedAfterRefusal = acknowledgeDecision(advance(refused), "a");
+  expect(decisionStage(acknowledgedAfterRefusal, "a")).toBe("acknowledged");
+  expect(selectedOptionId(acknowledgedAfterRefusal, "a")).toBeNull();
+  expect(refusalReason(acknowledgedAfterRefusal, "a")).toBeNull();
+  expect(captureDecision(acknowledgedAfterRefusal, "a").failure).toBe("no-selection");
+
+  // A same-turn acknowledgment keeps the refusal notice as before.
+  expect(decisionStage(acknowledgeDecision(refused, "a"), "a")).toBe("refused");
 });
 
 test("a refused answer keeps the explicit choice without an automatic retry", () => {

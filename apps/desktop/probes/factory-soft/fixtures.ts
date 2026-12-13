@@ -118,6 +118,8 @@ function duplicateFactories(): readonly ForemanFactory[] {
       status: "sleeping",
       statusText: "休眠中",
       updatedAt: "11:02",
+      // No reported events: the roster entry must show no activity disclosure.
+      activity: [],
       decision: null,
     },
   ];

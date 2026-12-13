@@ -197,6 +197,16 @@ test("activity shows only the recorded events and collapses again", async () => 
   await app.waitFor("id:activity-events", { state: "gone" });
 });
 
+test("a factory with no events has no activity toggle and no activity events", async () => {
+  const app = await ready();
+  await app.press("id:scenario-duplicate");
+  await app.waitUntil(() => app.shows("id:factory-row-spoke-b"));
+  await app.press("id:factory-row-spoke-b");
+  await app.waitUntil(() => app.shows("id:composer-readonly"));
+  expect(app.count("id:activity-toggle")).toBe(0);
+  expect(app.count("id:activity-events")).toBe(0);
+});
+
 test("a delivered message joins the thread and clears its pending state", async () => {
   const app = await ready();
   await app.press("id:factory-row-spoke");

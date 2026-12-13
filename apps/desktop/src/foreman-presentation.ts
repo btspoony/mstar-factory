@@ -304,13 +304,17 @@ export function acknowledgeDecision(state: ForemanState, factoryId: string): For
   const decision = factoryById(state, factoryId)?.decision;
   const stage = decisionStage(state, factoryId);
   if (decision == null || (stage !== "open" && stage !== "refused")) return state;
+  const session = sessionOf(state, factoryId);
+  const sameTurn = currentMark(session, decision) !== null;
   return withSession(state, factoryId, {
     acknowledged: true,
     answerFor: { decisionId: decision.decisionId, turnId: decision.turnId },
     // A new turn clears the old turn's answer fields; an acknowledgment is not
-    // an answer.
-    resolvedOptionId: null,
-    pending: null,
+    // an answer and must not revive the previous turn's choice or refusal.
+    selectedOptionId: sameTurn ? session.selectedOptionId : null,
+    resolvedOptionId: sameTurn ? session.resolvedOptionId : null,
+    pending: sameTurn ? session.pending : null,
+    refusalReason: sameTurn ? session.refusalReason : null,
   });
 }
 

@@ -24,6 +24,8 @@ export function SoftComposer(props: SoftComposerProps) {
   const blocked = () => props.readOnlyReason !== null;
   const empty = () => props.draft.trim() === "";
   const send = () => {
+    // A pending message keeps the input locked until the transport delivers a
+    // terminal receipt; no timer or local retry can unlock it.
     if (blocked() || composing() || empty() || props.sending) return;
     props.onSend();
   };
