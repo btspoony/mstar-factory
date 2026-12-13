@@ -8,7 +8,7 @@ Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-P
 
 ## Problem
 
-The pinned DesignMe snapshot shows more than the four controls Factory Soft adopts: a Workspace group, canvas templates (`whiteboard`, `workflow-editor`), chart components and page demos, and motion-rich rendering that could become a playful visual language. Each looks like an approved screen. None is: the templates are demos with placeholder data, the wall and thumbnails are site imagery, and the chart components render sample numbers. If a later plan treats them as a roadmap, it will paint surfaces the Factory cannot back with data, import third-party assets, or imply progress and cost that no event supports.
+Beyond the controls in the [Factory Soft catalog](../../../../design-system/README.md), the pinned DesignMe snapshot shows a Workspace group, canvas templates (`whiteboard`, `workflow-editor`), chart components and page demos, and motion-rich rendering that could become a playful visual language. Each looks like an approved screen. None is: the templates are demos with placeholder data, the wall and thumbnails are site imagery, and the chart components render sample numbers. If a later plan treats them as a roadmap, it will paint surfaces the Factory cannot back with data, import third-party assets, or imply progress and cost that no event supports.
 
 The product also has a real gap. At the ITER 10 baseline (`283c778e`), the console was a compact 720 × 560 triage-and-conversation window. A user with several Foremen, or one who wants to inspect what a run actually did, will outgrow a two-column layout. The question is not whether more surface will be wanted, but what each direction must prove before it is designed.
 

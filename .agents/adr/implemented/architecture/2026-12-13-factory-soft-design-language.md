@@ -1,6 +1,6 @@
 # ADR: Adopt DesignMe Soft as the Factory's interaction and control language, from a pinned source
 
-Status: implemented — the accepted design decision and its full pinned 55-component catalog live in this record; `design-system/README.md` is the navigation entry point and `design-system/THIRD-PARTY-NOTICES.md` carries the MIT attribution. Adapting the four named controls into Factory components is a requirement for later UI implementation, not a shipped change. No upstream runtime, CLI, webview, font, photo, sound or brand asset is imported.
+Status: implemented — the accepted design decision and its full pinned 55-component catalog live in this record; `design-system/README.md` is the navigation entry point and `design-system/THIRD-PARTY-NOTICES.md` carries the MIT attribution. The [desktop contract](../../../specs/architecture/factory-soft.md) distinguishes the five native adaptations from the live shell. No upstream runtime, CLI, webview, font, photo, sound or brand asset is imported.
 Date: 2026-12-13
 Scope: Design requirements for the presentation of the NSH desktop console and Pet overlay — the single Factory Soft style family, its dark default, the Settings-only attribution and the two-window shell — plus component provenance for later UI plans. The record sets requirements only and changes no shipped runtime behavior.
 Source: [designme-dev @ 4af23ba27e97c8df09dd8acde2e8dd5f71e11771](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771)
@@ -25,7 +25,7 @@ The design requires one exposed style family, Factory Soft, dark by default, wit
 
 ### What is adopted
 
-Four controls, chosen because they appear on the confirmed console and Pet surfaces rather than because the library offers them:
+Five native patterns cover status, attention, replies and recorded activity. The Pet is the worker alone; the controls belong on work surfaces.
 
 | Upstream source | Factory role |
 | --- | --- |
@@ -33,6 +33,7 @@ Four controls, chosen because they appear on the confirmed console and Pet surfa
 | [approval-queue](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/approval-queue.md) | Grouped attention queue: `needs`, `running`, `done`, count per group, one action per row. The Factory mapping is the triage list; "approve" becomes opening the decision, never an inferred permission. |
 | [decision-prompt](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/decision-prompt.md) | Contextual question with explicit selection, a skip path and a recap before send. The Factory keeps its own rule: no preselected answer, one confirmed reply per `(factoryId, decisionId, turnId)`. |
 | [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Scoped reply box with growing text and a send/stop button. Attachments, model choice and edit modes are not adopted, because the desktop has no such authority. The visible recipient and the IME composition guard are Factory additions, not upstream behaviour. |
+| [reasoning-trail](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/reasoning-trail.md) | Expandable activity from recorded events. Only timestamps and summaries are shown. |
 
 The shared method is adopted with them: role-named tokens (`--dm-accent`, `--dm-on-accent`, `--dm-accent-fg`, `--dm-accent-mark`, `--dm-accent-bg`, `--dm-focus`, field edges, surface/ink roles) and the accessibility rules in [docs/accessibility.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/accessibility.md): one focus ring via `:focus-visible`, 40 px coarse-pointer tap areas, animations cut under `prefers-reduced-motion`, `aria-live="polite"` for changing status, ARIA patterns per control. Factory specifics override or extend the source: native boxed hit targets win over small web glyphs, system type wins over supplied fonts, and the ITER 10 pixel scene stays. Two composer behaviours are Factory additions, not upstream behaviour: a visible recipient (the upstream chip names the work scope) and an IME composition guard that keeps Enter from sending mid-composition.
 
@@ -70,7 +71,7 @@ A static fetch uses the same path under
 | Slug | What it is | Factory use and disposition |
 | --- | --- | --- |
 | [thinking](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/thinking.md) | Live trace, folded away after | **Reference only**: the activity disclosure may borrow the fold pattern, never fabricate a trace |
-| [reasoning-trail](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/reasoning-trail.md) | Plan, notes, sources, edits after the fact | **Candidate**: inspectable evidence, only from recorded events |
+| [reasoning-trail](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/reasoning-trail.md) | Plan, notes, sources, edits after the fact | **Adopted**: foldable recorded event times and summaries only, no inferred reasoning |
 | [parallel-agents](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/parallel-agents.md) | Several agents in lanes with hand-offs | **Candidate**: multi-Foreman roster lanes in a workspace surface |
 | [delegation-tree](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/delegation-tree.md) | Orchestrator and sub-agents, cost per branch | **Reference only**: no delegation topology is in scope |
 | [approval-queue](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/approval-queue.md) | Needed/running/done groups with actions | Attention queue; **Adopted** without cost or permission implication |
@@ -206,7 +207,7 @@ The upstream code is MIT, Copyright (c) 2026 DesignMe, verified byte-for-byte ag
 - **Embed the upstream site or a webview of the library.** Shows the real thing, but adds a browser runtime the NSH shell deliberately does not have, and cannot meet native hit targets, system type or the two-window boundary. Lost on architecture.
 - **Reskin from screenshots.** Cheap, but reproduces pixels without the state model, ARIA roles, keyboard behavior, reduced-motion handling or provenance. Lost on fidelity to interaction, which is what the reference is for.
 - **Copy the whole library, including BluePrint/Studio and all 55 controls, then delete what is unused.** Keeps every option, but imports unneeded surface area, third-party assets and a second and third style family the product does not offer. Lost on scope and on reviewability.
-- **Design four new controls without a pinned reference.** No licence or provenance work, but repeats decisions already solved and leaves no auditable mapping for later UI plans. Lost on traceability and on the owner's confirmed direction.
+- **Design new controls without a pinned reference.** No licence or provenance work, but repeats decisions already solved and leaves no auditable mapping for later UI plans. Lost on traceability and on the owner's confirmed direction.
 
 ## Consequences
 
