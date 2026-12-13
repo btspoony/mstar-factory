@@ -19,6 +19,8 @@
     "src/design-contract.ts",
     "src/onboarding-flow.ts",
     "src/onboarding-flow.test.ts",
+    "src/onboarding-window.ts",
+    "src/onboarding-window.test.ts",
     "src/host-proof.ts",
     "src/host-proof.test.ts",
     "src/node-check.ts",
