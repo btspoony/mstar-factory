@@ -1,19 +1,22 @@
 ---
 version: 0.1.0
-name: "Foreman Conversation"
-description: "Foreman Conversation is a compact, dark-first conversation panel design system for the mstar-factory desktop shell. This is the Dark theme and carries the approved dark values. The Light theme uses the same token names with different values and lives at /DESIGN.md. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
+name: "Factory Soft"
+description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Dark theme and carries the approved dark values. The Light theme uses the same token names with different values and lives at /DESIGN.md. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
 colors:
-  background-100: "#17181c"
-  background-200: "#1e2026"
-  background-300: "#26282e"
-  gray-400: "#2a2c33"
-  gray-500: "#33363e"
-  gray-800: "#7d828b"
-  gray-900: "#9aa0a8"
-  gray-1000: "#f2f3f5"
-  blue-700: "#2b7fff"
-  amber-700: "#e8a33d"
-  red-700: "#e8a33d"
+  background-100: "#171b25"
+  background-200: "#202632"
+  background-300: "#223950"
+  gray-400: "#242a36"
+  gray-500: "#333c4d"
+  gray-800: "#8b97ab"
+  gray-900: "#c4cede"
+  gray-1000: "#f4f7fb"
+  blue-700: "#a9d5ff"
+  amber-700: "#ffcb93"
+  red-700: "#ff9c9c"
+  focus: "#ffcb91"
+  positive: "#90e1c5"
+  primary-ink: "#11243d"
 
 typography:
   copy-15:
@@ -51,9 +54,9 @@ spacing:
   8: 32px
 
 rounded:
-  sm: 14px
+  sm: 12px
   md: 16px
-  lg: 20px
+  lg: 22px
   full: 9999px
 
 # LEVEL2_PLACEHOLDER: mirror the component scales when DESIGN.md reaches Level 2. See references/completeness-checklist.md § Level 2.
@@ -61,17 +64,17 @@ rounded:
 
 <!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-06 -->
 
-# Foreman Conversation — Dark
+# Factory Soft — Dark
 
 ## Overview
 
-Foreman Conversation Dark is the dark theme companion to `/DESIGN.md`. Token names are identical to
-the light file; only the values change. Every active token in the YAML frontmatter above has a
-corresponding entry in `DESIGN.md`.
+Factory Soft Dark is the dark theme companion to `/DESIGN.md`. Token names are identical to the light
+file; only the values change. Every active token in the YAML frontmatter above has a corresponding
+entry in `DESIGN.md`.
 
 This file carries the approved dark values. `apps/desktop/theme.json` is the current runtime theme:
-`apps/desktop/src/design-contract.ts` checks both DESIGN files and the hull's token classes against
-it, and fails closed on drift. No HTML baseline or fixture is a current authority.
+`apps/desktop/src/design-contract.ts` checks both DESIGN files and the token classes of the hull and
+settings console against it, and fails closed on drift.
 
 ## Colors
 
@@ -79,34 +82,37 @@ Token values are defined in the frontmatter `colors:` map. The design roles map 
 
 | Design role | Value | Color token |
 |---|---|---|
-| `--panel` | `#17181c` | `background-100` |
-| `--card` | `#1e2026` | `background-200` |
-| `--bubble-bot` | `#26282e` | `background-300` |
-| `--panel-edge` | `#2a2c33` | `gray-400` |
-| `--bubble-bot-edge` | `#33363e` | `gray-500` |
-| `--ink-faint` | `#7d828b` | `gray-800` |
-| `--ink-dim` | `#9aa0a8` | `gray-900` |
-| `--ink` | `#f2f3f5` | `gray-1000` |
-| `--bubble-user` | `#2b7fff` | `blue-700` |
-| `--danger` | `#e8a33d` | `amber-700` and `red-700` |
+| panel surface | `#171b25` | `background-100` |
+| raised card | `#202632` | `background-200` |
+| selected / bubble | `#223950` | `background-300` |
+| border | `#242a36` | `gray-400` |
+| strong border | `#333c4d` | `gray-500` |
+| quiet metadata | `#8b97ab` | `gray-800` |
+| secondary text | `#c4cede` | `gray-900` |
+| primary text | `#f4f7fb` | `gray-1000` |
+| primary action | `#a9d5ff` | `blue-700` |
+| text on primary | `#11243d` | `primary-ink` |
+| focus ring | `#ffcb91` | `focus` |
+| warning | `#ffcb93` | `amber-700` |
+| positive | `#90e1c5` | `positive` |
+| negative | `#ff9c9c` | `red-700` |
 
-`background-100` is the panel surface, `background-200` the raised card surface and
-`background-300` the Foreman bubble surface. `gray-400` and `gray-500` are the two border weights,
+`background-100` is the panel surface, `background-200` the raised card and composer surface and
+`background-300` the selected or bubble surface. `gray-400` and `gray-500` are the two border weights,
 `gray-800` quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is the
-human voice and the only accent. `amber-700` and `red-700` both carry the approved danger value
-and stay separate semantic names.
+single accent and primary action fill; `primary-ink` is its text. `focus` is the warm focus ring.
 
 ## Typography
 
 Token values are defined in the frontmatter `typography:` map and are identical to the light theme:
-one font stack, `copy-15` body, `heading-15` panel heading, `label-12` metadata and `button-12`
-control labels.
+one native system stack, `copy-15` body, `heading-15` panel heading, `label-12` metadata and
+`button-12` control labels.
 
 ## Spacing & Layout
 
 Token values are defined in the frontmatter `spacing:` and `rounded:` maps and are identical to the
-light theme. The base unit is 4px. Radii: `sm` 14px cards, `md` 16px bubbles, `lg` 20px panel,
-`full` 9999px pills and round controls.
+light theme. The base unit is 4px. Radii: `sm` 12px controls, `md` 16px cards and bubbles, `lg` 22px
+panel, `full` 9999px pills, mode segments and round controls.
 
 ### Breakpoints
 
@@ -123,7 +129,8 @@ both themes; `DESIGN.md` records it.
 | Panel | `0 24px 70px rgba(0, 0, 0, 0.55)` |
 | New reply | `0 6px 20px rgba(0, 0, 0, 0.45)` |
 
-The composer carries a 1px border, not a shadow, as recorded in `DESIGN.md`.
+The composer carries a 1px border, not a shadow, and Factory Soft controls separate by border and
+surface tone, as recorded in `DESIGN.md`.
 
 ## Motion
 
@@ -135,9 +142,11 @@ reduced motion, where `Foreman is thinking…` remains sufficient. This is the r
 
 The default layout-discipline set applies unchanged: no cards in cards, no extra dividers, accent on
 roughly one tenth of the view, spacing on whole multiples of `spacing.base`, and secondary actions
-revealed with their context.
+revealed with their context. Soft interaction states are identical to the light theme: border,
+focus ring, selected surface and disabled text stay readable and never carry meaning by color alone.
 
 ## Voice & Content
 
-The current readiness console owns its displayed copy. Errors state what happened and what to do
-next; in-progress states use the ellipsis character; no live tool result is claimed.
+The current readiness console and appearance settings own their displayed copy. Errors state what
+happened and what to do next; in-progress states use the ellipsis character; no live tool result is
+claimed. A preference that could not be saved says so and remains active for the session only.

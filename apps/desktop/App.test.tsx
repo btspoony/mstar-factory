@@ -240,6 +240,66 @@ test("the real App starts a bounded environment check and restores it after hide
   }
 });
 
+test("the shared appearance console restores, applies and persists one device preference", async () => {
+  const app = await open("./App.tsx", { ...DESKTOP, storage: { "factory-soft.appearance": "light" } });
+  await app.press("id:appearance-open");
+  await app.waitUntil(() => app.texts().includes("当前为浅色 / Currently light"), { timeout: 15000 });
+  expect(app.texts()).toContain("已保存到本机 / Saved on this device");
+
+  await app.press("id:appearance-dark");
+  await app.waitUntil(() => app.texts().includes("当前为深色 / Currently dark"), { timeout: 15000 });
+  expect(app.texts()).toContain("已保存到本机 / Saved on this device");
+  expect(app.storage()["factory-soft.appearance"]).toBe("dark");
+
+  await app.press("id:appearance-license-toggle");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("Copyright (c) 2026 DesignMe")),
+    { timeout: 15000 },
+  );
+  expect(app.texts().some((text) => text.includes("Permission is hereby granted"))).toBe(true);
+});
+
+test("a malformed stored appearance is repaired to Factory Soft dark", async () => {
+  const app = await open("./App.tsx", { ...DESKTOP, storage: { "factory-soft.appearance": "sepia" } });
+  await app.press("id:appearance-open");
+  await app.waitUntil(() => app.texts().includes("当前为深色 / Currently dark"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("已保存到本机 / Saved on this device"), { timeout: 15000 });
+  expect(app.storage()["factory-soft.appearance"]).toBe("dark");
+});
+
+test("system follows the OS while an explicit mode keeps its scheme", async () => {
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    storage: { "factory-soft.appearance": "system" },
+    colorScheme: "dark",
+  });
+  await app.press("id:appearance-open");
+  await app.waitUntil(
+    () => app.texts().includes("跟随系统：当前为深色 / Following the system: currently dark"),
+    { timeout: 15000 },
+  );
+  await app.setColorScheme("light");
+  await app.waitUntil(
+    () => app.texts().includes("跟随系统：当前为浅色 / Following the system: currently light"),
+    { timeout: 15000 },
+  );
+
+  await app.press("id:appearance-light");
+  await app.waitUntil(() => app.texts().includes("当前为浅色 / Currently light"), { timeout: 15000 });
+  await app.setColorScheme("dark");
+  expect(app.texts()).toContain("当前为浅色 / Currently light");
+});
+
+test("Hub and Pet open one shared settings console and the Pet entry raises the console", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  expect(app.window("console").state()).toMatchObject({ visible: true });
+  await app.press("id:pet-appearance");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  expect(app.count("id:appearance-settings")).toBe(1);
+  expect(app.window("console").state()).toMatchObject({ visible: true });
+  expect(app.window("pet").state()).toMatchObject({ focused: false });
+});
+
 test("without the application capability the shortcut, login and quit are refused", async () => {
   const app = await open("./probes/no-application/App.tsx", DESKTOP);
   await app.waitUntil(() => app.texts().includes("shortcut=unavailable"), { timeout: 15000 });

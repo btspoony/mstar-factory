@@ -30,6 +30,15 @@ test("reports Shortcut unavailable only when the shortcut is unavailable", async
   expect(refused.texts()).toContain("Console ready");
 });
 
+test("the appearance entry is the one native hit target and reports its press", async () => {
+  const app = await open(PROBE);
+  await app.waitUntil(() => app.texts().includes("Console ready"));
+  expect(app.count("id:pet-appearance")).toBe(1);
+  expect(app.accessibility("id:pet-appearance")).toMatchObject({ role: "button", label: "外观" });
+  await app.press("id:pet-appearance");
+  await app.waitUntil(() => app.texts().includes("Appearances: 1"), { timeout: 10000 });
+});
+
 test("makes no factory, connection or activity claim", async () => {
   const app = await open(PROBE);
   await app.waitUntil(() => app.texts().includes("Console ready"));

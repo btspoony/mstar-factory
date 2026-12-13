@@ -1,5 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
+import { createAppearanceController } from "../../src/appearance";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
 import { createUpdater, type NativeUpdaterModule, type NshUpdaterApi, type UpdaterState } from "../../src/updater";
 
@@ -91,6 +92,8 @@ async function settleNow() {
 }
 
 const noop = () => {};
+const appearance = createAppearanceController();
+const settingsOpen = signal(false);
 
 mount(() => (
   <Window id="console" defaultSize={{ width: 720, height: 860 }} activate={false}>
@@ -109,6 +112,9 @@ mount(() => (
         onToggleLogin={noop}
         onHide={noop}
         onQuit={noop}
+        appearance={appearance}
+        settingsOpen={settingsOpen}
+        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       />
       <Text testID="settle-marker">{settleMarker() ? "settle-complete" : "settle-running"}</Text>
       <Text testID="settle-now" onPress={() => void settleNow()}>

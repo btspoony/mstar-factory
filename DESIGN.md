@@ -1,19 +1,22 @@
 ---
 version: 0.1.0
-name: "Foreman Conversation"
-description: "Foreman Conversation is a compact, dark-first conversation panel design system for the mstar-factory desktop shell. This is the Light theme; every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
+name: "Factory Soft"
+description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Light theme; every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
 colors:
   background-100: "#ffffff"
-  background-200: "#f5f6f8"
-  background-300: "#eceef2"
-  gray-400: "#d6d9df"
-  gray-500: "#b9bdc5"
-  gray-800: "#6b7079"
-  gray-900: "#4a4f57"
-  gray-1000: "#17181c"
-  blue-700: "#1f6feb"
-  amber-700: "#9a6700"
-  red-700: "#c62828"
+  background-200: "#f4f7fb"
+  background-300: "#e0efff"
+  gray-400: "#dbe3ef"
+  gray-500: "#c3cfdf"
+  gray-800: "#536784"
+  gray-900: "#344966"
+  gray-1000: "#11243d"
+  blue-700: "#15599c"
+  amber-700: "#93470b"
+  red-700: "#b3261e"
+  focus: "#a04c0a"
+  positive: "#09664b"
+  primary-ink: "#ffffff"
 
 typography:
   copy-15:
@@ -51,9 +54,9 @@ spacing:
   8: 32px
 
 rounded:
-  sm: 14px
+  sm: 12px
   md: 16px
-  lg: 20px
+  lg: 22px
   full: 9999px
 
 # LEVEL2_PLACEHOLDER: complete the component scales — Button, Input and size variants — and the full color/typography scales. See references/completeness-checklist.md § Level 2.
@@ -61,80 +64,84 @@ rounded:
 
 <!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-06 -->
 
-# Foreman Conversation
+# Factory Soft
 
 ## Overview
 
-Foreman Conversation is a compact, dark-first conversation panel for the mstar-factory desktop shell.
-It keeps one dialogue in view: a minimal header with Close only, right-aligned human bubbles,
-left-aligned Foreman groups, quiet separators and timestamps, and a sticky rounded composer.
+Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell.
+It adapts DesignMe Soft's interaction, shape and state decisions (commit
+`4af23ba27e97c8df09dd8acde2e8dd5f71e11771`) into native NSH surfaces rather than importing an upstream
+runtime. The retained pixel skyline, gold helmet, lamp states and native system type remain first-party
+Factory identity.
 
-The visual identity is restrained and low-chrome: one accent carries the human voice, neutral
-surfaces separate the panel, cards and composer, and hierarchy comes from alignment and spacing
-rather than dividers. The panel is small by design; it is an overlay on the existing console
-context, not a dashboard.
+Factory Soft is a style family, not a synonym for light mode. The family owns spacing, radii, typography,
+motion, disabled, focus and selected states; appearance (`dark`, `light`, `system`) only changes color
+values. Controls present state through text and shape as well as color.
 
 All concrete token values live in the YAML frontmatter above. The Dark theme uses the same token
 names with the approved dark values and lives at `/DESIGN.dark.md`. The current runtime theme is
 `apps/desktop/theme.json`: `apps/desktop/src/design-contract.ts` checks its light and dark values,
-the hull's token classes and both DESIGN files, and fails closed on drift. No HTML baseline or
-fixture is a current authority.
-
-The light values above are **decisions** recorded for the light theme; the dark file carries the
-approved dark values.
+the hull's and settings console's token classes and both DESIGN files, and fails closed on drift.
 
 ## Colors
 
-Token values are defined in the frontmatter `colors:` map. The design roles map to the color
-names, and `apps/desktop/theme.json` carries them as runtime tokens:
+Token values are defined in the frontmatter `colors:` map. Controls consume semantic roles, and
+`apps/desktop/theme.json` carries them as runtime tokens:
 
 | Design role | Color token |
 |---|---|
-| `--panel` | `background-100` |
-| `--card` | `background-200` |
-| `--bubble-bot` | `background-300` |
-| `--panel-edge` | `gray-400` |
-| `--bubble-bot-edge` | `gray-500` |
-| `--ink-faint` | `gray-800` |
-| `--ink-dim` | `gray-900` |
-| `--ink` | `gray-1000` |
-| `--bubble-user` | `blue-700` |
-| `--danger` | `amber-700` and `red-700` |
+| panel surface | `background-100` |
+| raised card | `background-200` |
+| selected / bubble | `background-300` |
+| border | `gray-400` |
+| strong border | `gray-500` |
+| quiet metadata | `gray-800` |
+| secondary text | `gray-900` |
+| primary text | `gray-1000` |
+| primary action | `blue-700` |
+| text on primary | `primary-ink` |
+| focus ring | `focus` |
+| warning | `amber-700` |
+| positive | `positive` |
+| negative | `red-700` |
 
-`background-100` is the panel surface, `background-200` the raised card surface and
-`background-300` the Foreman bubble surface. `gray-400` and `gray-500` are the two border weights.
-`gray-800` is quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is
-the human voice and the single accent. `amber-700` and `red-700` carry the same approved danger
-value in the dark theme and are kept as separate semantic names; the light theme gives them
-accessible dark-on-light values.
+`background-100` is the panel surface, `background-200` the raised card and composer surface and
+`background-300` the selected or bubble surface. `gray-400` and `gray-500` are the two border weights.
+`gray-800` is quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is the
+single accent and primary action fill; `primary-ink` is its text. `focus` is the focus ring. `amber-700`
+is warning, `positive` success and `red-700` failure.
 
 Light-theme decisions (the dark file carries the approved dark values):
 
 | Token | Approved dark | Light decision | Reason |
 |---|---|---|---|
-| `background-100` | `#17181c` | `#ffffff` | white page and panel surface |
-| `background-200` | `#1e2026` | `#f5f6f8` | one neutral step above the page |
-| `background-300` | `#26282e` | `#eceef2` | Foreman bubble surface on the light page |
-| `gray-400` | `#2a2c33` | `#d6d9df` | default border weight on light surfaces |
-| `gray-500` | `#33363e` | `#b9bdc5` | stronger border weight on light surfaces |
-| `gray-800` | `#7d828b` | `#6b7079` | quiet metadata that keeps contrast on white |
-| `gray-900` | `#9aa0a8` | `#4a4f57` | secondary text at body contrast |
-| `gray-1000` | `#f2f3f5` | `#17181c` | primary text, the inverted dark value |
-| `blue-700` | `#2b7fff` | `#1f6feb` | the accent darkened for white backgrounds |
-| `amber-700` | `#e8a33d` | `#9a6700` | warning text readable on white |
-| `red-700` | `#e8a33d` | `#c62828` | error text readable on white |
+| `background-100` | `#171b25` | `#ffffff` | white page and panel surface |
+| `background-200` | `#202632` | `#f4f7fb` | one neutral step above the page |
+| `background-300` | `#223950` | `#e0efff` | selected control and bubble surface |
+| `gray-400` | `#242a36` | `#dbe3ef` | default border weight on light surfaces |
+| `gray-500` | `#333c4d` | `#c3cfdf` | stronger border weight on light surfaces |
+| `gray-800` | `#8b97ab` | `#536784` | quiet metadata that keeps contrast on white |
+| `gray-900` | `#c4cede` | `#344966` | secondary text at body contrast |
+| `gray-1000` | `#f4f7fb` | `#11243d` | primary text, the inverted dark value |
+| `blue-700` | `#a9d5ff` | `#15599c` | the Soft accent darkened for white backgrounds |
+| `primary-ink` | `#11243d` | `#ffffff` | text on the primary action fill |
+| `focus` | `#ffcb91` | `#a04c0a` | warm focus ring readable on both surfaces |
+| `amber-700` | `#ffcb93` | `#93470b` | warning text readable on white |
+| `positive` | `#90e1c5` | `#09664b` | success text readable on white |
+| `red-700` | `#ff9c9c` | `#b3261e` | failure text readable on white |
 
 ## Typography
 
-Token values are defined in the frontmatter `typography:` map. The one font stack is
-`-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif`.
+Token values are defined in the frontmatter `typography:` map. The one font stack is the native
+system stack: `-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif`.
 
 - `copy-15` is the 14.5px body and bubble copy at a 1.5 line height.
 - `heading-15` is the 14.5px panel heading at 600 weight.
-- `label-12` is the 12px Foreman name and status metadata at 600 weight.
+- `label-12` is the 12px status and metadata label at 600 weight.
 - `button-12` is the 12px control label at 600 weight.
 
-Current readiness-console copy is owned by `apps/desktop/src/components/ReadinessHull.tsx`;
+Current readiness-console and appearance-settings copy is owned by
+`apps/desktop/src/components/ReadinessHull.tsx` and `apps/desktop/src/components/AppearanceSettings.tsx`;
 future conversation copy belongs to the conversation migration (I-000294–I-000301). Typography
 changes do not determine copy.
 
@@ -148,8 +155,9 @@ related groups, and the large step between sections. The panel's measured paddin
 approved literal values, recorded as design decisions; they are not rounded to the
 scale.
 
-Radii: `sm` 14px for cards, `md` 16px for bubbles, `lg` 20px for the panel and `full` 9999px for
-pills and the round controls.
+Radii: `sm` 12px for controls, `md` 16px for cards and bubbles, `lg` 22px for the panel and
+`full` 9999px for pills, mode segments and round controls. Factory Soft controls keep a native
+boxed hit target of at least 44 points where the platform expects one, whatever the glyph size.
 
 ### Breakpoints
 
@@ -185,11 +193,13 @@ Hierarchy comes from tonal surfaces and borders first; shadows are few and quiet
 
 Decision: the composer carries a 1px border, not a shadow. The approved design is silent on composer
 elevation, so no shadow is invented for it; the border is its only separation from the panel.
+Factory Soft controls likewise separate by border and surface tone, not by elevation.
 
 ## Motion
 
 Motion clarifies a change; it never decorates. Default 0ms is the right choice for panel open,
-message arrival and state changes.
+message arrival and state changes. Soft controls may shift background or press scale in at most
+150ms, and only under `prefers-reduced-motion: no-preference`; reduced motion removes it.
 
 Decision: the thinking indicator is a three-dot loop at `1.2s` under
 `prefers-reduced-motion: no-preference`. This is a recorded override of the no-looping rule: the
@@ -203,10 +213,16 @@ The default set in `mstar-design-md` `references/layout-discipline.md` applies w
 no cards in cards, no extra dividers or subtitles, accent on roughly one tenth of the view, spacing
 on whole multiples of `spacing.base`, and secondary actions revealed with their context.
 
+Interaction states come from the Soft language: a control has a resting surface, an `edge` border,
+a `focus` ring at `:focus-visible`, a selected state on `background-300` with `blue-700` text, and a
+disabled state whose text stays readable and whose press does nothing. Color never carries state
+alone; the label or status text says it.
+
 ## Voice & Content
 
-The current readiness console owns its displayed copy. Errors state what happened and what to do
-next; in-progress states use the ellipsis character; no live tool result is claimed.
+The current readiness console and appearance settings own their displayed copy. Errors state what
+happened and what to do next; in-progress states use the ellipsis character; no live tool result is
+claimed. A preference that could not be saved says so and remains active for the session only.
 
 ## Do's and Don'ts
 

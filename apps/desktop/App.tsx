@@ -1,5 +1,6 @@
-import { effect, mount } from "nsh";
+import { effect, mount, signal } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
+import { createAppearanceController } from "./src/appearance";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
@@ -26,6 +27,10 @@ const bridge = nativeRuntimeProbeBridge();
 const brain = createDshBrainAdapter((request) => bridge.accountCheck(request.attempt, request.runtimeId));
 const transport = createHostProofTransport({ brain, bridge });
 const CHECK_DEADLINE_MS = 35_000;
+
+const appearance = createAppearanceController();
+void appearance.ready;
+const settingsOpen = signal(false);
 
 const onboardingFlow = createOnboardingFlow({
   node: createExternalNodeController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
@@ -108,18 +113,27 @@ mount(() => (
         onHide={() => consoleWindow?.hide()}
         onQuit={() => Application.quit()}
         onboarding={<OnboardingView flow={onboardingFlow} />}
+        appearance={appearance}
+        settingsOpen={settingsOpen}
+        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       />
     </Window>
     <Window
       id={PET}
       kind="overlay"
       defaultSize={{ width: 300, height: 160 }}
-      pointerEvents="none"
+      pointerEvents="box-none"
       ref={(node) => {
         petWindow = node;
       }}
     >
-      <PetDock shortcut={petShortcut.state} />
+      <PetDock
+        shortcut={petShortcut.state}
+        onOpenAppearance={() => {
+          settingsOpen.set(true);
+          openConsole();
+        }}
+      />
     </Window>
   </>
 ));

@@ -19,7 +19,7 @@
     "publicKey": "cw13PFxDUdTxW2qpJrru/uiBHZ7IpG31eIviI6lIT3A="
   },
   "theme": "theme.json",
-  "appearance": "system",
+  "appearance": "dark",
   "macos": {
     "activationPolicy": "accessory",
     "infoPlist": {
