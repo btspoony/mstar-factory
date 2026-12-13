@@ -275,9 +275,15 @@ export function ReadinessHull(props: ReadinessHullProps) {
       <View class={`flex-1 flex-col font-sans ${ONBOARDING_PANEL}`}>
         <View class="flex-1">{props.onboarding}</View>
         {showPanel() ? (
-          <Scroll testID="settings-panel" class="max-h-[280px] min-h-[150px] shrink-0 bg-surface" contentClass="gap-3 p-4">
-            {props.settingsOpen() ? <AppearanceSettings /> : shellPanel()}
-          </Scroll>
+          props.settingsOpen() ? (
+            <Scroll testID="settings-panel" class="max-h-[280px] min-h-[150px] shrink-0 bg-surface" contentClass="gap-3 p-4">
+              <AppearanceSettings />
+            </Scroll>
+          ) : (
+            <Scroll testID="settings-panel" class="max-h-[280px] min-h-[150px] shrink-0 bg-surface" contentClass="gap-3 p-4">
+              {shellPanel()}
+            </Scroll>
+          )
         ) : null}
         <View class={`flex-row flex-wrap items-center gap-2 border-t px-6 py-2 ${ONBOARDING_DIVIDER}`}>
           <Button
@@ -315,26 +321,33 @@ export function ReadinessHull(props: ReadinessHullProps) {
 
   return (
     <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
-      <Scroll class="flex-1" contentClass="gap-3 p-5">
-        <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
-        <View class="flex-row items-center gap-2">
-          <Button
-            testID="shell-details"
-            accessibilityLabel="控制台与更新"
-            expanded={showPanel()}
-            onPress={openShell}
-            class="min-h-9 rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
-          >
-            <Text class="text-(length:--text-label) text-ink-dim">{`${showPanel() ? "▾" : "▸"} 控制台与更新`}</Text>
-          </Button>
-        </View>
-        <Collapsible
-          open={showPanel()}
-          reveal={!reduceMotion()}
-          class="gap-3"
-          content={props.settingsOpen() ? <AppearanceSettings /> : shellPanel()}
-        />
-      </Scroll>
+      {props.settingsOpen() ? (
+        <Scroll class="flex-1" contentClass="gap-3 p-5">
+          <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+          <AppearanceSettings />
+        </Scroll>
+      ) : (
+        <Scroll class="flex-1" contentClass="gap-3 p-5">
+          <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+          <View class="flex-row items-center gap-2">
+            <Button
+              testID="shell-details"
+              accessibilityLabel="控制台与更新"
+              expanded={showPanel()}
+              onPress={openShell}
+              class="min-h-9 rounded-(--radius-sm) border border-edge px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
+            >
+              <Text class="text-(length:--text-label) text-ink-dim">{`${showPanel() ? "▾" : "▸"} 控制台与更新`}</Text>
+            </Button>
+          </View>
+          <Collapsible
+            open={showPanel()}
+            reveal={!reduceMotion()}
+            class="gap-3"
+            content={shellPanel()}
+          />
+        </Scroll>
+      )}
       <View class="flex-row gap-4 border-t border-edge px-6 py-3">
         <View
           testID="hide"

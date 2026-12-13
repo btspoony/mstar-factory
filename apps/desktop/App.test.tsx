@@ -290,6 +290,25 @@ test("Settings shows the fixed Factory Soft dark default and the shipped MIT not
   expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
 });
 
+test("opening Settings after scrolling the drawer keeps the title and first row visible", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
+  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
+  await app.scroll("id:settings-panel", 100);
+  await app.press("id:settings-open");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  const panel = app.layout("id:settings-panel");
+  const title = app.layout("text:设置 (Settings)");
+  const first = app.layout("id:appearance-default");
+  expect(panel).not.toBeNull();
+  expect(title).not.toBeNull();
+  expect(first).not.toBeNull();
+  expect(title!.clipped).toBe(false);
+  expect(title!.y).toBeGreaterThanOrEqual(panel!.y);
+  expect(first!.clipped).toBe(false);
+  expect(first!.y + first!.height).toBeLessThanOrEqual(panel!.y + panel!.height);
+});
+
 test("the Pet entry raises the console without opening settings", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.window("console").pressClose();
