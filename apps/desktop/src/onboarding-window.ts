@@ -159,8 +159,11 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
   // The frame the window opened at: a size it reports that equals this one is
   // the opening, not a resize by the user.
   let opened: Size | null = null;
+  // Whether this binding has had its first measured layout: that pass lands
+  // without motion, whatever it measures.
+  let laidOut = false;
 
-  const fit = () => {
+  const fit = (animate: boolean) => {
     if (!win || measured === null || policy !== "auto") return;
     const state: WindowState | null = win.state();
     if (!state) return;
@@ -174,9 +177,7 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
       target,
     });
     if (!request) return;
-    // The first request of an opening lands without motion: the window is
-    // already on screen, and only later changes are worth animating.
-    const animated = request.animated && target !== null;
+    const animated = animate && request.animated;
     target = request;
     win.setBounds({ origin: request.origin, size: request.size, animated });
   };
@@ -189,6 +190,8 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
     target = null;
     policy = "auto";
     opened = null;
+    measured = null;
+    laidOut = false;
     if (!next) return;
     offs.push(
       next.on("boundsChange", ({ bounds }) => {
@@ -203,11 +206,11 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
         if (sameSize(opened, bounds.size)) return;
         // Anything else is the user, whose size the window keeps from then on.
         policy = "manual";
-        fit();
+        fit(true);
       }),
-      next.on("displayChange", () => fit()),
+      next.on("displayChange", () => fit(true)),
     );
-    fit();
+    fit(true);
   };
 
   return {
@@ -215,8 +218,10 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
     measureContent(height: number) {
       // A hidden or not yet laid out view reports nothing usable.
       if (!Number.isFinite(height) || height <= 0) return;
+      const opening = !laidOut;
+      laidOut = true;
       measured = height;
-      fit();
+      fit(!opening);
     },
     close(setupComplete: boolean): CloseDisposition {
       const disposition = closeDisposition(setupComplete);

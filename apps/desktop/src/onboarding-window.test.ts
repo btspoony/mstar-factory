@@ -212,6 +212,29 @@ test("opens without motion, then grows and shrinks in place with motion", () => 
   window.dispose();
 });
 
+test("an identical opening measurement asks for nothing, and the first expansion still animates", () => {
+  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+  const { window } = adapter();
+  window.attach(fake.ref);
+  // The compact design fits the default window: the opening pass asks for nothing.
+  window.measureContent(MIN_CONTENT.height);
+  expect(fake.calls).toHaveLength(0);
+  // The first change after that pass is a normal, animated expansion.
+  window.measureContent(640);
+  expect(fake.calls).toEqual([{ origin: { x: 10, y: 20 }, size: { width: 720, height: 668 }, animated: true }]);
+  window.dispose();
+});
+
+test("that first expansion is immediate under reduced motion", () => {
+  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+  const still = createOnboardingWindow({ hide: () => {}, motionReduced: () => true });
+  still.attach(fake.ref);
+  still.measureContent(MIN_CONTENT.height);
+  still.measureContent(640);
+  expect(fake.calls.map((call) => call.animated)).toEqual([false]);
+  still.dispose();
+});
+
 test("reduced motion makes every frame change immediate", () => {
   const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
   const still = createOnboardingWindow({ hide: () => {}, motionReduced: () => true });
