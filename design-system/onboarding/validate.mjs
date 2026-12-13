@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Machine-check the r2 guided onboarding reference and its derived fixture.
+ * Machine-check the r3 guided onboarding reference and its derived fixture.
  * `index.html` embeds the canonical scene table (`<script type="application/json" id="scenes">`);
  * `fixtures/scenes.json` is derived from it (`node design-system/onboarding/validate.mjs --generate`)
- * and verified here against both the source HTML and r2 product invariants.
+ * and verified here against both the source HTML and r3 brief-copy + r2 interaction invariants.
  * Standard library only: `node design-system/onboarding/validate.mjs [--generate]`.
  */
 import { readFileSync, writeFileSync } from "node:fs";
@@ -53,7 +53,7 @@ const GUIDE_KINDS = new Set([
 const NODE_TICK_PROOFS = new Set(["none", "independent-node-version", "paired-runtime"]);
 const TIMER_FIELD = /(timer|delay|timeoutMs|autoplay|replay|capture)/i;
 const BANNED_COMMAND = /\b(sudo|command\s+-v|node\s+--version|dsh\s+--version)\b/i;
-const BANNED_COPY = /(不会安装软件|不会改动你的配置|不会安装、升级|Host ready|Not migrated|Host pending|控制台与更新)/;
+const BANNED_COPY = /(不会安装软件|不会改动你的配置|不会安装、升级|Host ready|Not migrated|Host pending|控制台与更新|收起指引)/;
 const PERSONAL_OR_SECRET_PATH = /(\/Users\/|~\/Library|~\/\.dsh|\.credentials\.yaml)/i;
 const REQUIRED_IDS = [
   "check-node",
@@ -143,10 +143,14 @@ check(
   "index.html: preview controls must be separated in a labelled non-product aside",
 );
 check(
+  html.includes('id="scroll-body"'),
+  "index.html: constrained viewport must use a single scroll container above the fixed footer",
+);
+check(
   html.includes("Copyright (c) 2026 DesignMe") && html.includes("Step Loader") && html.includes("Status Pill"),
   "index.html: Settings notice must credit Step Loader and Status Pill and preserve the DesignMe MIT notice",
 );
-check(!BANNED_COPY.test(html), "index.html: contains retired negative-assurance or developer-drawer copy");
+check(!BANNED_COPY.test(html), "index.html: contains retired negative-assurance, developer-drawer or standalone 收起指引 copy");
 check(
   html.includes("工厂引擎") && html.includes("更换引擎") && html.includes("创建 Foreman 配置"),
   "index.html: must render inline 工厂引擎 selector, account 更换引擎, and explicit 创建 Foreman 配置",
@@ -216,10 +220,28 @@ for (const scene of fixture) {
       check(typeof row.name === "string" && row.name.length > 0, `${id}: row "${row.id}" needs a self-contained name`);
       check(
         typeof row.purpose === "string" && row.purpose.length > 0,
-        `${id}: row "${row.id}" needs a self-contained purpose`,
+        `${id}: row "${row.id}" needs a self-contained concise purpose`,
       );
       check(ROW_STATES.has(row.state), `${id}: row "${row.id}" has invalid state "${row.state}"`);
-      check(typeof row.label === "string" && row.label.length > 0, `${id}: row "${row.id}" needs a textual label`);
+      check(
+        typeof row.a11yStatus === "string" && row.a11yStatus.length > 0,
+        `${id}: row "${row.id}" needs a non-color accessible status`,
+      );
+      if (row.state === "done") {
+        check(
+          row.label === null || /^v?\d+\.\d+\.\d+/.test(row.label),
+          `${id}: passed row "${row.id}" must show ✓ only or a helpful version, never redundant 已通过 (got ${JSON.stringify(row.label)})`,
+        );
+        check(
+          row.label === null || !row.label.includes("已通过"),
+          `${id}: passed row "${row.id}" must not echo 已通过 next to tick`,
+        );
+      } else {
+        check(
+          typeof row.label === "string" && row.label.length > 0,
+          `${id}: non-passed row "${row.id}" needs a concise textual status`,
+        );
+      }
     }
     const [nodeRow, dshRow] = scene.rows;
     check(nodeRow?.id === "node" && dshRow?.id === "dsh", `${id}: DSH adapter rows are ordered node then dsh`);
@@ -250,6 +272,7 @@ for (const scene of fixture) {
   }
   if (typeof scene.message === "string") {
     check(!PERSONAL_OR_SECRET_PATH.test(scene.message), `${id}: message must not expose personal or credential paths`);
+    check(!BANNED_COPY.test(scene.message), `${id}: message contains retired copy`);
   }
 
   check(
@@ -260,6 +283,7 @@ for (const scene of fixture) {
   if (scene.guide !== null) {
     const g = scene.guide;
     check(GUIDE_KINDS.has(g.kind), `${id}: invalid guide.kind "${g.kind}"`);
+    check(!("purpose" in g) && !("heading" in g), `${id}: guide must not add a repeated heading/purpose paragraph`);
     if (g.kind === "account-auth") {
       check(g.row === null, `${id}: account-auth guidance must not target an environment row`);
       check(g.toggle === null, `${id}: account-auth guidance does not use a row toggle`);
@@ -270,11 +294,11 @@ for (const scene of fixture) {
       );
       check(typeof g.toggle === "string" && g.toggle.length > 0, `${id}: guide.toggle must be non-empty`);
     }
-    check(typeof g.purpose === "string" && g.purpose.length > 0, `${id}: guide.purpose must be non-empty`);
     check(Array.isArray(g.steps) && g.steps.length > 0, `${id}: guide.steps must be a non-empty array`);
     const commands = g.steps.map((step) => step.command).filter((cmd) => typeof cmd === "string" && cmd.length > 0);
     for (const step of g.steps) {
-      check(typeof step.text === "string" && step.text.length > 0, `${id}: every guide step needs text`);
+      check(typeof step.text === "string" && step.text.length > 0, `${id}: every guide step needs one action line`);
+      check(!("explain" in step) && !("title" in step), `${id}: steps must be one action line without heading+description pair`);
       check(!BANNED_COPY.test(step.text), `${id}: guide step contains banned copy`);
       check(!PERSONAL_OR_SECRET_PATH.test(step.text), `${id}: guide step must not expose personal or credential paths`);
       if (step.command) {
@@ -282,10 +306,6 @@ for (const scene of fixture) {
         check(
           !PERSONAL_OR_SECRET_PATH.test(step.command),
           `${id}: command "${step.command}" must not expose personal or credential paths`,
-        );
-        check(
-          typeof step.explain === "string" && step.explain.length > 0,
-          `${id}: command step must include a plain-language explanation`,
         );
       }
     }
@@ -301,6 +321,10 @@ for (const scene of fixture) {
         check(
           commands[0] === "npm install -g @deepseek-ai/dsh@0.3.0-rc.1",
           `${id}: DSH install command must match verified pinned global install`,
+        );
+        check(
+          g.steps.some((step) => step.text.includes("全局安装")),
+          `${id}: DSH install step must state global install scope clearly`,
         );
       }
     }
@@ -389,4 +413,4 @@ if (errors.length > 0) {
   for (const error of errors) console.error(`- ${error}`);
   process.exit(1);
 }
-console.log(`PASS ${fixture.length} guided onboarding r2 scenes match index.html and invariants`);
+console.log(`PASS ${fixture.length} guided onboarding r3 scenes match index.html and invariants`);

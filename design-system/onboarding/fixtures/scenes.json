@@ -17,14 +17,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "working",
-        "label": "正在检查"
+        "label": "正在检查",
+        "a11yStatus": "正在检查"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "idle",
-        "label": "等待检查"
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
       }
     ],
     "nodeTickProof": "none",
@@ -61,14 +63,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "working",
-        "label": "正在检查"
+        "label": "正在检查",
+        "a11yStatus": "正在检查"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -105,14 +109,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "action",
-        "label": "缺少 Node.js"
+        "label": "缺少 Node.js",
+        "a11yStatus": "缺少 Node.js"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "idle",
-        "label": "等待检查"
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
       }
     ],
     "nodeTickProof": "none",
@@ -120,19 +126,19 @@
       "row": "node",
       "kind": "install",
       "toggle": "缺少 Node.js",
-      "purpose": "Node.js 用来运行 DSH。",
       "steps": [
         {
           "keys": true,
-          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+          "text": "输入「终端」，按回车。"
         },
         {
-          "text": "打开下方链接，下载并双击 node-v24.23.0.pkg，按提示完成安装（会要求输入 Mac 密码）。",
-          "command": "open \"https://nodejs.org/dist/v24.23.0/\"",
-          "explain": "打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
+          "text": "运行下方命令打开下载页，安装 node-v24.23.0.pkg。",
+          "command": "open \"https://nodejs.org/dist/v24.23.0/\""
+        },
+        {
+          "text": "装好后回到晨星工厂，自动复检。"
         }
-      ],
-      "when": "安装完成后切回晨星工厂，会自动再检查一次。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -166,14 +172,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "action",
-        "label": "缺少 Node.js"
+        "label": "缺少 Node.js",
+        "a11yStatus": "缺少 Node.js"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "idle",
-        "label": "等待检查"
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
       }
     ],
     "nodeTickProof": "none",
@@ -181,19 +189,19 @@
       "row": "node",
       "kind": "install",
       "toggle": "缺少 Node.js",
-      "purpose": "先安装 Node.js（用来运行 DSH），通过后再继续安装 DSH。",
       "steps": [
         {
           "keys": true,
-          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+          "text": "输入「终端」，按回车。"
         },
         {
-          "text": "打开下方链接，下载并双击 node-v24.23.0.pkg，按提示完成安装（会要求输入 Mac 密码）。",
-          "command": "open \"https://nodejs.org/dist/v24.23.0/\"",
-          "explain": "打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
+          "text": "先安装 Node.js：运行下方命令打开下载页，安装 node-v24.23.0.pkg。",
+          "command": "open \"https://nodejs.org/dist/v24.23.0/\""
+        },
+        {
+          "text": "装好后回到晨星工厂，自动复检并继续安装 DSH。"
         }
-      ],
-      "when": "安装完成后切回晨星工厂，会自动再检查一次并继续引导安装 DSH。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -227,14 +235,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": "v24.23.0",
+        "a11yStatus": "已就绪 v24.23.0"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "action",
-        "label": "缺少 DSH"
+        "label": "缺少 DSH",
+        "a11yStatus": "缺少 DSH"
       }
     ],
     "nodeTickProof": "independent-node-version",
@@ -242,19 +252,19 @@
       "row": "dsh",
       "kind": "install",
       "toggle": "缺少 DSH",
-      "purpose": "DSH 负责连接 Foreman 账号。",
       "steps": [
         {
           "keys": true,
-          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+          "text": "输入「终端」，按回车。"
         },
         {
-          "text": "粘贴命令并按回车，在当前 Node.js 环境下全局安装锁定版本 0.3.0-rc.1。",
-          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1",
-          "explain": "在当前 Node.js 全局目录安装锁定版本 DSH 0.3.0-rc.1。"
+          "text": "粘贴下方命令，按回车全局安装 DSH。",
+          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1"
+        },
+        {
+          "text": "装好后回到晨星工厂，自动复检。"
         }
-      ],
-      "when": "安装完成后切回晨星工厂，会自动再检查一次。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -288,14 +298,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "action",
-        "label": "版本不适用"
+        "label": "版本不适用",
+        "a11yStatus": "版本不适用"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "idle",
-        "label": "等待检查"
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
       }
     ],
     "nodeTickProof": "none",
@@ -303,13 +315,14 @@
       "row": "node",
       "kind": "incompatible",
       "toggle": "版本不适用",
-      "purpose": "需要兼容的 Node.js，推荐 24.23.0。",
       "steps": [
         {
-          "text": "切换默认 Node.js 版本可能影响依赖旧版本的其他项目。请用现有的版本管理工具为 Foreman 选用 24.23.0，并保留日常使用的版本。"
+          "text": "切换到兼容 Node.js（推荐 24.23.0）；修改全局版本会影响依赖旧版的项目。"
+        },
+        {
+          "text": "切换后点「重新检查」。"
         }
-      ],
-      "when": "切换完成后回到这里，点「重新检查」。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -343,14 +356,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": "v24.23.0",
+        "a11yStatus": "已就绪 v24.23.0"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "action",
-        "label": "版本不适用"
+        "label": "版本不适用",
+        "a11yStatus": "版本不适用"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -358,18 +373,18 @@
       "row": "dsh",
       "kind": "incompatible",
       "toggle": "版本不适用",
-      "purpose": "Foreman 需要锁定版本 DSH 0.3.0-rc.1。",
       "steps": [
         {
-          "text": "在当前 Node.js 下全局安装 0.3.0-rc.1 会覆盖同一目录中已有的 DSH，可能影响依赖旧版本的日常项目；如需保留旧版本，请使用独立的 Node.js 环境。"
+          "text": "全局安装会覆盖当前 Node 下的旧版 DSH，影响依赖旧版的项目；确认后再继续。"
         },
         {
-          "text": "确认不影响现有项目后，可在终端运行下方命令安装 0.3.0-rc.1。",
-          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1",
-          "explain": "在当前 Node.js 全局目录替换为锁定版本 DSH 0.3.0-rc.1。"
+          "text": "在终端运行下方命令，全局安装 DSH 0.3.0-rc.1。",
+          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1"
+        },
+        {
+          "text": "装好后点「重新检查」。"
         }
-      ],
-      "when": "调整完成后回到这里，点「重新检查」。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -403,14 +418,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "action",
-        "label": "缺少专用配置"
+        "label": "缺少专用配置",
+        "a11yStatus": "缺少专用配置"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -418,13 +435,11 @@
       "row": "dsh",
       "kind": "profile-missing",
       "toggle": "缺少专用配置",
-      "purpose": "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
       "steps": [
         {
-          "text": "点击下方「创建 Foreman 配置」，在应用专属目录新建随包官方配置；创建完成后会自动重新检查，不会改动你的外部配置。"
+          "text": "点「创建 Foreman 配置」新建官方专用配置，完成后自动复检。"
         }
-      ],
-      "when": null
+      ]
     },
     "createProfileAction": "创建 Foreman 配置",
     "message": null,
@@ -458,14 +473,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "action",
-        "label": "专用配置不可用"
+        "label": "专用配置不可用",
+        "a11yStatus": "专用配置不可用"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -473,13 +490,11 @@
       "row": "dsh",
       "kind": "profile-unsafe",
       "toggle": "专用配置不可用",
-      "purpose": "Foreman 专用配置目录存在已有内容、链接或不安全条目。",
       "steps": [
         {
-          "text": "已保留现有数据，不会自动覆盖或修复。请先移走冲突条目，再回到这里点「重新检查」。"
+          "text": "专用目录已有冲突或不安全内容，已保留现有数据且不会覆盖。移走冲突项后点「重新检查」。"
         }
-      ],
-      "when": null
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -513,14 +528,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "uncertain",
-        "label": "检查超时"
+        "label": "检查超时",
+        "a11yStatus": "检查超时"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -528,13 +545,11 @@
       "row": "dsh",
       "kind": "recovery",
       "toggle": "检查超时",
-      "purpose": "等待 DSH 响应超时。",
       "steps": [
         {
-          "text": "超时不代表缺少安装，请稍后点「重新检查」。"
+          "text": "DSH 响应超时，稍后点「重新检查」。"
         }
-      ],
-      "when": null
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -568,14 +583,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "uncertain",
-        "label": "待确认"
+        "label": "待确认",
+        "a11yStatus": "待确认"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "idle",
-        "label": "等待检查"
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
       }
     ],
     "nodeTickProof": "none",
@@ -583,13 +600,11 @@
       "row": "node",
       "kind": "recovery",
       "toggle": "待确认",
-      "purpose": "这次未能确认 Node.js 是否可用。",
       "steps": [
         {
-          "text": "点「重新检查」获取本次真实结果。"
+          "text": "未能确认 Node.js，点「重新检查」。"
         }
-      ],
-      "when": null
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -623,14 +638,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "uncertain",
-        "label": "已停止"
+        "label": "已停止",
+        "a11yStatus": "已停止"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "idle",
-        "label": "等待检查"
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
       }
     ],
     "nodeTickProof": "none",
@@ -638,13 +655,11 @@
       "row": "node",
       "kind": "stopped",
       "toggle": "已停止",
-      "purpose": "环境检查已停止。",
       "steps": [
         {
           "text": "准备好后点「重新检查」。"
         }
-      ],
-      "when": null
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -678,14 +693,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "uncertain",
-        "label": "已停止"
+        "label": "已停止",
+        "a11yStatus": "已停止"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -693,13 +710,11 @@
       "row": "dsh",
       "kind": "stopped",
       "toggle": "已停止",
-      "purpose": "DSH 检查已停止。",
       "steps": [
         {
           "text": "准备好后点「重新检查」。"
         }
-      ],
-      "when": null
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -733,14 +748,16 @@
         "name": "Node.js",
         "purpose": "运行 DSH",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       },
       {
         "id": "dsh",
         "name": "DSH",
         "purpose": "连接 Foreman",
         "state": "done",
-        "label": "已通过"
+        "label": null,
+        "a11yStatus": "已就绪"
       }
     ],
     "nodeTickProof": "paired-runtime",
@@ -777,22 +794,19 @@
       "row": null,
       "kind": "account-auth",
       "toggle": null,
-      "purpose": "在 Foreman 专用 DSH 环境中打开网页并完成账号授权。",
       "steps": [
         {
           "keys": true,
-          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+          "text": "输入「终端」，按回车。"
         },
         {
-          "text": "运行下方命令，在专用工作区与环境中启动 DSH 网页界面。",
-          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web",
-          "explain": "使用专用 HOME、DSH_HOME 与 workspace 打开 DSH（仅限本机地址，不使用个人配置）。"
+          "text": "运行下方命令打开专用 DSH 网页。",
+          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web"
         },
         {
-          "text": "在浏览器中进入 DSH 账号入口，确认登录身份为 Foreman 专用账号并完成授权。"
+          "text": "在浏览器账号入口确认 Foreman 专用身份并授权，完成后点「检查账号」。"
         }
-      ],
-      "when": "网页显示已登录后，返回晨星工厂点「检查账号」。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -824,7 +838,7 @@
     "nodeTickProof": "paired-runtime",
     "guide": null,
     "createProfileAction": null,
-    "message": "正在确认本次账号授权…",
+    "message": "正在确认账号授权…",
     "primaryAction": null,
     "secondaryAction": null,
     "busy": true,
@@ -853,7 +867,7 @@
     "nodeTickProof": "paired-runtime",
     "guide": null,
     "createProfileAction": null,
-    "message": "账号检查已停止。完成授权后可以重新检查账号。",
+    "message": "账号检查已停止。",
     "primaryAction": "重新检查账号",
     "secondaryAction": null,
     "busy": false,
@@ -884,22 +898,15 @@
       "row": null,
       "kind": "account-auth",
       "toggle": null,
-      "purpose": "上次账号授权已过期，请在专用 DSH 环境中重新授权。",
       "steps": [
         {
-          "keys": true,
-          "text": "打开聚焦搜索，输入「终端」，按回车打开。"
+          "text": "授权已过期，运行下方命令重新打开专用 DSH 网页。",
+          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web"
         },
         {
-          "text": "运行下方命令，在专用工作区与环境中重新打开 DSH 网页界面。",
-          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web",
-          "explain": "使用专用 HOME、DSH_HOME 与 workspace 打开 DSH（仅限本机地址，不使用个人配置）。"
-        },
-        {
-          "text": "在浏览器中进入 DSH 账号入口，重新确认 Foreman 专用账号身份并完成授权。"
+          "text": "在浏览器账号入口重新确认 Foreman 专用身份并授权，完成后点「重新检查账号」。"
         }
-      ],
-      "when": "授权完成后返回晨星工厂，点「重新检查账号」。"
+      ]
     },
     "createProfileAction": null,
     "message": null,
@@ -931,7 +938,7 @@
     "nodeTickProof": "paired-runtime",
     "guide": null,
     "createProfileAction": null,
-    "message": "运行环境和 DeepSeek 账号均已通过检查。",
+    "message": "环境与账号已就绪。",
     "primaryAction": "完成设置",
     "secondaryAction": null,
     "busy": false,

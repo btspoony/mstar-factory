@@ -119,8 +119,9 @@ light theme. The base unit is 4px. Radii: `sm` 12px controls, `md` 16px cards an
 panel, `full` 9999px pills and round controls.
 
 Adaptive content sizing matches `DESIGN.md`: start at a `720 × 560` point content area, grow and shrink
-with inline guidance within the current work area, preserve deliberate manual resizing, keep readable
-text and a visible primary action at compact sizes and never loop resize measurements.
+with inline guidance within the current work area, keep the primary action fixed with at most one scroll
+container above it when constrained, vertically center control labels, trim excess whitespace without
+shrinking fonts or hit targets, preserve deliberate manual resizing and never loop resize measurements.
 
 ### Breakpoints
 
@@ -156,18 +157,23 @@ and secondary actions revealed with their context. Soft interaction states are i
 theme: border, focus ring, selected surface and disabled text stay readable and never carry meaning by
 color alone.
 
-Guided setup boundaries match `DESIGN.md`: inline `工厂引擎` selection (default `DSH ▾`, only real
-shipped options, `更换引擎` plus active engine label on the account step), automatic adapter-owned
-ordered checks with immediate ticks for proven requirements, inline actionable recovery beside the
-affected row (distinct for missing tools, incompatible versions with impact notes, absent-only
-explicit `创建 Foreman 配置` vs. preserved existing/unsafe entries, timeout/uncertain recovery, and
-separate user-initiated account verification with dedicated `HOME` + `DSH_HOME` + `workspace` `dsh web` guidance rather than bare `dsh web` or personal paths), click-only exact command copy with accurate feedback
-and zero clipboard reads, application-lifecycle single return recheck on visible install guidance, no
-developer diagnostics or retired console footer/drawer, post-setup Hub Settings only, and stage-aware
-close behavior (exit with the Pet before completion; hide the Hub after completion).
+Guided setup boundaries match `DESIGN.md`: inline `工厂引擎 DSH ▾` selection (only real shipped options,
+`更换引擎` plus active engine label on the account step), automatic adapter-owned ordered checks showing
+`✓` (with version only when helpful and no redundant `已通过` echo) plus accessible non-color status,
+one compact inline expander at the blocker (no separate `收起指引` row) with one-line action steps
+(distinct for missing tools with clear global install scope, incompatible versions with real risk,
+absent-only explicit `创建 Foreman 配置` vs. preserved existing/unsafe entries, timeout/uncertain
+recovery, and separate user-initiated account verification with dedicated `HOME` + `DSH_HOME` +
+`workspace` `dsh web` guidance rather than bare `dsh web` or personal paths), click-only exact command
+copy (`复制 → 已复制` in place once, concise failure once, zero clipboard reads), application-lifecycle
+single return recheck on visible install guidance, no developer diagnostics or retired console
+footer/drawer, post-setup Hub Settings only, and stage-aware close behavior (exit with the Pet before
+completion; hide the Hub after completion).
 
 ## Voice & Content
 
-User-facing desktop copy is concise, intent-based Chinese for novices—no routine title descriptions or
-default negative assurances. Errors state what happened and the next step in plain language; in-progress
-states indicate real ongoing checks; no background install, live login or unverified result is claimed.
+User-facing desktop copy is brief, intent-based Chinese for novices: one visible heading per stage, no
+default subtitles or negative assurances, no repeated guide headings or `已通过` pass echoes, each
+concept stated once and each step as one action line. Errors state the real risk or next step concisely;
+in-progress states indicate real ongoing checks; no background install, live login or unverified result
+is claimed.
