@@ -21,6 +21,8 @@ DesignMe's Soft family is a working reference for exactly the missing controls: 
 
 **The pinned snapshot is a source of interaction, shape and state decisions, not a dependency.** Factory Soft is a Factory-owned style family translated from that source. Components are written or adapted into Factory sources; no package is installed, no script is loaded at runtime, and no new capability, storage root or permission is introduced.
 
+Factory Soft dark is the only exposed appearance today: Settings states it as the default with attribution and no theme or family switch, and the paired roles for a future family stay contract only. The two-window shell keeps regular dock activation and the tray; a Pet click opens the existing Hub, and a drag repositions it without taking keyboard focus.
+
 ### What is adopted now
 
 Four controls, chosen because they appear on the confirmed console and Pet surfaces rather than because the library offers them:
@@ -30,9 +32,9 @@ Four controls, chosen because they appear on the confirmed console and Pet surfa
 | [status-pill](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/status-pill.md) | One textual factory status line whose six states (`idle`, `thinking`, `reading`, `working`, `waiting`, `done`) map to roster and conversation status. Text and a live region carry the state; the glyph is decoration. |
 | [approval-queue](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/approval-queue.md) | Grouped attention queue: `needs`, `running`, `done`, count per group, one action per row. The Factory mapping is the triage list; "approve" becomes opening the decision, never an inferred permission. |
 | [decision-prompt](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/decision-prompt.md) | Contextual question with explicit selection, a skip path and a recap before send. The Factory keeps its own rule: no preselected answer, one confirmed reply per `(factoryId, decisionId, turnId)`. |
-| [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Scoped reply box with a visible recipient, growing text, IME-safe entry and a send/stop button. Attachments, model choice and edit modes are not adopted, because the desktop has no such authority. |
+| [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Scoped reply box with growing text and a send/stop button. Attachments, model choice and edit modes are not adopted, because the desktop has no such authority. The visible recipient and the IME composition guard are Factory additions, not upstream behaviour. |
 
-The shared method is adopted with them: role-named tokens (`--dm-accent`, `--dm-on-accent`, `--dm-accent-fg`, `--dm-accent-mark`, `--dm-accent-bg`, `--dm-focus`, field edges, surface/ink roles) and the accessibility rules in [docs/accessibility.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/accessibility.md): one focus ring via `:focus-visible`, 40 px coarse-pointer tap areas, animations cut under `prefers-reduced-motion`, `aria-live="polite"` for changing status, ARIA patterns per control. Factory specifics override the source where they conflict: native boxed hit targets win over small web glyphs, system type wins over supplied fonts, and the ITER 10 pixel scene stays.
+The shared method is adopted with them: role-named tokens (`--dm-accent`, `--dm-on-accent`, `--dm-accent-fg`, `--dm-accent-mark`, `--dm-accent-bg`, `--dm-focus`, field edges, surface/ink roles) and the accessibility rules in [docs/accessibility.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/accessibility.md): one focus ring via `:focus-visible`, 40 px coarse-pointer tap areas, animations cut under `prefers-reduced-motion`, `aria-live="polite"` for changing status, ARIA patterns per control. Factory specifics override or extend the source: native boxed hit targets win over small web glyphs, system type wins over supplied fonts, and the ITER 10 pixel scene stays. Two composer behaviours are Factory additions, not upstream behaviour: a visible recipient (the upstream chip names the work scope) and an IME composition guard that keeps Enter from sending mid-composition.
 
 ### What is not adopted
 
@@ -42,7 +44,7 @@ The shared method is adopted with them: role-named tokens (`--dm-accent`, `--dm-
 
 ### The pinned catalog
 
-Everything below is measured from the pinned tree, not from the live site. GitHub's recursive tree API reported `truncated: false` for 3 798 entries at the pinned commit. File sizes are byte counts of the pinned blobs.
+Everything below is measured from the pinned tree, not from the live site. GitHub's recursive tree API reported `truncated: false` for 3,798 entries at the pinned commit. File sizes are byte counts of the pinned blobs.
 
 Direct links use the pattern
 `https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/<path>`.
@@ -56,7 +58,7 @@ A static fetch uses the same path under
 | Slug | What it is | Factory use and disposition |
 | --- | --- | --- |
 | [live-answer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/live-answer.md) | Streaming answer with numbered sources | Foreman turn reply; **Candidate** for P59 conversation, sources only when events back them |
-| [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Message box with scope, attachments, mode, dictation | Scoped reply box; **Adopted**, attachments/mode/dictation dropped |
+| [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Message box with scope, attachments, mode, dictation | Scoped reply box; **Adopted**, attachments/mode/dictation dropped; visible recipient and IME guard are Factory additions |
 | [answer-action-bar](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/answer-action-bar.md) | Copy, regenerate, rate, listen under an answer | Copy/retry row; **Reference only** until retry semantics exist |
 | [response-versions](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/response-versions.md) | Flip between regenerated answers | **Not applicable**: no regeneration contract |
 | [model-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/model-picker.md) | Choose model by speed, quality, cost | **Not applicable**: DSH owns model access |
@@ -128,7 +130,7 @@ A static fetch uses the same path under
 | Slug | What it is | Factory use and disposition |
 | --- | --- | --- |
 | [date-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/date-picker.md) | Field, calendar, quick picks | **Not applicable** now |
-| [segmented-control](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/segmented-control.md) | Sliding view switch | **Reference only**: appearance uses its own three-mode control |
+| [segmented-control](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/segmented-control.md) | Sliding view switch | **Reference only**: Settings shows the single Factory Soft dark default without a switch |
 | [event-calendar](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/event-calendar.md) | Week view with free-slot search | **Not applicable** |
 | [meeting-card](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/meeting-card.md) | Countdown to next meeting | **Not applicable** |
 
@@ -160,14 +162,14 @@ A static fetch uses the same path under
 
 | Path | Role | Disposition |
 | --- | --- | --- |
-| [components/assets/core.css](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/assets/core.css) (106 270 B) | Shared tokens, style families, motion, focus, tap areas, reduced motion | **Adopted as method**; factory values are re-derived, not shipped wholesale |
-| [components/assets/core.js](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/assets/core.js) (116 615 B) | DOM/motion helpers, menu and tab behavior, tooltips, demo mount | **Reference only**; contains third-party `BRAND` and `FLAGS` data URIs that must never be copied |
+| [components/assets/core.css](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/assets/core.css) (106,270 B) | Shared tokens, style families, motion, focus, tap areas, reduced motion | **Adopted as method**; factory values are re-derived, not shipped wholesale |
+| [components/assets/core.js](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/assets/core.js) (116,615 B) | DOM/motion helpers, menu and tab behavior, tooltips, demo mount | **Reference only**; contains third-party `BRAND` and `FLAGS` data URIs that must never be copied |
 
 #### Documentation
 
 | Page | Use | Disposition |
 | --- | --- | --- |
-| [docs/theming.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/theming.md) | Style/theme attributes, accent roles, contrast targets | **Adopted as method**: styleId and appearance stay separate, as the presentation contract requires |
+| [docs/theming.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/theming.md) | Style/theme attributes, accent roles, contrast targets | **Adopted as method**: role-named tokens and the style/appearance split; the Factory exposes one dark default with no switch |
 | [docs/accessibility.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/accessibility.md) | ARIA patterns, keyboard model, tap areas, reduced motion, contrast | **Adopted as method** and as the parity checklist |
 | [docs/introduction.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/introduction.md) | Family and category overview | **Reference only** |
 | [docs/installation.md](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/docs/installation.md) | CLI, React, Astro, shadcn installation | **Not applicable**: no installation path is used |
@@ -178,25 +180,25 @@ A static fetch uses the same path under
 
 | Path | What it is | Disposition |
 | --- | --- | --- |
-| `components/wall/{soft,blueprint,studio}-{light,dark}/<slug>.webp` | 6 variants × 55 components = 330 wall images; exactly the component slug set | **Reference only**, never shipped; useful to compare a control across families and schemes |
-| `components/thumbs/` and `components/og/` | Per-component social and thumbnail images | **Not applicable**: site imagery, not MIT-clear assets |
+| [components/wall/](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/wall) `{soft,bp,studio}-{light,dark}/<slug>.webp` | 6 variants × 55 components = 330 wall images; exactly the component slug set | **Reference only**, never shipped; useful to compare a control across families and schemes |
+| `components/thumbs/` and `components/og/` | Per-component social and thumbnail images | **Reference only**, never shipped; site imagery without a stated MIT grant |
 | [templates/whiteboard.html](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/templates/whiteboard.html) | Collaborative canvas template | **Reference only**: Canvas direction evidence in the work-surfaces record |
 | [templates/workflow-editor.html](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/templates/workflow-editor.html) | Canvas of steps, inspector, trace, runs | **Reference only**: Canvas/Workspace direction evidence |
 | [templates/dashboard-builder.html](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/templates/dashboard-builder.html) | Dashboard composition template | **Reference only**: Charts direction evidence |
 | [templates/sales-crm.html](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/templates/sales-crm.html) | CRM with accounts, inbox, calendar, deals | **Not applicable** as a domain; its health/next-step treatment is reference only |
 | `tools/pages/content/*.json` (111 files) | Site page copy and demo data, including charts and canvas demos absent from the component set | **Not applicable as components**: they are site content, not installable source |
 
-Component pages are `<slug>.html` (published page with site chrome) and `<slug>.md` (the same content as Markdown, including the `## Source` section). Installable source lives in the registry JSON instead: `r/<slug>.json` (HTML/CSS/JS), `r/react/<slug>.json`, `r/astro/<slug>.json`, `r/shadcn/<slug>.json` and `r/shadcn/astro/<slug>.json`, plus `r/core.json`, `r/index.json` (55 items) and `r/theme-bridge.json`. The `.html` pages must not be mistaken for the component source.
+Component pages are `<slug>.html` (published page with site chrome) and `<slug>.md` (the same content as Markdown, including the `## Source` section). Installable source lives in the [registry](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/r) instead: for every slug, `r/<slug>.json` (HTML/CSS/JS), `r/react/<slug>.json`, `r/astro/<slug>.json`, `r/shadcn/<slug>.json` and `r/shadcn/astro/<slug>.json`; shared files `r/core.json`, `r/index.json` (55 items) and `r/theme-bridge.json`; per-variant `r/react/core.json`, `r/astro/core.json`, `r/shadcn/core.json`, `r/shadcn/astro/core.json`, `r/shadcn/registry.json`, `r/shadcn/theme-bridge.json` and `r/shadcn/astro/theme-bridge.json`. The `.html` pages must not be mistaken for the component source.
 
 ### Code versus assets
 
 - **Code (MIT, adaptable with attribution):** `components/assets/core.css`, `components/assets/core.js`, the registry JSON above, and the `## Source` blocks in each `<slug>.md`. `core.css` references no external URL. `core.js` embeds third-party brand marks and country flags as data URIs; those constants are excluded even when other helpers are adapted.
-- **Assets (not MIT, never imported):** `art/` photographs and AI headshots, `fonts/` (Inter, JetBrains Mono under OFL), `sounds/`, `lab/` prototypes and sounds, `components/thumbs|og|wall`, `og.png`, the site's icon set and all brand marks. The exact exclusions and their licences are itemized in [THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md).
+- **Assets (not MIT, never imported):** `art/` photographs and AI headshots, `fonts/` (Inter, JetBrains Mono under OFL), `sounds/`, `lab/` prototypes and sounds, `og.png`, the site's icon set and all brand marks. `components/thumbs|og|wall` are **Reference only**, never shipped; the upstream notice does not state a separate MIT grant for them. The exact exclusions and their licences are itemized in [THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md).
 - **Documentation and demos:** Markdown docs and template pages are reference material; their prose is not copied into the product as user-facing text.
 
 ### Licence and attribution
 
-The upstream code is MIT, Copyright (c) 2026 DesignMe, verified byte-for-byte against the pinned `LICENSE` (SHA-256 `d0affcd2d62832d744399fd22f3214aac13d1856ddcd5f44900e6586a4bd1a26`). The exact text is preserved in [THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md). Attribution, the adaptation list and the third-party exclusions travel with any adapted source; the notice must be copied into shipped desktop distribution artifacts, not only kept in repository docs.
+The upstream code is MIT, Copyright (c) 2026 DesignMe, verified byte-for-byte against the pinned `LICENSE` (SHA-256 `d0affcd2d62832d744399fd22f3214aac13d1856ddcd5f44900e6586a4bd1a26`). The exact text is preserved in [THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md). Attribution, the adaptation list and the third-party exclusions travel with any adapted source; the packaged application's notices entry point must carry the DesignMe copyright line and the full MIT text, not repository documentation alone.
 
 ## Alternatives considered
 
@@ -209,8 +211,8 @@ The upstream code is MIT, Copyright (c) 2026 DesignMe, verified byte-for-byte ag
 ## Consequences
 
 - **Manual adaptation cost.** Each adopted control is re-derived and reviewed against the pinned source; there is no upgrade path except a new pinned commit and a record that names what changed. That is the price of not taking a dependency.
-- **Licence obligation is a shipping obligation.** The MIT text and attribution must reach distribution artifacts; repository-only notices do not satisfy the grant. P59's packaging step must copy the notice, and the absence of it is a release blocker rather than a documentation task.
+- **Licence obligation is a shipping obligation.** The complete upstream MIT notice and its copyright line must reach the packaged application's notices entry point; repository-only notices do not satisfy the grant. P59 ships them under `apps/desktop/`, and their absence is a release blocker rather than a documentation task.
 - **Asset discipline.** Brand marks, flags, photos, fonts, sounds and wall images are excluded at the source, including the `BRAND`/`FLAGS` constants inside `core.js`. A future copy of core code without that strip would distribute third-party material; the exclusion is written into the notice so a reviewer can check it.
 - **Accessibility parity is a checklist, not a claim.** The adopted controls must reproduce live-region announcements, one `:focus-visible` ring, 40 px coarse-pointer targets, keyboard navigation and reduced-motion behavior; the upstream pages describe what their code does, not what Factory's adaptation does, so each adaptation is checked in its own surface.
-- **One family now.** Factory Soft is the only selectable style. A second family later must provide both complete palettes and pass the same geometry, contrast, text, keyboard and reduced-motion contract; nothing in this record pre-approves one.
+- **One family now.** Factory Soft dark is the only exposed style: Settings shows it as the default with no switch. A second family later must provide both complete palettes and pass the same geometry, contrast, text, keyboard and reduced-motion contract; nothing in this record pre-approves one.
 - **Catalog drift is bounded by the pin.** The catalog is valid for `4af23ba` only. A later refresh is a new pinned commit, a diff of slugs and a change to this record and the notice, never an unpinned fetch.

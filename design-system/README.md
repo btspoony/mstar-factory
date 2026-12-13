@@ -14,7 +14,7 @@ The decisions these references serve are records, not this page: [Factory Soft d
 
 ## Factory Soft
 
-Factory Soft is the first style family: quiet rounded surfaces, one blue accent with separate fill, text and mark roles, warm focus, native system type and the ITER 10 pixel scene. It is translated from a pinned DesignMe snapshot — [commit `4af23ba`](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771) — as a source of interaction, shape and state decisions. Nothing from upstream is installed, loaded at runtime or shipped as an asset.
+Factory Soft is the first style family: quiet rounded surfaces, one blue accent with separate fill, text and mark roles, warm focus, native system type and the ITER 10 pixel scene. It is translated from a pinned DesignMe snapshot — [commit `4af23ba`](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771) — as a source of interaction, shape and state decisions. Nothing from upstream is installed, loaded at runtime or shipped as an asset. Factory Soft dark is the only exposed appearance: Settings states the default with attribution and offers no switch, and the paired roles for a future family remain contract only.
 
 Four controls are adopted, each because a confirmed surface needs it:
 
@@ -23,9 +23,9 @@ Four controls are adopted, each because a confirmed surface needs it:
 | [status-pill](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/status-pill.md) | Factory status line | Six textual states, live region, optional action | Shimmer-dependent meaning; color-only states |
 | [approval-queue](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/approval-queue.md) | Attention queue | Needs/running/done grouping, counts, one action per row | Cost, permission and "approve" implications |
 | [decision-prompt](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/decision-prompt.md) | Contextual decision | One question at a time, explicit selection, recap | Preselected answers, automatic send |
-| [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Scoped reply box | Visible recipient, growing text, IME-safe entry, send/stop | Attachments, model picker, edit modes, dictation |
+| [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Scoped reply box | Growing text, send/stop | Attachments, model picker, edit modes, dictation |
 
-The shared method comes with them: role-named accent tokens, gray field edges, one `:focus-visible` ring, 40 px coarse-pointer tap areas, cut animation under `prefers-reduced-motion`, and `aria-live="polite"` for changing status. Native constraints win where they conflict — boxed hit targets over small glyphs, system type over supplied fonts, textual status over animation.
+The shared method comes with them: role-named accent tokens, gray field edges, one `:focus-visible` ring, 40 px coarse-pointer tap areas, cut animation under `prefers-reduced-motion`, and `aria-live="polite"` for changing status. Native constraints win where they conflict — boxed hit targets over small glyphs, system type over supplied fonts, textual status over animation. Two composer behaviours are Factory overrides, not upstream behaviour: a visible recipient chip (upstream's chip names the work scope) and an IME composition guard before Enter sends.
 
 ## Finding and citing a component
 
@@ -40,8 +40,8 @@ The catalog is valid for that commit only. A refresh is a new pin, a slug diff a
 
 Two traps when reading upstream:
 
-- `components/<slug>.html` is the published page with site chrome, not the component. Installable source is in `r/<slug>.json`, `r/react/<slug>.json`, `r/astro/<slug>.json`, `r/shadcn/<slug>.json`, and in the `## Source` block of each Markdown page.
-- `components/wall/` (6 style/scheme variants × 55), `components/thumbs/`, `components/og/`, `templates/` and `tools/pages/content/` are site imagery and demo data. They are reference only and are never shipped.
+- `components/<slug>.html` is the published page with site chrome, not the component. Installable source lives in the [registry](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/r): for every slug, `r/<slug>.json`, `r/react/<slug>.json`, `r/astro/<slug>.json`, `r/shadcn/<slug>.json` and `r/shadcn/astro/<slug>.json`; shared `r/core.json`, `r/index.json` and `r/theme-bridge.json`; per-variant `r/react/core.json`, `r/astro/core.json`, `r/shadcn/core.json`, `r/shadcn/astro/core.json`, `r/shadcn/registry.json`, `r/shadcn/theme-bridge.json` and `r/shadcn/astro/theme-bridge.json`; plus the `## Source` block of each Markdown page.
+- `components/wall/` (6 style/scheme variants × 55), `components/thumbs/`, `components/og/`, `templates/` and `tools/pages/content/` are site imagery and demo data. They are **Reference only** and are never shipped.
 
 ## Code and assets
 
@@ -52,7 +52,7 @@ The itemized list, with each upstream licence, is in [THIRD-PARTY-NOTICES.md](TH
 
 ## Licence
 
-DesignMe code is MIT, Copyright (c) 2026 DesignMe. The exact text is preserved verbatim in the notice. Any adapted source keeps that notice, and the notice must be copied into shipped desktop distribution artifacts — repository documentation alone does not satisfy the grant. The repository's own code is under [MIT](../LICENSE), Copyright (c) 2026 BT.Wood(Tang Bo Hao).
+DesignMe code is MIT, Copyright (c) 2026 DesignMe. The exact text is preserved verbatim in the notice. Any adapted source keeps that notice, and the packaged application's notices entry point must carry the DesignMe copyright line and the full MIT text — repository documentation alone does not satisfy the grant. The repository's own code is under [MIT](../LICENSE), Copyright (c) 2026 BT.Wood(Tang Bo Hao).
 
 ## Reviewing a change
 

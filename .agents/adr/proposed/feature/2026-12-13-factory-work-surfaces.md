@@ -62,14 +62,14 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 **Trigger.** The owner asks for a completion cue and an event proves the milestone. The cue cannot be the only signal of status.
 
-**Fallback.** The static pixel scene with text and the normal completion announcement. Reduced motion, system appearance and screen-reader output take precedence; if the cue cannot run, nothing about the task's state changes.
+**Fallback.** The static pixel scene with text and the normal completion announcement. Reduced motion, contrast and screen-reader output take precedence; if the cue cannot run, nothing about the task's state changes.
 
 ### Shared boundaries
 
 - No upstream template, demo or image is shipped; only Factory-owned markup informed by the patterns.
-- No new window kind, storage root, filesystem permission or network runtime is implied. The two-window ceiling and the existing appearance authority stand.
+- No new window kind, storage root, filesystem permission or network runtime is implied. The two-window ceiling stands, and the current appearance contract — Factory Soft dark as the default in Settings with no switch — is unchanged.
 - Status, cost, progress and completion are shown only from events. A surface that cannot load its facts is read-only with a reason.
-- Each direction must pass the same geometry, contrast, text, keyboard, reduced-motion and textual-status contract as Factory Soft before it is selectable or shipped.
+- Each direction must pass the same geometry, contrast, text, keyboard, reduced-motion and textual-status contract as Factory Soft before it enters the product or ships.
 
 ## Alternatives considered
 

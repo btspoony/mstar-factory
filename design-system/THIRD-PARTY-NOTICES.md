@@ -6,17 +6,17 @@ The repository's own code is MIT, Copyright (c) 2026 BT.Wood(Tang Bo Hao); see [
 
 ## DesignMe
 
-**Source.** [bydesignme/designme-dev](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771), commit `4af23ba27e97c8df09dd8acde2e8dd5f71e11771`, retrieved 2026-12-13. GitHub's recursive tree API reported the tree that commit contains as not truncated (3 798 entries).
+**Source.** [bydesignme/designme-dev](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771), commit `4af23ba27e97c8df09dd8acde2e8dd5f71e11771`, retrieved 2026-12-13. GitHub's recursive tree API reported the tree that commit contains as not truncated (3,798 entries).
 
-**What was consulted.** The shared core (`components/assets/core.css`, `components/assets/core.js`), the component pages and their source sections, `docs/theming.md`, `docs/accessibility.md`, `docs/introduction.md`, the reference wall under `components/wall/`, and the templates under `templates/`. The full mapping from upstream slug to Factory use is in the [Factory Soft design language record](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md).
+**What was consulted.** The shared core (`components/assets/core.css`, `components/assets/core.js`), the component pages and their source sections, `docs/theming.md`, `docs/accessibility.md`, `docs/introduction.md`, the reference wall under `components/wall/`, and the templates under `templates/`. The full mapping from upstream slug to Factory use is in the [Factory Soft design language record](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md); the later directions those demos inform are in the [Factory work surfaces record](../.agents/adr/proposed/feature/2026-12-13-factory-work-surfaces.md).
 
 **What is adapted.** Factory Soft is a translated, repository-owned style family. It adopts the interaction, shape and state decisions of four components — status pill, approval queue, decision prompt and composer — plus the token-role and accessibility method of the shared core and docs. It is not an installation of DesignMe and does not import its packages, CLI, site scripts or runtime. Any portion of DesignMe source that is copied or modified rather than re-derived remains under the MIT License below, with this notice and the copyright line preserved.
 
-**Adaptations made by this repository.** Token names are re-derived for the Factory theme rather than reused verbatim; the six status states map to Factory roster and conversation status; the approval queue drops cost and permission implications; the decision prompt keeps explicit selection and single confirmed reply; the composer drops attachments, model choice and edit modes. The third-party data embedded in the upstream core — brand marks and country flags — is excluded from any adaptation (see "Excluded material").
+**Adaptations this repository decides.** These are the adaptation decisions the design language record fixes; the adapted controls land in P59, and the plan that lands them confirms this list and updates it if an adaptation changes. Token names are re-derived for the Factory theme rather than reused verbatim; the six status states map to Factory roster and conversation status; the approval queue drops cost and permission implications; the decision prompt keeps explicit selection and single confirmed reply; the composer drops attachments, model choice and edit modes and adds a visible recipient and an IME composition guard, neither of which upstream has. The third-party data embedded in the upstream core — brand marks and country flags — is excluded from any adaptation (see "Excluded material").
 
 ### MIT License
 
-The following is the complete text of the licence shipped with the pinned snapshot, reproduced verbatim. Upstream file: `LICENSE` (1 065 bytes, SHA-256 `d0affcd2d62832d744399fd22f3214aac13d1856ddcd5f44900e6586a4bd1a26`).
+The following is the complete text of the licence shipped with the pinned snapshot, reproduced verbatim. Upstream file: `LICENSE` (1,065 bytes, SHA-256 `d0affcd2d62832d744399fd22f3214aac13d1856ddcd5f44900e6586a4bd1a26`).
 
 ```text
 MIT License
@@ -44,7 +44,9 @@ SOFTWARE.
 
 ## Excluded material
 
-The upstream repository is not uniformly MIT. The following are itemized from its `NOTICE.md` (SHA-256 `1a95043b0a80c3dd4a5b88022ac258ad49c2d6cbfe90cb98cb9fa75b643a1863`) and are **not** imported, copied or distributed by this repository.
+The upstream repository is not uniformly MIT. Nothing listed below is imported, copied or distributed by this repository. The first table is itemized from its `NOTICE.md` (SHA-256 `1a95043b0a80c3dd4a5b88022ac258ad49c2d6cbfe90cb98cb9fa75b643a1863`); the second records this repository's own disposition for material the upstream notice does not itemize.
+
+### Listed in upstream `NOTICE.md`
 
 | Material | Upstream location | Licence or status | Disposition |
 | --- | --- | --- | --- |
@@ -60,17 +62,23 @@ The upstream repository is not uniformly MIT. The following are itemized from it
 | Sounds | `sounds/`, `lab/sounds/`, `tools/site/sounds-src/` | CC0 1.0, Kenney interface audio packs | Not imported |
 | HTML5, React, Astro, GitHub marks | Install-command and header marks | CC0 1.0 via Simple Icons; trademarks of their owners | Not imported |
 | Agent tool marks | Landing page (Claude Code, Codex, Cursor, VS Code) | Trademarks of their owners; paths from Simple Icons | Not imported |
-| Component thumbnails, social cards, reference wall | `components/thumbs/`, `components/og/`, `components/wall/` (6 variants × 55 = 330 images) | Site imagery | Reference only; never shipped |
-| Templates and site demo content | `templates/*.html`, `tools/pages/content/*.json` | Demo data and site copy | Reference only; never shipped as product source |
+
+### This repository's disposition only
+
+| Material | Upstream location | Status | Disposition |
+| --- | --- | --- | --- |
+| Google Meet mark | `BRAND` data in `core.js` | Not named in the upstream notice; Google's own logo and a trademark of its owner | Never copied; stripped from any adapted core |
+| Component thumbnails, social cards, reference wall | `components/thumbs/`, `components/og/`, `components/wall/` (6 variants × 55 = 330 images) | Site imagery; the upstream notice says only that the share image `og.png` inherits the component credits, and states no separate licence for thumbs or the wall | **Reference only**; never shipped |
+| Templates and site demo content | `templates/*.html`, `tools/pages/content/*.json` | Demo data and site copy, not installable source | **Reference only**; never shipped as product source |
 
 The upstream `NOTICE.md` also states that the brand marks illustrate integrations only and do not imply endorsement. This repository makes no such claim.
 
 ## Distribution obligation
 
-The MIT grant requires the copyright notice and permission notice to accompany copies or substantial portions of the adapted code. Therefore:
+The MIT grant requires the copyright notice and permission notice to accompany copies or substantial portions of the adapted code. The obligation is on the shipped application, not on this repository file:
 
-- This file must be copied into the shipped desktop distribution artifacts, not kept only in repository documentation.
-- The packaged application's third-party notices entry point must include the DesignMe copyright line and the full text above whenever Factory-owned sources contain adapted DesignMe code.
-- A build that ships adapted code without this notice is a release blocker.
+- The packaged application's third-party notices entry point must carry the complete original DesignMe MIT notice — the copyright line (`Copyright (c) 2026 DesignMe`) and the full text above — whenever Factory-owned sources contain adapted DesignMe code.
+- Distributing this whole repository file is not the requirement; a notices surface that carries the complete upstream MIT notice and copyright satisfies it. P59 ships that surface under `apps/desktop/`.
+- A build that ships adapted code without that attribution is a release blocker.
 
 This obligation is recorded in the [Factory Soft design language record](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md). Accessibility and theming behavior derived from the upstream docs carries no separate licence obligation beyond the MIT text above.
