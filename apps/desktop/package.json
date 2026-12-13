@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "nsh dev",
     "typecheck": "nsh check",
-    "test": "nsh test",
+    "test": "pnpm foreman:check && nsh test",
+    "foreman:check": "node --test src/foreman-profile.test.mjs",
     "design:check": "node --test src/design-contract.test.mjs"
   }
 }
