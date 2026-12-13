@@ -6,7 +6,7 @@ This directory holds the visual references and provenance for the desktop consol
 
 | Path | What it is |
 | --- | --- |
-| [onboarding/](onboarding/README.md) | The guided first-run three-stage reference (`r2`), its machine-checked scene expectations and its validator |
+| [onboarding/](onboarding/README.md) | The guided first-run three-stage reference (`r3`), its machine-checked scene expectations and its validator |
 | [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) | DesignMe provenance, the exact MIT text, adaptations and the third-party exclusions |
 | [../DESIGN.md](../DESIGN.md) and [../DESIGN.dark.md](../DESIGN.dark.md) | Factory Soft light and dark token and interaction contracts, checked against `apps/desktop/theme.json` |
 

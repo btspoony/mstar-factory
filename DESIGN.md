@@ -167,11 +167,13 @@ boxed hit target of at least 44 points where the platform expects one, whatever 
 
 The guided onboarding window opens at a `720 × 560` point minimum content area, measures intrinsic
 content height and adjusts via animated window bounds clamped to the active display work area as inline
-guidance expands or collapses (falling back to a single scroll container when content exceeds the work
-area). Text readability, focus visibility and the primary action remain reachable at both default and
-compact (`720 × 560`) sizes without forcing manual enlargement or triggering resize feedback loops.
-Once the user manually resizes the window, manual sizing takes precedence rather than being overwritten
-by automatic fit updates.
+guidance expands or collapses. When height is constrained, keep the primary action fixed in the footer
+with at most one scroll container above it; tighten excess vertical whitespace rather than shrinking
+fonts or hit targets, and vertically center control labels (especially menus and copy buttons). Text
+readability, focus visibility and the primary action remain reachable at both default and compact
+(`720 × 560`) sizes without forcing manual enlargement or triggering resize feedback loops. Once the
+user manually resizes the window, manual sizing takes precedence rather than being overwritten by
+automatic fit updates.
 
 ### Breakpoints
 
@@ -241,27 +243,29 @@ alone; the label or status text says it.
 ### Guided setup, recovery, close and Settings boundaries
 
 - **Inline `工厂引擎` selection & adapter-owned ordered rows:** Environment setup exposes the inline
-  `工厂引擎` selector (default `DSH ▾`; expanded option `DSH · DeepSeek Harness`, the only real
-  shipped choice with no fake options) and starts automatically. The UI renders arbitrary ordered rows
-  supplied by the active engine adapter (`Node.js · 运行 DSH` then `DSH · 连接 Foreman` belong to the
-  DSH adapter, not global prerequisites). Waiting, active checking, verified tick, action-required and
-  uncertain states stay visually and textually distinct, and each proven requirement ticks immediately
-  on real evidence. The account step displays the active engine and offers `更换引擎`; switching
-  cancels the prior adapter and drops stale replies, prior checks and completion.
-- **Inline real-error recovery, explicit profile creation & click-only copy:** Attach actionable help
-  directly beside the affected row with plain-language steps, an explained command box where applicable
-  and the expected outcome on return—never `sudo` instructions or self-diagnosis commands. Command copy
-  uses the owner-approved clipboard capability solely to write the exact displayed command on explicit
-  click (never reading the clipboard) and displays accurate success or failure feedback. For genuinely
-  absent dedicated Foreman configuration only, offer explicit `创建 Foreman 配置` (never auto-writing,
-  overwriting or repairing existing, linked or unsafe entries) followed by recheck. Explain impact on
-  existing setups for incompatible versions, keep dedicated-profile and separate user-initiated account
-  recovery distinct from version mismatches (guiding external sign-in via the displayed dedicated
-  `HOME` + `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal paths—so the
-  user confirms identity in the browser account UI and returns to press `检查账号`),
-  never present a timeout or uncertain probe as an installation claim, and drive the single automatic
-  return recheck from application-level lifecycle edges only when installation guidance was visible
-  before leaving and the user returns to that same state.
+  `工厂引擎 DSH ▾` selector (expanded option `DSH · DeepSeek Harness`, the only real shipped choice with
+  no fake options) and starts automatically. The UI renders arbitrary ordered rows supplied by the
+  active engine adapter (`Node.js · 运行 DSH` then `DSH · 连接 Foreman` belong to the DSH adapter, not
+  global prerequisites). Waiting, active checking, verified tick, action-required and uncertain states
+  stay visually and accessibly distinct: a passed row displays `✓` (with a version only when it helps,
+  never echoing a redundant `已通过` beside the tick) alongside a non-color accessible status. The
+  account step displays the active engine and offers `更换引擎`; switching cancels the prior adapter and
+  drops stale replies, prior checks and completion.
+- **Inline real-error recovery, explicit profile creation & click-only copy:** Use one compact inline
+  expander on the blocking row (never a separate `收起指引` row) with one-line action steps—no repeated
+  guide heading or heading+description pairs—and full verified commands clarifying global install scope
+  and replacement risk without `sudo`, self-diagnosis commands or raw personal paths. Command copy uses
+  the owner-approved clipboard capability solely to write the exact displayed command on explicit click
+  (never reading the clipboard), flipping `复制 → 已复制` in place once and showing a single concise
+  failure/unconfirmed message on error. For genuinely absent dedicated Foreman configuration only, offer
+  explicit `创建 Foreman 配置` (never auto-writing, overwriting or repairing existing, linked or unsafe
+  entries) followed by recheck. Keep dedicated-profile and separate user-initiated account recovery
+  distinct from version mismatches (guiding external sign-in via the displayed dedicated `HOME` +
+  `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal paths—so the user
+  confirms identity in the browser account UI and returns to press `检查账号`), never present a timeout
+  or uncertain probe as an installation claim, and drive the single automatic return recheck from
+  application-level lifecycle edges only when installation guidance was visible before leaving and the
+  user returns to that same state.
 - **No developer UI during setup:** Omit raw diagnostic lists, internal runtime-slice tables, the
   retired console footer/drawer and any secondary competing quit control on every setup state.
 - **Post-setup Settings only:** Independent Hub Settings—housing app updates, the fixed Factory Soft
@@ -273,11 +277,11 @@ alone; the label or status text says it.
 
 ## Voice & Content
 
-User-facing desktop copy is concise, intent-based Chinese suited to a novice. Headings name the current
-goal directly without routine title descriptions or default negative assurances (such as boilerplate
-disclaimers that nothing will be installed or modified). Errors state what happened and the concrete
-next step in plain language; in-progress states clearly indicate active work; no live tool result,
-background install or login is claimed.
+User-facing desktop copy is brief, intent-based Chinese suited to a novice. Show one visible heading per
+stage with no default subtitles, no repeated guide headings, no redundant `已通过` next to a pass tick
+and no default negative assurances; state each concept once, with each step as a single action line.
+Errors state the real risk or blocker and the next step concisely; in-progress states indicate active
+work; no live tool result, background install or login is claimed.
 
 ## Do's and Don'ts
 
