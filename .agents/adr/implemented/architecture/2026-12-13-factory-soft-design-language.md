@@ -9,7 +9,7 @@ Related: [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-
 
 ## Problem
 
-The desktop has two windows and a first-run scene, but no shared control language. Hub, Pet and onboarding each draw their own status line, list row, decision and text box, so every new screen re-decides the same states and drifts from the last one. ITER 10 fixed the scene — pixel skyline, gold helmet, blue primary action, warm focus ring, native system type — but not the controls over it.
+At the ITER 10 baseline (`283c778e`), the desktop had two windows and a first-run scene, but no shared control language. Hub, Pet and onboarding each drew their own status line, list row, decision and text box, so every new screen re-decided the same states and drifted from the last one. ITER 10 fixed the scene — pixel skyline, gold helmet, blue primary action, warm focus ring, native system type — but not the controls over it.
 
 DesignMe's Soft family is a working reference for exactly the missing controls: quiet rounded surfaces, one blue accent with separate fill, text and mark roles, a live status line that can carry a review button, a grouped attention list, a keyboard-complete decision prompt and a composer with an explicit scope. The project has to record how that reference is used, because all three shortcuts are wrong:
 
@@ -23,7 +23,7 @@ DesignMe's Soft family is a working reference for exactly the missing controls: 
 
 The design requires one exposed style family, Factory Soft, dark by default, with no theme or family switch; Settings is the only surface that states the default and carries the DesignMe attribution, and the paired roles for a future family stay contract only. The two-window shell requires regular Dock activation and the tray; a Pet click opens the existing Hub, and a drag repositions it without taking keyboard focus. These are requirements for the implementation that adapts the controls. Before this decision, the ITER 10 baseline (`283c778e`) followed the system appearance, ran as an accessory app with a tray, and had no Settings attribution surface.
 
-### What is adopted now
+### What is adopted
 
 Four controls, chosen because they appear on the confirmed console and Pet surfaces rather than because the library offers them:
 
@@ -72,7 +72,7 @@ A static fetch uses the same path under
 | [thinking](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/thinking.md) | Live trace, folded away after | **Reference only**: the activity disclosure may borrow the fold pattern, never fabricate a trace |
 | [reasoning-trail](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/reasoning-trail.md) | Plan, notes, sources, edits after the fact | **Candidate**: inspectable evidence, only from recorded events |
 | [parallel-agents](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/parallel-agents.md) | Several agents in lanes with hand-offs | **Candidate**: multi-Foreman roster lanes in a workspace surface |
-| [delegation-tree](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/delegation-tree.md) | Orchestrator and sub-agents, cost per branch | **Reference only**: Factory has no delegation topology yet |
+| [delegation-tree](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/delegation-tree.md) | Orchestrator and sub-agents, cost per branch | **Reference only**: no delegation topology is in scope |
 | [approval-queue](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/approval-queue.md) | Needed/running/done groups with actions | Attention queue; **Adopted** without cost or permission implication |
 | [trace-view](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/trace-view.md) | Waterfall of spans with latency and tokens | **Reference only**: needs real spans |
 | [web-search](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/web-search.md) | Search trail and sources | **Not applicable**: no browsing capability |
@@ -129,7 +129,7 @@ A static fetch uses the same path under
 
 | Slug | What it is | Factory use and disposition |
 | --- | --- | --- |
-| [date-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/date-picker.md) | Field, calendar, quick picks | **Not applicable** now |
+| [date-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/date-picker.md) | Field, calendar, quick picks | **Not applicable** |
 | [segmented-control](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/segmented-control.md) | Sliding view switch | **Reference only**: the design requires a single Factory Soft dark default with no switch |
 | [event-calendar](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/event-calendar.md) | Week view with free-slot search | **Not applicable** |
 | [meeting-card](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/meeting-card.md) | Countdown to next meeting | **Not applicable** |
@@ -214,5 +214,5 @@ The upstream code is MIT, Copyright (c) 2026 DesignMe, verified byte-for-byte ag
 - **Licence obligation is a shipping obligation.** The complete upstream MIT notice and its copyright line must reach the packaged application's notices entry point; repository-only notices do not satisfy the grant. The implementation that adapts the controls must ship them under `apps/desktop/`, and their absence is a release blocker rather than a documentation task.
 - **Asset discipline.** Brand marks, flags, photos, fonts, sounds and wall images are excluded at the source, including the `BRAND`/`FLAGS` constants inside `core.js`. A future copy of core code without that strip would distribute third-party material; the exclusion is written into the notice so a reviewer can check it.
 - **Accessibility parity is a checklist, not a claim.** The adopted controls must reproduce live-region announcements, one `:focus-visible` ring, 40 px coarse-pointer targets, keyboard navigation and reduced-motion behavior; the upstream pages describe what their code does, not what Factory's adaptation does, so each adaptation is checked in its own surface.
-- **One family now.** The design requires Factory Soft dark as the only exposed style, with the default shown in Settings and no switch. A second family later must provide both complete palettes and pass the same geometry, contrast, text, keyboard and reduced-motion contract; nothing in this record pre-approves one.
+- **One family.** The design requires Factory Soft dark as the only exposed style, with the default shown in Settings and no switch. A second family later must provide both complete palettes and pass the same geometry, contrast, text, keyboard and reduced-motion contract; nothing in this record pre-approves one.
 - **Catalog drift is bounded by the pin.** The catalog is valid for `4af23ba` only. A later refresh is a new pinned commit, a diff of slugs and a change to this record and the notice, never an unpinned fetch.

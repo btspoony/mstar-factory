@@ -78,7 +78,7 @@ The upstream `NOTICE.md` also states that the brand marks illustrate integration
 The MIT grant requires the copyright notice and permission notice to accompany copies or substantial portions of the adapted code. The obligation is on the shipped application, not on this repository file:
 
 - The packaged application's third-party notices entry point must carry the complete original DesignMe MIT notice — the copyright line (`Copyright (c) 2026 DesignMe`) and the full text above — whenever Factory-owned sources contain adapted DesignMe code.
-- Distributing this whole repository file is not the requirement; a notices surface that carries the complete upstream MIT notice and copyright satisfies it. The implementation that adapts the controls must ship that surface under `apps/desktop/`; no such surface exists at this head.
+- Distributing this whole repository file is not the requirement; a notices surface that carries the complete upstream MIT notice and copyright satisfies it. The implementation that adapts the controls must ship that surface under `apps/desktop/`.
 - A build that ships adapted code without that attribution is a release blocker.
 
 This obligation is recorded in the [Factory Soft design language record](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md). Accessibility and theming behavior derived from the upstream docs carries no separate licence obligation beyond the MIT text above.

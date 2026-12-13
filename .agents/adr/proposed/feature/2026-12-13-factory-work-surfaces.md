@@ -10,11 +10,11 @@ Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-P
 
 The pinned DesignMe snapshot shows more than the four controls Factory Soft adopts: a Workspace group, canvas templates (`whiteboard`, `workflow-editor`), chart components and page demos, and motion-rich rendering that could become a playful visual language. Each looks like an approved screen. None is: the templates are demos with placeholder data, the wall and thumbnails are site imagery, and the chart components render sample numbers. If a later plan treats them as a roadmap, it will paint surfaces the Factory cannot back with data, import third-party assets, or imply progress and cost that no event supports.
 
-The product also has a real gap. The console is a compact 720 × 560 triage-and-conversation window. A user with several Foremen, or one who wants to inspect what a run actually did, will outgrow a two-column layout. The question is not whether more surface will be wanted, but what each direction must prove before it is designed.
+The product also has a real gap. At the ITER 10 baseline (`283c778e`), the console was a compact 720 × 560 triage-and-conversation window. A user with several Foremen, or one who wants to inspect what a run actually did, will outgrow a two-column layout. The question is not whether more surface will be wanted, but what each direction must prove before it is designed.
 
 ## Proposal
 
-Four directions are recorded, each with a concrete future use, its identity and data dependencies, the trigger that justifies starting it, and a fallback that keeps the current product honest. Implementation stays out of scope; each direction needs its own ADR or plan with evidence, and none may reuse upstream templates or assets as shipped code.
+Four directions are recorded, each with a concrete future use, its identity and data dependencies, the trigger that justifies starting it, and a fallback that keeps the product honest. Implementation stays out of scope; each direction needs its own ADR or plan with evidence, and none may reuse upstream templates or assets as shipped code.
 
 ### Workspace
 
@@ -22,11 +22,11 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 **Upstream evidence (reference only).** `tool-rail` (navigation), `command-palette` (jump), `run-drawer` (run detail under a surface), `file-explorer`, `knowledge-sources`, `team-memory`, `tool-connections`, `recurring-jobs`, and the `workflow-editor` template's inspector layout.
 
-**Identity and data.** Keyed by `factoryId`; selection, draft and receipt follow the same identity rules as the console. Requires the Hub event stream for activity and an artifact reference the desktop can open without new filesystem authority. Artifact inspection has no data source today; it is the first dependency to prove.
+**Identity and data.** Keyed by `factoryId`; selection, draft and receipt follow the same identity rules as the console. Requires the Hub event stream for activity and an artifact reference the desktop can open without new filesystem authority. Artifact inspection had no data source at the ITER 10 baseline; it is the first dependency to prove.
 
 **Trigger.** The roster and conversation no longer fit the console's hierarchy — for example, when selection or artifact inspection needs a surface the two-column window cannot show without hiding the decision action.
 
-**Fallback.** The current triage list plus one conversation; a Factory whose surface cannot load is read-only with a reason, never an empty workspace.
+**Fallback.** The existing triage list plus one conversation; a Factory whose surface cannot load is read-only with a reason, never an empty workspace.
 
 ### Canvas
 
@@ -46,7 +46,7 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 **Upstream evidence (reference only).** `line-chart`, `stat-cards`, `health-score`; the site's bar, donut, funnel and heatmap page content is illustrative markup without component status.
 
-**Identity and data.** Metric windows keyed by `factoryId` and period. Requires a real meter from the Hub/DSH boundary; no desktop meter exists today, and no chart may estimate missing values or fabricate cost, thought or progress. A score such as `health-score` additionally needs a defined, documented metric before it can render.
+**Identity and data.** Metric windows keyed by `factoryId` and period. Requires a real meter from the Hub/DSH boundary; no desktop meter existed at the ITER 10 baseline, and no chart may estimate missing values or fabricate cost, thought or progress. A score such as `health-score` additionally needs a defined, documented metric before it can render.
 
 **Trigger.** A meter is implemented and verified to expose cost, token, duration or latency facts, and the owner wants them aggregated.
 
@@ -73,7 +73,7 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 ## Alternatives considered
 
-- **Build all four directions now, as one surface.** Fastest to a demo, but paints data the product does not have, imports assets the licence does not cover, and makes the compact console a second-class view. Lost on honesty and on review cost.
+- **Build all four directions at once, as one surface.** Fastest to a demo, but paints data the product does not have, imports assets the licence does not cover, and makes the compact console a second-class view. Lost on honesty and on review cost.
 - **Reskin the upstream templates directly.** The visuals are already composed, but their data, fonts, images and brand marks are not part of the MIT grant, and their demos are not Factory behavior. Lost on licence and on state semantics.
 - **Drop the future directions entirely.** Keeps scope minimal, but the console's limits are real: multi-Factory work and run inspection will need somewhere to go. Lost because it defers the question without answering it.
 - **Ship charts with sample or estimated numbers.** Makes the screen look complete, but fabricates cost and progress, which the presentation contract forbids. Lost on truthfulness.

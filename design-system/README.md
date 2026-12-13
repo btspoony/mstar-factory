@@ -58,4 +58,4 @@ DesignMe code is MIT, Copyright (c) 2026 DesignMe. The exact text is preserved v
 
 - Open the onboarding reference in a fresh local browser context with reduced motion and run `node design-system/onboarding/validate.mjs`; only the framed content is product UI.
 - Check a changed control against its upstream row in the catalog and against the accessibility list: live region, focus ring, keyboard path, coarse-pointer target, reduced motion, textual status.
-- Do not commit review captures. Only `onboarding/samples/welcome.png` and `onboarding/samples/console.png` are tracked.
+- Do not commit review captures. Track only `onboarding/samples/welcome.png` and `onboarding/samples/console.png`.
