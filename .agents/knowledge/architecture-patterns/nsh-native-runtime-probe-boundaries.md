@@ -1,6 +1,7 @@
 ---
 module: apps/desktop/ext/runtime-probe, apps/desktop/src/host-proof
 date: 2026-12-13
+last_updated: 2026-12-14
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -21,6 +22,8 @@ related_components:
   - apps/desktop/ext/runtime-probe/src/lib.rs
   - apps/desktop/src/host-proof.ts
   - apps/desktop/src/host-proof-adapter.ts
+  - apps/desktop/src/node-check.ts
+  - apps/desktop/src/node-check-controller.ts
   - apps/desktop/probes/host-proof/evaluate.ts
   - packages/hub/src/release-lock.json
   - packages/hub/src/dsh/profiles/factory-official-plugin/index.js
@@ -49,12 +52,16 @@ A cold macOS desktop application launched by LaunchServices (`PPID=1`) inherits 
 5. **Validate the effective composed runtime against one machine-readable lock and prove it cold.**
    Keep `packages/hub/src/release-lock.json` (`appVersion`, `node`, `nodeRange`, `dsh`) as the sole handwritten version and Node-range lock; compile it into Rust via `include_str!`, import it as static JSON in desktop TypeScript, and generate `packages/hub/src/dsh/profiles/factory-official-plugin/package.json` `engines.dsh` from it. Validate DSH composition via `<node> <dsh> --profile factory-brain --dump-config` (which folds `$DSH_HOME/cordis.patch.yml` overrides) plus the SHA-256 digest of the official plugin `index.js`, and require a fresh one-process, single-`getProfile` (`prefetched: false`) account check. Treat a packaged LaunchServices cold launch with conjunctive positive and negative controls (denied fs/process/network/home, empty env, stale runtime, home override, stop) as the capability gate; an unauthenticated reply proves route connectivity only.
 
+6. **Report independent lone-Node version proof on `missing` without synthesizing `runtimeId`.**
+   When `environmentCheck` finds `node` while `dsh` is absent, run the same bounded `run_child` `<node> --version` read under the same stop/generation guards and attach `nodeVersion` (version-shaped string or `null`) plus `nodeVersionCode` (`null | "VERSION_EMPTY" | "VERSION_NON_TEXT" | "VERSION_MALFORMED"`) to the existing `missing` JSON while keeping `runtimeId: null`—no new native method, privilege or profile write. In `host-proof-adapter.ts`, forward `nodeVersion` only when the same reply reports `tools.node === "found"` and the text is version-shaped; in `node-check.ts` and `node-check-controller.ts`, expose normalized `observedVersion` alongside optional `nodeFound`/`dshFound` while keeping `verifiedNode` pair-only, and gate the standalone Node tick exclusively through `nodeTickEvidence(snapshot)` (compatible validated `observedVersion` with either a verified pair or `status === "missing" && nodeFound === true`). Bare `found`, out-of-range, malformed, timed-out (`unverified`) or stopped results never tick Node, and the verified Node + DSH pair remains mandatory for `runtimeId`, DSH checks and account checks.
+
 ## Why This Matters
 
 - Reading `nsh_core::data_dir()` off the engine thread fails only in the real packaged runtime while unit tests injecting custom `Options` stay green.
 - Doubling a fixed subdirectory segment produces a valid-looking `FOREMAN_TARGET_MISSING` refusal whose real cause is invisible when native codes are stripped from probe summaries.
 - Swallowing a timed-out or failed version read hides broken runtimes behind `found` / `null` or misclassifies observation failure as `missing`.
 - Checking only `profiles/<name>/cordis.patch.yml` misses `$DSH_HOME/cordis.patch.yml`, which outranks per-profile layers and can load disallowed tools or prefetch account state.
+- Ticking Node from `tools.node === "found"` alone or synthesizing a `runtimeId` when DSH is absent would tick an incompatible or unreadable Node and weaken the paired-runtime gate.
 
 ## When to Apply
 

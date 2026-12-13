@@ -7,25 +7,37 @@ completes, closing the window exits the app together with the Pet; after setup c
 closing hides the Hub while the Pet, Dock and menu-bar item remain available to restore it.
 
 `nsh.json` declares macOS 14, the regular activation policy, a square first-party app icon
-and the `application` capability plus normal/overlay windows. It names `theme.json` as the
-runtime theme and sets `appearance: "dark"`, the fixed appearance: the shell has no mode
-switching or stored preference. It grants no network, filesystem or process capability.
+and the `application` capability plus normal/overlay windows, `${dataDir}` app-data storage,
+and owner-approved `clipboard: true` (strictly write-only for explicit command copy, never read).
+It names `theme.json` as the runtime theme and sets `appearance: "dark"`, the fixed appearance:
+the shell has no mode switching or stored preference. It grants no network, `homeDir`, `env` or
+process execution capability.
 
 `theme.json` carries the `DESIGN.md`/`DESIGN.dark.md` colors and measured tokens under
 runtime token names, because Tailwind's palette would win over a same-named theme color.
 `src/design-contract.ts` checks that theme, the hull's token classes and both DESIGN files
 agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
-First launch enters guided external-first Foreman onboarding directly: bounded native runtime
-discovery (`ext/runtime-probe`) checks the user's external `Node.js` (`24.23.0`, range
-`^24.22.3 || >=26.13.1`) and `DSH` (`0.3.0-rc.1`) in order, marks each proven requirement
-immediately (including Node via independent compatible version evidence when DSH is absent, while
-keeping the verified pair mandatory for runtime identity and later checks), expands actionable
-setup or recovery guidance inline beside the affected row, rechecks once when returning to an already-shown installation guide, and keeps account
-verification explicit and separate. Incompatible-version guidance explains impact on existing
-setups, dedicated-profile and account recovery stay distinct from version mismatches, and no
-`sudo` instructions, self-diagnosis commands, raw developer diagnostic list, default negative
-disclaimer, retired console drawer or pre-setup Settings surface is exposed during onboarding.
+First launch opens guided external-first Foreman onboarding directly with an inline `工厂引擎`
+selector (default `DSH ▾`, only real shipped choice `DSH · DeepSeek Harness`, auto-started;
+adapter-owned ordered rows rather than globally hard-coded Node/DSH, with active engine display
+and `更换引擎` on the account stage). For the DSH adapter, bounded native discovery
+(`ext/runtime-probe`) checks external `Node.js` (`24.23.0`, range `^24.22.3 || >=26.13.1`) and
+`DSH` (`0.3.0-rc.1`) in order, ticks Node independently on compatible `nodeTickEvidence` when DSH
+is absent (without synthesizing `runtimeId`), and keeps the verified pair mandatory for runtime
+identity and later checks. Inline guidance appears beside the affected row with click-only exact
+command copy (accurate success/failure feedback, zero clipboard reads), offers explicit
+`创建 Foreman 配置` only when the dedicated `${dataDir}` profile directory is genuinely absent
+(refusing and preserving existing, linked or unsafe entries, then rechecking), triggers a single
+application-lifecycle return recheck only when returning to an already-shown installation guide,
+and keeps account verification explicit and separate (guiding sign-in/expiry via the displayed
+dedicated `HOME` + `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal
+paths—so the user confirms identity in the browser account UI and returns to press `检查账号`,
+without executing sign-in automatically or claiming a live login run). Incompatible-version guidance explains
+impact on existing setups; dedicated-profile and account recovery stay distinct from version
+mismatches; no `sudo` instructions, self-diagnosis commands, raw developer diagnostic list,
+default negative disclaimer, retired console drawer or pre-setup Settings surface is exposed
+during onboarding.
 
 The window starts at a `720 × 560` point minimum content area, measures intrinsic content height
 and animates `setBounds` within the active display work area, preserves deliberate manual

@@ -240,18 +240,28 @@ alone; the label or status text says it.
 
 ### Guided setup, recovery, close and Settings boundaries
 
-- **In-place ordered progress:** First launch enters automatic ordered checks directly (`Node.js · 运行 DSH`
-  then `DSH · 连接 Foreman`). Waiting, active checking, verified tick, action-required and uncertain
-  states stay visually and textually distinct. Each proven requirement ticks immediately when real
-  evidence backs it.
-- **Inline real-error recovery:** When a requirement needs action or encounters a real error (missing
-  runtime, incompatible version, missing dedicated profile, timeout or uncertain probe), attach
-  actionable help directly beside the affected row with plain-language steps, an explained command box
-  with copy feedback where applicable and the expected outcome on return—never `sudo` instructions or
-  self-diagnosis commands. Explain the impact on existing setups for incompatible versions, keep
-  dedicated-profile and account recovery distinct from version mismatches, never present a timeout or
-  uncertain probe as an installation claim, and recheck once on return only when installation guidance
-  was already visible before leaving and the user returns to that same state.
+- **Inline `工厂引擎` selection & adapter-owned ordered rows:** Environment setup exposes the inline
+  `工厂引擎` selector (default `DSH ▾`; expanded option `DSH · DeepSeek Harness`, the only real
+  shipped choice with no fake options) and starts automatically. The UI renders arbitrary ordered rows
+  supplied by the active engine adapter (`Node.js · 运行 DSH` then `DSH · 连接 Foreman` belong to the
+  DSH adapter, not global prerequisites). Waiting, active checking, verified tick, action-required and
+  uncertain states stay visually and textually distinct, and each proven requirement ticks immediately
+  on real evidence. The account step displays the active engine and offers `更换引擎`; switching
+  cancels the prior adapter and drops stale replies, prior checks and completion.
+- **Inline real-error recovery, explicit profile creation & click-only copy:** Attach actionable help
+  directly beside the affected row with plain-language steps, an explained command box where applicable
+  and the expected outcome on return—never `sudo` instructions or self-diagnosis commands. Command copy
+  uses the owner-approved clipboard capability solely to write the exact displayed command on explicit
+  click (never reading the clipboard) and displays accurate success or failure feedback. For genuinely
+  absent dedicated Foreman configuration only, offer explicit `创建 Foreman 配置` (never auto-writing,
+  overwriting or repairing existing, linked or unsafe entries) followed by recheck. Explain impact on
+  existing setups for incompatible versions, keep dedicated-profile and separate user-initiated account
+  recovery distinct from version mismatches (guiding external sign-in via the displayed dedicated
+  `HOME` + `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal paths—so the
+  user confirms identity in the browser account UI and returns to press `检查账号`),
+  never present a timeout or uncertain probe as an installation claim, and drive the single automatic
+  return recheck from application-level lifecycle edges only when installation guidance was visible
+  before leaving and the user returns to that same state.
 - **No developer UI during setup:** Omit raw diagnostic lists, internal runtime-slice tables, the
   retired console footer/drawer and any secondary competing quit control on every setup state.
 - **Post-setup Settings only:** Independent Hub Settings—housing app updates, the fixed Factory Soft

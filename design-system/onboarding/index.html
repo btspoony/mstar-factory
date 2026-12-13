@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>晨星工厂 · 首次设置参考</title>
+<title>晨星工厂 · 首次设置参考（r2）</title>
 <style>
 :root{color-scheme:dark;--surface:#171b25;--raised:#202632;--bubble:#223950;--edge:#2e323b;--edge-strong:#454c5c;--faint:#a5b2c8;--dim:#c4cede;--ink:#f4f7fb;--accent:#a9d5ff;--on-blue:#11243d;--focus:#ffcb91;--warn:#ffcb93;--ok:#90e1c5;--danger:#ff9c9c;--ease:cubic-bezier(.2,.75,.2,1)}
 *{box-sizing:border-box}[hidden]{display:none!important}
@@ -15,7 +15,7 @@ button:enabled:active{transform:scale(.985)}
 button:disabled{cursor:default;opacity:.65}
 :focus-visible{outline:3px solid var(--focus);outline-offset:2px}
 h1:focus{outline:none}
-main{--inset:clamp(0px,(100svh - 760px)/2,72px);min-height:100svh;display:flex;align-items:flex-start;justify-content:center;gap:32px;padding:var(--inset) 16px 24px}
+main{--inset:clamp(0px,(100svh - 760px)/2,64px);min-height:100svh;display:flex;align-items:flex-start;justify-content:center;gap:32px;padding:var(--inset) 16px 24px}
 @media(min-width:1031px){aside{margin-top:64px}}
 #window{position:relative;flex:none;width:min(720px,100%);height:var(--fit,auto);min-height:min(560px,100svh);max-height:calc(100svh - var(--inset) - 24px);background:var(--surface);border-radius:22px;overflow:auto;scrollbar-width:thin;resize:vertical;box-shadow:0 0 0 1px #ffffff24,0 24px 70px #0308128c;transition:height .32s var(--ease)}
 #window.manual{transition:none}
@@ -23,7 +23,7 @@ main{--inset:clamp(0px,(100svh - 760px)/2,72px);min-height:100svh;display:flex;a
 main:has(.zoom){--inset:0px;padding-bottom:0}
 header{position:relative}
 header:after{content:'';position:absolute;inset:0 0 auto;height:56px;background:linear-gradient(#08132e6b,transparent);pointer-events:none}
-#sky{display:block;width:100%;height:224px;image-rendering:pixelated;object-fit:cover;object-position:50% 72%}
+#sky{display:block;width:100%;height:220px;image-rendering:pixelated;object-fit:cover;object-position:50% 72%}
 #lights{display:flex;position:absolute;left:12px;top:8px;z-index:1}
 #lights button{display:grid;place-items:center;min-height:24px;width:21px;padding:0}
 #lights button:before{content:'';display:grid;place-items:center;width:12px;height:12px;border-radius:50%;background:#ff605c;color:#491019;font:700 11px/1 system-ui;box-shadow:0 0 0 .5px #0003}
@@ -32,10 +32,10 @@ header:after{content:'';position:absolute;inset:0 0 auto;height:56px;background:
 #lights:hover #close:before{content:'×'}#lights:hover #min:before{content:'−'}#lights:hover #zoom:before{content:'+'}
 header strong{position:absolute;z-index:1;right:20px;top:12px;font-size:14px;letter-spacing:-.2px;color:#fff;text-shadow:0 1px 6px #0b1931}
 header svg{vertical-align:-3px;margin-right:6px}
-section{padding:24px 36px 28px}
-.heading,.row,nav,nav span,footer,.command,.entry{display:flex;align-items:center}
-.heading,.entry{justify-content:space-between;gap:10px;flex-wrap:wrap}
-h1{font-size:25px;line-height:1.36;letter-spacing:-.5px;margin:0}
+section{padding:22px 36px 26px}
+.heading,.row,nav,nav span,footer,.command,.entry,.engine-bar,.account-engine{display:flex;align-items:center}
+.heading,.entry,.account-engine{justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1{font-size:25px;line-height:1.34;letter-spacing:-.5px;margin:0}
 nav{font-size:13px;color:var(--faint);gap:12px}
 nav span{gap:6px}
 nav span+span:before{content:'';width:22px;height:1px;background:var(--edge-strong);margin-right:6px}
@@ -43,12 +43,28 @@ nav i{font:600 12px system-ui;border-radius:50%;width:21px;height:21px;display:g
 nav [aria-current=step]{color:var(--accent);font-weight:600}
 nav [aria-current=step] i{background:var(--accent);color:var(--on-blue);border-color:transparent}
 nav .past i{border-color:var(--ok);color:var(--ok)}
-#list{margin:16px 0 0;padding:0;list-style:none}
-.row{gap:11px;position:relative;min-height:52px}
+.engine-bar,.account-engine{position:relative;margin-top:10px;gap:10px;font-size:14px;color:var(--faint)}
+.engine-label{color:var(--faint);font-size:13px;font-weight:600}
+.engine-trigger{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 12px;border-radius:12px;background:var(--raised);border:1px solid var(--edge-strong);color:var(--ink);font-size:14px}
+.engine-trigger:hover{background:#283140}
+.engine-trigger[aria-expanded=true]{border-color:var(--accent);background:var(--bubble);color:var(--accent)}
+.engine-menu{position:absolute;left:0;top:calc(100% + 6px);z-index:10;min-width:248px;padding:6px;border-radius:16px;background:var(--raised);border:1px solid var(--edge-strong);box-shadow:0 16px 40px #030812a8}
+.account-engine .engine-menu{left:auto;right:0}
+.engine-option{width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border-radius:12px;text-align:left;background:var(--bubble);color:var(--accent)}
+.engine-option strong{font-size:14px;color:var(--ink)}
+.engine-option span{font-size:12.5px;color:var(--dim)}
+.engine-option .check{color:var(--ok);font-weight:700}
+#engine-note{margin-top:6px;font-size:12.5px;color:var(--faint)}
+#engine-note:empty{display:none}
+.account-engine-meta{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:14px}
+.account-engine-meta b{color:var(--ink)}
+#switch-engine{color:var(--accent);border:1px solid var(--edge-strong);padding:0 12px;font-size:13.5px}
+#list{margin:10px 0 0;padding:0;list-style:none}
+.row{gap:11px;position:relative;min-height:48px}
 .row strong{font-size:16px;white-space:nowrap}
 .row small{font-weight:400;color:var(--dim);font-size:14px}
 .mark{position:relative;display:grid;place-items:center;flex:none;border-radius:50%;width:23px;height:23px;border:1.5px solid var(--edge-strong);color:var(--faint)}
-li:first-child:not(.expanded) .row:after{content:'';position:absolute;left:11px;top:calc(50% + 14px);bottom:-12px;width:1px;background:var(--edge-strong)}
+li:not(:last-child):not(.expanded) .row:after{content:'';position:absolute;left:11px;top:calc(50% + 14px);bottom:-12px;width:1px;background:var(--edge-strong)}
 [data-status=done] .mark{background:var(--ok);border-color:transparent}
 [data-status=done] .mark:before{content:'';width:10px;height:5px;transform:translateY(-1px) rotate(-45deg);border:solid #113630;border-width:0 0 2px 2px}
 [data-status=working] .mark{border:2px solid #324964;border-top-color:var(--accent);border-right-color:var(--accent);animation:spin .85s linear infinite}
@@ -66,22 +82,28 @@ li:first-child:not(.expanded) .row:after{content:'';position:absolute;left:11px;
 [data-status=uncertain] .toggle{color:var(--danger)}
 .toggle:after{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(45deg) translateY(-2px);transition:transform .2s}
 .toggle[aria-expanded=true]:after{transform:rotate(225deg) translate(-1px,-1px)}
-#guide{margin:0 0 6px 34px;padding:15px 18px 16px;background:var(--raised);border:1px solid var(--edge);border-radius:16px;color:var(--dim);font-size:14px;counter-reset:step}
-#guide:not([hidden]),.enter{animation:appear .25s var(--ease)}
+#guide,#account-guide{padding:14px 18px 15px;background:var(--raised);border:1px solid var(--edge);border-radius:16px;color:var(--dim);font-size:14px;counter-reset:step}
+#guide{margin:0 0 6px 34px}
+#account-guide{margin-top:12px}
+#guide:not([hidden]),#account-guide:not([hidden]),.enter{animation:appear .25s var(--ease)}
 @keyframes appear{from{opacity:.35;transform:translateY(-3px)}}
 p{margin:0;text-wrap:pretty}
-#guide p+p,.command,.command+p{margin-top:8px}
-#purpose{color:var(--ink);font-weight:600}
-#guide p.step{display:flex;gap:8px;counter-increment:step}
-#guide p.step:before{content:counter(step);color:var(--accent);font:600 13px/1.67 system-ui;min-width:12px}
+#guide p+p,#account-guide p+p,.command,.command+p{margin-top:7px}
+#purpose,.guide-purpose{color:var(--ink);font-weight:600}
+#guide p.step,#account-guide p.step{display:flex;gap:8px;counter-increment:step}
+#guide p.step:before,#account-guide p.step:before{content:counter(step);color:var(--accent);font:600 13px/1.67 system-ui;min-width:12px}
 .explain{margin-left:20px;color:var(--faint);font-size:13px}
+.copy-feedback{margin-left:20px;font-size:13px;color:var(--ok)}
+.copy-feedback.error{color:var(--danger)}
+.copy-feedback:empty{display:none}
 kbd{font:500 12px -apple-system,BlinkMacSystemFont,sans-serif;color:var(--ink);padding:1px 5px;border:1px solid var(--edge-strong);border-bottom-width:2px;border-radius:5px;white-space:nowrap}
 .command{gap:8px;background:#111621;border:1px solid var(--edge);border-radius:12px;padding:2px 4px 2px 14px;margin-left:20px;justify-content:space-between}
 code{font:13px/1.6 ui-monospace,Menlo,monospace;color:#e6effb;overflow-wrap:anywhere}
 .copy{display:flex;gap:6px;align-items:center;flex:none;padding:0 10px;color:var(--accent);font-size:13px}
-#message{color:var(--dim);line-height:1.75;margin-top:20px}
+.copy.failed{color:var(--danger)}
+#message{color:var(--dim);line-height:1.75;margin-top:16px}
 #message b,.entry b{color:var(--ink)}
-footer{margin-top:20px;gap:10px}
+footer{margin-top:18px;gap:10px}
 footer:has(#action[hidden]){justify-content:center}
 #action{flex:1;min-height:50px;color:var(--on-blue);background:var(--accent);font-size:16px;font-weight:650}
 #action:hover{background:#c4e4ff}
@@ -97,7 +119,7 @@ footer:has(#action[hidden]){justify-content:center}
 details{margin-top:14px;font-size:14px;color:var(--dim)}
 summary{cursor:pointer;line-height:44px;color:var(--accent)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.6 ui-monospace,Menlo,monospace;background:var(--raised);border:1px solid var(--edge);border-radius:12px;padding:12px;color:var(--dim)}
-aside{width:228px;display:grid;gap:10px;padding:14px;border-radius:16px;background:#101724cc;border:1px dashed var(--edge-strong);color:var(--faint);font-size:13px}
+aside{width:236px;display:grid;gap:10px;padding:14px;border-radius:16px;background:#101724cc;border:1px dashed var(--edge-strong);color:var(--faint);font-size:13px}
 aside strong{font-size:14px;color:var(--ink)}
 aside select,aside button{background:var(--raised);color:var(--dim);width:100%;font-size:14px;border:1px solid var(--edge)}
 aside select{padding:0 8px}
@@ -110,9 +132,9 @@ input[type=checkbox]{accent-color:var(--accent)}
 #pet:hover{background:transparent;transform:translateY(-2px)}
 #pet canvas{display:block;image-rendering:pixelated}
 @media(max-width:1030px){main{--inset:0px;flex-direction:column;align-items:center;gap:18px;padding:0 0 24px;justify-content:flex-start}#window{max-height:100svh}aside{width:min(720px,100%);display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}aside select,aside button{width:auto}aside p,aside strong{width:100%;text-align:center}#pet{margin:0}}
-@media(max-height:720px){#sky{height:176px;object-position:50% 78%}section{padding:16px 30px 20px}#list{margin-top:10px}.row{min-height:46px}footer{margin-top:14px}}
-@media(max-height:640px) and (min-width:601px){#window:has(#guide:not([hidden])) #sky{height:112px;object-position:50% 82%}#window:has(#guide:not([hidden])) section{padding:10px 28px 12px}#list{margin-top:4px}.row{min-height:44px}#guide{padding:8px 14px;margin-bottom:0;font-size:13.5px;line-height:1.42}#guide p+p,.command,.command+p{margin-top:3px}.command{padding:0 4px 0 12px}footer{margin-top:8px}}
-@media(max-width:600px){#sky{height:166px}section{padding:16px 20px 20px}.heading{flex-direction:column-reverse;align-items:flex-start;gap:12px}h1{font-size:22px}.row{gap:8px;flex-wrap:wrap}.row strong{font-size:15px}.row small,.toggle,.status{font-size:13px}#guide{margin-left:0;padding:12px}.command{flex-wrap:wrap;margin-left:0;padding:8px 8px 4px}.explain{margin-left:0}.copy{margin-left:auto}nav{gap:8px}}
+@media(max-height:720px){#sky{height:164px;object-position:50% 78%}section{padding:14px 30px 18px}.engine-bar,.account-engine{margin-top:6px}#list{margin-top:6px}.row{min-height:44px}footer{margin-top:12px}}
+@media(max-height:640px) and (min-width:601px){#window:has(#guide:not([hidden]),#account-guide:not([hidden])) #sky{height:92px;object-position:50% 84%}#window:has(#guide:not([hidden]),#account-guide:not([hidden])) section{padding:8px 26px 10px}.engine-bar,.account-engine{margin-top:2px}#list{margin-top:2px}.row{min-height:44px}#guide,#account-guide{padding:7px 13px;margin-bottom:0;font-size:13px;line-height:1.38}#account-guide{margin-top:6px}#guide p+p,#account-guide p+p,.command,.command+p{margin-top:3px}.command{padding:0 4px 0 12px}.explain{font-size:12px}footer{margin-top:6px}}
+@media(max-width:600px){#sky{height:160px}section{padding:16px 20px 20px}.heading{flex-direction:column-reverse;align-items:flex-start;gap:10px}h1{font-size:22px}.row{gap:8px;flex-wrap:wrap}.row strong{font-size:15px}.row small,.toggle,.status{font-size:13px}#guide{margin-left:0;padding:12px}.command{flex-wrap:wrap;margin-left:0;padding:8px 8px 4px}.explain,.copy-feedback{margin-left:0}.copy{margin-left:auto}nav{gap:8px}}
 @media(prefers-reduced-motion:reduce){*,*:after{transition:none!important;animation:none!important}}
 .reduced *,.reduced *:after{transition:none!important;animation:none!important}
 </style>
@@ -133,7 +155,23 @@ input[type=checkbox]{accent-color:var(--accent)}
 <h1 id="title" tabindex="-1"></h1>
 <nav aria-label="设置步骤"><span><i>1</i>环境</span><span><i>2</i>账号</span><span><i>3</i>完成</span></nav>
 </div>
+<div id="engine-bar" class="engine-bar" hidden>
+<span class="engine-label">工厂引擎</span>
+<button id="engine-btn" class="engine-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="engine-menu">DSH ▾</button>
+<div id="engine-menu" class="engine-menu" role="listbox" aria-label="选择工厂引擎" hidden>
+<button class="engine-option" type="button" role="option" aria-selected="true" data-engine="dsh"><div><strong>DSH</strong><span> · DeepSeek Harness</span></div><span class="check" aria-hidden="true">✓</span></button>
+</div>
+</div>
+<div id="account-engine" class="account-engine" hidden>
+<div class="account-engine-meta"><span>工厂引擎</span><b id="account-engine-name">DSH · DeepSeek Harness</b></div>
+<button id="switch-engine" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="account-engine-menu">更换引擎</button>
+<div id="account-engine-menu" class="engine-menu" role="listbox" aria-label="更换工厂引擎" hidden>
+<button class="engine-option" type="button" role="option" aria-selected="true" data-engine="dsh"><div><strong>DSH</strong><span> · DeepSeek Harness</span></div><span class="check" aria-hidden="true">✓</span></button>
+</div>
+</div>
+<p id="engine-note" role="status"></p>
 <ol id="list" aria-label="环境检查" aria-live="polite"></ol>
+<div id="account-guide" hidden></div>
 <div id="message" role="status"></div>
 <div id="prefs" hidden>
 <div class="entry"><b>应用更新</b><button id="update">检查更新</button></div>
@@ -170,29 +208,34 @@ SOFTWARE.</pre>
 </div>
 </article>
 <aside aria-label="独立预览控制（非产品界面）">
-<strong>独立交互预览 · r1（非产品界面）</strong>
+<strong>独立交互预览 · r2（非产品界面）</strong>
 <select id="case" aria-label="预览场景"></select>
-<button id="return" hidden>模拟安装后返回</button>
+<button id="return" hidden>模拟切回应用（复检一次）</button>
 <button id="retry">重播本场检查</button>
+<label><input type="checkbox" id="copy-fail">模拟复制失败</label>
 <label><input type="checkbox" id="motion">减少动效</label>
-<p>仅框内窗口为产品界面。本页为离线交互参考：检查、复制、安装、授权、更新与窗口操作均为模拟，绝不访问或改动本机环境。</p>
+<p>仅框内窗口为产品界面。本页为离线交互参考：检查、创建配置、复制、安装、授权、更新与窗口操作均为模拟，绝不访问或改动本机环境或系统剪贴板。</p>
 <p id="outcome" role="status"></p>
 <button id="pet" aria-label="工人桌宠：显示晨星工厂"><canvas width="64" height="64" aria-hidden="true"></canvas></button>
 </aside>
 </main>
-<!-- Single source of truth for guided onboarding scenes; `node design-system/onboarding/validate.mjs --generate` derives fixtures/scenes.json from this block. -->
+<!-- Single source of truth for guided onboarding r2 scenes; `node design-system/onboarding/validate.mjs --generate` derives fixtures/scenes.json from this block. -->
 <script type="application/json" id="scenes">[
   {
     "id": "check-node",
     "label": "正在检查 · Node.js",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "working", "label": "正在检查" },
-      { "id": "dsh", "state": "idle", "label": "等待检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "working", "label": "正在检查" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "idle", "label": "等待检查" }
     ],
     "nodeTickProof": "none",
     "guide": null,
+    "createProfileAction": null,
     "message": null,
     "primaryAction": null,
     "secondaryAction": null,
@@ -211,12 +254,16 @@ SOFTWARE.</pre>
     "label": "正在检查 · DSH",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "working", "label": "正在检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "working", "label": "正在检查" }
     ],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": null,
     "primaryAction": null,
     "secondaryAction": null,
@@ -235,9 +282,12 @@ SOFTWARE.</pre>
     "label": "缺少 Node.js",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "action", "label": "缺少 Node.js" },
-      { "id": "dsh", "state": "idle", "label": "等待检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "action", "label": "缺少 Node.js" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "idle", "label": "等待检查" }
     ],
     "nodeTickProof": "none",
     "guide": {
@@ -250,11 +300,12 @@ SOFTWARE.</pre>
         {
           "text": "打开下方链接，下载并双击 node-v24.23.0.pkg，按提示完成安装（会要求输入 Mac 密码）。",
           "command": "open \"https://nodejs.org/dist/v24.23.0/\"",
-          "explain": "在浏览器打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
+          "explain": "打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
         }
       ],
-      "when": "安装完成后回到晨星工厂，会自动再检查一次。"
+      "when": "安装完成后切回晨星工厂，会自动再检查一次。"
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -273,9 +324,12 @@ SOFTWARE.</pre>
     "label": "两项都缺少",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "action", "label": "缺少 Node.js" },
-      { "id": "dsh", "state": "idle", "label": "等待检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "action", "label": "缺少 Node.js" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "idle", "label": "等待检查" }
     ],
     "nodeTickProof": "none",
     "guide": {
@@ -288,11 +342,12 @@ SOFTWARE.</pre>
         {
           "text": "打开下方链接，下载并双击 node-v24.23.0.pkg，按提示完成安装（会要求输入 Mac 密码）。",
           "command": "open \"https://nodejs.org/dist/v24.23.0/\"",
-          "explain": "在浏览器打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
+          "explain": "打开 Node.js 24.23.0 官方安装包目录，下载并安装 node-v24.23.0.pkg。"
         }
       ],
-      "when": "安装完成后回到晨星工厂，会自动再检查一次并继续引导安装 DSH。"
+      "when": "安装完成后切回晨星工厂，会自动再检查一次并继续引导安装 DSH。"
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -311,9 +366,12 @@ SOFTWARE.</pre>
     "label": "缺少 DSH",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "action", "label": "缺少 DSH" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "action", "label": "缺少 DSH" }
     ],
     "nodeTickProof": "independent-node-version",
     "guide": {
@@ -324,13 +382,14 @@ SOFTWARE.</pre>
       "steps": [
         { "keys": true, "text": "打开聚焦搜索，输入「终端」，按回车打开。" },
         {
-          "text": "粘贴命令并按回车，在当前 Node.js 环境下全局安装锁定版本 DSH 0.3.0-rc.1。",
+          "text": "粘贴命令并按回车，在当前 Node.js 环境下全局安装锁定版本 0.3.0-rc.1。",
           "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1",
           "explain": "在当前 Node.js 全局目录安装锁定版本 DSH 0.3.0-rc.1。"
         }
       ],
-      "when": "安装完成后回到晨星工厂，会自动再检查一次。"
+      "when": "安装完成后切回晨星工厂，会自动再检查一次。"
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -349,9 +408,12 @@ SOFTWARE.</pre>
     "label": "Node.js 版本不适用",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "action", "label": "版本不适用" },
-      { "id": "dsh", "state": "idle", "label": "等待检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "action", "label": "版本不适用" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "idle", "label": "等待检查" }
     ],
     "nodeTickProof": "none",
     "guide": {
@@ -364,6 +426,7 @@ SOFTWARE.</pre>
       ],
       "when": "切换完成后回到这里，点「重新检查」。"
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -382,9 +445,12 @@ SOFTWARE.</pre>
     "label": "DSH 版本不适用",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "action", "label": "版本不适用" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "action", "label": "版本不适用" }
     ],
     "nodeTickProof": "paired-runtime",
     "guide": {
@@ -402,6 +468,7 @@ SOFTWARE.</pre>
       ],
       "when": "调整完成后回到这里，点「重新检查」。"
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -416,25 +483,66 @@ SOFTWARE.</pre>
     "dispatchReady": false
   },
   {
-    "id": "profile",
-    "label": "专用配置待准备",
+    "id": "profile-missing",
+    "label": "缺少专用配置（可创建）",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "action", "label": "需要专用配置" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "action", "label": "缺少专用配置" }
     ],
     "nodeTickProof": "paired-runtime",
     "guide": {
       "row": "dsh",
-      "kind": "profile",
-      "toggle": "需要专用配置",
+      "kind": "profile-missing",
+      "toggle": "缺少专用配置",
       "purpose": "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
       "steps": [
-        { "text": "按 Foreman 的说明准备好专用配置后，回到这里点「重新检查」。" }
+        { "text": "点击下方「创建 Foreman 配置」，在应用专属目录新建随包官方配置；创建完成后会自动重新检查，不会改动你的外部配置。" }
       ],
       "when": null
     },
+    "createProfileAction": "创建 Foreman 配置",
+    "message": null,
+    "primaryAction": "创建 Foreman 配置",
+    "secondaryAction": "重新检查",
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "profile-unsafe",
+    "label": "专用配置冲突（保留现有）",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "action", "label": "专用配置不可用" }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "profile-unsafe",
+      "toggle": "专用配置不可用",
+      "purpose": "Foreman 专用配置目录存在已有内容、链接或不安全条目。",
+      "steps": [
+        { "text": "已保留现有数据，不会自动覆盖或修复。请先移走冲突条目，再回到这里点「重新检查」。" }
+      ],
+      "when": null
+    },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -453,9 +561,12 @@ SOFTWARE.</pre>
     "label": "检查超时",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "uncertain", "label": "检查超时" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "uncertain", "label": "检查超时" }
     ],
     "nodeTickProof": "paired-runtime",
     "guide": {
@@ -468,6 +579,7 @@ SOFTWARE.</pre>
       ],
       "when": null
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -486,9 +598,12 @@ SOFTWARE.</pre>
     "label": "结果待确认",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "uncertain", "label": "待确认" },
-      { "id": "dsh", "state": "idle", "label": "等待检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "uncertain", "label": "待确认" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "idle", "label": "等待检查" }
     ],
     "nodeTickProof": "none",
     "guide": {
@@ -501,6 +616,7 @@ SOFTWARE.</pre>
       ],
       "when": null
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -519,9 +635,12 @@ SOFTWARE.</pre>
     "label": "检查已停止 · Node.js",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "uncertain", "label": "已停止" },
-      { "id": "dsh", "state": "idle", "label": "等待检查" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "uncertain", "label": "已停止" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "idle", "label": "等待检查" }
     ],
     "nodeTickProof": "none",
     "guide": {
@@ -534,6 +653,7 @@ SOFTWARE.</pre>
       ],
       "when": null
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -552,9 +672,12 @@ SOFTWARE.</pre>
     "label": "检查已停止 · DSH",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "uncertain", "label": "已停止" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "uncertain", "label": "已停止" }
     ],
     "nodeTickProof": "paired-runtime",
     "guide": {
@@ -567,6 +690,7 @@ SOFTWARE.</pre>
       ],
       "when": null
     },
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": null,
@@ -585,12 +709,16 @@ SOFTWARE.</pre>
     "label": "环境已通过",
     "stage": 0,
     "title": "准备运行环境",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
     "rows": [
-      { "id": "node", "state": "done", "label": "已通过" },
-      { "id": "dsh", "state": "done", "label": "已通过" }
+      { "id": "node", "name": "Node.js", "purpose": "运行 DSH", "state": "done", "label": "已通过" },
+      { "id": "dsh", "name": "DSH", "purpose": "连接 Foreman", "state": "done", "label": "已通过" }
     ],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "继续确认账号",
     "secondaryAction": null,
@@ -609,10 +737,29 @@ SOFTWARE.</pre>
     "label": "账号授权",
     "stage": 1,
     "title": "确认 DeepSeek 账号",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
     "rows": [],
     "nodeTickProof": "paired-runtime",
-    "guide": null,
-    "message": "请在 Foreman 专用的 DSH 环境中登录 DeepSeek 并确认授权。完成后回到这里，点「检查账号」。",
+    "guide": {
+      "row": null,
+      "kind": "account-auth",
+      "toggle": null,
+      "purpose": "在 Foreman 专用 DSH 环境中打开网页并完成账号授权。",
+      "steps": [
+        { "keys": true, "text": "打开聚焦搜索，输入「终端」，按回车打开。" },
+        {
+          "text": "运行下方命令，在专用工作区与环境中启动 DSH 网页界面。",
+          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web",
+          "explain": "使用专用 HOME、DSH_HOME 与 workspace 打开 DSH（仅限本机地址，不使用个人配置）。"
+        },
+        { "text": "在浏览器中进入 DSH 账号入口，确认登录身份为 Foreman 专用账号并完成授权。" }
+      ],
+      "when": "网页显示已登录后，返回晨星工厂点「检查账号」。"
+    },
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": "检查账号",
     "secondaryAction": null,
     "busy": false,
@@ -630,9 +777,13 @@ SOFTWARE.</pre>
     "label": "正在确认账号",
     "stage": 1,
     "title": "确认 DeepSeek 账号",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
     "rows": [],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": "正在确认本次账号授权…",
     "primaryAction": null,
     "secondaryAction": null,
@@ -651,9 +802,13 @@ SOFTWARE.</pre>
     "label": "账号检查已停止",
     "stage": 1,
     "title": "确认 DeepSeek 账号",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
     "rows": [],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": "账号检查已停止。完成授权后可以重新检查账号。",
     "primaryAction": "重新检查账号",
     "secondaryAction": null,
@@ -672,10 +827,29 @@ SOFTWARE.</pre>
     "label": "授权已过期",
     "stage": 1,
     "title": "确认 DeepSeek 账号",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
     "rows": [],
     "nodeTickProof": "paired-runtime",
-    "guide": null,
-    "message": "上次账号授权已过期。请在 Foreman 专用的 DSH 环境中重新登录并确认授权，再回来点「重新检查账号」。",
+    "guide": {
+      "row": null,
+      "kind": "account-auth",
+      "toggle": null,
+      "purpose": "上次账号授权已过期，请在专用 DSH 环境中重新授权。",
+      "steps": [
+        { "keys": true, "text": "打开聚焦搜索，输入「终端」，按回车打开。" },
+        {
+          "text": "运行下方命令，在专用工作区与环境中重新打开 DSH 网页界面。",
+          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web",
+          "explain": "使用专用 HOME、DSH_HOME 与 workspace 打开 DSH（仅限本机地址，不使用个人配置）。"
+        },
+        { "text": "在浏览器中进入 DSH 账号入口，重新确认 Foreman 专用账号身份并完成授权。" }
+      ],
+      "when": "授权完成后返回晨星工厂，点「重新检查账号」。"
+    },
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": "重新检查账号",
     "secondaryAction": null,
     "busy": false,
@@ -693,9 +867,13 @@ SOFTWARE.</pre>
     "label": "检查通过 · 待完成",
     "stage": 2,
     "title": "Foreman 已就绪",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": false,
     "rows": [],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": "运行环境和 DeepSeek 账号均已通过检查。",
     "primaryAction": "完成设置",
     "secondaryAction": null,
@@ -714,9 +892,13 @@ SOFTWARE.</pre>
     "label": "完成后 · Hub",
     "stage": 2,
     "title": "已完成设置",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": false,
     "rows": [],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": null,
     "primaryAction": "重新检查",
     "secondaryAction": "Hub 设置",
@@ -735,9 +917,13 @@ SOFTWARE.</pre>
     "label": "完成后 · Hub 设置",
     "stage": 2,
     "title": "Hub 设置",
+    "engine": { "id": "dsh", "label": "DSH", "fullName": "DeepSeek Harness" },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": false,
     "rows": [],
     "nodeTickProof": "paired-runtime",
     "guide": null,
+    "createProfileAction": null,
     "message": null,
     "primaryAction": null,
     "secondaryAction": "返回 Hub",
@@ -756,8 +942,10 @@ SOFTWARE.</pre>
 const $=q=>document.querySelector(q);
 const scenes=JSON.parse($('#scenes').textContent);
 const byId=Object.fromEntries(scenes.map(s=>[s.id,s]));
-const NAME={node:'Node.js',dsh:'DSH'}, ROLE={node:'运行 DSH',dsh:'连接 Foreman'};
 const panel=$('#window'), content=$('#content'), list=$('#list'), action=$('#action'), secondary=$('#secondary'), selector=$('#case');
+const engineBar=$('#engine-bar'), engineBtn=$('#engine-btn'), engineMenu=$('#engine-menu');
+const accountEngine=$('#account-engine'), switchEngineBtn=$('#switch-engine'), accountEngineMenu=$('#account-engine-menu');
+const engineNote=$('#engine-note');
 scenes.forEach(s=>selector.add(new Option(s.label,s.id)));
 
 function paint(canvas,stage,lit,pet=false){
@@ -811,11 +999,50 @@ const esc=text=>text.replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;',
 function invalidate(){clearTimeout(timer);timer=null;generation++}
 function later(next,ms){const run=generation;timer=setTimeout(()=>{if(run===generation)show(next)},ms)}
 
+function closeMenus(restoreTarget=null){
+ engineMenu.hidden=true;
+ accountEngineMenu.hidden=true;
+ engineBtn.setAttribute('aria-expanded','false');
+ switchEngineBtn.setAttribute('aria-expanded','false');
+ if(restoreTarget)restoreTarget.focus({preventScroll:true});
+}
+
+function toggleMenu(btn,menu){
+ const willOpen=menu.hidden;
+ closeMenus();
+ if(willOpen){
+  menu.hidden=false;
+  btn.setAttribute('aria-expanded','true');
+  menu.querySelector('[role=option]')?.focus({preventScroll:true});
+ }
+}
+
+engineBtn.onclick=e=>{e.stopPropagation();toggleMenu(engineBtn,engineMenu)};
+switchEngineBtn.onclick=e=>{e.stopPropagation();toggleMenu(switchEngineBtn,accountEngineMenu)};
+for(const menu of [engineMenu,accountEngineMenu]){
+ menu.onclick=e=>{
+  const opt=e.target.closest('[role=option]');
+  if(!opt)return;
+  const trigger=menu===engineMenu?engineBtn:switchEngineBtn;
+  closeMenus(trigger);
+  engineNote.textContent='当前已选 DSH（DeepSeek Harness），保持当前进度不变。';
+  $('#outcome').textContent='预览演示：重复选择当前引擎保持幂等；切换至其他适配器会取消旧检查并重置状态。';
+ };
+}
+document.addEventListener('click',e=>{if(!e.target.closest('.engine-bar,.account-engine'))closeMenus()});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){
+  if(!engineMenu.hidden)closeMenus(engineBtn);
+  else if(!accountEngineMenu.hidden)closeMenus(switchEngineBtn);
+ }
+});
+
 function render(id){
  const s=byId[id];
  const inside=panel.contains(document.activeElement)||document.activeElement===$('#return');
  const wasAction=document.activeElement===action;
  invalidate();
+ closeMenus();
  current=id;
  panel.dataset.scene=id;
  selector.value=id;
@@ -830,31 +1057,60 @@ function render(id){
   el.querySelector('i').textContent=i<s.stage?'✓':i+1;
  });
  $('#close').setAttribute('aria-label',completed?'隐藏晨星工厂':'退出晨星工厂');
+ engineBar.hidden=!s.engineSelectorVisible;
+ engineBtn.textContent=`${s.engine.label} ▾`;
+ accountEngine.hidden=!s.engineSwitchVisible;
+ $('#account-engine-name').textContent=`${s.engine.label} · ${s.engine.fullName}`;
+ engineNote.textContent='';
  list.hidden=s.rows.length===0;
  list.innerHTML=s.rows.map(r=>{
   const hasGuide=s.guide&&s.guide.row===r.id;
-  return `<li data-row="${r.id}" data-status="${r.state}"><div class="row"><span class="mark" aria-hidden="true"></span><strong>${NAME[r.id]} <small>· ${ROLE[r.id]}</small></strong>${hasGuide?'':`<span class="status">${esc(r.label)}</span>`}</div></li>`;
+  return `<li data-row="${esc(r.id)}" data-status="${esc(r.state)}"><div class="row"><span class="mark" aria-hidden="true"></span><strong>${esc(r.name)} <small>· ${esc(r.purpose)}</small></strong>${hasGuide?'':`<span class="status">${esc(r.label)}</span>`}</div></li>`;
  }).join('');
- if(s.guide){
-  const g=s.guide, li=$(`#list [data-row="${g.row}"]`);
-  const stepsHtml=g.steps.map(st=>`<p class="step">${st.keys?'<span>按 <kbd>⌘</kbd> + <kbd>空格</kbd> '+esc(st.text)+'</span>':'<span>'+esc(st.text)+'</span>'}</p>${st.command?`<div class="command"><code>${esc(st.command)}</code><button class="copy" type="button" aria-label="模拟复制命令"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M12 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h1"/></svg><span>模拟复制</span></button></div>${st.explain?`<p class="explain">${esc(st.explain)}</p>`:''}`:''}`).join('');
-  li.querySelector('.row').insertAdjacentHTML('beforeend',`<button class="toggle" type="button" aria-expanded="true" aria-controls="guide" aria-label="${esc(g.toggle)}，收起指引">${esc(g.toggle)}</button>`);
-  li.insertAdjacentHTML('beforeend',`<div id="guide"><p id="purpose">${esc(g.purpose)}</p>${stepsHtml}${g.when?`<p class="step"><span>${esc(g.when)}</span></p>`:''}</div>`);
-  li.classList.add('expanded');
-  const toggleBtn=li.querySelector('.toggle'), guideBox=$('#guide');
-  toggleBtn.onclick=()=>{
-   const nextOpen=guideBox.hidden;
-   guideBox.hidden=!nextOpen;
-   li.classList.toggle('expanded',nextOpen);
-   toggleBtn.setAttribute('aria-expanded',String(nextOpen));
-   toggleBtn.setAttribute('aria-label',`${g.toggle}，${nextOpen?'收起':'展开'}指引`);
+ const accountGuide=$('#account-guide');
+ accountGuide.hidden=true;
+ accountGuide.innerHTML='';
+ function bindCopy(scopeEl,recheck){
+  const copyBtn=scopeEl.querySelector('.copy');
+  if(!copyBtn)return;
+  const fb=scopeEl.querySelector('.copy-feedback');
+  copyBtn.onclick=()=>{
+   if($('#copy-fail').checked){
+    copyBtn.classList.add('failed');
+    copyBtn.querySelector('span').textContent='复制失败';
+    fb.classList.add('error');
+    fb.textContent='未能写入剪贴板，请手动选中上方命令按 ⌘C 复制。';
+    $('#outcome').textContent='预览演示：模拟写入剪贴板失败分支，准确反馈且不读取剪贴板。';
+    return;
+   }
+   copyBtn.classList.remove('failed');
+   copyBtn.querySelector('span').textContent='已复制';
+   fb.classList.remove('error');
+   fb.textContent='已复制上方命令。';
+   $('#outcome').textContent=recheck?'预览演示：未改动真实剪贴板（生产仅点击写入精确命令且不读取）。点「模拟切回应用（复检一次）」查看复检。':'预览演示：未改动真实剪贴板（生产仅点击写入精确命令且不读取）。完成后请手动点击下方按钮检查。';
   };
-  const copyBtn=li.querySelector('.copy');
-  if(copyBtn){
-   copyBtn.onclick=()=>{
-    copyBtn.querySelector('span').textContent='已模拟复制';
-    $('#outcome').textContent=s.recheckOnReturn?'预览演示：未改动剪贴板。点「模拟安装后返回」查看自动复检一次。':'预览演示：未改动剪贴板。完成后请点「重新检查」。';
+ }
+ if(s.guide){
+  const g=s.guide;
+  const stepsHtml=g.steps.map(st=>`<p class="step">${st.keys?'<span>按 <kbd>⌘</kbd> + <kbd>空格</kbd> '+esc(st.text)+'</span>':'<span>'+esc(st.text)+'</span>'}</p>${st.command?`<div class="command"><code>${esc(st.command)}</code><button class="copy" type="button" aria-label="复制精确命令"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M12 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h1"/></svg><span>复制</span></button></div>${st.explain?`<p class="explain">${esc(st.explain)}</p>`:''}<p class="copy-feedback" role="status"></p>`:''}`).join('');
+  if(g.row){
+   const li=$(`#list [data-row="${g.row}"]`);
+   li.querySelector('.row').insertAdjacentHTML('beforeend',`<button class="toggle" type="button" aria-expanded="true" aria-controls="guide" aria-label="${esc(g.toggle)}，收起指引">${esc(g.toggle)}</button>`);
+   li.insertAdjacentHTML('beforeend',`<div id="guide"><p id="purpose">${esc(g.purpose)}</p>${stepsHtml}${g.when?`<p class="step"><span>${esc(g.when)}</span></p>`:''}</div>`);
+   li.classList.add('expanded');
+   const toggleBtn=li.querySelector('.toggle'), guideBox=$('#guide');
+   toggleBtn.onclick=()=>{
+    const nextOpen=guideBox.hidden;
+    guideBox.hidden=!nextOpen;
+    li.classList.toggle('expanded',nextOpen);
+    toggleBtn.setAttribute('aria-expanded',String(nextOpen));
+    toggleBtn.setAttribute('aria-label',`${g.toggle}，${nextOpen?'收起':'展开'}指引`);
    };
+   bindCopy(li,s.recheckOnReturn);
+  }else{
+   accountGuide.innerHTML=`<p class="guide-purpose">${esc(g.purpose)}</p>${stepsHtml}${g.when?`<p class="step"><span>${esc(g.when)}</span></p>`:''}`;
+   accountGuide.hidden=false;
+   bindCopy(accountGuide,false);
   }
  }
  $('#message').hidden=!s.message;
@@ -887,7 +1143,7 @@ function show(id){
   const nodeStops=['missing-node','missing-both','unsupported-node','unverified'].includes(targetOutcome);
   later(nodeStops?targetOutcome:'check-dsh',900);
  }else if(id==='check-dsh'){
-  const dshOutcome=['missing-dsh','unsupported-dsh','profile','timeout'].includes(targetOutcome)?targetOutcome:'env-passed';
+  const dshOutcome=['missing-dsh','unsupported-dsh','profile-missing','profile-unsafe','timeout'].includes(targetOutcome)?targetOutcome:'env-passed';
   later(dshOutcome,1100);
  }else if(id==='checking-account'){
   later(targetOutcome==='expired'?'expired':'ready',1000);
@@ -903,13 +1159,20 @@ action.onclick=()=>{
  if(current==='check-node')return render('stopped-node');
  if(current==='check-dsh')return render('stopped-dsh');
  if(current==='checking-account')return render('account-stopped');
+ if(current==='profile-missing'){
+  $('#outcome').textContent='预览演示：仅在用户点击后创建缺失的专用官方配置，并立即重新检查验证。';
+  return startCheck('env-passed');
+ }
  if(current==='env-passed')return render('login');
  if(['login','expired','account-stopped'].includes(current)){targetOutcome='ready';return show('checking-account')}
  if(current==='ready')return render('hub');
  if(current==='hub')return startCheck('env-passed');
- startCheck(['timeout','unverified','stopped-node','stopped-dsh','profile'].includes(current)?'env-passed':current);
+ startCheck(['timeout','unverified','stopped-node','stopped-dsh','profile-unsafe'].includes(current)?'env-passed':current);
 };
-secondary.onclick=()=>render(current==='hub'?'settings':'hub');
+secondary.onclick=()=>{
+ if(current==='profile-missing')return startCheck('profile-missing');
+ render(current==='hub'?'settings':'hub');
+};
 $('#update').onclick=()=>{
  $('#update').disabled=true;
  $('#update').textContent='已是最新版本';
@@ -917,7 +1180,7 @@ $('#update').onclick=()=>{
 };
 $('#return').onclick=()=>{
  if(!byId[current].recheckOnReturn)return;
- $('#outcome').textContent='预览演示：离开前已显示安装指引且返回同一状态，自动复检一次。';
+ $('#outcome').textContent='预览演示：应用生命周期返回同一安装指引状态，自动复检一次。';
  const next=afterReturn;
  afterReturn='env-passed';
  startCheck(next);

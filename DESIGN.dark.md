@@ -156,11 +156,15 @@ and secondary actions revealed with their context. Soft interaction states are i
 theme: border, focus ring, selected surface and disabled text stay readable and never carry meaning by
 color alone.
 
-Guided setup boundaries match `DESIGN.md`: automatic ordered checks (`Node.js · 运行 DSH`,
-`DSH · 连接 Foreman`) with immediate ticks for proven requirements, inline actionable recovery beside
-the affected row (distinct for missing tools vs. version/profile/timeout/uncertain states), no developer
-diagnostics or retired console footer/drawer, post-setup Hub Settings only, and stage-aware close
-behavior (exit with the Pet before completion; hide the Hub after completion).
+Guided setup boundaries match `DESIGN.md`: inline `工厂引擎` selection (default `DSH ▾`, only real
+shipped options, `更换引擎` plus active engine label on the account step), automatic adapter-owned
+ordered checks with immediate ticks for proven requirements, inline actionable recovery beside the
+affected row (distinct for missing tools, incompatible versions with impact notes, absent-only
+explicit `创建 Foreman 配置` vs. preserved existing/unsafe entries, timeout/uncertain recovery, and
+separate user-initiated account verification with dedicated `HOME` + `DSH_HOME` + `workspace` `dsh web` guidance rather than bare `dsh web` or personal paths), click-only exact command copy with accurate feedback
+and zero clipboard reads, application-lifecycle single return recheck on visible install guidance, no
+developer diagnostics or retired console footer/drawer, post-setup Hub Settings only, and stage-aware
+close behavior (exit with the Pet before completion; hide the Hub after completion).
 
 ## Voice & Content
 
