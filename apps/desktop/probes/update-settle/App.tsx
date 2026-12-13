@@ -91,6 +91,7 @@ async function settleNow() {
 }
 
 const noop = () => {};
+const settingsOpen = signal(false);
 
 mount(() => (
   <Window id="console" defaultSize={{ width: 720, height: 860 }} activate={false}>
@@ -109,6 +110,8 @@ mount(() => (
         onToggleLogin={noop}
         onHide={noop}
         onQuit={noop}
+        settingsOpen={settingsOpen}
+        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       />
       <Text testID="settle-marker">{settleMarker() ? "settle-complete" : "settle-running"}</Text>
       <Text testID="settle-now" onPress={() => void settleNow()}>

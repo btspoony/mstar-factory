@@ -7,8 +7,10 @@ const HOTKEY = "mod+alt+p";
 
 let petWindow: WindowRef | null = null;
 const petShortcut = createShortcutRegistration();
-const presses = signal(0);
+const opens = signal(0);
 
+// Harness-only diagnostics: the worker is the component under test, and the
+// production window sizes itself to the worker (App.tsx) instead of this probe.
 mount(() => {
   effect(() => {
     petShortcut.register(HOTKEY, () => {
@@ -23,25 +25,19 @@ mount(() => {
     <Window
       id="pet"
       kind="overlay"
-      defaultSize={{ width: 300, height: 160 }}
+      defaultSize={{ width: 200, height: 180 }}
       pointerEvents="box-none"
       ref={(node) => {
         petWindow = node;
       }}
     >
-      <View class="flex-1 gap-2 p-2">
-        <PetDock shortcut={petShortcut.state} />
-        <View
-          testID="probe-action"
-          role="button"
-          accessibilityLabel="Probe action"
-          onPress={() => presses.set(presses() + 1)}
-          class="self-start rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1"
-        >
-          <Text class="text-(length:--text-label) text-ink">{`Presses: ${presses()}`}</Text>
-        </View>
+      <View class="flex-col items-start gap-2 p-2">
+        <PetDock onOpenConsole={() => opens.set(opens() + 1)} />
         <Text testID="probe-focus" class="text-(length:--text-label) text-ink-faint">
           {`focused=${focusedWindow()?.id ?? "none"}`}
+        </Text>
+        <Text testID="probe-opens" class="text-(length:--text-label) text-ink-faint">
+          {`Opens: ${opens()}`}
         </Text>
       </View>
     </Window>

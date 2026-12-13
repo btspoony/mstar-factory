@@ -35,6 +35,7 @@ const state = signal<UpdaterState>({
 });
 
 const noop = () => {};
+const settingsOpen = signal(false);
 
 mount(() => (
   <Window id="console" defaultSize={{ width: 720, height: 860 }} activate={false}>
@@ -52,6 +53,8 @@ mount(() => (
       onToggleLogin={noop}
       onHide={noop}
       onQuit={noop}
+      settingsOpen={settingsOpen}
+      onToggleSettings={() => settingsOpen.set(!settingsOpen())}
     />
   </Window>
 ));

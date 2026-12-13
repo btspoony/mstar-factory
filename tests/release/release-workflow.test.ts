@@ -473,6 +473,16 @@ it("keeps signing secrets out of the job environment and fails closed without on
   }
 });
 
+it("fetches the LFS icon and proves the branded Dock icon on the release path", () => {
+  const text = readFileSync(WORKFLOW, "utf8");
+  // actions/checkout leaves LFS pointers by default, and this icon feeds `nsh package`.
+  expect(text).toContain("lfs: true");
+  const run = runOf("Package, sign, notarize, staple and assess the app");
+  expect(run).toContain("file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'");
+  expect(run).toContain('plutil -extract CFBundleIconFile raw "$APP/Contents/Info.plist"');
+  expect(run).toContain('test -f "$APP/Contents/Resources/AppIcon.icns"');
+});
+
 it("keeps the signing stages in order and pins Node and NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');

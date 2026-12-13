@@ -46,6 +46,10 @@ jobs:
           nsh test src/host-proof-adapter.test.ts
           nsh test src/host-proof.probe.test.ts
           nsh test src/onboarding-flow.test.ts
+          nsh test src/appearance.test.ts
+          nsh test src/components/PetDock.test.tsx
+          nsh test src/foreman-presentation.test.ts
+          nsh test probes/factory-soft/App.test.tsx
       - run: pnpm typecheck
       # The desktop package is skipped here: its headless files ran above, and `nsh test` also
       # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
@@ -97,11 +101,18 @@ jobs:
           set -euo pipefail
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
           PLIST="$APP/Contents/Info.plist"
-          test "$(plutil -extract LSUIElement raw "$PLIST")" = "true"
+          # A regular Dock app: the icon and reopen are the user's entry points.
+          test "$(plutil -extract LSUIElement raw "$PLIST" 2>/dev/null || echo false)" = "false"
           test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
           test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "dev.42ch.mstar-factory"
+          # The icon must arrive as real bytes, not an LFS pointer, before it reaches the bundle.
+          file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'
+          test "$(plutil -extract CFBundleIconFile raw "$PLIST")" = "AppIcon"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
           # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
           test "$(find "$APP" -type f -exec file {} \; | grep -c 'Mach-O')" -eq 1
+          # The DesignMe MIT notice ships in the app's own bundle, not only in the repository.
+          test -n "$(grep -a -o 'Copyright (c) 2026 DesignMe' "$APP/Contents/Resources/nsh/bundle.nshc" | head -1)"
           python3 - "$APP/Contents/Resources/nsh/capabilities.json" <<'PY'
           import json, sys
           caps = json.load(open(sys.argv[1]))

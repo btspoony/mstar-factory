@@ -1,4 +1,4 @@
-import { mount } from "nsh";
+import { mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
 import { createUpdater, type NativeUpdaterModule, type NshUpdaterApi } from "../../src/updater";
@@ -41,6 +41,7 @@ const control = createUpdater({ updater, native });
 void control.onAppMount();
 
 const noop = () => {};
+const settingsOpen = signal(false);
 
 mount(() => (
   <Window id="console" defaultSize={{ width: 720, height: 560 }} activate={false}>
@@ -58,6 +59,8 @@ mount(() => (
       onToggleLogin={noop}
       onHide={noop}
       onQuit={noop}
+      settingsOpen={settingsOpen}
+      onToggleSettings={() => settingsOpen.set(!settingsOpen())}
     />
   </Window>
 ));

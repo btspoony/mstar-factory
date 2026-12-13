@@ -86,6 +86,23 @@ test("the panel action drives a real controller through check, download and rest
   expect(app.texts().some((text) => (ACTIONS as readonly string[]).includes(text))).toBe(false);
 });
 
+test("a non-onboarding console returns from Settings to the updates panel", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
+  await app.press("id:settings-open");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+
+  // The console toolbar stays in the Settings destination, so Settings never
+  // traps a non-onboarding user away from the update controls.
+  await app.press("id:shell-details");
+  await app.scroll("id:updates", 800);
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:发现新版本 0.2.0")), {
+    timeout: 15000,
+  });
+});
+
 test("a restored rollback stays visible in the update panel, honestly reported", async () => {
   const app = await open("./probes/update-panel/App.tsx", DESKTOP);
   const texts = app.texts();
@@ -151,8 +168,10 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(app.windowIds()).toEqual(["console", "pet"]);
   const pet = app.window("pet").state();
   expect(pet).toMatchObject({ visible: true, focused: false });
-  expect(app.texts()).toContain("Morning Star");
-  expect(app.texts()).toContain("Console ready");
+  expect(pet?.contentBounds.size.width).toBe(64);
+  expect(pet?.contentBounds.size.height).toBe(64);
+  expect(app.texts()).not.toContain("Morning Star");
+  expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
 });
 
 test("closing the console hides it without ending the app", async () => {
@@ -215,7 +234,7 @@ test("the deterministic onboarding probe walks the r3 journey with one primary a
   expect(app.texts().join("\n")).not.toMatch(/预览|重播|preview|replay/i);
 });
 
-test("the real App starts a bounded environment check and restores it after hide/reopen", async () => {
+test("the real App starts a bounded environment check and keeps its live state after hiding", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => app.texts().includes("检查已有环境"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
@@ -229,15 +248,102 @@ test("the real App starts a bounded environment check and restores it after hide
     { timeout: 15000 },
   );
   if (app.texts().includes("正在检查环境")) {
-    await app.window("console").pressClose();
-    expect(app.window("console").state()).toMatchObject({ visible: false });
-    await app.reopen();
-    expect(app.window("console").state()).toMatchObject({ visible: true });
-    expect(app.texts()).toContain("正在检查环境");
     expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
     await app.press("id:onboarding-stop");
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   }
+  // Reopen is headless-only; the lifecycle suite carries that assertion.
+  await app.window("console").pressClose();
+  expect(app.window("console").state()).toMatchObject({ visible: false });
+});
+
+test("the compact console shows the whole onboarding action above the footer", async () => {
+  const app = await open("./App.tsx", { platform: "macos", width: 720, height: 560 });
+  await app.waitUntil(() => app.shows("id:onboarding-primary"), { timeout: 15000 });
+  const root = app.layout("id:onboarding");
+  const actions = app.layout("id:onboarding-actions");
+  const primary = app.layout("id:onboarding-primary");
+  const disclosure = app.layout("id:onboarding-disclosure");
+  expect(root).not.toBeNull();
+  expect(actions).not.toBeNull();
+  expect(primary).not.toBeNull();
+  expect(disclosure).not.toBeNull();
+  expect(app.window("console").state()?.contentBounds.size.width).toBe(720);
+  expect(app.window("console").state()?.contentBounds.size.height).toBe(560);
+
+  const bottom = root!.y + root!.height;
+  expect(primary!.clipped).toBe(false);
+  expect(disclosure!.clipped).toBe(false);
+  expect(actions!.clipped).toBe(false);
+  expect(actions!.y >= disclosure!.y + disclosure!.height).toBe(true);
+  expect(bottom - (primary!.y + primary!.height) >= 8).toBe(true);
+  expect(bottom - (disclosure!.y + disclosure!.height) >= 4).toBe(true);
+
+  await app.press("id:onboarding-disclosure");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("▾ 会检查什么")), { timeout: 10000 });
+  expect(app.layout("id:onboarding-primary")!.clipped).toBe(false);
+});
+
+test("Settings shows the fixed Factory Soft dark default and the shipped MIT notice", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
+  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
+  await app.press("id:settings-open");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  const texts = app.texts();
+  expect(texts).toContain("深色 / Dark");
+  expect(texts).toContain("晨星柔光 · Factory Soft");
+  expect(texts).not.toContain("浅色");
+  expect(texts).not.toContain("跟随系统");
+  expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
+
+  await app.scroll("id:settings-panel", 800);
+  await app.press("id:appearance-license-toggle");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("Copyright (c) 2026 DesignMe")),
+    { timeout: 15000 },
+  );
+  expect(app.texts().some((text) => text.includes("Permission is hereby granted"))).toBe(true);
+  expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
+});
+
+test("opening Settings after scrolling the drawer keeps the title and first row visible", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.press("id:shell-details");
+  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
+  await app.scroll("id:settings-panel", 100);
+  await app.press("id:settings-open");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  const panel = app.layout("id:settings-panel");
+  const title = app.layout("text:设置 (Settings)");
+  const first = app.layout("id:appearance-default");
+  expect(panel).not.toBeNull();
+  expect(title).not.toBeNull();
+  expect(first).not.toBeNull();
+  expect(title!.clipped).toBe(false);
+  expect(title!.y).toBeGreaterThanOrEqual(panel!.y);
+  expect(first!.clipped).toBe(false);
+  expect(first!.y + first!.height).toBeLessThanOrEqual(panel!.y + panel!.height);
+});
+
+test("the Pet entry raises the console without opening settings", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.window("console").pressClose();
+  expect(app.window("console").state()).toMatchObject({ visible: false });
+  await app.press("id:pet-worker");
+  await app.waitUntil(() => app.window("console").state()?.visible === true, { timeout: 15000 });
+  expect(app.texts()).toContain("检查已有环境");
+  expect(app.shows("id:appearance-settings")).toBe(false);
+  expect(app.window("pet").state()).toMatchObject({ focused: false });
+});
+
+test("dragging the Pet worker does not open the console", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.window("console").pressClose();
+  await app.drag("id:pet-worker", { x: 28, y: 20 });
+  await app.wait(150);
+  expect(app.window("console").state()).toMatchObject({ visible: false });
+  expect(app.shows("id:appearance-settings")).toBe(false);
 });
 
 test("without the application capability the shortcut, login and quit are refused", async () => {

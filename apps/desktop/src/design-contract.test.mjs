@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,12 @@ const sources = () => [
   { path: "App.tsx", text: read("App.tsx") },
   { path: "src/components/ReadinessHull.tsx", text: read("src/components/ReadinessHull.tsx") },
   { path: "src/components/PetDock.tsx", text: read("src/components/PetDock.tsx") },
+  { path: "src/components/AppearanceSettings.tsx", text: read("src/components/AppearanceSettings.tsx") },
+  { path: "src/components/SoftStatusPill.tsx", text: read("src/components/SoftStatusPill.tsx") },
+  { path: "src/components/SoftAttentionQueue.tsx", text: read("src/components/SoftAttentionQueue.tsx") },
+  { path: "src/components/SoftDecisionPrompt.tsx", text: read("src/components/SoftDecisionPrompt.tsx") },
+  { path: "src/components/SoftActivity.tsx", text: read("src/components/SoftActivity.tsx") },
+  { path: "src/components/SoftComposer.tsx", text: read("src/components/SoftComposer.tsx") },
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));
@@ -30,9 +36,17 @@ const reportWith = ({ config = manifest(), theme = loadTheme(config.theme), desi
   });
 
 function checkManifest(config) {
-  assert.equal(config.appearance, "system", "nsh.json appearance must follow the system");
+  assert.equal(config.appearance, "dark", "nsh.json appearance must start dark");
   return reportWith({ config });
 }
+
+test("the packaged manifest keeps the fixed dark appearance, the regular Dock and a branded icon", () => {
+  const config = manifest();
+  assert.equal(config.appearance, "dark");
+  assert.equal(config.macos.activationPolicy, "regular");
+  assert.equal(config.icon, "assets/app-icon.png");
+  assert.ok(existsSync(join(app, config.icon)), `${config.icon} ships with the app`);
+});
 
 test("the runtime theme, the hull's token usage and both DESIGN files agree", () => {
   const report = checkManifest(manifest());
@@ -44,9 +58,9 @@ test("the runtime theme, the hull's token usage and both DESIGN files agree", ()
   assert.ok(report.references >= report.colors + report.tokens);
 });
 
-test("fixed appearance and a different configured theme are checked", () => {
+test("the system-only appearance and a different configured theme are checked", () => {
   const config = manifest();
-  assert.throws(() => checkManifest({ ...config, appearance: "dark" }), /appearance/);
+  assert.throws(() => checkManifest({ ...config, appearance: "system" }), /appearance/);
   const directory = mkdtempSync(join(tmpdir(), "nsh-theme-"));
   try {
     const alternate = join(directory, "theme.json");

@@ -33,7 +33,10 @@ export const COLOR_TOKENS = [
   ["gray-900", "ink-dim"],
   ["gray-1000", "ink"],
   ["blue-700", "accent"],
+  ["primary-ink", "primary-ink"],
+  ["focus", "focus"],
   ["amber-700", "warn"],
+  ["positive", "positive"],
   ["red-700", "danger"],
 ] as const;
 
