@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
-import { createExternalNodeController } from "./node-check-controller";
+import { DESKTOP_NODE_RANGE } from "./node-check";
+import { createExternalNodeController, nodeTickEvidence } from "./node-check-controller";
 import type { HostProofTransport } from "./host-proof";
 
 const RUNTIME_ID = "0123456789abcdef0123456789abcdef";
@@ -27,6 +28,15 @@ function verifiedAnswer(version: string) {
     code: null,
     summary: `node ${version}`,
     payload: { nodeVersion: version, runtimeId: RUNTIME_ID },
+  };
+}
+
+function missingAnswer(payload: Record<string, unknown>) {
+  return {
+    outcome: "missing",
+    code: "MISSING_TOOL",
+    summary: "a completed search did not find every external executable",
+    payload,
   };
 }
 
@@ -67,7 +77,66 @@ test("checks once at a time and publishes the current pass", async () => {
     runtimeId: RUNTIME_ID,
     observedVersion: "24.23.0",
   });
+  expect(nodeTickEvidence(done)).toBe(true);
   expect(controller.state()).toBe(done);
+});
+
+test("ticks a standalone Node only for a compatible version the search validated", async () => {
+  const cases: {
+    payload: Record<string, unknown>;
+    nodeFound: boolean | undefined;
+    observed: string | null;
+    tick: boolean;
+  }[] = [
+    { payload: { nodeFound: true, dshFound: false, nodeVersion: "v24.23.0" }, nodeFound: true, observed: "24.23.0", tick: true },
+    { payload: { nodeFound: true, dshFound: false, nodeVersion: "22.14.0" }, nodeFound: true, observed: "22.14.0", tick: false },
+    { payload: { nodeFound: false, dshFound: false }, nodeFound: false, observed: null, tick: false },
+    { payload: { nodeFound: true, dshFound: false, nodeVersion: "not-a-version" }, nodeFound: true, observed: null, tick: false },
+    { payload: { tools: null }, nodeFound: undefined, observed: null, tick: false },
+  ];
+  for (const candidate of cases) {
+    const controller = createExternalNodeController({
+      transport: () => Promise.resolve(missingAnswer(candidate.payload)),
+      schedule: manualSchedule().schedule,
+      newCycleId: () => "cycle-1",
+    });
+
+    const snapshot = await controller.check();
+
+    expect(snapshot.status).toBe("missing");
+    expect(snapshot.observedVersion).toBe(candidate.observed);
+    expect(snapshot.verifiedNode).toBeUndefined();
+    expect(snapshot.nodeFound).toBe(candidate.nodeFound);
+    expect(nodeTickEvidence(snapshot)).toBe(candidate.tick);
+  }
+});
+
+test("a missing DSH beside a lone node guides the version the person can act on", async () => {
+  const cases = [
+    { version: "v24.23.0", kind: "missing", heading: "安装 DSH", command: true },
+    { version: "v22.14.0", kind: "incompatible", heading: "更换兼容的 Node.js", command: false },
+  ] as const;
+  for (const candidate of cases) {
+    const controller = createExternalNodeController({
+      transport: () =>
+        Promise.resolve(missingAnswer({ nodeFound: true, dshFound: false, nodeVersion: candidate.version })),
+      schedule: manualSchedule().schedule,
+      newCycleId: () => "cycle-1",
+    });
+
+    const snapshot = await controller.check();
+
+    expect(snapshot.observedVersion).toBe(candidate.version.slice(1));
+    expect(snapshot.guidance?.kind).toBe(candidate.kind);
+    expect(snapshot.guidance?.heading).toBe(candidate.heading);
+    const serialized = JSON.stringify(snapshot.guidance);
+    expect(serialized.includes("npm install")).toBe(candidate.command);
+    if (!candidate.command) {
+      // The too-old lone node must not be sent to install DSH before its Node works.
+      expect(serialized).toContain(DESKTOP_NODE_RANGE);
+      expect(serialized).not.toContain("nodejs.org");
+    }
+  }
 });
 
 test("turns a deadline into an unverified recheck state", async () => {
@@ -87,6 +156,7 @@ test("turns a deadline into an unverified recheck state", async () => {
   expect(snapshot.code).toBe("TIMEOUT");
   expect(snapshot.observedVersion).toBeNull();
   expect(snapshot.verifiedNode).toBeUndefined();
+  expect(nodeTickEvidence(snapshot)).toBe(false);
   expect(snapshot.guidance?.kind).toBe("unverified");
   expect(snapshot.previouslyVerified).toBe(false);
   expect(clock.cancelled()).toBe(true);
@@ -114,6 +184,7 @@ test("stops without claiming the external work ended", async () => {
   expect(stopped.code).toBe("STOPPED_BY_USER");
   expect(stopped.guidance).toBeNull();
   expect(stopped.verifiedNode).toBeUndefined();
+  expect(nodeTickEvidence(stopped)).toBe(false);
   expect(signal?.aborted).toBe(true);
   expect(/reclaim|kill|terminat|exited/i.test(JSON.stringify(stopped))).toBe(false);
   expect((await pending).status).toBe("stopped");

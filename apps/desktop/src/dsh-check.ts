@@ -5,6 +5,14 @@
  * cycle-bound `HostProof` answer counts; a version string, lock file or directory
  * never does, and an unreadable answer is `unverified` rather than absent.
  */
+import {
+  dshInstallCommand,
+  dshInstallSteps,
+  RECOVERY_STEPS,
+  RETURN_STEP,
+  TERMINAL_STEP,
+  type ExternalGuidanceStep,
+} from "./external-guidance";
 import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from "./host-proof";
 
 /** The opaque identities one native `dsh` answer carries: the runtime an earlier node
@@ -35,6 +43,10 @@ export type DshCheckCode = HostProofReasonCode | "NODE_PREREQUISITE_MISSING";
 
 export type DshCheckStatus = "verified" | "missing" | "incompatible" | "unverified" | "stopped";
 
+/** Which dedicated-target gap the answer named, when the composition itself is the blocker.
+ * A version mismatch is not a profile gap: replacing DSH is then the only supported remedy. */
+export type DshProfileGap = "missing" | "unsafe" | "composition";
+
 /** What a current pass binds for the account stage: opaque identities, never paths, and
  * never null — a receipt that cannot name them is unverified. */
 export interface VerifiedDshTarget {
@@ -50,14 +62,9 @@ export interface DshCheckResult {
   readonly code: DshCheckCode | null;
   readonly summary: string;
   readonly observedVersion: string | null;
+  /** The dedicated-target gap this answer proved; null for every other outcome. */
+  readonly profile: DshProfileGap | null;
   readonly verifiedTarget?: VerifiedDshTarget;
-}
-
-/** One manual step: text the user acts on, with an optional line they may copy. */
-export interface DshGuidanceStep {
-  readonly title: string;
-  readonly detail: string;
-  readonly command?: string;
 }
 
 /** Read-only manual guidance: data the console renders, never an opener, callback or
@@ -66,94 +73,128 @@ export interface DshGuidanceStep {
 export interface DshGuidance {
   readonly kind: "missing" | "incompatible" | "unverified";
   readonly heading: string;
-  readonly steps: readonly DshGuidanceStep[];
+  readonly steps: readonly ExternalGuidanceStep[];
   readonly references: { readonly node: string; readonly dsh: string };
-  readonly note: string;
 }
 
-const NOTE = "应用不会安装、升级、切换或清理你的 Node 和 DSH,不读取 profile 内的凭据,也不会执行这里显示的命令。";
-
-const RECHECK: DshGuidanceStep = {
-  title: "回到应用重新检查",
-  detail: "在外部完成准备后回到应用重新检查;旧结果不算数,本次状态只来自应用自己发起的探测。",
-};
-
-const GUIDANCE: Record<
-  DshGuidance["kind"],
-  { readonly heading: string; readonly steps: readonly DshGuidanceStep[] }
-> = {
-  missing: {
-    heading: "没有找到可用的 DSH",
+/** A version replacement names the pin; a profile or composition gap has no supported install
+ * route in this build, so it keeps its own heading and claims no command. */
+function guidanceFor(
+  kind: DshGuidance["kind"],
+  reference: DshGuidance["references"],
+  code: DshCheckCode | null,
+): { readonly heading: string; readonly steps: readonly ExternalGuidanceStep[] } {
+  if (kind === "missing") {
+    return { heading: "安装 DSH", steps: dshInstallSteps(reference) };
+  }
+  if (kind === "unverified") {
+    return { heading: "重新确认 DSH", steps: RECOVERY_STEPS };
+  }
+  if (code === "VERSION_MISMATCH") {
+    return {
+      heading: "更换 DSH 版本",
+      steps: [
+        TERMINAL_STEP,
+        {
+          title: "替换为锁定版本",
+          detail: `用 DSH ${reference.dsh} 替换当前安装；这会覆盖当前 Node 全局目录里的 dsh 命令。`,
+          command: dshInstallCommand(reference),
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  if (code === "PROFILE_UNSAFE") {
+    return {
+      heading: "修复专用配置目录",
+      steps: [
+        {
+          title: "检查专用配置目录",
+          detail: "专用配置目录可能被其他用户或链接占用，应用无法安全使用它；请先修复目录归属，再回到应用重新检查。",
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  if (code === "COMPOSITION_MISMATCH") {
+    return {
+      heading: "检查现有专用配置",
+      steps: [
+        {
+          title: "确认现有配置",
+          detail: "现有 Foreman 专用配置不符合要求；请在外部准备符合要求的专用配置，应用只读取检查结果。",
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  if (code === "PROFILE_MISSING") {
+    // The target itself is missing: the journey may offer its deliberate one-click creation.
+    return {
+      heading: "创建 Foreman 专用配置",
+      steps: [
+        {
+          title: "确认已有组件",
+          detail: "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
+        },
+        {
+          title: "创建专用配置",
+          detail: "点击下方「创建 Foreman 配置」；应用只创建缺少的专用配置，已有文件保持不变。",
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  // Any other configured-but-unusable profile is not offered for automatic creation.
+  return {
+    heading: "检查现有专用配置",
     steps: [
       {
-        title: "确认默认 shell 能找到 DSH",
-        detail: "在终端里手动运行下面的命令,能看到路径即可。",
-        command: "command -v node; command -v dsh",
+        title: "确认现有配置",
+        detail: "现有 Foreman 专用配置不符合要求；请在外部准备符合要求的专用配置，应用只读取检查结果。",
       },
-      {
-        title: "准备锁定的 DSH",
-        detail: "应用不安装 DSH:请在你自己受支持的 Node 环境里准备锁定版本。",
-        command: "dsh --version",
-      },
-      RECHECK,
+      RETURN_STEP,
     ],
-  },
-  incompatible: {
-    heading: "当前 DSH 版本或 profile 组合不符合要求",
-    steps: [
-      {
-        title: "核对 DSH 版本",
-        detail: "需要升级或降级时由你自己在外部完成;应用不会替换你的工具。",
-        command: "dsh --version",
-      },
-      {
-        title: "核对专用 DSH_HOME",
-        detail: "必须是专用于 Foreman 的目录:不能是 ~/.dsh,也不能与你的个人工作目录共用。",
-        command: 'echo "$DSH_HOME"',
-      },
-      {
-        title: "核对 profile 组合",
-        detail:
-          "该 profile 的 cordis.patch.yml 只保留 credentials、authorization、deepseek-account、factory-brain-check 四行,且没有任何启用的 tool-* 或 tool-subagent* 行。",
-      },
-      RECHECK,
-    ],
-  },
-  unverified: {
-    heading: "无法确认当前 DSH",
-    steps: [
-      {
-        title: "在一个新的默认 shell 里确认",
-        detail: "本次没有得到可用的 DSH 应答——既不表示未安装,也不表示可用。",
-        command: "command -v node; command -v dsh",
-      },
-      {
-        title: "核对版本与专用 profile",
-        detail: "反复失败时按“不兼容”的步骤核对 DSH 版本、专用 DSH_HOME 与 profile 组合。",
-        command: "dsh --version",
-      },
-      RECHECK,
-    ],
-  },
-};
+  };
+}
 
 /** The manual steps for one DSH state; `reference` is `releaseLock()`. */
 export function buildDshGuidance(
   kind: DshGuidance["kind"],
   reference: DshGuidance["references"],
+  code: DshCheckCode | null = null,
 ): DshGuidance {
-  const { heading, steps } = GUIDANCE[kind];
+  const { heading, steps } = guidanceFor(kind, reference, code);
   return {
     kind,
     heading,
     steps,
     references: { node: reference.node, dsh: reference.dsh },
-    note: NOTE,
   };
 }
 
 function unverified(summary: string): DshCheckResult {
-  return { status: "unverified", code: "MALFORMED_RESPONSE", summary: redactHostText(summary), observedVersion: null };
+  return {
+    status: "unverified",
+    code: "MALFORMED_RESPONSE",
+    summary: redactHostText(summary),
+    observedVersion: null,
+    profile: null,
+  };
+}
+
+/** The profile gap a code names; a version code never is one, so it cannot offer a target repair. */
+function profileGapOf(code: DshCheckCode | null): DshProfileGap | null {
+  switch (code) {
+    case "PROFILE_MISSING":
+      return "missing";
+    case "PROFILE_UNSAFE":
+      return "unsafe";
+    case "COMPOSITION_MISMATCH":
+      return "composition";
+    default:
+      return null;
+  }
 }
 
 function text(value: unknown): string | null {
@@ -173,19 +214,20 @@ export function evaluateExternalDshProof(
 ): DshCheckResult {
   const summary = redactHostText(envelope.summary);
   if (envelope.cycleId !== expected.cycleId) {
-    return { status: "unverified", code: "STALE_ATTEMPT", summary, observedVersion: null };
+    return { status: "unverified", code: "STALE_ATTEMPT", summary, observedVersion: null, profile: null };
   }
   if (envelope.outcome === "missing") {
-    return { status: "missing", code: envelope.code ?? "MISSING_TOOL", summary, observedVersion: null };
+    return { status: "missing", code: envelope.code ?? "MISSING_TOOL", summary, observedVersion: null, profile: null };
   }
   if (envelope.outcome === "incompatible") {
-    return { status: "incompatible", code: envelope.code ?? "COMPOSITION_MISMATCH", summary, observedVersion: null };
+    const code = envelope.code ?? "COMPOSITION_MISMATCH";
+    return { status: "incompatible", code, summary, observedVersion: null, profile: profileGapOf(code) };
   }
   if (envelope.outcome === "stopped") {
-    return { status: "stopped", code: envelope.code ?? "STOPPED_BY_USER", summary, observedVersion: null };
+    return { status: "stopped", code: envelope.code ?? "STOPPED_BY_USER", summary, observedVersion: null, profile: null };
   }
   if (envelope.outcome !== "verified") {
-    return { status: "unverified", code: envelope.code ?? "MALFORMED_RESPONSE", summary, observedVersion: null };
+    return { status: "unverified", code: envelope.code ?? "MALFORMED_RESPONSE", summary, observedVersion: null, profile: null };
   }
 
   const payload = envelope.payload;
@@ -209,7 +251,7 @@ export function evaluateExternalDshProof(
     return unverified("the dsh answer names a profile other than the locked query-only profile");
   }
   if (version !== expected.dshVersion) {
-    return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version };
+    return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version, profile: null };
   }
   if (dshHome === workspaceDir) {
     return unverified("the dsh answer names one target identity as both the dedicated home and workspace");
@@ -220,6 +262,7 @@ export function evaluateExternalDshProof(
     code: null,
     summary,
     observedVersion: version,
+    profile: null,
     verifiedTarget: { runtimeId: expected.runtimeId, version, profileId, dshHome, workspaceDir },
   };
 }

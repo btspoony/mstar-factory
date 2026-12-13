@@ -117,6 +117,14 @@ function availabilityOf(value: unknown): ToolAvailability {
   };
 }
 
+/** The lone discovered node's own version from a missing answer: no found node, no version. */
+function missingVersionOf(value: unknown, availability: ToolAvailability): string | null {
+  if (availability.nodeFound !== true) return null;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const version = (value as Record<string, unknown>)["nodeVersion"];
+  return typeof version === "string" ? normalizeNodeVersion(version) : null;
+}
+
 function verdict(
   status: ExternalNodeStatus,
   code: HostProofReasonCode | null,
@@ -165,7 +173,16 @@ export function evaluateExternalNodeProof(
           : availability.dshFound === false
             ? "no external dsh was found on the host path"
             : "the host path reported no usable external runtime";
-    return verdict("missing", "MISSING_TOOL", null, null, summary, availability);
+    // A missing pair can still prove the node it found: the version is standalone evidence, never
+    // a runtime identity, and compatibility stays the snapshot consumer's tick decision.
+    return verdict(
+      "missing",
+      "MISSING_TOOL",
+      missingVersionOf(envelope.payload, availability),
+      null,
+      summary,
+      availability,
+    );
   }
   if (envelope.outcome === "incompatible") {
     const observed = payload === null ? null : normalizeNodeVersion(payload.nodeVersion);

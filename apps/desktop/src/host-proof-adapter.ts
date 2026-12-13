@@ -139,6 +139,14 @@ async function nodeCheck(bridge: RuntimeProbeBridge, attempt: string, signal: Ab
     const dshState = tools === null ? undefined : tools["dsh"];
     const nodeFound = nodeState === "found" ? true : nodeState === "missing" ? false : null;
     const dshFound = dshState === "found" ? true : dshState === "missing" ? false : null;
+    // A lone discovered node keeps its own bounded version as standalone evidence, but only when
+    // the same answer says the search found it: a version the answer did not attribute to a found
+    // node proves nothing, and the missing answer still never carries a runtime identity.
+    const nodeVersion = report["nodeVersion"];
+    const observedVersion =
+      nodeFound === true && typeof nodeVersion === "string" && /^v?\d+\.\d+\.\d+$/.test(nodeVersion)
+        ? nodeVersion
+        : null;
     return {
       outcome: "missing",
       code: "MISSING_TOOL",
@@ -146,6 +154,7 @@ async function nodeCheck(bridge: RuntimeProbeBridge, attempt: string, signal: Ab
       payload: {
         ...(nodeFound === null ? {} : { nodeFound }),
         ...(dshFound === null ? {} : { dshFound }),
+        ...(observedVersion === null ? {} : { nodeVersion: observedVersion }),
         tools: report["tools"],
       },
     };
@@ -189,13 +198,17 @@ async function dshCheck(
     };
   }
   // An unprepared or unsafe dedicated target is a profile that cannot be used, not an absent
-  // probe: the user has to prepare the target, which is the incompatible stage's guidance.
+  // probe. The two native refusals stay distinct here: only a missing target is recoverable by
+  // creating it, while an unsafe one needs its directory fixed first.
   const nativeCode = report["code"];
   if (nativeCode === "FOREMAN_TARGET_MISSING" || nativeCode === "FOREMAN_TARGET_UNSAFE") {
     return {
       outcome: "incompatible",
-      code: "PROFILE_MISMATCH",
-      summary: `the dedicated Factory target cannot be used: ${nativeCode}`,
+      code: nativeCode === "FOREMAN_TARGET_MISSING" ? "PROFILE_MISSING" : "PROFILE_UNSAFE",
+      summary:
+        nativeCode === "FOREMAN_TARGET_MISSING"
+          ? "the dedicated Factory target is not prepared"
+          : "the dedicated Factory target cannot be used safely",
     };
   }
   return unverified("HOST_PATH_UNAVAILABLE", "the composition probe was unavailable");

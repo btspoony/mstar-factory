@@ -1,7 +1,8 @@
 /**
  * The read-only guidance model for an environment that is not yet usable. It is data: copy the
  * user may act on themselves, with no opener, callback or command runner, so rendering guidance
- * can never execute anything.
+ * can never execute anything. Only the first blocker gets steps: a missing Node comes before a
+ * missing DSH, and nothing sends a person toward DSH while Node still cannot run it.
  */
 import releaseLock from "../../../packages/hub/src/release-lock.json";
 import { DESKTOP_NODE_RANGE } from "./node-check";
@@ -32,16 +33,82 @@ export interface ExternalGuidance {
   readonly heading: string;
   readonly steps: readonly ExternalGuidanceStep[];
   readonly references: { readonly node: string; readonly dsh: string };
-  /** What the application will not do while the user prepares the environment. */
-  readonly note: string;
 }
 
-const NOTE = "应用只读取检查结果,不会安装、升级、切换或修改你的 Node 和 DSH,也不会执行这里显示的命令。";
-
-const RECHECK: ExternalGuidanceStep = {
-  title: "回到应用重新检查",
-  detail: "在外部完成准备后回到应用,选择“重新检查”;应用会重新执行一次完整的发现,旧结果不再算数。",
+export const TERMINAL_STEP: ExternalGuidanceStep = {
+  title: "打开终端",
+  detail: "按 ⌘ 空格，输入“终端”，再按回车。",
 };
+
+export const RETURN_STEP: ExternalGuidanceStep = {
+  title: "回到这里",
+  detail: "完成后回到应用，选择「重新检查」；应用会重新确认一次。",
+};
+
+export const RECOVERY_STEPS: readonly ExternalGuidanceStep[] = [
+  {
+    title: "换一个新的终端窗口",
+    detail: "刚安装或切换过 Node 时，请打开一个新的终端窗口，让新的配置生效。",
+  },
+  RETURN_STEP,
+];
+
+/** The exact pin both DSH stages install, built from the lock they already read. */
+export function dshInstallCommand(lock: { readonly dsh: string }): string {
+  return `npm install -g @deepseek-ai/dsh@${lock.dsh}`;
+}
+
+export function dshInstallSteps(lock: { readonly dsh: string }): readonly ExternalGuidanceStep[] {
+  return [
+    TERMINAL_STEP,
+    {
+      title: "安装 DSH",
+      detail: `DSH 负责连接 Foreman 账号。把 DSH ${lock.dsh} 安装到当前 Node 的全局目录。`,
+      command: dshInstallCommand(lock),
+    },
+    RETURN_STEP,
+  ];
+}
+
+function nodeInstallSteps(lock: { readonly node: string }): readonly ExternalGuidanceStep[] {
+  return [
+    TERMINAL_STEP,
+    {
+      title: "打开 Node.js 下载页",
+      detail: `Node.js 用来运行 DSH。在终端里运行这一行，会用浏览器打开 ${lock.node} 的下载页。`,
+      command: `open "https://nodejs.org/dist/v${lock.node}/"`,
+    },
+    {
+      title: "安装下载好的安装包",
+      detail: `选择 node-v${lock.node}.pkg，下载后双击，按提示完成；安装时会要求输入 Mac 密码。`,
+    },
+    RETURN_STEP,
+  ];
+}
+
+function incompatibleNodeSteps(
+  lock: { readonly node: string; readonly dsh: string },
+  availability: ExternalAvailability,
+): readonly ExternalGuidanceStep[] {
+  const steps: ExternalGuidanceStep[] = [
+    {
+      title: "确认兼容范围",
+      detail: `Node 需要 ${DESKTOP_NODE_RANGE}，参考版本是 ${lock.node}；当前选中的版本不在这个范围内。`,
+    },
+    {
+      title: "切换或替换 Node.js",
+      detail: `在你自己的版本管理器里切换到范围内的版本，或安装 ${lock.node} 替换当前版本。换了 Node 之后，DSH 也会在新的 Node 下运行。`,
+    },
+  ];
+  if (availability.dshFound === true) {
+    steps.push({
+      title: "确认 DSH 仍然可用",
+      detail: `DSH ${lock.dsh} 使用同一个 Node；切换后回到应用重新检查，DSH 需要在新版本下通过。`,
+    });
+  }
+  steps.push(RETURN_STEP);
+  return steps;
+}
 
 /** The manual steps for one non-usable state; the reference versions are the lock's evidence. */
 export function buildEnvironmentGuidance(
@@ -52,137 +119,27 @@ export function buildEnvironmentGuidance(
   const references = { node: lock.node, dsh: lock.dsh };
 
   if (kind === "missing") {
-    const nodeStep: ExternalGuidanceStep = {
-      title: "准备兼容的 Node",
-      detail: `安装或切换到一个满足 ${DESKTOP_NODE_RANGE} 的 Node;参考版本是 ${lock.node}。`,
-      command: "node --version",
-    };
-    const dshStep: ExternalGuidanceStep = {
-      title: "准备 DSH",
-      detail: `安装锁定的 DSH ${lock.dsh},并保持专用 profile 不变。`,
-      command: "dsh --version",
-    };
-    // The search names what it did not find; a report that never named it gets copy that claims
-    // neither executable is absent.
-    if (availability.nodeFound === false && availability.dshFound === false) {
-      return {
-        kind,
-        heading: "没有找到可用的 Node 和 DSH",
-        references,
-        note: NOTE,
-        steps: [
-          {
-            title: "确认默认 shell 能找到两个工具",
-            detail: "在终端里手动运行下面的命令,两个都能看到路径即可。",
-            command: "command -v node; command -v dsh",
-          },
-          nodeStep,
-          dshStep,
-          RECHECK,
-        ],
-      };
-    }
+    // The search names what it did not find; a report that never named it gets recovery copy that
+    // claims neither executable is absent.
     if (availability.nodeFound === false) {
-      return {
-        kind,
-        heading: "没有找到可用的 Node",
-        references,
-        note: NOTE,
-        steps: [
-          {
-            title: "确认默认 shell 能找到 Node",
-            detail: "在终端里手动运行下面的命令,能看到路径即可。",
-            command: "command -v node",
-          },
-          nodeStep,
-          RECHECK,
-        ],
-      };
+      return { kind, heading: "安装 Node.js", references, steps: nodeInstallSteps(lock) };
     }
     if (availability.dshFound === false) {
-      return {
-        kind,
-        heading: "没有找到可用的 DSH",
-        references,
-        note: NOTE,
-        steps: [
-          {
-            title: "确认默认 shell 能找到 DSH",
-            detail: "在终端里手动运行下面的命令,能看到路径即可。",
-            command: "command -v dsh",
-          },
-          dshStep,
-          RECHECK,
-        ],
-      };
+      return { kind, heading: "安装 DSH", references, steps: dshInstallSteps(lock) };
     }
-    return {
-      kind,
-      heading: "没有找到可用的外部运行时",
-      references,
-      note: NOTE,
-      steps: [
-        {
-          title: "在一个新的默认 shell 里确认",
-          detail: "启动文件可能等待输入或输出无法识别;应用不会因此猜测缺失或可用。",
-          command: "command -v node; command -v dsh",
-        },
-        {
-          title: "检查版本",
-          detail: `Node 需要满足 ${DESKTOP_NODE_RANGE}(参考版本 ${lock.node});DSH 参考版本是 ${lock.dsh}。`,
-          command: "node --version",
-        },
-        RECHECK,
-      ],
-    };
+    return { kind, heading: "重新确认环境", references, steps: RECOVERY_STEPS };
   }
 
   if (kind === "incompatible") {
     return {
       kind,
-      heading: "当前选中的 Node 版本不兼容",
+      heading: "更换兼容的 Node.js",
       references,
-      note: NOTE,
-      steps: [
-        {
-          title: "查看被选中的版本",
-          detail: `应用不会替换你的选择。兼容范围是 ${DESKTOP_NODE_RANGE},参考版本是 ${lock.node}。`,
-          command: "node --version",
-        },
-        {
-          title: "用你自己的版本管理器切换",
-          detail: "切换到兼容范围内已有的一版;应用不会替你切换,也不会改动你的 shell 配置。",
-          command: "command -v node",
-        },
-        {
-          title: "确认 DSH 仍然可用",
-          detail: `DSH ${lock.dsh} 的 Node 兼容范围与此相同,切换到一个兼容版本后再确认。`,
-          command: "dsh --version",
-        },
-        RECHECK,
-      ],
+      steps: incompatibleNodeSteps(lock, availability),
     };
   }
 
-  return {
-    kind,
-    heading: "无法确认当前环境",
-    references,
-    note: NOTE,
-    steps: [
-      {
-        title: "在一个新的默认 shell 里确认",
-        detail: "启动文件可能等待输入或输出无法识别;应用不会因此猜测缺失或可用。",
-        command: "command -v node; command -v dsh",
-      },
-      {
-        title: "检查版本",
-        detail: `Node 需要满足 ${DESKTOP_NODE_RANGE}(参考版本 ${lock.node});DSH 参考版本是 ${lock.dsh}。`,
-        command: "node --version",
-      },
-      RECHECK,
-    ],
-  };
+  return { kind, heading: "重新确认环境", references, steps: RECOVERY_STEPS };
 }
 
 /**
@@ -202,15 +159,19 @@ export interface AccountGuidance {
 
 /** Where account authorization happens, and what the application does not own. */
 export const ACCOUNT_EXTERNAL_GUIDANCE: AccountGuidance = {
-  summary: "账号授权只在专用的 Foreman DSH 环境中由你本人完成；应用不会打开网页，也不会读取或保存凭据。",
+  summary: "账号授权在 Foreman 专用的 DSH 环境中由你本人完成。",
   items: [
     {
       term: "专用环境",
-      detail: "请在 Foreman 专用的 DSH 配置与工作区中完成授权；你日常使用的 DSH 不受影响。",
+      detail: "请使用 Foreman 专用的 DSH 配置与工作区；日常使用的 DSH 不受影响。",
+    },
+    {
+      term: "完成授权",
+      detail: "按 DSH 的提示完成 DeepSeek 账号授权，账号信息由 DSH 保存。",
     },
     {
       term: "返回检查",
-      detail: "在外部完成授权后回到这里选择「检查账号」。只有本次检查拿到的账号应答才算通过，之前的成功记录不能代替。",
+      detail: "回到这里选择「检查账号」；只有本次检查拿到的应答才算通过。",
     },
   ],
 };
