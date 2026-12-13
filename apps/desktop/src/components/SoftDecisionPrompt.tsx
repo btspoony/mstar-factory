@@ -2,9 +2,12 @@ import { Text, View, keymap, type KeyEvent } from "nsh";
 import { Button } from "nsh/base";
 import {
   decisionStage,
+  isAcknowledged,
   readOnlyReason,
   readOnlyReasonText,
-  sessionOf,
+  refusalReason,
+  resolvedOptionId,
+  selectedOptionId,
   type ForemanDecision,
   type ForemanDecisionOption,
   type ForemanFactory,
@@ -31,21 +34,24 @@ const REFUSAL_RETENTION = "选择已保留，请手动重试；不会自动重�
 
 export function SoftDecisionPrompt(props: SoftDecisionPromptProps) {
   const stage = () => decisionStage(props.state, props.factory.factoryId);
-  const session = () => sessionOf(props.state, props.factory.factoryId);
   const reason = () => readOnlyReason(props.factory);
   const locked = () => stage() === "answered" || stage() === "resolved";
   const disabled = () => locked() || reason() !== null;
   const decision = () => props.factory.decision;
-  const chosen = () =>
-    decision()?.options.find((option) => option.optionId === session().selectedOptionId) ?? null;
-  const resolved = () =>
-    decision()?.options.find((option) => option.optionId === session().resolvedOptionId) ?? null;
+  const chosen = () => {
+    const picked = selectedOptionId(props.state, props.factory.factoryId);
+    return decision()?.options.find((option) => option.optionId === picked) ?? null;
+  };
+  const resolved = () => {
+    const picked = resolvedOptionId(props.state, props.factory.factoryId);
+    return decision()?.options.find((option) => option.optionId === picked) ?? null;
+  };
 
   const move = (delta: number) => {
     const current = decision();
     if (current === null || disabled()) return;
     const index = current.options.findIndex(
-      (option) => option.optionId === session().selectedOptionId,
+      (option) => option.optionId === selectedOptionId(props.state, props.factory.factoryId),
     );
     const next = index < 0 ? 0 : (index + delta + current.options.length) % current.options.length;
     props.onSelectOption(current.options[next].optionId);
@@ -105,10 +111,10 @@ export function SoftDecisionPrompt(props: SoftDecisionPromptProps) {
       ) : (
         <Body
           decision={decision()!}
-          selected={session().selectedOptionId}
+          selected={selectedOptionId(props.state, props.factory.factoryId)}
           disabled={disabled()}
-          acknowledged={session().acknowledged}
-          refusal={stage() === "refused" ? (session().refusalReason ?? "未知原因") : null}
+          acknowledged={isAcknowledged(props.state, props.factory.factoryId)}
+          refusal={stage() === "refused" ? (refusalReason(props.state, props.factory.factoryId) ?? "未知原因") : null}
           reason={reason()}
           onSelectOption={props.onSelectOption}
           onAcknowledge={props.onAcknowledge}
@@ -159,8 +165,13 @@ function Body(props: BodyProps) {
         </Text>
       ) : null}
       <View class="flex-row items-center justify-between gap-2">
-        <Text class="text-(length:--text-label) text-ink-faint">
-          {props.acknowledged ? "已知悉只收起提醒，仍待决定。" : "选择后需要确认才会回复。"}
+        <Text
+          testID={props.acknowledged ? "decision-ack-record" : undefined}
+          class="text-(length:--text-label) text-ink-faint"
+        >
+          {props.acknowledged
+            ? "已记录知悉，仍待你的决定；没有发送回复。"
+            : "选择后需要确认才会回复。"}
         </Text>
         <View class="flex-row items-center gap-2">
           <Button

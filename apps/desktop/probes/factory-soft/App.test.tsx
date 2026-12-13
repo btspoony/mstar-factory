@@ -64,6 +64,11 @@ test("a decision needs an explicit choice and one confirmation; acknowledgement 
   await app.press("id:decision-ack");
   await app.waitUntil(() => app.texts().includes("已知悉 · 仍待决定"));
   expect(app.shows("id:decision-question")).toBeTruthy();
+  expect(app.shows("id:decision-ack-record")).toBeTruthy();
+  expect(app.texts()).toContain("已记录知悉，仍待你的决定；没有发送回复。");
+  await app.press("id:factory-row-spoke");
+  await app.press("id:factory-row-harness");
+  await app.waitUntil(() => app.shows("id:decision-ack-record"));
   expect(app.enabled("id:decision-confirm")).toBe(false);
 
   await app.press("id:decision-option-core-only");
@@ -121,6 +126,21 @@ test("IME composition never submits, and the next plain Return sends", async () 
   await app.waitUntil(() => app.count("id:composer-pending") === 1);
 });
 
+test("typing keystroke by keystroke keeps every character and Return sends", async () => {
+  const app = await ready();
+  await app.press("id:factory-row-spoke");
+  await app.paste("id:composer-input", { text: "" });
+  for (const key of ["s", "h", "i", "p"]) await app.keyboard.press(key);
+  await app.waitUntil(() => app.value("id:composer-input") === "ship");
+  expect(app.value("id:composer-input")).toBe("ship");
+
+  await app.keyboard.press("Enter");
+  await app.waitUntil(() => app.count("id:composer-pending") === 1);
+  await app.press("id:probe-receipt-confirm");
+  await app.waitUntil(() => app.shows("id:sent-message-0"));
+  expect(app.texts()).toContain("ship");
+});
+
 test("a refused send keeps the target draft and waits for a manual retry", async () => {
   const app = await ready();
   await app.press("id:scenario-refused");
@@ -156,9 +176,13 @@ test("sleeping, stale and unavailable targets are read-only with a reason", asyn
   await app.press("id:scenario-stale");
   await app.waitUntil(() => app.texts().includes("状态已过期，先等待 Foreman 刷新后再回复。"));
   expect(app.enabled("id:decision-confirm")).toBe(false);
+  expect(app.enabled("id:decision-option-core-only")).toBe(false);
+  expect(app.enabled("id:decision-option-together")).toBe(false);
 
   await app.press("id:scenario-unavailable");
   await app.waitUntil(() => app.texts().includes("连接不可用，暂时无法发送。"));
+  expect(app.enabled("id:decision-confirm")).toBe(false);
+  expect(app.enabled("id:decision-option-core-only")).toBe(false);
 });
 
 test("activity shows only the recorded events and collapses again", async () => {
@@ -179,10 +203,13 @@ test("a delivered message joins the thread and clears its pending state", async 
   await app.paste("id:composer-input", { text: "review the diff" });
   await app.press("id:composer-send");
   await app.waitUntil(() => app.count("id:composer-pending") === 1);
+  expect(app.enabled("id:composer-input")).toBe(false);
+  expect(app.value("id:composer-input")).toBe("");
   await app.press("id:probe-receipt-confirm");
   await app.waitUntil(() => app.shows("id:sent-message-0"));
   expect(app.texts()).toContain("review the diff");
   expect(app.count("id:composer-pending")).toBe(0);
+  expect(app.enabled("id:composer-input")).toBe(true);
 });
 
 test("the empty fixture has no factories and no composer", async () => {

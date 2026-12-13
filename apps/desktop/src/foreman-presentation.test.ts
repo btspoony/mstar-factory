@@ -9,9 +9,12 @@ import {
   createForemanState,
   decisionStage,
   displayName,
+  isAcknowledged,
   needsAttention,
   readOnlyReason,
+  resolvedOptionId,
   selectDecisionOption,
+  selectedOptionId,
   selectFactory,
   sessionOf,
   updateMessageDraft,
@@ -115,6 +118,7 @@ test("the destination is captured before dispatch and survives switching factori
     factoryId: "a",
     decisionId: "d1",
     turnId: "t1",
+    attemptId: sessionOf(pending, "a").pending!.attemptId,
     kind: "confirmed",
   });
   expect(result.outcome).toBe("applied");
@@ -126,10 +130,12 @@ test("the destination is captured before dispatch and survives switching factori
 
 test("stale, duplicate and wrong-factory receipts are ignored", () => {
   const pending = pendingAnswer();
+  const attemptId = sessionOf(pending, "a").pending!.attemptId;
   const late = applyDecisionReceipt(pending, {
     factoryId: "a",
     decisionId: "d1",
     turnId: "other-turn",
+    attemptId,
     kind: "confirmed",
   });
   expect(late.outcome).toBe("stale");
@@ -139,6 +145,7 @@ test("stale, duplicate and wrong-factory receipts are ignored", () => {
     factoryId: "b",
     decisionId: "d1",
     turnId: "t1",
+    attemptId,
     kind: "confirmed",
   });
   expect(wrong.outcome).toBe("wrong-factory");
@@ -149,12 +156,14 @@ test("stale, duplicate and wrong-factory receipts are ignored", () => {
     factoryId: "a",
     decisionId: "d1",
     turnId: "t1",
+    attemptId,
     kind: "confirmed",
   });
   const duplicate = applyDecisionReceipt(applied.state, {
     factoryId: "a",
     decisionId: "d1",
     turnId: "t1",
+    attemptId,
     kind: "confirmed",
   });
   expect(duplicate.outcome).toBe("stale");
@@ -164,6 +173,7 @@ test("stale, duplicate and wrong-factory receipts are ignored", () => {
 test("acknowledged, answered and resolved are different states", () => {
   const acknowledged = acknowledgeDecision(base(), "a");
   expect(decisionStage(acknowledged, "a")).toBe("acknowledged");
+  expect(isAcknowledged(acknowledged, "a")).toBe(true);
   expect(needsAttention(acknowledged, "a")).toBe(true);
   expect(sessionOf(acknowledged, "a").resolvedOptionId).toBeNull();
 
@@ -175,6 +185,7 @@ test("acknowledged, answered and resolved are different states", () => {
     factoryId: "a",
     decisionId: "d1",
     turnId: "t1",
+    attemptId: sessionOf(answered, "a").pending!.attemptId,
     kind: "confirmed",
   }).state;
   expect(decisionStage(resolved, "a")).toBe("resolved");
@@ -187,6 +198,7 @@ test("a refused answer keeps the explicit choice without an automatic retry", ()
     factoryId: "a",
     decisionId: "d1",
     turnId: "t1",
+    attemptId: sessionOf(pending, "a").pending!.attemptId,
     kind: "refused",
     reason: "BUSY",
   });
@@ -215,9 +227,11 @@ test("a message clears only once captured; a refusal restores the same target's 
     text: "ship the core",
   });
 
+  const attemptId = sessionOf(sent.state, "a").pendingMessage!.attemptId;
   const refused = applyMessageReceipt(sent.state, {
     factoryId: "a",
     text: "ship the core",
+    attemptId,
     kind: "refused",
     reason: "OFFLINE",
   });
@@ -230,6 +244,7 @@ test("a message clears only once captured; a refusal restores the same target's 
   const delivered = applyMessageReceipt(sent.state, {
     factoryId: "a",
     text: "ship the core",
+    attemptId,
     kind: "delivered",
   });
   expect(delivered.outcome).toBe("applied");
@@ -246,6 +261,7 @@ test("stale message receipts and read-only targets are refused without a draft l
   const stale = applyMessageReceipt(state, {
     factoryId: "a",
     text: "older",
+    attemptId: sessionOf(state, "a").pendingMessage!.attemptId,
     kind: "delivered",
   });
   expect(stale.outcome).toBe("stale");
@@ -264,4 +280,123 @@ test("stale message receipts and read-only targets are refused without a draft l
 
   expect(captureMessage(base(), "missing").failure).toBe("unknown");
   expect(captureDecision(base(), "missing").failure).toBe("unknown");
+});
+
+test("a refused message keeps the sent text even after a newer draft", () => {
+  let state = updateMessageDraft(base(), "a", "ship the core");
+  state = captureMessage(state, "a").state;
+  const attemptId = sessionOf(state, "a").pendingMessage!.attemptId;
+  state = updateMessageDraft(state, "a", "next message");
+
+  const refused = applyMessageReceipt(state, {
+    factoryId: "a",
+    text: "ship the core",
+    attemptId,
+    kind: "refused",
+    reason: "OFFLINE",
+  });
+  expect(refused.outcome).toBe("applied");
+  expect(sessionOf(refused.state, "a").messageDraft).toBe("ship the core\nnext message");
+  expect(sessionOf(refused.state, "a").messageRefusal).toBe("OFFLINE");
+});
+
+test("a manual retry gets a fresh attempt and replays stay stale", () => {
+  const pending = pendingAnswer();
+  const firstAttempt = sessionOf(pending, "a").pending!.attemptId;
+  const refused = applyDecisionReceipt(pending, {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: firstAttempt,
+    kind: "refused",
+    reason: "BUSY",
+  });
+
+  const retried = captureDecision(refused.state, "a");
+  const retriedState = retried.state;
+  const secondAttempt = sessionOf(retriedState, "a").pending!.attemptId;
+  expect(sessionOf(retriedState, "a").refusalReason).toBeNull();
+  expect(secondAttempt).not.toBe(firstAttempt);
+
+  const replay = applyDecisionReceipt(retriedState, {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: firstAttempt,
+    kind: "refused",
+    reason: "BUSY",
+  });
+  expect(replay.outcome).toBe("stale");
+  expect(decisionStage(replay.state, "a")).toBe("answered");
+  expect(sessionOf(replay.state, "a").pending).not.toBeNull();
+});
+
+test("a replayed message receipt after a retry is stale", () => {
+  let state = updateMessageDraft(base(), "a", "first");
+  state = captureMessage(state, "a").state;
+  const firstAttempt = sessionOf(state, "a").pendingMessage!.attemptId;
+  const refused = applyMessageReceipt(state, {
+    factoryId: "a",
+    text: "first",
+    attemptId: firstAttempt,
+    kind: "refused",
+    reason: "OFFLINE",
+  }).state;
+
+  const retried = captureMessage(refused, "a");
+  const secondAttempt = sessionOf(retried.state, "a").pendingMessage!.attemptId;
+  expect(sessionOf(retried.state, "a").messageRefusal).toBeNull();
+  expect(secondAttempt).not.toBe(firstAttempt);
+
+  const replay = applyMessageReceipt(retried.state, {
+    factoryId: "a",
+    text: "first",
+    attemptId: firstAttempt,
+    kind: "refused",
+    reason: "OFFLINE",
+  });
+  expect(replay.outcome).toBe("stale");
+  expect(sessionOf(replay.state, "a").pendingMessage).not.toBeNull();
+});
+
+test("the decision stage belongs to the current decision turn", () => {
+  const pending = pendingAnswer();
+  const resolved = applyDecisionReceipt(pending, {
+    factoryId: "a",
+    decisionId: "d1",
+    turnId: "t1",
+    attemptId: sessionOf(pending, "a").pending!.attemptId,
+    kind: "confirmed",
+  }).state;
+  const NEXT: ForemanDecision = { ...DECISION, decisionId: "d3", turnId: "t3" };
+  const nextResolved = {
+    ...resolved,
+    factories: resolved.factories.map((item) =>
+      item.factoryId === "a" ? { ...item, decision: NEXT } : item,
+    ),
+  };
+  expect(decisionStage(nextResolved, "a")).toBe("open");
+  expect(resolvedOptionId(nextResolved, "a")).toBeNull();
+  expect(needsAttention(nextResolved, "a")).toBe(true);
+
+  const acknowledged = acknowledgeDecision(base(), "a");
+  const nextAcknowledged = {
+    ...acknowledged,
+    factories: acknowledged.factories.map((item) =>
+      item.factoryId === "a" ? { ...item, decision: NEXT } : item,
+    ),
+  };
+  expect(decisionStage(nextAcknowledged, "a")).toBe("open");
+  expect(isAcknowledged(nextAcknowledged, "a")).toBe(false);
+
+  // The previous turn's selection is not an explicit choice for the new one.
+  const selectedOld = selectDecisionOption(base(), "a", "core");
+  const movedOn = {
+    ...selectedOld,
+    factories: selectedOld.factories.map((item) =>
+      item.factoryId === "a" ? { ...item, decision: NEXT } : item,
+    ),
+  };
+  expect(selectedOptionId(movedOn, "a")).toBeNull();
+  expect(captureDecision(movedOn, "a").failure).toBe("no-selection");
 });

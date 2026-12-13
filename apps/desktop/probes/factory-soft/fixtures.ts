@@ -127,18 +127,22 @@ function refusedState(factories: readonly ForemanFactory[]): ForemanState {
   let state = createForemanState(factories, "harness");
   state = selectDecisionOption(state, "harness", "core-only");
   state = captureDecision(state, "harness").state;
+  const answer = sessionOf(state, "harness").pending!;
   state = applyDecisionReceipt(state, {
     factoryId: "harness",
-    decisionId: "scope",
-    turnId: "turn-1",
+    decisionId: answer.decisionId,
+    turnId: answer.turnId,
+    attemptId: answer.attemptId,
     kind: "refused",
     reason: "等待 Foreman 空闲",
   }).state;
   state = updateMessageDraft(state, "harness", "先发布核心功能");
   state = captureMessage(state, "harness").state;
+  const message = sessionOf(state, "harness").pendingMessage!;
   return applyMessageReceipt(state, {
     factoryId: "harness",
-    text: "先发布核心功能",
+    text: message.text,
+    attemptId: message.attemptId,
     kind: "refused",
     reason: "工厂暂不接收消息",
   }).state;
@@ -220,6 +224,7 @@ export function createProbeStore() {
             factoryId: session.pending.factoryId,
             decisionId: session.pending.decisionId,
             turnId: session.pending.turnId,
+            attemptId: session.pending.attemptId,
             kind,
             reason: kind === "refused" ? "Foreman 拒绝了这次回复" : undefined,
           }).state,
@@ -231,6 +236,7 @@ export function createProbeStore() {
           applyMessageReceipt(state(), {
             factoryId: session.pendingMessage.factoryId,
             text: session.pendingMessage.text,
+            attemptId: session.pendingMessage.attemptId,
             kind: kind === "confirmed" ? "delivered" : "refused",
             reason: kind === "refused" ? "工厂暂不接收消息" : undefined,
           }).state,

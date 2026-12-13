@@ -4,12 +4,22 @@
  * approval queue, decision prompt and composer sources
  * (commit 4af23ba27e97c8df09dd8acde2e8dd5f71e11771). Factory decisions: drafts,
  * selection, destination capture and receipt matching live here, not in the
- * controls; the controls only present this state. */
+ * controls; the controls only present this state.
+ *
+ * Every selection, acknowledgement, pending answer and receipt belongs to one
+ * `(decisionId, turnId)`; a new turn starts open. Every dispatch carries its
+ * own `attemptId`, so a receipt replayed after a manual retry is stale. */
 
 export type ForemanStatus = "waiting" | "working" | "sleeping" | "stale" | "unavailable";
 
 /** Why a target cannot take a new message or answer. */
 export type ReadOnlyReason = "unknown" | "sleeping" | "stale" | "unavailable";
+
+/** The decision turn an answer state belongs to. */
+export interface DecisionMark {
+  readonly decisionId: string;
+  readonly turnId: string;
+}
 
 export interface ForemanActivityEvent {
   /** The fixture clock's local time. Only recorded events are shown. */
@@ -52,19 +62,25 @@ export interface PendingAnswer {
   readonly decisionId: string;
   readonly turnId: string;
   readonly optionId: string;
+  readonly attemptId: string;
 }
 
 export interface PendingMessage {
   readonly factoryId: string;
   readonly text: string;
+  readonly attemptId: string;
 }
 
 export interface ForemanSession {
   readonly messageDraft: string;
+  /** The turn the answer fields below belong to; null before the first action. */
+  readonly answerFor: DecisionMark | null;
   /** An explicit choice; null until the person picks one. */
   readonly selectedOptionId: string | null;
   /** Acknowledging only suppresses the reminder. */
   readonly acknowledged: boolean;
+  /** Counts successful dispatches; mints a unique `attemptId` per send. */
+  readonly attempts: number;
   readonly pending: PendingAnswer | null;
   readonly resolvedOptionId: string | null;
   readonly refusalReason: string | null;
@@ -82,13 +98,14 @@ export interface ForemanState {
 export type DecisionStage = "none" | "open" | "acknowledged" | "answered" | "resolved" | "refused";
 
 export type DispatchCommand =
-  | { readonly kind: "message"; readonly factoryId: string; readonly text: string }
+  | { readonly kind: "message"; readonly factoryId: string; readonly text: string; readonly attemptId: string }
   | {
       readonly kind: "decision";
       readonly factoryId: string;
       readonly decisionId: string;
       readonly turnId: string;
       readonly optionId: string;
+      readonly attemptId: string;
     };
 
 export type CaptureFailure =
@@ -109,6 +126,7 @@ export interface DecisionReceipt {
   readonly factoryId: string;
   readonly decisionId: string;
   readonly turnId: string;
+  readonly attemptId: string;
   readonly kind: "confirmed" | "refused";
   readonly reason?: string;
 }
@@ -116,6 +134,7 @@ export interface DecisionReceipt {
 export interface MessageReceipt {
   readonly factoryId: string;
   readonly text: string;
+  readonly attemptId: string;
   readonly kind: "delivered" | "refused";
   readonly reason?: string;
 }
@@ -129,8 +148,10 @@ export interface ReceiptResult {
 
 const EMPTY_SESSION: ForemanSession = {
   messageDraft: "",
+  answerFor: null,
   selectedOptionId: null,
   acknowledged: false,
+  attempts: 0,
   pending: null,
   resolvedOptionId: null,
   refusalReason: null,
@@ -189,15 +210,53 @@ export function readOnlyReasonText(reason: ReadOnlyReason): string {
   }
 }
 
+/** The session's answer state, only while it still belongs to `decision`. */
+function currentMark(
+  session: ForemanSession,
+  decision: ForemanDecision | null,
+): DecisionMark | null {
+  if (decision === null || session.answerFor === null) return null;
+  return session.answerFor.decisionId === decision.decisionId &&
+    session.answerFor.turnId === decision.turnId
+    ? session.answerFor
+    : null;
+}
+
 export function decisionStage(state: ForemanState, factoryId: string): DecisionStage {
   const factory = factoryById(state, factoryId);
   if (factory?.decision == null) return "none";
   const session = sessionOf(state, factoryId);
+  if (currentMark(session, factory.decision) === null) return "open";
   if (session.resolvedOptionId !== null) return "resolved";
   if (session.pending !== null) return "answered";
   if (session.refusalReason !== null) return "refused";
   if (session.acknowledged) return "acknowledged";
   return "open";
+}
+
+/** A choice from an earlier turn is not an answer to the current one. */
+export function selectedOptionId(state: ForemanState, factoryId: string): string | null {
+  const factory = factoryById(state, factoryId);
+  const session = sessionOf(state, factoryId);
+  return currentMark(session, factory?.decision ?? null) === null ? null : session.selectedOptionId;
+}
+
+export function resolvedOptionId(state: ForemanState, factoryId: string): string | null {
+  const factory = factoryById(state, factoryId);
+  const session = sessionOf(state, factoryId);
+  return currentMark(session, factory?.decision ?? null) === null ? null : session.resolvedOptionId;
+}
+
+export function refusalReason(state: ForemanState, factoryId: string): string | null {
+  const factory = factoryById(state, factoryId);
+  const session = sessionOf(state, factoryId);
+  return currentMark(session, factory?.decision ?? null) === null ? null : session.refusalReason;
+}
+
+export function isAcknowledged(state: ForemanState, factoryId: string): boolean {
+  const factory = factoryById(state, factoryId);
+  const session = sessionOf(state, factoryId);
+  return currentMark(session, factory?.decision ?? null) !== null && session.acknowledged;
 }
 
 /** Acknowledged, open and refused decisions still need the person; an answered
@@ -228,13 +287,24 @@ export function selectDecisionOption(state: ForemanState, factoryId: string, opt
   const stage = decisionStage(state, factoryId);
   if (stage === "answered" || stage === "resolved") return state;
   if (!decision.options.some((option) => option.optionId === optionId)) return state;
-  return withSession(state, factoryId, { selectedOptionId: optionId, refusalReason: null });
+  const session = sessionOf(state, factoryId);
+  return withSession(state, factoryId, {
+    selectedOptionId: optionId,
+    answerFor: { decisionId: decision.decisionId, turnId: decision.turnId },
+    // A new turn clears the old turn's acknowledgement.
+    acknowledged: currentMark(session, decision) === null ? false : session.acknowledged,
+    refusalReason: null,
+  });
 }
 
 export function acknowledgeDecision(state: ForemanState, factoryId: string): ForemanState {
+  const decision = factoryById(state, factoryId)?.decision;
   const stage = decisionStage(state, factoryId);
-  if (stage !== "open" && stage !== "refused") return state;
-  return withSession(state, factoryId, { acknowledged: true });
+  if (decision == null || (stage !== "open" && stage !== "refused")) return state;
+  return withSession(state, factoryId, {
+    acknowledged: true,
+    answerFor: { decisionId: decision.decisionId, turnId: decision.turnId },
+  });
 }
 
 /** Clears the message draft only after the destination is captured; a refused
@@ -247,9 +317,16 @@ export function captureMessage(state: ForemanState, factoryId: string): CaptureR
   const text = session.messageDraft.trim();
   if (text === "") return { state, command: null, failure: "empty-message" };
   if (session.pendingMessage !== null) return { state, command: null, failure: "already-pending" };
+  const attemptId = `${factoryId}#${session.attempts + 1}`;
   return {
-    state: withSession(state, factoryId, { messageDraft: "", pendingMessage: { factoryId, text } }),
-    command: { kind: "message", factoryId, text },
+    state: withSession(state, factoryId, {
+      messageDraft: "",
+      pendingMessage: { factoryId, text, attemptId },
+      // A deliberate retry replaces the previous refusal notice.
+      messageRefusal: null,
+      attempts: session.attempts + 1,
+    }),
+    command: { kind: "message", factoryId, text, attemptId },
     failure: null,
   };
 }
@@ -267,17 +344,33 @@ export function captureDecision(state: ForemanState, factoryId: string): Capture
   if (stage === "resolved") return { state, command: null, failure: "resolved" };
   if (stage === "answered") return { state, command: null, failure: "already-pending" };
   const session = sessionOf(state, factoryId);
-  const optionId = session.selectedOptionId;
+  const optionId = currentMark(session, decision) === null ? null : session.selectedOptionId;
   if (optionId === null || !decision.options.some((option) => option.optionId === optionId)) {
     return { state, command: null, failure: "no-selection" };
   }
+  const attemptId = `${factoryId}#${session.attempts + 1}`;
   return {
     state: withSession(state, factoryId, {
-      pending: { factoryId, decisionId: decision.decisionId, turnId: decision.turnId, optionId },
+      pending: {
+        factoryId,
+        decisionId: decision.decisionId,
+        turnId: decision.turnId,
+        optionId,
+        attemptId,
+      },
+      answerFor: { decisionId: decision.decisionId, turnId: decision.turnId },
+      attempts: session.attempts + 1,
       resolvedOptionId: null,
       refusalReason: null,
     }),
-    command: { kind: "decision", factoryId, decisionId: decision.decisionId, turnId: decision.turnId, optionId },
+    command: {
+      kind: "decision",
+      factoryId,
+      decisionId: decision.decisionId,
+      turnId: decision.turnId,
+      optionId,
+      attemptId,
+    },
     failure: null,
   };
 }
@@ -304,6 +397,7 @@ export function applyDecisionReceipt(state: ForemanState, receipt: DecisionRecei
   if (pending.decisionId !== receipt.decisionId || pending.turnId !== receipt.turnId) {
     return { state, outcome: "stale" };
   }
+  if (pending.attemptId !== receipt.attemptId) return { state, outcome: "stale" };
   if (receipt.kind === "confirmed") {
     return {
       state: withSession(state, pending.factoryId, {
@@ -336,6 +430,7 @@ export function applyMessageReceipt(state: ForemanState, receipt: MessageReceipt
   if (pending === null) return { state, outcome: "stale" };
   if (pending.factoryId !== receipt.factoryId) return { state, outcome: "wrong-factory" };
   if (pending.text !== receipt.text) return { state, outcome: "stale" };
+  if (pending.attemptId !== receipt.attemptId) return { state, outcome: "stale" };
   if (receipt.kind === "delivered") {
     return {
       state: withSession(state, pending.factoryId, {
@@ -346,10 +441,14 @@ export function applyMessageReceipt(state: ForemanState, receipt: MessageReceipt
       outcome: "applied",
     };
   }
+  // The composer locks while a message is pending, so this only matters when a
+  // consumer edited the draft directly: keep both texts rather than lose one.
+  const kept = session.messageDraft.trim();
   return {
     state: withSession(state, pending.factoryId, {
       pendingMessage: null,
-      messageDraft: session.messageDraft.trim() === "" ? pending.text : session.messageDraft,
+      messageDraft:
+        kept === "" || kept === pending.text ? pending.text : `${pending.text}\n${kept}`,
       messageRefusal: receipt.reason ?? "DISPATCH_REFUSED",
     }),
     outcome: "applied",

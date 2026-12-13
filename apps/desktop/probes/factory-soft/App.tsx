@@ -138,7 +138,7 @@ function Probe() {
           <SoftComposer
             label={label()}
             draft={session()?.messageDraft ?? ""}
-            readOnlyReason={selected() === null ? "unknown" : readOnlyReason(selected())}
+            readOnlyReason={readOnlyReason(selected())}
             sending={session()?.pendingMessage != null}
             refusal={session()?.messageRefusal ?? null}
             onChangeDraft={(text) => probe.editMessage(text)}
