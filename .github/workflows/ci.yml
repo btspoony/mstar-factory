@@ -101,6 +101,8 @@ jobs:
           test "$(plutil -extract LSUIElement raw "$PLIST" 2>/dev/null || echo false)" = "false"
           test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
           test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "dev.42ch.mstar-factory"
+          # The icon must arrive as real bytes, not an LFS pointer, before it reaches the bundle.
+          file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'
           test "$(plutil -extract CFBundleIconFile raw "$PLIST")" = "AppIcon"
           test -f "$APP/Contents/Resources/AppIcon.icns"
           # One Mach-O, the app itself: no Node, dsh or hc binary rides along.

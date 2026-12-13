@@ -22,7 +22,7 @@ export function AppearanceSettings() {
             默认 / Default
           </Text>
         </View>
-        <Text testID="appearance-mode" class="text-(length:--text-copy) text-positive">
+        <Text testID="appearance-mode" class="text-(length:--text-copy) text-ink">
           深色 / Dark
         </Text>
         <Text class="text-(length:--text-copy) text-ink-dim">

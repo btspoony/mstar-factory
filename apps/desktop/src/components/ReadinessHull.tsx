@@ -184,7 +184,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
       </View>
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
-          <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
+          <Text testID="host-state" class="text-(length:--text-label) font-semibold text-positive">
             {HOST_TEXT[readiness.host].badge}
           </Text>
         </View>

@@ -158,7 +158,7 @@ approved literal values, recorded as design decisions; they are not rounded to t
 scale.
 
 Radii: `sm` 12px for controls, `md` 16px for cards and bubbles, `lg` 22px for the panel and
-`full` 9999px for pills, mode segments and round controls. Factory Soft controls keep a native
+`full` 9999px for pills and round controls. Factory Soft controls keep a native
 boxed hit target of at least 44 points where the platform expects one, whatever the glyph size.
 
 ### Breakpoints
@@ -224,7 +224,7 @@ alone; the label or status text says it.
 
 The current readiness console and appearance settings own their displayed copy. Errors state what
 happened and what to do next; in-progress states use the ellipsis character; no live tool result is
-claimed. A preference that could not be saved says so and remains active for the session only.
+claimed.
 
 ## Do's and Don'ts
 

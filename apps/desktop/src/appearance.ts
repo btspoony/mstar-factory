@@ -1,14 +1,10 @@
 /** Factory Soft is the one style family the shell exposes; its dark values are
  * fixed at launch. Paired light values stay recorded for a future family, not
  * as a selectable mode. */
-export const STYLE_ID = "factory-soft";
-export type StyleId = typeof STYLE_ID;
-
 export const STYLE_NAME = "晨星柔光 · Factory Soft";
 
 /** The appearance every window shows; there is no switching or stored preference. */
 export const DEFAULT_APPEARANCE = "dark" as const;
-export type FixedAppearance = typeof DEFAULT_APPEARANCE;
 
 export const DESIGNME_SOURCE =
   "DesignMe · Soft (https://github.com/bydesignme/designme-dev, commit 4af23ba27e97c8df09dd8acde2e8dd5f71e11771)";

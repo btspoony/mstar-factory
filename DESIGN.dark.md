@@ -114,7 +114,7 @@ one native system stack, `copy-15` body, `heading-15` panel heading, `label-12` 
 
 Token values are defined in the frontmatter `spacing:` and `rounded:` maps and are identical to the
 light theme. The base unit is 4px. Radii: `sm` 12px controls, `md` 16px cards and bubbles, `lg` 22px
-panel, `full` 9999px pills, mode segments and round controls.
+panel, `full` 9999px pills and round controls.
 
 ### Breakpoints
 
@@ -151,4 +151,4 @@ focus ring, selected surface and disabled text stay readable and never carry mea
 
 The current readiness console and appearance settings own their displayed copy. Errors state what
 happened and what to do next; in-progress states use the ellipsis character; no live tool result is
-claimed. A preference that could not be saved says so and remains active for the session only.
+claimed.

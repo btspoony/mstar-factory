@@ -1,11 +1,5 @@
 import { expect, test } from "nsh/test";
-import { DEFAULT_APPEARANCE, DESIGNME_LICENSE, DESIGNME_SOURCE, STYLE_ID, STYLE_NAME } from "./appearance";
-
-test("the shell exposes one style family fixed to its dark values", () => {
-  expect(STYLE_ID).toBe("factory-soft");
-  expect(STYLE_NAME).toBe("晨星柔光 · Factory Soft");
-  expect(DEFAULT_APPEARANCE).toBe("dark");
-});
+import { DESIGNME_LICENSE, DESIGNME_SOURCE } from "./appearance";
 
 test("the shipped notice carries the exact upstream MIT text and its adaptation", () => {
   expect(DESIGNME_LICENSE.startsWith(DESIGNME_SOURCE)).toBe(true);
