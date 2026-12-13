@@ -3,6 +3,7 @@ import {
   COPIED_LABEL,
   COPY_COMMAND_LABEL,
   COPY_FAILED_LABEL,
+  COPY_UNCONFIRMED_LABEL,
   copyGuideCommand,
   type GuideClipboard,
 } from "./guide-copy";
@@ -25,9 +26,9 @@ test("copies exactly the displayed command", async () => {
   expect(writes).toEqual([`npm install -g @deepseek-ai/dsh@0.3.0-rc.1`]);
 });
 
-test("a platform that cannot confirm still counts as copied", async () => {
+test("a platform that cannot confirm reports an unconfirmed write, never success", async () => {
   const { writes, clipboard } = recorder("requested");
-  expect(await copyGuideCommand({ command: "open x" }, clipboard)).toBe("copied");
+  expect(await copyGuideCommand({ command: "open x" }, clipboard)).toBe("unconfirmed");
   expect(writes).toEqual(["open x"]);
 });
 
@@ -54,5 +55,6 @@ test("a step without a command writes nothing", async () => {
 test("the copy control's copy is stable for the view", () => {
   expect(COPY_COMMAND_LABEL).toBe("复制命令");
   expect(COPIED_LABEL).toBe("已复制");
+  expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请手动确认");
   expect(COPY_FAILED_LABEL).toBe("复制失败，请手动选择命令");
 });

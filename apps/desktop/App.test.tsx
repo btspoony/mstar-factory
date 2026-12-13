@@ -4,28 +4,65 @@ import { expect, open, test } from "nsh/test";
 // and on `nsh test App.test.tsx --target macos`.
 const DESKTOP = { platform: "macos" } as const;
 
-test("the console opens on the external-first onboarding start scene", async () => {
+/** The guided journey's own titles: whichever one the real probe answers, setup has started. */
+const SETUP_TITLES = [
+  "准备运行环境",
+  "正在检查环境",
+  "暂时无法验证",
+  "安装缺少的组件",
+  "调整当前环境",
+  "确认 DeepSeek 账号",
+  "运行环境已就绪",
+] as const;
+
+const started = (app: { texts(): string[] }) =>
+  app.texts().some((text) => (SETUP_TITLES as readonly string[]).includes(text));
+
+test("the console opens on the guided setup and starts its own check", async () => {
   const app = await open("./App.tsx", DESKTOP);
+  await app.waitUntil(() => started(app), { timeout: 15000 });
   const texts = app.texts();
-  expect(texts).toContain("连接你的 Foreman");
   expect(texts).toContain("环境");
   expect(texts).toContain("账号");
   expect(texts).toContain("完成");
-  expect(texts).toContain("检查已有环境");
-  // The start scene may negate installation; it must never offer, claim or simulate one.
-  const installClaims = texts
-    .join("\n")
-    .replaceAll("不会安装", "")
-    .replaceAll("不安装", "")
-    .replaceAll("无需安装", "")
-    .replaceAll("未安装", "");
-  expect(installClaims).not.toContain("安装");
-  expect(texts).not.toContain("登录");
-  expect(texts.join("\n")).not.toContain("in-app install/onboarding pending");
+  // The one shipped engine is visible without an extra click, and its rows are its own.
+  expect(texts).toContain("工厂引擎");
+  expect(texts).toContain("DSH ▾");
+  expect(texts).toContain("Node.js");
+  expect(texts).toContain("DSH");
+  // Setup starts automatically: there is no manual start button and no routine description.
+  expect(texts).not.toContain("检查已有环境");
+  expect(texts).not.toContain("连接你的 Foreman");
+  expect(app.shows("id:onboarding-hint")).toBe(false);
+  expect(app.shows("id:onboarding-disclosure")).toBe(false);
   // Before setup completes, no Settings, update, host-status or Hub surface renders.
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:updates")).toBe(false);
   expect(app.shows("id:hub-settings")).toBe(false);
+});
+
+test("the inline engine selector shows the one real option and closes without changing it", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:engine-trigger"), { timeout: 15000 });
+  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
+
+  await app.press("id:engine-trigger");
+  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  expect(app.accessibility("id:engine-option-dsh")).toMatchObject({ role: "option", selected: true });
+  expect(app.texts()).toContain("DSH / DeepSeek Harness");
+
+  await app.press("id:engine-option-dsh");
+  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
+  expect(app.texts()).toContain("DSH ▾");
+
+  // The trigger closes the list again and the selection stays exactly as it was.
+  await app.press("id:engine-trigger");
+  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  await app.press("id:engine-trigger");
+  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  expect(app.texts()).toContain("DSH ▾");
+  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
 });
 
 const ACTIONS = ["检查更新", "重新确认更新", "重试撤回", "下载更新", "立即重启安装"] as const;
@@ -138,113 +175,154 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
 });
 
-test("closing the console hides it without ending the app", async () => {
+test("closing the console during setup ends the app, its Pet included", async () => {
   const app = await open("./App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
   await app.window("console").pressClose();
   await app.wait(200);
-  expect(app.window("console").state()).toMatchObject({ visible: false });
-  expect(app.windowIds()).toEqual(["console", "pet"]);
+  expect(app.quit()).toBe(true);
 });
 
-test("the deterministic onboarding probe walks the r3 journey with one primary action per state", async () => {
+test("the guided probe advances from missing DSH through profile creation, account and the Hub", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
-  const primaryLabels = [
-    "检查已有环境",
-    "重新检查",
-    "查看终端指引",
-    "检查账号",
-    "重新检查账号",
-    "完成设置",
-  ] as const;
-  const countPrimary = () => app.texts().filter((text) => (primaryLabels as readonly string[]).includes(text));
-  const countStop = () => app.texts().filter((text) => text === "停止检查");
+  // The journey starts itself: Node passes, DSH is missing, and its recovery path is inline.
+  await app.waitUntil(() => app.texts().includes("安装 DSH"), { timeout: 15000 });
+  expect(app.texts()).toContain("未找到");
+  expect(app.shows("id:engine-trigger")).toBe(true);
+  expect(app.shows("id:guide-copy-1")).toBe(true);
+  const command = app.texts().find((text) => text.startsWith("npm install -g @deepseek-ai/dsh@"));
+  expect(command).toBeDefined();
 
-  await app.waitUntil(() => app.texts().includes("连接你的 Foreman"), { timeout: 15000 });
-  expect(countPrimary()).toHaveLength(1);
+  // The headless clipboard answers "requested": the text is written, but the platform cannot
+  // confirm it, so no success is claimed.
+  await app.press("id:guide-copy-1");
+  await app.waitUntil(() => app.clipboard() === command, { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("已请求复制，请手动确认"), { timeout: 10000 });
+  expect(app.texts()).not.toContain("已复制上方命令。");
+  expect(app.texts().filter((text) => text === "已复制")).toHaveLength(0);
 
-  await app.press("id:probe-hold-check");
+  // The guide collapses and reopens in place without losing the blocking row.
+  await app.press("id:guide-toggle");
+  await app.waitUntil(() => !app.shows("id:guide-copy-1"), { timeout: 10000 });
+  await app.press("id:guide-toggle");
+  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 10000 });
+
+  // A missing dedicated configuration offers the one deliberate creation only.
+  await app.press("id:probe-missing-profile");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  expect(app.texts()).toContain("重新检查");
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("创建 Foreman 专用配置"), { timeout: 15000 });
+  expect(app.texts()).toContain("创建 Foreman 配置");
+  await app.press("id:guide-action");
+  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
+
+  // The account stage shows the real selection, and its switch dismisses without losing proof.
+  expect(app.texts()).toContain("工厂引擎");
+  expect(app.texts()).toContain("DSH / DeepSeek Harness");
+  expect(app.texts()).toContain("更换引擎");
+  await app.press("id:engine-change");
+  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
+  expect(app.accessibility("id:engine-change-option-dsh")).toMatchObject({ selected: true });
+  await app.press("id:engine-change-option-dsh");
+  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
+  expect(app.texts()).toContain("确认 DeepSeek 账号");
+  expect(app.texts()).toContain("检查账号");
+
+  // Closing the single-option list keeps the account stage and its proof exactly as they were.
+  await app.press("id:engine-change");
+  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
+  await app.press("id:engine-change");
+  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
+  expect(app.texts()).toContain("确认 DeepSeek 账号");
+  expect(app.texts()).toContain("检查账号");
+
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("运行环境已就绪"), { timeout: 15000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("设置已完成");
+  expect(app.shows("id:onboarding")).toBe(false);
+  expect(app.shows("id:appearance-settings")).toBe(false);
+
+  await app.press("id:hub-settings");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("设置");
+  await app.press("id:settings-back");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.shows("id:appearance-settings")).toBe(false);
+});
+
+test("a refused clipboard write reports failure and writes nothing", async () => {
+  const app = await open("./probes/onboarding/App.tsx", {
+    ...DESKTOP,
+    modules: {
+      nsh: {
+        "Clipboard.writeText": () => {
+          throw new Error("ERR_ACCESS_DENIED");
+        },
+      },
+    },
+  });
+  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  const before = app.clipboard();
+  await app.press("id:guide-copy-1");
+  await app.waitUntil(() => app.texts().includes("复制失败，请手动选择命令"), { timeout: 10000 });
+  expect(app.clipboard()).toBe(before);
+  expect(app.texts()).not.toContain("已复制上方命令。");
+});
+
+test("the probe keeps a held check live across a reopen and stops it once", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.press("id:probe-missing-dsh");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:probe-hold");
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.texts().includes("正在检查环境"), { timeout: 15000 });
-  expect(countPrimary()).toHaveLength(0);
-  expect(countStop()).toHaveLength(1);
+  await app.reopen();
+  expect(app.texts()).toContain("正在检查环境");
+  expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
+  expect(app.texts()).not.toContain("检查已停止");
   await app.press("id:onboarding-stop");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
-  expect(countPrimary()).toHaveLength(1);
-  expect(countStop()).toHaveLength(0);
-
-  await app.press("id:probe-outcome-missing");
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("需要配置运行环境"), { timeout: 15000 });
-  expect(countPrimary()).toHaveLength(1);
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("在终端中准备环境"), { timeout: 15000 });
-  expect(app.texts().some((text) => text.includes("command -v node; command -v dsh"))).toBe(true);
-
-  await app.press("id:probe-outcome-incompatible");
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("当前环境不匹配"), { timeout: 15000 });
-  expect(countPrimary()).toHaveLength(1);
-
-  await app.press("id:probe-outcome-happy");
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
-  expect(app.texts().some((text) => text.includes("对话和工单尚未开放"))).toBe(false);
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("本次检查通过"), { timeout: 15000 });
-  expect(countPrimary()).toHaveLength(1);
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("已完成设置"), { timeout: 15000 });
-  expect(app.texts().some((text) => text.includes("对话和工单尚未开放"))).toBe(true);
-  expect(app.texts().join("\n")).not.toMatch(/预览|重播|preview|replay/i);
 });
 
-test("the real App starts a bounded environment check and keeps its live state after hiding", async () => {
+test("the real App starts a bounded environment check on its own and offers one stop action", async () => {
   const app = await open("./App.tsx", DESKTOP);
-  await app.waitUntil(() => app.texts().includes("检查已有环境"), { timeout: 15000 });
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(
-    () =>
-      app.texts().includes("正在检查环境") ||
-      app.texts().includes("暂时无法验证") ||
-      app.texts().includes("当前环境未验证") ||
-      app.texts().includes("需要配置运行环境") ||
-      app.texts().includes("确认 DeepSeek 账号"),
-    { timeout: 15000 },
-  );
+  await app.waitUntil(() => started(app), { timeout: 15000 });
   if (app.texts().includes("正在检查环境")) {
     expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
     await app.press("id:onboarding-stop");
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   }
-  // Reopen is headless-only; the lifecycle suite carries that assertion.
-  await app.window("console").pressClose();
-  expect(app.window("console").state()).toMatchObject({ visible: false });
+  // Closing while setup runs exits the app; the lifecycle suite owns that assertion.
+  expect(app.quit()).toBe(false);
 });
 
-test("the compact console shows the whole onboarding action inside the window", async () => {
-  const app = await open("./App.tsx", { platform: "macos", width: 720, height: 560 });
-  await app.waitUntil(() => app.shows("id:onboarding-primary"), { timeout: 15000 });
+test("the compact 720 x 560 surface keeps the rows, guide and one action reachable", async () => {
+  const app = await open("./probes/onboarding/App.tsx", { platform: "macos", width: 720, height: 700 });
+  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
   const root = app.layout("id:onboarding");
-  const actions = app.layout("id:onboarding-actions");
-  const primary = app.layout("id:onboarding-primary");
-  const disclosure = app.layout("id:onboarding-disclosure");
+  const surface = app.layout("id:probe-surface");
+  const action = app.layout("id:onboarding-primary");
   expect(root).not.toBeNull();
-  expect(actions).not.toBeNull();
-  expect(primary).not.toBeNull();
-  expect(disclosure).not.toBeNull();
-  expect(app.window("console").state()?.contentBounds.size.width).toBe(720);
-  expect(app.window("console").state()?.contentBounds.size.height).toBe(560);
+  expect(surface).not.toBeNull();
+  expect(action).not.toBeNull();
+  // The product view is the fixed 720 x 560 compact surface inside the probe window.
+  expect(surface!.width).toBe(720);
+  expect(surface!.height).toBe(560);
+  expect(root!.width).toBe(720);
+  expect(root!.height).toBe(560);
 
-  const bottom = root!.y + root!.height;
-  expect(primary!.clipped).toBe(false);
-  expect(disclosure!.clipped).toBe(false);
-  expect(actions!.clipped).toBe(false);
-  expect(actions!.y >= disclosure!.y + disclosure!.height).toBe(true);
-  expect(bottom - (primary!.y + primary!.height) >= 8).toBe(true);
-  expect(bottom - (disclosure!.y + disclosure!.height) >= 4).toBe(true);
+  // The fixed action bar stays inside the surface even while the guide is expanded.
+  const bottom = surface!.y + surface!.height;
+  expect(action!.clipped).toBe(false);
+  expect(bottom - (action!.y + action!.height) >= 8).toBe(true);
 
-  await app.press("id:onboarding-disclosure");
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("▾ 会检查什么")), { timeout: 10000 });
+  // The guide's copy control is reachable in the one body scroll surface.
+  await app.scroll("id:onboarding-scroll", 400);
+  await app.waitUntil(() => app.layout("id:guide-copy-1")?.clipped === false, { timeout: 10000 });
   expect(app.layout("id:onboarding-primary")!.clipped).toBe(false);
 });
 
@@ -299,22 +377,24 @@ test("Settings reports its intrinsic height, and the expanded licence grows it",
 
 test("the Pet entry raises the console without opening settings", async () => {
   const app = await open("./App.tsx", DESKTOP);
-  await app.window("console").pressClose();
-  expect(app.window("console").state()).toMatchObject({ visible: false });
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
   await app.press("id:pet-worker");
   await app.waitUntil(() => app.window("console").state()?.visible === true, { timeout: 15000 });
-  expect(app.texts()).toContain("检查已有环境");
+  expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
+  expect(app.shows("id:hub-settings")).toBe(false);
   expect(app.window("pet").state()).toMatchObject({ focused: false });
 });
 
-test("dragging the Pet worker does not open the console", async () => {
+test("dragging the Pet worker never changes the console surface", async () => {
   const app = await open("./App.tsx", DESKTOP);
-  await app.window("console").pressClose();
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
   await app.drag("id:pet-worker", { x: 28, y: 20 });
   await app.wait(150);
-  expect(app.window("console").state()).toMatchObject({ visible: false });
+  expect(app.window("console").state()).toMatchObject({ visible: true });
+  expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
+  expect(app.windowIds()).toEqual(["console", "pet"]);
 });
 
 test("without the application capability the shortcut, login and quit are refused", async () => {

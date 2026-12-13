@@ -5,7 +5,7 @@
  */
 import type { FactoryGuideStep } from "./engine-flow";
 
-export type GuideCopyResult = "copied" | "failed" | "missing";
+export type GuideCopyResult = "copied" | "unconfirmed" | "failed" | "missing";
 
 /** The only clipboard surface this needs; NSH's `Clipboard` satisfies it. */
 export interface GuideClipboard {
@@ -14,12 +14,14 @@ export interface GuideClipboard {
 
 export const COPY_COMMAND_LABEL = "复制命令";
 export const COPIED_LABEL = "已复制";
+export const COPY_UNCONFIRMED_LABEL = "已请求复制，请手动确认";
 export const COPY_FAILED_LABEL = "复制失败，请手动选择命令";
 
 /**
  * Copies the step's own command: an absent or empty command writes nothing and reports
- * `missing`; a refused or throwing write reports `failed`; `written` and `requested` both count
- * as copied because the platform will not read the clipboard back to tell.
+ * `missing`; a refused or throwing write reports `failed`; `written` is the only confirmed
+ * success, while `requested` means the platform accepted the call without telling whether the
+ * clipboard changed, so it is reported as unconfirmed rather than copied.
  */
 export async function copyGuideCommand(
   step: Pick<FactoryGuideStep, "command">,
@@ -29,7 +31,8 @@ export async function copyGuideCommand(
   if (command === undefined || command.length === 0) return "missing";
   try {
     const result = await clipboard.writeText(command);
-    return result === "failed" ? "failed" : "copied";
+    if (result === "written") return "copied";
+    return result === "requested" ? "unconfirmed" : "failed";
   } catch {
     return "failed";
   }
