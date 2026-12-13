@@ -142,7 +142,6 @@ mount(() => (
     >
       <ReadinessHull
         login={login.state}
-        shortcut={CONSOLE_SHORTCUT}
         updater={{
           updater: appUpdater().state,
           onCheckUpdate: () => void appUpdater().check(),
@@ -152,8 +151,6 @@ mount(() => (
           onWithdrawUpdate: () => void appUpdater().withdraw(),
         }}
         onToggleLogin={login.toggle}
-        onHide={() => consoleWindow()?.hide()}
-        onQuit={() => Application.quit()}
         onboarding={<OnboardingView flow={onboardingFlow} />}
         settingsOpen={settingsOpen}
         onToggleSettings={() => settingsOpen.set(!settingsOpen())}

@@ -3,13 +3,8 @@ import { expect, open, test } from "nsh/test";
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
 // and on `nsh test App.test.tsx --target macos`.
 const DESKTOP = { platform: "macos" } as const;
-const NOT_MIGRATED = " 未迁移 / Not migrated";
-const EXTERNAL_FIRST = " 外部优先接入 / External-first check:";
-const NODE_EXTERNAL_DETAIL =
-  "优先复用外部 Node 与 DSH；应用只检查，不安装或改动环境 / Reuses external Node and DSH; check only, never installs or mutates";
 
-
-test("the console opens on the external-first onboarding start scene and keeps host status truthful", async () => {
+test("the console opens on the external-first onboarding start scene", async () => {
   const app = await open("./App.tsx", DESKTOP);
   const texts = app.texts();
   expect(texts).toContain("连接你的 Foreman");
@@ -27,140 +22,109 @@ test("the console opens on the external-first onboarding start scene and keeps h
   expect(installClaims).not.toContain("安装");
   expect(texts).not.toContain("登录");
   expect(texts.join("\n")).not.toContain("in-app install/onboarding pending");
-
-  await app.press("id:shell-details");
-  await app.waitUntil(() => app.texts().includes("Host ready"), { timeout: 15000 });
-  const expanded = app.texts();
-  expect(expanded).toContain("主机:NSH 已就绪");
-  expect(expanded).toContain("宿主接入未完成 (Host integration incomplete)");
-  expect(expanded).toContain("node-runtime iter-10" + EXTERNAL_FIRST + NODE_EXTERNAL_DETAIL);
-  expect(expanded.some((text) => text.startsWith("sign-in iter-10" + EXTERNAL_FIRST))).toBe(true);
-  expect(expanded.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(5);
-  expect(expanded.join("\n")).not.toContain("I-000301");
+  // Before setup completes, no Settings, update, host-status or Hub surface renders.
+  expect(app.shows("id:appearance-settings")).toBe(false);
+  expect(app.shows("id:updates")).toBe(false);
+  expect(app.shows("id:hub-settings")).toBe(false);
 });
 
-const ACTIONS = ["检查更新", "重试完成更新", "重试撤回", "下载更新", "立即重启安装"] as const;
+const ACTIONS = ["检查更新", "重新确认更新", "重试撤回", "下载更新", "立即重启安装"] as const;
 
-test("the update panel offers exactly one action and accepts its press", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:shell-details");
-  // The hull scrolls on the native viewport: bring the update panel into
+test("the Settings update panel offers exactly one action and accepts its press", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.press("id:hub-settings");
+  // Settings scrolls on the native viewport: bring the update section into
   // view, as a user would, before asserting and pressing it.
-  await app.scroll("id:updates", 800);
+  await app.scroll("id:hub-scroll", 800);
   await app.waitUntil(
     () => {
       const texts = app.texts();
       return (
-        texts.includes("更新 (Updates)") &&
-        texts.some((text) => text.startsWith("当前 / Current:")) &&
-        texts.some((text) => text.startsWith("锁定 / Lock:")) &&
-        texts.some((text) => text.startsWith("更新:"))
+        texts.includes("应用更新") &&
+        texts.some((text) => text.startsWith("当前版本")) &&
+        texts.some((text) => text.startsWith("尚未检查更新"))
       );
     },
     { timeout: 15000 },
   );
-  // The environment decides the resting state (in the headless runner the
-  // app has no data directory, so mount settlement waits for 重试完成更新);
-  // exactly one action is offered either way.
   const actions = () => app.texts().filter((text) => (ACTIONS as readonly string[]).includes(text));
   expect(actions()).toHaveLength(1);
   await app.press("id:update-action");
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:")) && actions().length === 1, {
-    timeout: 15000,
-  });
+  await app.waitUntil(
+    () => app.texts().some((text) => text.startsWith("发现新版本")) && actions().length === 1,
+    { timeout: 15000 },
+  );
 });
 
-test("the panel action drives a real controller through check, download and restart", async () => {
+test("the Settings action drives a real controller through check, download and restart", async () => {
   const app = await open("./probes/update-action/App.tsx", DESKTOP);
-  await app.scroll("id:updates", 800);
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
+  await app.press("id:hub-settings");
+  await app.scroll("id:hub-scroll", 800);
+  await app.waitUntil(() => app.texts().includes("尚未检查更新。"), { timeout: 15000 });
   await app.press("id:update-action");
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:发现新版本 0.2.0")), {
-    timeout: 15000,
-  });
+  await app.waitUntil(() => app.texts().includes("发现新版本 0.2.0。"), { timeout: 15000 });
   await app.press("id:update-action");
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:已下载并校验")), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("更新已下载，重启后完成安装。"), { timeout: 15000 });
   await app.press("id:update-action");
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:已提交安装")), { timeout: 15000 });
-  // The restart committed: the panel is verifying and offers no action.
+  await app.waitUntil(() => app.texts().includes("正在确认安装结果…"), { timeout: 15000 });
+  // The restart committed: Settings is verifying and offers no action.
   expect(app.texts().some((text) => (ACTIONS as readonly string[]).includes(text))).toBe(false);
 });
 
-test("a non-onboarding console returns from Settings to the updates panel", async () => {
+test("the Hub opens Settings and Back returns to it", async () => {
   const app = await open("./probes/update-action/App.tsx", DESKTOP);
-  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
-  await app.press("id:settings-open");
-  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("设置已完成");
+  expect(app.shows("id:appearance-settings")).toBe(false);
 
-  // The console toolbar stays in the Settings destination, so Settings never
-  // traps a non-onboarding user away from the update controls.
-  await app.press("id:shell-details");
-  await app.scroll("id:updates", 800);
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
-  await app.press("id:update-action");
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:发现新版本 0.2.0")), {
-    timeout: 15000,
-  });
+  await app.press("id:hub-settings");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("设置");
+
+  await app.press("id:settings-back");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.shows("id:appearance-settings")).toBe(false);
 });
 
-test("a restored rollback stays visible in the update panel, honestly reported", async () => {
+test("a restored rollback stays visible in Settings, honestly reported", async () => {
   const app = await open("./probes/update-panel/App.tsx", DESKTOP);
-  const texts = app.texts();
-  // The real rolled-back payload carries no version details after marker
-  // removal: the line names the failed trial and the kept copy instead.
-  expect(texts.some((text) => text.startsWith("回滚:试用更新失败") && text.includes("已回退"))).toBe(true);
-  expect(texts.some((text) => text.includes("已恢复 / restored"))).toBe(true);
-  expect(texts.some((text) => text.includes("失败副本 /tmp/mstar/updates/App.app.failed-1"))).toBe(true);
+  await app.waitUntil(
+    () => app.texts().includes("上次更新未成功，已恢复到原来的版本。"),
+    { timeout: 15000 },
+  );
+  expect(app.texts().join("\n")).not.toContain("/tmp/");
 });
 
 test("a pending snapshot stops claiming pending once the settle clears it", async () => {
   const app = await open("./probes/update-settle/App.tsx", DESKTOP);
-  // The probe seeds the panel with the pending snapshot the controller
+  // The probe seeds Settings with the pending snapshot the controller
   // exposes while settlement runs: the line must be there before anything
   // settles, so the test cannot pass early against a stale snapshot.
-  await app.waitUntil(
-    () => app.texts().some((text) => text.startsWith("回滚:pending") && text.includes("helper 运行中")),
-    { timeout: 15000 },
-  );
+  await app.waitUntil(() => app.texts().includes("上次更新正在确认。"), { timeout: 15000 });
   await app.press("id:settle-now");
   // completeUpdate() and the post-settle updateStatus() refresh have run.
   await app.waitUntil(() => app.texts().includes("settle-complete"), { timeout: 15000 });
-  const texts = app.texts();
-  expect(texts.some((text) => text.startsWith("回滚:pending"))).toBe(false);
-  expect(texts.some((text) => text.includes("helper 运行中"))).toBe(false);
+  expect(app.texts()).not.toContain("上次更新正在确认。");
 });
 
-test("an install failure shows the withdrawal refusal beside it, with its retry", async () => {
+test("an install failure shows its recovery beside it, with the retry", async () => {
   const app = await open("./probes/update-error/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:update-error"), { timeout: 15000 });
   const texts = app.texts();
-  const line = texts.find((text) => text.startsWith("更新:失败")) ?? "";
-  expect(line.includes("ERR_REPLACE_FAILED")).toBe(true);
-  expect(line.includes("the bundle could not be replaced")).toBe(true);
-  expect(line.includes("WITHDRAW_REFUSED")).toBe(true);
-  expect(line.includes("the helper is wedged")).toBe(true);
+  expect(texts).toContain("更新未完成，自动清理也未完成。");
   expect(texts).toContain("重试撤回");
+  expect(texts.join("\n")).not.toMatch(/ERR_|WITHDRAW_|the bundle|helper is wedged/);
 });
 
-test("the shortcut shows what the system answered, never a bare claim", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:shell-details");
-  await app.waitUntil(
-    () => app.texts().some((text) => text.startsWith("快捷键:") && text !== "快捷键:正在向系统注册"),
-    { timeout: 15000 },
-  );
-  const line = app.texts().find((text) => text.startsWith("快捷键:")) ?? "";
-  expect(["快捷键:已注册", "快捷键:不可用(系统拒绝或超时未响应)"]).toContain(line);
-});
-
-test("the login state is read from the system", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:shell-details");
-  await app.waitUntil(
-    () => app.texts().some((text) => text.startsWith("开机启动:") && text !== "开机启动:读取中"),
-    { timeout: 15000 },
-  );
-  const line = app.texts().find((text) => text.startsWith("开机启动:")) ?? "";
-  expect(["开机启动:已开启", "开机启动:已关闭", "开机启动:不可用"]).toContain(line);
+test("start-at-login is shown and changed from Settings", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.press("id:hub-settings");
+  await app.waitUntil(() => app.shows("id:login"), { timeout: 15000 });
+  expect(app.texts()).toContain("已关闭");
+  expect(app.texts()).toContain("开启开机启动");
+  await app.press("id:login");
+  await app.waitUntil(() => app.texts().includes("已开启"), { timeout: 15000 });
+  expect(app.texts()).toContain("关闭开机启动");
 });
 
 test("mounts one production pet overlay that never takes focus", async () => {
@@ -257,7 +221,7 @@ test("the real App starts a bounded environment check and keeps its live state a
   expect(app.window("console").state()).toMatchObject({ visible: false });
 });
 
-test("the compact console shows the whole onboarding action above the footer", async () => {
+test("the compact console shows the whole onboarding action inside the window", async () => {
   const app = await open("./App.tsx", { platform: "macos", width: 720, height: 560 });
   await app.waitUntil(() => app.shows("id:onboarding-primary"), { timeout: 15000 });
   const root = app.layout("id:onboarding");
@@ -285,19 +249,17 @@ test("the compact console shows the whole onboarding action above the footer", a
 });
 
 test("Settings shows the fixed Factory Soft dark default and the shipped MIT notice", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:shell-details");
-  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
-  await app.press("id:settings-open");
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.press("id:hub-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
   const texts = app.texts();
-  expect(texts).toContain("深色 / Dark");
+  expect(texts).toContain("深色");
   expect(texts).toContain("晨星柔光 · Factory Soft");
   expect(texts).not.toContain("浅色");
   expect(texts).not.toContain("跟随系统");
   expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
 
-  await app.scroll("id:settings-panel", 800);
+  await app.scroll("id:hub-scroll", 800);
   await app.press("id:appearance-license-toggle");
   await app.waitUntil(
     () => app.texts().some((text) => text.includes("Copyright (c) 2026 DesignMe")),
@@ -307,23 +269,32 @@ test("Settings shows the fixed Factory Soft dark default and the shipped MIT not
   expect(app.storage()["factory-soft.appearance"]).toBeUndefined();
 });
 
-test("opening Settings after scrolling the drawer keeps the title and first row visible", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.press("id:shell-details");
-  await app.waitUntil(() => app.shows("id:settings-open"), { timeout: 15000 });
-  await app.scroll("id:settings-panel", 100);
-  await app.press("id:settings-open");
+test("Settings keeps its title and first section visible in one scroll", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.press("id:hub-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
-  const panel = app.layout("id:settings-panel");
-  const title = app.layout("text:设置 (Settings)");
-  const first = app.layout("id:appearance-default");
-  expect(panel).not.toBeNull();
+  const scroll = app.layout("id:hub-scroll");
+  const title = app.layout("id:settings-title");
+  const first = app.layout("id:updates");
+  expect(scroll).not.toBeNull();
   expect(title).not.toBeNull();
   expect(first).not.toBeNull();
   expect(title!.clipped).toBe(false);
-  expect(title!.y).toBeGreaterThanOrEqual(panel!.y);
+  expect(title!.y).toBeGreaterThanOrEqual(scroll!.y);
   expect(first!.clipped).toBe(false);
-  expect(first!.y + first!.height).toBeLessThanOrEqual(panel!.y + panel!.height);
+  expect(first!.y + first!.height).toBeLessThanOrEqual(scroll!.y + scroll!.height);
+});
+
+test("Settings reports its intrinsic height, and the expanded licence grows it", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  const measured = () =>
+    Number(app.texts().find((text) => text.startsWith("measured="))?.slice("measured=".length) ?? 0);
+  await app.press("id:hub-settings");
+  await app.waitUntil(() => measured() > 0, { timeout: 15000 });
+  const collapsed = measured();
+  await app.scroll("id:hub-scroll", 800);
+  await app.press("id:appearance-license-toggle");
+  await app.waitUntil(() => measured() > collapsed, { timeout: 15000 });
 });
 
 test("the Pet entry raises the console without opening settings", async () => {
