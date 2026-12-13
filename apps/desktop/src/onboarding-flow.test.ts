@@ -4,9 +4,12 @@ import { createExternalDshController } from "./dsh-check-controller";
 import { buildEnvironmentGuidance, EXTERNAL_REFERENCE } from "./external-guidance";
 import type { HostProofTransport } from "./host-proof";
 import { createExternalNodeController } from "./node-check-controller";
+import { SIGN_IN_HEADING, type SignInEnvironment } from "./dsh-sign-in";
 import {
   createCycleBoundAccountController,
   createOnboardingFlow,
+  CREATE_PROFILE_LABEL,
+  PROFILE_CREATE_FAILED,
   type AccountCheckController,
   type AccountControllerSnapshot,
   type DshCheckController,
@@ -20,6 +23,13 @@ import {
 } from "./onboarding-flow";
 
 const LOCK = { node: "24.23.0", dsh: "0.2.3-alpha.3" } as const;
+const HOME = "/Users/tester";
+const DATA_DIR = `${HOME}/Library/Application Support/dev.42ch.mstar-factory`;
+const SIGN_IN_ENV = { platform: "macos", dataDir: DATA_DIR, home: HOME } as const;
+const SIGN_IN_COMMAND =
+  `cd "$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman/workspace" && ` +
+  `HOME="$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman" ` +
+  `DSH_HOME="$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman/dsh-home" dsh web`;
 const NODE_PASS: VerifiedNodeProof = {
   cycleId: "c1",
   attemptId: 1,
@@ -58,7 +68,7 @@ function nodeSnap(overrides: Partial<NodeControllerSnapshot> = {}): NodeControll
 }
 
 function dshSnap(overrides: Partial<DshControllerSnapshot> = {}): DshControllerSnapshot {
-  return { status: "idle", cycleId: "c1", attemptId: 0, previouslyVerified: false, ...overrides };
+  return { status: "idle", cycleId: "c1", attemptId: 0, profile: null, previouslyVerified: false, ...overrides };
 }
 
 function accountSnap(overrides: Partial<AccountControllerSnapshot> = {}): AccountControllerSnapshot {
@@ -71,7 +81,12 @@ const nodeMissingGuide = (nodeFound: boolean, dshFound: boolean) =>
 const nodeRangeGuide = () =>
   buildEnvironmentGuidance("incompatible", LOCK, { nodeFound: true, dshFound: false });
 
-function harness() {
+function harness(
+  options: {
+    readonly createForemanProfile?: () => Promise<"created" | "exists" | "failed">;
+    readonly signInEnvironment?: () => SignInEnvironment;
+  } = {},
+) {
   let nodeState = nodeSnap();
   let dshState = dshSnap();
   let accountState = accountSnap();
@@ -142,7 +157,15 @@ function harness() {
     },
   };
 
-  const flow = createOnboardingFlow({ node, dsh, account, reference: () => LOCK });
+  const flow = createOnboardingFlow({
+    node,
+    dsh,
+    account,
+    signInEnvironment: options.signInEnvironment ?? (() => SIGN_IN_ENV),
+    ...(options.createForemanProfile === undefined
+      ? {}
+      : { createForemanProfile: options.createForemanProfile }),
+  });
   const stampNode = (next: NodeControllerSnapshot): NodeControllerSnapshot => {
     const cycleId = nodeState.cycleId;
     return {
@@ -419,27 +442,48 @@ test("both missing names Node first and never offers a DSH install yet", async (
   expect(JSON.stringify(vm.guide)).not.toContain("npm install");
 });
 
-test("DSH version, profile and transient failures stay distinct", async () => {
+test("DSH version, missing, unsafe, composition and transient failures stay distinct", async () => {
   const cases = [
     {
       code: "VERSION_MISMATCH",
       status: "incompatible" as const,
+      profile: null,
       guide: buildDshGuidance("incompatible", LOCK, "VERSION_MISMATCH"),
       title: "更换 DSH 版本",
       statusText: "版本不兼容",
       hasCommand: true,
     },
     {
-      code: "PROFILE_MISMATCH",
+      code: "PROFILE_MISSING",
       status: "incompatible" as const,
-      guide: buildDshGuidance("incompatible", LOCK, "PROFILE_MISMATCH"),
-      title: "准备 Foreman 专用配置",
+      profile: "missing" as const,
+      guide: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      title: "创建 Foreman 专用配置",
+      statusText: "缺少专用配置",
+      hasCommand: false,
+    },
+    {
+      code: "PROFILE_UNSAFE",
+      status: "incompatible" as const,
+      profile: "unsafe" as const,
+      guide: buildDshGuidance("incompatible", LOCK, "PROFILE_UNSAFE"),
+      title: "修复专用配置目录",
+      statusText: "缺少专用配置",
+      hasCommand: false,
+    },
+    {
+      code: "COMPOSITION_MISMATCH",
+      status: "incompatible" as const,
+      profile: "composition" as const,
+      guide: buildDshGuidance("incompatible", LOCK, "COMPOSITION_MISMATCH"),
+      title: "检查现有专用配置",
       statusText: "缺少专用配置",
       hasCommand: false,
     },
     {
       code: "TIMEOUT",
       status: "unverified" as const,
+      profile: null,
       guide: buildDshGuidance("unverified", LOCK, "TIMEOUT"),
       title: "重新确认 DSH",
       statusText: "暂时无法确认",
@@ -456,6 +500,7 @@ test("DSH version, profile and transient failures stay distinct", async () => {
       dshSnap({
         status: candidate.status,
         code: candidate.code,
+        profile: candidate.profile,
         guidance: candidate.guide,
         attemptId: 1,
       }),
@@ -469,11 +514,248 @@ test("DSH version, profile and transient failures stay distinct", async () => {
     expect(vm.rows[1]?.status).toBe(candidate.statusText);
     expect(vm.guide?.title).toBe(candidate.title);
     expect(vm.guide?.steps.some((step) => step.command !== undefined)).toBe(candidate.hasCommand);
+    // No adapter-owned action without an injected creator, and never on a version/unsafe gap.
+    expect(vm.guide?.action).toBeUndefined();
     if (candidate.hasCommand) {
       expect(vm.guide?.steps.some((step) => step.command === DSH_INSTALL)).toBe(true);
     }
     expect(JSON.stringify(vm.guide)).not.toContain("不会");
   }
+});
+
+test("a missing dedicated target offers one deliberate creation and rechecks once", async () => {
+  const gate = deferred<"created" | "exists" | "failed">();
+  let created = 0;
+  const h = harness({
+    createForemanProfile: () => {
+      created += 1;
+      return gate.promise;
+    },
+  });
+  h.flow.start();
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  h.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+
+  const vm = h.flow.state();
+  expect(vm.scene).toBe("mismatch");
+  expect(vm.guide?.title).toBe("创建 Foreman 专用配置");
+  expect(vm.guide?.action?.label).toBe(CREATE_PROFILE_LABEL);
+  expect(vm.guide?.action?.busy).toBe(false);
+  expect(vm.guide?.action?.failure).toBeNull();
+  expect(created).toBe(0); // no automatic write
+
+  vm.guide!.action!.run();
+  expect(created).toBe(1);
+  expect(h.flow.state().guide?.action?.busy).toBe(true);
+  h.flow.state().guide!.action!.run(); // duplicate press ignored
+  expect(created).toBe(1);
+
+  gate.resolve("created");
+  await settle();
+  expect(h.calls.dsh).toBe(2); // exactly one recheck
+  h.resolveDsh(dshSnap({ status: "verified", verifiedTarget: DSH_PASS.verifiedTarget, attemptId: 2 }));
+  await settle();
+  expect(h.flow.state().scene).toBe("login");
+  expect(h.flow.state().guide).toBeNull();
+});
+
+test("an existing dedicated target counts as success and a failure stays actionable", async () => {
+  const existsGate = deferred<"created" | "exists" | "failed">();
+  const exists = harness({ createForemanProfile: () => existsGate.promise });
+  exists.flow.start();
+  exists.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  exists.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+  exists.flow.state().guide!.action!.run();
+  existsGate.resolve("exists");
+  await settle();
+  expect(exists.calls.dsh).toBe(2);
+
+  const failedGate = deferred<"created" | "exists" | "failed">();
+  const failed = harness({ createForemanProfile: () => failedGate.promise });
+  failed.flow.start();
+  failed.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  failed.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+  failed.flow.state().guide!.action!.run();
+  failedGate.resolve("failed");
+  await settle();
+
+  const after = failed.flow.state();
+  expect(failed.calls.dsh).toBe(1); // no recheck after a failed write
+  expect(after.guide?.action?.busy).toBe(false);
+  expect(after.guide?.action?.failure).toBe(PROFILE_CREATE_FAILED);
+  expect(after.scene).toBe("mismatch");
+  expect(after.guide?.action?.label).toBe(CREATE_PROFILE_LABEL);
+  expect(JSON.stringify(after.guide)).not.toMatch(/ENOENT|EACCES|Error:/);
+});
+
+test("profile creation never rechecks a superseded cycle or a disposed journey", async () => {
+  const staleGate = deferred<"created" | "exists" | "failed">();
+  let staleCalls = 0;
+  const stale = harness({
+    createForemanProfile: () => {
+      staleCalls += 1;
+      return staleGate.promise;
+    },
+  });
+  stale.flow.start();
+  stale.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  stale.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+  const action = stale.flow.state().guide!.action!;
+  action.run();
+  stale.flow.state().primaryAction!.run(); // a new environment cycle starts
+  staleGate.resolve("created");
+  await settle();
+  expect(staleCalls).toBe(1);
+  expect(stale.calls.dsh).toBe(1); // the old cycle's success cannot recheck
+
+  const disposedGate = deferred<"created" | "exists" | "failed">();
+  let disposedCalls = 0;
+  const disposed = harness({
+    createForemanProfile: () => {
+      disposedCalls += 1;
+      return disposedGate.promise;
+    },
+  });
+  disposed.flow.start();
+  disposed.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  disposed.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+  const staleAction = disposed.flow.state().guide!.action!;
+  disposed.flow.dispose();
+  staleAction.run();
+  expect(disposedCalls).toBe(0); // a disposed journey's stale action starts nothing
+  await settle();
+  expect(disposed.calls.dsh).toBe(1);
+});
+
+test("a version or unsafe gap never offers profile creation even when one is injected", async () => {
+  const cases = [
+    { code: "VERSION_MISMATCH", profile: null },
+    { code: "PROFILE_UNSAFE", profile: "unsafe" },
+    { code: "COMPOSITION_MISMATCH", profile: "composition" },
+  ] as const;
+  for (const candidate of cases) {
+    const h = harness({ createForemanProfile: () => Promise.resolve("created") });
+    h.flow.start();
+    h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+    await settle();
+    h.resolveDsh(
+      dshSnap({
+        status: "incompatible",
+        code: candidate.code,
+        profile: candidate.profile,
+        guidance: buildDshGuidance("incompatible", LOCK, candidate.code),
+        attemptId: 1,
+      }),
+    );
+    await settle();
+    expect(h.flow.state().guide?.action).toBeUndefined();
+  }
+});
+
+test("sign-in steps appear only after an answer asks for authorization", async () => {
+  const h = harness();
+  h.verifiedEnv();
+  expect(h.flow.state().scene).toBe("login");
+  expect(h.flow.state().guide).toBeNull(); // already authorized users see no re-login flash
+
+  h.flow.state().primaryAction!.run();
+  h.resolveAccount(accountSnap({ status: "unauthenticated", code: "ACCOUNT_ROUTE_UNAVAILABLE" }));
+  await settle();
+  const unauthorized = h.flow.state();
+  expect(unauthorized.scene).toBe("login");
+  expect(unauthorized.primaryAction?.label).toBe("重新检查账号");
+  expect(unauthorized.guide?.title).toBe(SIGN_IN_HEADING);
+  const command = unauthorized.guide?.steps.find((step) => step.command !== undefined)?.command;
+  expect(command).toBe(SIGN_IN_COMMAND);
+  expect(command).toContain("&&");
+  expect(command).not.toBe("dsh web");
+  expect(JSON.stringify(unauthorized.guide)).not.toContain("/Users/");
+  expect(JSON.stringify(unauthorized.guide)).not.toContain("~/.dsh");
+  expect(command).toContain("DSH_HOME=");
+
+  h.flow.state().primaryAction!.run();
+  h.resolveAccount(accountSnap({ status: "expired", code: "ACCOUNT_QUERY_FAILED" }));
+  await settle();
+  expect(h.flow.state().scene).toBe("expired");
+  expect(h.flow.state().guide?.title).toBe(SIGN_IN_HEADING);
+
+  h.flow.state().primaryAction!.run();
+  h.resolveAccount(
+    accountSnap({
+      status: "verified",
+      completion: { complete: true, cycleId: "c1", conversationReady: false, dispatchReady: false },
+    }),
+  );
+  await settle();
+  expect(h.flow.state().scene).toBe("ok");
+  expect(h.flow.state().guide).toBeNull();
+});
+
+test("a non-standard data directory shows recovery copy instead of a sign-in command", async () => {
+  const h = harness({
+    signInEnvironment: () => ({ platform: "macos", dataDir: "/tmp/other-data", home: HOME }),
+  });
+  h.verifiedEnv();
+  h.flow.state().primaryAction!.run();
+  h.resolveAccount(accountSnap({ status: "unauthenticated", code: "ACCOUNT_ROUTE_UNAVAILABLE" }));
+  await settle();
+
+  const vm = h.flow.state();
+  expect(vm.guide?.title).toBe(SIGN_IN_HEADING);
+  expect(vm.guide?.steps.some((step) => step.command !== undefined)).toBe(false);
+  expect(JSON.stringify(vm.guide)).toContain("重新打开应用");
+  expect(JSON.stringify(vm.guide)).not.toContain("/tmp/other-data");
+  expect(JSON.stringify(vm.guide)).not.toContain("/Users/");
 });
 
 test("a Node timeout is recovery, never an install claim", async () => {
@@ -511,6 +793,27 @@ test("stopping drops the late reply and never grants a completion", async () => 
   expect(h.flow.state().scene).toBe("stopped");
   expect(h.calls.dsh).toBe(0);
   expect(h.flow.state().finished).toBe(false);
+});
+
+test("disposing the journey stops its waits and detaches its listeners", async () => {
+  const h = harness();
+  let notified = 0;
+  h.flow.subscribe(() => {
+    notified += 1;
+  });
+  h.flow.start();
+  const before = notified;
+
+  h.flow.dispose();
+  expect(h.calls.stop).toBeGreaterThan(0);
+
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS }));
+  await settle();
+  expect(h.calls.dsh).toBe(0);
+  expect(notified).toBe(before);
+
+  h.flow.start();
+  expect(h.calls.node).toBe(1);
 });
 
 test("a real away and return retries an installation wait exactly once", async () => {
@@ -800,7 +1103,12 @@ function realControllers(script: {
   });
   const dsh = createExternalDshController({ transport, reference: EXTERNAL_REFERENCE });
   const account = createCycleBoundAccountController({ transport });
-  const flow = createOnboardingFlow({ node, dsh, account, reference: () => EXTERNAL_REFERENCE });
+  const flow = createOnboardingFlow({
+    node,
+    dsh,
+    account,
+    signInEnvironment: () => SIGN_IN_ENV,
+  });
   return { flow, node, dsh, account };
 }
 

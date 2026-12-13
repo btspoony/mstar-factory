@@ -43,6 +43,10 @@ export type DshCheckCode = HostProofReasonCode | "NODE_PREREQUISITE_MISSING";
 
 export type DshCheckStatus = "verified" | "missing" | "incompatible" | "unverified" | "stopped";
 
+/** Which dedicated-target gap the answer named, when the composition itself is the blocker.
+ * A version mismatch is not a profile gap: replacing DSH is then the only supported remedy. */
+export type DshProfileGap = "missing" | "unsafe" | "composition";
+
 /** What a current pass binds for the account stage: opaque identities, never paths, and
  * never null — a receipt that cannot name them is unverified. */
 export interface VerifiedDshTarget {
@@ -58,6 +62,8 @@ export interface DshCheckResult {
   readonly code: DshCheckCode | null;
   readonly summary: string;
   readonly observedVersion: string | null;
+  /** The dedicated-target gap this answer proved; null for every other outcome. */
+  readonly profile: DshProfileGap | null;
   readonly verifiedTarget?: VerifiedDshTarget;
 }
 
@@ -98,16 +104,54 @@ function guidanceFor(
       ],
     };
   }
+  if (code === "PROFILE_UNSAFE") {
+    return {
+      heading: "修复专用配置目录",
+      steps: [
+        {
+          title: "检查专用配置目录",
+          detail: "专用配置目录可能被其他用户或链接占用，应用无法安全使用它；请先修复目录归属，再回到应用重新检查。",
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  if (code === "COMPOSITION_MISMATCH") {
+    return {
+      heading: "检查现有专用配置",
+      steps: [
+        {
+          title: "确认现有配置",
+          detail: "现有 Foreman 专用配置不符合要求；请在外部准备符合要求的专用配置，应用只读取检查结果。",
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  if (code === "PROFILE_MISSING") {
+    // The target itself is missing: the journey may offer its deliberate one-click creation.
+    return {
+      heading: "创建 Foreman 专用配置",
+      steps: [
+        {
+          title: "确认已有组件",
+          detail: "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
+        },
+        {
+          title: "创建专用配置",
+          detail: "点击下方「创建 Foreman 配置」；应用只创建缺少的专用配置，已有文件保持不变。",
+        },
+        RETURN_STEP,
+      ],
+    };
+  }
+  // Any other configured-but-unusable profile is not offered for automatic creation.
   return {
-    heading: "准备 Foreman 专用配置",
+    heading: "检查现有专用配置",
     steps: [
       {
-        title: "确认已有组件",
-        detail: "Node.js 和 DSH 已找到，还差 Foreman 专用配置。",
-      },
-      {
-        title: "专用配置",
-        detail: "当前版本还没有提供专用配置的安装方式；配置准备好后回到应用重新检查。",
+        title: "确认现有配置",
+        detail: "现有 Foreman 专用配置不符合要求；请在外部准备符合要求的专用配置，应用只读取检查结果。",
       },
       RETURN_STEP,
     ],
@@ -130,7 +174,27 @@ export function buildDshGuidance(
 }
 
 function unverified(summary: string): DshCheckResult {
-  return { status: "unverified", code: "MALFORMED_RESPONSE", summary: redactHostText(summary), observedVersion: null };
+  return {
+    status: "unverified",
+    code: "MALFORMED_RESPONSE",
+    summary: redactHostText(summary),
+    observedVersion: null,
+    profile: null,
+  };
+}
+
+/** The profile gap a code names; a version code never is one, so it cannot offer a target repair. */
+function profileGapOf(code: DshCheckCode | null): DshProfileGap | null {
+  switch (code) {
+    case "PROFILE_MISSING":
+      return "missing";
+    case "PROFILE_UNSAFE":
+      return "unsafe";
+    case "COMPOSITION_MISMATCH":
+      return "composition";
+    default:
+      return null;
+  }
 }
 
 function text(value: unknown): string | null {
@@ -150,19 +214,20 @@ export function evaluateExternalDshProof(
 ): DshCheckResult {
   const summary = redactHostText(envelope.summary);
   if (envelope.cycleId !== expected.cycleId) {
-    return { status: "unverified", code: "STALE_ATTEMPT", summary, observedVersion: null };
+    return { status: "unverified", code: "STALE_ATTEMPT", summary, observedVersion: null, profile: null };
   }
   if (envelope.outcome === "missing") {
-    return { status: "missing", code: envelope.code ?? "MISSING_TOOL", summary, observedVersion: null };
+    return { status: "missing", code: envelope.code ?? "MISSING_TOOL", summary, observedVersion: null, profile: null };
   }
   if (envelope.outcome === "incompatible") {
-    return { status: "incompatible", code: envelope.code ?? "COMPOSITION_MISMATCH", summary, observedVersion: null };
+    const code = envelope.code ?? "COMPOSITION_MISMATCH";
+    return { status: "incompatible", code, summary, observedVersion: null, profile: profileGapOf(code) };
   }
   if (envelope.outcome === "stopped") {
-    return { status: "stopped", code: envelope.code ?? "STOPPED_BY_USER", summary, observedVersion: null };
+    return { status: "stopped", code: envelope.code ?? "STOPPED_BY_USER", summary, observedVersion: null, profile: null };
   }
   if (envelope.outcome !== "verified") {
-    return { status: "unverified", code: envelope.code ?? "MALFORMED_RESPONSE", summary, observedVersion: null };
+    return { status: "unverified", code: envelope.code ?? "MALFORMED_RESPONSE", summary, observedVersion: null, profile: null };
   }
 
   const payload = envelope.payload;
@@ -186,7 +251,7 @@ export function evaluateExternalDshProof(
     return unverified("the dsh answer names a profile other than the locked query-only profile");
   }
   if (version !== expected.dshVersion) {
-    return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version };
+    return { status: "incompatible", code: "VERSION_MISMATCH", summary, observedVersion: version, profile: null };
   }
   if (dshHome === workspaceDir) {
     return unverified("the dsh answer names one target identity as both the dedicated home and workspace");
@@ -197,6 +262,7 @@ export function evaluateExternalDshProof(
     code: null,
     summary,
     observedVersion: version,
+    profile: null,
     verifiedTarget: { runtimeId: expected.runtimeId, version, profileId, dshHome, workspaceDir },
   };
 }

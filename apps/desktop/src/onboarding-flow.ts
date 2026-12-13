@@ -1,11 +1,27 @@
 /**
- * The guided setup view model over P54 (Node), P55 (DSH) and P56 (account) controllers.
- * It starts once, follows the two real checks in order, and publishes a row per component plus
- * one guide for the first blocker. Pure orchestration: no timers, no simulated progress, no
- * browser/terminal openers and no credential reads.
+ * The DSH engine's setup journey over P54 (Node), P55 (DSH) and P56 (account) controllers.
+ * It starts once, follows the two real checks in order, and publishes one row per component plus
+ * one guide for the first blocker. The generic engine selection flow owns which journey is
+ * active; everything DSH-specific stays here. Pure orchestration: no timers, no simulated
+ * progress, no browser/terminal openers and no credential reads.
  */
 import { createExternalAccountController } from "./account-check-controller";
-import type { DshGuidance } from "./dsh-check";
+import type { DshGuidance, DshProfileGap } from "./dsh-check";
+import {
+  currentSignInEnvironment,
+  buildSignInGuide,
+  type SignInEnvironment,
+} from "./dsh-sign-in";
+import type {
+  FactoryAction,
+  FactoryGuide,
+  FactoryGuideAction,
+  FactoryGuideStep,
+  FactoryJourney,
+  FactoryJourneyViewModel,
+  FactoryRow,
+  FactoryRowState,
+} from "./engine-flow";
 import type { ExternalGuidance } from "./external-guidance";
 import { satisfiesExternalNodeRange } from "./node-check";
 import { nodeTickEvidence } from "./node-check-controller";
@@ -27,54 +43,23 @@ export type OnboardingSceneId =
 
 export type OnboardingStage = 0 | 1 | 2;
 
-export interface OnboardingAction {
-  readonly label: string;
-  readonly run: () => void;
+export type OnboardingAction = FactoryAction;
+export type OnboardingGuideStep = FactoryGuideStep;
+export type OnboardingGuideAction = FactoryGuideAction;
+export type OnboardingGuide = FactoryGuide;
+export type OnboardingRowState = FactoryRowState;
+
+/** One always-visible setup row this engine owns: Node, then DSH. */
+export interface OnboardingRow extends FactoryRow {
+  readonly id: "node" | "dsh";
 }
 
-export type OnboardingRowId = "node" | "dsh";
-
-export type OnboardingRowState = "waiting" | "checking" | "verified" | "attention" | "stopped";
-
-/** One always-visible setup row: the component, what it does, and this cycle's true state. */
-export interface OnboardingRow {
-  readonly id: OnboardingRowId;
-  readonly label: string;
-  readonly purpose: string;
-  readonly state: OnboardingRowState;
-  readonly status: string;
-}
-
-export interface OnboardingGuideStep {
-  readonly title: string;
-  readonly detail: string;
-  /** The exact line the copy control duplicates; never executed by the application. */
-  readonly command?: string;
-}
-
-export interface OnboardingGuide {
-  readonly title: string;
-  readonly steps: readonly OnboardingGuideStep[];
-}
-
-export interface OnboardingViewModel {
+export interface OnboardingViewModel extends FactoryJourneyViewModel {
   readonly scene: OnboardingSceneId;
-  readonly stage: OnboardingStage;
-  /** Lit only when environment and account both hold fresh same-cycle proof. */
-  readonly litFactory: boolean;
-  readonly title: string;
-  readonly busy: boolean;
-  readonly needsAttention: boolean;
   readonly rows: readonly OnboardingRow[];
-  /** The first blocker's actionable steps; null once nothing blocks setup. */
   readonly guide: OnboardingGuide | null;
-  /** Only after the user enters the Hub from a valid completion. */
-  readonly finished: boolean;
   readonly primaryAction: OnboardingAction | null;
-  /** Only a running check offers 停止检查, alongside no primary action. */
   readonly secondaryAction: OnboardingAction | null;
-  readonly conversationReady: false;
-  readonly dispatchReady: false;
 }
 
 export type EnvironmentCheckStatus =
@@ -142,8 +127,9 @@ export interface DshControllerSnapshot {
   readonly verifiedTarget?: VerifiedDshTarget;
   /** `NODE_PREREQUISITE_MISSING` is the DSH stage's own refusal, never a host result. */
   readonly code?: string | null;
+  /** Which dedicated-target gap this answer proved; null otherwise. */
+  readonly profile: DshProfileGap | null;
   readonly previouslyVerified: boolean;
-  readonly summary?: string | null;
   /** Read-only guidance the controller published for its own blocking state. */
   readonly guidance?: DshGuidance | null;
 }
@@ -193,30 +179,23 @@ export interface AccountCheckController {
   reopenSnapshot(): AccountControllerSnapshot;
 }
 
-export interface ReleaseReference {
-  readonly node: string;
-  readonly dsh: string;
-}
+/** T8's one-click dedicated-profile creation; a deliberate act, never an automatic repair. */
+export type ForemanProfileOutcome = "created" | "exists" | "failed";
 
 export interface OnboardingFlowDeps {
   readonly node: NodeCheckController;
   readonly dsh: DshCheckController;
   readonly account: AccountCheckController;
-  /** Read from the app's native release lock at render time, never a second lock. */
-  readonly reference: () => ReleaseReference;
+  /** T8's callback, injected at the app root; absent means no one-click action is offered. */
+  readonly createForemanProfile?: () => Promise<ForemanProfileOutcome>;
+  /** The host's own data directory facts for the sign-in command; defaults to `process`. */
+  readonly signInEnvironment?: () => SignInEnvironment;
 }
 
-export interface OnboardingFlow {
+export interface OnboardingFlow extends FactoryJourney {
   state(): OnboardingViewModel;
-  /** The shell's one automatic launch; later calls are no-ops. */
-  start(): void;
-  /** A real away/return edge; only an installation wait rechecks, and only once. */
-  setFocused(focused: boolean): void;
-  /** Re-syncs from the controllers after the console window is shown again. */
   reopenSnapshot(): OnboardingViewModel;
-  /** Drops transient completion navigation and any in-flight reply. */
   reset(): OnboardingViewModel;
-  subscribe(listener: () => void): () => void;
 }
 
 type UiPhase = "idle" | "finished";
@@ -224,9 +203,12 @@ type UiPhase = "idle" | "finished";
 type BlockerReason = "missing" | "version" | "profile" | "unverified";
 
 interface Blocker {
-  readonly row: OnboardingRowId;
+  readonly row: "node" | "dsh";
   readonly reason: BlockerReason;
 }
+
+export const CREATE_PROFILE_LABEL = "创建 Foreman 配置";
+export const PROFILE_CREATE_FAILED = "创建专用配置失败，请确认磁盘空间和权限后重试。";
 
 const ATTENTION_SCENES: Readonly<Record<string, true>> = {
   missing: true,
@@ -409,16 +391,20 @@ export function createCycleBoundAccountController(
   };
 }
 
-/** Builds the onboarding flow over the P54–P56 controller contracts. */
+/** Builds the DSH journey over the P54–P56 controller contracts. */
 export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   let uiPhase: UiPhase = "idle";
   let operation = 0;
   let started = false;
+  let disposed = false;
   /** The installation step a real focus loss left from; one return consumes it. */
-  let away: { readonly row: OnboardingRowId; readonly cycleId: string } | null = null;
+  let away: { readonly row: "node" | "dsh"; readonly cycleId: string } | null = null;
+  let profileInFlight = false;
+  let profileFailure: string | null = null;
   const listeners = new Set<() => void>();
 
   const notify = () => {
+    if (disposed) return;
     for (const listener of listeners) listener();
   };
 
@@ -436,6 +422,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   };
 
   const stopActive = () => {
+    if (disposed) return;
     operation += 1;
     uiPhase = "idle";
     away = null;
@@ -453,10 +440,21 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     });
   };
 
+  const recheckDsh = (nodePass: VerifiedNodeProof): void => {
+    if (disposed) return;
+    away = null;
+    profileFailure = null;
+    const seq = ++operation;
+    uiPhase = "idle";
+    startDsh(seq, nodePass);
+  };
+
   const runEnvironmentCheck = () => {
+    if (disposed) return;
     const seq = ++operation;
     uiPhase = "idle";
     away = null;
+    profileFailure = null;
     const nodePending = deps.node.check();
     // The controller enters `checking` synchronously; show that bounded busy state.
     notify();
@@ -474,6 +472,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   };
 
   const runAccountCheck = () => {
+    if (disposed) return;
     away = null;
     const dshSnap = deps.dsh.state();
     const nodeSnap = deps.node.state();
@@ -495,6 +494,52 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
     void pending.then(() => {
       if (seq === operation) notify();
     });
+  };
+
+  /** Only a settled, current answer that named a missing dedicated target may create it. */
+  const profileMissingNow = (): boolean => {
+    const nodeSnap = deps.node.state();
+    const dshSnap = deps.dsh.state();
+    return (
+      dshSnap.cycleId !== null &&
+      dshSnap.cycleId === nodeSnap.cycleId &&
+      dshSnap.status === "incompatible" &&
+      dshSnap.profile === "missing"
+    );
+  };
+
+  const createProfile = () => {
+    if (disposed || profileInFlight) return;
+    const create = deps.createForemanProfile;
+    if (create === undefined) return;
+    const nodeSnap = deps.node.state();
+    const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
+    if (nodePass === undefined || nodePass.cycleId !== nodeSnap.cycleId) return;
+    if (!profileMissingNow()) return;
+    const cycleId = nodeSnap.cycleId;
+    profileInFlight = true;
+    profileFailure = null;
+    notify();
+    void create()
+      .then((outcome) => {
+        if (disposed) return;
+        profileInFlight = false;
+        if (outcome === "failed") {
+          profileFailure = PROFILE_CREATE_FAILED;
+          notify();
+          return;
+        }
+        // `created` and `exists` are both success; only a still-current gap rechecks, once.
+        const stillCurrent = deps.node.state().cycleId === cycleId && profileMissingNow();
+        notify();
+        if (stillCurrent) recheckDsh(nodePass);
+      })
+      .catch(() => {
+        if (disposed) return;
+        profileInFlight = false;
+        profileFailure = PROFILE_CREATE_FAILED;
+        notify();
+      });
   };
 
   const derive = (): OnboardingViewModel => {
@@ -579,6 +624,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
               ? {
                   label: "完成设置",
                   run: () => {
+                    if (disposed) return;
                     away = null;
                     uiPhase = "finished";
                     notify();
@@ -590,13 +636,43 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
 
     // Only the first blocker gets a guide, and it is the controller's own published guidance for
     // that row: no install claim is manufactured here.
-    const guide = busy
+    let guide: OnboardingGuide | null = busy
       ? null
       : blocker === null
         ? null
         : blocker.row === "node"
           ? guideOf(nodeSnap.guidance)
           : guideOf(dshCurrent ? dshSnap.guidance : nodeSnap.guidance);
+    if (
+      guide === null &&
+      !busy &&
+      accountCurrent &&
+      (accountSnap.status === "unauthenticated" || accountSnap.status === "expired")
+    ) {
+      // Only a settled answer that asked for authorization gets sign-in steps; an already
+      // authorized or not-yet-checked account never flashes a re-login.
+      guide = buildSignInGuide((deps.signInEnvironment ?? currentSignInEnvironment)());
+    }
+    if (
+      guide !== null &&
+      deps.createForemanProfile !== undefined &&
+      blocker !== null &&
+      blocker.row === "dsh" &&
+      blocker.reason === "profile" &&
+      dshCurrent &&
+      dshSnap.status === "incompatible" &&
+      dshSnap.profile === "missing"
+    ) {
+      guide = {
+        ...guide,
+        action: {
+          label: CREATE_PROFILE_LABEL,
+          run: createProfile,
+          busy: profileInFlight,
+          failure: profileFailure,
+        },
+      };
+    }
 
     return {
       scene,
@@ -618,13 +694,14 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   return {
     state: derive,
     start() {
-      if (started) return;
+      if (disposed || started) return;
       started = true;
       // A console shown again after a check began keeps that check, not a second probe.
       if (deps.node.state().status === "checking") return;
       runEnvironmentCheck();
     },
     setFocused(focused) {
+      if (disposed) return;
       if (focused) {
         const edge = away;
         away = null;
@@ -638,9 +715,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
         const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
         if (blocker.row === "dsh" && nodePass !== undefined && nodePass.cycleId === nodeSnap.cycleId) {
           // The same cycle's Node pass still stands; only DSH is checked again.
-          const seq = ++operation;
-          uiPhase = "idle";
-          startDsh(seq, nodePass);
+          recheckDsh(nodePass);
           return;
         }
         runEnvironmentCheck();
@@ -652,7 +727,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       if (nodeSnap.status === "checking" || (dshSnap.status === "checking" && current)) return;
       const blocker = nodeB ?? dshB;
       if (blocker === null) return;
-      // A timeout or an unmatched profile is recovery, not an installation wait.
+      // A timeout or an unsafe composition is recovery, not an installation wait.
       if (blocker.reason !== "missing" && blocker.reason !== "version") return;
       away = { row: blocker.row, cycleId: nodeSnap.cycleId };
     },
@@ -665,6 +740,7 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       return vm;
     },
     reset() {
+      if (disposed) return derive();
       operation += 1;
       uiPhase = "idle";
       away = null;
@@ -673,8 +749,19 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       return vm;
     },
     subscribe(listener) {
+      if (disposed) return () => {};
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      operation += 1;
+      away = null;
+      if (deps.node.state().status === "checking") deps.node.stop();
+      if (deps.dsh.state().status === "checking") deps.dsh.stop();
+      if (deps.account.state().status === "checking") deps.account.stop();
+      listeners.clear();
     },
   };
 }

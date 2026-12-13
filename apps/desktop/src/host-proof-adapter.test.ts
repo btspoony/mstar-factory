@@ -240,12 +240,18 @@ test("stopping the DSH attempt cancels its own token and never the node attempt"
   expect(seen.filter((entry) => entry.startsWith("cancel:"))).toEqual(["cancel:d1-cycle-1"]);
 });
 
-test("an unprepared or unsafe dedicated target is a profile mismatch, not an absent probe", async () => {
-  for (const code of ["FOREMAN_TARGET_MISSING", "FOREMAN_TARGET_UNSAFE"]) {
-    const refused = probe({ dsh: (attempt, runtimeId) => ({ status: "unverified", code, attempt, runtimeId }) });
+test("an unprepared target stays distinct from an unsafe one", async () => {
+  const cases = [
+    { native: "FOREMAN_TARGET_MISSING", code: "PROFILE_MISSING" },
+    { native: "FOREMAN_TARGET_UNSAFE", code: "PROFILE_UNSAFE" },
+  ] as const;
+  for (const candidate of cases) {
+    const refused = probe({
+      dsh: (attempt, runtimeId) => ({ status: "unverified", code: candidate.native, attempt, runtimeId }),
+    });
     const settlement = await envelopes(refused.transport).run({ check: "dsh", runtimeId: RUNTIME });
     expect(settlement.published && settlement.envelope.outcome).toBe("incompatible");
-    expect(settlement.published && settlement.envelope.code).toBe("PROFILE_MISMATCH");
+    expect(settlement.published && settlement.envelope.code).toBe(candidate.code);
   }
 });
 
