@@ -1,5 +1,6 @@
 import { Canvas, type CanvasPaint } from "nsh";
 import type { OnboardingStage } from "../onboarding-flow";
+import { drawWorker } from "./worker-art";
 
 export interface FactorySceneProps {
   readonly stage: OnboardingStage;
@@ -149,46 +150,9 @@ export function FactoryScene(props: FactorySceneProps) {
         rect(0, 128, 360, 14, ink);
         for (let i = 0; i < 55; i++) rect(rand() * 360, 130 + rand() * 10, (rand() * 15) | 0, 1, "#1b3151");
 
-        // The console's small factory guide, built on an integer grid.
-        const bx = 141;
-        const by = 80;
-        const block = (a: number, b: number, w: number, h: number, col: string) => rect(bx + a, by + b, w, h, col);
-        block(-19, 24, 38, 21, ink);
-        block(-11, 30, 22, 18, ink);
-        block(-9, 34, 19, 12, "#6b95ba");
-        block(-8, 34, 16, 6, "#e0edf3");
-        block(-17, 33, 6, 10, steel);
-        block(12, 32, 5, 11, "#e4d4af");
-        block(-11, 44, 8, 5, ink);
-        block(4, 44, 8, 5, ink);
-        block(-20, 9, 42, 20, ink);
-        block(-16, 6, 34, 26, ink);
-        block(-17, 10, 36, 17, "#92b5cf");
-        block(-14, 13, 33, 15, "#ecf3ec");
-        block(-10, 13, 27, 13, ink);
-        block(-8, 12, 23, 15, ink);
-        block(-5, 16, 3, 6, "#87e3ff");
-        block(10, 16, 3, 6, "#87e3ff");
-        block(-20, 16, 5, 8, blue);
-        block(-20, 18, 3, 4, sun);
-        block(-18, -1, 36, 13, ink);
-        block(-13, -5, 26, 8, ink);
-        block(-8, -8, 16, 5, ink);
-        block(-15, 1, 31, 7, "#d97734");
-        block(-11, -3, 22, 9, "#ffb94f");
-        block(-7, -6, 13, 12, "#ffcf63");
-        block(0, -5, 3, 8, "#ffe898");
-        block(-22, 6, 45, 6, ink);
-        block(-20, 7, 41, 3, "#ffbc4b");
-        block(-12, 7, 30, 1, "#fff0a9");
-        block(15, 34, 12, 3, "#ffc265");
-        block(22, 37, 8, 3, "#f8984c");
-        block(28, 35, 6, 3, "#ffbe50");
-        if (lit) {
-          star(115, 75, 3);
-          star(172, 82, 2);
-          star(105, 96, 1);
-        }
+        // The console's small factory guide: the shared worker drawing, on the
+        // scene's 360 x 142 grid.
+        drawWorker(cx, 141, 80, lit);
         for (let i = 0; i < 16; i++) rect(rand() * 360, 124 + rand() * 15, 3, 1, "#e7a068");
         cx.restore();
       }}

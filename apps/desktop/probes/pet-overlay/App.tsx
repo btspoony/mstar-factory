@@ -9,6 +9,8 @@ let petWindow: WindowRef | null = null;
 const petShortcut = createShortcutRegistration();
 const opens = signal(0);
 
+// Harness-only diagnostics: the worker is the component under test, and the
+// production window sizes itself to the worker (App.tsx) instead of this probe.
 mount(() => {
   effect(() => {
     petShortcut.register(HOTKEY, () => {
@@ -23,14 +25,14 @@ mount(() => {
     <Window
       id="pet"
       kind="overlay"
-      defaultSize={{ width: 320, height: 190 }}
+      defaultSize={{ width: 200, height: 180 }}
       pointerEvents="box-none"
       ref={(node) => {
         petWindow = node;
       }}
     >
-      <View class="flex-1 gap-2 p-2">
-        <PetDock shortcut={petShortcut.state} onOpenConsole={() => opens.set(opens() + 1)} />
+      <View class="flex-col items-start gap-2 p-2">
+        <PetDock onOpenConsole={() => opens.set(opens() + 1)} />
         <Text testID="probe-focus" class="text-(length:--text-label) text-ink-faint">
           {`focused=${focusedWindow()?.id ?? "none"}`}
         </Text>

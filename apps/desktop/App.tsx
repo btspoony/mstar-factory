@@ -1,6 +1,5 @@
 import { effect, mount, signal } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
-import appMark from "./assets/app-icon.svg";
 import statusIcon from "./assets/status-helmet.svg";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
@@ -91,6 +90,7 @@ mount(() => (
       id={CONSOLE}
       title={TITLE}
       defaultSize={{ width: 720, height: 560 }}
+      minSize={{ width: 720, height: 560 }}
       closeOnPress={false}
       ref={(node) => {
         consoleWindow = node;
@@ -119,16 +119,13 @@ mount(() => (
     <Window
       id={PET}
       kind="overlay"
-      defaultSize={{ width: 320, height: 190 }}
-      resizable={false}
-      minimizable={false}
-      maximizable={false}
+      defaultSize={{ width: 64, height: 64 }}
       pointerEvents="box-none"
       ref={(node) => {
         petWindow = node;
       }}
     >
-      <PetDock shortcut={petShortcut.state} mark={appMark} onOpenConsole={openConsole} />
+      <PetDock onOpenConsole={openConsole} />
     </Window>
   </>
 ));

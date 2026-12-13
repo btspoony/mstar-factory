@@ -151,8 +151,10 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(app.windowIds()).toEqual(["console", "pet"]);
   const pet = app.window("pet").state();
   expect(pet).toMatchObject({ visible: true, focused: false });
-  expect(app.texts()).toContain("Morning Star");
-  expect(app.texts()).toContain("打开控制台");
+  expect(pet?.contentBounds.size.width).toBe(64);
+  expect(pet?.contentBounds.size.height).toBe(64);
+  expect(app.texts()).not.toContain("Morning Star");
+  expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
 });
 
 test("closing the console hides it without ending the app", async () => {
@@ -238,6 +240,33 @@ test("the real App starts a bounded environment check and keeps its live state a
   expect(app.window("console").state()).toMatchObject({ visible: false });
 });
 
+test("the compact console shows the whole onboarding action above the footer", async () => {
+  const app = await open("./App.tsx", { platform: "macos", width: 720, height: 560 });
+  await app.waitUntil(() => app.shows("id:onboarding-primary"), { timeout: 15000 });
+  const root = app.layout("id:onboarding");
+  const actions = app.layout("id:onboarding-actions");
+  const primary = app.layout("id:onboarding-primary");
+  const disclosure = app.layout("id:onboarding-disclosure");
+  expect(root).not.toBeNull();
+  expect(actions).not.toBeNull();
+  expect(primary).not.toBeNull();
+  expect(disclosure).not.toBeNull();
+  expect(app.window("console").state()?.contentBounds.size.width).toBe(720);
+  expect(app.window("console").state()?.contentBounds.size.height).toBe(560);
+
+  const bottom = root!.y + root!.height;
+  expect(primary!.clipped).toBe(false);
+  expect(disclosure!.clipped).toBe(false);
+  expect(actions!.clipped).toBe(false);
+  expect(actions!.y >= disclosure!.y + disclosure!.height).toBe(true);
+  expect(bottom - (primary!.y + primary!.height) >= 8).toBe(true);
+  expect(bottom - (disclosure!.y + disclosure!.height) >= 4).toBe(true);
+
+  await app.press("id:onboarding-disclosure");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("▾ 会检查什么")), { timeout: 10000 });
+  expect(app.layout("id:onboarding-primary")!.clipped).toBe(false);
+});
+
 test("Settings shows the fixed Factory Soft dark default and the shipped MIT notice", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.press("id:shell-details");
@@ -265,16 +294,17 @@ test("the Pet entry raises the console without opening settings", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.window("console").pressClose();
   expect(app.window("console").state()).toMatchObject({ visible: false });
-  await app.press("id:pet-open");
+  await app.press("id:pet-worker");
   await app.waitUntil(() => app.window("console").state()?.visible === true, { timeout: 15000 });
+  expect(app.texts()).toContain("检查已有环境");
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.window("pet").state()).toMatchObject({ focused: false });
 });
 
-test("dragging the Pet card does not open the console", async () => {
+test("dragging the Pet worker does not open the console", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.window("console").pressClose();
-  await app.drag("id:pet-drag", { x: 28, y: 20 });
+  await app.drag("id:pet-worker", { x: 28, y: 20 });
   await app.wait(150);
   expect(app.window("console").state()).toMatchObject({ visible: false });
   expect(app.shows("id:appearance-settings")).toBe(false);

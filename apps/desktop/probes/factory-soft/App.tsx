@@ -188,6 +188,7 @@ mount(() => (
     id="console"
     title="晨星工厂 · Factory Soft 预览"
     defaultSize={{ width: 720, height: 560 }}
+    minSize={{ width: 720, height: 560 }}
   >
     <Probe />
   </Window>
