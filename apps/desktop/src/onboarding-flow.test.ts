@@ -25,11 +25,8 @@ import {
 const LOCK = { node: "24.23.0", dsh: "0.2.3-alpha.3" } as const;
 const HOME = "/Users/tester";
 const DATA_DIR = `${HOME}/Library/Application Support/dev.42ch.mstar-factory`;
-const SIGN_IN_ENV = { platform: "macos", dataDir: DATA_DIR, home: HOME } as const;
-const SIGN_IN_COMMAND =
-  `cd "$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman/workspace" && ` +
-  `HOME="$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman" ` +
-  `DSH_HOME="$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman/dsh-home" dsh web`;
+const SIGN_IN_ENV = { platform: "macos", dataDir: DATA_DIR } as const;
+const SIGN_IN_COMMAND = `(cd "$HOME/Library/Application Support/dev.42ch.mstar-factory/foreman" && export HOME="$PWD" DSH_HOME="$PWD/dsh-home" && cd workspace && dsh web)`;
 const NODE_PASS: VerifiedNodeProof = {
   cycleId: "c1",
   attemptId: 1,
@@ -743,7 +740,7 @@ test("sign-in steps appear only after an answer asks for authorization", async (
 
 test("a non-standard data directory shows recovery copy instead of a sign-in command", async () => {
   const h = harness({
-    signInEnvironment: () => ({ platform: "macos", dataDir: "/tmp/other-data", home: HOME }),
+    signInEnvironment: () => ({ platform: "macos", dataDir: "/tmp/other-data" }),
   });
   h.verifiedEnv();
   h.flow.state().primaryAction!.run();
