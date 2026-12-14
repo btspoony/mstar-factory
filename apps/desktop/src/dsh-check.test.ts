@@ -168,20 +168,70 @@ test("diagnostics leave redacted", () => {
 });
 
 test("guidance is structured read-only text with no execution hook", () => {
+  const reference = { node: LOCKED_NODE, dsh: LOCKED_DSH };
   for (const kind of ["missing", "incompatible", "unverified"] as const) {
-    const guidance = buildDshGuidance(kind, { node: LOCKED_NODE, dsh: LOCKED_DSH });
+    const guidance = buildDshGuidance(kind, reference);
     expect(guidance.kind).toBe(kind);
     expect(guidance.heading.length).toBeGreaterThan(0);
     expect(guidance.steps.length).toBeGreaterThan(0);
-    expect(guidance.references).toEqual({ node: LOCKED_NODE, dsh: LOCKED_DSH });
-    expect(guidance.note.length).toBeGreaterThan(0);
+    expect(guidance.references).toEqual(reference);
     const nested = [...Object.values(guidance), ...guidance.steps.flatMap((step) => Object.values(step))];
     expect(nested.some((value) => typeof value === "function")).toBe(false);
+    const serialized = JSON.stringify(guidance);
+    expect(serialized).not.toContain("不会");
+    expect(serialized).not.toMatch(/command -v|--version|sudo/);
   }
-  const detail = buildDshGuidance("incompatible", { node: LOCKED_NODE, dsh: LOCKED_DSH })
-    .steps.map((step) => `${step.detail} ${step.command ?? ""}`)
-    .join(" ");
-  expect(detail).toContain("DSH_HOME");
-  expect(detail).toContain("~/.dsh");
-  expect(detail).toContain("tool-subagent");
+
+  // A version replacement names the exact pin; every profile gap has its own heading and no
+  // command, and only a proven missing target mentions creating one.
+  const version = buildDshGuidance("incompatible", reference, "VERSION_MISMATCH");
+  expect(version.heading).toBe("更换 DSH 版本");
+  expect(version.steps.some((step) => step.command === `npm install -g @deepseek-ai/dsh@${LOCKED_DSH}`)).toBe(true);
+
+  const missing = buildDshGuidance("incompatible", reference, "PROFILE_MISSING");
+  expect(missing.heading).toBe("缺少 Foreman 配置");
+  expect(missing.steps.some((step) => step.command !== undefined)).toBe(false);
+  expect(JSON.stringify(missing)).toContain("创建 Foreman 配置");
+
+  const unsafe = buildDshGuidance("incompatible", reference, "PROFILE_UNSAFE");
+  expect(unsafe.heading).toBe("修复专用配置目录");
+  expect(unsafe.heading).not.toBe(missing.heading);
+  expect(unsafe.steps.some((step) => step.command !== undefined)).toBe(false);
+  expect(JSON.stringify(unsafe)).not.toContain("创建 Foreman 配置");
+
+  const composition = buildDshGuidance("incompatible", reference, "COMPOSITION_MISMATCH");
+  expect(composition.heading).toBe("检查专用配置");
+  expect(composition.heading).not.toBe(missing.heading);
+  expect(composition.steps.some((step) => step.command !== undefined)).toBe(false);
+
+  const genericProfile = buildDshGuidance("incompatible", reference, "PROFILE_MISMATCH");
+  expect(genericProfile.heading).toBe("检查专用配置");
+  expect(JSON.stringify(genericProfile)).not.toContain("创建 Foreman 配置");
+});
+
+test("a profile gap is typed and never shares the version code", () => {
+  const cases = [
+    { code: "VERSION_MISMATCH", gap: null },
+    { code: "PROFILE_MISSING", gap: "missing" },
+    { code: "PROFILE_UNSAFE", gap: "unsafe" },
+    { code: "COMPOSITION_MISMATCH", gap: "composition" },
+    { code: "PROFILE_MISMATCH", gap: null },
+  ] as const;
+  for (const candidate of cases) {
+    const result = evaluateExternalDshProof(
+      proof(DEDICATED, { outcome: "incompatible", code: candidate.code }),
+      EXPECTED,
+    );
+    expect(result.status).toBe("incompatible");
+    expect(result.code).toBe(candidate.code);
+    expect(result.profile).toBe(candidate.gap);
+    expect(result.verifiedTarget).toBeUndefined();
+  }
+
+  const verified = evaluateExternalDshProof(proof(DEDICATED), EXPECTED);
+  expect(verified.profile).toBeNull();
+  const missing = evaluateExternalDshProof(proof(DEDICATED, { outcome: "missing", code: "MISSING_TOOL" }), EXPECTED);
+  expect(missing.profile).toBeNull();
+  const timedOut = evaluateExternalDshProof(proof(DEDICATED, { outcome: "unverified", code: "TIMEOUT" }), EXPECTED);
+  expect(timedOut.profile).toBeNull();
 });

@@ -10,6 +10,7 @@ import {
   type DshCheckCode,
   type DshCheckStatus,
   type DshGuidance,
+  type DshProfileGap,
   type ExternalDshPayload,
   type VerifiedDshTarget,
 } from "./dsh-check";
@@ -41,6 +42,8 @@ export interface DshControllerSnapshot {
   readonly verifiedTarget?: VerifiedDshTarget;
   readonly code: DshCheckCode | null;
   readonly summary: string;
+  /** Which dedicated-target gap this answer proved; null for every other outcome. */
+  readonly profile: DshProfileGap | null;
   /** An earlier pass: history for the console, never a substitute for the current one. */
   readonly previouslyVerified: boolean;
   readonly guidance: DshGuidance | null;
@@ -104,6 +107,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
     attemptId: null,
     code: null,
     summary: "",
+    profile: null,
     previouslyVerified: false,
     guidance: null,
   };
@@ -127,7 +131,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
     if (result.status === "verified") everVerified = true;
     const guidance =
       result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
-        ? buildDshGuidance(result.status, reference)
+        ? buildDshGuidance(result.status, reference, result.code)
         : null;
     return {
       status: result.status,
@@ -136,6 +140,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
       ...(result.verifiedTarget === undefined ? {} : { verifiedTarget: result.verifiedTarget }),
       code: result.code,
       summary: result.summary,
+      profile: result.profile,
       previouslyVerified,
       guidance,
     };
@@ -159,6 +164,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
       attemptId: null,
       code: "NODE_PREREQUISITE_MISSING",
       summary,
+      profile: null,
       previouslyVerified: everVerified,
       guidance: null,
     };
@@ -192,6 +198,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
           attemptId: null,
           code: null,
           summary: "",
+          profile: null,
           previouslyVerified: everVerified,
           guidance: null,
         };
@@ -218,6 +225,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
         attemptId: null,
         code: null,
         summary: "",
+        profile: null,
         previouslyVerified: everVerified,
         guidance: null,
       };
@@ -248,6 +256,7 @@ export function createExternalDshController(deps: ExternalDshControllerDeps): Ex
               status: "stopped",
               code: "STOPPED_BY_USER",
               summary: "stopped by user; no host result is claimed",
+              profile: null,
               guidance: null,
             };
     },

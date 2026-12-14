@@ -3,7 +3,12 @@
  * P53 runner and publishes only the newest attempt's verdict. A new check is a new cycle, so every
  * earlier downstream proof is invalidated by construction.
  */
-import { buildEnvironmentGuidance, EXTERNAL_REFERENCE, type ExternalGuidance } from "./external-guidance";
+import {
+  buildEnvironmentGuidance,
+  EXTERNAL_REFERENCE,
+  type ExternalGuidance,
+  type ExternalGuidanceKind,
+} from "./external-guidance";
 import {
   createHostProofRunner,
   type HostProofEnvelope,
@@ -13,6 +18,7 @@ import {
 } from "./host-proof";
 import {
   evaluateExternalNodeProof,
+  satisfiesExternalNodeRange,
   type ExternalNodePayload,
   type ExternalNodeStatus,
   type NodeCheckResult,
@@ -32,13 +38,33 @@ export interface NodeControllerSnapshot {
   readonly status: NodeControllerStatus;
   readonly cycleId: string;
   readonly attemptId: number;
+  /** The node version this attempt observed; for a pair that is the only standalone proof,
+   * because `verifiedNode` needs the runtime identity only a complete pair earns. */
   readonly observedVersion: string | null;
+  /** What the completed search answered about each executable; absent when it never named it. */
+  readonly nodeFound?: boolean;
+  readonly dshFound?: boolean;
   /** Present only while the newest attempt is a current pass. */
   readonly verifiedNode?: VerifiedNodeProof;
   readonly code: HostProofReasonCode | null;
   /** A prior pass in this console session: history, never a substitute for the current check. */
   readonly previouslyVerified: boolean;
   readonly guidance: ExternalGuidance | null;
+}
+
+/** Whether this check's evidence ticks the Node row: a compatible validated version and, for a
+ * missing pair, the search's own answer that node was found. Presence alone is never a tick.
+ * The parameter is the minimal evidence, so the flow's own snapshot copy uses the same rule. */
+export function nodeTickEvidence(snapshot: {
+  readonly status: NodeControllerStatus;
+  readonly observedVersion?: string | null;
+  readonly nodeFound?: boolean;
+}): boolean {
+  const version = snapshot.observedVersion ?? null;
+  if (version === null || !satisfiesExternalNodeRange(version)) {
+    return false;
+  }
+  return snapshot.status === "verified" || (snapshot.status === "missing" && snapshot.nodeFound === true);
 }
 
 export interface ExternalNodeController {
@@ -86,13 +112,27 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
     // it can claim itself as history.
     const wasVerified = previouslyVerified;
     if (result.status === "verified") previouslyVerified = true;
+    // A lone node outside the range is a version blocker, not a missing executable: the steps must
+    // offer a Node range remedy instead of sending the person to install DSH first. A node the
+    // search found but could not version is likewise not an absent executable: its row stays
+    // unverified, so the copy must not claim a setup the host already partly has.
+    const guidanceKind: ExternalGuidanceKind | null =
+      result.status === "missing"
+        ? result.nodeFound === true && result.observedVersion === null
+          ? "unverified"
+          : result.observedVersion !== null && !satisfiesExternalNodeRange(result.observedVersion)
+            ? "incompatible"
+            : "missing"
+        : result.status === "incompatible" || result.status === "unverified"
+          ? result.status
+          : null;
     const guidance =
-      result.status === "missing" || result.status === "incompatible" || result.status === "unverified"
-        ? buildEnvironmentGuidance(result.status, reference, {
+      guidanceKind === null
+        ? null
+        : buildEnvironmentGuidance(guidanceKind, reference, {
             nodeFound: result.nodeFound,
             dshFound: result.dshFound,
-          })
-        : null;
+          });
     const verifiedNode =
       result.status === "verified" && result.runtimeId !== null && result.observedVersion !== null
         ? {
@@ -107,6 +147,8 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
       cycleId,
       attemptId,
       observedVersion: result.observedVersion,
+      ...(result.nodeFound === null ? {} : { nodeFound: result.nodeFound }),
+      ...(result.dshFound === null ? {} : { dshFound: result.dshFound }),
       ...(verifiedNode === undefined ? {} : { verifiedNode }),
       code: result.code,
       previouslyVerified: wasVerified,

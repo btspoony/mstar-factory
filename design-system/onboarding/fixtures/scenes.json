@@ -1,169 +1,1010 @@
 [
   {
-    "id": "start",
+    "id": "check-node",
+    "label": "正在检查 · Node.js",
     "stage": 0,
-    "title": "连接你的 Foreman",
-    "hint": "优先使用已有的 Node 和 DSH。晨星工厂只检查环境，不会安装软件或改动你的配置。",
-    "primaryAction": "检查已有环境",
-    "busy": false,
-    "stopLabel": null,
-    "attention": false,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "check",
-    "stage": 0,
-    "title": "正在检查环境",
-    "hint": "正在确认 Foreman 的运行环境和工作区是否匹配。",
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "working",
+        "label": "正在检查",
+        "a11yStatus": "正在检查"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "idle",
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": null,
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": null,
+    "secondaryAction": null,
     "busy": true,
     "stopLabel": "停止检查",
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "stopped",
+    "id": "check-dsh",
+    "label": "正在检查 · DSH",
     "stage": 0,
-    "title": "检查已停止",
-    "hint": "没有更改你的环境。你可以随时重新检查。",
-    "primaryAction": "重新检查",
-    "busy": false,
-    "stopLabel": null,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "working",
+        "label": "正在检查",
+        "a11yStatus": "正在检查"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": null,
+    "secondaryAction": null,
+    "busy": true,
+    "stopLabel": "停止检查",
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "missing",
+    "id": "missing-node",
+    "label": "缺少 Node.js",
     "stage": 0,
-    "title": "需要配置运行环境",
-    "hint": "没有找到可用的环境。请在终端完成配置，再回来检查。",
-    "primaryAction": "查看终端指引",
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "action",
+        "label": "缺少 Node.js",
+        "a11yStatus": "缺少 Node.js"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "idle",
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "install",
+      "toggle": "缺少 Node.js",
+      "steps": [
+        {
+          "keys": true,
+          "text": "输入「终端」，按回车。"
+        },
+        {
+          "text": "运行下方命令打开下载页，安装 node-v24.23.0.pkg。",
+          "command": "open \"https://nodejs.org/dist/v24.23.0/\""
+        },
+        {
+          "text": "装好后回到晨星工厂，自动复检。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": true,
+    "recheckOnReturn": true,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "guide",
+    "id": "missing-both",
+    "label": "两项都缺少",
     "stage": 0,
-    "title": "在终端中准备环境",
-    "hint": "打开 Terminal，按下方指引检查 Node 和 DSH。完成后回到这里，重新检查。",
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "action",
+        "label": "缺少 Node.js",
+        "a11yStatus": "缺少 Node.js"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "idle",
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "install",
+      "toggle": "缺少 Node.js",
+      "steps": [
+        {
+          "keys": true,
+          "text": "输入「终端」，按回车。"
+        },
+        {
+          "text": "先安装 Node.js：运行下方命令打开下载页，安装 node-v24.23.0.pkg。",
+          "command": "open \"https://nodejs.org/dist/v24.23.0/\""
+        },
+        {
+          "text": "装好后回到晨星工厂，自动复检并继续安装 DSH。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": "重新检查",
-    "busy": false,
-    "stopLabel": null,
-    "attention": false,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "mismatch",
-    "stage": 0,
-    "title": "当前 DSH 不匹配",
-    "hint": "请在外部为 Foreman 单独配置兼容的 DSH，保留日常使用的版本。",
-    "primaryAction": "查看终端指引",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": true,
+    "recheckOnReturn": true,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "missing-dsh",
+    "label": "缺少 DSH",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": "v24.23.0",
+        "a11yStatus": "已就绪 v24.23.0"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "action",
+        "label": "缺少 DSH",
+        "a11yStatus": "缺少 DSH"
+      }
+    ],
+    "nodeTickProof": "independent-node-version",
+    "guide": {
+      "row": "dsh",
+      "kind": "install",
+      "toggle": "缺少 DSH",
+      "steps": [
+        {
+          "keys": true,
+          "text": "输入「终端」，按回车。"
+        },
+        {
+          "text": "粘贴下方命令，按回车全局安装 DSH。",
+          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1"
+        },
+        {
+          "text": "装好后回到晨星工厂，自动复检。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": true,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "unsupported-node",
+    "label": "Node.js 版本不适用",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "action",
+        "label": "版本不适用",
+        "a11yStatus": "版本不适用"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "idle",
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "incompatible",
+      "toggle": "版本不适用",
+      "steps": [
+        {
+          "text": "切换到兼容 Node.js（推荐 24.23.0）；修改全局版本会影响依赖旧版的项目。"
+        },
+        {
+          "text": "切换后点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "unsupported-dsh",
+    "label": "DSH 版本不适用",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": "v24.23.0",
+        "a11yStatus": "已就绪 v24.23.0"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "action",
+        "label": "版本不适用",
+        "a11yStatus": "版本不适用"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "incompatible",
+      "toggle": "版本不适用",
+      "steps": [
+        {
+          "text": "全局安装会覆盖当前 Node 下的旧版 DSH，影响依赖旧版的项目；确认后再继续。"
+        },
+        {
+          "text": "在终端运行下方命令，全局安装 DSH 0.3.0-rc.1。",
+          "command": "npm install -g @deepseek-ai/dsh@0.3.0-rc.1"
+        },
+        {
+          "text": "装好后点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "profile-missing",
+    "label": "缺少专用配置（可创建）",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "action",
+        "label": "缺少专用配置",
+        "a11yStatus": "缺少专用配置"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "profile-missing",
+      "toggle": "缺少专用配置",
+      "steps": [
+        {
+          "text": "点「创建 Foreman 配置」新建官方专用配置，完成后自动复检。"
+        }
+      ]
+    },
+    "createProfileAction": "创建 Foreman 配置",
+    "message": null,
+    "primaryAction": "创建 Foreman 配置",
+    "secondaryAction": "重新检查",
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "profile-unsafe",
+    "label": "专用配置冲突（保留现有）",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "action",
+        "label": "专用配置不可用",
+        "a11yStatus": "专用配置不可用"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "profile-unsafe",
+      "toggle": "专用配置不可用",
+      "steps": [
+        {
+          "text": "专用目录已有冲突或不安全内容，已保留现有数据且不会覆盖。移走冲突项后点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "timeout",
+    "label": "检查超时",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "uncertain",
+        "label": "检查超时",
+        "a11yStatus": "检查超时"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "recovery",
+      "toggle": "检查超时",
+      "steps": [
+        {
+          "text": "DSH 响应超时，稍后点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "unverified",
+    "label": "结果待确认",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "uncertain",
+        "label": "待确认",
+        "a11yStatus": "待确认"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "idle",
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "recovery",
+      "toggle": "待确认",
+      "steps": [
+        {
+          "text": "未能确认 Node.js，点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "stopped-node",
+    "label": "检查已停止 · Node.js",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "uncertain",
+        "label": "已停止",
+        "a11yStatus": "已停止"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "idle",
+        "label": "等待检查",
+        "a11yStatus": "等待检查"
+      }
+    ],
+    "nodeTickProof": "none",
+    "guide": {
+      "row": "node",
+      "kind": "stopped",
+      "toggle": "已停止",
+      "steps": [
+        {
+          "text": "准备好后点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "stopped-dsh",
+    "label": "检查已停止 · DSH",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "uncertain",
+        "label": "已停止",
+        "a11yStatus": "已停止"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": "dsh",
+      "kind": "stopped",
+      "toggle": "已停止",
+      "steps": [
+        {
+          "text": "准备好后点「重新检查」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "重新检查",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "env-passed",
+    "label": "环境已通过",
+    "stage": 0,
+    "title": "准备运行环境",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": true,
+    "engineSwitchVisible": false,
+    "rows": [
+      {
+        "id": "node",
+        "name": "Node.js",
+        "purpose": "运行 DSH",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      },
+      {
+        "id": "dsh",
+        "name": "DSH",
+        "purpose": "连接 Foreman",
+        "state": "done",
+        "label": null,
+        "a11yStatus": "已就绪"
+      }
+    ],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": "继续确认账号",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
     "id": "login",
+    "label": "账号授权",
     "stage": 1,
     "title": "确认 DeepSeek 账号",
-    "hint": "环境检查通过。请在 Foreman 专用的 DSH 环境中确认登录，再回来检查账号。",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": null,
+      "kind": "account-auth",
+      "toggle": null,
+      "steps": [
+        {
+          "keys": true,
+          "text": "输入「终端」，按回车。"
+        },
+        {
+          "text": "运行下方命令打开专用 DSH 网页。",
+          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web"
+        },
+        {
+          "text": "在浏览器账号入口确认 Foreman 专用身份并授权，完成后点「检查账号」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": "检查账号",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "account",
+    "id": "checking-account",
+    "label": "正在确认账号",
     "stage": 1,
-    "title": "正在确认账号",
-    "hint": "正在等待 Foreman 返回本次账号检查结果。不读取你的凭证。",
+    "title": "确认 DeepSeek 账号",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": "正在确认账号授权…",
     "primaryAction": null,
+    "secondaryAction": null,
     "busy": true,
     "stopLabel": "停止检查",
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
+    "litFactory": false,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "account-stopped",
+    "label": "账号检查已停止",
+    "stage": 1,
+    "title": "确认 DeepSeek 账号",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": "账号检查已停止。",
+    "primaryAction": "重新检查账号",
+    "secondaryAction": null,
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
     "id": "expired",
+    "label": "授权已过期",
     "stage": 1,
-    "title": "需要重新登录",
-    "hint": "请在 Foreman 的 DSH 环境中重新登录，再回到这里检查。",
+    "title": "确认 DeepSeek 账号",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": true,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": {
+      "row": null,
+      "kind": "account-auth",
+      "toggle": null,
+      "steps": [
+        {
+          "text": "授权已过期，运行下方命令重新打开专用 DSH 网页。",
+          "command": "cd \"<数据目录>/foreman/workspace\" && HOME=\"<数据目录>/foreman\" DSH_HOME=\"<数据目录>/foreman/dsh-home\" dsh web"
+        },
+        {
+          "text": "在浏览器账号入口重新确认 Foreman 专用身份并授权，完成后点「重新检查账号」。"
+        }
+      ]
+    },
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": "重新检查账号",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": true,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": false,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "pending",
-    "stage": 0,
-    "title": "当前环境未验证",
-    "hint": "上次检查通过，但本次没有收到有效响应。请确认外部环境可用后再试。",
-    "primaryAction": "重新检查",
-    "busy": false,
-    "stopLabel": null,
-    "attention": true,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "unavailable",
-    "stage": 0,
-    "title": "暂时无法验证",
-    "hint": "终端里的检查结果不能证明应用能连接 Foreman。请检查外部配置，稍后再试。",
-    "primaryAction": "查看终端指引",
-    "busy": false,
-    "stopLabel": null,
-    "attention": true,
-    "litFactory": false,
-    "conversationReady": false,
-    "dispatchReady": false
-  },
-  {
-    "id": "ok",
+    "id": "ready",
+    "label": "检查通过 · 待完成",
     "stage": 2,
-    "title": "本次检查通过",
-    "hint": "Foreman 的环境和账号已确认。对话和工单尚未开放。",
+    "title": "Foreman 已就绪",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": false,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": "环境与账号已就绪。",
     "primaryAction": "完成设置",
+    "secondaryAction": null,
     "busy": false,
     "stopLabel": null,
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "quit-with-pet",
+    "settingsVisible": false,
     "litFactory": true,
     "conversationReady": false,
     "dispatchReady": false
   },
   {
-    "id": "finish",
+    "id": "hub",
+    "label": "完成后 · Hub",
     "stage": 2,
     "title": "已完成设置",
-    "hint": "你可以关闭窗口。下次打开应用时，我们会重新确认环境。",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": false,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": null,
     "primaryAction": "重新检查",
+    "secondaryAction": "Hub 设置",
     "busy": false,
     "stopLabel": null,
     "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "hide-hub",
+    "settingsVisible": true,
+    "litFactory": true,
+    "conversationReady": false,
+    "dispatchReady": false
+  },
+  {
+    "id": "settings",
+    "label": "完成后 · Hub 设置",
+    "stage": 2,
+    "title": "Hub 设置",
+    "engine": {
+      "id": "dsh",
+      "label": "DSH",
+      "fullName": "DeepSeek Harness"
+    },
+    "engineSelectorVisible": false,
+    "engineSwitchVisible": false,
+    "rows": [],
+    "nodeTickProof": "paired-runtime",
+    "guide": null,
+    "createProfileAction": null,
+    "message": null,
+    "primaryAction": null,
+    "secondaryAction": "返回 Hub",
+    "busy": false,
+    "stopLabel": null,
+    "attention": false,
+    "recheckOnReturn": false,
+    "closeBehavior": "hide-hub",
+    "settingsVisible": true,
     "litFactory": true,
     "conversationReady": false,
     "dispatchReady": false

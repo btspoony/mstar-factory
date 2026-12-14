@@ -62,7 +62,7 @@ rounded:
 # LEVEL2_PLACEHOLDER: complete the component scales — Button, Input and size variants — and the full color/typography scales. See references/completeness-checklist.md § Level 2.
 ---
 
-<!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-06 -->
+<!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-13 -->
 
 # Factory Soft
 
@@ -71,7 +71,10 @@ rounded:
 Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell.
 It adapts DesignMe Soft's interaction, shape and state decisions (commit
 `4af23ba27e97c8df09dd8acde2e8dd5f71e11771`) into native NSH surfaces rather than importing an upstream
-runtime. The retained pixel skyline, gold helmet, lamp states and native system type remain first-party
+runtime. Guided first-run setup cites the pinned **Step Loader** (`step-loader`) and **Status Pill**
+(`status-pill`) components from that commit as design references for ordered row progress and textual
+status lines without claiming native implementation of upstream code. The retained pixel skyline, gold
+helmet, worker sprite, lamp states, three-stage indicator and native system type remain first-party
 Factory identity.
 
 Factory Soft is a style family, not a synonym for light mode. The family owns spacing, radii, typography,
@@ -142,10 +145,9 @@ system stack: `-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", 
 - `label-12` is the 12px status and metadata label at 600 weight.
 - `button-12` is the 12px control label at 600 weight.
 
-Current readiness-console and appearance-settings copy is owned by
-`apps/desktop/src/components/ReadinessHull.tsx` and `apps/desktop/src/components/AppearanceSettings.tsx`;
-future conversation copy belongs to the conversation migration (I-000294–I-000301). Typography
-changes do not determine copy.
+Guided onboarding, post-setup Hub and independent Hub Settings own their Chinese user-facing copy under
+the desktop shell; future conversation copy belongs to the conversation migration. Typography tokens
+never dictate copy wording.
 
 ## Spacing & Layout
 
@@ -160,6 +162,18 @@ scale.
 Radii: `sm` 12px for controls, `md` 16px for cards and bubbles, `lg` 22px for the panel and
 `full` 9999px for pills and round controls. Factory Soft controls keep a native
 boxed hit target of at least 44 points where the platform expects one, whatever the glyph size.
+
+### Adaptive window sizing and manual resize
+
+The guided onboarding window opens at a `720 × 560` point minimum content area, measures intrinsic
+content height and adjusts via animated window bounds clamped to the active display work area as inline
+guidance expands or collapses. When height is constrained, keep the primary action fixed in the footer
+with at most one scroll container above it; tighten excess vertical whitespace rather than shrinking
+fonts or hit targets, and vertically center control labels (especially menus and copy buttons). Text
+readability, focus visibility and the primary action remain reachable at both default and compact
+(`720 × 560`) sizes without forcing manual enlargement or triggering resize feedback loops. Once the
+user manually resizes the window, manual sizing takes precedence rather than being overwritten by
+automatic fit updates.
 
 ### Breakpoints
 
@@ -200,31 +214,74 @@ Factory Soft controls likewise separate by border and surface tone, not by eleva
 ## Motion
 
 Motion clarifies a change; it never decorates. Default 0ms is the right choice for panel open,
-message arrival and state changes. Soft controls may shift background or press scale in at most
-150ms, and only under `prefers-reduced-motion: no-preference`; reduced motion removes it.
+message arrival and instant state cuts. Soft controls may shift background or press scale in at most
+150ms, and guided setup may animate in-place row state changes, inline guidance reveal and window-height
+fitting under `prefers-reduced-motion: no-preference`. Progress is always event-backed—never simulated
+by a timer.
 
-Decision: the thinking indicator is a three-dot loop at `1.2s` under
-`prefers-reduced-motion: no-preference`. This is a recorded override of the no-looping rule: the
-loop is confined to a transient pending indicator, it never conveys sole meaning
-(`Foreman is thinking…` remains), and the media query removes it under reduced motion. Rejected: a
-static-only indicator, which would lose the approved pending affordance.
+Under `prefers-reduced-motion: reduce`, remove all height transitions, reveal animations, button scale
+transitions and spinning/looping indicators across the setup journey and Settings: state and layout
+changes apply immediately while textual status and static marks remain complete and readable.
+
+Decision: the thinking indicator (a `1.2s` three-dot loop) and an active setup row's check indicator
+loop only while a real bounded check is in flight under `prefers-reduced-motion: no-preference`. This
+is a recorded override of the no-looping rule: the loop is confined to a live pending state, never
+conveys sole meaning (paired with explicit textual status and `aria-live="polite"`), and is removed
+under reduced motion.
 
 ## Layout & Interaction
 
 The default set in `mstar-design-md` `references/layout-discipline.md` applies without override:
-no cards in cards, no extra dividers or subtitles, accent on roughly one tenth of the view, spacing
-on whole multiples of `spacing.base`, and secondary actions revealed with their context.
+no cards in cards, no extra dividers or routine title subtitles, accent on roughly one tenth of the view,
+spacing on whole multiples of `spacing.base`, and secondary actions revealed with their context.
 
 Interaction states come from the Soft language: a control has a resting surface, an `edge` border,
 a `focus` ring at `:focus-visible`, a selected state on `background-300` with `blue-700` text, and a
 disabled state whose text stays readable and whose press does nothing. Color never carries state
 alone; the label or status text says it.
 
+### Guided setup, recovery, close and Settings boundaries
+
+- **Inline `工厂引擎` selection & adapter-owned ordered rows:** Environment setup exposes the inline
+  `工厂引擎 DSH ▾` selector (expanded option `DSH · DeepSeek Harness`, the only real shipped choice with
+  no fake options) and starts automatically. The UI renders arbitrary ordered rows supplied by the
+  active engine adapter (`Node.js · 运行 DSH` then `DSH · 连接 Foreman` belong to the DSH adapter, not
+  global prerequisites). Waiting, active checking, verified tick, action-required and uncertain states
+  stay visually and accessibly distinct: a passed row displays `✓` (with a version only when it helps,
+  never echoing a redundant `已通过` beside the tick) alongside a non-color accessible status. The
+  account step displays the active engine and offers `更换引擎`; switching cancels the prior adapter and
+  drops stale replies, prior checks and completion.
+- **Inline real-error recovery, explicit profile creation & click-only copy:** Use one compact inline
+  expander on the blocking row (never a separate `收起指引` row) with one-line action steps—no repeated
+  guide heading or heading+description pairs—and full verified commands clarifying global install scope
+  and replacement risk without `sudo`, self-diagnosis commands or raw personal paths. Command copy uses
+  the owner-approved clipboard capability solely to write the exact displayed command on explicit click
+  (never reading the clipboard), flipping `复制 → 已复制` in place once and showing a single concise
+  failure/unconfirmed message on error. For genuinely absent dedicated Foreman configuration only, offer
+  explicit `创建 Foreman 配置` (never auto-writing, overwriting or repairing existing, linked or unsafe
+  entries) followed by recheck. Keep dedicated-profile and separate user-initiated account recovery
+  distinct from version mismatches (guiding external sign-in via the displayed dedicated `HOME` +
+  `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal paths—so the user
+  confirms identity in the browser account UI and returns to press `检查账号`), never present a timeout
+  or uncertain probe as an installation claim, and drive the single automatic return recheck from
+  application-level lifecycle edges only when installation guidance was visible before leaving and the
+  user returns to that same state.
+- **No developer UI during setup:** Omit raw diagnostic lists, internal runtime-slice tables, the
+  retired console footer/drawer and any secondary competing quit control on every setup state.
+- **Post-setup Settings only:** Independent Hub Settings—housing app updates, the fixed Factory Soft
+  dark declaration and the scrollable DesignMe MIT notice—opens only from the completed Hub and never
+  before onboarding completes.
+- **Stage-aware close behavior:** Clicking the window close button before onboarding completes exits the
+  application together with the Pet overlay; after completion, closing hides the Hub and leaves the Pet,
+  Dock and menu-bar entry points available to restore it.
+
 ## Voice & Content
 
-The current readiness console and appearance settings own their displayed copy. Errors state what
-happened and what to do next; in-progress states use the ellipsis character; no live tool result is
-claimed.
+User-facing desktop copy is brief, intent-based Chinese suited to a novice. Show one visible heading per
+stage with no default subtitles, no repeated guide headings, no redundant `已通过` next to a pass tick
+and no default negative assurances; state each concept once, with each step as a single action line.
+Errors state the real risk or blocker and the next step concisely; in-progress states indicate active
+work; no live tool result, background install or login is claimed.
 
 ## Do's and Don'ts
 
@@ -232,6 +289,8 @@ claimed.
 - Keep the accent for the human voice and the single most important action in view.
 - Show a focus ring at `:focus-visible`; never remove focus without moving it deliberately.
 - Use the frontmatter tokens instead of setting colors, sizes or radii by hand.
-- Don't signal state with color alone; pair it with the status copy or an icon.
-- Don't add controls inside the panel; the only control outside it is the opener.
+- Keep onboarding headings intent-based and free of routine subtitles, negative assurances and developer diagnostics.
+- Don't signal state with color alone; pair it with the status copy or a distinct shape mark.
+- Don't expose Hub Settings, the retired console drawer or a competing quit control before setup completes.
+- Don't animate under reduced motion or overwrite a user's manual window resize.
 - Don't mix rounded and sharp corners in one view.

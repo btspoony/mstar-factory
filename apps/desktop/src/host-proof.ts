@@ -19,7 +19,9 @@ export type HostProofReasonCode =
   | "MISSING_TOOL"
   | "VERSION_MISMATCH"
   | "COMPOSITION_MISMATCH"
-  | "PROFILE_MISMATCH";
+  | "PROFILE_MISMATCH"
+  | "PROFILE_MISSING"
+  | "PROFILE_UNSAFE";
 
 /** What to prove, named by the caller; this module assumes no host API. */
 export type HostProofCheck = "node" | "dsh" | "account";
@@ -107,7 +109,7 @@ const DEFAULT_DEADLINE_MS = 15_000;
  * outcome (`unverified`, `stopped`) and their codes. */
 const OUTCOME_CODES: Record<"missing" | "incompatible", readonly HostProofReasonCode[]> = {
   missing: ["MISSING_TOOL"],
-  incompatible: ["VERSION_MISMATCH", "COMPOSITION_MISMATCH", "PROFILE_MISMATCH"],
+  incompatible: ["VERSION_MISMATCH", "COMPOSITION_MISMATCH", "PROFILE_MISMATCH", "PROFILE_MISSING", "PROFILE_UNSAFE"],
 };
 
 const REASON_CODES: readonly string[] = [
@@ -120,6 +122,8 @@ const REASON_CODES: readonly string[] = [
   "VERSION_MISMATCH",
   "COMPOSITION_MISMATCH",
   "PROFILE_MISMATCH",
+  "PROFILE_MISSING",
+  "PROFILE_UNSAFE",
 ];
 
 function isReasonCode(value: unknown): value is HostProofReasonCode {

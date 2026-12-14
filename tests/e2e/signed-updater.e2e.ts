@@ -131,7 +131,7 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
       process: { execute: [], exit: false, env: [] },
       fs: { read: ["${dataDir}"], write: ["${dataDir}"] },
       statusBar: false,
-      clipboard: false,
+      clipboard: true,
       picker: false,
       application: true,
       openUrl: false,

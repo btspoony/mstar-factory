@@ -77,8 +77,12 @@ function run(overrides: Partial<Record<ProbeCaseId, ProbeCase | null>> = {}): Pr
   return { bundle: PROBE_BUNDLE, build: probeManifest.build, receiptWritten: true, cases };
 }
 
-test("the packaged probe keeps the app's capability ceiling", () => {
-  expect(PROBE_CAPABILITIES).toEqual(APP_CAPABILITIES);
+test("the packaged probe keeps the app's capability ceiling except the approved clipboard grant", () => {
+  // The app writes the guide command on an explicit press; the diagnostic probe has no such
+  // surface. Parity on everything else still fails closed on any additional app grant.
+  const { clipboard: appClipboard, ...appWithoutClipboard } = APP_CAPABILITIES;
+  expect(appClipboard).toBe(true);
+  expect(PROBE_CAPABILITIES).toEqual(appWithoutClipboard);
   for (const withheld of ["process", "network", "homeDir", "picker", "clipboard", "openUrl", "statusBar"]) {
     expect(Object.hasOwn(PROBE_CAPABILITIES, withheld)).toBe(false);
   }

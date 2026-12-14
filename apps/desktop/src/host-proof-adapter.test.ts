@@ -135,6 +135,48 @@ test("keeps a conclusive absence missing and an unreadable answer unverified", a
   }
 });
 
+test("keeps a lone discovered node's own version in the missing answer", async () => {
+  const missing = (toolAnswers: Record<string, string>, nodeVersion?: string) =>
+    probe({
+      environment: (attempt) => ({
+        status: "missing",
+        code: "MISSING_TOOL",
+        attempt,
+        tools: toolAnswers,
+        ...(nodeVersion === undefined ? {} : { nodeVersion }),
+      }),
+    });
+
+  const lone = await envelopes(missing({ node: "found", dsh: "missing" }, "v24.23.0").transport).run({ check: "node" });
+  expect(lone.published && lone.envelope.outcome).toBe("missing");
+  if (lone.published) {
+    expect(lone.envelope.payload).toMatchObject({
+      nodeFound: true,
+      dshFound: false,
+      nodeVersion: "v24.23.0",
+      tools: { node: "found", dsh: "missing" },
+    });
+    expect((lone.envelope.payload as Record<string, unknown>)["runtimeId"]).toBeUndefined();
+  }
+
+  const malformed = await envelopes(missing({ node: "found", dsh: "missing" }, "node v24.23.0").transport).run({
+    check: "node",
+  });
+  expect(malformed.published).toBe(true);
+  if (malformed.published) {
+    expect((malformed.envelope.payload as Record<string, unknown>)["nodeVersion"]).toBeUndefined();
+  }
+
+  // A version the search did not attribute to a found node is not evidence.
+  const unattributed = await envelopes(missing({ node: "missing", dsh: "found" }, "v24.23.0").transport).run({
+    check: "node",
+  });
+  expect(unattributed.published).toBe(true);
+  if (unattributed.published) {
+    expect((unattributed.envelope.payload as Record<string, unknown>)["nodeVersion"]).toBeUndefined();
+  }
+});
+
 test("separates a version mismatch from a composition mismatch", async () => {
   for (const code of ["NODE_VERSION_MISMATCH", "DSH_VERSION_MISMATCH"]) {
     const version = probe({
@@ -198,12 +240,18 @@ test("stopping the DSH attempt cancels its own token and never the node attempt"
   expect(seen.filter((entry) => entry.startsWith("cancel:"))).toEqual(["cancel:d1-cycle-1"]);
 });
 
-test("an unprepared or unsafe dedicated target is a profile mismatch, not an absent probe", async () => {
-  for (const code of ["FOREMAN_TARGET_MISSING", "FOREMAN_TARGET_UNSAFE"]) {
-    const refused = probe({ dsh: (attempt, runtimeId) => ({ status: "unverified", code, attempt, runtimeId }) });
+test("an unprepared target stays distinct from an unsafe one", async () => {
+  const cases = [
+    { native: "FOREMAN_TARGET_MISSING", code: "PROFILE_MISSING" },
+    { native: "FOREMAN_TARGET_UNSAFE", code: "PROFILE_UNSAFE" },
+  ] as const;
+  for (const candidate of cases) {
+    const refused = probe({
+      dsh: (attempt, runtimeId) => ({ status: "unverified", code: candidate.native, attempt, runtimeId }),
+    });
     const settlement = await envelopes(refused.transport).run({ check: "dsh", runtimeId: RUNTIME });
     expect(settlement.published && settlement.envelope.outcome).toBe("incompatible");
-    expect(settlement.published && settlement.envelope.code).toBe("PROFILE_MISMATCH");
+    expect(settlement.published && settlement.envelope.code).toBe(candidate.code);
   }
 });
 

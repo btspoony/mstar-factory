@@ -1,16 +1,16 @@
-import { effect, mount, signal } from "nsh";
-import { Application, Tray, Window, displays, type WindowRef } from "nsh/desktop";
+import { computed, effect, mount, signal } from "nsh";
+import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
 import { createDshBrainAdapter } from "./src/dsh-brain";
-import { createExternalDshController } from "./src/dsh-check-controller";
-import { EXTERNAL_REFERENCE } from "./src/external-guidance";
+import { createDshEngine } from "./src/dsh-engine";
+import { createEngineFlow } from "./src/engine-flow";
+import { createForemanProfile } from "./src/foreman-profile";
 import { createHostProofTransport, nativeRuntimeProbeBridge } from "./src/host-proof-adapter";
 import { createLoginControl } from "./src/login";
-import { createExternalNodeController } from "./src/node-check-controller";
-import { createCycleBoundAccountController, createOnboardingFlow } from "./src/onboarding-flow";
+import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import { holdHubStore } from "./src/store-nsh";
 import { appUpdater } from "./src/updater";
@@ -30,12 +30,18 @@ const CHECK_DEADLINE_MS = 35_000;
 
 const settingsOpen = signal(false);
 
-const onboardingFlow = createOnboardingFlow({
-  node: createExternalNodeController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
-  dsh: createExternalDshController({ transport, reference: EXTERNAL_REFERENCE, deadlineMs: CHECK_DEADLINE_MS }),
-  account: createCycleBoundAccountController({ transport, deadlineMs: CHECK_DEADLINE_MS }),
-  reference: () => EXTERNAL_REFERENCE,
+// Production ships one engine: DSH owns its own rows, recovery and account journey.
+const engines = createEngineFlow({
+  engines: [
+    createDshEngine({
+      transport,
+      deadlineMs: CHECK_DEADLINE_MS,
+      createForemanProfile,
+    }),
+  ],
 });
+const journey = signal(engines.state());
+const setupFinished = computed(() => journey().finished);
 
 const PET_SIZE = 64;
 const PET_MARGIN = 16;
@@ -48,6 +54,9 @@ type BoundsShape = {
 const consoleWindow = signal<WindowRef | null>(null);
 const petWindow = signal<WindowRef | null>(null);
 let petPlaced = false;
+
+const windowPolicy = createOnboardingWindow({ hide: () => consoleWindow()?.hide() });
+const activation = createAppActivation({ onEdge: (active) => engines.setFocused(active) });
 
 const overlaps = (a: BoundsShape, b: BoundsShape) =>
   a.origin.x < b.origin.x + b.size.width &&
@@ -84,7 +93,7 @@ function settlePetPlacement() {
  * reopen both go through here. */
 function openConsole() {
   void login.refresh();
-  onboardingFlow.reopenSnapshot();
+  engines.reopenSnapshot();
   consoleWindow()?.show();
   consoleWindow()?.focus();
 }
@@ -97,28 +106,47 @@ function togglePet() {
   else win.show();
 }
 
+/** The journey's view model after every engine event; entering the Hub resets its Settings branch. */
+function applyJourney() {
+  const next = engines.state();
+  if (next.finished && !journey().finished) settingsOpen.set(false);
+  journey.set(next);
+}
+
 function Shell() {
   effect(() => {
-    Tray.set({
-      tooltip: TITLE,
-      icon: statusIcon,
-      menu: [
-        { label: "打开控制台", onSelect: openConsole },
-        { label: "检查更新", onSelect: () => void appUpdater().check() },
-        { type: "separator" },
-        { label: "退出", onSelect: () => Application.quit() },
-      ],
-    });
     Application.on("reopen", openConsole);
     registerShortcut(CONSOLE_SHORTCUT, openConsole);
     petShortcut.register(PET_SHORTCUT, togglePet);
     void login.refresh();
     // The app has mounted once the shell renders: settle a pending update
-    // attempt (the health file) and read the rollback state for the panel.
+    // attempt (the health file) and read the rollback state for Settings.
     void appUpdater().onAppMount();
+    // Subscribe before starting so the journey's own first busy state is never missed.
+    const unsubscribe = engines.subscribe(applyJourney);
+    applyJourney();
+    engines.start();
     // The app's one handle on the Hub's store lives as long as the mount: the helper closes it on
     // teardown and reports a failed open with its original error.
-    return holdHubStore();
+    const releaseHub = holdHubStore();
+    return () => {
+      unsubscribe();
+      releaseHub();
+      windowPolicy.dispose();
+      engines.dispose();
+    };
+  });
+  // The tray offers updates only after setup: before it, no update or Settings path exists.
+  effect(() => {
+    const menu: MenuItem[] = [{ label: "打开控制台", onSelect: openConsole }];
+    if (setupFinished()) menu.push({ label: "检查更新", onSelect: () => void appUpdater().check() });
+    menu.push({ type: "separator" }, { label: "退出", onSelect: () => Application.quit() });
+    Tray.set({ tooltip: TITLE, icon: statusIcon, menu });
+  });
+  // Application-level activation drives the one recheck after an installation: a Pet press or a
+  // redraw reads the same state and is not a return.
+  effect(() => {
+    activation.follow();
   });
   effect(() => {
     settlePetPlacement();
@@ -137,27 +165,29 @@ mount(() => (
       closeOnPress={false}
       ref={(node) => {
         consoleWindow.set(node);
+        windowPolicy.attach(node);
       }}
-      onClosePress={() => consoleWindow()?.hide()}
+      onClosePress={() => windowPolicy.close(engines.state().finished)}
     >
-      <ReadinessHull
-        login={login.state}
-        shortcut={CONSOLE_SHORTCUT}
-        updater={{
-          updater: appUpdater().state,
-          onCheckUpdate: () => void appUpdater().check(),
-          onDownloadUpdate: () => void appUpdater().download(),
-          onRestartToUpdate: () => void appUpdater().restart(),
-          onSettleUpdate: () => void appUpdater().settle(),
-          onWithdrawUpdate: () => void appUpdater().withdraw(),
-        }}
-        onToggleLogin={login.toggle}
-        onHide={() => consoleWindow()?.hide()}
-        onQuit={() => Application.quit()}
-        onboarding={<OnboardingView flow={onboardingFlow} />}
-        settingsOpen={settingsOpen}
-        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
-      />
+      {setupFinished() ? (
+        <ReadinessHull
+          login={login.state}
+          updater={{
+            updater: appUpdater().state,
+            onCheckUpdate: () => void appUpdater().check(),
+            onDownloadUpdate: () => void appUpdater().download(),
+            onRestartToUpdate: () => void appUpdater().restart(),
+            onSettleUpdate: () => void appUpdater().settle(),
+            onWithdrawUpdate: () => void appUpdater().withdraw(),
+          }}
+          onToggleLogin={login.toggle}
+          settingsOpen={settingsOpen}
+          onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+          onMeasureContent={(height) => windowPolicy.measureContent(height)}
+        />
+      ) : (
+        <OnboardingView flow={engines} onMeasureContent={(height) => windowPolicy.measureContent(height)} />
+      )}
     </Window>
     <Window
       id={PET}

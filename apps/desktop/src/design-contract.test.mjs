@@ -74,7 +74,7 @@ test("the system-only appearance and a different configured theme are checked", 
   }
 });
 
-test("rendered badge and migration headings meet normal-text contrast in both themes", () => {
+test("rendered Hub and update-error badges meet normal-text contrast in both themes", () => {
   const theme = loadTheme(manifest().theme);
   const hull = sources()[1].text;
   const luminance = (hex) => {
@@ -85,7 +85,7 @@ test("rendered badge and migration headings meet normal-text contrast in both th
     });
     return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
   };
-  for (const id of ["host-state", "migration"]) {
+  for (const id of ["hub-state", "update-error"]) {
     const section = hull.match(new RegExp(`<View class=\"([^\"]*bg-[^\"]*)\">\\s*<Text testID=\"${id}\" class=\"([^\"]*)\"`));
     assert.ok(section, `missing rendered colors for ${id}`);
     const background = section[1].match(/\bbg-([\w-]+)/)?.[1];
