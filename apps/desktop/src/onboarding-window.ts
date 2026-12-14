@@ -10,6 +10,13 @@
  * measures, and the two differ by the system's title bar: the difference is
  * read from `state()` each time rather than assumed.
  *
+ * What the window reports of its frame is read against the requests on
+ * record: a frame asked for is the app's own, even when a newer request
+ * overtook it. The last settled frame distinguishes an opening report or a
+ * move from a resize; any other size is the user's, and the window keeps it
+ * from then on. A frame is reported once it settles, so between reports
+ * `state()` is where the window was, not where it is.
+ *
  * Activation follows the app (`lifecycle()`), not a window: a press on the Pet
  * or another window of this app never reads as a return, and only a real switch
  * to another app leaves.
@@ -39,15 +46,18 @@ export type AppLifecycle = "active" | "inactive" | "background";
 export interface FitInput {
   /** The content root's laid-out height, in points. */
   contentHeight: number;
-  /** The window's frame now. */
+  /** The window's frame as last reported. */
   bounds: Bounds;
-  /** Its content area now. */
+  /** Its content area as last reported. */
   contentBounds: Bounds;
   /** The visible work area of the display it is on, or `null` when unknown. */
   area: Bounds | null;
   /** Whether the platform may animate the change. */
   animated: boolean;
-  /** What the app asked for last, if anything. */
+  /** Where the user keeps the window's top left, which it returns to once it
+   * fits there; the frame's own origin when left out. */
+  anchor?: Point;
+  /** The frame asked for that the window has not reported back yet, if any. */
   target: { origin: Point; size: Size } | null;
 }
 
@@ -64,7 +74,7 @@ const sameSize = (a: Size, b: Size) => Math.abs(a.width - b.width) < 1 && Math.a
  * height, never below the console's least one, clamped to the work area, with
  * the frame keeping its top left unless it would leave that area. */
 export function fitRequest(input: FitInput): FitRequest | null {
-  const { contentHeight, bounds, contentBounds, area, animated, target } = input;
+  const { contentHeight, bounds, contentBounds, area, animated, anchor, target } = input;
   const chromeHeight = Math.max(0, bounds.size.height - contentBounds.size.height);
   let content = Math.max(MIN_CONTENT.height, Math.ceil(contentHeight));
   if (area) {
@@ -72,7 +82,7 @@ export function fitRequest(input: FitInput): FitRequest | null {
     content = Math.min(content, Math.max(MIN_CONTENT.height, Math.floor(area.size.height - chromeHeight)));
   }
   const size = { width: bounds.size.width, height: content + chromeHeight };
-  let origin = bounds.origin;
+  let origin = anchor ?? bounds.origin;
   if (area) {
     // It moves only to stay inside its own display's work area: never to
     // another display, never to the front.
@@ -85,10 +95,10 @@ export function fitRequest(input: FitInput): FitRequest | null {
       y: inside(origin.y, area.origin.y, area.size.height, size.height),
     };
   }
-  if (target && sameSize(target.size, size) && target.origin.x === origin.x && target.origin.y === origin.y) {
-    return null;
-  }
-  if (sameSize(bounds.size, size) && bounds.origin.x === origin.x && bounds.origin.y === origin.y) return null;
+  // On its way to the frame it was asked for, that is where the window is
+  // going; asked nothing, it is where it was reported.
+  const current = target ?? bounds;
+  if (sameSize(current.size, size) && current.origin.x === origin.x && current.origin.y === origin.y) return null;
   return { origin, size, animated };
 }
 
@@ -154,32 +164,50 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
   let win: WindowRef | null = null;
   let offs: (() => void)[] = [];
   let measured: number | null = null;
-  let target: FitRequest | null = null;
   let policy: FitPolicy = "auto";
-  // The frame the window opened at: a size it reports that equals this one is
-  // the opening, not a resize by the user.
-  let opened: Size | null = null;
-  // Whether this binding has had its first measured layout: that pass lands
+  // The frame the window reported last, null until it showed.
+  let settled: Bounds | null = null;
+  // Where the user keeps the window's top left: a frame that had to move to
+  // fit comes back to it once it fits.
+  let anchor: Point | null = null;
+  // What was asked for and not reported back yet, oldest first: the frame the
+  // window is on its way to, and any a newer request overtook.
+  const pending: FitRequest[] = [];
+  // Whether a fit has read the window yet: the first that does opens it
   // without motion, whatever it measures.
   let laidOut = false;
 
   const fit = (animate: boolean) => {
     if (!win || measured === null || policy !== "auto") return;
     const state: WindowState | null = win.state();
+    // Not shown yet: the measurement waits for a later pass.
     if (!state) return;
-    opened ??= state.bounds.size;
+    anchor ??= state.bounds.origin;
+    settled ??= state.bounds;
     const request = fitRequest({
       contentHeight: measured,
       bounds: state.bounds,
       contentBounds: state.contentBounds,
       area: state.display?.visibleBounds ?? null,
       animated: !motionReduced(),
-      target,
+      anchor,
+      target: pending.at(-1) ?? null,
     });
+    const opening = !laidOut;
+    laidOut = true;
     if (!request) return;
-    const animated = animate && request.animated;
-    target = request;
+    const animated = animate && request.animated && !opening;
+    pending.push(request);
     win.setBounds({ origin: request.origin, size: request.size, animated });
+  };
+
+  // The window is at `bounds`. Where the user has it moves only when the
+  // frame arrived somewhere other than its own request, or that place.
+  const settle = (expected: Point | null, bounds: Bounds) => {
+    if (!anchor || !expected || expected.x !== bounds.origin.x || expected.y !== bounds.origin.y) {
+      anchor = bounds.origin;
+    }
+    settled = bounds;
   };
 
   const attach = (next: WindowRef | null) => {
@@ -187,26 +215,38 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
     for (const off of offs) off();
     offs = [];
     win = next;
-    target = null;
     policy = "auto";
-    opened = null;
+    settled = null;
+    anchor = null;
+    pending.length = 0;
     measured = null;
     laidOut = false;
     if (!next) return;
     offs.push(
       next.on("boundsChange", ({ bounds }) => {
-        // Our own request comes back as it settles.
-        if (target && sameSize(target.size, bounds.size)) return;
-        // The window's own opening report, whichever side of the first
-        // measurement it lands on.
-        if (opened === null) {
-          opened = bounds.size;
+        // A frame asked for settles, even one a newer request overtook: the
+        // window still passes through it.
+        const passed = pending.findIndex((asked) => sameSize(asked.size, bounds.size));
+        if (passed !== -1) {
+          settle(pending[passed].origin, bounds);
+          pending.splice(0, passed + 1);
           return;
         }
-        if (sameSize(opened, bounds.size)) return;
-        // Anything else is the user, whose size the window keeps from then on.
+        // The window's own opening report, whichever side of the first
+        // measurement it lands on.
+        if (!settled) {
+          settle(null, bounds);
+          return;
+        }
+        // Unchanged in size: a move, or the frame it already had.
+        if (sameSize(settled.size, bounds.size)) {
+          settle(anchor, bounds);
+          return;
+        }
+        // A different size that was not requested is the user's; do not
+        // treat heights between two targets as animation, because a person
+        // can resize during the same transition.
         policy = "manual";
-        fit(true);
       }),
       next.on("displayChange", () => fit(true)),
     );
