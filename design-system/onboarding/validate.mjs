@@ -212,6 +212,7 @@ for (const scene of fixture) {
   const rows = Array.isArray(scene.rows) ? scene.rows : [];
   const guide =
     scene.guide !== null && typeof scene.guide === "object" && !Array.isArray(scene.guide) ? scene.guide : null;
+  check(scene.guide === null || guide !== null, `${id}: guide must be an object or null`);
   check(typeof scene.busy === "boolean", `${id}: busy must be a boolean`);
   check(typeof scene.attention === "boolean", `${id}: attention must be a boolean`);
   check(typeof scene.recheckOnReturn === "boolean", `${id}: recheckOnReturn must be a boolean`);
