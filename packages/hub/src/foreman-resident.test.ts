@@ -357,7 +357,7 @@ describe("resident episode", () => {
     const session = fakeSession();
     const persisted: number[] = [];
     const { episode } = resident(db, {
-      open: (signal, onLaunched) => {
+      open: (_signal, onLaunched) => {
         onLaunched(session.pgid);
         const rowsRead = db.connection
           .prepare("SELECT pgid FROM foreman_episode_processes WHERE factory_id = ?")
