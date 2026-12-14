@@ -953,35 +953,62 @@ test("a timeout and an in-flight check never open a return recheck", async () =>
 });
 
 test("a DSH installation wait rediscovers the environment in a new cycle", async () => {
-  const h = harness();
-  h.flow.start();
-  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
-  await settle();
-  h.resolveDsh(
-    dshSnap({
-      status: "missing",
-      code: "MISSING_TOOL",
-      guidance: buildDshGuidance("missing", LOCK),
-      attemptId: 1,
-    }),
-  );
-  await settle();
-  expect(h.flow.state().rows[0]?.state).toBe("verified");
-  expect(h.flow.state().rows[1]?.state).toBe("attention");
-  expect(h.calls.dsh).toBe(1);
+  const cases = [
+    {
+      scene: "missing" as const,
+      title: "安装 DSH",
+      snapshot: dshSnap({
+        status: "missing",
+        code: "MISSING_TOOL",
+        guidance: buildDshGuidance("missing", LOCK),
+        attemptId: 1,
+      }),
+    },
+    {
+      // The reported path: an installed but wrong release is replaced, not re-probed, so its
+      // return edge has to rediscover the environment exactly like a missing tool.
+      scene: "mismatch" as const,
+      title: "更换 DSH 版本",
+      snapshot: dshSnap({
+        status: "incompatible",
+        code: "VERSION_MISMATCH",
+        profile: null,
+        guidance: buildDshGuidance("incompatible", LOCK, "VERSION_MISMATCH"),
+        attemptId: 1,
+      }),
+    },
+  ];
 
-  h.flow.setFocused(false);
-  h.flow.setFocused(true);
+  for (const candidate of cases) {
+    const h = harness();
+    h.flow.start();
+    h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+    await settle();
+    h.resolveDsh(candidate.snapshot);
+    await settle();
+    const blocked = h.flow.state();
+    expect(blocked.scene).toBe(candidate.scene);
+    expect(blocked.rows[0]?.state).toBe("verified");
+    expect(blocked.rows[1]?.state).toBe("attention");
+    // The guide is actionable before leaving: it names this blocker and pins the install command.
+    expect(blocked.guide?.title).toBe(candidate.title);
+    expect(blocked.guide?.steps.some((step) => step.command === DSH_INSTALL)).toBe(true);
+    expect(h.calls.dsh).toBe(1);
 
-  // A replaced executable invalidates the native runtime identity, so the return discovers the
-  // environment again and the DSH check waits for that new cycle's Node pass.
-  expect(h.calls.node).toBe(2);
-  expect(h.calls.dsh).toBe(1);
-  const replaced: VerifiedNodeProof = { ...NODE_PASS, runtimeId: "b".repeat(32) };
-  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: replaced, observedVersion: LOCK.node }));
-  await settle();
-  expect(h.calls.dsh).toBe(2);
-  expect(h.dshRuntimeIds).toEqual([NODE_PASS.runtimeId, replaced.runtimeId]);
+    h.flow.setFocused(false);
+    h.flow.setFocused(true);
+
+    // A replaced executable invalidates the native runtime identity, so the return discovers the
+    // environment again and the DSH check waits for that new cycle's Node pass.
+    expect(h.calls.node).toBe(2);
+    expect(h.calls.dsh).toBe(1);
+    expect(h.flow.state().rows[1]?.state).toBe("waiting");
+    const replaced: VerifiedNodeProof = { ...NODE_PASS, runtimeId: "b".repeat(32) };
+    h.resolveNode(nodeSnap({ status: "verified", verifiedNode: replaced, observedVersion: LOCK.node }));
+    await settle();
+    expect(h.calls.dsh).toBe(2);
+    expect(h.dshRuntimeIds).toEqual([NODE_PASS.runtimeId, replaced.runtimeId]);
+  }
 });
 
 test("waiting for the account never opens an environment recheck on focus", async () => {
