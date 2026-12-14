@@ -215,9 +215,10 @@ Factory Soft controls likewise separate by border and surface tone, not by eleva
 
 Motion clarifies a change; it never decorates. Default 0ms is the right choice for panel open,
 message arrival and instant state cuts. Soft controls may shift background or press scale in at most
-150ms, and guided setup may animate in-place row state changes, inline guidance reveal and window-height
-fitting under `prefers-reduced-motion: no-preference`. Progress is always event-backed—never simulated
-by a timer.
+150ms. Controlled detail expansion and decision confirmation may take at most 220ms so the source and
+destination remain legible; message text never waits for an entrance. Guided setup may animate in-place
+row state changes, inline guidance reveal and window-height fitting under
+`prefers-reduced-motion: no-preference`. Progress is always event-backed—never simulated by a timer.
 
 Under `prefers-reduced-motion: reduce`, remove all height transitions, reveal animations, button scale
 transitions and spinning/looping indicators across the setup journey and Settings: state and layout

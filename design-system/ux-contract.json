@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "research": {
+      "title": "Motion and UX for an Agent Software Factory",
+      "url": "https://x.com/nikosolenne/status/2132251194533822661",
+      "date": "2026-12-15"
+    },
+    "designMe": {
+      "name": "DesignMe",
+      "url": "https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771",
+      "commit": "4af23ba27e97c8df09dd8acde2e8dd5f71e11771",
+      "license": "MIT"
+    }
+  },
+  "principles": [
+    {
+      "id": "control-loop-not-decoration",
+      "text": "Every persistent visual answers a current product question: active phase, owner, elapsed time, blocker, next human action or outcome."
+    },
+    {
+      "id": "animate-identity-and-causality",
+      "text": "Preserve the user's mental model with stable row identity, in-place state change and expansion from the triggering row."
+    },
+    {
+      "id": "separate-working-from-waiting",
+      "text": "Working, waiting for a human, blocked and terminal states are distinct and never share a generic spinner."
+    },
+    {
+      "id": "event-backed-progress",
+      "text": "Progress counts observed lifecycle transitions; a determinate bar needs a real total and never advances because time passed."
+    },
+    {
+      "id": "summary-first-evidence-on-demand",
+      "text": "The default view supports triage; arguments, logs, diffs and traces expand deliberately from the row while staying secret-screened."
+    },
+    {
+      "id": "approval-at-point-of-consequence",
+      "text": "Approval is a decision surface before an authorized side effect, not a toast after it, and its record remains inspectable."
+    },
+    {
+      "id": "continuity-across-bounded-execution",
+      "text": "Process rotation, context compaction and Working Set rebuilds never reset the visible timeline."
+    },
+    {
+      "id": "interruptible-non-blocking-motion",
+      "text": "A newer event wins over an in-flight transition; motion never delays input, approval, stop or navigation."
+    },
+    {
+      "id": "reduced-motion-without-hiding-information",
+      "text": "Reduced motion removes movement, not status; textual phase, static marks and actions remain."
+    },
+    {
+      "id": "motion-explains-change",
+      "text": "Use one meaningful state transition per user-visible operation; routine text arrival and background work get none."
+    },
+    {
+      "id": "stable-semantic-identity",
+      "text": "Runs, turns and decisions keep identity across groups, lists and detail views."
+    },
+    {
+      "id": "scope-approval-by-capability-target-duration",
+      "text": "Approval states action, target, scope, effect, risk, duration and revocation; no grant UI appears before grant authority exists."
+    },
+    {
+      "id": "elapsed-time-not-estimated-completion",
+      "text": "Elapsed time and named steps are observed facts; an estimated completion or step-count ETA needs a calibrated model and separate owner approval."
+    },
+    {
+      "id": "reduced-motion-complete-static-state",
+      "text": "Reduced motion preserves content and updates immediately with no loops, playhead sweep or typed reveal."
+    }
+  ],
+  "runStates": [
+    {
+      "id": "queued",
+      "label": "Queued",
+      "kind": "queued",
+      "terminal": false,
+      "requiresAction": false,
+      "allowedMotion": "none",
+      "activityAllowed": false,
+      "stopAllowed": false,
+      "requiredText": true
+    },
+    {
+      "id": "working",
+      "label": "Working",
+      "kind": "working",
+      "terminal": false,
+      "requiresAction": false,
+      "allowedMotion": "live-indicator",
+      "activityAllowed": true,
+      "stopAllowed": true,
+      "requiredText": true
+    },
+    {
+      "id": "waiting-human",
+      "label": "Waiting for you",
+      "kind": "waiting",
+      "terminal": false,
+      "requiresAction": true,
+      "allowedMotion": "none",
+      "activityAllowed": false,
+      "stopAllowed": true,
+      "requiredText": true
+    },
+    {
+      "id": "blocked",
+      "label": "Blocked",
+      "kind": "blocked",
+      "terminal": false,
+      "requiresAction": true,
+      "allowedMotion": "none",
+      "activityAllowed": false,
+      "stopAllowed": false,
+      "requiredText": true
+    },
+    {
+      "id": "reviewing",
+      "label": "Reviewing",
+      "kind": "reviewing",
+      "terminal": false,
+      "requiresAction": true,
+      "allowedMotion": "none",
+      "activityAllowed": false,
+      "stopAllowed": false,
+      "requiredText": true
+    },
+    {
+      "id": "complete",
+      "label": "Complete",
+      "kind": "terminal",
+      "terminal": true,
+      "requiresAction": false,
+      "allowedMotion": "settle-once",
+      "activityAllowed": false,
+      "stopAllowed": false,
+      "requiredText": true
+    },
+    {
+      "id": "stopped",
+      "label": "Stopped",
+      "kind": "terminal",
+      "terminal": true,
+      "requiresAction": false,
+      "allowedMotion": "none",
+      "activityAllowed": false,
+      "stopAllowed": false,
+      "requiredText": true
+    }
+  ],
+  "decisions": {
+    "noPreselected": true,
+    "confirmationRequired": true,
+    "oneReplyKey": ["factoryId", "decisionId", "turnId"],
+    "recordRetained": true
+  },
+  "progress": {
+    "eventBacked": true,
+    "allowedSources": ["lifecycle-events"],
+    "estimatedTimeAllowed": false,
+    "meteredFactsOnly": true,
+    "unavailableNotZero": true
+  },
+  "permissions": {
+    "implemented": false,
+    "requiredFields": [
+      "action",
+      "target",
+      "scope",
+      "effect",
+      "risk",
+      "durationOrExpiry",
+      "revocation",
+      "reversibleAlternative"
+    ],
+    "forbiddenUntilImplemented": ["permission-gate", "allow-control"]
+  },
+  "motion": {
+    "default": 0,
+    "controlMaxMs": 150,
+    "detailMaxMs": 220,
+    "reducedMotion": {
+      "mode": "immediate",
+      "durationMs": 0,
+      "loopsAllowed": false,
+      "preservesText": true,
+      "preservesActions": true,
+      "livePreferenceChange": true
+    },
+    "textArrivalMs": 0,
+    "backgroundLoop": false,
+    "interruptible": true,
+    "blocksInteraction": false
+  },
+  "disclosure": {
+    "summaryFirst": true,
+    "rawReasoningAllowed": false,
+    "credentialsAllowed": false
+  },
+  "components": [
+    {
+      "slug": "status-pill",
+      "factoryComponent": "SoftStatusPill",
+      "disposition": "adopted"
+    },
+    {
+      "slug": "step-loader",
+      "factoryComponent": "OnboardingView",
+      "disposition": "candidate"
+    },
+    {
+      "slug": "approval-queue",
+      "factoryComponent": "SoftAttentionQueue",
+      "disposition": "adopted"
+    },
+    {
+      "slug": "decision-prompt",
+      "factoryComponent": "SoftDecisionPrompt",
+      "disposition": "adopted"
+    },
+    {
+      "slug": "composer",
+      "factoryComponent": "SoftComposer",
+      "disposition": "adopted"
+    },
+    {
+      "slug": "reasoning-trail",
+      "factoryComponent": "SoftActivity",
+      "disposition": "adopted"
+    }
+  ]
+}
