@@ -129,7 +129,7 @@ test("a missing dedicated target is created only by the guide action, then reche
   await settle();
   const blocked = flow.state();
   expect(blocked.scene).toBe("mismatch");
-  expect(blocked.rows[1]?.status).toBe("缺少专用配置");
+  expect(blocked.rows[1]?.state).toBe("attention");
   expect(blocked.guide?.action?.label).toBe(CREATE_PROFILE_LABEL);
   expect(created).toBe(0);
 

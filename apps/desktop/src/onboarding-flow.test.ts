@@ -92,6 +92,7 @@ function harness(
   let accountGate: Gate<AccountControllerSnapshot> | null = null;
   let cycles = 0;
   const calls = { node: 0, dsh: 0, account: 0, stop: 0, reopen: 0 };
+  const dshRuntimeIds: string[] = [];
 
   // Each gate publishes only while it is still the controller's newest attempt, as the real
   // controllers' attempt tokens do.
@@ -120,6 +121,7 @@ function harness(
     reopenSnapshot: () => (calls.reopen++, dshState),
     check: (pass) => {
       calls.dsh += 1;
+      dshRuntimeIds.push(pass.runtimeId);
       const gate = deferred<DshControllerSnapshot>();
       dshGate = gate;
       dshState = dshSnap({ status: "checking", cycleId: pass.cycleId, attemptId: calls.dsh });
@@ -184,6 +186,7 @@ function harness(
   return {
     flow,
     calls,
+    dshRuntimeIds,
     setNode: (next: NodeControllerSnapshot) => {
       nodeState = next;
     },
@@ -695,6 +698,47 @@ test("profile creation never rechecks a superseded cycle or a disposed journey",
   expect(disposed.calls.dsh).toBe(1);
 });
 
+test("a superseded profile creation failure never bleeds into the next cycle", async () => {
+  const gate = deferred<"created" | "exists" | "failed">();
+  const h = harness({ createForemanProfile: () => gate.promise });
+  h.flow.start();
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  h.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 1,
+    }),
+  );
+  await settle();
+  h.flow.state().guide!.action!.run();
+
+  // A new environment cycle starts while the creation is still in flight.
+  h.flow.state().primaryAction!.run();
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
+  await settle();
+  h.resolveDsh(
+    dshSnap({
+      status: "incompatible",
+      code: "PROFILE_MISSING",
+      profile: "missing",
+      guidance: buildDshGuidance("incompatible", LOCK, "PROFILE_MISSING"),
+      attemptId: 2,
+    }),
+  );
+  await settle();
+
+  gate.resolve("failed");
+  await settle();
+  const after = h.flow.state();
+  expect(after.guide?.action?.failure).toBeNull();
+  expect(after.guide?.action?.busy).toBe(false);
+  expect(after.guide?.action?.label).toBe(CREATE_PROFILE_LABEL);
+});
+
 test("a version or non-missing profile gap never offers profile creation even when one is injected", async () => {
   const cases = [
     { code: "VERSION_MISMATCH", profile: null },
@@ -908,7 +952,7 @@ test("a timeout and an in-flight check never open a return recheck", async () =>
   expect(inFlight.calls.node).toBe(1);
 });
 
-test("a DSH installation wait rechecks only DSH in the same cycle", async () => {
+test("a DSH installation wait rediscovers the environment in a new cycle", async () => {
   const h = harness();
   h.flow.start();
   h.resolveNode(nodeSnap({ status: "verified", verifiedNode: NODE_PASS, observedVersion: LOCK.node }));
@@ -929,8 +973,15 @@ test("a DSH installation wait rechecks only DSH in the same cycle", async () => 
   h.flow.setFocused(false);
   h.flow.setFocused(true);
 
-  expect(h.calls.node).toBe(1);
+  // A replaced executable invalidates the native runtime identity, so the return discovers the
+  // environment again and the DSH check waits for that new cycle's Node pass.
+  expect(h.calls.node).toBe(2);
+  expect(h.calls.dsh).toBe(1);
+  const replaced: VerifiedNodeProof = { ...NODE_PASS, runtimeId: "b".repeat(32) };
+  h.resolveNode(nodeSnap({ status: "verified", verifiedNode: replaced, observedVersion: LOCK.node }));
+  await settle();
   expect(h.calls.dsh).toBe(2);
+  expect(h.dshRuntimeIds).toEqual([NODE_PASS.runtimeId, replaced.runtimeId]);
 });
 
 test("waiting for the account never opens an environment recheck on focus", async () => {

@@ -531,7 +531,9 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
         if (disposed) return;
         profileInFlight = false;
         if (outcome === "failed") {
-          profileFailure = PROFILE_CREATE_FAILED;
+          if (deps.node.state().cycleId === cycleId) {
+            profileFailure = PROFILE_CREATE_FAILED;
+          }
           notify();
           return;
         }
@@ -543,7 +545,9 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
       .catch(() => {
         if (disposed) return;
         profileInFlight = false;
-        profileFailure = PROFILE_CREATE_FAILED;
+        if (deps.node.state().cycleId === cycleId) {
+          profileFailure = PROFILE_CREATE_FAILED;
+        }
         notify();
       });
   };
@@ -722,12 +726,8 @@ export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
         if (blocker === null || blocker.row !== edge.row) return;
         if (blocker.reason !== "missing" && blocker.reason !== "version") return;
         if (nodeSnap.cycleId !== edge.cycleId) return;
-        const nodePass = nodeSnap.status === "verified" ? nodeSnap.verifiedNode : undefined;
-        if (blocker.row === "dsh" && nodePass !== undefined && nodePass.cycleId === nodeSnap.cycleId) {
-          // The same cycle's Node pass still stands; only DSH is checked again.
-          recheckDsh(nodePass);
-          return;
-        }
+        // An installation may have replaced an executable, which invalidates the native runtime
+        // identity, so the whole environment is discovered again rather than rechecked.
         runEnvironmentCheck();
         return;
       }
