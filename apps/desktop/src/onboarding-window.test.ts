@@ -33,12 +33,16 @@ interface Fake {
   state: WindowState;
   emit(type: "boundsChange" | "displayChange", event: unknown): void;
   resize(size: Size, origin?: Point): void;
+  /** Lets the window report itself: `state()` is null until it does. */
+  show(): void;
 }
 
 /** A window that reports and applies bounds as the platform does: its content
- * is the frame less the title bar. */
-function fakeWindow(content: Size, area: Bounds = AREA, chrome = CHROME): Fake {
+ * is the frame less the title bar. It shows on `show()`, or at once when
+ * `shown` is true. */
+function fakeWindow(content: Size, area: Bounds = AREA, chrome = CHROME, shown = true): Fake {
   const listeners = new Map<string, (event: unknown) => void>();
+  let showing = shown;
   const calls: { origin: Point; size: Size; animated?: boolean }[] = [];
   const state: WindowState = {
     mode: "normal",
@@ -55,7 +59,7 @@ function fakeWindow(content: Size, area: Bounds = AREA, chrome = CHROME): Fake {
     id: "console",
     main: false,
     parent: null,
-    state: () => state,
+    state: () => (showing ? state : null),
     setBounds: (bounds: { origin: Point; size: Size; animated?: boolean }) => {
       calls.push(bounds);
       const size = { ...state.bounds.size, ...bounds.size };
@@ -81,6 +85,9 @@ function fakeWindow(content: Size, area: Bounds = AREA, chrome = CHROME): Fake {
         origin: { x: origin.x, y: origin.y + chrome },
         size: { width: size.width, height: size.height - chrome },
       };
+    },
+    show() {
+      showing = true;
     },
   };
 }
@@ -243,6 +250,21 @@ test("reduced motion makes every frame change immediate", () => {
   still.measureContent(560);
   expect(fake.calls.map((call) => call.animated)).toEqual([false, false]);
   still.dispose();
+});
+
+test("a measurement buffered before the window shows is applied on the opening report", () => {
+  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height }, AREA, CHROME, false);
+  const { window } = adapter();
+  window.attach(fake.ref);
+  // Nothing is known about the frame yet, so the tall layout asks for nothing.
+  window.measureContent(640);
+  expect(fake.calls).toHaveLength(0);
+
+  fake.show();
+  fake.emit("boundsChange", { bounds: fake.state.bounds });
+  expect(fake.calls).toEqual([{ origin: { x: 10, y: 20 }, size: { width: 720, height: 668 }, animated: false }]);
+  expect(window.policy()).toBe("auto");
+  window.dispose();
 });
 
 test("rapid reflow settles on the last measurement without repeating itself", () => {

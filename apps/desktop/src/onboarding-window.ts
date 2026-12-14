@@ -20,11 +20,6 @@
  * Activation follows the app (`lifecycle()`), not a window: a press on the Pet
  * or another window of this app never reads as a return, and only a real switch
  * to another app leaves.
- *
- * Copying an install command is not offered by this module: `nsh/clipboard`
- * rejects with `ERR_ACCESS_DENIED` unless nsh.json declares
- * `"clipboard": true`, and the capabilities are not this plan's to widen. The
- * safe route is the `selectable` text the system's own Cmd+C copies.
  */
 import { lifecycle, reduceMotion, type Bounds, type Point, type Size } from "nsh";
 import { Application, type WindowRef, type WindowState } from "nsh/desktop";
@@ -234,6 +229,9 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
         // measurement it lands on.
         if (!settled) {
           settle(null, bounds);
+          // A measurement buffered while `state()` was null is applied on the
+          // opening report, unless a pass already produced a request.
+          if (measured !== null && pending.length === 0) fit(false);
           return;
         }
         // Unchanged in size: a move, or the frame it already had.
