@@ -1,7 +1,9 @@
 import { expect, open, test } from "nsh/test";
 
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
-// and on `nsh test App.test.tsx --target macos`.
+// and on `nsh test App.test.tsx --target macos`. The stand-ins and steps that
+// only the headless engine has (`modules`, `reopen`, reading whether the app
+// quit) live in App.lifecycle.test.ts, which CI runs headless.
 const DESKTOP = { platform: "macos" } as const;
 
 /** The guided journey's own titles: whichever one the real probe answers, setup has started. */
@@ -191,14 +193,6 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
 });
 
-test("closing the console during setup ends the app, its Pet included", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
-  await app.window("console").pressClose();
-  await app.wait(200);
-  expect(app.quit()).toBe(true);
-});
-
 test("the guided probe advances from missing DSH through profile creation, account and the Hub", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   // The journey starts itself: Node passes, DSH is missing, and its recovery path is inline.
@@ -216,13 +210,20 @@ test("the guided probe advances from missing DSH through profile creation, accou
   const command = initialTexts.find((text) => text.startsWith("npm install -g @deepseek-ai/dsh@"));
   expect(command).toBeDefined();
 
-  // The headless clipboard answers "requested": the text is written, but the platform cannot
-  // confirm it, so no success is claimed.
+  // The clipboard's answer decides the wording: "requested" (written, unconfirmable) asks the
+  // person to confirm it, "written" reports the copy. Exactly one of the two is shown, and never
+  // the second banner the button replaced.
   await app.press("id:guide-copy-1");
   await app.waitUntil(() => app.clipboard() === command, { timeout: 10000 });
-  await app.waitUntil(() => app.texts().includes("已请求复制，请确认"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts().includes("已复制") || app.texts().includes("已请求复制，请确认"),
+    { timeout: 10000 },
+  );
+  const feedback = app
+    .texts()
+    .filter((text) => text === "已复制" || text === "已请求复制，请确认");
+  expect(feedback).toHaveLength(1);
   expect(app.texts()).not.toContain("已复制上方命令。");
-  expect(app.texts().filter((text) => text === "已复制")).toHaveLength(0);
 
   // The compact expander at the blocking row collapses and reopens without losing the row.
   await app.press("id:guide-toggle");
@@ -284,60 +285,6 @@ test("the guided probe advances from missing DSH through profile creation, accou
   await app.press("id:settings-back");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
   expect(app.shows("id:appearance-settings")).toBe(false);
-});
-
-test("a confirmed clipboard write toggles the copy button in place once without a second banner", async () => {
-  const app = await open("./probes/onboarding/App.tsx", {
-    ...DESKTOP,
-    modules: {
-      nsh: {
-        "Clipboard.writeText": () => Promise.resolve("written"),
-      },
-    },
-  });
-  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
-  expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
-  await app.press("id:guide-copy-1");
-  await app.waitUntil(() => app.texts().includes("已复制"), { timeout: 10000 });
-  expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
-  expect(app.texts().filter((text) => text === "已复制")).toHaveLength(1);
-  expect(app.shows("id:guide-copy-feedback-1")).toBe(false);
-  expect(app.texts()).not.toContain("已复制上方命令。");
-});
-
-test("a refused clipboard write reports failure and writes nothing", async () => {
-  const app = await open("./probes/onboarding/App.tsx", {
-    ...DESKTOP,
-    modules: {
-      nsh: {
-        "Clipboard.writeText": () => {
-          throw new Error("ERR_ACCESS_DENIED");
-        },
-      },
-    },
-  });
-  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
-  const before = app.clipboard();
-  await app.press("id:guide-copy-1");
-  await app.waitUntil(() => app.texts().includes("复制失败，请手动选择"), { timeout: 10000 });
-  expect(app.clipboard()).toBe(before);
-  expect(app.texts()).not.toContain("已复制上方命令。");
-});
-
-test("the probe keeps a held check live across a reopen and stops it once", async () => {
-  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
-  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
-  await app.press("id:probe-missing-dsh");
-  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
-  await app.press("id:probe-hold");
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("正在检查环境"), { timeout: 15000 });
-  await app.reopen();
-  expect(app.texts()).toContain("正在检查环境");
-  expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
-  expect(app.texts()).not.toContain("检查已停止");
-  await app.press("id:onboarding-stop");
-  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
 });
 
 test("the real App starts a bounded environment check on its own and offers one stop action", async () => {

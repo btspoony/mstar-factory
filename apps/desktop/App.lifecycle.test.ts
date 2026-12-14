@@ -55,3 +55,60 @@ test("without the application capability quit is refused", async () => {
   expect(app.quit()).toBe(false);
   expect(app.windowIds()).toEqual(["console"]);
 });
+
+// The clipboard answers these tests stand in for, and the reopen event they send, are the
+// headless engine's: `--target macos` rejects `modules` and has no `reopen`, so they live here.
+
+test("a confirmed clipboard write toggles the copy button in place once without a second banner", async () => {
+  const app = await open("./probes/onboarding/App.tsx", {
+    ...DESKTOP,
+    modules: {
+      nsh: {
+        "Clipboard.writeText": () => Promise.resolve("written"),
+      },
+    },
+  });
+  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
+  await app.press("id:guide-copy-1");
+  await app.waitUntil(() => app.texts().includes("已复制"), { timeout: 10000 });
+  expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
+  expect(app.texts().filter((text) => text === "已复制")).toHaveLength(1);
+  expect(app.shows("id:guide-copy-feedback-1")).toBe(false);
+  expect(app.texts()).not.toContain("已复制上方命令。");
+});
+
+test("a refused clipboard write reports failure and writes nothing", async () => {
+  const app = await open("./probes/onboarding/App.tsx", {
+    ...DESKTOP,
+    modules: {
+      nsh: {
+        "Clipboard.writeText": () => {
+          throw new Error("ERR_ACCESS_DENIED");
+        },
+      },
+    },
+  });
+  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  const before = app.clipboard();
+  await app.press("id:guide-copy-1");
+  await app.waitUntil(() => app.texts().includes("复制失败，请手动选择"), { timeout: 10000 });
+  expect(app.clipboard()).toBe(before);
+  expect(app.texts()).not.toContain("已复制上方命令。");
+});
+
+test("the probe keeps a held check live across a reopen and stops it once", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.press("id:probe-missing-dsh");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:probe-hold");
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("正在检查环境"), { timeout: 15000 });
+  await app.reopen();
+  expect(app.texts()).toContain("正在检查环境");
+  expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
+  expect(app.texts()).not.toContain("检查已停止");
+  await app.press("id:onboarding-stop");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
+});
