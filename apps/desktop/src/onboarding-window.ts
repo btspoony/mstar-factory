@@ -173,7 +173,7 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
   // What was asked for and not reported back yet, oldest first: the frame the
   // window is on its way to, and any a newer request overtook.
   const pending: FitRequest[] = [];
-  // Whether a fit has read the window yet: the first that does opens it
+  // Whether the view has reported a measurement: the first one is laid out
   // without motion, whatever it measures.
   let laidOut = false;
 
@@ -193,10 +193,8 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
       anchor,
       target: pending.at(-1) ?? null,
     });
-    const opening = !laidOut;
-    laidOut = true;
     if (!request) return;
-    const animated = animate && request.animated && !opening;
+    const animated = animate && request.animated;
     pending.push(request);
     win.setBounds({ origin: request.origin, size: request.size, animated });
   };
