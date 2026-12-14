@@ -105,7 +105,7 @@ export function createHostProofTransport(options: HostProofAdapterOptions): Host
         case "dsh":
           return await dshCheck(options.bridge, request, attempt, signal);
         case "account":
-          return await accountCheck(options, request, attempt, signal);
+          return await accountCheck(options, request, signal);
       }
     } finally {
       signal.removeEventListener("abort", cancelOnAbort);
@@ -217,7 +217,6 @@ async function dshCheck(
 async function accountCheck(
   options: HostProofAdapterOptions,
   request: HostProofTransportRequest,
-  attempt: string,
   signal: AbortSignal,
 ): Promise<HostProofReport | Refused> {
   if (request.runtimeId === undefined) return null;

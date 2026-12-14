@@ -1,7 +1,6 @@
 import { effect, mount, signal, Text, View } from "nsh";
 import { Application, Window } from "nsh/desktop";
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { connect } from "net";
 import { homedir } from "os";
 import probeManifest from "./nsh.json";
 import { createDshBrainAdapter } from "../../src/dsh-brain";

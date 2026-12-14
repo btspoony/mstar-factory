@@ -129,7 +129,7 @@ test("a deadline expiry is unverified and keeps the previous pass as history onl
 test("stop reports stopped and a retry ignores the late answer of the stopped attempt", async () => {
   const { transport, requests, release } = heldTransport();
   const controller = createExternalDshController({ transport, reference: REFERENCE });
-  const first = controller.check(NODE_PASS);
+  void controller.check(NODE_PASS);
   await flush();
   controller.stop();
   expect(controller.state().status).toBe("stopped");

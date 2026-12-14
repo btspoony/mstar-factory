@@ -206,7 +206,7 @@ async function compose(options: CompositionOptions = {}): Promise<Composition> {
     },
   };
   internals.stderr = {
-    write(text: string, done?: () => void): boolean {
+    write(_text: string, done?: () => void): boolean {
       done?.();
       return true;
     },
