@@ -28,6 +28,21 @@ test("the standard location is the exact app-id suffix with a real parent, never
   expect(isStandardDataDir("relative/Library/Application Support/dev.42ch.mstar-factory")).toBe(false);
 });
 
+test("only a single /Users/<name> home parent is accepted, unlike the $HOME the command expands", () => {
+  const nested = (parent: string) => `${parent}/Library/Application Support/${app.id}`;
+  expect(isStandardDataDir(nested("/Users/tester"))).toBe(true);
+  expect(isStandardDataDir(`${nested("/Users/tester")}/`)).toBe(true);
+  expect(isStandardDataDir(nested("/Users"))).toBe(false);
+  expect(isStandardDataDir(nested("/Users/"))).toBe(false);
+  expect(isStandardDataDir(nested("/Users/tester/container"))).toBe(false);
+  expect(isStandardDataDir(nested("/Users/tester/../other"))).toBe(false);
+  expect(isStandardDataDir(nested("/Users/."))).toBe(false);
+  expect(isStandardDataDir(nested("/Users/.."))).toBe(false);
+  expect(isStandardDataDir(nested("/private/Users/tester"))).toBe(false);
+  expect(isStandardDataDir(nested("/Volumes/Data/Users/tester"))).toBe(false);
+  expect(isStandardDataDir(nested("/tmp/tester"))).toBe(false);
+});
+
 test("the sign-in command uses the dedicated target through $HOME, once, inside a subshell", () => {
   const command = signInCommand(environment());
   expect(command).toBe(COMMAND);
@@ -47,6 +62,16 @@ test("a nonstandard or denied data directory yields no command", () => {
   expect(signInCommand(environment({ dataDir: `/Library/Application Support/${app.id}` }))).toBeNull();
   expect(signInCommand(environment({ dataDir: null }))).toBeNull();
   expect(signInCommand(environment({ platform: "linux" }))).toBeNull();
+
+  const multiSegment = `/Users/tester/container/Library/Application Support/${app.id}`;
+  const dotSegment = `/Users/../Library/Application Support/${app.id}`;
+  for (const dataDir of [multiSegment, dotSegment]) {
+    expect(signInCommand(environment({ dataDir }))).toBeNull();
+    const guide = buildSignInGuide(environment({ dataDir }));
+    expect(guide.steps.some((step) => step.command !== undefined)).toBe(false);
+    expect(JSON.stringify(guide)).not.toContain(dataDir);
+    expect(JSON.stringify(guide)).not.toContain("/Users/");
+  }
 });
 
 test("the environment carries no account home to read", () => {
