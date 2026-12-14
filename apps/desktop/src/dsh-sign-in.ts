@@ -23,17 +23,21 @@ export interface SignInEnvironment {
 /** The suffix NSH assigns to this app id under the macOS application-support directory. */
 export const STANDARD_DATA_SUFFIX = `/Library/Application Support/${app.id}`;
 
+/** The one home-parent shape the `$HOME`-based command can actually address. */
+const STANDARD_HOME_PARENT = /^\/Users\/(?!\.{1,2}$)[^/]+$/;
+
 /**
- * Whether the host named the standard macOS data directory: absolute, and ending exactly in
- * `/Library/Application Support/<app id>` after one non-empty parent segment. No account home is
- * read or guessed, and no other location is accepted.
+ * Whether the host named the standard macOS data directory: absolute, ending exactly in
+ * `/Library/Application Support/<app id>`, and parented directly by one `/Users/<name>` home.
+ * The guard accepts only that single segment because the copied command expands `$HOME`; a
+ * container, relocated, root-only or dot-segment parent would authorize elsewhere. No account
+ * home is read or guessed, and no other location is accepted.
  */
 export function isStandardDataDir(dataDir: string): boolean {
   if (!dataDir.startsWith("/")) return false;
   const root = dataDir.replace(/[\\/]+$/, "");
   if (!root.endsWith(STANDARD_DATA_SUFFIX)) return false;
-  const parent = root.slice(0, root.length - STANDARD_DATA_SUFFIX.length);
-  return parent.startsWith("/") && parent.length > 1;
+  return STANDARD_HOME_PARENT.test(root.slice(0, root.length - STANDARD_DATA_SUFFIX.length));
 }
 
 /**
