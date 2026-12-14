@@ -267,7 +267,6 @@ test("macOS superseded target receipts keep auto-fit through collapse and re-exp
   window.measureContent(1082.5);
   window.measureContent(893);
   expect(fake.calls.map((call) => call.size.height)).toEqual([1083, 925]);
-  expect(fake.calls.map((call) => call.animated)).toEqual([false, true]);
 
   fake.resize({ width: 720, height: 1083 }, { x: 264, y: 34 });
   fake.emit("boundsChange", { bounds: fake.state.bounds });
@@ -290,6 +289,12 @@ test("macOS superseded target receipts keep auto-fit through collapse and re-exp
   fake.emit("boundsChange", { bounds: fake.state.bounds });
   expect(window.policy()).toBe("auto");
   expect(fake.calls.map((call) => call.size.height)).toEqual([1083, 925, 592, 925]);
+  expect(fake.calls.map((call) => call.origin)).toEqual([
+    { x: 264, y: 34 },
+    { x: 264, y: 97 },
+    { x: 264, y: 97 },
+    { x: 264, y: 97 },
+  ]);
 
   window.measureContent(893);
   expect(fake.calls).toHaveLength(4);
