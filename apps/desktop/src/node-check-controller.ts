@@ -113,12 +113,16 @@ export function createExternalNodeController(options: ExternalNodeControllerOpti
     const wasVerified = previouslyVerified;
     if (result.status === "verified") previouslyVerified = true;
     // A lone node outside the range is a version blocker, not a missing executable: the steps must
-    // offer a Node range remedy instead of sending the person to install DSH first.
+    // offer a Node range remedy instead of sending the person to install DSH first. A node the
+    // search found but could not version is likewise not an absent executable: its row stays
+    // unverified, so the copy must not claim a setup the host already partly has.
     const guidanceKind: ExternalGuidanceKind | null =
       result.status === "missing"
-        ? result.observedVersion !== null && !satisfiesExternalNodeRange(result.observedVersion)
-          ? "incompatible"
-          : "missing"
+        ? result.nodeFound === true && result.observedVersion === null
+          ? "unverified"
+          : result.observedVersion !== null && !satisfiesExternalNodeRange(result.observedVersion)
+            ? "incompatible"
+            : "missing"
         : result.status === "incompatible" || result.status === "unverified"
           ? result.status
           : null;

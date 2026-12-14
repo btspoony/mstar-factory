@@ -113,8 +113,10 @@ test("ticks a standalone Node only for a compatible version the search validated
 
 test("a missing DSH beside a lone node guides the version the person can act on", async () => {
   const cases = [
-    { version: "v24.23.0", kind: "missing", heading: "安装 DSH", command: true },
-    { version: "v22.14.0", kind: "incompatible", heading: "更换 Node.js", command: false },
+    { version: "v24.23.0", observed: "24.23.0", kind: "missing", heading: "安装 DSH", command: true },
+    { version: "v22.14.0", observed: "22.14.0", kind: "incompatible", heading: "更换 Node.js", command: false },
+    // A found node whose version the search could not read is unverified, never "install DSH".
+    { version: "not-a-version", observed: null, kind: "unverified", heading: "重新确认环境", command: false },
   ] as const;
   for (const candidate of cases) {
     const controller = createExternalNodeController({
@@ -126,15 +128,20 @@ test("a missing DSH beside a lone node guides the version the person can act on"
 
     const snapshot = await controller.check();
 
-    expect(snapshot.observedVersion).toBe(candidate.version.slice(1));
+    expect(snapshot.observedVersion).toBe(candidate.observed);
     expect(snapshot.guidance?.kind).toBe(candidate.kind);
     expect(snapshot.guidance?.heading).toBe(candidate.heading);
     const serialized = JSON.stringify(snapshot.guidance);
     expect(serialized.includes("npm install")).toBe(candidate.command);
-    if (!candidate.command) {
+    if (candidate.kind === "incompatible") {
       // The too-old lone node must not be sent to install DSH before its Node works.
       expect(serialized).toContain(DESKTOP_NODE_RANGE);
       expect(serialized).not.toContain("nodejs.org");
+    }
+    if (candidate.kind === "unverified") {
+      // The guidance must not claim an install the host already partly satisfies.
+      expect(serialized).not.toContain("nodejs.org");
+      expect(serialized).not.toContain("npm install");
     }
   }
 });

@@ -207,6 +207,12 @@ for (const scene of fixture) {
   );
   check(NODE_TICK_PROOFS.has(scene.nodeTickProof), `${id}: invalid nodeTickProof "${scene.nodeTickProof}"`);
   check(Array.isArray(scene.rows), `${id}: rows must be an array`);
+  // A scene missing rows or guide has already failed the presence checks above; these guards keep
+  // the whole FAIL list printable instead of dying on the first property access.
+  const rows = Array.isArray(scene.rows) ? scene.rows : [];
+  const guide =
+    scene.guide !== null && typeof scene.guide === "object" && !Array.isArray(scene.guide) ? scene.guide : null;
+  check(scene.guide === null || guide !== null, `${id}: guide must be an object or null`);
   check(typeof scene.busy === "boolean", `${id}: busy must be a boolean`);
   check(typeof scene.attention === "boolean", `${id}: attention must be a boolean`);
   check(typeof scene.recheckOnReturn === "boolean", `${id}: recheckOnReturn must be a boolean`);
@@ -214,8 +220,8 @@ for (const scene of fixture) {
   check(typeof scene.litFactory === "boolean", `${id}: litFactory must be a boolean`);
 
   if (scene.stage === 0) {
-    check(scene.rows.length > 0, `${id}: stage 0 must render adapter-owned ordered rows`);
-    for (const row of scene.rows) {
+    check(rows.length > 0, `${id}: stage 0 must render adapter-owned ordered rows`);
+    for (const row of rows) {
       check(typeof row.id === "string" && row.id.length > 0, `${id}: each row needs a non-empty id`);
       check(typeof row.name === "string" && row.name.length > 0, `${id}: row "${row.id}" needs a self-contained name`);
       check(
@@ -243,30 +249,30 @@ for (const scene of fixture) {
         );
       }
     }
-    const [nodeRow, dshRow] = scene.rows;
+    const [nodeRow, dshRow] = rows;
     check(nodeRow?.id === "node" && dshRow?.id === "dsh", `${id}: DSH adapter rows are ordered node then dsh`);
     if (NODE_BLOCKED_SCENES.has(id)) {
-      check(nodeRow.state !== "done", `${id}: Node must not tick without verified compatible evidence`);
-      check(dshRow.state === "idle", `${id}: DSH must remain idle while Node is not verified`);
+      check(nodeRow?.state !== "done", `${id}: Node must not tick without verified compatible evidence`);
+      check(dshRow?.state === "idle", `${id}: DSH must remain idle while Node is not verified`);
       check(scene.nodeTickProof === "none", `${id}: nodeTickProof must be "none" when Node is not verified`);
     } else if (id === "missing-dsh") {
-      check(nodeRow.state === "done", "missing-dsh: Node must tick when independently proven compatible");
+      check(nodeRow?.state === "done", "missing-dsh: Node must tick when independently proven compatible");
       check(
         scene.nodeTickProof === "independent-node-version",
         'missing-dsh: Node tick must be backed by "independent-node-version" proof',
       );
-      check(dshRow.state === "action", "missing-dsh: DSH must stay in action state");
+      check(dshRow?.state === "action", "missing-dsh: DSH must stay in action state");
     } else {
-      check(nodeRow.state === "done", `${id}: Node must be done before DSH check or recovery`);
+      check(nodeRow?.state === "done", `${id}: Node must be done before DSH check or recovery`);
       check(scene.nodeTickProof === "paired-runtime", `${id}: expected paired-runtime proof`);
     }
   } else {
-    check(scene.rows.length === 0, `${id}: non-environment stages must not render environment rows`);
+    check(rows.length === 0, `${id}: non-environment stages must not render environment rows`);
   }
 
   if (id === "login" || id === "expired") {
     check(
-      scene.guide !== null && scene.guide.kind === "account-auth",
+      guide !== null && guide.kind === "account-auth",
       `${id}: account sign-in/expiry must include dedicated account-auth guidance`,
     );
   }
@@ -280,8 +286,8 @@ for (const scene of fixture) {
     `${id}: 创建 Foreman 配置 is allowed ONLY on profile-missing (never on profile-unsafe or other states)`,
   );
 
-  if (scene.guide !== null) {
-    const g = scene.guide;
+  if (guide !== null) {
+    const g = guide;
     check(GUIDE_KINDS.has(g.kind), `${id}: invalid guide.kind "${g.kind}"`);
     check(!("purpose" in g) && !("heading" in g), `${id}: guide must not add a repeated heading/purpose paragraph`);
     if (g.kind === "account-auth") {
@@ -289,14 +295,15 @@ for (const scene of fixture) {
       check(g.toggle === null, `${id}: account-auth guidance does not use a row toggle`);
     } else {
       check(
-        scene.rows.some((row) => row.id === g.row),
+        rows.some((row) => row.id === g.row),
         `${id}: guide.row "${g.row}" must match an active row in the scene`,
       );
       check(typeof g.toggle === "string" && g.toggle.length > 0, `${id}: guide.toggle must be non-empty`);
     }
     check(Array.isArray(g.steps) && g.steps.length > 0, `${id}: guide.steps must be a non-empty array`);
-    const commands = g.steps.map((step) => step.command).filter((cmd) => typeof cmd === "string" && cmd.length > 0);
-    for (const step of g.steps) {
+    const steps = Array.isArray(g.steps) ? g.steps : [];
+    const commands = steps.map((step) => step.command).filter((cmd) => typeof cmd === "string" && cmd.length > 0);
+    for (const step of steps) {
       check(typeof step.text === "string" && step.text.length > 0, `${id}: every guide step needs one action line`);
       check(!("explain" in step) && !("title" in step), `${id}: steps must be one action line without heading+description pair`);
       check(!BANNED_COPY.test(step.text), `${id}: guide step contains banned copy`);
@@ -323,14 +330,14 @@ for (const scene of fixture) {
           `${id}: DSH install command must match verified pinned global install`,
         );
         check(
-          g.steps.some((step) => step.text.includes("全局安装")),
+          steps.some((step) => step.text.includes("全局安装")),
           `${id}: DSH install step must state global install scope clearly`,
         );
       }
     }
     if (g.kind === "incompatible") {
       check(
-        g.steps.some((step) => step.text.includes("影响")),
+        steps.some((step) => step.text.includes("影响")),
         `${id}: incompatible-version guidance must explain impact on existing setups`,
       );
     }
@@ -340,7 +347,7 @@ for (const scene of fixture) {
     if (g.kind === "profile-unsafe") {
       check(commands.length === 0, `${id}: profile-unsafe preserves existing entries without install/repair commands`);
       check(
-        g.steps.some((step) => step.text.includes("保留") && step.text.includes("不会")),
+        steps.some((step) => step.text.includes("保留") && step.text.includes("不会")),
         `${id}: profile-unsafe must explicitly state existing data is preserved without overwrite/repair`,
       );
     }
@@ -356,7 +363,7 @@ for (const scene of fixture) {
         `${id}: account-auth command must scope dedicated workspace, HOME and DSH_HOME (never bare dsh web)`,
       );
       check(
-        g.steps.some((step) => step.text.includes("浏览器") && step.text.includes("身份")),
+        steps.some((step) => step.text.includes("浏览器") && step.text.includes("身份")),
         `${id}: account-auth guidance must instruct confirming identity and authorizing in the browser`,
       );
     }
