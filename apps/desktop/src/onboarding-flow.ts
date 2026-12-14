@@ -334,11 +334,11 @@ function setupRows(
                   : "版本不兼容"
                 : "无法确认";
   const dshProfileStatus =
-    dshSnap.profile === "unsafe"
-      ? "目录异常"
-      : dshSnap.profile === "composition"
-        ? "配置不符"
-        : "缺少配置";
+    dshSnap.profile === "missing"
+      ? "缺少配置"
+      : dshSnap.profile === "unsafe"
+        ? "目录异常"
+        : "配置不符";
   const dshStatus =
     dshState === "waiting"
       ? nodeTick

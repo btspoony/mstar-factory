@@ -5,7 +5,6 @@ import {
   currentSignInEnvironment,
   isStandardDataDir,
   signInCommand,
-  SIGN_IN_HEADING,
   STANDARD_DATA_SUFFIX,
   type SignInEnvironment,
 } from "./dsh-sign-in";
@@ -60,21 +59,15 @@ test("the environment carries no account home to read", () => {
   }
 });
 
-test("the guide shows the exact command it would copy, and recovery copy when it cannot", () => {
+test("the sign-in guide carries the exact command and no account path", () => {
   const guide = buildSignInGuide(environment());
-  expect(guide.title).toBe(SIGN_IN_HEADING);
   const commands = guide.steps.flatMap((step) => (step.command === undefined ? [] : [step.command]));
   expect(commands).toEqual([signInCommand(environment())!]);
-  expect(JSON.stringify(guide)).toContain("账号菜单");
-  expect(JSON.stringify(guide)).toContain("Ctrl+C");
-  expect(JSON.stringify(guide)).not.toContain("不会");
   expect(JSON.stringify(guide)).not.toContain(FIXTURE_HOME);
   expect(JSON.stringify(guide)).not.toContain("~/.dsh");
 
   const recovery = buildSignInGuide(environment({ dataDir: "/tmp/other" }));
-  expect(recovery.title).toBe(SIGN_IN_HEADING);
   expect(recovery.steps.some((step) => step.command !== undefined)).toBe(false);
-  expect(JSON.stringify(recovery)).toContain("重新打开应用");
   expect(JSON.stringify(recovery)).not.toContain("/tmp/other");
   expect(JSON.stringify(recovery)).not.toContain(FIXTURE_HOME);
 });

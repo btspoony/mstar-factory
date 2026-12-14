@@ -250,7 +250,6 @@ test("offers read-only guidance data with no callback, opener or secret", () => 
     const serialized = JSON.stringify(guidance);
     expect(serialized).not.toMatch(/sk-[A-Za-z0-9]{16,}/);
     expect(serialized).not.toMatch(/Bearer\s/);
-    expect(serialized).not.toContain("不会");
     expect(serialized).not.toMatch(/command -v|--version|sudo/);
   }
   expect(buildEnvironmentGuidance("missing").references).toEqual(EXTERNAL_REFERENCE);

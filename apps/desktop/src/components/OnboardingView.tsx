@@ -24,6 +24,7 @@ import type {
 import type { OnboardingStage } from "../onboarding-flow";
 import {
   COPIED_LABEL,
+  COPY_COMMAND_ACCESSIBLE_LABEL,
   COPY_COMMAND_LABEL,
   COPY_FAILED_LABEL,
   COPY_UNCONFIRMED_LABEL,
@@ -333,7 +334,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                   <Button
                     testID={`guide-copy-${index}`}
                     hitSlop={5}
-                    accessibilityLabel={feedback === "copied" ? COPIED_LABEL : "复制命令"}
+                    accessibilityLabel={COPY_COMMAND_ACCESSIBLE_LABEL}
                     onPress={() => copy(step, index)}
                     class={`min-h-[34px] items-center justify-center rounded-[10px] px-2.5 py-1 ${ONBOARDING_FOCUS}`}
                   >

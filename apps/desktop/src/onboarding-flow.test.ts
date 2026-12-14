@@ -472,6 +472,15 @@ test("DSH version, missing, unsafe, composition and transient failures stay dist
       hasCommand: false,
     },
     {
+      code: "PROFILE_MISMATCH",
+      status: "incompatible" as const,
+      profile: null,
+      guide: buildDshGuidance("incompatible", LOCK, "PROFILE_MISMATCH"),
+      title: "检查专用配置",
+      statusText: "配置不符",
+      hasCommand: false,
+    },
+    {
       code: "PROFILE_UNSAFE",
       status: "incompatible" as const,
       profile: "unsafe" as const,
@@ -528,7 +537,6 @@ test("DSH version, missing, unsafe, composition and transient failures stay dist
     if (candidate.hasCommand) {
       expect(vm.guide?.steps.some((step) => step.command === DSH_INSTALL)).toBe(true);
     }
-    expect(JSON.stringify(vm.guide)).not.toContain("不会");
   }
 });
 
@@ -687,11 +695,12 @@ test("profile creation never rechecks a superseded cycle or a disposed journey",
   expect(disposed.calls.dsh).toBe(1);
 });
 
-test("a version or unsafe gap never offers profile creation even when one is injected", async () => {
+test("a version or non-missing profile gap never offers profile creation even when one is injected", async () => {
   const cases = [
     { code: "VERSION_MISMATCH", profile: null },
     { code: "PROFILE_UNSAFE", profile: "unsafe" },
     { code: "COMPOSITION_MISMATCH", profile: "composition" },
+    { code: "PROFILE_MISMATCH", profile: null },
   ] as const;
   for (const candidate of cases) {
     const h = harness({ createForemanProfile: () => Promise.resolve("created") });

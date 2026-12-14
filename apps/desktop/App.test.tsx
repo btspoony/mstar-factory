@@ -296,8 +296,10 @@ test("a confirmed clipboard write toggles the copy button in place once without 
     },
   });
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
   await app.press("id:guide-copy-1");
   await app.waitUntil(() => app.texts().includes("已复制"), { timeout: 10000 });
+  expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
   expect(app.texts().filter((text) => text === "已复制")).toHaveLength(1);
   expect(app.shows("id:guide-copy-feedback-1")).toBe(false);
   expect(app.texts()).not.toContain("已复制上方命令。");

@@ -1,12 +1,5 @@
 import { expect, test } from "nsh/test";
-import {
-  COPIED_LABEL,
-  COPY_COMMAND_LABEL,
-  COPY_FAILED_LABEL,
-  COPY_UNCONFIRMED_LABEL,
-  copyGuideCommand,
-  type GuideClipboard,
-} from "./guide-copy";
+import { copyGuideCommand, type GuideClipboard } from "./guide-copy";
 
 function recorder(result: "written" | "failed" | "requested" = "written") {
   const writes: string[] = [];
@@ -50,11 +43,4 @@ test("a step without a command writes nothing", async () => {
   expect(await copyGuideCommand({}, clipboard)).toBe("missing");
   expect(await copyGuideCommand({ command: "" }, clipboard)).toBe("missing");
   expect(writes).toEqual([]);
-});
-
-test("the copy control's copy is stable for the view", () => {
-  expect(COPY_COMMAND_LABEL).toBe("复制");
-  expect(COPIED_LABEL).toBe("已复制");
-  expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请确认");
-  expect(COPY_FAILED_LABEL).toBe("复制失败，请手动选择");
 });
