@@ -6,11 +6,21 @@ inputs:
     description: "NSH release to install, such as v0.9.0 (default: latest stable)"
     required: false
     default: ""
+  build-kind:
+    description: "Artifact profile group, so test and release caches do not overwrite each other"
+    required: false
+    default: "default"
+
+outputs:
+  version:
+    description: "The resolved NSH release tag"
+    value: ${{ steps.release.outputs.version }}
 
 runs:
   using: composite
   steps:
     - name: Resolve the release
+      id: release
       shell: bash
       env:
         NSH_VERSION: ${{ inputs.version }}
@@ -23,6 +33,7 @@ runs:
             *) TAG="v$TAG" ;;
           esac
           echo "NSH_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
           echo "Pinned NSH release is $TAG"
           exit 0
         fi
@@ -34,6 +45,7 @@ runs:
           *) echo "Could not resolve the latest NSH release from $URL" >&2; exit 1 ;;
         esac
         echo "NSH_TAG=$TAG" >> "$GITHUB_ENV"
+        echo "version=$TAG" >> "$GITHUB_OUTPUT"
         echo "Latest stable NSH release is $TAG"
 
     - name: Download, verify and install
@@ -72,3 +84,37 @@ runs:
         fi
         echo "$DEST/bin" >> "$GITHUB_PATH"
         "$DEST/bin/nsh" -V
+
+    - name: Restore Cargo and NSH build caches
+      shell: bash
+      env:
+        NSH_TAG: ${{ steps.release.outputs.version }}
+        BUILD_KIND: ${{ inputs.build-kind }}
+      run: |
+        set -euo pipefail
+        # NSH respects Cargo's target override. Keep releases and Rust inputs in separate caches.
+        TARGET="$GITHUB_WORKSPACE/.cargo-target/$NSH_TAG"
+        echo "CARGO_TARGET_DIR=$TARGET" >> "$GITHUB_ENV"
+        # macOS ships shasum, not GNU sha256sum.
+        LOCK_HASH=$(shasum -a 256 apps/desktop/nsh.lock apps/desktop/ext/*/Cargo.lock | shasum -a 256 | cut -d ' ' -f 1)
+        RUSTC="$(rustc --version)"
+        REGISTRY_KEY="cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC"
+        BUILD_KEY="nsh-build|$RUNNER_OS|$RUNNER_ARCH|$NSH_TAG|$LOCK_HASH|$RUSTC|$BUILD_KIND"
+        echo "CARGO_REGISTRY_CACHE_KEY=$REGISTRY_KEY" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_CACHE_KEY=$BUILD_KEY" >> "$GITHUB_ENV"
+
+    - name: Cache Cargo registry
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/registry
+        key: ${{ env.CARGO_REGISTRY_CACHE_KEY }}
+
+    - name: Cache NSH build artifacts
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/.cargo-target/${{ steps.release.outputs.version }}
+        key: ${{ env.CARGO_TARGET_CACHE_KEY }}
+        restore-keys: |
+          nsh-build|${{ runner.os }}|${{ runner.arch }}|${{ steps.release.outputs.version }}|
+          nsh-build|${{ runner.os }}|${{ runner.arch }}|
+        # Each build profile has one macOS job, so there is only one cache writer per profile.
