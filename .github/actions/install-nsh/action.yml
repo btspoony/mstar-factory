@@ -96,25 +96,26 @@ runs:
         TARGET="$GITHUB_WORKSPACE/.cargo-target/$NSH_TAG"
         echo "CARGO_TARGET_DIR=$TARGET" >> "$GITHUB_ENV"
         # macOS ships shasum, not GNU sha256sum.
-        LOCK_HASH=$(shasum -a 256 apps/desktop/nsh.lock apps/desktop/ext/*/Cargo.lock | shasum -a 256 | cut -d ' ' -f 1)
-        RUSTC="$(rustc --version)"
-        REGISTRY_KEY="cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC"
+        LOCK_HASH=$(shasum -a 256 apps/desktop/nsh.json apps/desktop/nsh.lock apps/desktop/ext/*/Cargo.lock | shasum -a 256 | cut -d ' ' -f 1)
+        RUSTC="$(rustc --version 2>/dev/null || echo unavailable)"
+        REGISTRY_KEY="cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC|$LOCK_HASH"
         BUILD_KEY="nsh-build|$RUNNER_OS|$RUNNER_ARCH|$NSH_TAG|$LOCK_HASH|$RUSTC|$BUILD_KIND"
         echo "CARGO_REGISTRY_CACHE_KEY=$REGISTRY_KEY" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_CACHE_KEY=$BUILD_KEY" >> "$GITHUB_ENV"
+        echo "CARGO_REGISTRY_RESTORE_KEY=cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_RESTORE_KEY=nsh-build|$RUNNER_OS|$RUNNER_ARCH|$NSH_TAG|$RUSTC|$BUILD_KIND" >> "$GITHUB_ENV"
 
     - name: Cache Cargo registry
       uses: actions/cache@v4
       with:
         path: ~/.cargo/registry
         key: ${{ env.CARGO_REGISTRY_CACHE_KEY }}
+        restore-keys: ${{ env.CARGO_REGISTRY_RESTORE_KEY }}
 
     - name: Cache NSH build artifacts
       uses: actions/cache@v4
       with:
         path: ${{ github.workspace }}/.cargo-target/${{ steps.release.outputs.version }}
         key: ${{ env.CARGO_TARGET_CACHE_KEY }}
-        restore-keys: |
-          nsh-build|${{ runner.os }}|${{ runner.arch }}|${{ steps.release.outputs.version }}|
-          nsh-build|${{ runner.os }}|${{ runner.arch }}|
+        restore-keys: ${{ env.CARGO_TARGET_RESTORE_KEY }}
         # Each build profile has one macOS job, so there is only one cache writer per profile.

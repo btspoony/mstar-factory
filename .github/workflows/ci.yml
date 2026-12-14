@@ -62,7 +62,7 @@ jobs:
       - name: Hub tests without the Node install lease
         run: pnpm --filter @mstar-factory/hub exec vitest run --passWithNoTests --exclude '**/{node-runtime,runtime-cli,serve}.test.ts' --exclude 'src/dsh/{guard,installer,process,runner}.test.ts' --fileParallelism --maxWorkers 4
       - name: Hub tests holding the Node install lease
-        run: pnpm --filter @mstar-factory/hub exec vitest run --passWithNoTests src/node-runtime.test.ts src/runtime-cli.test.ts src/serve.test.ts src/dsh/guard.test.ts src/dsh/installer.test.ts src/dsh/process.test.ts src/dsh/runner.test.ts --maxWorkers 1
+        run: pnpm --filter @mstar-factory/hub exec vitest run src/node-runtime.test.ts src/runtime-cli.test.ts src/serve.test.ts src/dsh/guard.test.ts src/dsh/installer.test.ts src/dsh/process.test.ts src/dsh/runner.test.ts --maxWorkers 1
       - name: Node workspace tests
         run: pnpm --filter @mstar-factory/node test
       # The release workflow's gates are otherwise executed only by a tag push. Pin the NSH the
