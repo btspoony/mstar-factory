@@ -10,7 +10,9 @@
     "e2e": "vitest run --config vitest.e2e.config.ts",
     "typecheck": "pnpm -r typecheck && tsc --noEmit -p tests/e2e",
     "test": "pnpm -r test",
-    "lint": "oxlint packages apps tests"
+    "lint": "oxlint packages apps tests",
+    "design:ux": "node --test design-system/ux-contract.test.mjs",
+    "design:check": "pnpm --filter @mstar-factory/desktop design:check && pnpm design:ux"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

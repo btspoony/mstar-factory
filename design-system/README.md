@@ -9,8 +9,9 @@ This directory holds the visual references and provenance for the desktop consol
 | [onboarding/](onboarding/README.md) | The guided first-run three-stage reference (`r3`), its machine-checked scene expectations and its validator |
 | [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) | DesignMe provenance, the exact MIT text, adaptations and the third-party exclusions |
 | [../DESIGN.md](../DESIGN.md) and [../DESIGN.dark.md](../DESIGN.dark.md) | Factory Soft light and dark token and interaction contracts, checked against `apps/desktop/theme.json` |
+| [ux-contract.json](ux-contract.json), [validate-ux-contract.mjs](validate-ux-contract.mjs) and [ux-contract.test.mjs](ux-contract.test.mjs) | The machine-readable UX contract — state vocabulary, event-backed progress, approval defaults, motion limits, reduced motion and the unavailability rule — with its strict validator and tests |
 
-The decisions these references serve are records, not this page: [Factory Soft design language](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md) (implemented), [guided onboarding startup and window lifecycle](../.agents/adr/implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) (implemented) and [Factory work surfaces](../.agents/adr/proposed/feature/2026-12-13-factory-work-surfaces.md) (proposed).
+The decisions these references serve are records, not this page: [Factory Soft design language](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md) (implemented), [guided onboarding startup and window lifecycle](../.agents/adr/implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) (implemented) and [Factory work surfaces](../.agents/adr/proposed/feature/2026-12-13-factory-work-surfaces.md) (proposed), [Agent Factory UX principles](../.agents/adr/implemented/architecture/2026-12-15-agent-factory-ux-principles.md) (implemented) and [verifiable design contract](../.agents/adr/implemented/architecture/2026-12-15-verifiable-agent-factory-design-contract.md) (implemented).
 
 ## Factory Soft
 
@@ -30,6 +31,14 @@ The [desktop contract](../.agents/specs/architecture/factory-soft.md) separates 
 Step Loader and Status Pill are design references only: no upstream source is adapted or shipped for guided setup, so they add nothing to the adaptation list in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 The shared method comes with them: role-named accent tokens, gray field edges, one `:focus-visible` ring, 40 px coarse-pointer tap areas, cut animation under `prefers-reduced-motion`, and `aria-live="polite"` for changing status. Native constraints win where they conflict — boxed hit targets over small glyphs, system type over supplied fonts, textual status over animation. Two composer behaviours are Factory overrides, not upstream behaviour: a visible recipient chip (upstream's chip names the work scope) and an IME composition guard before Enter sends.
+
+## UX contract
+
+`ux-contract.json` is the single machine-readable source of UX semantics. Visual tokens stay in the `DESIGN.md` frontmatter and `apps/desktop/theme.json` remains the runtime consumption source; the contract declares only what a surface may claim: a closed state vocabulary, progress from observed lifecycle events, real elapsed time rather than an estimated completion, approvals that are never preselected and always scoped, motion inside the approved limit, a reduced-motion mode that keeps every state, and an explicit unavailable value for anything no real source supplies. It carries its own schema version and the DesignMe source pin.
+
+`validate-ux-contract.mjs` uses Node built-ins only, exits non-zero on any violation and prints coverage counts; `ux-contract.test.mjs` runs it against the real source and against mutated copies (drift, missing fields, unknown states, out-of-limit motion, preselected or unscoped approvals, fabricated progress or cost). Run `pnpm design:ux` for the tests alone or `pnpm design:check` for both the desktop design check and the contract; CI runs `design:check` in the Design contract step.
+
+The gate checks declared intent. It does not render, measure, compute contrast, run a screen reader or observe a running animation — a passing run never certifies a surface. No runtime reads the contract and no shipped control changes with it. Permission, plan-review, run-drawer, trace and parallel-lane presentations remain future candidates with no grant or meter authority behind them.
 
 ## Finding and citing a component
 
