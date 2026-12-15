@@ -10,6 +10,10 @@ inputs:
     description: "Artifact profile group, so test and release caches do not overwrite each other"
     required: false
     default: "default"
+  cache-builds:
+    description: "Restore and save Cargo/NSH build artifacts; disable for secondary installs in one job"
+    required: false
+    default: "true"
 
 outputs:
   version:
@@ -86,6 +90,7 @@ runs:
         "$DEST/bin/nsh" -V
 
     - name: Restore Cargo and NSH build caches
+      if: inputs.cache-builds == 'true'
       shell: bash
       env:
         NSH_TAG: ${{ steps.release.outputs.version }}
@@ -106,6 +111,7 @@ runs:
         echo "CARGO_TARGET_RESTORE_KEY=nsh-build|$RUNNER_OS|$RUNNER_ARCH|$NSH_TAG|$BUILD_KIND" >> "$GITHUB_ENV"
 
     - name: Cache Cargo registry
+      if: inputs.cache-builds == 'true'
       uses: actions/cache@v4
       with:
         path: ~/.cargo/registry
@@ -113,9 +119,10 @@ runs:
         restore-keys: ${{ env.CARGO_REGISTRY_RESTORE_KEY }}
 
     - name: Cache NSH build artifacts
+      if: inputs.cache-builds == 'true'
       uses: actions/cache@v4
       with:
         path: ${{ github.workspace }}/.cargo-target/${{ steps.release.outputs.version }}
         key: ${{ env.CARGO_TARGET_CACHE_KEY }}
         restore-keys: ${{ env.CARGO_TARGET_RESTORE_KEY }}
-        # Each build profile has one macOS job, so there is only one cache writer per profile.
+        # One cache writer per build profile; secondary installs in a job disable caching.
