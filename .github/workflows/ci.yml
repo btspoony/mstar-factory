@@ -70,18 +70,33 @@ jobs:
         run: pnpm --filter @mstar-factory/hub exec vitest run src/node-runtime.test.ts src/runtime-cli.test.ts src/serve.test.ts src/dsh/guard.test.ts src/dsh/installer.test.ts src/dsh/process.test.ts src/dsh/runner.test.ts --maxWorkers 1
       - name: Node workspace tests
         run: pnpm --filter @mstar-factory/node test
-      # The release workflow's gates are otherwise executed only by a tag push. Pin the NSH the
-      # manifest and patch format is written against, so this job proves the same suite the release
-      # workflow runs.
+      - run: pnpm lint
+
+  release-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: pnpm
+      # The release workflow's gates otherwise run only on a tag push. Pin its NSH separately
+      # from the PR's latest-stable run; this job never writes the desktop build cache.
       - uses: ./.github/actions/install-nsh
         with:
           version: v0.9.0
           cache-builds: false
+      - run: pnpm install --frozen-lockfile
       - name: Release workflow gates
         run: |
           pnpm exec tsc --noEmit -p tests/release
           pnpm exec vitest run tests/release
-      - run: pnpm lint
 
   macos:
     runs-on: macos-15
