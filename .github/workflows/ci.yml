@@ -5,13 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Cold NSH builds take about 12 minutes; warm runs should stay under 10.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,7 +84,8 @@ jobs:
 
   macos:
     runs-on: macos-15
-    timeout-minutes: 20
+    # The AppKit development host is the slowest cold NSH build.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
