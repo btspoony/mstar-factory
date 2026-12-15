@@ -105,6 +105,8 @@ runs:
         RUSTC="$(rustc --version 2>/dev/null || echo unavailable)"
         REGISTRY_KEY="cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC|$LOCK_HASH"
         BUILD_KEY="nsh-build|$RUNNER_OS|$RUNNER_ARCH|$NSH_TAG|$BUILD_KIND|$LOCK_HASH|$RUSTC"
+        # Cache keys are immutable; a per-run suffix avoids reservation races between attempts.
+        BUILD_KEY="$BUILD_KEY|$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
         echo "CARGO_REGISTRY_CACHE_KEY=$REGISTRY_KEY" >> "$GITHUB_ENV"
         echo "CARGO_TARGET_CACHE_KEY=$BUILD_KEY" >> "$GITHUB_ENV"
         echo "CARGO_REGISTRY_RESTORE_KEY=cargo-registry|$RUNNER_OS|$RUNNER_ARCH|$RUSTC" >> "$GITHUB_ENV"
@@ -125,4 +127,4 @@ runs:
         path: ${{ github.workspace }}/.cargo-target/${{ steps.release.outputs.version }}
         key: ${{ env.CARGO_TARGET_CACHE_KEY }}
         restore-keys: ${{ env.CARGO_TARGET_RESTORE_KEY }}
-        # One cache writer per build profile; secondary installs in a job disable caching.
+        # Restores use the fixed release/profile prefix; saves use a unique run/attempt suffix.
