@@ -46,6 +46,7 @@ jobs:
       - uses: ./.github/actions/install-nsh
         with:
           version: v0.9.0
+          build-kind: release
 
       - name: Fail closed on missing secrets
         env:

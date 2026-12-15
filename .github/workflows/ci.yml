@@ -5,9 +5,18 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    # Cold NSH builds take about 12 minutes; warm runs should stay under 10.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,8 +30,8 @@ jobs:
           cache: pnpm
       - uses: ./.github/actions/install-nsh
       - run: pnpm install --frozen-lockfile
-      - name: Generate NSH declarations and typecheck the host
-        run: pnpm --filter @mstar-factory/desktop typecheck
+      - name: Generate NSH declarations and typecheck the workspace
+        run: pnpm typecheck
       - name: Design contract (runtime theme, hull tokens, DESIGN, UX contract)
         run: pnpm design:check
       - name: Desktop readiness and app-data tests
@@ -50,25 +59,22 @@ jobs:
           nsh test src/components/PetDock.test.tsx
           nsh test src/foreman-presentation.test.ts
           nsh test probes/factory-soft/App.test.tsx
-      - run: pnpm typecheck
       # The desktop package is skipped here: its headless files ran above, and `nsh test` also
       # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
       # system shortcut and login.
-      - run: pnpm -r --filter '!@mstar-factory/desktop' test
-      # The release workflow's gates are otherwise executed only by a tag push. Pin the NSH the
-      # manifest and patch format is written against, so this job proves the same suite the release
-      # workflow runs.
-      - uses: ./.github/actions/install-nsh
-        with:
-          version: v0.9.0
-      - name: Release workflow gates
-        run: |
-          pnpm exec tsc --noEmit -p tests/release
-          pnpm exec vitest run tests/release
+      # Override the package default, which serializes files for the fixed Node install lease.
+      # The lease files and load-sensitive DSH suites run separately below.
+      - name: Hub tests without the Node install lease
+        run: pnpm --filter @mstar-factory/hub exec vitest run --passWithNoTests --exclude '**/{node-runtime,runtime-cli,serve}.test.ts' --exclude 'src/dsh/{guard,installer,process,runner}.test.ts' --fileParallelism --maxWorkers 4
+      - name: Hub tests holding the Node install lease
+        run: pnpm --filter @mstar-factory/hub exec vitest run src/node-runtime.test.ts src/runtime-cli.test.ts src/serve.test.ts src/dsh/guard.test.ts src/dsh/installer.test.ts src/dsh/process.test.ts src/dsh/runner.test.ts --maxWorkers 1
+      - name: Node workspace tests
+        run: pnpm --filter @mstar-factory/node test
       - run: pnpm lint
 
-  macos:
-    runs-on: macos-15
+  release-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,8 +86,29 @@ jobs:
         with:
           node-version: 24.22.3
           cache: pnpm
+      # The release workflow's gates otherwise run only on a tag push. Pin its NSH separately
+      # from the PR's latest-stable run; this job never writes the desktop build cache.
       - uses: ./.github/actions/install-nsh
+        with:
+          version: v0.9.0
+          cache-builds: false
       - run: pnpm install --frozen-lockfile
+      - name: Release workflow gates
+        run: |
+          pnpm exec tsc --noEmit -p tests/release
+          pnpm exec vitest run tests/release
+
+  macos:
+    runs-on: macos-15
+    # The AppKit development host is the slowest cold NSH build.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: ./.github/actions/install-nsh
+        with:
+          build-kind: test
       - name: Desktop app tests on the macOS development host
         run: cd apps/desktop && nsh test App.test.tsx --target macos
       - name: Native updater coordinator tests
@@ -89,11 +116,14 @@ jobs:
 
   package:
     runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
       - uses: ./.github/actions/install-nsh
+        with:
+          build-kind: release
       - name: Package the local macOS app
         run: cd apps/desktop && nsh package --target macos
       - name: Inspect the packaged host
@@ -220,22 +250,23 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # This is an operational budget, not a sum of test or hook ceilings. The serialized suite runs in
-    # about 4 minutes on CI; 45 minutes is roughly ten times that, so a slow-but-passing run has room
-    # while a hung one still fails well before GitHub's own limit. The job is split into two shards so
-    # one file cannot own the whole budget; files stay serial inside a shard (one Node install lease
-    # per user), and the suite shard excludes the runtime file, so a new e2e file runs without a list
-    # update.
+    # Runtime owns the one Node install lease; the parallel shard excludes it and uses isolated
+    # ports/state directories. The suite shard keeps startup serial and discovers new files too.
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: runtime
             args: tests/e2e/owned-runtime.e2e.ts
+            file-parallelism: false
           - shard: suite
-            args: --exclude tests/e2e/owned-runtime.e2e.ts
+            args: --exclude tests/e2e/owned-runtime.e2e.ts --exclude 'tests/e2e/{carrier-pinned,carrier-plugin,cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts'
+            file-parallelism: false
+          - shard: parallel-suite
+            args: tests/e2e/{carrier-pinned,carrier-plugin,cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts
+            file-parallelism: true
     name: e2e (${{ matrix.shard }})
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -253,9 +284,10 @@ jobs:
         run: echo "MSTAR_E2E_NODE_DIST=$(dirname "$(dirname "$(command -v node)")")" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - name: Install the pinned dsh runtime
+        if: matrix.shard != 'runtime'
         run: |
           # The pin has one source: packages/hub/src/dsh/pin.ts.
           DSH_VERSION=$(node --input-type=module -e "const { DSH_PIN } = await import('./packages/hub/src/dsh/pin.ts'); console.log(DSH_PIN.version)")
           npm install --global "@deepseek-ai/dsh@$DSH_VERSION"
           echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
-      - run: pnpm e2e ${{ matrix.args }}
+      - run: pnpm e2e ${{ matrix.args }} --fileParallelism=${{ matrix.file-parallelism }} --maxWorkers=4
