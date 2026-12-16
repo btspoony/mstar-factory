@@ -35,9 +35,6 @@ import {
 /** Onboarding-scoped surface classes: the approved r3 dark panel, kept out of
  * the conversation-token files the design contract checks. */
 export const ONBOARDING_PANEL = "bg-[#0c131f]";
-export const ONBOARDING_DIVIDER = "border-[#1f2533]";
-export const ONBOARDING_BAR_TEXT = "text-[#b1bdcf]";
-export const ONBOARDING_ACTION_TEXT = "text-[#ced8e7]";
 export const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-[#ffcb91]";
 
 const STAGES: readonly { readonly index: OnboardingStage; readonly label: string }[] = [
