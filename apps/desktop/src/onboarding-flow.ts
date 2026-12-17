@@ -1,9 +1,10 @@
 /**
- * The DSH engine's setup journey over P54 (Node), P55 (DSH) and P56 (account) controllers.
- * It starts once, follows the two real checks in order, and publishes one row per component plus
- * one guide for the first blocker. The generic engine selection flow owns which journey is
- * active; everything DSH-specific stays here. Pure orchestration: no timers, no simulated
- * progress, no browser/terminal openers and no credential reads.
+ * The DSH engine's setup journey over the external Node, DSH and account controller contracts
+ * (`.agents/specs/architecture/onboarding.md`). It starts once, follows the two real checks in order,
+ * and publishes one row per component plus one guide for the first blocker. The generic engine
+ * selection flow owns which journey is active; everything DSH-specific stays here. Pure
+ * orchestration: no timers, no simulated progress, no browser/terminal openers and no credential
+ * reads.
  */
 import { createExternalAccountController } from "./account-check-controller";
 import type { DshGuidance, DshProfileGap } from "./dsh-check";
@@ -67,7 +68,7 @@ export type EnvironmentCheckStatus =
   | "unverified"
   | "stopped";
 
-/** P54's current-cycle Node pass handed to the DSH controller. */
+/** The current-cycle Node pass handed to the DSH controller. */
 export interface VerifiedNodeProof {
   readonly cycleId: string;
   readonly attemptId: number;
@@ -75,7 +76,7 @@ export interface VerifiedNodeProof {
   readonly observedVersion: string;
 }
 
-/** P54's controller snapshot contract (`node-check-controller.ts`). */
+/** The Node controller snapshot contract (`node-check-controller.ts`). */
 export interface NodeControllerSnapshot {
   readonly status: EnvironmentCheckStatus;
   readonly cycleId: string;
@@ -92,7 +93,7 @@ export interface NodeControllerSnapshot {
   readonly guidance?: ExternalGuidance | null;
 }
 
-/** P54's controller contract; structurally satisfied by `createExternalNodeController`. */
+/** The Node controller contract; structurally satisfied by `createExternalNodeController`. */
 export interface NodeCheckController {
   state(): NodeControllerSnapshot;
   check(): Promise<NodeControllerSnapshot>;
@@ -100,7 +101,7 @@ export interface NodeCheckController {
   reopenSnapshot(): NodeControllerSnapshot;
 }
 
-/** P55's verified DSH target (opaque home/workspace identities, never paths). */
+/** The verified DSH target (opaque home/workspace identities, never paths). */
 export interface VerifiedDshTarget {
   readonly runtimeId: string;
   readonly version: string;
@@ -115,7 +116,7 @@ export interface VerifiedDshPass {
   readonly verifiedTarget: VerifiedDshTarget;
 }
 
-/** P55's controller snapshot contract (`dsh-check-controller.ts`). */
+/** The DSH controller snapshot contract (`dsh-check-controller.ts`). */
 export interface DshControllerSnapshot {
   readonly status: EnvironmentCheckStatus;
   readonly cycleId: string | null;
@@ -130,7 +131,7 @@ export interface DshControllerSnapshot {
   readonly guidance?: DshGuidance | null;
 }
 
-/** P55's controller contract; structurally satisfied by `createExternalDshController`. */
+/** The DSH controller contract; structurally satisfied by `createExternalDshController`. */
 export interface DshCheckController {
   state(): DshControllerSnapshot;
   check(nodePass: VerifiedNodeProof): Promise<DshControllerSnapshot>;
@@ -156,7 +157,7 @@ export interface OnboardingCompletionReceipt {
   readonly dispatchReady: false;
 }
 
-/** P56's controller snapshot contract (`account-check-controller.ts`). */
+/** The account controller snapshot contract (`account-check-controller.ts`). */
 export interface AccountControllerSnapshot {
   readonly status: AccountCheckStatus;
   readonly cycleId: string;
@@ -167,7 +168,7 @@ export interface AccountControllerSnapshot {
   readonly summary?: string | null;
 }
 
-/** P56's controller contract; structurally satisfied by `createExternalAccountController`. */
+/** The account controller contract; structurally satisfied by `createExternalAccountController`. */
 export interface AccountCheckController {
   state(): AccountControllerSnapshot;
   check(dshPass: VerifiedDshPass): Promise<AccountControllerSnapshot>;
@@ -175,14 +176,14 @@ export interface AccountCheckController {
   reopenSnapshot(): AccountControllerSnapshot;
 }
 
-/** T8's one-click dedicated-profile creation; a deliberate act, never an automatic repair. */
+/** One-click dedicated-profile creation; a deliberate act, never an automatic repair. */
 export type ForemanProfileOutcome = "created" | "exists" | "failed";
 
 export interface OnboardingFlowDeps {
   readonly node: NodeCheckController;
   readonly dsh: DshCheckController;
   readonly account: AccountCheckController;
-  /** T8's callback, injected at the app root; absent means no one-click action is offered. */
+  /** Callback injected at the app root; absent means no one-click action is offered. */
   readonly createForemanProfile?: () => Promise<ForemanProfileOutcome>;
   /** The host's own data directory facts for the sign-in command; defaults to `process`. */
   readonly signInEnvironment?: () => SignInEnvironment;
@@ -229,7 +230,6 @@ const TITLE: Record<OnboardingSceneId, string> = {
   finish: "已完成设置",
 };
 
-/** The current DSH pass, or undefined: only a verified snapshot with the cycle's own target counts. */
 function dshPassOf(snapshot: DshControllerSnapshot): VerifiedDshPass | undefined {
   const target = snapshot.verifiedTarget;
   if (snapshot.status !== "verified" || target === undefined || snapshot.cycleId === null || snapshot.attemptId === null) {
@@ -238,7 +238,7 @@ function dshPassOf(snapshot: DshControllerSnapshot): VerifiedDshPass | undefined
   return { cycleId: snapshot.cycleId, attemptId: snapshot.attemptId, verifiedTarget: target };
 }
 
-/** The first Node blocker, or null when the row can tick. Node is always handled before DSH. */
+/** Node blockers always take precedence over DSH blockers. */
 function nodeBlocker(snapshot: NodeControllerSnapshot): Blocker | null {
   if (nodeTickEvidence(snapshot)) return null;
   if (snapshot.status === "incompatible") return { row: "node", reason: "version" };
@@ -252,7 +252,6 @@ function nodeBlocker(snapshot: NodeControllerSnapshot): Blocker | null {
   return { row: "node", reason: "unverified" };
 }
 
-/** The DSH blocker, only once Node can actually run it. */
 function dshBlocker(
   nodeSnap: NodeControllerSnapshot,
   dshSnap: DshControllerSnapshot,
@@ -366,7 +365,7 @@ export interface CycleBoundAccountControllerOptions {
 }
 
 /**
- * P56's account controller owns one verification cycle; a new environment check starts another.
+ * The account controller owns one verification cycle; a new environment check starts another.
  * The old instance is stopped before it is replaced, so its wait never outlives its cycle.
  */
 export function createCycleBoundAccountController(
@@ -393,7 +392,7 @@ export function createCycleBoundAccountController(
   };
 }
 
-/** Builds the DSH journey over the P54–P56 controller contracts. */
+/** Builds the DSH journey over the Node, DSH and account controller contracts. */
 export function createOnboardingFlow(deps: OnboardingFlowDeps): OnboardingFlow {
   let uiPhase: UiPhase = "idle";
   let operation = 0;
