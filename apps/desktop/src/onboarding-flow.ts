@@ -15,8 +15,6 @@ import {
 import type {
   FactoryAction,
   FactoryGuide,
-  FactoryGuideAction,
-  FactoryGuideStep,
   FactoryJourney,
   FactoryJourneyViewModel,
   FactoryRow,
@@ -44,8 +42,6 @@ export type OnboardingSceneId =
 export type OnboardingStage = 0 | 1 | 2;
 
 export type OnboardingAction = FactoryAction;
-export type OnboardingGuideStep = FactoryGuideStep;
-export type OnboardingGuideAction = FactoryGuideAction;
 export type OnboardingGuide = FactoryGuide;
 export type OnboardingRowState = FactoryRowState;
 

@@ -3,9 +3,6 @@
  * as a selectable mode. */
 export const STYLE_NAME = "晨星柔光 · Factory Soft";
 
-/** The appearance every window shows; there is no switching or stored preference. */
-export const DEFAULT_APPEARANCE = "dark" as const;
-
 export const DESIGNME_SOURCE =
   "DesignMe · Soft (https://github.com/bydesignme/designme-dev, commit 4af23ba27e97c8df09dd8acde2e8dd5f71e11771)";
 
