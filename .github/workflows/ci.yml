@@ -29,6 +29,8 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       - uses: ./.github/actions/install-nsh
+        with:
+          version: v0.10.0
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the workspace
         run: pnpm typecheck
@@ -87,10 +89,10 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       # The release workflow's gates otherwise run only on a tag push. Pin its NSH separately
-      # from the PR's latest-stable run; this job never writes the desktop build cache.
+      # from the rest of PR CI; this job never writes the desktop build cache.
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.9.0
+          version: v0.10.0
           cache-builds: false
       - run: pnpm install --frozen-lockfile
       - name: Release workflow gates
@@ -108,6 +110,7 @@ jobs:
           lfs: true
       - uses: ./.github/actions/install-nsh
         with:
+          version: v0.10.0
           build-kind: test
       - name: Desktop app tests on the macOS development host
         run: cd apps/desktop && nsh test App.test.tsx --target macos
@@ -123,9 +126,11 @@ jobs:
           lfs: true
       - uses: ./.github/actions/install-nsh
         with:
+          version: v0.10.0
           build-kind: release
       - name: Package the local macOS app
-        run: cd apps/desktop && nsh package --target macos
+        # NSH 0.10 signs only with --sign; "-" keeps the local ad-hoc signature.
+        run: cd apps/desktop && nsh package --target macos --sign -
       - name: Inspect the packaged host
         run: |
           set -euo pipefail

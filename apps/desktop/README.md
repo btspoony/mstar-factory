@@ -60,7 +60,7 @@ Run from this directory; install the latest stable NSH first
 | `pnpm design:check` | checks `theme.json`, the hull's token classes and `DESIGN.md`/`DESIGN.dark.md` |
 | `cd ext/updater-native && cargo test` | the native updater coordinator: deferral, Hub drain, backup, settlement and rollback |
 | `nsh test App.test.tsx --target macos` | the app suite on the macOS development host, with the real system shortcut and login |
-| `nsh package --target macos` | builds `.nsh/out/Morning Star Factory.app`; CI inspects it before uploading |
+| `nsh package --target macos --sign -` | builds the ad-hoc signed `.nsh/out/Morning Star Factory.app` and its update archive; CI inspects it before uploading |
 | `pnpm e2e tests/e2e/signed-updater.e2e.ts` (repo root) | packages the app (macOS; the first run builds the release host) and asserts its identity, one Mach-O with no Node/dsh/`hc` payload, the updater config and public key, and unchanged capabilities |
 
 The local package is the acceptance artifact: `Contents/Info.plist` must keep

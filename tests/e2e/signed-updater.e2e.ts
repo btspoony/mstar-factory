@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 
 /**
- * The app `nsh package --target macos` builds locally: its exact file set (one executable, two
+ * The app `nsh package --target macos --sign -` builds locally: its exact file set (one executable, two
  * plists, three JSON configs, the app's bytecode, its Dock icon and one imported runtime asset),
  * the updater config and public key a
  * release is verified with, and the unchanged TSX capabilities.
@@ -68,7 +68,7 @@ const EXPECTED_FILES = [
 
 describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
   beforeAll(async () => {
-    await execFileAsync("nsh", ["package", "--target", "macos"], { cwd: DESKTOP });
+    await execFileAsync("nsh", ["package", "--target", "macos", "--sign", "-"], { cwd: DESKTOP });
   }, PACKAGE_TIMEOUT_MS);
 
   it("holds one executable and only its plists, JSON configs and bytecode", () => {

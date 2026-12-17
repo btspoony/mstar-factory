@@ -26,10 +26,7 @@ const ROLLBACK_SH: &str = include_str!("rollback.sh");
 
 /// The one app release lock (`packages/hub/src/release-lock.json`): read at build time, so the
 /// app, the Hub and the runtimes it installs cannot drift apart without a compile.
-const RELEASE_LOCK: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../../packages/hub/src/release-lock.json"
-));
+const RELEASE_LOCK: &str = include_str!("../../../../../packages/hub/src/release-lock.json");
 
 /// The system tools the coordinator runs, by absolute path: a PATH the app did not choose must
 /// never decide which `ditto` or `kill` runs.
