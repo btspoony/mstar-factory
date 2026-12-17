@@ -41,11 +41,11 @@ jobs:
         with:
           node-version: 24.23.0
           cache: pnpm
-      # The manifest and patch format this workflow relies on is NSH 0.9.0's; PR CI keeps
-      # installing the latest stable release.
+      # The manifest and patch format this workflow relies on is NSH 0.10.0's; PR CI pins
+      # the same release.
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.9.0
+          version: v0.10.0
           build-kind: release
 
       - name: Fail closed on missing secrets

@@ -1543,10 +1543,7 @@ fn failed() -> String {
 
 /// The one app release lock (`packages/hub/src/release-lock.json`): read at build time, so the
 /// desktop can never accept a DSH release the Hub does not ship. The version is derived from it.
-const RELEASE_LOCK: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../../../packages/hub/src/release-lock.json"
-));
+const RELEASE_LOCK: &str = include_str!("../../../../../packages/hub/src/release-lock.json");
 
 /// The one DSH release the desktop accepts; the Hub lock is the only handwriting, never a copy.
 static PINNED_DSH: LazyLock<String> = LazyLock::new(|| {
