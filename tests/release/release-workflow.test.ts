@@ -487,7 +487,7 @@ it("keeps the signing stages in order and pins Node and NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');
   expect(text).toContain("node-version: 24.23.0");
-  expect(text).toContain("version: v0.10.0");
+  expect(text).toContain("version: v0.10.1");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
   // Dependencies and the local release tests run before any signing material is unlocked.
