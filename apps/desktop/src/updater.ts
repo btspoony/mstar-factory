@@ -169,7 +169,7 @@ export interface Refusal {
   readonly reason: string;
 }
 
-export function namedError(error: unknown): Refusal {
+function namedError(error: unknown): Refusal {
   const value = error as { code?: unknown; message?: unknown; reason?: unknown } | null | undefined;
   const code = typeof value?.code === "string" && value.code ? value.code : "UPDATE_FAILED";
   const reason =
@@ -214,7 +214,7 @@ function asFields(value: unknown, what: string): Record<string, unknown> {
 
 /** Validates the parsed JSON of one native call: object shape, status
  * discriminant and the nullable field types, before any use. */
-export function parseNative<T>(raw: string, what: string, validate: (value: unknown) => T): T {
+function parseNative<T>(raw: string, what: string, validate: (value: unknown) => T): T {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -234,7 +234,7 @@ function nullableRefusalFields(value: Record<string, unknown>): { code: string |
   return { code: nullableString(value.code, "refusal fields"), reason: nullableString(value.reason, "refusal fields") };
 }
 
-export function validateLock(value: unknown): ReleaseLock {
+function validateLock(value: unknown): ReleaseLock {
   const lock = asFields(value, "releaseLock");
   if (typeof lock.appVersion !== "string" || typeof lock.node !== "string" || typeof lock.dsh !== "string") {
     throw invalidPayload("releaseLock");
@@ -242,27 +242,27 @@ export function validateLock(value: unknown): ReleaseLock {
   return { appVersion: lock.appVersion, node: lock.node, dsh: lock.dsh };
 }
 
-export function validatePrepare(value: unknown): PrepareAnswer {
+function validatePrepare(value: unknown): PrepareAnswer {
   const answer = validateAnswer(value, "prepareUpdate", ["prepared", "deferred", "unavailable"]);
   return { status: answer.status as PrepareAnswer["status"], ...nullableRefusalFields(answer) };
 }
 
-export function validateBegin(value: unknown): BeginAnswer {
+function validateBegin(value: unknown): BeginAnswer {
   const answer = validateAnswer(value, "beginInstall", ["begun", "idle", "unavailable"]);
   return { status: answer.status as BeginAnswer["status"], ...nullableRefusalFields(answer) };
 }
 
-export function validateSettle(value: unknown): SettleAnswer {
+function validateSettle(value: unknown): SettleAnswer {
   const answer = validateAnswer(value, "completeUpdate", ["cleared", "idle", "waiting", "unavailable"]);
   return { status: answer.status as SettleAnswer["status"], ...nullableRefusalFields(answer) };
 }
 
-export function validateCancel(value: unknown): CancelAnswer {
+function validateCancel(value: unknown): CancelAnswer {
   const answer = validateAnswer(value, "cancelUpdate", ["cancelled", "idle", "unavailable"]);
   return { status: answer.status as CancelAnswer["status"], ...nullableRefusalFields(answer) };
 }
 
-export function validateRollback(value: unknown): RollbackStatus {
+function validateRollback(value: unknown): RollbackStatus {
   const report = asFields(value, "updateStatus");
   if (!["idle", "pending", "rolled-back"].includes(report.status as string)) throw invalidPayload("updateStatus");
   if (typeof report.helperRunning !== "boolean" || typeof report.cancelled !== "boolean") {
