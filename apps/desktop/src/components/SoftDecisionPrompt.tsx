@@ -17,10 +17,7 @@ import {
 
 // Adapted from DesignMe Soft decision prompt, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/decision-prompt.md).
-// Factory decisions: one contextual question per turn instead of a wizard; an
-// explicit selection is required (no default), one confirmation answers it, and
-// acknowledged, answered (pending receipt) and resolved stay distinct. Number
-// keys 1-9 and the arrow keys move the same explicit selection.
+// Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
 export interface SoftDecisionPromptProps {
   readonly state: ForemanState;
