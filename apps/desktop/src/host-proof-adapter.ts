@@ -54,7 +54,7 @@ export interface HostProofAdapterOptions {
 }
 
 /** The attempt token the native side echoes for one HostProof attempt, scoped to its check. */
-export function probeAttemptOf(
+function probeAttemptOf(
   request: Pick<HostProofTransportRequest, "check" | "cycleId" | "attemptId">,
 ): string | null {
   return nativeAttemptToken(request.check, request.attemptId, request.cycleId);
@@ -268,4 +268,4 @@ async function accountCheck(
 }
 
 /** The checks the adapter accepts; a caller cannot ask for another surface. */
-export const HOST_PROOF_CHECKS: readonly HostProofCheck[] = ["node", "dsh", "account"];
+const HOST_PROOF_CHECKS: readonly HostProofCheck[] = ["node", "dsh", "account"];
