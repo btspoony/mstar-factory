@@ -3,8 +3,7 @@ import type { ForemanStatus } from "../foreman-presentation";
 
 // Adapted from DesignMe Soft status pill, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/status-pill.md).
-// Factory decision: the six agent states collapse to roster/conversation
-// states; the mark is decorative and the fixture's status text is authoritative.
+// Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 // Motion and the shimmer are not reproduced, so reduced motion needs no branch.
 
 const MARK: Record<ForemanStatus, string> = {

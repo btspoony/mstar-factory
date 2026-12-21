@@ -12,9 +12,7 @@ import { SoftStatusPill } from "./SoftStatusPill";
 
 // Adapted from DesignMe Soft approval queue, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/approval-queue.md).
-// Factory decision: one roster/attention list instead of run groups; it keeps
-// the person-facing count, explicit current row, per-row draft marker and
-// textual status, and it drops cost, permission and progress implications.
+// Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
 export interface SoftAttentionQueueProps {
   readonly state: ForemanState;

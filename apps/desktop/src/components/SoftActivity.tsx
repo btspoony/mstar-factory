@@ -3,9 +3,8 @@ import { Button, Collapsible } from "nsh/base";
 import type { ForemanActivityEvent } from "../foreman-presentation";
 
 // Adapted from DesignMe Soft reasoning trail's disclosure pattern, pinned at
-// commit 4af23ba27e97c8df09dd8acde2e8dd5f71e11771. Factory decision: the
-// disclosure lists only the fixture's recorded events (time and summary), never
-// inferred progress, cost or thought traces; no events means no disclosure.
+// commit 4af23ba27e97c8df09dd8acde2e8dd5f71e11771.
+// Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
 export interface SoftActivityProps {
   readonly events: readonly ForemanActivityEvent[];

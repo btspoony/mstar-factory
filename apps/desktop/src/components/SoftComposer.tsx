@@ -4,10 +4,7 @@ import { readOnlyReasonText, type ReadOnlyReason } from "../foreman-presentation
 
 // Adapted from DesignMe Soft composer, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/composer.md).
-// Factory decisions: no attachments, model picker, context picker or edit
-// modes; it keeps the growing text box, the single send/stop target and the
-// visible recipient, and adds the IME composition guard upstream lacks. Enter
-// submits, Shift+Enter adds a line; a composing input never submits.
+// Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
 export interface SoftComposerProps {
   readonly label: string | null;
