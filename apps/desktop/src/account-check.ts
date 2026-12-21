@@ -11,7 +11,7 @@ import { redactHostText, type HostProofEnvelope, type HostProofReasonCode } from
 /** P55 owns these shapes; re-exported so this layer's consumers name one import. */
 export type { VerifiedDshTarget, VerifiedDshPass };
 
-export const ACCOUNT_CHECK_STATUSES = [
+const ACCOUNT_CHECK_STATUSES = [
   "idle",
   "checking",
   "verified",
@@ -26,15 +26,15 @@ export const ACCOUNT_CHECK_STATUSES = [
 export type AccountCheckStatus = (typeof ACCOUNT_CHECK_STATUSES)[number];
 
 /** The settled account states a receipt evaluation can produce. */
-export type AccountVerdict = Exclude<AccountCheckStatus, "idle" | "checking">;
+type AccountVerdict = Exclude<AccountCheckStatus, "idle" | "checking">;
 
 /** The one supported account source; a source label alone is never proof. */
-export const SUPPORTED_ACCOUNT_SOURCE = "dsh-host-proof";
+const SUPPORTED_ACCOUNT_SOURCE = "dsh-host-proof";
 
-export type SupportedAccountState = "authenticated" | "unauthenticated" | "expired";
+type SupportedAccountState = "authenticated" | "unauthenticated" | "expired";
 
 /** The envelope-owned binding stamped onto a receipt; the payload never supplies it. */
-export interface AccountReceiptBinding {
+interface AccountReceiptBinding {
   readonly cycleId: string;
   readonly attemptId: number;
   readonly observedAt: number;
@@ -55,7 +55,7 @@ export interface SupportedAccountReceipt {
 }
 
 /** What one account evaluation concluded; `receipt` exists only for a readable receipt. */
-export interface AccountCheckResult {
+interface AccountCheckResult {
   readonly status: AccountVerdict;
   readonly receipt: SupportedAccountReceipt | null;
   readonly code: HostProofReasonCode | null;

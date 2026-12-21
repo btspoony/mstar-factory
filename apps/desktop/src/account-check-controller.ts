@@ -33,7 +33,7 @@ export interface AccountControllerSnapshot {
   readonly guidance: AccountGuidance;
 }
 
-export interface AccountController {
+interface AccountController {
   state(): AccountControllerSnapshot;
   /** Starts a check; while one is active the same checking snapshot is returned. */
   check(dshPass: VerifiedDshPass): Promise<AccountControllerSnapshot>;
@@ -43,7 +43,7 @@ export interface AccountController {
   reopenSnapshot(): AccountControllerSnapshot;
 }
 
-export interface AccountControllerDeps {
+interface AccountControllerDeps {
   /** The proven P53 transport; the controller numbers its own single-flight attempts. */
   readonly transport: HostProofTransport;
   /** The verification cycle this controller belongs to; another cycle refuses and clears. */

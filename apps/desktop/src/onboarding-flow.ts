@@ -42,16 +42,16 @@ export type OnboardingSceneId =
 
 export type OnboardingStage = 0 | 1 | 2;
 
-export type OnboardingAction = FactoryAction;
-export type OnboardingGuide = FactoryGuide;
-export type OnboardingRowState = FactoryRowState;
+type OnboardingAction = FactoryAction;
+type OnboardingGuide = FactoryGuide;
+type OnboardingRowState = FactoryRowState;
 
 /** One always-visible setup row this engine owns: Node, then DSH. */
-export interface OnboardingRow extends FactoryRow {
+interface OnboardingRow extends FactoryRow {
   readonly id: "node" | "dsh";
 }
 
-export interface OnboardingViewModel extends FactoryJourneyViewModel {
+interface OnboardingViewModel extends FactoryJourneyViewModel {
   readonly scene: OnboardingSceneId;
   readonly rows: readonly OnboardingRow[];
   readonly guide: OnboardingGuide | null;
@@ -59,7 +59,7 @@ export interface OnboardingViewModel extends FactoryJourneyViewModel {
   readonly secondaryAction: OnboardingAction | null;
 }
 
-export type EnvironmentCheckStatus =
+type EnvironmentCheckStatus =
   | "idle"
   | "checking"
   | "verified"
@@ -179,7 +179,7 @@ export interface AccountCheckController {
 /** One-click dedicated-profile creation; a deliberate act, never an automatic repair. */
 export type ForemanProfileOutcome = "created" | "exists" | "failed";
 
-export interface OnboardingFlowDeps {
+interface OnboardingFlowDeps {
   readonly node: NodeCheckController;
   readonly dsh: DshCheckController;
   readonly account: AccountCheckController;
@@ -359,7 +359,7 @@ function setupRows(
   ];
 }
 
-export interface CycleBoundAccountControllerOptions {
+interface CycleBoundAccountControllerOptions {
   readonly transport: HostProofTransport;
   readonly deadlineMs?: number;
 }

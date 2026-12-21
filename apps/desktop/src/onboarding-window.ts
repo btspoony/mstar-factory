@@ -29,16 +29,16 @@ import { Application, type WindowRef, type WindowState } from "nsh/desktop";
 export const MIN_CONTENT = { width: 720, height: 560 } as const;
 
 /** Whether the window follows its content, or keeps the user's size. */
-export type FitPolicy = "auto" | "manual";
+type FitPolicy = "auto" | "manual";
 
 /** What the close button does: quit while setup runs (the Pet goes with the
  * app), hide the Hub once it finished. */
-export type CloseDisposition = "quit" | "hide";
+type CloseDisposition = "quit" | "hide";
 
 /** Whether the app is in the foreground, visible without it, or away. */
 export type AppLifecycle = "active" | "inactive" | "background";
 
-export interface FitInput {
+interface FitInput {
   /** The content root's laid-out height, in points. */
   contentHeight: number;
   /** The window's frame as last reported. */
@@ -102,7 +102,7 @@ export function closeDisposition(setupComplete: boolean): CloseDisposition {
   return setupComplete ? "hide" : "quit";
 }
 
-export interface AppActivationOptions {
+interface AppActivationOptions {
   /** The app's lifecycle state (reactive; `lifecycle()` by default). */
   lifecycle?: () => AppLifecycle;
   /** A real switch of the app: `true` back in the foreground, `false` away. */
@@ -130,7 +130,7 @@ export function createAppActivation(options: AppActivationOptions) {
   };
 }
 
-export interface OnboardingWindowOptions {
+interface OnboardingWindowOptions {
   /** Ends the app: closing the Hub while setup runs. */
   quit?: () => void;
   /** Hides the Hub: closing it once setup finished. */
@@ -139,7 +139,7 @@ export interface OnboardingWindowOptions {
   motionReduced?: () => boolean;
 }
 
-export interface OnboardingWindow {
+interface OnboardingWindow {
   /** Binds the window the view renders in (`<Window ref>`); a different one
    * is a new opening, the same one changes nothing. */
   attach(win: WindowRef | null): void;
