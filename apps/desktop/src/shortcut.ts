@@ -7,7 +7,7 @@ export type ShortcutState = "pending" | "registered" | "unavailable";
 
 /** How long a registration waits for the system's answer before reporting
  * that it has not answered; a late answer still replaces that report. */
-export const REGISTER_SETTLE_MS = 3000;
+const REGISTER_SETTLE_MS = 3000;
 
 type Register = (shortcut: string, onPress: () => void) => Promise<boolean>;
 type Schedule = (fire: () => void, ms: number) => () => void;
