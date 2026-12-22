@@ -338,7 +338,7 @@ async function removeOwned(
       });
     }
     // Proof of removal, not git's exit status: the path must no longer be stat-able.
-    if (pathState(path).kind !== "absent") {
+    if ((await pathState(path)).kind !== "absent") {
       return err("LANDING_FAILED", "worktree directory survived removal", {
         reason: "worktree_survived",
         path,
