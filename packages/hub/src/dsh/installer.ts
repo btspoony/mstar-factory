@@ -16,9 +16,9 @@ export const UNCONFIRMED_MARKER = ".mstar-unconfirmed-tree";
 export const OLD_PREFIX = "runtime.old-";
 export const NPM_CACHE_DIR = ".npm-cache";
 export const INSTALL_LOCK = ".install.lock";
-export const RUNTIME_PACKAGE_JSON = '{"name":"mstar-dsh-runtime","private":true,"version":"0.0.0"}\n';
+const RUNTIME_PACKAGE_JSON = '{"name":"mstar-dsh-runtime","private":true,"version":"0.0.0"}\n';
 
-export type InstallCode =
+type InstallCode =
   | "DSH_INSTALL_CANCELLED"
   | "DSH_INSTALL_NPM_MISSING"
   | "DSH_INSTALL_FAILED"
@@ -31,14 +31,14 @@ export type InstallCode =
   | "DSH_INSTALL_BUSY"
   | "DSH_INSTALL_PATH_UNSAFE";
 
-export interface InstalledRuntime {
+interface InstalledRuntime {
   readonly executable: string;
   /** The owned interpreter every downstream launch of this runtime must use. */
   readonly node: string;
   readonly version: string;
 }
 
-export type InstallStatus = "installed" | "satisfied";
+type InstallStatus = "installed" | "satisfied";
 
 export type InstallResult =
   | {
@@ -50,7 +50,7 @@ export type InstallResult =
     }
   | InstallRefusal;
 
-export interface InstallRefusal {
+interface InstallRefusal {
   readonly ok: false;
   readonly code: InstallCode;
   readonly message: string;
@@ -61,7 +61,7 @@ export interface InstallRefusal {
 }
 
 /** One owned path whose removal failed, with the actual filesystem cause. */
-export interface ResidueCleanupFailure {
+interface ResidueCleanupFailure {
   readonly path: string;
   readonly cause: string;
 }
@@ -89,7 +89,7 @@ export type InstallRun = (
   signal?: AbortSignal,
 ) => Promise<InstallOutcome>;
 
-export interface InstallOptions {
+interface InstallOptions {
   /** The owned Node interpreter: npm CLI, npm child and version probe all run under it. */
   readonly node: string;
   /** Tests only: an isolated local registry; production leaves it undefined. */
@@ -109,7 +109,7 @@ export interface InstallOptions {
 }
 
 /** The publication and lease seams; production is `renameSync` and `readFileSync`. */
-export interface InstallSeams {
+interface InstallSeams {
   readonly rename?: (from: string, to: string) => void;
   /** Tests only: the owner-token read before release; production is `readFileSync`. */
   readonly readLock?: (path: string) => string;
@@ -118,7 +118,7 @@ export interface InstallSeams {
 }
 
 /** A version probe has no reason to outlive 5 s. */
-export const VERSION_PROBE_TIMEOUT_MS = 5_000;
+const VERSION_PROBE_TIMEOUT_MS = 5_000;
 
 const INSTALL_DEADLINE_MS = 600_000;
 /** Enough of a failed child's stderr to explain it; metered in bytes, like the guard's. */
