@@ -6,7 +6,7 @@ export type BusEvent =
   | { readonly type: "cell.created"; readonly cell: Cell }
   | ({ readonly type: "signin.attempt" } & SigninAttempt);
 
-export type BusEventType = BusEvent["type"];
+type BusEventType = BusEvent["type"];
 
 type Handler<T extends BusEventType> = (event: Extract<BusEvent, { type: T }>) => void;
 

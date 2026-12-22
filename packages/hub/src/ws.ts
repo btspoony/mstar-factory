@@ -10,7 +10,7 @@ interface Client {
   readonly factoryId: string | undefined;
 }
 
-export interface WebSocketInput {
+interface WebSocketInput {
   readonly bus: Bus;
   readonly token: string;
   /** Read per upgrade, so a stop in progress refuses the peer instead of accepting it. */
@@ -21,7 +21,7 @@ export interface WebSocketInput {
   readonly closeGraceMs?: number;
 }
 
-export interface WebSocketHandle {
+interface WebSocketHandle {
   /**
    * Sends every client a close frame with `code` and settles once each is gone. `force` terminates
    * them instead of waiting for the peer's answer.
@@ -31,7 +31,7 @@ export interface WebSocketHandle {
   dispose(): void;
 }
 
-export type UpgradeTarget =
+type UpgradeTarget =
   | { readonly ok: true; readonly kind: "summary" }
   | { readonly ok: true; readonly kind: "stage"; readonly factoryId: string }
   | { readonly ok: false; readonly status: 400 | 404 };
@@ -69,7 +69,7 @@ export function parseUpgradeTarget(raw: string | undefined): UpgradeTarget {
 const MAX_BUFFERED_BYTES = 1024 * 1024;
 
 /** How long a peer may take to answer a close frame before the socket is terminated. */
-export const WS_CLOSE_GRACE_MS = 5_000;
+const WS_CLOSE_GRACE_MS = 5_000;
 
 /** Status line text: the refusal has no body, so this is all the peer reads. */
 const REASON: Readonly<Record<400 | 401 | 403 | 404 | 503, string>> = {

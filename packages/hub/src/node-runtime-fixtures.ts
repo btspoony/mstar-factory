@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 import { NODE_RUNTIME_PIN, type ArchiveFetch, type NodeRuntimeTarget } from "./node-runtime.ts";
 
 /** The fixture build: a real generated archive for one committed target, used by focused tests. */
-export const FIXTURE_TARGET: NodeRuntimeTarget = "darwin-arm64";
+const FIXTURE_TARGET: NodeRuntimeTarget = "darwin-arm64";
 export const FIXTURE_ROOT = `node-v${NODE_RUNTIME_PIN.version}-${FIXTURE_TARGET}`;
 
 export interface TarFixtureEntry {

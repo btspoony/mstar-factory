@@ -32,7 +32,7 @@ export type TimelineProjection =
  * Resolves the attempt's durable alarm. `null` is a successful read that found no alarm; `undefined`
  * means the fact could not be established. A missing lookup is the same unknown state.
  */
-export type CarrierAlarmLookup = (attemptId: string) => AlarmProjection | null | undefined;
+type CarrierAlarmLookup = (attemptId: string) => AlarmProjection | null | undefined;
 
 /** Maps one factory's Archive rows, in ascending `sequence`, to timeline records; never rewrites a row. */
 export function projectTimeline(
