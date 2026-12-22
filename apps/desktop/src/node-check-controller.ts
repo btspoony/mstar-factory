@@ -32,7 +32,7 @@ export interface VerifiedNodeProof {
   readonly observedVersion: string;
 }
 
-export type NodeControllerStatus = "idle" | "checking" | ExternalNodeStatus;
+type NodeControllerStatus = "idle" | "checking" | ExternalNodeStatus;
 
 export interface NodeControllerSnapshot {
   readonly status: NodeControllerStatus;
@@ -67,7 +67,7 @@ export function nodeTickEvidence(snapshot: {
   return snapshot.status === "verified" || (snapshot.status === "missing" && snapshot.nodeFound === true);
 }
 
-export interface ExternalNodeController {
+interface ExternalNodeController {
   state(): NodeControllerSnapshot;
   check(): Promise<NodeControllerSnapshot>;
   /** Stops this check only; the host path's external work is not this app's to end. */
@@ -76,7 +76,7 @@ export interface ExternalNodeController {
   reopenSnapshot(): NodeControllerSnapshot;
 }
 
-export interface ExternalNodeControllerOptions {
+interface ExternalNodeControllerOptions {
   /** The proven transport; the controller never names a command, path or shell. */
   readonly transport: HostProofTransport;
   readonly deadlineMs?: number;

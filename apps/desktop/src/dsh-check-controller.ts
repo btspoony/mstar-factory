@@ -32,7 +32,7 @@ export interface VerifiedNodePrerequisite {
   readonly observedVersion: string;
 }
 
-export type DshControllerStatus = "idle" | "checking" | DshCheckStatus;
+type DshControllerStatus = "idle" | "checking" | DshCheckStatus;
 
 export interface DshControllerSnapshot {
   readonly status: DshControllerStatus;
@@ -56,7 +56,7 @@ export interface VerifiedDshPass {
   readonly verifiedTarget: VerifiedDshTarget;
 }
 
-export interface ExternalDshControllerDeps {
+interface ExternalDshControllerDeps {
   /** P53's proven transport; the controller never reaches the host itself. */
   readonly transport: HostProofTransport;
   /** `releaseLock()`: the versions this build requires, and the guidance copy's reference. */
@@ -66,7 +66,7 @@ export interface ExternalDshControllerDeps {
   readonly schedule?: HostProofOptions["schedule"];
 }
 
-export interface ExternalDshController {
+interface ExternalDshController {
   state(): DshControllerSnapshot;
   check(nodePass?: VerifiedNodePrerequisite | null): Promise<DshControllerSnapshot>;
   stop(): void;
