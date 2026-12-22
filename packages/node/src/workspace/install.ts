@@ -10,7 +10,7 @@ export interface SetupEvidence {
 }
 
 /** An isolated pnpm store and cache make `--offline` hermetic to the caller. */
-export interface ProvisionOptions {
+interface ProvisionOptions {
   readonly storeDir?: string;
   readonly cacheDir?: string;
 }
@@ -43,9 +43,9 @@ function installEnv(options: ProvisionOptions): NodeJS.ProcessEnv {
  * (`EACCES`, `ELOOP`, …) must refuse the landing — skipping it would enter the agent stage with
  * dependencies nobody installed.
  */
-export type LockfileState = "present" | "absent" | "unverified";
+type LockfileState = "present" | "absent" | "unverified";
 
-export function lockfileState(worktreePath: string): LockfileState {
+function lockfileState(worktreePath: string): LockfileState {
   const lockfile = join(worktreePath, "pnpm-lock.yaml");
   // The entry decides whether a lockfile was committed; the target decides whether it is usable.
   const entry = entryState(lockfile);
