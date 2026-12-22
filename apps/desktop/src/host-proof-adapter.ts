@@ -47,7 +47,7 @@ export function nativeRuntimeProbeBridge(): RuntimeProbeBridge {
   };
 }
 
-export interface HostProofAdapterOptions {
+interface HostProofAdapterOptions {
   /** The one shipped brain; onboarding depends on this interface, not the native module. */
   readonly brain: BrainCheck;
   readonly bridge: RuntimeProbeBridge;
