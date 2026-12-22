@@ -57,7 +57,7 @@ export interface VerifiedDshTarget {
   readonly workspaceDir: string;
 }
 
-export interface DshCheckResult {
+interface DshCheckResult {
   readonly status: DshCheckStatus;
   readonly code: DshCheckCode | null;
   readonly summary: string;
