@@ -59,7 +59,7 @@ function statement(native: Statement): StoreStatement {
  * The app's handle on the Hub's store, or `null` when the app data directory or the store file
  * does not exist yet.
  */
-export type HubStore = StoreConnection | null;
+type HubStore = StoreConnection | null;
 
 /**
  * The Hub owns this file and is its only writer, so the app's handle never creates or writes it;

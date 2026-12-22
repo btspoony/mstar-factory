@@ -4,7 +4,7 @@
  * environment variable, never constructs an account-home or temporary path and has no cwd-relative
  * fallback. Native modules resolve the same root through `nsh_core::data_dir()`.
  */
-export interface AppDataPaths {
+interface AppDataPaths {
   /** The host data directory itself. */
   readonly dataDir: string;
   /** Hub state, lease DB, token and the installed runtime root. */

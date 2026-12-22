@@ -64,7 +64,7 @@ export function updateText(updater: UpdaterState): string {
   }
 }
 
-export interface UpdateAction {
+interface UpdateAction {
   readonly label: string;
   readonly run: (updater: HubUpdaterProps) => void;
 }
