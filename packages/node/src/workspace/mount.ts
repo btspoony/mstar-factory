@@ -15,7 +15,7 @@ export interface MountRow {
  * One landing attempt's hold on a mount. `attemptId` is the ownership token: only the attempt
  * that took the hold may release it, so two attempts on the same cell cannot strip each other.
  */
-export interface MountHold {
+interface MountHold {
   readonly factoryId: FactoryId;
   readonly repoPath: string;
   readonly cellId: CellId;
