@@ -18,7 +18,7 @@ import { nativeAttemptToken } from "./host-proof";
 export const DSH_BRAIN_PROFILE = "factory-brain";
 
 /** The official Factory DSH plugin; `package.json` of the same directory carries this identity. */
-export const DSH_BRAIN_PLUGIN = { name: "@mstar-factory/dsh-brain-check", version: "0.1.0" } as const;
+const DSH_BRAIN_PLUGIN = { name: "@mstar-factory/dsh-brain-check", version: "0.1.0" } as const;
 
 /**
  * The native account route: it starts the dedicated profile in one fresh process, waits for the
