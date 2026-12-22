@@ -14,7 +14,7 @@ export const EXTERNAL_REFERENCE = { node: releaseLock.node, dsh: releaseLock.dsh
 export type ExternalGuidanceKind = "missing" | "incompatible" | "unverified";
 
 /** What the search answered about each executable; `null` when the report never named it. */
-export interface ExternalAvailability {
+interface ExternalAvailability {
   readonly nodeFound: boolean | null;
   readonly dshFound: boolean | null;
 }
@@ -125,7 +125,7 @@ export function buildEnvironmentGuidance(
  * browser or a terminal, and nothing asks for a credential value.
  */
 
-export interface AccountGuidanceItem {
+interface AccountGuidanceItem {
   readonly term: string;
   readonly detail: string;
 }

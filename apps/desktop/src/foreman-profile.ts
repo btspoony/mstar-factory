@@ -14,7 +14,7 @@ import {
   PROFILE_PACKAGE_JSON,
 } from "./foreman-profile-assets";
 
-export type ForemanProfileResult = "created" | "exists" | "failed";
+type ForemanProfileResult = "created" | "exists" | "failed";
 
 /** The profile directory below `<dataDir>/foreman/dsh-home`. */
 const PROFILE = "dsh-home/profiles/factory-brain";

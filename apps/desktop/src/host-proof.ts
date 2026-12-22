@@ -7,7 +7,7 @@
  */
 
 /** The bounded result of one attempt. */
-export type HostProofOutcome = "verified" | "missing" | "incompatible" | "unverified" | "stopped";
+type HostProofOutcome = "verified" | "missing" | "incompatible" | "unverified" | "stopped";
 
 /** Why an outcome was reported; only `verified` carries no code. */
 export type HostProofReasonCode =
@@ -42,7 +42,7 @@ export function nativeAttemptToken(check: HostProofCheck, attemptId: number, cyc
 
 /** The caller names the check and, where required, the opaque runtime identity an earlier
  * `node` attempt registered. The runner adds the cycle and attempt it numbered. */
-export interface HostProofRequest {
+interface HostProofRequest {
   readonly check: HostProofCheck;
   /** The environment pass's opaque target identity; required by `dsh` and `account`. */
   readonly runtimeId?: string;

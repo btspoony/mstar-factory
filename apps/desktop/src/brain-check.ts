@@ -6,12 +6,12 @@
 
 /** The account states this route can observe. Expiry has no signal on the one-shot query, so it
  * is not inferred; an explicit expiry signal would extend this union, not map onto these. */
-export const BRAIN_ACCOUNT_STATUSES = ["verified", "unauthenticated", "unverified", "stopped"] as const;
+const BRAIN_ACCOUNT_STATUSES = ["verified", "unauthenticated", "unverified", "stopped"] as const;
 
 export type BrainAccountStatus = (typeof BRAIN_ACCOUNT_STATUSES)[number];
 
 /** The allowlisted reason a non-verified account answer carries. */
-export const BRAIN_ACCOUNT_CODES = [
+const BRAIN_ACCOUNT_CODES = [
   "ACCOUNT_ROUTE_UNAVAILABLE",
   "ACCOUNT_ROUTE_MALFORMED",
   "ACCOUNT_QUERY_FAILED",

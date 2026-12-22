@@ -23,7 +23,7 @@ export interface FactoryGuideStep {
 }
 
 /** A deliberate, adapter-owned recovery offered beside one guide. */
-export interface FactoryGuideAction {
+interface FactoryGuideAction {
   readonly label: string;
   readonly run: () => void;
   /** True while the adapter's deliberate action is in flight; presses are ignored meanwhile. */
@@ -115,7 +115,7 @@ export interface EngineFlow {
   dispose(): void;
 }
 
-export interface EngineFlowOptions {
+interface EngineFlowOptions {
   readonly engines: readonly FactoryEngine[];
   /** Defaults to the first engine. */
   readonly defaultEngineId?: string;

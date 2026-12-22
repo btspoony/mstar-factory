@@ -22,7 +22,7 @@ export const DSH_ENGINE_DESCRIPTOR: FactoryEngineDescriptor = {
   optionLabel: `DSH / ${DSH_BRAIN_DESCRIPTOR.label}`,
 };
 
-export interface DshEngineOptions {
+interface DshEngineOptions {
   /** The proven transport; the engine never reaches the host itself. */
   readonly transport: HostProofTransport;
   /** One bound per attempt, as the controllers' checks. */
