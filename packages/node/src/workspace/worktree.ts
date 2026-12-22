@@ -84,7 +84,7 @@ export interface WorktreeHandle {
   remove(): Promise<Result<void>>;
 }
 
-export interface CreateWorktreeInput {
+interface CreateWorktreeInput {
   readonly repo: string;
   readonly factoryId: FactoryId;
   readonly cellId: CellId;
@@ -201,7 +201,7 @@ async function adminEntryFor(repo: string, path: string): Promise<Result<string 
  * The directory itself, not the cell name: the lock reason repeats for a re-created cell, so a
  * retained handle needs something only the original directory carries.
  */
-export interface PathIdentity {
+interface PathIdentity {
   readonly dev: number;
   readonly ino: number;
   readonly birthtimeMs: number;
@@ -225,7 +225,7 @@ export function entryState(path: string): PathState {
 }
 
 /** `absent` and `unverifiable` are different facts: only the first may be treated as gone. */
-export type PathState =
+type PathState =
   | { readonly kind: "present"; readonly identity: PathIdentity }
   | { readonly kind: "absent" }
   | { readonly kind: "unverifiable" };
@@ -375,7 +375,7 @@ async function deleteBranch(repo: string, branch: string): Promise<Result<void>>
 }
 
 /** A-24: the plan's canonical lock reason. It is not ownership evidence, only a lock label. */
-export function lockReasonFor(factoryId: FactoryId, cellId: CellId): string {
+function lockReasonFor(factoryId: FactoryId, cellId: CellId): string {
   return `mstar-factory:${factoryId}/${cellId}`;
 }
 
