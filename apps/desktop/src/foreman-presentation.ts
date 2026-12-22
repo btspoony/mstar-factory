@@ -16,7 +16,7 @@ export type ForemanStatus = "waiting" | "working" | "sleeping" | "stale" | "unav
 export type ReadOnlyReason = "unknown" | "sleeping" | "stale" | "unavailable";
 
 /** The decision turn an answer state belongs to. */
-export interface DecisionMark {
+interface DecisionMark {
   readonly decisionId: string;
   readonly turnId: string;
 }
@@ -65,13 +65,13 @@ export interface PendingAnswer {
   readonly attemptId: string;
 }
 
-export interface PendingMessage {
+interface PendingMessage {
   readonly factoryId: string;
   readonly text: string;
   readonly attemptId: string;
 }
 
-export interface ForemanSession {
+interface ForemanSession {
   readonly messageDraft: string;
   /** The turn the answer fields below belong to; null before the first action. */
   readonly answerFor: DecisionMark | null;
@@ -95,9 +95,9 @@ export interface ForemanState {
   readonly selectedFactoryId: string | null;
 }
 
-export type DecisionStage = "none" | "open" | "acknowledged" | "answered" | "resolved" | "refused";
+type DecisionStage = "none" | "open" | "acknowledged" | "answered" | "resolved" | "refused";
 
-export type DispatchCommand =
+type DispatchCommand =
   | { readonly kind: "message"; readonly factoryId: string; readonly text: string; readonly attemptId: string }
   | {
       readonly kind: "decision";
@@ -108,7 +108,7 @@ export type DispatchCommand =
       readonly attemptId: string;
     };
 
-export type CaptureFailure =
+type CaptureFailure =
   | ReadOnlyReason
   | "no-decision"
   | "no-selection"
@@ -116,13 +116,13 @@ export type CaptureFailure =
   | "resolved"
   | "empty-message";
 
-export interface CaptureResult {
+interface CaptureResult {
   readonly state: ForemanState;
   readonly command: DispatchCommand | null;
   readonly failure: CaptureFailure | null;
 }
 
-export interface DecisionReceipt {
+interface DecisionReceipt {
   readonly factoryId: string;
   readonly decisionId: string;
   readonly turnId: string;
@@ -131,7 +131,7 @@ export interface DecisionReceipt {
   readonly reason?: string;
 }
 
-export interface MessageReceipt {
+interface MessageReceipt {
   readonly factoryId: string;
   readonly text: string;
   readonly attemptId: string;
@@ -139,9 +139,9 @@ export interface MessageReceipt {
   readonly reason?: string;
 }
 
-export type ReceiptOutcome = "applied" | "stale" | "wrong-factory" | "unknown";
+type ReceiptOutcome = "applied" | "stale" | "wrong-factory" | "unknown";
 
-export interface ReceiptResult {
+interface ReceiptResult {
   readonly state: ForemanState;
   readonly outcome: ReceiptOutcome;
 }

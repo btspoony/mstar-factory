@@ -77,7 +77,7 @@ function accessibleRowStatus(row: { readonly state: FactoryRowState; readonly st
 
 type Menu = "none" | "env" | "account";
 
-export interface OnboardingViewProps {
+interface OnboardingViewProps {
   readonly flow: EngineFlow;
   /** The intrinsic height of the journey (body plus the fixed action bar). */
   readonly onMeasureContent?: (height: number) => void;
@@ -299,7 +299,7 @@ export function OnboardingView(props: OnboardingViewProps) {
             hitSlop={4}
             accessibilityLabel={`更换工厂引擎，当前 ${view.engine.optionLabel}`}
             onPress={() => toggleMenu("account")}
-            class={`min-h-[36px] items-center justify-center rounded-[12px] border border-[#454c5c] px-3 py-1 ${ONBOARDING_FOCUS}`}
+            class={`min-h-[36px] items-center justify-center rounded-[12px] border border-[#454c5c] bg-[#202632] px-3 py-1 ${ONBOARDING_FOCUS}`}
           >
             <Text class="text-[13.5px] text-[#a9d5ff]">更换引擎</Text>
           </Button>
