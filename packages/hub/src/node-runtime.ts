@@ -1295,7 +1295,7 @@ async function installUnderLease(
   /**
    * The only removal a failed or cancelled run may do: the archive it created, while every anchor
    * still names the directory this install prepared and the pathname is still that same regular-file
-   * inode. The staged tree is never removed — a user may have put data in it — and a pathname
+   * inode. The staged tree itself is never removed — a user may have put data in it — and a pathname
    * under a replaced parent is reported as untrusted instead of being touched.
    */
   const settle = (): { readonly cleanup: readonly string[]; readonly recovery: readonly string[] } => {
