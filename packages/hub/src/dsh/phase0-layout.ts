@@ -6,18 +6,18 @@ import { DSH_PIN } from "./pin.ts";
  * excluded from layout judging; anything else stays a main-loop candidate so an unknown request
  * fails closed instead of silently shrinking the episode.
  */
-export const TITLE_SYSTEM_PREFIX = "Create a concise title for an AI coding-assistant session from the supplied human messages.";
+const TITLE_SYSTEM_PREFIX = "Create a concise title for an AI coding-assistant session from the supplied human messages.";
 
 /** The checks one surface can exercise; a one-shot has no within-episode later request. */
-export const SDK_CHECKS: readonly LayoutCheck[] = ["request-shape", "first-step-order", "within-episode-prefix"];
-export const HEADLESS_CHECKS: readonly LayoutCheck[] = [
+const SDK_CHECKS: readonly LayoutCheck[] = ["request-shape", "first-step-order", "within-episode-prefix"];
+const HEADLESS_CHECKS: readonly LayoutCheck[] = [
   "request-shape",
   "first-step-order",
   "cross-episode-prefix",
   "system-prompt-constant",
 ];
 
-export interface LayoutRequest {
+interface LayoutRequest {
   readonly episode: string;
   /** Recorder-assigned position within the episode; the truncation stop names it. */
   readonly index: number;
@@ -26,7 +26,7 @@ export interface LayoutRequest {
   readonly body: string;
 }
 
-export interface LayoutJudgeInput {
+interface LayoutJudgeInput {
   readonly baseline: string;
   readonly sdkTurn: string;
   readonly headlessTurns: readonly [string, string];
@@ -37,7 +37,7 @@ export interface LayoutJudgeInput {
   readonly recorded: readonly [number, number, number];
 }
 
-export interface LayoutVerdict {
+interface LayoutVerdict {
   /** Findings from owned checks only. */
   readonly findings: readonly LayoutFinding[];
   /** Checks whose evidence was actually exercised. */
@@ -49,7 +49,7 @@ export interface LayoutVerdict {
 }
 
 /** True only for the pinned dsh title request; every other body stays a main-loop candidate. */
-export function isTitleRequest(body: string): boolean {
+function isTitleRequest(body: string): boolean {
   const system = systemText(body);
   return system !== null && system.startsWith(TITLE_SYSTEM_PREFIX);
 }
@@ -82,7 +82,7 @@ export function wireToolStops(requests: readonly RecordedRequest[]): string[] {
 }
 
 /** The recorded episodes; the wire shape carries one request list per episode. */
-export const EPISODES = ["sdk", "headless-1", "headless-2"] as const;
+const EPISODES = ["sdk", "headless-1", "headless-2"] as const;
 export type EpisodeLabel = (typeof EPISODES)[number];
 
 /** One completion request the mock answered, tagged by its episode. */
@@ -114,7 +114,7 @@ export const MOCK_USAGE: Readonly<Record<
 const USAGE_SENTINELS: readonly number[] = Object.values(MOCK_USAGE);
 
 /** Shape of one chat-completions request as the model sees it: never the messages. */
-export interface RequestWireShape {
+interface RequestWireShape {
   readonly model: string | null;
   /** `function.name` of every entry, in order; empty is the stage-1 assertion. */
   readonly tools: readonly string[];
@@ -164,7 +164,7 @@ const USAGE_FIELDS: readonly string[] = [
 ];
 
 /** One count the runtime reported, tied to the event and turn it belongs to (I-000251). */
-export interface WireUsageObservation {
+interface WireUsageObservation {
   readonly field: string;
   readonly path: string;
   /** The observed number itself; `sentinel` only says whether it matches a mock field. */
@@ -176,7 +176,7 @@ export interface WireUsageObservation {
   readonly turn: number;
 }
 
-export interface SdkWireShape {
+interface SdkWireShape {
   readonly pin: string;
   readonly initialize: { readonly paramsKeys: readonly string[]; readonly resultKeys: readonly string[] };
   readonly promptResultKeys: readonly string[];
@@ -432,7 +432,7 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
 }
 
 /** The checks the layout evidence reports, in output order. */
-export const LAYOUT_CHECKS: readonly LayoutCheck[] = [
+const LAYOUT_CHECKS: readonly LayoutCheck[] = [
   "request-shape",
   "first-step-order",
   "within-episode-prefix",
@@ -441,12 +441,12 @@ export const LAYOUT_CHECKS: readonly LayoutCheck[] = [
 ];
 
 /** One must-test 8 stop exactly as the report records it. */
-export interface LayoutStop {
+interface LayoutStop {
   readonly test: 8;
   readonly stop: string;
 }
 
-export interface LayoutOutcome {
+interface LayoutOutcome {
   /** `PASS`/`FAIL` lines for every exercised check, then one `COUNT` line per episode. */
   readonly lines: readonly string[];
   /** Stops in report order; a non-empty list means the run cannot be `go`. */
@@ -455,7 +455,7 @@ export interface LayoutOutcome {
   readonly go: boolean;
 }
 
-export interface LayoutEvidenceInput {
+interface LayoutEvidenceInput {
   readonly baseline: string;
   readonly sdkTurn: string;
   readonly headlessTurns: readonly [string, string];
