@@ -2,7 +2,7 @@ import { Canvas, type CanvasPaint } from "nsh";
 import type { OnboardingStage } from "../onboarding-flow";
 import { drawWorker } from "./worker-art";
 
-export interface FactorySceneProps {
+interface FactorySceneProps {
   readonly stage: OnboardingStage;
   /** Lights the factory windows and stars only after same-cycle verified completion. */
   readonly lit: boolean;

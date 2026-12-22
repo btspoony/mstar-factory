@@ -11,7 +11,7 @@ import {
   type HubUpdaterProps,
 } from "../readiness";
 
-export interface ReadinessHullProps {
+interface ReadinessHullProps {
   readonly login: Accessor<LoginState>;
   readonly updater: HubUpdaterProps;
   readonly onToggleLogin: () => void;

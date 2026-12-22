@@ -14,7 +14,7 @@ import { SoftStatusPill } from "./SoftStatusPill";
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/approval-queue.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
-export interface SoftAttentionQueueProps {
+interface SoftAttentionQueueProps {
   readonly state: ForemanState;
   readonly filtered: boolean;
   readonly onToggleFilter: () => void;

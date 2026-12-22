@@ -19,7 +19,7 @@ import {
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/decision-prompt.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
-export interface SoftDecisionPromptProps {
+interface SoftDecisionPromptProps {
   readonly state: ForemanState;
   readonly factory: ForemanFactory;
   readonly onSelectOption: (optionId: string) => void;

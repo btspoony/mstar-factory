@@ -22,7 +22,7 @@ const TONE: Record<ForemanStatus, string> = {
   unavailable: "text-danger",
 };
 
-export interface SoftStatusPillProps {
+interface SoftStatusPillProps {
   readonly status: ForemanStatus;
   readonly label: string;
   readonly testID?: string;
