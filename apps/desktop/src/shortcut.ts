@@ -3,7 +3,7 @@ import { GlobalShortcut } from "nsh/desktop";
 
 /** What the system made of a global shortcut. `unavailable` is provisional
  * when nothing answered in time, and final when the system refused it. */
-export type ShortcutState = "pending" | "registered" | "unavailable";
+type ShortcutState = "pending" | "registered" | "unavailable";
 
 /** How long a registration waits for the system's answer before reporting
  * that it has not answered; a late answer still replaces that report. */
@@ -13,7 +13,7 @@ type Register = (shortcut: string, onPress: () => void) => Promise<boolean>;
 type Schedule = (fire: () => void, ms: number) => () => void;
 
 /** Test seams: a fake registration, and a scheduler a test fires by hand. */
-export interface ShortcutOptions {
+interface ShortcutOptions {
   register?: Register;
   settleMs?: number;
   schedule?: Schedule;
