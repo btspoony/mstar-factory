@@ -77,7 +77,7 @@ function accessibleRowStatus(row: { readonly state: FactoryRowState; readonly st
 
 type Menu = "none" | "env" | "account";
 
-export interface OnboardingViewProps {
+interface OnboardingViewProps {
   readonly flow: EngineFlow;
   /** The intrinsic height of the journey (body plus the fixed action bar). */
   readonly onMeasureContent?: (height: number) => void;

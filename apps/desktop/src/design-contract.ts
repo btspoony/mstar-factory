@@ -2,7 +2,7 @@
  * tokens its TSX names, and `DESIGN.md`/`DESIGN.dark.md` must agree. The DOM
  * baseline and its parity comparator are gone; this is the one gate. */
 
-export interface Theme {
+interface Theme {
   readonly cssVars: {
     readonly theme?: Readonly<Record<string, string | number>>;
     readonly light?: Readonly<Record<string, string | number>>;
@@ -10,12 +10,12 @@ export interface Theme {
   };
 }
 
-export interface TypeToken {
+interface TypeToken {
   readonly fontFamily?: string;
   readonly fontSize?: string;
 }
 
-export interface DesignDoc {
+interface DesignDoc {
   readonly colors: Readonly<Record<string, string>>;
   readonly typography: Readonly<Record<string, TypeToken>>;
   readonly rounded: Readonly<Record<string, string>>;
@@ -40,7 +40,7 @@ export const COLOR_TOKENS = [
   ["red-700", "danger"],
 ] as const;
 
-export interface ScalarToken {
+interface ScalarToken {
   readonly token: string;
   readonly group: "typography" | "rounded";
   readonly name: string;
@@ -58,14 +58,14 @@ export const SCALAR_TOKENS: readonly ScalarToken[] = [
   { token: "radius-full", group: "rounded", name: "full" },
 ];
 
-export interface ContractInput {
+interface ContractInput {
   readonly theme: Theme;
   readonly designLight: DesignDoc;
   readonly designDark: DesignDoc;
   readonly sources: readonly { readonly path: string; readonly text: string }[];
 }
 
-export interface ContractReport {
+interface ContractReport {
   readonly colors: number;
   readonly values: number;
   readonly tokens: number;

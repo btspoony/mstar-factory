@@ -6,7 +6,7 @@ import { readOnlyReasonText, type ReadOnlyReason } from "../foreman-presentation
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/composer.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
-export interface SoftComposerProps {
+interface SoftComposerProps {
   readonly label: string | null;
   readonly draft: string;
   readonly readOnlyReason: ReadOnlyReason | null;

@@ -1,7 +1,7 @@
 import { Canvas } from "nsh";
 import { WORKER_ART, drawWorker } from "./worker-art";
 
-export interface PetDockProps {
+interface PetDockProps {
   /** Raises the existing console; it never opens settings or resets navigation. */
   onOpenConsole: () => void;
 }
