@@ -37,7 +37,7 @@ export type NodeRuntimeTarget = (typeof NODE_RUNTIME_TARGET_NAMES)[number];
 
 export const NODE_RUNTIME_TARGETS: readonly NodeRuntimeTarget[] = NODE_RUNTIME_TARGET_NAMES;
 
-export interface NodeRuntimeManifest {
+interface NodeRuntimeManifest {
   readonly version: string;
   readonly archives: Readonly<Record<NodeRuntimeTarget, string>>;
   /** The official `bin/node` digest inside each target's archive. */
@@ -101,17 +101,17 @@ export const NODE_RUNTIME_PIN: NodeRuntimeManifest = parseReleaseManifest(
 const NODE_DIST_BASE = `https://nodejs.org/dist/v${NODE_RUNTIME_PIN.version}`;
 
 /** The install unit inside `<state dir>/runtime`, beside the dsh runtime. */
-export const NODE_RUNTIME_DIR = "runtime";
+const NODE_RUNTIME_DIR = "runtime";
 /** The public path: an owned link into one complete `releases/<version>-<digest>` directory. */
-export const NODE_INSTALL_DIR = "node";
+const NODE_INSTALL_DIR = "node";
 export const NODE_RELEASES_DIR = "releases";
 /** Stored by the installer and re-read on every install; a marker alone never reports satisfied. */
 export const NODE_MARKER = ".mstar-node-runtime.json";
 export const NODE_STAGING_PREFIX = ".node-staging-";
 export const NODE_SWITCH_PREFIX = ".node-current-";
 /** Legacy recovery directories: preserved and reported, never removed by filename. */
-export const NODE_OLD_PREFIX = "node.old-";
-export const NODE_EXECUTABLE = "bin/node";
+const NODE_OLD_PREFIX = "node.old-";
+const NODE_EXECUTABLE = "bin/node";
 /** The bundled npm dsh onboarding runs from the release; a release without it cannot onboard. */
 const NPM_CLI = "lib/node_modules/npm/bin/npm-cli.js";
 
@@ -123,7 +123,7 @@ export function nodeRuntimeExecutable(stateDir: string): string {
   return join(nodeRuntimeRoot(stateDir), NODE_EXECUTABLE);
 }
 
-export function nodeArchiveName(target: NodeRuntimeTarget): string {
+function nodeArchiveName(target: NodeRuntimeTarget): string {
   return `node-v${NODE_RUNTIME_PIN.version}-${target}.tar.gz`;
 }
 
@@ -182,7 +182,7 @@ export function resolveNodeTarget(platform: string, arch: string): NodeRuntimeTa
     : undefined;
 }
 
-export type NodeRuntimeCode =
+type NodeRuntimeCode =
   | "NODE_RUNTIME_CANCELLED"
   | "NODE_RUNTIME_PLATFORM_UNSUPPORTED"
   | "NODE_RUNTIME_BUSY"
@@ -208,7 +208,7 @@ export interface NodeRuntimeIdentity {
   readonly archiveSha256: string;
 }
 
-export interface NodeRuntimeRefusal {
+interface NodeRuntimeRefusal {
   readonly ok: false;
   readonly code: NodeRuntimeCode;
   readonly message: string;
@@ -1295,7 +1295,7 @@ async function installUnderLease(
   /**
    * The only removal a failed or cancelled run may do: the archive it created, while every anchor
    * still names the directory this install prepared and the pathname is still that same regular-file
-   * inode. The staged tree itself is never removed — a user may have put data in it — and a pathname
+   * inode. The staged tree is never removed — a user may have put data in it — and a pathname
    * under a replaced parent is reported as untrusted instead of being touched.
    */
   const settle = (): { readonly cleanup: readonly string[]; readonly recovery: readonly string[] } => {
