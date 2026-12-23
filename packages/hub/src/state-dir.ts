@@ -1,7 +1,7 @@
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import { isAbsolute, parse, resolve } from "node:path";
 
-export type StateDirResult =
+type StateDirResult =
   | { readonly ok: true; readonly dir: string }
   | { readonly ok: false; readonly code: "HUB_STATE_DIR_INVALID"; readonly message: string };
 

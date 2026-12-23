@@ -12,7 +12,7 @@ export const ALLOWED_ORIGINS: readonly string[] = [
   "http://tauri.localhost",
 ];
 
-export type AuthVerdict =
+type AuthVerdict =
   | "ok"
   | { readonly status: 403; readonly code: "ORIGIN_REFUSED" }
   | { readonly status: 401; readonly code: "UNAUTHORIZED" };
