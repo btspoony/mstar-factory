@@ -3,7 +3,7 @@ import type { ForemanPort } from "./foreman.ts";
 import type { HarnessPort } from "./harness.ts";
 import type { MindcorePort } from "./mindcore.ts";
 
-export interface FakePort<T> {
+interface FakePort<T> {
   readonly port: T;
   readonly calls: ReadonlyArray<unknown>;
   /** Fails the next call only; afterwards the fake answers `ok` again. */
