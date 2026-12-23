@@ -38,7 +38,7 @@ function canonicalTimestamp(raw: string): boolean {
 }
 
 /** What the alarm routes need from the listener; every generic helper is the listener's own. */
-export interface AlarmRouteDeps {
+interface AlarmRouteDeps {
   readonly store: Store;
   /** Absent under `pnpm dev`: the read and acknowledgement routes then answer `ALARMS_UNAVAILABLE`. */
   readonly alarms?: AlarmAccess;

@@ -1,8 +1,9 @@
 # Release
 
 The desktop app ships as a signed whole application. `.github/workflows/release.yml` runs only
-for `v<semver>` tag pushes; pull requests keep the ad hoc packaging in `.github/workflows/ci.yml`
-and never sign, notarize or publish.
+for `v<semver>` tag pushes; ad hoc packaging runs in `.github/workflows/macos.yml` on manual
+dispatch and a daily schedule. Pull requests stay Ubuntu-only and never package, sign, notarize
+or publish.
 
 Each release uploads four assets to GitHub Releases:
 
@@ -92,7 +93,7 @@ test key, runs `nsh update-manifest` with `--previous`, and checks the manifest'
 notes, archive URL/SHA-256/size, the delta's URL/SHA-256/size and the signature over the
 `nsh-updater-manifest\0`-framed bytes.
 
-PR CI's `verify` job runs both commands above, so a gate regression in `release.yml` fails the pull
+PR CI's `release-gates` job runs both commands above, so a gate regression in `release.yml` fails the pull
 request instead of the next tag push.
 
 `tests/release/release-workflow.test.ts` executes the workflow's own gate scripts under bash with

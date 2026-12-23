@@ -24,7 +24,7 @@ export interface ConversationEntry {
   readonly text: string;
 }
 
-export type ConversationProjection =
+type ConversationProjection =
   | { readonly ok: true; readonly entries: readonly ConversationEntry[] }
   | { readonly ok: false; readonly reason: "malformed-store"; readonly sequence: number };
 

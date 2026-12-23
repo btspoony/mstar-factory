@@ -82,7 +82,7 @@ export interface FactoryCarrier {
   health(attemptId: string): CarrierHealth;
 }
 
-export interface FactoryCarrierOptions {
+interface FactoryCarrierOptions {
   readonly context: FactoryRuntimeContext;
   readonly db: FactoryNotepadDb;
   /** Absolute path to the Hub-owned MCP server entrypoint. */

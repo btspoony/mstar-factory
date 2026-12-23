@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const RELEASE_LOCK = new URL("./release-lock.json", import.meta.url);
 
 /** The exact versions one application release ships: the app, the owned Node build and dsh. */
-export interface AppReleaseLock {
+interface AppReleaseLock {
   readonly appVersion: string;
   readonly node: string;
   readonly dsh: string;

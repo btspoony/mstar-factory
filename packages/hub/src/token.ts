@@ -21,7 +21,7 @@ export function generateToken(): string {
 }
 
 /** Failure seams: the real call unless a test replaces it. */
-export interface TokenIo {
+interface TokenIo {
   readonly write?: (fd: number, text: string) => void;
   readonly fsync?: (fd: number) => void;
   readonly close?: (fd: number) => void;

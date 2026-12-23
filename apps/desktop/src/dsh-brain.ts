@@ -25,7 +25,7 @@ const DSH_BRAIN_PLUGIN = { name: "@mstar-factory/dsh-brain-check", version: "0.1
  * plugin's single allowlisted report, bounds it and cancels its own child. The opaque `attempt`
  * is a correlation token; it never selects a command, path, environment or URL.
  */
-export type DshAccountRoute = (request: {
+type DshAccountRoute = (request: {
   readonly attempt: string;
   readonly runtimeId: string;
   readonly signal: AbortSignal;
