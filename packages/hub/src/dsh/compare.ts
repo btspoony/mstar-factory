@@ -1,6 +1,6 @@
 import type { NormalizedTree } from "./yaml.ts";
 
-export interface Drift {
+interface Drift {
   /** Where the two trees differ; an array element is named by its row id when both sides have one. */
   readonly path: string;
   readonly expected: unknown;

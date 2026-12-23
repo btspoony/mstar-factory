@@ -69,7 +69,7 @@ export interface DshTarget {
 }
 
 /** A finished stage: its output and, when a group outlived it, that disposition. */
-export interface RunOutput {
+interface RunOutput {
   readonly stdout: string;
   readonly descendants?: "alive" | "unverified";
 }
