@@ -80,7 +80,7 @@ export function sealDecision(input: SealInput): SealReason | null {
   return null;
 }
 
-export type TurnRefusal =
+type TurnRefusal =
   | "unmeasurable"
   | "over-bound"
   // Retained for older Hubs: no current producer emits `sdk-unavailable`; carrier gaps refuse
@@ -96,7 +96,7 @@ export type TurnAdmission =
   | { readonly status: "busy" }
   | { readonly status: "refused"; readonly reason: TurnRefusal };
 
-export interface ResidentDeps {
+interface ResidentDeps {
   readonly db: LeaseDb;
   readonly factoryId: FactoryId;
   readonly lease: ChildLease;

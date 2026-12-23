@@ -24,7 +24,7 @@ export type UpdaterStatus =
   | "error";
 
 /** The release lock this build carries, read from the native coordinator. */
-export interface ReleaseLock {
+interface ReleaseLock {
   readonly appVersion: string;
   readonly node: string;
   readonly dsh: string;
@@ -58,29 +58,29 @@ export interface RollbackStatus {
  * bundle's, or a bundle the attempt does not describe); `cancel` — the install
  * was interrupted before the bundle was replaced, so only a withdrawal can
  * clear this app's attempt. `null` means no recovery pending. */
-export type RecoveryAction = "settle" | "cancel";
+type RecoveryAction = "settle" | "cancel";
 
 /** The native coordinator's parsed and validated JSON answers; every
  * refusal keeps its named `code` so the console can name what refused. */
-export interface PrepareAnswer {
+interface PrepareAnswer {
   readonly status: "prepared" | "deferred" | "unavailable";
   readonly code: string | null;
   readonly reason: string | null;
 }
 
-export interface BeginAnswer {
+interface BeginAnswer {
   readonly status: "begun" | "idle" | "unavailable";
   readonly code: string | null;
   readonly reason: string | null;
 }
 
-export interface SettleAnswer {
+interface SettleAnswer {
   readonly status: "cleared" | "idle" | "waiting" | "unavailable";
   readonly code: string | null;
   readonly reason: string | null;
 }
 
-export interface CancelAnswer {
+interface CancelAnswer {
   readonly status: "cancelled" | "idle" | "unavailable";
   readonly code: string | null;
   readonly reason: string | null;
@@ -110,7 +110,7 @@ export interface NshUpdaterApi {
 
 /** Test seams, as `src/shortcut.ts`'s `ShortcutOptions`: a fake NSH updater,
  * a fake native module, or neither. */
-export interface UpdaterOptions {
+interface UpdaterOptions {
   updater?: NshUpdaterApi;
   native?: NativeUpdaterModule | null;
 }

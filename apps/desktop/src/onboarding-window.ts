@@ -57,7 +57,7 @@ interface FitInput {
 }
 
 /** A window frame to ask for. */
-export interface FitRequest {
+interface FitRequest {
   origin: Point;
   size: Size;
   animated: boolean;

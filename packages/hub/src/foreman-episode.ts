@@ -39,7 +39,7 @@ import {
 /** The bound phase0.ts:990 already runs a headless one-shot under. */
 export const EPISODE_DEADLINE_MS = 120_000;
 
-export const EPISODE_ATTEMPT = 1;
+const EPISODE_ATTEMPT = 1;
 /** The presentation contract's controlled copy; the only Archive `text` the factory writes itself. */
 export const EVENT_TEXT = "cell.ready → episode opened";
 export const OUTCOME_SEALED = "episode sealed (process exit), child reclaimed";
@@ -72,8 +72,8 @@ export const OUTCOME_ROTATED: Readonly<Record<SealReason, string>> = {
   restart: "episode sealed (restart), child reclaimed",
 };
 
-export type WakeRefusal = "unmeasurable" | "over-bound" | "carrier-unavailable";
-export type EpisodeReason =
+type WakeRefusal = "unmeasurable" | "over-bound" | "carrier-unavailable";
+type EpisodeReason =
   | "completed" // runner ok, final frame present, reason.kind === "completed"
   | "no-final" // runner ok but the stdout carries no final frame
   | "incomplete" // a final frame whose reason.kind is not "completed"
@@ -101,7 +101,7 @@ export interface ForemanEpisodeEvent {
   readonly reason?: WakeRefusal | EpisodeReason;
 }
 
-export interface ForemanEpisodeDeps {
+interface ForemanEpisodeDeps {
   /** The Hub's lease db: every P18 operation takes it first and opens nothing. */
   readonly db: LeaseDb;
   readonly runner: DshRunner;

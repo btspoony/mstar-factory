@@ -68,7 +68,7 @@ The local package is the acceptance artifact: `Contents/Info.plist` must keep
 `CFBundleIconFile` `AppIcon`, and keep bundle id `dev.42ch.mstar-factory`; the bundle must
 hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
 `application` grant with normal/overlay windows, the filesystem grant at the host app-data
-root (`${dataDir}` for read and write), and empty process and network grants. The `package` job in `.github/workflows/ci.yml` asserts exactly those
+root (`${dataDir}` for read and write), and empty process and network grants. The `package` job in `.github/workflows/macos.yml` asserts exactly those
 things. `tests/e2e/signed-updater.e2e.ts` adds the parts CI does not check — the payload
 scan and the packaged updater config — on a fresh local package, and
 `.agents/research/2026-12-10/native-shell-updater.md` records the measured bundle, its archive and the
