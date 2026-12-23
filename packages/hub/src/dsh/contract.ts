@@ -4,12 +4,12 @@ import { AGENT_PRESET_REGISTRY, CONSOLE_ROWS, CREDENTIAL_ROWS, PROFILE_PATCHES, 
 import type { NormalizedTree, NormalizedValue } from "./yaml.ts";
 
 /** One failing assertion of a boundary rule; `checkContract` stamps the rule name. */
-export interface RuleCheck {
+interface RuleCheck {
   readonly row?: string;
   readonly message: string;
 }
 
-export interface Rule {
+interface Rule {
   readonly name: string;
   check(tree: NormalizedTree): RuleCheck[];
 }
@@ -76,7 +76,7 @@ const L3_TOOL_ROWS = ["tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "to
 const L3_TOOL_PREFIXES = ["tool-subagent"];
 
 /** dsh rows that rewrite admitted history; an episode is rotated, never condensed. */
-export const CONDENSATION_ROWS = ["compaction-basic", "command-compact", "tool-result-pruner", "image-offload"] as const;
+const CONDENSATION_ROWS = ["compaction-basic", "command-compact", "tool-result-pruner", "image-offload"] as const;
 
 const CONDENSATION_ROW_SET = new Set<string>(CONDENSATION_ROWS);
 
@@ -339,7 +339,7 @@ const toolRegistryMounted: Rule = {
 };
 
 /** The one supervision row both profiles mount; `--patch` replaces a row's whole config. */
-export const FACTORY_CARRIER_ROW = "mcp-factory";
+const FACTORY_CARRIER_ROW = "mcp-factory";
 /**
  * The row names the Hub-owned plugin, not the client package: the pinned Loader requires a literal
  * name and anchors a relative one against the patch file's directory, so this file ships beside the
@@ -500,7 +500,7 @@ export function launchComposition(base: NormalizedTree, overlayRows: readonly Ov
 }
 
 /** Where an overlay declaration inserts its rows: `null` means a normal patch position. */
-export interface InsertDeclaration {
+interface InsertDeclaration {
   /** The wrapper's target group id, or `null` for a root insert (dsh appends to the tree). */
   readonly targetId: string | null;
 }
