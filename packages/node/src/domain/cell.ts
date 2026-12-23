@@ -10,7 +10,7 @@ export type CellState =
   | "READY_TO_SHIP"
   | "SHIPPED";
 
-export type TakeoverState = "NONE" | "ACTIVE";
+type TakeoverState = "NONE" | "ACTIVE";
 
 export type ShipEvidence =
   | {

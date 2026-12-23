@@ -27,7 +27,7 @@ export function parsePipeline(value: string): Result<Pipeline> {
   return ok(pipeline);
 }
 
-export interface CharterInput {
+interface CharterInput {
   readonly pipeline: Pipeline;
   readonly verifyProfile: "fast" | "full";
   readonly requirePrototype?: boolean;
