@@ -14,7 +14,7 @@ export interface LeaseDb {
   close(): void;
 }
 
-export type LeaseKind = "slot" | "port_slice";
+type LeaseKind = "slot" | "port_slice";
 
 export interface LeaseRecord {
   readonly leaseId: string;
@@ -29,7 +29,7 @@ export interface LeaseRecord {
   readonly lastHeartbeat: string;
 }
 
-export type AcquireLeaseRequest =
+type AcquireLeaseRequest =
   | {
       readonly kind: "slot";
       readonly factoryId: FactoryId;

@@ -194,7 +194,7 @@ export function readIntentByKey(
 }
 
 /** A freshly recorded intent is owned by the recording caller until the claim lapses. */
-export type RecordedIntent =
+type RecordedIntent =
   | { readonly outcome: "recorded"; readonly intent: IntentRecord; readonly claimToken: string }
   | { readonly outcome: "duplicate"; readonly intent: IntentRecord };
 
