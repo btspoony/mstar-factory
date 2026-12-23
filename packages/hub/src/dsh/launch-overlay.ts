@@ -19,7 +19,7 @@ import type { SdkOpenOutcome } from "./sdk-runner.ts";
 import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./yaml.ts";
 
 /** The provider/model `initialize` must name, read from the composition admission validated. */
-export interface LaunchModel {
+interface LaunchModel {
   readonly provider: string;
   readonly model: string;
 }
@@ -32,7 +32,7 @@ export interface LaunchComposition {
 }
 
 /** The attempt directory's overlay file the child loads instead of the live path. */
-export interface MaterializedOverlay {
+interface MaterializedOverlay {
   readonly patch: string;
 }
 

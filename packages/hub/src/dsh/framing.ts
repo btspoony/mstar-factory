@@ -1,5 +1,5 @@
 /** The two protocol markers the composer inserts; the admission count expects each exactly once. */
-export type ProtocolMarker = "STANDING_END" | "BASELINE_END";
+type ProtocolMarker = "STANDING_END" | "BASELINE_END";
 
 /** The marker core without newline wrapping; this is what caller text must never contain. */
 const MARKER_CORES: Readonly<Record<ProtocolMarker, string>> = {

@@ -29,10 +29,10 @@ export interface WorkingSetInput {
   readonly cellId: string;
 }
 
-export type UnmeasurableReason = "marker-collision" | "malformed-snapshot";
+type UnmeasurableReason = "marker-collision" | "malformed-snapshot";
 
 /** `bytes` is always `Buffer.byteLength(JSON.stringify(firstInput), "utf8")`: the JSON-escaped payload, never the raw input length. */
-export type WorkingSetMeasure =
+type WorkingSetMeasure =
   | { readonly ok: true; readonly firstInput: string; readonly bytes: number }
   | { readonly ok: false; readonly refusal: "unmeasurable"; readonly reason: UnmeasurableReason }
   | { readonly ok: false; readonly refusal: "over-bound"; readonly bytes: number; readonly limit: number };
@@ -66,7 +66,7 @@ export function measureWorkingSet(input: WorkingSetInput): WorkingSetMeasure {
   return { ok: true, firstInput, bytes };
 }
 
-export interface EpisodeWorkingSetInput {
+interface EpisodeWorkingSetInput {
   readonly standing: string;
   /** Tail rows already selected under the byte budget, oldest first. */
   readonly tail: readonly { readonly sequence: number; readonly kind: ArchiveKind; readonly text: string }[];

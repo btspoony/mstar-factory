@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { MCP_CLIENT_PACKAGE, resolveMcpClientEntry } from "../mcp-client-entry.ts";
 import { DSH_PIN } from "../pin.ts";
 
-export interface PinnedRuntime {
+interface PinnedRuntime {
   /** Absolute `<prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js`. */
   readonly executable: string;
   /** The client root inside the same installation: the plugin imports exactly this copy. */
