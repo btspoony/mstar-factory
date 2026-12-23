@@ -27,7 +27,7 @@ import { normalizeDump } from "./yaml.ts";
 
 export type { DshTarget, RunDsh } from "./pin.ts";
 
-export type LaunchCode =
+type LaunchCode =
   | "EXECUTABLE_MISSING"
   | "CANCELLED"
   | "TIMEOUT"
@@ -75,13 +75,13 @@ export interface GuardOptions {
   readonly materialize?: (home: HomeHandle, node: string, signal?: AbortSignal) => Promise<void>;
 }
 
-export interface RunTimeouts {
+interface RunTimeouts {
   readonly version: number;
   readonly dump: number;
 }
 
 /** A version probe has no reason to outlive 5 s, a config dump none to outlive 30 s. */
-export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
+const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
 
 /** Enough of a failed stage's stderr to explain it; metered in bytes, like the stdout bound. */
 const STDERR_LIMIT_BYTES = 8_192;
@@ -102,9 +102,9 @@ export class DshRunError extends Error {
 }
 
 /** `MSTAR_FACTORY_MCP_ENTRY`: the Hub-owned server the profile row's args name. */
-export const FACTORY_MCP_ENTRY_ENV = "MSTAR_FACTORY_MCP_ENTRY";
+const FACTORY_MCP_ENTRY_ENV = "MSTAR_FACTORY_MCP_ENTRY";
 /** `MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY`: the pinned MCP client root the plugin imports. */
-export const FACTORY_DSH_MCP_CLIENT_ENTRY_ENV = "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY";
+const FACTORY_DSH_MCP_CLIENT_ENTRY_ENV = "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY";
 
 /** The env vars a factory child reads; the plugin entry travels as the profile row's name. */
 export function carrierEnv(carrier: FactoryCarrierEnv): Readonly<Record<string, string>> {
@@ -452,7 +452,7 @@ type TargetCheck =
   | { readonly ok: false; readonly violation: GuardViolation };
 
 /** The real-home identity, injectable so a test can prove `HOME` does not move it. */
-export type AccountHome = () => string;
+type AccountHome = () => string;
 
 /**
  * Canonical paths only: an alias or any descendant of the account home is refused, and a console copy
