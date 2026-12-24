@@ -1,7 +1,7 @@
 import type { Cell, Factory } from "@mstar-factory/node";
 import type { ForemanEpisodeEvent } from "./foreman-episode.ts";
 
-export type BusEvent =
+type BusEvent =
   | { readonly type: "factory.created"; readonly factory: Factory }
   | { readonly type: "cell.created"; readonly cell: Cell }
   | { readonly type: "foreman.episode"; readonly event: ForemanEpisodeEvent };
