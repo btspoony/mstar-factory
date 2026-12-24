@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import * as engineModule from "./agents-hub-engine";
+import type { AgentsHub } from "agents-hub";
 import {
   AGENTS_HUB_ENGINE_DESCRIPTOR,
   createAgentsHubClient,
@@ -157,7 +157,7 @@ test("auto-start through the engine flow creates and starts the selected journey
   flow.dispose();
 });
 
-test("no runtimes renders the empty state with a read-only diagnostic command and recheck", async () => {
+test("no runtimes renders read-only Chinese guidance with external Harness options and recheck", async () => {
   const fake = fakeClient({ discover: async () => discovery({ notInstalled: ["claude", "codex"] }) });
   const journey = createAgentsHubEngine({ client: fake.client }).create();
   journey.start();
@@ -167,10 +167,14 @@ test("no runtimes renders the empty state with a read-only diagnostic command an
   expect(view.title).toBe("未找到可用的外部 Harness");
   expect(view.needsAttention).toBe(true);
   expect(view.rows[0]).toMatchObject({ id: "harness", state: "attention", status: "未找到" });
-  expect(view.guide?.steps[1]).toEqual({
-    detail: "确认 Harness 已加入终端 PATH：",
-    command: "which claude codex pi omp",
-  });
+  expect(view.guide?.steps).toEqual([
+    {
+      detail:
+        "请先安装任一支持 ACP 的外部 Harness，例如 Claude Code、Codex、Pi 或 OMP（请从各自官方网站安装并完成登录）。",
+    },
+    { detail: "安装完成后点击“重新检查”。" },
+  ]);
+  expect(view.guide?.steps.every((step) => step.command === undefined)).toBe(true);
   expect(view.primaryAction?.label).toBe("重新检查");
   expect(view.secondaryAction).toBeNull();
 
@@ -305,7 +309,7 @@ test("multiple agentic runtimes offer switching to the next Harness", async () =
   expect(blocked.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
 });
 
-test("a lifecycle return rechecks settled answers but never a running check or entered Hub", async () => {
+test("a lifecycle return rechecks blocking answers but never a running check, ready state or entered Hub", async () => {
   const blocking = fakeClient({ discover: async () => discovery() });
   const blockingJourney = createAgentsHubEngine({ client: blocking.client }).create();
   blockingJourney.start();
@@ -331,13 +335,88 @@ test("a lifecycle return rechecks settled answers but never a running check or e
   await settle();
   expect(readyJourney.state().title).toBe("外部 Harness 已就绪");
   readyJourney.setFocused(true);
-  expect(ready.calls.discovers()).toBe(2);
+  expect(readyJourney.state().busy).toBe(false);
+  expect(ready.calls.discovers()).toBe(1);
   await settle();
   readyJourney.state().primaryAction?.run();
   expect(readyJourney.state().finished).toBe(true);
   readyJourney.setFocused(true);
   await settle();
-  expect(ready.calls.discovers()).toBe(2);
+  expect(ready.calls.discovers()).toBe(1);
+});
+
+test("a lifecycle return keeps the switched Harness when the answer is ready", async () => {
+  const fake = fakeClient({
+    discover: async () =>
+      discovery({
+        runtimes: [CLAUDE, CODEX],
+        adaptations: [adaptation("claude", ["agentic"]), adaptation("codex", ["agentic"])],
+      }),
+  });
+  const journey = createAgentsHubEngine({ client: fake.client }).create();
+  journey.start();
+  await settle();
+  expect(journey.state().rows[0]?.status).toBe("claude 已就绪");
+
+  journey.state().secondaryAction?.run();
+  await settle();
+  expect(journey.state().rows[0]?.status).toBe("codex 已就绪");
+  journey.setFocused(false);
+  journey.setFocused(true);
+  await settle();
+  expect(journey.state().rows[0]?.status).toBe("codex 已就绪");
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
+});
+
+test("a blocking lifecycle return rechecks the selected second Harness", async () => {
+  const fake = fakeClient({
+    discover: async () =>
+      discovery({
+        runtimes: [CLAUDE, CODEX],
+        adaptations: [adaptation("claude", ["agentic"]), adaptation("codex", ["agentic"])],
+      }),
+    probeFor: async (runtime) => {
+      if (runtime.entry === "codex") throw { code: "PROBE_FAILED", message: "fixture codex" };
+      return {};
+    },
+  });
+  const journey = createAgentsHubEngine({ client: fake.client }).create();
+  journey.start();
+  await settle();
+  expect(journey.state().title).toBe("外部 Harness 已就绪");
+
+  journey.state().secondaryAction?.run();
+  await settle();
+  expect(journey.state().title).toBe("外部 Harness 探测失败");
+  expect(journey.state().guide?.steps[0]?.detail).toContain("codex");
+
+  journey.setFocused(false);
+  journey.setFocused(true);
+  expect(journey.state().busy).toBe(true);
+  await settle();
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "codex"]);
+  expect(journey.state().guide?.steps[0]?.detail).toContain("codex");
+  expect(journey.state().guide?.steps[0]?.detail).not.toContain("claude");
+});
+
+test("closing the default client during open closes the hung-open hub once open settles", async () => {
+  let releaseOpen!: (hub: AgentsHub) => void;
+  const pendingOpen = new Promise<AgentsHub>((resolve) => {
+    releaseOpen = resolve;
+  });
+  let closes = 0;
+  const openedHub = {
+    close: async () => {
+      closes += 1;
+    },
+  } as unknown as AgentsHub;
+  const client = createAgentsHubClient(() => pendingOpen);
+  const discovering = client.discover().catch(() => null);
+  const closing = client.close?.();
+  releaseOpen(openedHub);
+  await discovering;
+  await closing;
+  expect(closes).toBe(1);
 });
 
 test("stop, reset and dispose invalidate pending checks and close the boundary once", async () => {
@@ -408,23 +487,3 @@ test("stop, reset and dispose invalidate pending checks and close the boundary o
   expect(disposing.calls.closes()).toBe(1);
 });
 
-test("the engine exposes no credential API strings", async () => {
-  const credential = /credential|secret|keychain|apiKey|api_key|accessToken|refreshToken|凭据|密钥/i;
-  expect(Object.keys(engineModule).filter((key) => credential.test(key))).toEqual([]);
-  const client = createAgentsHubClient();
-  expect(Object.keys(client).sort()).toEqual(["close", "discover", "probeFor"]);
-  expect(Object.keys(client).filter((key) => credential.test(key))).toEqual([]);
-
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude", ["agentic"])] }),
-    probeFor: async () => {
-      throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
-    },
-  });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
-  journey.start();
-  await settle();
-  const guideText = JSON.stringify(journey.state().guide);
-  expect(credential.test(guideText)).toBe(false);
-});

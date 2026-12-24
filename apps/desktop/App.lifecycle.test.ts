@@ -66,6 +66,7 @@ test("a confirmed clipboard write toggles the copy button in place once without 
       },
     },
   });
+  await app.press("id:probe-command");
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
   expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
   await app.press("id:guide-copy-1");
@@ -87,6 +88,7 @@ test("a refused clipboard write reports failure and writes nothing", async () =>
       },
     },
   });
+  await app.press("id:probe-command");
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
   const before = app.clipboard();
   await app.press("id:guide-copy-1");

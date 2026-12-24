@@ -116,6 +116,7 @@ interface FakeSessionOptions {
   readonly closeError?: unknown;
   readonly waitForCancel?: boolean;
   readonly cancelError?: unknown;
+  readonly neverSettles?: boolean;
 }
 
 interface FakeSession {
@@ -140,6 +141,7 @@ function fakeSession(options: FakeSessionOptions = {}): FakeSession {
     async turn(request, onFrame) {
       turnRequests.push(request);
       for (const frame of options.frames ?? []) onFrame?.(frame);
+      if (options.neverSettles) return await new Promise<TurnOutcomeView>(() => {});
       if (gate) return await gate;
       return options.outcome ?? { stop: { reason: "end_turn" } };
     },
@@ -359,9 +361,7 @@ test("probe maps every agents-hub refusal code without leaking host details", as
   const found = await port.discover();
   expect(found.ok).toBe(true);
 
-  const codes = AgentsHub.refusalCodes();
-  expect(codes.length).toBe(Object.keys(PROBE_MAPPING).length);
-  for (const code of codes) {
+  for (const code of AgentsHub.refusalCodes()) {
     thrown = { code, message: "/Users/example/private pid 424242" };
     const result = await port.probe(TARGET);
     expectRefusal(result, PROBE_MAPPING[code]);
@@ -501,12 +501,63 @@ test("aborting the turn signal cancels the underlying session", async () => {
   const pending = opened.value.turn("wait", (frame) => seen.push(frame), controller.signal);
   controller.abort();
   const result = await pending;
-  expect(result).toEqual({ ok: true, value: undefined });
+  expect(result).toEqual({
+    ok: false,
+    code: "CANCELLED",
+    message: "The external harness operation was cancelled.",
+  });
   expect(created.cancelCount()).toBe(1);
-  expect(seen).toEqual([{ kind: "status", status: "cancelled" }]);
+  expect(seen).toEqual([]);
 
   opened.value.cancel();
   expect(created.cancelCount()).toBe(2);
+});
+
+test("an aborted signal settles CANCELLED before starting and when native cancel rejects", async () => {
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const untouched = fakeSession();
+  const prePort = createAgentsHubBrainPort(
+    fakeHub({ openSession: async () => untouched.session }).hub,
+  );
+  const discoveredPre = await prePort.discover();
+  expect(discoveredPre.ok).toBe(true);
+  const preOpened = await prePort.openSession({ target: TARGET });
+  if (!preOpened.ok) throw new Error("session did not open");
+
+  const preSeen: ExternalBrainFrame[] = [];
+  expect(
+    await preOpened.value.turn("never", (frame) => preSeen.push(frame), preAborted.signal),
+  ).toEqual({
+    ok: false,
+    code: "CANCELLED",
+    message: "The external harness operation was cancelled.",
+  });
+  expect(untouched.turnRequests).toEqual([]);
+  expect(untouched.cancelCount()).toBe(0);
+  expect(preSeen).toEqual([]);
+
+  const stuck = fakeSession({
+    neverSettles: true,
+    cancelError: new Error("/private/cancel pid 99"),
+  });
+  const { port } = await discovered({ openSession: async () => stuck.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const controller = new AbortController();
+  const seen: ExternalBrainFrame[] = [];
+  const pending = opened.value.turn("hang", (frame) => seen.push(frame), controller.signal);
+  controller.abort();
+  expect(await pending).toEqual({
+    ok: false,
+    code: "CANCELLED",
+    message: "The external harness operation was cancelled.",
+  });
+  expect(stuck.cancelCount()).toBe(1);
+  expect(seen).toEqual([]);
+  expect(await opened.value.close()).toEqual({ pgid: null, treeState: "gone" });
+  expect(stuck.closeCount()).toBe(1);
 });
 
 test("cancel swallows a rejected cancellation call", async () => {

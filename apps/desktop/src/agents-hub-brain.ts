@@ -116,32 +116,51 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
       () => undefined,
     );
   };
+  const cancelled: ExternalBrainResult<void> = {
+    ok: false,
+    code: "CANCELLED",
+    message: MESSAGES.CANCELLED,
+  };
   return {
     pgid: null,
     async turn(prompt, onFrame, signal) {
       if (typeof prompt !== "string") {
         return { ok: false, code: "INVALID_REQUEST", message: MESSAGES.INVALID_REQUEST };
       }
-      const onAbort = () => cancel();
-      if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      }
+      if (signal?.aborted) return cancelled;
+      let aborted = false;
+      let settleAbort: (() => void) | null = null;
+      const onAbort = (): void => {
+        if (aborted) return;
+        aborted = true;
+        cancel();
+        settleAbort?.();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const native = (async (): Promise<ExternalBrainResult<void>> => {
+        try {
+          const outcome = await session.turn({ prompt }, (frame) => {
+            if (!aborted) onFrame(mapFrame(frame));
+          });
+          if (aborted) return cancelled;
+          const trailing: ExternalBrainFrame = outcome.usage
+            ? {
+                kind: "status",
+                status: outcome.stop.reason,
+                usage: mapUsage(outcome.usage.inputTokens, outcome.usage.outputTokens),
+              }
+            : { kind: "status", status: outcome.stop.reason };
+          onFrame(trailing);
+          return { ok: true, value: undefined };
+        } catch (error) {
+          return aborted ? cancelled : refusal(error, "turn");
+        }
+      })();
       try {
-        const outcome = await session.turn({ prompt }, (frame) => {
-          onFrame(mapFrame(frame));
+        return await new Promise<ExternalBrainResult<void>>((resolve) => {
+          settleAbort = () => resolve(cancelled);
+          void native.then(resolve);
         });
-        const trailing: ExternalBrainFrame = outcome.usage
-          ? {
-              kind: "status",
-              status: outcome.stop.reason,
-              usage: mapUsage(outcome.usage.inputTokens, outcome.usage.outputTokens),
-            }
-          : { kind: "status", status: outcome.stop.reason };
-        onFrame(trailing);
-        return { ok: true, value: undefined };
-      } catch (error) {
-        return refusal(error, "turn");
       } finally {
         signal?.removeEventListener("abort", onAbort);
       }

@@ -187,40 +187,30 @@ test("mounts one production pet overlay that never takes focus", async () => {
 
 test("the guided probe advances through agents-hub states, Harness switch and the Hub", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
-  // The journey starts itself on the empty state, whose guide carries a read-only diagnostic.
+  // The journey starts itself on the empty state, whose guide gives read-only Chinese guidance.
   await app.waitUntil(() => app.texts().includes("未找到可用的外部 Harness"), { timeout: 15000 });
   const initialTexts = app.texts();
   expect(initialTexts.filter((text) => text === "未找到可用的外部 Harness")).toHaveLength(1);
   expect(initialTexts).toContain("外部 Harness");
   expect(initialTexts).toContain("未找到");
-  expect(initialTexts).toContain("复制");
   expect(initialTexts).not.toContain("DSH");
   expect(initialTexts).not.toContain("Node.js");
   expect(initialTexts).not.toContain("收起指引");
   expect(app.shows("id:engine-trigger")).toBe(true);
-  expect(app.shows("id:guide-copy-1")).toBe(true);
-  const command = "which claude codex pi omp";
-  expect(app.texts()).toContain(command);
-
-  // The clipboard's answer decides the wording: exactly one feedback line, never a second banner.
-  await app.press("id:guide-copy-1");
-  await app.waitUntil(() => app.clipboard() === command, { timeout: 10000 });
-  await app.waitUntil(
-    () => app.texts().includes("已复制") || app.texts().includes("已请求复制，请确认"),
-    { timeout: 10000 },
-  );
-  const feedback = app
-    .texts()
-    .filter((text) => text === "已复制" || text === "已请求复制，请确认");
-  expect(feedback).toHaveLength(1);
-  expect(app.texts()).not.toContain("已复制上方命令。");
+  expect(app.shows("id:onboarding-guide")).toBe(true);
+  const guidance = app.texts().join("\n");
+  expect(guidance).toContain("Claude Code、Codex、Pi 或 OMP");
+  expect(guidance).toContain("重新检查");
+  expect(guidance).not.toContain("which claude");
+  expect(app.shows("id:guide-copy-1")).toBe(false);
+  expect(app.shows("id:guide-command-1")).toBe(false);
 
   // The compact expander at the blocking row collapses and reopens without losing the row.
   await app.press("id:guide-toggle");
-  await app.waitUntil(() => !app.shows("id:guide-copy-1"), { timeout: 10000 });
+  await app.waitUntil(() => !app.shows("id:guide-step-1"), { timeout: 10000 });
   expect(app.shows("id:row-status-harness")).toBe(true);
   await app.press("id:guide-toggle");
-  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:guide-step-1"), { timeout: 10000 });
 
   // Each honest refusal state is reachable through the product's own recheck action.
   await app.press("id:probe-untrusted");
@@ -286,7 +276,7 @@ test("the real App starts a bounded Harness check on its own and offers one stop
 
 test("the compact 720 x 560 surface keeps the rows, guide and one action reachable", async () => {
   const app = await open("./probes/onboarding/App.tsx", { platform: "macos", width: 720, height: 700 });
-  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:guide-step-1"), { timeout: 15000 });
   const root = app.layout("id:onboarding");
   const surface = app.layout("id:probe-surface");
   const action = app.layout("id:onboarding-primary");
@@ -304,9 +294,9 @@ test("the compact 720 x 560 surface keeps the rows, guide and one action reachab
   expect(action!.clipped).toBe(false);
   expect(bottom - (action!.y + action!.height) >= 8).toBe(true);
 
-  // The guide's copy control is reachable in the one body scroll surface.
+  // The guide's read-only steps are reachable in the one body scroll surface.
   await app.scroll("id:onboarding-scroll", 400);
-  await app.waitUntil(() => app.layout("id:guide-copy-1")?.clipped === false, { timeout: 10000 });
+  await app.waitUntil(() => app.layout("id:guide-step-1")?.clipped === false, { timeout: 10000 });
   expect(app.layout("id:onboarding-primary")!.clipped).toBe(false);
 });
 

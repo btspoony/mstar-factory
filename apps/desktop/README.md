@@ -25,13 +25,13 @@ discovers externally installed coding-agent Harnesses through `agents-hub-nshm`
 (`AgentsHub.discover()`), filters to runtimes whose adaptation supports the `agentic` profile,
 probes the selected candidate with `probeFor(runtime, "agentic")`, and renders honest `ready`,
 `no-runtimes`, `untrusted`, `probe-failed` and `auth-unavailable` states. It never reads or stores
-provider credentials; inline guidance appears beside the affected row with click-only exact command
-copy (accurate success/failure feedback, zero clipboard reads), offers `重新检查` after installing a
-Harness or fixing trust, triggers a single application-lifecycle return recheck only when returning
-to an already-shown guide, and guides the user to sign in to the external Harness itself on the
-`auth-unavailable` state. No `sudo` instructions, self-diagnosis commands, raw developer diagnostic
-list, default negative disclaimer, retired console drawer or pre-setup Settings surface is exposed
-during onboarding.
+provider credentials; read-only Chinese guidance appears beside the affected row naming the
+official external Harness options, offers `重新检查` after installing a Harness or fixing trust,
+triggers a single application-lifecycle return recheck only for a blocking/attention state while
+preserving the selected Harness, and guides the user to sign in to the external Harness itself on
+the `auth-unavailable` state. No `sudo` instructions, self-diagnosis commands, copyable diagnostic
+commands, raw developer diagnostic list, default negative disclaimer, retired console drawer or
+pre-setup Settings surface is exposed during onboarding.
 
 The window starts at a `720 × 560` point minimum content area, measures intrinsic content height
 and animates `setBounds` within the active display work area, preserves deliberate manual

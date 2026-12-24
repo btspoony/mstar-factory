@@ -107,24 +107,41 @@ const ATTENTION: Readonly<Record<Phase, true | undefined>> = {
   stopped: undefined,
 };
 
-const DIAGNOSTIC_COMMAND = "which claude codex pi omp";
-
 function refusalCode(error: unknown): string | null {
   return AgentsHub.parseRefusal(error)?.code ?? null;
 }
 
 /** Builds the default client; the hub opens lazily and is closed after each bounded check. */
-export function createAgentsHubClient(): AgentsHubEngineClient {
+export function createAgentsHubClient(
+  open: () => Promise<AgentsHub> = () => AgentsHub.open(),
+): AgentsHubEngineClient {
   let hub: AgentsHub | null = null;
-  let opening: Promise<AgentsHub> | null = null;
+  let opening: {
+    promise: Promise<AgentsHub>;
+    closed: boolean;
+    cleanup: Promise<void> | null;
+  } | null = null;
+
+  const closeOpened = async (
+    pending: { cleanup: Promise<void> | null },
+    current: AgentsHub,
+  ): Promise<void> => {
+    pending.cleanup ??= Promise.resolve(current.close()).catch(() => {});
+    await pending.cleanup;
+  };
 
   const opened = async (): Promise<AgentsHub> => {
     if (hub !== null) return hub;
-    if (opening === null) opening = AgentsHub.open();
+    if (opening === null) opening = { promise: open(), closed: false, cleanup: null };
     const pending = opening;
     try {
-      hub = await pending;
-      return hub;
+      const current = await pending.promise;
+      if (pending.closed) {
+        await closeOpened(pending, current);
+        throw new Error("AGENTS_HUB_CLOSED");
+      }
+      hub = current;
+      return current;
     } finally {
       if (opening === pending) opening = null;
     }
@@ -155,8 +172,19 @@ export function createAgentsHubClient(): AgentsHubEngineClient {
     async close() {
       const current = hub;
       hub = null;
-      opening = null;
-      if (current !== null) await current.close();
+      if (current !== null) {
+        await current.close();
+        return;
+      }
+      const pending = opening;
+      if (pending === null) return;
+      pending.closed = true;
+      try {
+        const openedHub = await pending.promise;
+        await closeOpened(pending, openedHub);
+      } catch {
+        // An open that failed left no hub to close.
+      }
     },
   };
 }
@@ -174,9 +202,8 @@ function guideFor(
   current: AgentsHubRuntimeView | null,
   untrusted: readonly string[],
   probeFailed: readonly string[],
-  entry: string | null,
 ): { readonly title: string; readonly steps: readonly { readonly detail: string; readonly command?: string }[] } {
-  const harness = current?.entry ?? entry ?? "外部 Harness";
+  const harness = current?.entry ?? "外部 Harness";
   switch (phase) {
     case "idle":
       return {
@@ -195,8 +222,10 @@ function guideFor(
       return {
         title: TITLE["no-runtimes"],
         steps: [
-          { detail: "请先安装任一支持 ACP 的外部 Harness，例如 Claude Code、Codex、Pi 或 OMP。" },
-          { detail: "确认 Harness 已加入终端 PATH：", command: DIAGNOSTIC_COMMAND },
+          {
+            detail:
+              "请先安装任一支持 ACP 的外部 Harness，例如 Claude Code、Codex、Pi 或 OMP（请从各自官方网站安装并完成登录）。",
+          },
           { detail: "安装完成后点击“重新检查”。" },
         ],
       };
@@ -254,7 +283,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       let current: AgentsHubRuntimeView | null = null;
       let untrusted: readonly string[] = [];
       let probeFailed: readonly string[] = [];
-      let failedEntry: string | null = null;
       const listeners = new Set<() => void>();
 
       const notify = () => {
@@ -268,7 +296,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         current = outcome.current;
         untrusted = outcome.untrusted;
         probeFailed = outcome.probeFailed;
-        failedEntry = null;
         notify();
       };
 
@@ -278,7 +305,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         latestCheck = seq;
         finished = false;
         phase = "checking";
-        failedEntry = null;
         notify();
 
         const bounded = async (): Promise<void> => {
@@ -338,7 +364,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
                   untrusted: [],
                   probeFailed: auth ? [] : [selected.entry],
                 };
-                if (seq === operation && !disposed) failedEntry = selected.entry;
               }
             }
           } catch (error) {
@@ -350,7 +375,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               untrusted: [],
               probeFailed: auth ? [] : ["外部 Harness"],
             };
-            if (seq === operation && !disposed) failedEntry = "外部 Harness";
           } finally {
             if (!disposed && seq === latestCheck) {
               try {
@@ -408,7 +432,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           status,
         };
 
-        const guideTitle = guideFor(phase, current, untrusted, probeFailed, failedEntry);
+        const guideTitle = guideFor(phase, current, untrusted, probeFailed);
         let guide: FactoryGuide | null = null;
         if (!busy && !finished) {
           guide = {
@@ -468,9 +492,9 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         },
         setFocused(focused) {
           if (disposed || !focused) return;
-          // A lifecycle return rechecks settled answers, never a running check or an entered Hub.
-          if (finished || phase === "idle" || phase === "checking") return;
-          recheck();
+          // A lifecycle return rechecks blocking answers with the same Harness, never ready or running.
+          if (finished || ATTENTION[phase] !== true) return;
+          runCheck();
         },
         reopenSnapshot() {
           const view = derive();
@@ -486,7 +510,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           current = null;
           untrusted = [];
           probeFailed = [];
-          failedEntry = null;
           candidatePreference = 0;
           const view = derive();
           notify();

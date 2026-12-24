@@ -8,7 +8,11 @@ import {
 } from "../../src/agents-hub-engine";
 import { OnboardingView } from "../../src/components/OnboardingView";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
-import { createEngineFlow } from "../../src/engine-flow";
+import {
+  createEngineFlow,
+  type FactoryEngine,
+  type FactoryJourneyViewModel,
+} from "../../src/engine-flow";
 import { closeDisposition } from "../../src/onboarding-window";
 import type { LoginState } from "../../src/login";
 import { appUpdater } from "../../src/updater";
@@ -29,7 +33,8 @@ type ProbeScenario =
   | "untrusted"
   | "probe-failed"
   | "auth-unavailable"
-  | "switch";
+  | "switch"
+  | "command";
 
 const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }[] = [
   { id: "ready", label: "已就绪" },
@@ -38,7 +43,58 @@ const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }
   { id: "probe-failed", label: "探测失败" },
   { id: "auth-unavailable", label: "认证不可用" },
   { id: "switch", label: "切换 Harness" },
+  { id: "command", label: "探针命令指引" },
 ];
+
+// Probe-only synthetic journey: exercises the copy control without any production guide command.
+const PROBE_GUIDE = "probe-guide";
+const probeGuideView: FactoryJourneyViewModel = {
+  scene: "no-runtimes",
+  stage: 0,
+  litFactory: false,
+  title: "探针命令指引",
+  busy: false,
+  needsAttention: true,
+  rows: [
+    {
+      id: "harness",
+      label: "外部 Harness",
+      purpose: "运行 Foreman 脑",
+      state: "attention",
+      status: "需处理",
+    },
+  ],
+  guide: {
+    title: "探针命令指引",
+    steps: [
+      { detail: "以下仅为探针专用指引，不随产品发布。" },
+      { detail: "探针专用命令：", command: "echo mstar-probe-command" },
+    ],
+  },
+  finished: false,
+  primaryAction: null,
+  secondaryAction: null,
+  conversationReady: false,
+  dispatchReady: false,
+};
+const probeGuideEngine: FactoryEngine = {
+  descriptor: {
+    id: PROBE_GUIDE,
+    label: "Probe Guide",
+    optionLabel: "Probe Guide / 探针指引",
+  },
+  create() {
+    return {
+      state: () => probeGuideView,
+      start() {},
+      setFocused() {},
+      reopenSnapshot: () => probeGuideView,
+      reset: () => probeGuideView,
+      subscribe: () => () => {},
+      dispose() {},
+    };
+  },
+};
 
 const adaptation = (entry: string) => ({
   entry,
@@ -134,7 +190,9 @@ function createFixture(initial: ProbeScenario = "no-runtimes") {
 }
 
 const fixture = createFixture();
-const engines = createEngineFlow({ engines: [createAgentsHubEngine({ client: fixture.client })] });
+const engines = createEngineFlow({
+  engines: [createAgentsHubEngine({ client: fixture.client }), probeGuideEngine],
+});
 const journey = signal(engines.state());
 const scenario = signal<ProbeScenario>("no-runtimes");
 const settingsOpen = signal(false);
@@ -163,7 +221,12 @@ effect(() => {
  *  and let the product's own 重新检查 action start the next bounded check. */
 function chooseScenario(next: ProbeScenario) {
   scenario.set(next);
+  if (next === "command") {
+    engines.select(PROBE_GUIDE);
+    return;
+  }
   fixture.select(next);
+  if (engines.state().engine.id !== "agents-hub") engines.select("agents-hub");
   engines.reset();
   journey.set(engines.state());
 }
