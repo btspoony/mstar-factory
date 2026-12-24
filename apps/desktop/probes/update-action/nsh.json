@@ -14,9 +14,27 @@
   },
   "capabilities": {
     "windows": {
-      "kinds": ["normal"],
-      "levels": ["normal"],
+      "kinds": [
+        "normal"
+      ],
+      "levels": [
+        "normal"
+      ],
       "max": 1
+    }
+  },
+  "dependencies": {
+    "updater-native": {
+      "path": "../../ext/updater-native"
+    },
+    "mstar-store": {
+      "path": "../../ext/mstar-store"
+    },
+    "agents-hub-nshm": {
+      "version": "0.2.1",
+      "features": [
+        "all-drivers"
+      ]
     }
   }
 }
