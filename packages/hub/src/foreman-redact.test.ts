@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { DSH_PIN } from "./pin.ts";
-import { redact, redactPathValue, redactValue } from "./redact.ts";
+import { redact, redactPathValue, redactValue } from "./foreman-redact.ts";
 
 const SHAPES: readonly { readonly name: string; readonly sentinel: string }[] = [
   { name: "sk- key", sentinel: `sk-${"A".repeat(24)}` },
@@ -16,8 +15,8 @@ const SHAPES: readonly { readonly name: string; readonly sentinel: string }[] = 
 
 const PRESERVED: readonly string[] = [
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  DSH_PIN.version,
-  "factory-console-signin",
+  "0.3.0-rc.1",
+  "factory-console-profile",
   "/a/b/c",
   "EXIT_NONZERO",
   "row authorization is disabled",

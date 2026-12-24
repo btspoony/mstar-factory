@@ -4,14 +4,8 @@
   "private": true,
   "type": "module",
   "main": "src/index.ts",
-  "bin": {
-    "hub": "bin/hub",
-    "mstar-hub": "bin/hub"
-  },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.2.0",
     "@mstar-factory/node": "workspace:*",
-    "js-yaml": "^5.5.0",
     "ws": "^8.23.1"
   },
   "scripts": {
@@ -20,13 +14,6 @@
     "test": "vitest run --passWithNoTests"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/dsh-authorization": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-credentials": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-credentials-local": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-deepseek-account": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-host-webserver": "0.3.0-rc.1",
-    "@types/js-yaml": "^4.0.9",
     "@types/node": "^24.19.4",
     "@types/ws": "^8.18.2",
     "vite-node": "3.2.4"

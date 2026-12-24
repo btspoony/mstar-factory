@@ -23,7 +23,7 @@ import {
   SEAL_REASONS,
 } from "./foreman-episode.js";
 import { projectTimeline } from "./foreman-timeline.js";
-import { redact } from "./dsh/redact.js";
+import { redact } from "./foreman-redact.js";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 
 const FACTORY = factoryId("factory-1");

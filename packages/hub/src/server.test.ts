@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
@@ -32,9 +31,11 @@ import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-fact
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
-import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
-import type { RunRequest } from "./dsh/runner.js";
-import { CREDENTIAL_SHAPES } from "./dsh/redact.js";
+import type {
+  ExternalBrainPort,
+  ExternalBrainResult,
+  ExternalBrainSession,
+} from "./external-brain-port.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
@@ -45,14 +46,11 @@ import {
   type WakeInput,
   type WakeResult,
 } from "./foreman-episode.js";
-import { createChildLease } from "./foreman-child-lease.ts";
-import { FOREMAN_STANDING } from "./dsh/working-set.ts";
+import { CREDENTIAL_SHAPES } from "./foreman-redact.js";
+import { FOREMAN_STANDING } from "./foreman-working-set.js";
+import type { TurnAdmission } from "./foreman-resident.js";
 import { startServer, type AlarmAccess, type HubDeps, type ServerHandle } from "./server.js";
 import { factoryAlarms } from "./serve.js";
-import { createResidentEpisode, type TurnAdmission } from "./foreman-resident.js";
-import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
-import { openSdkSession, type SdkOpenOutcome } from "./dsh/sdk-runner.js";
-import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
 
 const execFileAsync = promisify(execFile);
@@ -67,8 +65,6 @@ const dbs: LeaseDb[] = [];
 const openedDbs = new WeakSet<LeaseDb>();
 const healers: (() => void)[] = [];
 const started: Hub[] = [];
-/** Managed homes opened for a wire fixture; closed before their roots are removed. */
-const sdkHomes: { readonly home: ManagedHome; readonly root: string }[] = [];
 /** Barriers a test holds; released in teardown even when its assertions fail. */
 const barriers: (() => void)[] = [];
 /** Work the fixture started and must see settle before it closes dependencies. */
@@ -130,10 +126,6 @@ afterEach(async () => {
     } catch (cause) {
       failures.push(cause);
     }
-  }
-  for (const { home, root } of sdkHomes.splice(0)) {
-    home.close();
-    stateDirs.push(root);
   }
   const settled = await Promise.allSettled([
     ...stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
@@ -671,16 +663,19 @@ describe("hub server", () => {
 
   it("a landing that finishes after the episode service stopped still answers 201 and starts no episode", async () => {
     const db = await newDb();
-    const runs: RunRequest[] = [];
+    let opened = 0;
+    const port: ExternalBrainPort = {
+      discover: async () => ({ ok: true, value: [{ id: "fixture", executable: "/bin/true" }] }),
+      probe: async () => ({ ok: true, value: undefined }),
+      openSession: async () => {
+        opened += 1;
+        return { ok: false, code: "NOT_INSTALLED", message: "no session" };
+      },
+    };
     const episodes = createForemanEpisodeService({
       db,
-      runner: {
-        run: (request) => {
-          runs.push(request);
-          return Promise.resolve({ ok: true, stdout: "", stderr: "" });
-        },
-      },
-      headlessArgs: ["--profile", "headless", "--json", "-"],
+      port,
+      target: { id: "fixture", executable: "/bin/true" },
     });
     await episodes.stop();
     const { base } = await startHub(0, db, { episodes });
@@ -691,8 +686,8 @@ describe("hub server", () => {
 
     expect(created.status).toBe(201);
     expect(aCellBody(created.body).state).toBe("READY");
-    // No child, and no Archive row: the stopped service refuses before it spends the wake claim.
-    expect(runs).toEqual([]);
+    // No session, and no Archive row: the stopped service refuses before it spends the wake claim.
+    expect(opened).toBe(0);
     expect(listArchiveEntries(db, factoryId(factory.id))).toEqual([]);
   });
 
@@ -1602,454 +1597,6 @@ describe("hub websocket subscription lifecycle", () => {
   });
 });
 
-describe("hub sign-in routes", () => {
-  const ATTEMPT = "attempt-01";
-  const URL = "https://chat.deepseek.com/authorize";
-  const DSH_ID = "0f7c2c1e-1d3a-4f5b-8a6d-2c3b4a5d6e7f";
-
-  /** A managed home whose executable canonicalizes inside it, as the service verifies pre-spawn. */
-  function managedSigninHome(): SigninRuntime {
-    const path = realpathSync(mkdtempSync(join(tmpdir(), "mstar-signin-")));
-    stateDirs.push(path);
-    mkdirSync(join(path, "runtime"));
-    const executable = join(path, "runtime", "bin.js");
-    writeFileSync(executable, "");
-    const stats = statSync(path);
-    return { executable, node: process.execPath, dshHome: { path, dev: stats.dev, ino: stats.ino } };
-  }
-
-  interface SigninChild {
-    readonly child: TreeChild;
-    readonly frames: string[];
-    readonly push: (line: string) => void;
-    readonly end: (code: number | null) => void;
-  }
-
-  /** A supervised child stand-in: each protocol line reaches the real collector synchronously. */
-  function signinChild(options: TreeOptions): SigninChild {
-    const stdout = new PassThrough();
-    const stderr = new PassThrough();
-    const frames: string[] = [];
-    let reaped = false;
-    let settle: (exit: TreeExit) => void = () => undefined;
-    const exited = new Promise<TreeExit>((resolve) => {
-      settle = resolve;
-    });
-    const end = (code: number | null): void => {
-      if (reaped) return;
-      reaped = true;
-      settle({ code, signal: null });
-    };
-    const child: TreeChild = {
-      pid: 0,
-      stdout,
-      stderr,
-      stdin: {
-        write(text: string, callback?: (error?: Error | null) => void): boolean {
-          frames.push(...text.split("\n").filter((line) => line.length > 0));
-          callback?.();
-          return true;
-        },
-      } as unknown as TreeChild["stdin"],
-      exited,
-      deadline: { expired: false },
-      spawnError: undefined,
-      descendantsAtLeaderExit: "gone",
-      outputForced: false,
-      get exitedObserved() {
-        return reaped;
-      },
-      get aborted() {
-        return options.signal?.aborted === true;
-      },
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      terminate: () => end(null),
-      forceClose: () => end(null),
-    };
-    options.signal?.addEventListener("abort", () => end(null));
-    return { child, frames, push: (line) => stdout.emit("data", Buffer.from(`${line}\n`)), end };
-  }
-
-  interface SigninHub {
-    readonly hub: Hub;
-    readonly service: SigninService;
-    readonly children: SigninChild[];
-    readonly attempts: Extract<BusEvent, { type: "signin.attempt" }>[];
-  }
-
-  /** The real service over the real routes and bus, with the spawn boundary faked. */
-  async function signinHub(): Promise<SigninHub> {
-    const bus = createBus();
-    const attempts: SigninHub["attempts"] = [];
-    bus.on("signin.attempt", (event) => attempts.push(event));
-    const children: SigninChild[] = [];
-    const service = createSigninService({
-      ...managedSigninHome(),
-      assert: async () => ({ ok: true, version: "0.2.3-alpha.3", profiles: [{ id: "console", ok: true }], violations: [] }),
-      launch: (_command, _args, options) => {
-        const made = signinChild(options);
-        children.push(made);
-        return made.child;
-      },
-      emit: (attempt) => bus.emit({ type: "signin.attempt", ...attempt }),
-    });
-    return { hub: await startHub(0, undefined, { bus, signin: service }), service, children, attempts };
-  }
-
-  const snapshot = (phase: string, extra: Record<string, unknown> = {}): string =>
-    JSON.stringify({ type: "snapshot", state: { attempt: { id: DSH_ID, phase, ...extra } } });
-
-  /**
-   * The routes own the status mapping, so each test states what the service answered.
-   */
-  function aSignin(overrides: Partial<SigninService> = {}): SigninService {
-    return {
-      start: (attemptId) => ({ ok: true, attempt: { attemptId, status: "starting" } }),
-      cancel: (attemptId) => ({ ok: true, attempt: { attemptId, status: "cancelling" } }),
-      current: () => null,
-      isStopped: () => false,
-      stop: async () => undefined,
-      ...overrides,
-    };
-  }
-
-  it("answers 202 with the starting attempt and passes the caller's id through", async () => {
-    const starts: string[] = [];
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({
-        start: (attemptId) => {
-          starts.push(attemptId);
-          return { ok: true, attempt: { attemptId, status: "starting" } };
-        },
-      }),
-    });
-
-    const started = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
-
-    expect(started.status).toBe(202);
-    expect(started.body).toEqual({ attempt: { attemptId: ATTEMPT, status: "starting" } });
-    expect(starts).toEqual([ATTEMPT]);
-  });
-
-  it("refuses a malformed attempt id with 400 BAD_REQUEST and never reaches the service", async () => {
-    const starts: string[] = [];
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({
-        start: (attemptId) => {
-          starts.push(attemptId);
-          return { ok: false, code: "BAD_REQUEST" };
-        },
-      }),
-    });
-
-    for (const attemptId of ["short", "has space", 42, undefined]) {
-      const refused = await send(base, "POST", "/signin", { attemptId });
-
-      expect([attemptId, refused.status, anErrorBody(refused.body).code]).toEqual([attemptId, 400, "BAD_REQUEST"]);
-    }
-    expect(starts).toEqual([]);
-  });
-
-  it("answers 409 SIGNIN_BUSY with the attempt already active", async () => {
-    const active: SigninAttempt = { attemptId: "attempt-00", status: "awaiting_browser", authorizeUrl: URL };
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({ start: () => ({ ok: false, code: "SIGNIN_BUSY", attempt: active }) }),
-    });
-
-    const refused = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
-
-    expect(refused.status).toBe(409);
-    expect(anErrorBody(refused.body)).toEqual({ code: "SIGNIN_BUSY", details: { attempt: active } });
-  });
-
-  it("answers 503 SIGNIN_UNAVAILABLE when no managed runtime is handed over", async () => {
-    const { base } = await startHub();
-
-    const refused = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
-
-    expect(refused.status).toBe(503);
-    expect(anErrorBody(refused.body).code).toBe("SIGNIN_UNAVAILABLE");
-  });
-
-  it("answers 503 SHUTTING_DOWN while the service is stopping", async () => {
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({
-        start: () => ({ ok: false, code: "SHUTTING_DOWN" }),
-        cancel: () => ({ ok: false, code: "SHUTTING_DOWN" }),
-      }),
-    });
-
-    for (const path of ["/signin", "/signin/cancel"]) {
-      const refused = await send(base, "POST", path, { attemptId: ATTEMPT });
-      expect([path, refused.status, anErrorBody(refused.body).code]).toEqual([path, 503, "SHUTTING_DOWN"]);
-    }
-  });
-
-  it("answers 202 cancelling and refuses a stale id with 409 SIGNIN_NOT_ACTIVE", async () => {
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({
-        cancel: (attemptId) =>
-          attemptId === ATTEMPT
-            ? { ok: true, attempt: { attemptId, status: "cancelling" } }
-            : { ok: false, code: "SIGNIN_NOT_ACTIVE" },
-      }),
-    });
-
-    const cancelled = await send(base, "POST", "/signin/cancel", { attemptId: ATTEMPT });
-    expect(cancelled.status).toBe(202);
-    expect(cancelled.body).toEqual({ attempt: { attemptId: ATTEMPT, status: "cancelling" } });
-
-    const stale = await send(base, "POST", "/signin/cancel", { attemptId: "attempt-02" });
-    expect(stale.status).toBe(409);
-    expect(anErrorBody(stale.body)).toEqual({ code: "SIGNIN_NOT_ACTIVE", details: { attemptId: "attempt-02" } });
-  });
-
-  it("reports the current attempt and why sign-in is unavailable", async () => {
-    const active: SigninAttempt = { attemptId: ATTEMPT, status: "awaiting_browser", authorizeUrl: URL };
-    const withRuntime = await startHub(0, undefined, { signin: aSignin({ current: () => active }) });
-
-    const read = await send(withRuntime.base, "GET", "/signin");
-    expect(read.status).toBe(200);
-    expect(read.body).toEqual({ available: true, attempt: active });
-
-    const without = await startHub();
-    const unavailable = await send(without.base, "GET", "/signin");
-    expect(unavailable.status).toBe(200);
-    expect(unavailable.body).toEqual({ available: false, reason: "RUNTIME_UNAVAILABLE", attempt: null });
-
-    expect((await send(without.base, "GET", "/signin", undefined, { token: null })).status).toBe(401);
-  });
-
-  it("reports SHUTTING_DOWN on the read path while the service is stopped but the hub serves", async () => {
-    const last: SigninAttempt = { attemptId: ATTEMPT, status: "cancelled" };
-    // While the listener is closing every request answers 503; this is the
-    // state a refused close leaves behind, where the Hub serves again.
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({ current: () => last, isStopped: () => true }),
-    });
-    const read = await send(base, "GET", "/signin");
-    expect(read.status).toBe(200);
-    expect(read.body).toEqual({ available: false, reason: "SHUTTING_DOWN", attempt: last });
-  });
-
-  it("keeps the read surface and the commands consistent after a failed reclaim", async () => {
-    const last: SigninAttempt = { attemptId: ATTEMPT, status: "cancelled" };
-    let stops = 0;
-    let stopped = false;
-    const { base, server } = await startHub(0, undefined, {
-      signin: aSignin({
-        current: () => last,
-        isStopped: () => stopped,
-        start: () => ({ ok: false, code: stopped ? "SHUTTING_DOWN" : "SIGNIN_BUSY" }),
-        stop: async () => {
-          stops += 1;
-          // Production marks the service stopped before the join; only the first close cannot join,
-          // so the teardown's forced close still releases the fixture.
-          stopped = true;
-          if (stops === 1) {
-            throw new Error(`SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a alive tree after reclaim`);
-          }
-        },
-      }),
-    });
-
-    await expect(server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED/);
-    // The hub keeps serving after the refused close: both surfaces must agree that it stopped.
-    const read = await send(base, "GET", "/signin");
-    expect(read.body).toEqual({ available: false, reason: "SHUTTING_DOWN", attempt: last });
-    const start = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
-    expect([start.status, anErrorBody(start.body).code]).toEqual([503, "SHUTTING_DOWN"]);
-  });
-
-  it("gates both commands on the origin and the bearer before the body or the service", async () => {
-    const calls: string[] = [];
-    const { base } = await startHub(0, undefined, {
-      signin: aSignin({
-        start: (attemptId) => {
-          calls.push(`start:${attemptId}`);
-          return { ok: true, attempt: { attemptId, status: "starting" } };
-        },
-        cancel: (attemptId) => {
-          calls.push(`cancel:${attemptId}`);
-          return { ok: true, attempt: { attemptId, status: "cancelling" } };
-        },
-      }),
-    });
-
-    for (const path of ["/signin", "/signin/cancel"]) {
-      // An array body is refused as not-an-object once read; the auth refusal proves it was not.
-      const unauthorized = await send(base, "POST", path, [ATTEMPT], { token: null });
-      expect([path, unauthorized.status, anErrorBody(unauthorized.body).code]).toEqual([path, 401, "UNAUTHORIZED"]);
-
-      const foreign = await send(base, "POST", path, [ATTEMPT], { origin: "http://evil.example" });
-      expect([path, foreign.status, anErrorBody(foreign.body).code]).toEqual([path, 403, "ORIGIN_REFUSED"]);
-    }
-    expect(calls).toEqual([]);
-  });
-
-  it("stops sign-in after in-flight requests settle and before the summary client closes", async () => {
-    const order: string[] = [];
-    let release!: () => void;
-    let admitted!: () => void;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const entered = new Promise<void>((resolve) => {
-      admitted = resolve;
-    });
-    const { base, server } = await startHub(0, undefined, {
-      signin: aSignin({
-        stop: async (force?: boolean) => {
-          order.push(`stop:${force === true}`);
-        },
-      }),
-      beforeLand: async () => {
-        admitted();
-        order.push("landing");
-        await held;
-      },
-    });
-    const repo = await newRepo();
-    const factory = await createFactory(base);
-    const socket = await openSocket(server, "/ws/hub/summary");
-    const closed = closeCode(socket).then((code) => {
-      order.push(`ws:${code}`);
-      return code;
-    });
-
-    const landing = send(base, "POST", `/factories/${factory.id}/cells`, { repo, charterText: "# charter\n" });
-    await entered;
-    const closing = server.close();
-    // The admission gate and the in-flight set are both live; the sign-in service is not touched.
-    expect(order).toEqual(["landing"]);
-
-    release();
-    expect((await landing).status).toBe(201);
-    await closing;
-    expect(await closed).toBe(1001);
-    expect(order).toEqual(["landing", "stop:false", "ws:1001"]);
-  });
-
-  it("forces sign-in stop when the close is forced", async () => {
-    const stops: (boolean | undefined)[] = [];
-    const { server } = await startHub(0, undefined, {
-      signin: aSignin({
-        stop: async (force?: boolean) => {
-          stops.push(force);
-        },
-      }),
-    });
-
-    await server.close(true);
-
-    expect(stops).toEqual([true]);
-  });
-
-  it("fails the close when sign-in cannot prove a verified reclaim", async () => {
-    let stops = 0;
-    const { server } = await startHub(0, undefined, {
-      signin: aSignin({
-        stop: async () => {
-          stops += 1;
-          // Only the first close sees the unreclaimed tree; the teardown's forced close joins.
-          if (stops === 1) {
-            throw new Error("SIGNIN_TREE_UNRECLAIMED: attempt attempt-01 left a live tree after reclaim");
-          }
-        },
-      }),
-    });
-
-    await expect(server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED/);
-    expect(stops).toBe(1);
-  });
-
-  it("keeps a token-shaped protocol value off every sign-in body, bus frame and summary frame", async () => {
-    const grant = "grant-fixture-4d7a91c2";
-    const apiKey = "sk-fixture-8e2b6f30";
-    const { hub, children, attempts } = await signinHub();
-    // The summary socket sees the transport frame: the bus payload plus its `seq` envelope.
-    const summary = await openSocket(hub.server, "/ws/hub/summary");
-    const frames: string[] = [];
-    summary.on("message", (data) => frames.push(String(data)));
-
-    const started = await send(hub.base, "POST", "/signin", { attemptId: ATTEMPT });
-    expect(started.status).toBe(202);
-    await vi.waitFor(() => expect(children).toHaveLength(1));
-    const child = children[0]!;
-    // The child's protocol and envelope carry token-shaped fields the Hub must drop.
-    child.push(
-      JSON.stringify({
-        type: "snapshot",
-        state: { attempt: { id: DSH_ID, phase: "waiting-browser", authorizeUrl: URL, accessToken: grant, apiKey } },
-        secrets: { grant, apiKey },
-      }),
-    );
-    await vi.waitFor(() => expect(attempts).toHaveLength(2));
-
-    const read = await send(hub.base, "GET", "/signin");
-    const cancelled = await send(hub.base, "POST", "/signin/cancel", { attemptId: ATTEMPT });
-    child.push(snapshot("cancelled"));
-    child.end(2);
-    await vi.waitFor(() => expect(attempts.at(-1)?.status).toBe("cancelled"));
-    await vi.waitFor(() => expect(frames.at(-1)).toContain('"status":"cancelled"'));
-
-    const surfaces = JSON.stringify([started.body, read.body, cancelled.body, attempts, frames]);
-    for (const needle of [grant, apiKey, DSH_ID, ".credentials"]) expect(surfaces).not.toContain(needle);
-    // The card's only URL surface is the authorize URL dsh published; the dsh attempt id travels
-    // on the child's own stdin, written by the cancel, and nowhere else.
-    expect(JSON.stringify(read.body)).toContain(URL);
-    expect(frames.some((frame) => frame.includes(URL))).toBe(true);
-    expect(child.frames).toEqual(["start", `cancel ${DSH_ID}`]);
-    summary.close();
-  });
-
-  it("joins the sign-in tree on both close modes", async () => {
-    const waiting = snapshot("waiting-browser", { authorizeUrl: URL });
-
-    const graceful = await signinHub();
-    await send(graceful.hub.base, "POST", "/signin", { attemptId: ATTEMPT });
-    await vi.waitFor(() => expect(graceful.children).toHaveLength(1));
-    graceful.children[0]!.push(waiting);
-    await vi.waitFor(() => expect(graceful.attempts.at(-1)?.status).toBe("awaiting_browser"));
-    const closing = graceful.hub.server.close();
-    await vi.waitFor(() => expect(graceful.children[0]!.frames).toContain(`cancel ${DSH_ID}`));
-    graceful.children[0]!.push(snapshot("cancelled"));
-    graceful.children[0]!.end(2);
-    await closing;
-    expect(graceful.children[0]!.child.exitedObserved).toBe(true);
-    expect(graceful.attempts.at(-1)).toEqual({ type: "signin.attempt", attemptId: ATTEMPT, status: "cancelled" });
-    expect(graceful.service.start("attempt-02")).toEqual({ ok: false, code: "SHUTTING_DOWN" });
-
-    const forced = await signinHub();
-    await send(forced.hub.base, "POST", "/signin", { attemptId: ATTEMPT });
-    await vi.waitFor(() => expect(forced.children).toHaveLength(1));
-    forced.children[0]!.push(waiting);
-    await vi.waitFor(() => expect(forced.attempts.at(-1)?.status).toBe("awaiting_browser"));
-    await forced.hub.server.close(true);
-    expect(forced.children[0]!.child.exitedObserved).toBe(true);
-    expect(forced.attempts.at(-1)).toEqual({ type: "signin.attempt", attemptId: ATTEMPT, status: "cancelled" });
-    expect(forced.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
-  });
-
-  it("fails the close when sign-in cannot verify its tree", async () => {
-    let calls = 0;
-    const hub = await startHub(0, undefined, {
-      signin: aSignin({
-        stop: async () => {
-          calls += 1;
-          // The first join cannot prove the tree is gone; the retry after a forced escalation can.
-          if (calls === 1) {
-            throw new Error(`SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a alive tree after reclaim`);
-          }
-        },
-      }),
-    });
-    // The close is not "joined" while the tree may still run: the failure reaches the caller.
-    await expect(hub.server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED: attempt attempt-01 left a alive tree/);
-    expect(calls).toBe(1);
-  });
-});
-
 describe("hub foreman timeline route", () => {
   const AT = "2026-12-05T09:00:00.000Z";
 
@@ -2385,67 +1932,22 @@ describe("hub foreman conversation route", () => {
     };
   }
 
-  /** A real episode service and resident over a fake SDK: the boundary the conversation rides. */
+  /** A real episode service over an in-memory port: the boundary the conversation rides. */
   function realService(
     db: LeaseDb,
-    open: (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>,
+    open: () => ExternalBrainResult<ExternalBrainSession> | Promise<ExternalBrainResult<ExternalBrainSession>>,
   ): ForemanEpisodeService {
-    const lease = createChildLease();
+    const port: ExternalBrainPort = {
+      discover: async () => ({ ok: true, value: [{ id: "fixture-brain", executable: "/opt/fixture-brain" }] }),
+      probe: async () => ({ ok: true, value: undefined }),
+      openSession: async () => open(),
+    };
     return createForemanEpisodeService({
       db,
-      runner: { run: () => Promise.resolve({ ok: true, stdout: "", stderr: "" }) },
-      headlessArgs: ["--profile", "headless", "--json", "-"],
+      port,
+      target: { id: "fixture-brain", executable: "/opt/fixture-brain" },
       now: () => Date.parse(AT),
-      lease,
-      resident: (factory) =>
-        createResidentEpisode({
-          db,
-          factoryId: factory,
-          lease,
-          now: () => Date.parse(AT),
-          assert: () => true,
-          open,
-        }),
     });
-  }
-
-  /** A fake `dsh --profile sdk`: one JSON-RPC frame per line on stdio, in the recorded shapes. */
-  const FAKE_SDK = (body: string): string => `
-import { createInterface } from "node:readline";
-const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
-const reply = (id, result = {}) => send({ jsonrpc: "2.0", id, result });
-const event = (type, data) => send({ jsonrpc: "2.0", method: "session.event", params: { sessionId: "resident", event: { type, data } } });
-const handlers = new Map();
-const on = (method, handler) => handlers.set(method, handler);
-const rl = createInterface({ input: process.stdin });
-rl.on("line", (line) => {
-  const frame = JSON.parse(line);
-  const handler = handlers.get(frame.method);
-  if (handler === undefined) reply(frame.id);
-  else handler(frame);
-});
-on("initialize", (frame) => reply(frame.id, { serverInfo: { name: "fake", version: "0" } }));
-${body}
-`;
-
-  /** A managed home with one fake executable: the real driver launches it and speaks the wire to it. */
-  async function wireSdk(
-    body: string,
-  ): Promise<(signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>> {
-    const root = mkdtempSync(join(tmpdir(), "mstar-hub-sdk-"));
-    mkdirSync(join(root, "state"));
-    const resolved = resolveManagedHome(join(root, "home"), join(root, "state"));
-    if (!resolved.ok) throw new Error(resolved.message);
-    const home = await openManagedHome(resolved);
-    sdkHomes.push({ home, root });
-    const executable = join(home.identity.path, "bin", "wire.mjs");
-    mkdirSync(dirname(executable), { recursive: true });
-    writeFileSync(executable, FAKE_SDK(body));
-    return (signal, onLaunched) =>
-      openSdkSession(
-        { home, executable, node: process.execPath, patch: join(home.identity.path, "sdk.yml") },
-        { initializeTimeoutMs: 5_000, promptTimeoutMs: 5_000, processLifetimeMs: 60_000, signal, onLaunched },
-      );
   }
 
   const admitted = (humanSequence: number): TurnAdmission => ({
@@ -2600,11 +2102,9 @@ ${body}
     expect(JSON.stringify(sent.body)).not.toContain("hello there");
   });
 
-  it("keeps 422 for the unmeasurable, sdk-unavailable and latched refusals", async () => {
+  it("keeps 422 for the unmeasurable, unavailable and latched refusals", async () => {
     // A latched lease is terminal until restart, so it is refused rather than retried.
-    // `sdk-unavailable` is retained for older Hubs and has no current producer: the fixture fabricates
-    // it to prove the wire still decodes that reason, not that this Hub can emit it.
-    for (const reason of ["unmeasurable", "sdk-unavailable", "latched"] as const) {
+    for (const reason of ["unmeasurable", "unavailable", "latched"] as const) {
       const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
       const { base } = await startHub(0, undefined, { episodes: service });
       await createFactory(base);
@@ -2653,7 +2153,7 @@ ${body}
   it("the first read after a restart includes the accounting's failed turn", async () => {
     const db = await newDb();
     const episodes = realService(db, () =>
-      Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } }),
+      Promise.resolve({ ok: false, code: "PROVIDER_FAILED", message: "no session" }),
     );
     const { base } = await startHub(0, db, { episodes });
     const factory = await createFactory(base);
@@ -2774,22 +2274,22 @@ ${body}
     expect(lines.join("\n")).not.toContain(sentinel);
   });
 
-  it("answers 202 before the first SDK open settles", async () => {
+  it("answers 202 before the first session open settles", async () => {
     const db = await newDb();
-    const opened = pending<SdkOpenOutcome>();
+    const opened = pending<ExternalBrainResult<ExternalBrainSession>>();
     const episodes = realService(db, () => opened.promise);
     const { base } = await startHub(0, db, { episodes });
     const factory = await createFactory(base);
 
-    // The open is never released before the answer: the admission is decided, not the SDK.
+    // The open is never released before the answer: the admission is decided, not the session.
     const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
 
     expect(sent.status).toBe(202);
     expect(record(sent.body)).toEqual({ status: "admitted", turnId: TURN_ID, humanSequence: 1 });
-    expect(episodes.conversationState!(factory.id)).toEqual({ inFlight: true, humanSequence: 1 });
+    expect(await episodes.conversationState!(factory.id)).toEqual({ inFlight: true, humanSequence: 1 });
     expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual(["human"]);
 
-    opened.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+    opened.resolve({ ok: false, code: "PROVIDER_FAILED", message: "open failed" });
     // The post-claim failure settles behind the answer: one controlled outcome and its seal.
     await vi.waitFor(() =>
       expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual([
@@ -2798,11 +2298,11 @@ ${body}
         "outcome",
       ]),
     );
-    expect(episodes.conversationState!(factory.id).inFlight).toBe(false);
+    expect((await episodes.conversationState!(factory.id)).inFlight).toBe(false);
     await episodes.stop();
   });
 
-  it("a secret-bearing SDK event and provider error body reach neither the answers nor the console", async () => {
+  it("a secret-bearing assistant frame and provider error body reach neither the answers nor the console", async () => {
     const secret = `sk-${"c".repeat(32)}`;
     expect(CREDENTIAL_SHAPES.some((shape) => shape.test(secret))).toBe(true);
     const lines: string[] = [];
@@ -2813,22 +2313,24 @@ ${body}
     );
 
     const db = await newDb();
-    // Turn one's assistant/message event body, then turn two's provider answer as a JSON-RPC error;
-    // the driver parses and folds both, so only its own boundary stands between them and the answers.
-    const open = await wireSdk(`
-let prompts = 0;
-on("session/prompt", (frame) => {
-  prompts += 1;
-  if (prompts === 1) {
-    reply(frame.id, { messageId: "m1" });
-    event("assistant/message", { message: { content: [{ type: "text", text: "answer ${secret}" }], source: { replayState: { response: { stopReason: "stop" } } } } });
-    event("turn/end", { reason: { kind: "completed" } });
-  } else {
-    send({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: "provider ${secret}" } });
-  }
-});
-`);
-    const episodes = realService(db, open);
+    let prompts = 0;
+    const episodes = realService(db, async () => ({
+      ok: true,
+      value: {
+        async turn(_prompt, onFrame) {
+          prompts += 1;
+          if (prompts === 1) {
+            onFrame({ kind: "text", text: `answer ${secret}` });
+            return { ok: true, value: undefined };
+          }
+          return { ok: false, code: "PROVIDER_FAILED", message: `provider ${secret}` };
+        },
+        cancel() {},
+        async close() {
+          return { pgid: 60, treeState: "gone" };
+        },
+      },
+    }));
     const { base } = await startHub(0, db, { episodes });
     const factory = await createFactory(base);
 

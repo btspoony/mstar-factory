@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { BASELINE_END, STANDING_END } from "./layout.ts";
 import {
+  BASELINE_END,
   EPISODE_WORKING_SET_LIMIT_BYTES,
   FOREMAN_STANDING,
+  STANDING_END,
   WORKING_SET_LIMIT_BYTES,
   composeEpisodeBaseline,
+  composeFirstInput,
+  markerCollisions,
   measureEpisodeWorkingSet,
   measureWorkingSet,
+  neutralizeMarkers,
   type WorkingSetInput,
-} from "./working-set.ts";
+} from "./foreman-working-set.ts";
 
 const eventLine = "event: cell.ready cell cell-1";
 
@@ -34,6 +38,37 @@ function firstInputOf(inputValue: WorkingSetInput): string {
   }
   return measure.firstInput;
 }
+
+describe("composeFirstInput", () => {
+  it("puts the frozen baseline ahead of the turn", () => {
+    expect(composeFirstInput({ baseline: "b", turn: "t" })).toBe(`b${BASELINE_END}t`);
+  });
+});
+
+describe("markerCollisions", () => {
+  it("returns empty for marker-free text", () => {
+    expect(markerCollisions("ordinary text without protocol delimiters")).toEqual([]);
+  });
+
+  it("names each marker core without newline wrapping", () => {
+    expect(markerCollisions("a[standing end]b")).toEqual(["STANDING_END"]);
+    expect(markerCollisions("a[baseline end]b")).toEqual(["BASELINE_END"]);
+    expect(markerCollisions("[standing end][baseline end]")).toEqual(["STANDING_END", "BASELINE_END"]);
+  });
+});
+
+describe("neutralizeMarkers", () => {
+  it("neutralizes both marker cores so a second pass reports no collision", () => {
+    const text = "before [standing end] middle [baseline end] after";
+    const neutralized = neutralizeMarkers(text);
+    expect(markerCollisions(neutralized)).toEqual([]);
+  });
+
+  it("leaves text without a marker core byte-identical", () => {
+    const text = "plain text\nwith newlines and [brackets]";
+    expect(neutralizeMarkers(text)).toBe(text);
+  });
+});
 
 describe("measureWorkingSet", () => {
   it("puts the standing text before the standing marker and the turn after the baseline marker", () => {
@@ -134,6 +169,15 @@ describe("measureWorkingSet", () => {
       bytes,
       limit: WORKING_SET_LIMIT_BYTES,
     });
+  });
+
+  it("measures multi-byte UTF-8 characters by their encoded byte length", () => {
+    const standing = "你".repeat(20_000);
+    const measure = measureWorkingSet(input({ standing }));
+    expect(measure.ok).toBe(true);
+    if (!measure.ok) return;
+    expect(measure.bytes).toBe(escapedBytes(measure.firstInput));
+    expect(measure.bytes).toBeGreaterThan(measure.firstInput.length);
   });
 
   it("refuses unmeasurable on an empty standing text", () => {
