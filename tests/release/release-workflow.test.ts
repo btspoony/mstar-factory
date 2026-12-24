@@ -88,10 +88,7 @@ function writeApp(root: string, version: string, lock: string = version): void {
   writeFileSync(join(dir, "nsh.json"), JSON.stringify({ version }));
   const hub = join(root, "packages/hub/src");
   mkdirSync(hub, { recursive: true });
-  writeFileSync(
-    join(hub, "release-lock.json"),
-    JSON.stringify({ appVersion: lock, node: "24.23.0", dsh: "0.2.3-alpha.3" }),
-  );
+  writeFileSync(join(hub, "release-lock.json"), JSON.stringify({ appVersion: lock }));
 }
 
 function envFile(root: string): string {

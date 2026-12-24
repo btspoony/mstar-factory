@@ -3,6 +3,15 @@
   "id": "dev.42ch.mstar-factory.updateaction",
   "version": "0.0.0",
   "build": 1,
+  "resolve": {
+    "alias": {
+      "@mstar-factory/node": "../../src/nsh-node-domain.ts",
+      "node:path": "../../src/nsh-shims/node-path.ts",
+      "node:crypto": "../../src/nsh-shims/node-crypto.ts",
+      "node:fs": "../../src/nsh-shims/node-fs.ts",
+      "node:fs/promises": "../../src/nsh-shims/node-fs-promises.ts"
+    }
+  },
   "capabilities": {
     "windows": {
       "kinds": ["normal"],

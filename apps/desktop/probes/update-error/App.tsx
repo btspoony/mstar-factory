@@ -9,7 +9,7 @@ import type { UpdaterState } from "../../src/updater";
 // beside it, with the 重试撤回 recovery action.
 const state = signal<UpdaterState>({
   status: "error",
-  lock: { appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" },
+  lock: { appVersion: "0.1.0" },
   updateVersion: "0.2.0",
   received: 100,
   total: 100,

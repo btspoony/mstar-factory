@@ -46,9 +46,7 @@ The update key pair is created with `nsh keygen` (NSH 0.9.0). Commit only the `.
 
 1. Raise `version` in `apps/desktop/nsh.json` and `appVersion` in
    `packages/hub/src/release-lock.json`; the tag, the manifest and the embedded lock must name the
-   same version or the workflow stops before building. Raise the lock's `node` and `dsh` there too
-   when the runtimes move, and its `nodeRange` when dsh's Node window moves — the signed app
-   displays the lock it carries.
+   same version or the workflow stops before building. The signed app displays the lock it carries.
 2. Commit, then push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. The workflow checks the tag is semver and higher than the previous release; a tag at or below
    the previous version fails closed.

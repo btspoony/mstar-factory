@@ -56,6 +56,8 @@ jobs:
           nsh test src/appearance.test.ts
           nsh test src/components/PetDock.test.tsx
           nsh test src/foreman-presentation.test.ts
+          nsh test src/single-process-hub.test.ts
+          nsh test src/store-nsh.test.ts
           nsh test probes/factory-soft/App.test.tsx
       # The desktop package is skipped here: its headless files (including App.test.tsx) ran above.
       # The macOS AppKit host test (`nsh test App.test.tsx --target macos`), `updater-native` Rust
@@ -94,19 +96,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # The parallel shard uses isolated ports/state directories; the suite shard keeps startup
-    # serial and discovers new files too.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: suite
-            args: --exclude 'tests/e2e/{cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts'
-            file-parallelism: false
-          - shard: parallel-suite
-            args: tests/e2e/{cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts
-            file-parallelism: true
-    name: e2e (${{ matrix.shard }})
+    name: e2e (suite)
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -120,4 +110,4 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm e2e ${{ matrix.args }} --fileParallelism=${{ matrix.file-parallelism }} --maxWorkers=4
+      - run: pnpm e2e
