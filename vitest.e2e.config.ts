@@ -8,14 +8,10 @@ export default defineConfig({
   test: {
     name: "e2e",
     include: ["tests/e2e/**/*.e2e.ts"],
-    // A vite-node cold start is 1-3 s; the recovery file starts two Hubs and lands six cells.
+    // Packaging the desktop app on a cold build takes minutes.
     testTimeout: 30_000,
     hookTimeout: 30_000,
-    // Above fixtures/process.ts `STOP_GRACE_MS` (8 s) once per stopped Hub: hubs are reaped
-    // sequentially, so two draining ones must still fit.
     teardownTimeout: 20_000,
-    // Files share no port and no state dir, but the Node runtime install lease is one fixed
-    // loopback port for the whole user: two files installing at once would refuse each other.
     fileParallelism: false,
   },
 });
