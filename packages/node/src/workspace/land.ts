@@ -39,7 +39,7 @@ export interface LandInput {
   readonly cacheDir?: string;
 }
 
-export interface CellHandle {
+interface CellHandle {
   readonly cell: Cell;
   readonly mount: MountRow;
   readonly leases: readonly LeaseRecord[];

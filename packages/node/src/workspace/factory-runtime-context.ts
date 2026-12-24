@@ -9,7 +9,7 @@ export interface FactoryRuntimeContext {
 }
 
 /** The only names that carry the context across the Hub/dsh boundary. */
-export const FACTORY_ID_ENV = "MSTAR_FACTORY_ID";
+const FACTORY_ID_ENV = "MSTAR_FACTORY_ID";
 const FACTORY_DIR_ENV = "MSTAR_FACTORY_DIR";
 
 /** Public refusals carry fixed copy only: no path, canonical path, OS text, or other diagnostics. */
