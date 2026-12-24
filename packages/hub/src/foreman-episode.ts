@@ -14,11 +14,10 @@ import {
   type Result,
   type WakeClaim,
 } from "@mstar-factory/node";
-import { neutralizeMarkers } from "./dsh/framing.ts";
 import { materializeOverlay, overlayArgs, type LaunchComposition } from "./dsh/launch-overlay.ts";
-import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome, RunnerCode } from "./dsh/runner.ts";
-import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
+import { redact } from "./foreman-redact.ts";
+import { FOREMAN_STANDING, measureWorkingSet, neutralizeMarkers } from "./foreman-working-set.ts";
 import {
   carrierUnavailable,
   CARRIER_UNAVAILABLE_OUTCOME,

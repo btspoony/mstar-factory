@@ -18,10 +18,7 @@ import {
   type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
-import { neutralizeMarkers } from "./dsh/framing.ts";
-import { composeFirstInput } from "./dsh/layout.ts";
 import { treeState, type TreeState } from "./dsh/process.ts";
-import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
 import {
   carrierUnavailable,
@@ -30,13 +27,16 @@ import {
   type CarrierUnavailableOutcome,
   type FactoryCarrier,
 } from "./factory-carrier.ts";
+import { redact } from "./foreman-redact.ts";
 import {
+  composeFirstInput,
   EPISODE_GROWTH_BOUND_BYTES,
   EPISODE_RESERVED_MARGIN_BYTES,
   FOREMAN_STANDING,
   measureEpisodeWorkingSet,
+  neutralizeMarkers,
   type EpisodeWorkingSetMeasure,
-} from "./dsh/working-set.ts";
+} from "./foreman-working-set.ts";
 import type { ChildLease, ChildLeaseHold } from "./foreman-child-lease.ts";
 import {
   OUTCOME_ROTATED,

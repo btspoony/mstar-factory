@@ -13,7 +13,19 @@ export {
   type SigninStatus,
 } from "./signin.js";
 
-export { redact } from "./dsh/redact.js";
+export { redact } from "./foreman-redact.js";
+export {
+  EXTERNAL_BRAIN_REFUSAL_CODES,
+  type ExternalBrainFrame,
+  type ExternalBrainOpenRequest,
+  type ExternalBrainPort,
+  type ExternalBrainReclaimProof,
+  type ExternalBrainRefusalCode,
+  type ExternalBrainResult,
+  type ExternalBrainSession,
+  type ExternalBrainTarget,
+  type ExternalBrainUsage,
+} from "./external-brain-port.js";
 export {
   projectTimeline,
   type TimelineProjection,

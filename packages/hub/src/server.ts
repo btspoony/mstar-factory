@@ -22,7 +22,7 @@ import type { FailedLanding, LandInput, LandResult } from "@mstar-factory/node/s
 import { handleAlarmRoute } from "./alarms-routes.ts";
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
-import { redact } from "./dsh/redact.ts";
+import { redact } from "./foreman-redact.ts";
 import type { ForemanEpisodeService } from "./foreman-episode.ts";
 import {
   projectConversation,
