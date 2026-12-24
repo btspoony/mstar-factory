@@ -40,10 +40,13 @@ can agree in source and still drift in an installed fleet when state paths, bund
 publication order are left implicit. Earlier revisions of this note coordinated a separately
 installed Node Hub and its dsh/Node runtime lock. Retiring that Hub and its Node/DSH lock authority is
 the post-cutover target under the pending `agents-hub` cutover: until that cutover migrates them, the
-shipped `updater-native` (`apps/desktop/ext/updater-native/src/coordinator.rs`),
-`apps/desktop/src/updater.ts` and `.github/workflows/release.yml` still read and enforce
-`packages/hub/src/release-lock.json` and Hub-state checks (`hub.port`/`hub.pid`). The identity,
-single-flight, draft-publication, and recovery-ownership lessons below stand on their own.
+shipped `updater-native` (`apps/desktop/ext/updater-native/src/coordinator.rs`) embeds
+`packages/hub/src/release-lock.json`, resolves the managed Hub state directory and enforces
+Hub-state checks (`hub.port`/`hub.pid`), while `.github/workflows/release.yml` checks that lock's
+`appVersion` against the release tag. `apps/desktop/src/updater.ts` only surfaces the release lock
+and forwards native `prepareUpdate` refusals; it holds no filesystem grant and resolves no Hub
+state. The identity, single-flight, draft-publication, and recovery-ownership lessons below stand on
+their own.
 
 ## Guidance
 
@@ -56,16 +59,17 @@ single-flight, draft-publication, and recovery-ownership lessons below stand on 
    the release version source with no second hand-maintained runtime lock. Either way, a package-only
    check cannot protect a tag workflow that publishes independently.
 2. **Fail closed on the active state owner.** A missing control directory is not proof that no
-   process is writing state. Today — until the cutover migrates the updater — `updater-native` and
-   `apps/desktop/src/updater.ts` still resolve the managed Hub state directory and enforce Hub-state
-   checks via `hub.port`/`hub.pid`: treat only a readable directory without control files as the
-   explicit no-Hub case, and refuse preparation with an explicit unverified-state refusal when that
-   association cannot be verified. Post-cutover target (once the single-process NSH runtime has no
-   separate Hub daemon to associate with via `hub.port`/`hub.pid`): resolve the exact selected
-   application state directory and verify the running bundle identity and in-process Factory
-   write/activity state before preparing an update. In both regimes, when inspection of the active
-   state owner fails, refuse preparation with an explicit unverified-state refusal rather than
-   assuming the update is safe to stage.
+   process is writing state. Today — until the cutover migrates the updater — `updater-native`
+   (`apps/desktop/ext/updater-native/src/coordinator.rs`) resolves the managed Hub state directory and
+   enforces Hub-state checks via `hub.port`/`hub.pid`, while `apps/desktop/src/updater.ts` holds no
+   filesystem grant and only forwards the native `prepareUpdate` refusal: treat only a readable
+   directory without control files as the explicit no-Hub case, and refuse preparation with an
+   explicit unverified-state refusal when that association cannot be verified. Post-cutover target
+   (once the single-process NSH runtime has no separate Hub daemon to associate with via
+   `hub.port`/`hub.pid`): resolve the exact selected application state directory and verify the
+   running bundle identity and in-process Factory write/activity state before preparing an update.
+   In both regimes, when inspection of the active state owner fails, refuse preparation with an
+   explicit unverified-state refusal rather than assuming the update is safe to stage.
 3. **Classify bundle identity before recovery.** A pending marker owns one app path and records the
    previous and target version/build. Only the target may settle. Only the exact recorded previous
    bundle may withdraw an interrupted install. A third bundle at the same path and a foreign path
