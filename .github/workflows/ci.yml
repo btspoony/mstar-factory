@@ -34,7 +34,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the workspace
         run: pnpm typecheck
-      - name: Design contract (runtime theme, hull tokens, DESIGN, UX contract)
+      - name: Design contract (theme, hull tokens, DESIGN, UX contract)
         run: pnpm design:check
       - name: Desktop readiness and app-data tests
         run: |
@@ -65,12 +65,8 @@ jobs:
       # The desktop package is skipped here: its headless files (including App.test.tsx) ran above.
       # The macOS AppKit host test (`nsh test App.test.tsx --target macos`), `updater-native` Rust
       # tests, and macOS `.app` packaging live in `.github/workflows/macos.yml`.
-      # Override the package default, which serializes files for the fixed Node install lease.
-      # The lease files and load-sensitive DSH suites run separately below.
-      - name: Hub tests without the Node install lease
-        run: pnpm --filter @mstar-factory/hub exec vitest run --passWithNoTests --exclude '**/{node-runtime,runtime-cli,serve}.test.ts' --exclude 'src/dsh/{guard,installer,process,runner}.test.ts' --fileParallelism --maxWorkers 4
-      - name: Hub tests holding the Node install lease
-        run: pnpm --filter @mstar-factory/hub exec vitest run src/node-runtime.test.ts src/runtime-cli.test.ts src/serve.test.ts src/dsh/guard.test.ts src/dsh/installer.test.ts src/dsh/process.test.ts src/dsh/runner.test.ts --maxWorkers 1
+      - name: Hub tests
+        run: pnpm --filter @mstar-factory/hub test
       - name: Node workspace tests
         run: pnpm --filter @mstar-factory/node test
       - run: pnpm lint
@@ -103,20 +99,17 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # Runtime owns the one Node install lease; the parallel shard excludes it and uses isolated
-    # ports/state directories. The suite shard keeps startup serial and discovers new files too.
+    # The parallel shard uses isolated ports/state directories; the suite shard keeps startup
+    # serial and discovers new files too.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: runtime
-            args: tests/e2e/owned-runtime.e2e.ts
-            file-parallelism: false
           - shard: suite
-            args: --exclude tests/e2e/owned-runtime.e2e.ts --exclude 'tests/e2e/{carrier-pinned,carrier-plugin,cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts'
+            args: --exclude 'tests/e2e/{cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts'
             file-parallelism: false
           - shard: parallel-suite
-            args: tests/e2e/{carrier-pinned,carrier-plugin,cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts
+            args: tests/e2e/{cli-auth,fixtures,git-env,http,land-lease,recovery,shutdown}.e2e.ts
             file-parallelism: true
     name: e2e (${{ matrix.shard }})
     timeout-minutes: 15
@@ -127,20 +120,9 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
-      # The owned-runtime e2e builds its local archive from this exact build, so it must be the pin
-      # and not merely a compatible 24.x.
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.23.0
+          node-version: 24.22.3
           cache: pnpm
-      - name: Export the exact Node distribution for the owned-runtime fixture
-        run: echo "MSTAR_E2E_NODE_DIST=$(dirname "$(dirname "$(command -v node)")")" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
-      - name: Install the pinned dsh runtime
-        if: matrix.shard != 'runtime'
-        run: |
-          # The pin has one source: packages/hub/src/dsh/pin.ts.
-          DSH_VERSION=$(node --input-type=module -e "const { DSH_PIN } = await import('./packages/hub/src/dsh/pin.ts'); console.log(DSH_PIN.version)")
-          npm install --global "@deepseek-ai/dsh@$DSH_VERSION"
-          echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
       - run: pnpm e2e ${{ matrix.args }} --fileParallelism=${{ matrix.file-parallelism }} --maxWorkers=4
