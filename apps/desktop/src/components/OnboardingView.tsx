@@ -217,8 +217,6 @@ export function OnboardingView(props: OnboardingViewProps) {
     </View>
   );
 
-  const currentStep = stepOf(current().stage);
-
   return (
     <View testID="onboarding" class={`h-full flex-col font-sans ${ONBOARDING_PANEL}`}>
       <Scroll testID="onboarding-scroll" class="flex-1" contentClass="gap-1.5">
@@ -227,12 +225,13 @@ export function OnboardingView(props: OnboardingViewProps) {
           <View class="gap-1.5 px-[28px] pb-[4px]">
             <View class="flex-row items-center gap-5" accessibilityLabel="设置步骤" testID="onboarding-stages">
               {STAGES.map((item, position) => {
-                const active = currentStep === item.index;
-                const done = currentStep > item.index;
+                const active = stepOf(current().stage) === item.index;
+                const done = stepOf(current().stage) > item.index;
                 return (
                   <View class="flex-row items-center gap-2">
                     {position > 0 ? <View class="h-px w-[30px] bg-edge" /> : null}
                     <View
+                      testID={`onboarding-step-${item.index}`}
                       accessibilityLabel={`第 ${item.index + 1} 步 ${item.label}`}
                       accessibilityState={{ selected: active, current: active ? "step" : false }}
                       class={`h-[21px] w-[21px] items-center justify-center rounded-full ${active || done ? "bg-[#a8d4ff]" : "border border-[#5e6c83]"}`}

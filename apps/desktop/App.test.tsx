@@ -88,6 +88,8 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.accessibility("id:onboarding-step-0")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-step-1")).toMatchObject({ selected: true });
   expect(app.accessibility("id:engine-row-claude")).toMatchObject({
     role: "option",
     selected: true,
