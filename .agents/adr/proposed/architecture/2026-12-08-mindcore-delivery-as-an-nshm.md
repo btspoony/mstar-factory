@@ -1,16 +1,19 @@
 # ADR: Factory access to Mindcore: Mindcore delivers an nshm, and the factory consumes no other form
 
-Status: proposed — the delivery form is decided and specified below; the factory carries exactly one Mindcore adapter module, and nothing in this record is built
+Status: proposed — the delivery form is decided and specified below; the factory carries exactly one Mindcore adapter module and delegates `Reasoner` model calls to `agents-hub` inside the NSHM runtime, and nothing in this record is built.
 Date: 2026-12-08
 Depends on: `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`
 Supersedes: `rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md`
 Change request: https://github.com/42ch-dev/mindcore/issues/87 — its final form is the contract in this record
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — owns external Harness sessions and Mindcore `pure_reasoning` / `structured_shot` reasoning calls inside the same NSH runtime
 
 ## Problem
 
 The application is not a Node process. Its script runtime provides web APIs and not Node's, npm packages resolve to browser builds, and there is no N-API and no `process.dlopen`, so a `.node` addon has no entry point in it. A Node-API binding — published or not — is not a delivery form to this application at all.
 
 The product also needs capabilities a JavaScript-facing binding cannot carry. `deliberate` reasons with a `Reasoner` and other providers "an embedding host injects as Rust trait objects; a JavaScript host cannot supply one" (Mindcore `native-binding.md:22-24`), so `deliberate`, a `DomainLens`, a `PolicyHook`, cell-principal grants and the Knowledge document write path are reachable only from Rust. A form that stops at the script runtime stops short of every one of them.
+
+Mindcore's model provider also has to fit the external brain cutover: Factory runs no managed dsh child and owns no provider credentials. Model calls made while `deliberate` reasons must go through the same `agents-hub` external brain runtime (`agents-hub-nshm`) that drives the Foreman, rather than through a separate dsh child bridge inside Mindcore's provider hook.
 
 So the question is not which binding to publish. It is what shape Mindcore takes inside a Rust application whose interface is TypeScript, that stays resident all day, hosts every factory at once, and recovers from its own crashes by replaying.
 
@@ -48,7 +51,8 @@ So the question is not which binding to publish. It is what shape Mindcore takes
 *Deliberation*
 
 - `deliberate`, with `set_providers(reasoner, policy, lens)` taking trait objects from the host's Rust code. A trait object does not cross into the script runtime, so the interface calls `deliberate` and reads the result; it never supplies a provider.
-- **The provider traits are async, deadline-bounded and cancellable.** The factory's `Reasoner` reaches a model through a supervised child process, so it is slow, it can fail, and it can be cancelled — `deliberate` takes a deadline and propagates cancellation instead of assuming an in-process provider.
+- **The provider traits are async, deadline-bounded and cancellable.** Factory's `Reasoner` reaches a model through `agents-hub` inside the NSHM runtime — Mindcore reasoning calls (`pure_reasoning` and `structured_shot`) and, where a reasoning flow needs an external Harness session, `agents-hub` multi-driver session turns — so it is slow, it can fail, and it can be cancelled. `deliberate` takes a deadline and propagates cancellation into the `agents-hub` call (turn `cancel` and session `close`), never into a bespoke dsh process bridge.
+- **Zero credential custody and `ReclaimProof` on teardown.** `agents-hub` hosts external Harness credentials without exposing them to Factory or Mindcore; Mindcore's store and nshm never read provider keys. Any `agents-hub` session opened on behalf of `Reasoner` is closed with `ReclaimProof` (`tree_exit == Gone`) on completion, deadline, cancellation or drop.
 
 *Durability*
 
@@ -58,37 +62,38 @@ So the question is not which binding to publish. It is what shape Mindcore takes
 
 *Boundaries and testability*
 
-- **No network and no credentials.** The crate opens no socket, reads no provider credential and writes no secret; everything external is the host's. The application's credential isolation must not be weakened by a library it links.
+- **No network and no credentials in the Mindcore crate.** The Mindcore nshm crate itself opens no socket, reads no provider credential and writes no secret; external model calls are delegated by the host's `Reasoner` trait object to `agents-hub`, outside the Mindcore crate's own authority. The application's credential isolation must not be weakened by a library it links.
 - **Testable against a temporary root**, so the application's headless tests exercise the real crate without a real store.
 
-**The factory's side is one module.** A single Mindcore adapter in the application depends on the nshm, and everything else reaches Mindcore through that module's interface. `Reasoner`, `PolicyHook` and `DomainLens` are the factory's Rust code.
+**The factory's side is one module.** A single Mindcore adapter in the application depends on the nshm, and everything else reaches Mindcore through that module's interface. `Reasoner`, `PolicyHook` and `DomainLens` are the factory's Rust code, and `Reasoner` is the single seam that connects Mindcore deliberation to `agents-hub` (`pure_reasoning` / `structured_shot` and `agents-hub` sessions) rather than opening its own Harness child processes.
 
 ## Alternatives considered
 
 - **A published napi-rs npm package.** The right form for a Node host, and the one a JavaScript-facing binding is built for. Lost because this application is not a Node host: no N-API, no `process.dlopen`, browser-build resolution.
-- **A Node child process in the application that loads the npm package.** Available — the application already supervises dsh children — and it would make a published npm package usable. Lost on weight: Node would no longer exist only for dsh, and a resident process with its own memory would exist to reach a Rust facade the application can link directly.
+- **A Node child process in the application that loads the npm package.** Available in principle and would make a published npm package usable. Lost on weight: it would reintroduce a Node runtime process and its memory beside `agents-hub` external Harness sessions, just to reach a Rust facade the application can link directly — and that link path is exactly what `agents-hub-nshm` already proves inside the NSHM runtime.
+- **Let `Reasoner` spawn a dedicated dsh child process per deliberation.** Gives Mindcore an isolated process per call, but reintroduces a dsh-managed child lifecycle, owned Node/supervision assumptions and per-call cold-start cost alongside `agents-hub`. Rejected in favor of `agents-hub` `pure_reasoning` / `structured_shot` and `agents-hub` sessions with `ReclaimProof` teardown.
 - **The application's own crate against Mindcore's Rust crates.** No upstream change at all, and the factory keeps the seam. Lost because it makes the factory the maintainer of Mindcore's provider wiring and of every future capability's adapter, when an nshm is the same Rust code with a registration entry that Mindcore owns and versions.
 - **One `mindcore-daemon` per factory.** `DaemonConfig` is `deny_unknown_fields` with no provider or grant field (`crates/mindcore-daemon/src/config.rs:71-94`) and the daemon composes `MindProviders::default()` (`crates/mindcore-daemon/src/serve.rs:1000`), so `deliberate` always answers `reasoner_unavailable` (`docs/serving.md:113`). A second process for a capability the facade has, with the capability missing.
 
 ## Acceptance criteria
 
 - One module in the application depends on the Mindcore nshm; a repository-wide search finds no other import of a Mindcore crate, and no `napi`, `cdylib` or `process.dlopen` in factory-owned code. *(Discipline: the import boundary is not enforced by Mindcore; it is carried by a lint rule over the application's own module graph.)*
-- Two factories' Minds are open in one process at the same time, and closing one leaves the other unaffected; nothing the crate creates outlives the call that created it except the store files.
+- Two factories' Minds are open in one process at the same time, and closing one leaves the other unaffected; nothing the crate creates outlives the call that created it except the store files. Each factory's Mind store stays confined to its own tenant root under `mind_id = "factory:<factory_id>"`.
 - The application opens its own `authority.sqlite3` through the nshm, creates its Mind (`mind_id = "factory:<factory_id>"`), and persists, recalls and settles through it.
-- `deliberate` runs with a `Reasoner` the application's Rust code supplies, under a deadline, and a cancelled deliberation leaves no half-written record; a `DomainLens` and a `PolicyHook` are injectable; a cell-principal grant is issued; a Knowledge document is written through the validated gate.
+- `deliberate` runs with a `Reasoner` the application's Rust code supplies, under a deadline, and a cancelled deliberation cancels its `agents-hub` work and leaves no half-written record; a `DomainLens` and a `PolicyHook` are injectable; a cell-principal grant is issued; a Knowledge document is written through the validated gate.
+- `Reasoner` routes model generation through `agents-hub` (`pure_reasoning` / `structured_shot` or `agents-hub` external Harness sessions) and never spawns a direct dsh child process; tests cover both a fake `agents-hub` transport at the Rust seam and `hub.registerAcpAgent()` pointed at a trusted local stdio ACP mock script.
+- Every `agents-hub` session opened for deliberation is closed with `ReclaimProof` `tree_exit == Gone` on success, timeout and cancellation, and Mindcore's nshm crate itself opens no socket and reads no credential file.
 - A write replayed under the same idempotency key creates one record, and the write's returned provenance reconciles with the factory's intent log.
 - A revision bump migrates an existing store forward with its memory intact; a store written by a newer version is refused by name.
-- The crate writes nothing outside the store root, opens no socket and reads no credential.
 - Every read is bounded; the interface reaches the read surface and `deliberate` through the nshm's specifier with declarations generated from its Rust types, and no provider is supplied from the interface.
 - The whole surface is exercised on darwin arm64 and the result is recorded.
 
 ## Risks
 
 - **It asks Mindcore for a package whose shape is the contract.** The nshm's shape — one registration entry, a versioned export surface, async cancellable providers, idempotency, migration, confinement — is a real ask on their side. This record states it; the change request carries it.
-- **Provider injection is a Rust-side seam.** Anything that needs a `Reasoner` is called from the application's Rust code and its result crosses into the interface; a design that expects the interface to reason through Mindcore does not work.
-- **A provider that crosses a process boundary makes `deliberate` slow and failure-prone.** The deadline and cancellation in the contract are what keep a hung model from stalling a resident application.
-- **An in-process library shares the application's blast radius and its permissions.** Confinement to the store root and the no-network, no-credential boundary are the mitigations, and they are assertions the factory makes about a crate it links.
+- **Provider injection is a Rust-side seam.** Anything that needs a `Reasoner` is called from the application's Rust code and its result crosses into the interface; a design that expects the TypeScript interface to reason through Mindcore does not work.
+- **Model calls through `agents-hub` cross into external Harness sessions.** They are slow, can fail and can be cancelled; the deadline and cancellation contract (wired to `agents-hub` `cancel`/`close` and `ReclaimProof`) is what keeps a hung model or Harness child from stalling a resident application or leaking processes.
+- **An in-process library shares the application's blast radius and its permissions.** Confinement to the store root and the no-network, no-credential boundary of the Mindcore crate itself are the mitigations, and they are assertions the factory makes about a crate it links.
 - **The surface moves with Mindcore.** A bump can change a signature; the pin and the single adapter module bound the blast radius, and the compiler is the check.
-- **The providers are the factory's to implement and maintain.** `Reasoner`, `PolicyHook` and `DomainLens` are factory code — the product's differentiator, and its maintenance cost.
-- **A Rust hook that reaches a dsh child crosses a process boundary the application already owns.** The supervision contract of `implemented/architecture/2026-12-03-managed-dsh-runtime-supervision.md` applies to that call as it does to every other; a hook that spawns outside it is a defect.
+- **The providers are the factory's to implement and maintain.** `Reasoner` (over `agents-hub`), `PolicyHook` and `DomainLens` are factory code — the product's differentiator, and its maintenance cost.
 - **Mindcore's own darwin arm64 coverage is not this record's to assume.** The acceptance criterion measures it rather than inheriting a CI claim.

@@ -5,6 +5,7 @@ Date: 2026-12-13
 Scope: Future presentation directions beyond the confirmed console and Pet surfaces. It does not authorize implementation, new windows, storage or permissions.
 Depends on: [Factory Soft design language](../../implemented/architecture/2026-12-13-factory-soft-design-language.md) for the pinned source, catalog and licence boundary.
 Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md)
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) governs `agents-hub` discovery, external brain sessions and usage reporting behind Foreman surfaces; [guided onboarding](../../implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs first-use setup through `agents-hub` discovery with no DSH profile setup steps.
 
 ## Problem
 
@@ -46,7 +47,7 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 **Upstream evidence (reference only).** `line-chart`, `stat-cards`, `health-score`; the site's bar, donut, funnel and heatmap page content is illustrative markup without component status.
 
-**Identity and data.** Metric windows keyed by `factoryId` and period. Requires a real meter from the Hub/DSH boundary; no desktop meter existed at the ITER 10 baseline, and no chart may estimate missing values or fabricate cost, thought or progress. A score such as `health-score` additionally needs a defined, documented metric before it can render.
+**Identity and data.** Metric windows keyed by `factoryId` and period. Requires a real meter from the Factory/`agents-hub` session boundary (usage token and timing fields reported by `agents-hub` turns/sessions, and provider cost rates only from an explicit configured price source — never copied guesses); no desktop meter existed at the ITER 10 baseline, and no chart may estimate missing values or fabricate cost, thought or progress. A score such as `health-score` additionally needs a defined, documented metric before it can render.
 
 **Trigger.** A meter is implemented and verified to expose cost, token, duration or latency facts, and the owner wants them aggregated.
 
@@ -54,7 +55,7 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 ### Playful rendering and optional gamification
 
-**Use.** A small, opt-in moment of delight at a genuine milestone — the onboarding completion scene and a Factory's first confirmed reply — using the existing pixel scene rather than a new art system. Gamification in the scoreboard sense (streaks, points, leaderboards, badges for engagement) is not in the pinned source and is not proposed as product behavior.
+**Use.** A small, opt-in moment of delight at a genuine milestone — the onboarding completion scene after `agents-hub` discovery and external Harness readiness checks pass (never after retired DSH profile-creation or `runtime-probe` steps) and a Factory's first confirmed reply — using the existing pixel scene rather than a new art system. Gamification in the scoreboard sense (streaks, points, leaderboards, badges for engagement) is not in the pinned source and is not proposed as product behavior.
 
 **Upstream evidence (reference only).** Motion and state patterns in `status-pill`, `step-loader` and `thinking-states`; the pinned source has no gamification system, so this direction is a Factory proposal, not upstream reuse.
 

@@ -5,7 +5,7 @@ Date: 2026-12-13
 Scope: Design requirements for the presentation of the NSH desktop console and Pet overlay — the single Factory Soft style family, its dark default, the Settings-only attribution and the two-window shell — plus component provenance for later UI plans. The record sets requirements only and changes no shipped runtime behavior.
 Source: [designme-dev @ 4af23ba27e97c8df09dd8acde2e8dd5f71e11771](https://github.com/bydesignme/designme-dev/tree/4af23ba27e97c8df09dd8acde2e8dd5f71e11771)
 Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md) carries the exact MIT text and the third-party exclusions.
-Related: [Start first use as guided checks and tie quit versus hide to setup completion](2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs guided onboarding startup, post-setup Hub Settings placement and close behavior; [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) covers Workspace, Canvas, Charts and playful rendering as later directions.
+Related: [Start first use as guided checks and tie quit versus hide to setup completion](2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs guided onboarding startup, post-setup Hub Settings placement and close behavior; [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) covers Workspace, Canvas, Charts and playful rendering as later directions; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) governs external Harness brain and credential ownership.
 
 ## Problem
 
@@ -62,7 +62,7 @@ A static fetch uses the same path under
 | [composer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/composer.md) | Message box with scope, attachments, mode, dictation | Scoped reply box; **Adopted**, attachments/mode/dictation dropped; visible recipient and IME guard are Factory additions |
 | [answer-action-bar](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/answer-action-bar.md) | Copy, regenerate, rate, listen under an answer | Copy/retry row; **Reference only** until retry semantics exist |
 | [response-versions](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/response-versions.md) | Flip between regenerated answers | **Not applicable**: no regeneration contract |
-| [model-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/model-picker.md) | Choose model by speed, quality, cost | **Not applicable**: DSH owns model access |
+| [model-picker](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/model-picker.md) | Choose model by speed, quality, cost | **Not applicable**: the external Harness and `agents-hub` own model access, and the desktop exposes no model picker |
 | [attachment-tray](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/attachment-tray.md) | Upload files with per-file states | **Not applicable**: no new filesystem authority |
 | [feedback-sheet](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/feedback-sheet.md) | Rate an answer and explain | **Reference only**: no feedback channel |
 
@@ -113,7 +113,7 @@ A static fetch uses the same path under
 | [run-drawer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/run-drawer.md) | Steps, log and data under a canvas | **Candidate**: Canvas/run evidence direction |
 | [command-palette](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/command-palette.md) | Jump anywhere from one box | **Candidate** for roster jump |
 | [team-memory](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/team-memory.md) | Editable agent memory | **Not applicable**: no memory store |
-| [tool-connections](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/tool-connections.md) | Tool reach and scope per tool | **Not applicable**: DSH/HC own tools |
+| [tool-connections](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/tool-connections.md) | Tool reach and scope per tool | **Not applicable**: external Harnesses (via `agents-hub`) and HC own their tool surfaces |
 | [knowledge-sources](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/knowledge-sources.md) | Indexed files, sites and folders | **Not applicable**: no knowledge store |
 | [recurring-jobs](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/recurring-jobs.md) | Scheduled tasks with last result | **Not applicable**: no scheduler |
 | [file-explorer](https://github.com/bydesignme/designme-dev/blob/4af23ba27e97c8df09dd8acde2e8dd5f71e11771/components/file-explorer.md) | Project files with touched marks | **Not applicable**: no filesystem authority |
