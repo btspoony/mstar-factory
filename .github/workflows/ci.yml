@@ -52,6 +52,7 @@ jobs:
           nsh test src/agents-hub-engine.test.ts
           nsh test src/agents-hub-brain.test.ts
           nsh test src/agents-hub-nshm.probe.test.ts
+          nsh test src/engine-flow.test.ts
           nsh test src/appearance.test.ts
           nsh test src/components/PetDock.test.tsx
           nsh test src/foreman-presentation.test.ts
