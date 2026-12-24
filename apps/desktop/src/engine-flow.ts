@@ -1,11 +1,14 @@
 /**
  * The engine selection boundary: one factory engine at a time supplies the whole setup journey.
  * This module is engine-agnostic — it holds descriptors, the active journey and its lifecycle,
- * and knows nothing about Node, DSH or an account stage. The adapter supplies its own ordered
+ * and knows nothing about a specific engine or an account stage. The adapter supplies its own ordered
  * rows, guide and actions inside its journey.
  */
 
 export type FactoryRowState = "waiting" | "checking" | "verified" | "attention" | "stopped";
+
+/** The guided surface's three steps: environment, account and completion. */
+export type OnboardingStage = 0 | 1 | 2;
 
 /** One always-visible setup row; the adapter owns the ids, order and wording. */
 export interface FactoryRow {

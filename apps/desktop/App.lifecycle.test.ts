@@ -23,12 +23,10 @@ test("the probe's setup close follows the same quit decision as the app", async 
 test("after completion closing hides the Hub, and reopen restores it warmly", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   // Drive the real journey through its own actions to a completed Hub.
-  await app.press("id:probe-verified");
+  await app.press("id:probe-ready");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("环境已就绪"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("外部 Harness 已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 
@@ -100,13 +98,13 @@ test("a refused clipboard write reports failure and writes nothing", async () =>
 test("the probe keeps a held check live across a reopen and stops it once", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
-  await app.press("id:probe-missing-dsh");
+  await app.press("id:probe-no-runtimes");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:probe-hold");
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("正在检查环境"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("正在检查外部 Harness"), { timeout: 15000 });
   await app.reopen();
-  expect(app.texts()).toContain("正在检查环境");
+  expect(app.texts()).toContain("正在检查外部 Harness");
   expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
   expect(app.texts()).not.toContain("检查已停止");
   await app.press("id:onboarding-stop");

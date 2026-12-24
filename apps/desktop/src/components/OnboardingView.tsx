@@ -20,8 +20,8 @@ import type {
   FactoryGuide,
   FactoryGuideStep,
   FactoryRowState,
+  OnboardingStage,
 } from "../engine-flow";
-import type { OnboardingStage } from "../onboarding-flow";
 import {
   COPIED_LABEL,
   COPY_COMMAND_ACCESSIBLE_LABEL,
@@ -85,7 +85,7 @@ interface OnboardingViewProps {
 
 /** The guided first-run surface: one ordered row per requirement the active engine owns, the
  * active check animating in place into a real tick, and the first blocker's recovery path inline.
- * It renders whatever rows the selected engine publishes; nothing here knows Node or DSH. */
+ * It renders whatever rows the selected engine publishes; nothing here knows a specific engine. */
 export function OnboardingView(props: OnboardingViewProps) {
   const vm = signal<EngineViewModel>(props.flow.state());
   const menu = signal<Menu>("none");
@@ -94,7 +94,7 @@ export function OnboardingView(props: OnboardingViewProps) {
   const bodyHeight = signal(0);
   const actionsHeight = signal(0);
 
-  // The current check attempt: a new bounded check or deliberate profile creation starts one,
+  // The current check attempt: a new bounded check or deliberate action starts one,
   // and a copy reply that belongs to an older attempt is dropped instead of shown.
   let attempt = 0;
   let busy = false;
@@ -365,7 +365,7 @@ export function OnboardingView(props: OnboardingViewProps) {
             class={`min-h-[44px] self-start items-center justify-center rounded-[12px] bg-[#a9d5ff] px-4 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
           >
             <Text class="text-[14px] font-semibold text-[#11243d]">
-              {guide.action.busy ? "正在创建…" : guide.action.label}
+              {guide.action.busy ? "正在处理…" : guide.action.label}
             </Text>
           </Button>
           {guide.action.failure === null ? null : (

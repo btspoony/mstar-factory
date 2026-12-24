@@ -8,21 +8,14 @@ const DESKTOP = { platform: "macos" } as const;
 
 /** The guided journey's own titles: whichever one the real probe answers, setup has started. */
 const SETUP_TITLES = [
-  "准备环境",
-  "正在检查环境",
-  "暂时无法验证",
-  "安装 Node.js",
-  "安装 DSH",
-  "更换 Node.js",
-  "更换 DSH 版本",
-  "缺少 Foreman 配置",
-  "修复专用配置目录",
-  "检查专用配置",
-  "重新确认环境",
-  "重新确认 DSH",
-  "确认 DeepSeek 账号",
-  "登录 Foreman 账号",
-  "环境已就绪",
+  "准备检查外部 Harness",
+  "正在检查外部 Harness",
+  "外部 Harness 已就绪",
+  "未找到可用的外部 Harness",
+  "外部 Harness 未通过信任检查",
+  "外部 Harness 探测失败",
+  "宿主认证不可用",
+  "检查已停止",
 ] as const;
 
 const started = (app: { texts(): string[] }) =>
@@ -35,11 +28,10 @@ test("the console opens on the guided setup and starts its own check", async () 
   expect(texts).toContain("环境");
   expect(texts).toContain("账号");
   expect(texts).toContain("完成");
-  // The one shipped engine is visible without an extra click, and its rows are its own.
-  expect(texts).toContain("工厂引擎");
-  expect(texts).toContain("DSH ▾");
-  expect(texts).toContain("Node.js");
-  expect(texts).toContain("DSH");
+  // The one shipped engine owns the Harness row; no retired DSH or Node copy remains.
+  expect(texts).toContain("外部 Harness");
+  expect(texts).not.toContain("DSH");
+  expect(texts).not.toContain("Node.js");
   // Setup starts automatically: there is no manual start button and no routine description.
   expect(texts).not.toContain("检查已有环境");
   expect(texts).not.toContain("连接你的 Foreman");
@@ -52,34 +44,34 @@ test("the console opens on the guided setup and starts its own check", async () 
 });
 
 test("the inline engine selector shows the one real option and closes without changing it", async () => {
-  const app = await open("./App.tsx", DESKTOP);
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   await app.waitUntil(() => app.shows("id:engine-trigger"), { timeout: 15000 });
   expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
 
   await app.press("id:engine-trigger");
-  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.accessibility("id:engine-option-dsh")).toMatchObject({ role: "option", selected: true });
-  expect(app.texts()).toContain("DSH / DeepSeek Harness");
+  await app.waitUntil(() => app.shows("id:engine-option-agents-hub"), { timeout: 10000 });
+  expect(app.accessibility("id:engine-option-agents-hub")).toMatchObject({ role: "option", selected: true });
+  expect(app.texts()).toContain("Agents Hub / 外部 Harness");
 
-  await app.press("id:engine-option-dsh");
-  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  await app.press("id:engine-option-agents-hub");
+  await app.waitUntil(() => !app.shows("id:engine-option-agents-hub"), { timeout: 10000 });
   expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
-  expect(app.texts()).toContain("DSH ▾");
+  expect(app.texts()).toContain("Agents Hub ▾");
 
   // Escape closes an opened list because opening moves keyboard focus into the selector.
   await app.press("id:engine-trigger");
-  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:engine-option-agents-hub"), { timeout: 10000 });
   await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("DSH ▾");
+  await app.waitUntil(() => !app.shows("id:engine-option-agents-hub"), { timeout: 10000 });
+  expect(app.texts()).toContain("Agents Hub ▾");
   expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
 
   // The trigger closes the list again and the selection stays exactly as it was.
   await app.press("id:engine-trigger");
-  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:engine-option-agents-hub"), { timeout: 10000 });
   await app.press("id:engine-trigger");
-  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("DSH ▾");
+  await app.waitUntil(() => !app.shows("id:engine-option-agents-hub"), { timeout: 10000 });
+  expect(app.texts()).toContain("Agents Hub ▾");
   expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
 });
 
@@ -193,26 +185,24 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
 });
 
-test("the guided probe advances from missing DSH through profile creation, account and the Hub", async () => {
+test("the guided probe advances through agents-hub states, Harness switch and the Hub", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
-  // The journey starts itself: Node passes, DSH is missing, and its recovery path is inline.
-  await app.waitUntil(() => app.texts().includes("安装 DSH"), { timeout: 15000 });
+  // The journey starts itself on the empty state, whose guide carries a read-only diagnostic.
+  await app.waitUntil(() => app.texts().includes("未找到可用的外部 Harness"), { timeout: 15000 });
   const initialTexts = app.texts();
-  // One heading for the stage, no repeated guide heading, no full-row expander label, and no redundant 已通过 next to the Node tick.
-  expect(initialTexts.filter((text) => text === "安装 DSH")).toHaveLength(1);
-  expect(initialTexts).not.toContain("安装缺少的组件");
-  expect(initialTexts).not.toContain("收起指引");
-  expect(initialTexts.some((text) => text.includes("已通过"))).toBe(false);
+  expect(initialTexts.filter((text) => text === "未找到可用的外部 Harness")).toHaveLength(1);
+  expect(initialTexts).toContain("外部 Harness");
   expect(initialTexts).toContain("未找到");
   expect(initialTexts).toContain("复制");
+  expect(initialTexts).not.toContain("DSH");
+  expect(initialTexts).not.toContain("Node.js");
+  expect(initialTexts).not.toContain("收起指引");
   expect(app.shows("id:engine-trigger")).toBe(true);
   expect(app.shows("id:guide-copy-1")).toBe(true);
-  const command = initialTexts.find((text) => text.startsWith("npm install -g @deepseek-ai/dsh@"));
-  expect(command).toBeDefined();
+  const command = "which claude codex pi omp";
+  expect(app.texts()).toContain(command);
 
-  // The clipboard's answer decides the wording: "requested" (written, unconfirmable) asks the
-  // person to confirm it, "written" reports the copy. Exactly one of the two is shown, and never
-  // the second banner the button replaced.
+  // The clipboard's answer decides the wording: exactly one feedback line, never a second banner.
   await app.press("id:guide-copy-1");
   await app.waitUntil(() => app.clipboard() === command, { timeout: 10000 });
   await app.waitUntil(
@@ -228,50 +218,45 @@ test("the guided probe advances from missing DSH through profile creation, accou
   // The compact expander at the blocking row collapses and reopens without losing the row.
   await app.press("id:guide-toggle");
   await app.waitUntil(() => !app.shows("id:guide-copy-1"), { timeout: 10000 });
-  expect(app.shows("id:row-status-dsh")).toBe(true);
+  expect(app.shows("id:row-status-harness")).toBe(true);
   await app.press("id:guide-toggle");
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 10000 });
 
-  // A missing dedicated configuration offers the one deliberate creation only.
-  await app.press("id:probe-missing-profile");
+  // Each honest refusal state is reachable through the product's own recheck action.
+  await app.press("id:probe-untrusted");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   expect(app.texts()).toContain("重新检查");
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("缺少 Foreman 配置"), { timeout: 15000 });
-  expect(app.texts()).toContain("创建 Foreman 配置");
-  await app.press("id:guide-action");
-  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("外部 Harness 未通过信任检查"), { timeout: 15000 });
+  expect(app.texts()).toContain("未通过信任检查");
+  expect(app.texts().join("\n")).toContain("claude");
 
-  // The account stage shows the real selection, and its switch dismisses without losing proof.
-  expect(app.texts()).toContain("工厂引擎");
-  expect(app.texts()).toContain("DSH / DeepSeek Harness");
-  expect(app.texts()).toContain("更换引擎");
-  await app.press("id:engine-change");
-  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.accessibility("id:engine-change-option-dsh")).toMatchObject({ selected: true });
-  await app.press("id:engine-change-option-dsh");
-  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("确认 DeepSeek 账号");
-  expect(app.texts()).toContain("检查账号");
-
-  // Escape dismisses the account selector too and keeps the account stage intact.
-  await app.press("id:engine-change");
-  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("确认 DeepSeek 账号");
-  expect(app.texts()).toContain("检查账号");
-
-  // Closing the single-option list keeps the account stage and its proof exactly as they were.
-  await app.press("id:engine-change");
-  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  await app.press("id:engine-change");
-  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("确认 DeepSeek 账号");
-  expect(app.texts()).toContain("检查账号");
-
+  await app.press("id:probe-probe-failed");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("环境已就绪"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("外部 Harness 探测失败"), { timeout: 15000 });
+  expect(app.texts()).toContain("探测失败");
+  expect(app.texts().join("\n")).toContain("claude");
+
+  await app.press("id:probe-auth-unavailable");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("宿主认证不可用"), { timeout: 15000 });
+  expect(app.texts()).toContain("认证不可用");
+  expect(app.texts().join("\n")).not.toContain("credential");
+
+  // Multiple agentic runtimes offer switching to the next Harness before entering.
+  await app.press("id:probe-switch");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.texts().includes("外部 Harness 已就绪"), { timeout: 15000 });
+  expect(app.texts()).toContain("claude 已就绪");
+  expect(app.texts()).toContain("改用下一个 Harness");
+  expect(app.texts()).toContain("重新检查");
+  await app.press("id:onboarding-stop");
+  await app.waitUntil(() => app.texts().includes("codex 已就绪"), { timeout: 15000 });
+  expect(app.texts()).toContain("外部 Harness 已就绪");
+
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
   expect(app.texts()).toContain("设置已完成");
@@ -287,10 +272,12 @@ test("the guided probe advances from missing DSH through profile creation, accou
   expect(app.shows("id:appearance-settings")).toBe(false);
 });
 
-test("the real App starts a bounded environment check on its own and offers one stop action", async () => {
+test("the real App starts a bounded Harness check on its own and offers one stop action", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => started(app), { timeout: 15000 });
-  if (app.texts().includes("正在检查环境")) {
+  expect(app.texts()).not.toContain("DSH");
+  expect(app.texts()).not.toContain("Node.js");
+  if (app.texts().includes("正在检查外部 Harness")) {
     expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
     await app.press("id:onboarding-stop");
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
