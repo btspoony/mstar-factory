@@ -292,7 +292,7 @@ interface PublishCase {
 }
 
 it("publishes only a stubbed, complete, draft release and refuses a published one", () => {
-  const assets = "app-0.2.1-macos-arm64.tar.gz\nlatest.json\nlatest.json.sig\napp-0.2.1-macos-arm64.from-0.2.0.patch";
+  const assets = "app-0.2.1-macos-aarch64.tar.gz\nlatest.json\nlatest.json.sig\napp-0.2.1-macos-aarch64.from-0.2.0.patch";
   const cases: PublishCase[] = [
     { name: "creates a draft, uploads and verifies, then publishes", state: "absent", exit: 0 },
     { name: "retries a draft in place", state: "draft", draft: "true", exit: 0 },
@@ -330,7 +330,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
     try {
       const dir = join(f.root, "release-assets");
       mkdirSync(dir);
-      for (const name of ["app-0.2.1-macos-arm64.tar.gz", "latest.json", "latest.json.sig", "app-0.2.1-macos-arm64.from-0.2.0.patch"]) {
+      for (const name of ["app-0.2.1-macos-aarch64.tar.gz", "latest.json", "latest.json.sig", "app-0.2.1-macos-aarch64.from-0.2.0.patch"]) {
         writeFileSync(join(dir, name), "asset");
       }
       writeFileSync(join(f.root, "release-notes.md"), "- notes\n");
@@ -348,7 +348,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
       const result = f.run(runOf("Publish the release assets"), {
         TAG: "v0.2.1",
         VERSION: "0.2.1",
-        ARCHIVE: "app-0.2.1-macos-arm64.tar.gz",
+        ARCHIVE: "app-0.2.1-macos-aarch64.tar.gz",
         GH_LOG: log,
         GH_STATE: testCase.state,
         GH_DRAFT: testCase.draft ?? "",

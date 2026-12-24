@@ -15,7 +15,7 @@ import { expect, it } from "vitest";
  * replayed as another signed object of the same key (`nsh-updater-0.9.0` `framed`). */
 const CONTEXT = Buffer.from("nsh-updater-manifest\0", "utf8");
 const BASE_URL = "https://github.com/btspoony/mstar-factory/releases/download/v0.2.0";
-const PLATFORM = "macos-arm64";
+const PLATFORM = "macos-aarch64";
 
 interface Delta {
   from: string;
@@ -117,6 +117,8 @@ it("signs latest.json and writes a patch from the previous archive locally", () 
     expect(manifest.version).toBe("0.2.0");
     expect(manifest.notes).toBe("What changed in 0.2.0.\n");
 
+    // Only the archive's platform key exists; a `uname -m` name would break updater lookup.
+    expect(Object.keys(manifest.platforms)).toEqual([PLATFORM]);
     const platform = manifest.platforms[PLATFORM];
     if (!platform) throw new Error(`latest.json has no ${PLATFORM} platform`);
     expect(platform.url).toBe(`${BASE_URL}/Morning-Star-Factory-0.2.0-${PLATFORM}.tar.gz`);

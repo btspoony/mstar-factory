@@ -9,8 +9,8 @@ Each release uploads four assets to GitHub Releases:
 
 | Asset | Purpose |
 |-------|---------|
-| `<Name>-<version>-macos-<arch>.tar.gz` | the whole app after stapling, unpacked over the installed one |
-| `<Name>-<version>-macos-<arch>.from-<previous>.patch` | zstd differential patch from the previous release |
+| `<Name>-<version>-macos-aarch64.tar.gz` (Apple Silicon) or `<Name>-<version>-macos-x86_64.tar.gz` (Intel) | the whole app after stapling, unpacked over the installed one |
+| `<Name>-<version>-macos-aarch64.from-<previous>.patch` (or `macos-x86_64`) | zstd differential patch from the previous release |
 | `latest.json` | the signed update manifest: version, notes, archive and delta URLs with SHA-256 and size |
 | `latest.json.sig` | the manifest's detached Ed25519 signature |
 
@@ -117,5 +117,5 @@ never finished.
 - A failed run leaves no temporary keychain, certificate or key file behind; the certificate and
   keychain paths are exported before import starts, and the final `always()` step removes them
   even when the import or the identity check fails.
-- The workflow builds the runner's architecture (`macos-arm64` or `macos-x86_64`) and patches
-  against the previous release's archive of that same platform.
+- The workflow builds the runner's platform (`macos-aarch64` for Apple Silicon or `macos-x86_64`
+  for Intel) and patches against the previous release's archive of that same platform.

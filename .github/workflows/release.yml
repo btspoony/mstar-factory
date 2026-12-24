@@ -261,11 +261,18 @@ jobs:
           set -euo pipefail
           APP="apps/desktop/.nsh/out/Morning Star Factory.app"
           NAME="$(node -p "require('./apps/desktop/nsh.json').name.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '')")"
-          ARCHIVE="$NAME-$VERSION-macos-$(uname -m).tar.gz"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH="aarch64" ;;
+            *) ARCH="x86_64" ;;
+          esac
+          PLATFORM="macos-$ARCH"
+          ARCHIVE="$NAME-$VERSION-$PLATFORM.tar.gz"
           mkdir -p release-assets
           COPYFILE_DISABLE=1 tar -czf "release-assets/$ARCHIVE" -C "$(dirname "$APP")" "$(basename "$APP")"
           test -s "release-assets/$ARCHIVE"
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "PLATFORM=$PLATFORM" >> "$GITHUB_ENV"
 
       - name: Generate the signed manifest and the differential patch
         env:
@@ -275,7 +282,7 @@ jobs:
           PREVIOUS=()
           if [ -n "${PREV_TAG:-}" ]; then
             mkdir -p previous
-            gh release download "$PREV_TAG" --pattern "*-macos-$(uname -m).tar.gz" --dir previous
+            gh release download "$PREV_TAG" --pattern "*-$PLATFORM.tar.gz" --dir previous
             for old in previous/*.tar.gz; do PREVIOUS+=(--previous "$old"); done
           fi
           NOTES=release-notes.md
