@@ -8,7 +8,7 @@ import {
 import { isInstant, OUTCOMES } from "./foreman-projection.ts";
 
 /** The closed post-claim, pre-provider result a legacy Archive outcome row can carry. */
-export interface CarrierUnavailableOutcome {
+interface CarrierUnavailableOutcome {
   readonly outcome: "aborted";
   readonly reason: "carrier-unavailable";
   readonly actionTaken: false;
