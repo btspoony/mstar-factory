@@ -13,7 +13,7 @@ export interface WakeClaim {
   readonly claimedAt: string;
 }
 
-export interface IdentityVersion {
+interface IdentityVersion {
   readonly factoryId: FactoryId;
   readonly version: number;
   readonly archiveAfter: number;
@@ -21,17 +21,17 @@ export interface IdentityVersion {
   readonly createdAt: string;
 }
 
-export interface ReplayProjection {
+interface ReplayProjection {
   readonly identity: IdentityVersion;
   readonly entries: readonly ArchiveEntry[];
 }
 
 /** `duplicate` acknowledges the stored claim: the caller must not start another attempt. */
-export type WakeClaimResult =
+type WakeClaimResult =
   | { readonly outcome: "claimed"; readonly claim: WakeClaim }
   | { readonly outcome: "duplicate"; readonly claim: WakeClaim };
 
-export interface HumanTurnClaim {
+interface HumanTurnClaim {
   readonly factoryId: FactoryId;
   readonly turnId: string;
   readonly episodeId: string;
@@ -42,11 +42,11 @@ export interface HumanTurnClaim {
 }
 
 /** `duplicate` carries the first claim, so a redelivered turn reconciles to its stored row. */
-export type HumanTurnClaimResult =
+type HumanTurnClaimResult =
   | { readonly outcome: "claimed"; readonly claim: HumanTurnClaim }
   | { readonly outcome: "duplicate"; readonly claim: HumanTurnClaim };
 
-export interface EpisodeRecord {
+interface EpisodeRecord {
   readonly factoryId: FactoryId;
   readonly episodeId: string;
   readonly identityVersion: number;
