@@ -1,21 +1,11 @@
-//! The coordinator's tests: fake Hubs (in this process and in a real signalled child), real
-//! throwaway app bundles and the real rollback helper.
+//! The coordinator's tests: real throwaway app bundles, the real rollback helper and deterministic
+//! active-work cases.
 //!
-//! Every test owns its temp tree and the processes it starts through [`Temp`] and [`HubChild`],
-//! whose drops stop what is left: an early assertion failure leaves neither a helper nor a child
-//! behind, and no test removes a directory another process is still writing in.
+//! Every test owns its temp tree through [`Temp`], whose drop stops the attempt's helper: an early
+//! assertion failure leaves no helper behind, and no test removes a directory another process is
+//! still writing in.
 
-use std::{
-    fs,
-    io::Read,
-    net::TcpListener,
-    process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
-};
+use std::process::Command;
 
 use super::*;
 
@@ -39,12 +29,7 @@ impl Temp {
 
     fn locator(&self, app: &Path) -> Locator {
         let support = self.path.join("support");
-        let hub_state = support.join("hub-state");
-        // A Hub that has run leaves its state directory behind; a test that needs the association
-        // absent removes this directory first.
-        fs::create_dir_all(&hub_state).unwrap();
         Locator {
-            hub_state,
             support,
             app: app.to_path_buf(),
         }
@@ -87,13 +72,9 @@ fn write_version(app: &Path, version: &str, build: u64) {
     fs::write(app.join("Contents/Info.plist"), plist).unwrap();
 }
 
-/// Production bounds, shortened: the health window is two seconds, so the suite stays quick. The
-/// loopback bound is deliberately above production's one second: a loaded CI runner can take longer
-/// than that to answer a fresh listener, and the bound only limits how long a failure waits.
+/// Production bounds, shortened: the health window is two seconds, so the suite stays quick.
 fn limits() -> Limits {
     Limits {
-        http: Duration::from_secs(5),
-        drain: Duration::from_secs(10),
         settle: Duration::from_secs(10),
         install: 60,
         health: 2,
@@ -112,7 +93,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-/// Stops a helper or a child and waits for it, so no test leaves a process behind.
+/// Stops a helper and waits for it, so no test leaves a process behind.
 fn stop(pid: u32) {
     if alive(pid) {
         let _ = Command::new(KILL)
@@ -123,187 +104,6 @@ fn stop(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive(pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-fn a_pid_that_is_gone() -> u32 {
-    let mut child = Command::new("/usr/bin/true")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
-}
-
-/// The `/status` body a Hub answers with: the work in flight, and the cells it lists.
-fn hub_body(cells: &[&str], pending: u64, active_cells: u64, episodes: u64) -> String {
-    let cells: Vec<Value> = cells
-        .iter()
-        .enumerate()
-        .map(|(index, state)| json!({ "id": format!("c{index}"), "state": state }))
-        .collect();
-    let pending: Vec<Value> = (0..pending)
-        .map(|index| json!({ "factoryId": "f", "cellId": format!("p{index}"), "residue": "lease" }))
-        .collect();
-    json!({
-        "factories": [],
-        "cells": cells,
-        "pending": pending,
-        "active": { "cells": active_cells, "pending": pending.len(), "episodes": episodes },
-    })
-    .to_string()
-}
-
-/// A Hub that answers in this process: enough for every deferral and every refusal that never
-/// reaches a signal.
-struct FakeHub {
-    port: u16,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl FakeHub {
-    fn start(status: String) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream
-                            .set_read_timeout(Some(Duration::from_millis(500)))
-                            .unwrap();
-                        let mut request = [0u8; 256];
-                        let read = stream.read(&mut request).unwrap_or(0);
-                        let line = String::from_utf8_lossy(&request[..read]);
-                        let answer = if line.contains("/health") {
-                            r#"{"ok":true}"#.to_owned()
-                        } else {
-                            status.clone()
-                        };
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                            answer.len()
-                        );
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
-        });
-        Self {
-            port,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for FakeHub {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// A Hub in this process, its port where the coordinator reads it. No pid: every test that uses
-/// it stops at the deferral, which is decided before a pid is trusted.
-///
-/// The port is published only after the listener answers `/health`: the OS accepts a connection on
-/// a bound socket before the accept loop runs, so a caller that probes immediately can see
-/// `listening=true` with no answer and refuse `HUB_CONTROL_UNVERIFIED` on a loaded machine.
-fn fake_hub(locator: &Locator, status: String) -> FakeHub {
-    let hub = FakeHub::start(status);
-    fs::create_dir_all(&locator.hub_state).unwrap();
-    fs::write(locator.hub_state.join("hub.port"), format!("{}\n", hub.port)).unwrap();
-    wait_for("the fake Hub's health answer", || {
-        get_json(hub.port, "/health", &limits()).is_ok()
-    });
-    hub
-}
-
-/// A Hub of its own process: it holds the port, writes its pid, and a SIGINT ends it, so the
-/// drain test signals and waits for something real.
-struct HubChild {
-    child: Child,
-    port: u16,
-}
-
-impl HubChild {
-    fn start(locator: &Locator, status: &str) -> Self {
-        fs::create_dir_all(&locator.hub_state).unwrap();
-        fs::write(locator.hub_state.join("status.json"), status).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "coordinator::tests::hub_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("MSTAR_UPDATER_HUB_CHILD", &locator.hub_state)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        wait_for("the fake Hub's port file", || {
-            locator.hub_state.join("hub.port").exists()
-        });
-        let port = read_trimmed(&locator.hub_state.join("hub.port"))
-            .unwrap()
-            .parse()
-            .unwrap();
-        Self { child, port }
-    }
-
-    fn exited(&mut self) -> bool {
-        self.child.try_wait().unwrap().is_some()
-    }
-}
-
-impl Drop for HubChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[test]
-#[ignore = "the drain tests re-run this binary as their fake Hub"]
-fn hub_child() {
-    let Ok(dir) = std::env::var("MSTAR_UPDATER_HUB_CHILD") else {
-        return;
-    };
-    let dir = PathBuf::from(dir);
-    let default =
-        r#"{"factories":[],"cells":[],"pending":[],"active":{"cells":0,"pending":0}}"#.to_owned();
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    fs::write(dir.join("hub.port"), format!("{port}\n")).unwrap();
-    fs::write(dir.join("hub.pid"), format!("{}\n", std::process::id())).unwrap();
-    // A plain SIGINT ends this process: no handler is installed, so the default action applies.
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let mut request = [0u8; 256];
-        let read = stream.read(&mut request).unwrap_or(0);
-        let line = String::from_utf8_lossy(&request[..read]);
-        let answer = if line.contains("/health") {
-            r#"{"ok":true}"#.to_owned()
-        } else {
-            fs::read_to_string(dir.join("status.json")).unwrap_or_else(|_| default.clone())
-        };
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-            answer.len()
-        );
     }
 }
 
@@ -348,8 +148,12 @@ fn release_lock_is_the_owning_lock() {
     let owning: Value = serde_json::from_str(RELEASE_LOCK).unwrap();
 
     assert_eq!(lock["appVersion"], owning["appVersion"]);
-    assert_eq!(lock["node"], owning["node"]);
-    assert_eq!(lock["dsh"], owning["dsh"]);
+    assert_eq!(
+        lock.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["appVersion"],
+        "the lock carries the app version only"
+    );
+    assert!(lock.get("node").is_none() && lock.get("dsh").is_none());
     // The app the lock ships with declares the same release.
     let manifest: Value = serde_json::from_str(
         &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../nsh.json")).unwrap(),
@@ -362,165 +166,28 @@ fn release_lock_is_the_owning_lock() {
 // --- Deferral -----------------------------------------------------------------------
 
 #[test]
-fn active_cell_defers_before_any_side_effect() {
-    let root = temp("active-cell");
+fn active_work_defers_before_any_side_effect() {
+    let root = temp("active-work");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let _hub = fake_hub(&locator, hub_body(&["QUEUED"], 0, 1, 0));
 
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let answer = prepare(&locator, &limits(), "0.1.0", None, 3);
 
-    assert_eq!(answer["status"], "deferred");
+    assert_eq!(answer["status"], "deferred", "{answer}");
     assert_eq!(answer["code"], "HUB_ACTIVE_WORK");
+    assert_eq!(answer["reason"], "the Hub has 3 active task(s) in flight");
     assert!(!locator.updates().exists(), "no backup, marker or helper");
 }
 
 #[test]
-fn pending_landing_defers() {
-    let root = temp("pending-landing");
+fn zero_active_work_prepares() {
+    let root = temp("zero-active");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let _hub = fake_hub(&locator, hub_body(&[], 1, 0, 0));
 
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["status"], "deferred");
-    assert_eq!(
-        answer["reason"],
-        "the Hub has 0 active cell(s), 1 pending landing(s) and 0 episode(s) in flight"
-    );
-    assert!(!locator.updates().exists());
-}
-
-#[test]
-fn landed_cells_do_not_defer() {
-    let root = temp("landed-cells");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let _hub = HubChild::start(&locator, &hub_body(&["READY", "SHIPPED"], 0, 0, 0));
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
 
     assert_eq!(answer["status"], "prepared", "{answer}");
-}
-
-#[test]
-fn an_episode_in_flight_defers_the_update() {
-    let root = temp("episodes");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    // The cell is READY, but the episode it woke is still running: only the Hub's own count knows.
-    let _hub = fake_hub(&locator, hub_body(&["READY"], 0, 0, 1));
-
-    let status = hub_status(&locator, &limits());
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(status["activeEpisodes"], 1, "{status}");
-    assert_eq!(answer["status"], "deferred");
-    assert_eq!(answer["code"], "HUB_ACTIVE_WORK");
-    assert_eq!(
-        answer["reason"],
-        "the Hub has 0 active cell(s), 0 pending landing(s) and 1 episode(s) in flight"
-    );
-    assert!(!locator.updates().exists(), "a running episode never installs an update");
-}
-
-// --- The Hub's state directory ------------------------------------------------------
-
-#[test]
-fn a_hub_serving_from_the_app_data_state_dir_defers_the_update() {
-    let root = temp("app-data-hub");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let _hub = fake_hub(&locator, hub_body(&["QUEUED"], 0, 1, 0));
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["status"], "deferred", "{answer}");
-    assert_eq!(answer["code"], "HUB_ACTIVE_WORK");
-    assert!(!locator.updates().exists());
-}
-
-#[test]
-fn a_configured_but_missing_hub_state_dir_refuses_instead_of_absent() {
-    let root = temp("configured-missing");
-    let app = app_at(&root, "0.0.9", 1);
-    let mut locator = root.locator(&app);
-    locator.hub_state = root.path().join("app-data/hub-state");
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-    let status = hub_status(&locator, &limits());
-
-    assert_eq!(answer["status"], "unavailable");
-    assert_eq!(answer["code"], "HUB_STATE_UNVERIFIED");
-    assert!(!locator.updates().exists(), "nothing is created");
-    assert_eq!(status["status"], "refused");
-    assert_eq!(status["code"], "HUB_STATE_UNVERIFIED");
-}
-
-#[test]
-fn a_configured_hub_state_dir_that_is_not_a_directory_refuses() {
-    let root = temp("configured-file");
-    let app = app_at(&root, "0.0.9", 1);
-    let mut locator = root.locator(&app);
-    locator.hub_state = root.path().join("app-data/hub-state");
-    fs::create_dir_all(locator.hub_state.parent().unwrap()).unwrap();
-    fs::write(&locator.hub_state, "not a directory").unwrap();
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["code"], "HUB_STATE_UNVERIFIED");
-    assert!(!locator.updates().exists());
-}
-
-#[test]
-fn an_absent_managed_hub_state_dir_refuses_instead_of_absent() {
-    let root = temp("managed-absent");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    // The Hub has never published a control directory here: the association is unverified, so
-    // this app cannot prove no Hub is running.
-    fs::remove_dir_all(&locator.hub_state).unwrap();
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-    let status = hub_status(&locator, &limits());
-
-    assert_eq!(answer["status"], "unavailable");
-    assert_eq!(answer["code"], "HUB_STATE_UNVERIFIED");
-    assert!(!locator.updates().exists(), "nothing is created");
-    assert_eq!(status["status"], "refused");
-    assert_eq!(status["code"], "HUB_STATE_UNVERIFIED");
-}
-
-#[test]
-fn a_managed_hub_state_dir_without_control_files_is_no_hub() {
-    let root = temp("managed-empty");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    assert!(locator.hub_state.is_dir());
-    assert!(!locator.hub_state.join("hub.pid").exists());
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
-}
-
-// --- The drain and the refusals -----------------------------------------------------
-
-#[test]
-fn idle_hub_is_signalled_and_the_update_prepares() {
-    let root = temp("drain");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let mut hub = HubChild::start(&locator, &hub_body(&[], 0, 0, 0));
-    assert!(!port_closed(hub.port), "the fake Hub holds its port");
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    assert!(port_closed(hub.port), "the drain waited for the port");
-    assert!(hub.exited(), "the SIGINT ended the recorded pid");
     let marker = read_json(&locator.marker()).unwrap().unwrap();
     assert_eq!(marker["target"], "0.1.0");
     assert_eq!(marker["targetBuild"], Value::Null);
@@ -533,98 +200,7 @@ fn idle_hub_is_signalled_and_the_update_prepares() {
         "the backup is the app the install replaces"
     );
     assert!(alive(marker["helper"].as_u64().unwrap() as u32), "the helper supervises");
-}
-
-#[test]
-fn a_hub_whose_pid_is_not_the_listener_is_refused() {
-    let root = temp("unverified-hub");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let mut hub = HubChild::start(&locator, &hub_body(&[], 0, 0, 0));
-    // A pid that holds nothing: the port belongs to the child, the file to this test.
-    fs::write(
-        locator.hub_state.join("hub.pid"),
-        format!("{}\n", std::process::id()),
-    )
-    .unwrap();
-
-    let status = hub_status(&locator, &limits());
-    assert_eq!(status["code"], "HUB_CONTROL_UNVERIFIED", "{status}");
-    assert_eq!(status["pid"], Value::Null, "an unverified pid is not reported");
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["status"], "unavailable");
-    assert_eq!(answer["code"], "HUB_CONTROL_UNVERIFIED");
-    assert!(!locator.updates().exists(), "no backup after a refused drain");
-    assert!(!hub.exited(), "a pair that does not agree is never signalled");
-}
-
-#[test]
-fn a_live_hub_that_does_not_answer_is_refused() {
-    let root = temp("mute-hub");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    // A listener that never answers, beside the pid of a live process: the Hub may still be
-    // working, so its silence is not evidence that it is gone.
-    let mute = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = mute.local_addr().unwrap().port();
-    fs::create_dir_all(&locator.hub_state).unwrap();
-    fs::write(locator.hub_state.join("hub.port"), format!("{port}\n")).unwrap();
-    fs::write(
-        locator.hub_state.join("hub.pid"),
-        format!("{}\n", std::process::id()),
-    )
-    .unwrap();
-
-    let status = hub_status(&locator, &limits());
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(status["status"], "refused", "{status}");
-    assert_eq!(status["code"], "HUB_CONTROL_UNVERIFIED");
-    assert_eq!(answer["status"], "unavailable");
-    assert_eq!(answer["code"], "HUB_CONTROL_UNVERIFIED");
-    assert!(!locator.updates().exists(), "a silent Hub never installs an update");
-    drop(mute);
-}
-
-#[test]
-fn a_hub_status_without_active_work_is_refused() {
-    let root = temp("invalid-status");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let _hub = fake_hub(&locator, json!({ "cells": [] }).to_string());
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(answer["status"], "unavailable");
-    assert_eq!(answer["code"], "HUB_CONTROL_UNVERIFIED");
-    assert!(!locator.updates().exists());
-}
-
-#[test]
-fn a_demonstrably_dead_hub_lets_the_update_through() {
-    let root = temp("dead-hub");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let port = {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    fs::create_dir_all(&locator.hub_state).unwrap();
-    fs::write(locator.hub_state.join("hub.port"), format!("{port}\n")).unwrap();
-    fs::write(
-        locator.hub_state.join("hub.pid"),
-        format!("{}\n", a_pid_that_is_gone()),
-    )
-    .unwrap();
-
-    let status = hub_status(&locator, &limits());
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
-
-    assert_eq!(status["reachable"], false);
-    assert_eq!(status["pid"], Value::Null, "a dead pair has no trusted pid");
-    assert_eq!(answer["status"], "prepared", "{answer}");
+    assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
 }
 
 // --- Backup, settlement and rollback -------------------------------------------------
@@ -635,7 +211,7 @@ fn a_healthy_update_removes_its_backup() {
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
 
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     let marker = read_json(&locator.marker()).unwrap().unwrap();
     let helper = marker["helper"].as_u64().unwrap() as u32;
@@ -659,7 +235,7 @@ fn a_failed_start_restores_the_previous_app_and_reports_it() {
     let root = temp("rollback");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
 
     // The install landed the new app, which never reports health.
@@ -689,7 +265,7 @@ fn a_delayed_install_is_still_supervised() {
     let locator = root.locator(&app);
     let mut short = limits();
     short.health = 1;
-    let answer = prepare(&locator, &short, "0.1.0", None);
+    let answer = prepare(&locator, &short, "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
         .as_u64()
@@ -717,7 +293,7 @@ fn cancelling_settles_an_attempt_that_never_installed() {
     let root = temp("cancel");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
         .as_u64()
@@ -734,7 +310,7 @@ fn cancelling_settles_an_attempt_that_never_installed() {
     assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
 
     // Nothing supervises the state any more, so the next attempt may start.
-    let again = prepare(&locator, &limits(), "0.1.0", None);
+    let again = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(again["status"], "prepared", "{again}");
 }
 
@@ -749,7 +325,7 @@ fn a_preparation_does_not_abandon_another_app_s_attempt() {
     fs::create_dir_all(&backup).unwrap();
     let marker = read_json(&locator.marker()).unwrap().unwrap();
 
-    let refused = prepare(&locator, &limits(), "0.1.0", None);
+    let refused = prepare(&locator, &limits(), "0.1.0", None, 0);
 
     assert_eq!(refused["status"], "unavailable", "{refused}");
     assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
@@ -766,11 +342,11 @@ fn a_live_attempt_refuses_a_retry() {
     let root = temp("retry");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let first = prepare(&locator, &limits(), "0.1.0", None);
+    let first = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(first["status"], "prepared", "{first}");
     let marker = read_json(&locator.marker()).unwrap().unwrap();
 
-    let second = prepare(&locator, &limits(), "0.1.0", None);
+    let second = prepare(&locator, &limits(), "0.1.0", None, 0);
 
     assert_eq!(second["status"], "unavailable");
     assert_eq!(second["code"], "UPDATE_IN_PROGRESS");
@@ -789,7 +365,7 @@ fn an_abandoned_attempt_is_settled_by_the_next_one() {
     let locator = root.locator(&app);
     let mut impatient = limits();
     impatient.install = 1;
-    let first = prepare(&locator, &impatient, "0.1.0", None);
+    let first = prepare(&locator, &impatient, "0.1.0", None, 0);
     assert_eq!(first["status"], "prepared", "{first}");
     let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
         .as_u64()
@@ -797,7 +373,7 @@ fn an_abandoned_attempt_is_settled_by_the_next_one() {
     // The install never came, and the helper gave up supervising.
     wait_for("the helper to give up", || !alive(helper));
 
-    let second = prepare(&locator, &limits(), "0.1.0", None);
+    let second = prepare(&locator, &limits(), "0.1.0", None, 0);
 
     assert_eq!(second["status"], "prepared", "{second}");
     assert_eq!(backups(&locator).len(), 1, "one copy per attempt");
@@ -885,7 +461,7 @@ fn an_update_without_a_target_is_refused() {
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
 
-    let answer = prepare(&locator, &limits(), "   ", None);
+    let answer = prepare(&locator, &limits(), "   ", None, 0);
 
     assert_eq!(answer["status"], "unavailable");
     assert_eq!(answer["code"], "TARGET_REQUIRED");
@@ -915,7 +491,7 @@ fn an_expired_helper_refuses_begin_install() {
     let locator = root.locator(&app);
     let mut impatient = limits();
     impatient.install = 0;
-    let answer = prepare(&locator, &impatient, "0.1.0", None);
+    let answer = prepare(&locator, &impatient, "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     // No install ever came: the helper records the expiry and stops supervising.
     wait_for("the helper's expiry", || locator.expired().exists());
@@ -935,7 +511,7 @@ fn begin_install_keeps_a_delayed_replacement_supervised() {
     let mut prompt = limits();
     prompt.install = 1;
     prompt.health = 1;
-    let answer = prepare(&locator, &prompt, "0.1.0", None);
+    let answer = prepare(&locator, &prompt, "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
         .as_u64()
@@ -963,7 +539,7 @@ fn a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again() {
     let root = temp("interrupted");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let prepared = prepare(&locator, &limits(), "0.1.0", None);
+    let prepared = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(prepared["status"], "prepared", "{prepared}");
     let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
         .as_u64()
@@ -986,7 +562,7 @@ fn a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again() {
     assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
 
     // Nothing of the interrupted attempt blocks the next one.
-    let again = prepare(&locator, &limits(), "0.1.0", None);
+    let again = prepare(&locator, &limits(), "0.1.0", None, 0);
     assert_eq!(again["status"], "prepared", "{again}");
     assert_eq!(backups(&locator).len(), 1, "one attempt, one copy");
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
@@ -1027,7 +603,7 @@ fn begin_install_refuses_another_app_s_pending_update() {
 
 /// Drives a real rollback: prepare, replace the app without health, wait for the restore.
 fn roll_back(locator: &Locator, app: &Path) {
-    let answer = prepare(locator, &limits(), "0.1.0", None);
+    let answer = prepare(locator, &limits(), "0.1.0", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     write_version(app, "0.1.0", 2);
     wait_for("the rollback record", || locator.rollback().exists());
@@ -1043,7 +619,7 @@ fn a_rollback_record_is_archived_by_the_next_update() {
     let locator = root.locator(&app);
     roll_back(&locator, &app);
 
-    let answer = prepare(&locator, &limits(), "0.1.1", None);
+    let answer = prepare(&locator, &limits(), "0.1.1", None, 0);
 
     assert_eq!(answer["status"], "prepared", "{answer}");
     assert!(!locator.rollback().exists(), "the old outcome left the live slot");
@@ -1063,7 +639,7 @@ fn a_failed_preparation_keeps_the_previous_rollback_visible() {
 
     // A preparation that cannot read the app bundle fails before it commits anything.
     fs::remove_file(app.join("Contents/Info.plist")).unwrap();
-    let failed = prepare(&locator, &limits(), "0.1.1", None);
+    let failed = prepare(&locator, &limits(), "0.1.1", None, 0);
 
     assert_eq!(failed["status"], "unavailable", "{failed}");
     assert_eq!(failed["code"], "UPDATE_UNAVAILABLE");
@@ -1076,7 +652,7 @@ fn a_failed_preparation_keeps_the_previous_rollback_visible() {
 
     // Once a preparation succeeds, the record moves to history and the live slot is the attempt.
     write_version(&app, "0.0.9", 1);
-    let prepared = prepare(&locator, &limits(), "0.1.1", None);
+    let prepared = prepare(&locator, &limits(), "0.1.1", None, 0);
 
     assert_eq!(prepared["status"], "prepared", "{prepared}");
     assert!(!locator.rollback().exists());
@@ -1100,7 +676,7 @@ fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
     fs::remove_file(&obstacle).unwrap();
     fs::create_dir(&obstacle).unwrap();
 
-    let failed = prepare(&locator, &limits(), "0.1.1", None);
+    let failed = prepare(&locator, &limits(), "0.1.1", None, 0);
 
     assert_eq!(failed["status"], "unavailable", "{failed}");
     assert_eq!(failed["code"], "HELPER_UNWRITABLE");
@@ -1114,7 +690,7 @@ fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
 
     // The obstacle gone, the same preparation commits and archives the record.
     fs::remove_dir(&obstacle).unwrap();
-    let prepared = prepare(&locator, &limits(), "0.1.1", None);
+    let prepared = prepare(&locator, &limits(), "0.1.1", None, 0);
 
     assert_eq!(prepared["status"], "prepared", "{prepared}");
     assert!(!locator.rollback().exists());
@@ -1139,7 +715,7 @@ fn a_failed_backup_copy_removes_its_partial_tree_and_keeps_the_previous_record()
     let kept = json!({ "failedCopy": "/kept/app.app.failed-1", "restored": true });
     write_json(&locator.rollback(), &kept).unwrap();
 
-    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
 
     assert_eq!(answer["status"], "unavailable", "{answer}");
     assert_eq!(answer["code"], "BACKUP_FAILED");
@@ -1160,7 +736,7 @@ fn a_rollback_record_is_archived_by_a_cancel() {
     let locator = root.locator(&app);
     roll_back(&locator, &app);
 
-    let answer = prepare(&locator, &limits(), "0.1.1", None);
+    let answer = prepare(&locator, &limits(), "0.1.1", None, 0);
     assert_eq!(answer["status"], "prepared", "{answer}");
     let cancelled = cancel(&locator, &limits());
 
@@ -1177,7 +753,7 @@ fn repeated_healthy_updates_leave_no_backups() {
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
     for (version, build) in [("0.1.0", 2), ("0.1.1", 3)] {
-        assert_eq!(prepare(&locator, &limits(), version, None)["status"], "prepared");
+        assert_eq!(prepare(&locator, &limits(), version, None, 0)["status"], "prepared");
         write_version(&app, version, build);
         assert_eq!(complete(&locator, &limits())["status"], "cleared");
         assert!(backups(&locator).is_empty(), "settled backups do not accumulate");
@@ -1190,7 +766,7 @@ fn repeated_cancels_leave_no_backups() {
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
     for _ in 0..2 {
-        assert_eq!(prepare(&locator, &limits(), "0.1.0", None)["status"], "prepared");
+        assert_eq!(prepare(&locator, &limits(), "0.1.0", None, 0)["status"], "prepared");
         assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
         assert!(backups(&locator).is_empty(), "cancelled backups do not accumulate");
     }
@@ -1313,14 +889,14 @@ fn a_failed_switch_keeps_the_installed_app() {
 
 // --- The installed app's whole update life ------------------------------------------
 
-/// One app's updates in sequence, as the console drives them: an active cell defers, the same
-/// Hub then drains for a healthy install, and an install whose app never starts is restored.
+/// One app's updates in sequence, as the console drives them: active work defers, a drained Hub
+/// prepares a healthy install, and an install whose app never starts is restored.
 ///
 /// The release side is not repeated here: the signed manifest, its patch and the signature are
 /// proven by `tests/release/update-manifest.test.ts`. This test starts from the version the
 /// release lock and `nsh.json` publish, so the versions it installs are the ones a release names.
 #[test]
-fn the_update_lifecycle_defers_drains_settles_and_rolls_back() {
+fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
     let manifest: Value = serde_json::from_str(
         &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../nsh.json")).unwrap(),
     )
@@ -1331,19 +907,16 @@ fn the_update_lifecycle_defers_drains_settles_and_rolls_back() {
     let app = app_at(&root, version, build);
     let locator = root.locator(&app);
 
-    // An active cell defers the update before anything is copied, marked or signalled.
-    let mut hub = HubChild::start(&locator, &hub_body(&["QUEUED"], 0, 1, 0));
-    let deferred = prepare(&locator, &limits(), "0.2.0", Some(3));
+    // Active work defers the update before anything is copied, marked or started.
+    let deferred = prepare(&locator, &limits(), "0.2.0", Some(3), 2);
     assert_eq!(deferred["status"], "deferred", "{deferred}");
     assert_eq!(deferred["code"], "HUB_ACTIVE_WORK");
-    assert!(!hub.exited(), "a deferring Hub is never signalled");
+    assert_eq!(deferred["reason"], "the Hub has 2 active task(s) in flight");
     assert!(!locator.updates().exists(), "a deferred update touches no state");
 
-    // The work finished: the same Hub drains and the install is prepared.
-    fs::write(locator.hub_state.join("status.json"), hub_body(&[], 0, 0, 0)).unwrap();
-    let prepared = prepare(&locator, &limits(), "0.2.0", Some(3));
+    // The work finished: the drained Hub lets the install be prepared.
+    let prepared = prepare(&locator, &limits(), "0.2.0", Some(3), 0);
     assert_eq!(prepared["status"], "prepared", "{prepared}");
-    wait_for("the drained Hub to exit", || hub.exited());
     let pending = update_status(&locator);
     assert_eq!(pending["status"], "pending", "{pending}");
     assert_eq!(pending["previousVersion"], version);
@@ -1358,7 +931,7 @@ fn the_update_lifecycle_defers_drains_settles_and_rolls_back() {
     assert_eq!(update_status(&locator)["status"], "idle");
 
     // 0.3.0 installs but never reports health: the helper restores 0.2.0 and keeps the failed app.
-    let prepared = prepare(&locator, &limits(), "0.3.0", Some(4));
+    let prepared = prepare(&locator, &limits(), "0.3.0", Some(4), 0);
     assert_eq!(prepared["status"], "prepared", "{prepared}");
     assert_eq!(begin_install(&locator)["status"], "begun");
     write_version(&app, "0.3.0", 4);

@@ -4,7 +4,7 @@
  */
 import type { ArchiveEntry } from "@mstar-factory/node";
 
-// `.ts` specifiers keep `node cli.ts` runnable: type stripping does not map `./x.js` to `./x.ts`.
+// `.ts` specifiers match the Node-free domain modules and type-stripping consumers.
 import { redact } from "./foreman-redact.ts";
 import {
   EVENT_TEXT,

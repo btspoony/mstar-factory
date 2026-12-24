@@ -9,8 +9,6 @@ interface AppDataPaths {
   readonly dataDir: string;
   /** Hub state, lease DB, token and the installed runtime root. */
   readonly hubState: string;
-  /** The managed dsh home. */
-  readonly dshHome: string;
   /** Shared lock files. */
   readonly locks: string;
   /** Application logs. */
@@ -36,7 +34,6 @@ export function appDataPaths(dataDir: string | null): AppDataPaths | null {
   return {
     dataDir: root,
     hubState: `${root}/hub-state`,
-    dshHome: `${root}/runtime/dsh`,
     locks: `${root}/locks`,
     logs: `${root}/logs`,
     artifacts: `${root}/artifacts`,

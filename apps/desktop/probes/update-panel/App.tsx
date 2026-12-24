@@ -8,7 +8,7 @@ import type { UpdaterState } from "../../src/updater";
 // app cannot drive a real rollback helper.
 const state = signal<UpdaterState>({
   status: "idle",
-  lock: { appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" },
+  lock: { appVersion: "0.1.0" },
   updateVersion: null,
   received: null,
   total: null,

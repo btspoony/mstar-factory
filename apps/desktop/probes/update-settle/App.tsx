@@ -10,7 +10,7 @@ import { createUpdater, type NativeUpdaterModule, type NshUpdaterApi, type Updat
 // implementation the mirror keeps the pending line and the test fails.
 const SEED: UpdaterState = {
   status: "idle",
-  lock: { appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" },
+  lock: { appVersion: "0.1.0" },
   updateVersion: null,
   received: null,
   total: null,
@@ -42,8 +42,7 @@ const updater: NshUpdaterApi = {
 };
 
 const native: NativeUpdaterModule = {
-  releaseLock: () => Promise.resolve(JSON.stringify({ appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" })),
-  hubStatus: () => Promise.resolve(JSON.stringify({ status: "idle", reachable: false })),
+  releaseLock: () => Promise.resolve(JSON.stringify({ appVersion: "0.1.0" })),
   prepareUpdate: () => Promise.resolve(JSON.stringify({ status: "prepared" })),
   beginInstall: () => Promise.resolve(JSON.stringify({ status: "begun" })),
   completeUpdate: () => Promise.resolve(JSON.stringify({ status: "cleared" })),

@@ -1,12 +1,11 @@
 //! The desktop host's native Rust, an nshm of its own (`nsh.json` `"dependencies"`): what
 //! `App.tsx` and `src/updater.ts` import from `updater-native`.
 //!
-//! It is the whole-app update coordinator's native half — the release lock, the Hub drain, the
-//! backup and the rollback helper — because TSX keeps no filesystem, process or network grants.
+//! It is the whole-app update coordinator's native half — the release lock, the active-work gate,
+//! the backup and the rollback helper — because TSX keeps no filesystem or process grants.
 //! Each function answers with JSON text that `src/updater.ts` parses: a refusal is a named `code`
 //! beside a `reason` a person can read, never a thrown surprise. The work itself runs off the
-//! engine thread ([`coordinator::off_thread`]), so the console keeps painting through a drain or a
-//! backup.
+//! engine thread ([`coordinator::off_thread`]), so the console keeps painting through a backup.
 
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -27,8 +26,7 @@ pub struct Updater;
 
 #[module]
 impl Updater {
-    /// The release lock this build carries: `{ appVersion, node, dsh }`, the versions the app, the
-    /// Hub and the runtimes it installs are one release of.
+    /// The release lock this build carries: `{ appVersion }`, the version the app is released as.
     pub async fn release_lock() -> Result<String, String> {
         match coordinator::release_lock() {
             Ok(lock) => Ok(lock.to_string()),
@@ -36,22 +34,14 @@ impl Updater {
         }
     }
 
-    /// What the Hub this machine runs is doing: `{ status, reachable, port, pid, activeCells,
-    /// pendingLandings, code, reason }`. Active work is why an update defers; a Hub that cannot be
-    /// proven gone refuses with `HUB_CONTROL_UNVERIFIED` instead of being treated as absent, and a
-    /// Hub state directory this process cannot inspect refuses `HUB_STATE_UNVERIFIED`. The state
-    /// directory is always `<data dir>/hub-state`; no environment variable selects another one.
-    pub async fn hub_status() -> String {
-        off_locator(|locator| coordinator::hub_status(&locator, &Limits::default())).await
-    }
-
-    /// Prepares one install of `target` (and `build` when the update names one): refuses while
-    /// another attempt or the Hub is live, then copies the app aside and starts the rollback
-    /// helper. Answers `{ status: "prepared" | "deferred" | "unavailable", code, reason }`; a
-    /// deferred or unavailable answer leaves the app, the state directory and the Hub untouched.
-    pub async fn prepare_update(target: String, build: Option<u64>) -> String {
+    /// Prepares one install of `target` (and `build` when the update names one): defers while the
+    /// in-process Hub has `active_work` tasks in flight or another attempt is live, then copies
+    /// the app aside and starts the rollback helper. Answers `{ status: "prepared" | "deferred" |
+    /// "unavailable", code, reason }`; a deferred or unavailable answer leaves the app and the
+    /// state directory untouched.
+    pub async fn prepare_update(target: String, build: Option<u64>, active_work: u64) -> String {
         off_locator(move |locator| {
-            coordinator::prepare(&locator, &Limits::default(), &target, build)
+            coordinator::prepare(&locator, &Limits::default(), &target, build, active_work)
         })
         .await
     }

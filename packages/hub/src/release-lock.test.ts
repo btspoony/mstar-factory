@@ -6,12 +6,10 @@ import { APP_RELEASE_LOCK, loadReleaseLock, parseReleaseLock } from "./release-l
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 describe("release lock", () => {
-  it("carries an exact app, Node and dsh version and their Node range", () => {
+  it("carries only an exact app version", () => {
     expect(Object.isFrozen(APP_RELEASE_LOCK)).toBe(true);
-    for (const version of [APP_RELEASE_LOCK.appVersion, APP_RELEASE_LOCK.node, APP_RELEASE_LOCK.dsh]) {
-      expect(version).toMatch(EXACT_VERSION);
-    }
-    expect(APP_RELEASE_LOCK.nodeRange).toMatch(/^(?:\^|>=)\d+\.\d+\.\d+(?:\s*\|\|\s*(?:\^|>=)\d+\.\d+\.\d+)*$/);
+    expect(Object.keys(APP_RELEASE_LOCK)).toEqual(["appVersion"]);
+    expect(APP_RELEASE_LOCK.appVersion).toMatch(EXACT_VERSION);
   });
 
   it("agrees with the desktop manifest", () => {
@@ -23,30 +21,13 @@ describe("release lock", () => {
   });
 
   it.each([
-    [
-      "a missing version",
-      '{"appVersion":"0.1.0","node":"24.23.0","nodeRange":"^24.22.3 || >=26.13.1"}',
-    ],
-    [
-      "a non-exact version",
-      '{"appVersion":"0.1","node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"^24.22.3"}',
-    ],
-    [
-      "a non-string version",
-      '{"appVersion":1,"node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"^24.22.3"}',
-    ],
-    [
-      "a missing nodeRange",
-      '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3"}',
-    ],
-    [
-      "a range outside the ^ and >= grammar",
-      '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"~24.22.3"}',
-    ],
-    [
-      "an unknown key",
-      '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","nodeRange":"^24.22.3","extra":"x"}',
-    ],
+    ["a missing appVersion", '{"node":"24.23.0"}'],
+    ["a non-exact appVersion", '{"appVersion":"0.1"}'],
+    ["a non-string appVersion", '{"appVersion":1}'],
+    ["an unknown node key", '{"appVersion":"0.1.0","node":"24.23.0"}'],
+    ["an unknown dsh key", '{"appVersion":"0.1.0","dsh":"0.3.0-rc.1"}'],
+    ["an unknown nodeRange key", '{"appVersion":"0.1.0","nodeRange":"^24.22.3"}'],
+    ["an unknown extra key", '{"appVersion":"0.1.0","extra":"x"}'],
     ["a non-object", "[]"],
     ["malformed JSON", "appVersion: 0.1.0"],
   ])("refuses %s", (_label, text) => {

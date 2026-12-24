@@ -9,7 +9,7 @@ import { createEngineFlow } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
-import { holdHubStore } from "./src/store-nsh";
+import { holdSingleProcessHub } from "./src/single-process-hub";
 import { appUpdater } from "./src/updater";
 
 const TITLE = "Morning Star Factory";
@@ -111,9 +111,9 @@ function Shell() {
     const unsubscribe = engines.subscribe(applyJourney);
     applyJourney();
     engines.start();
-    // The app's one handle on the Hub's store lives as long as the mount: the helper closes it on
-    // teardown and reports a failed open with its original error.
-    const releaseHub = holdHubStore();
+    // The in-process Hub runtime lives as long as the mount: the holder disposes it on teardown
+    // and reports a failed open with its original error.
+    const releaseHub = holdSingleProcessHub();
     return () => {
       unsubscribe();
       releaseHub();

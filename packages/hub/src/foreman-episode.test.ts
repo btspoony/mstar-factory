@@ -25,11 +25,13 @@ import type {
 } from "./external-brain-port.ts";
 import {
   EPISODE_DEADLINE_MS,
+  EPISODE_REASONS,
   EVENT_TEXT,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
   OUTCOME_UNSUCCESSFUL,
+  WAKE_REFUSALS,
   createForemanEpisodeService,
   type ForemanEpisodeDeps,
   type ForemanEpisodeEvent,
@@ -592,16 +594,125 @@ describe("foreman episode service", () => {
     expect(alarms).toContain("restart reclaim unproven: alive");
   });
 
-  it("records the headless session's pgid for restart recovery", async () => {
+  it("records the headless session's pgid when the port reports one", async () => {
     const db = await open(await newDir());
     const brain = fakeBrain({ pgid: 61 });
     const { service } = rig(db, brain);
 
-    expect(await service.wake(input())).toEqual({ status: "sealed" });
+    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
     const row = db.connection
       .prepare("SELECT pgid FROM foreman_episode_processes WHERE factory_id = ? AND episode_id = ?")
       .get(FACTORY, "cell.ready:cell-1") as unknown as { readonly pgid: number } | undefined;
     expect(row?.pgid).toBe(61);
+
+    const plain = fakeBrain();
+    const { service: plainService } = rig(db, plain);
+    expect(await plainService.wake(input("cell-2"))).toEqual({ status: "sealed" });
+    const missing = db.connection
+      .prepare("SELECT pgid FROM foreman_episode_processes WHERE factory_id = ? AND episode_id = ?")
+      .get(FACTORY, "cell.ready:cell-2");
+    expect(missing).toBeUndefined();
+  });
+
+  it("restart recovery reclaims a recorded headless pgid, self-healing when gone and latching when alive", async () => {
+    async function headlessCrash(): Promise<LeaseDb> {
+      const db = await open(await newDir());
+      const headless = fakeBrain({
+        pgid: 61,
+        turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "interrupted" }),
+        close: () => ({ pgid: 61, treeState: "alive" }),
+      });
+      const { service } = rig(db, headless);
+      expect(await service.wake(input("cell-1"))).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
+      // The interrupted episode is still open in the archive and holds the headless session's pgid.
+      openEpisode(db, {
+        factoryId: FACTORY,
+        episodeId: "cell.ready:cell-1",
+        snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+      });
+      return db;
+    }
+
+    const goneReclaimed: number[] = [];
+    const gone = fakeBrain({
+      reclaim: (pgid) => {
+        goneReclaimed.push(pgid);
+        return { ok: true, value: { pgid, treeState: "gone" } };
+      },
+    });
+    const { service: healed, alarms: healedAlarms } = rig(await headlessCrash(), gone);
+    expect(await healed.wake(input("cell-2"))).toEqual({ status: "sealed" });
+    expect(goneReclaimed).toEqual([61]);
+    expect(healedAlarms).toEqual([]);
+
+    const aliveReclaimed: number[] = [];
+    const alive = fakeBrain({
+      reclaim: (pgid) => {
+        aliveReclaimed.push(pgid);
+        return { ok: true, value: { pgid, treeState: "alive" } };
+      },
+    });
+    const { service: latched, alarms: latchedAlarms } = rig(await headlessCrash(), alive);
+    expect(await latched.wake(input("cell-2"))).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
+    expect(aliveReclaimed).toEqual([61]);
+    expect(latchedAlarms).toEqual(["restart reclaim unproven: alive"]);
+  });
+
+  it("refuses a queued wake when stop arrives while restart recovery is pending", async () => {
+    const db = await open(await newDir());
+    seedOrphan(db, 55);
+    const brain = fakeBrain();
+    let releaseReclaim!: () => void;
+    brain.port.reclaim = (pgid) =>
+      new Promise<ExternalBrainResult<ExternalBrainReclaimProof>>((resolve) => {
+        releaseReclaim = () => resolve({ ok: true, value: { pgid, treeState: "gone" } });
+      });
+    const { service } = rig(db, brain);
+
+    const wake = service.wake(input("cell-2"));
+    for (let step = 0; step < 100 && releaseReclaim === undefined; step += 1) await Promise.resolve();
+    expect(releaseReclaim).toBeDefined();
+    const stopping = service.stop();
+    releaseReclaim();
+
+    expect(await wake).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    await stopping;
+    expect(brain.openCalls).toHaveLength(0);
+    expect(transitions(db, "cell-2")).toEqual(["opened", "refused"]);
+  });
+
+  it("refuses a human turn when stop arrives while restart recovery is pending", async () => {
+    const db = await open(await newDir());
+    seedOrphan(db, 55);
+    const brain = fakeBrain();
+    let releaseReclaim!: () => void;
+    brain.port.reclaim = (pgid) =>
+      new Promise<ExternalBrainResult<ExternalBrainReclaimProof>>((resolve) => {
+        releaseReclaim = () => resolve({ ok: true, value: { pgid, treeState: "gone" } });
+      });
+    const { service } = rig(db, brain);
+
+    const turn = service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    for (let step = 0; step < 100 && releaseReclaim === undefined; step += 1) await Promise.resolve();
+    expect(releaseReclaim).toBeDefined();
+    const stopping = service.stop();
+    releaseReclaim();
+
+    expect(await turn).toEqual({ status: "refused", reason: "hub-stopping" });
+    await stopping;
+    expect(brain.openCalls).toHaveLength(0);
+  });
+});
+
+describe("closed reason sets", () => {
+  it("pins the wake refusal and episode reason sets", () => {
+    expect(WAKE_REFUSALS).toEqual([
+      "unmeasurable",
+      "over-bound",
+      "unavailable",
+      "HOST_AUTH_UNAVAILABLE",
+    ]);
+    expect(EPISODE_REASONS).toEqual(["turn-failed", "unreclaimed", "hub-stopping"]);
   });
 });
 

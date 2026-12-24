@@ -5,6 +5,7 @@ import {
   installAndRestart,
   type AppUpdate,
 } from "nsh/updater";
+import { hubActivity } from "./single-process-hub";
 
 /** The update flow as the console shows it: `idle` is the resting state;
  * `checking`, `downloading` and `installing` are busy; `available`, `ready`
@@ -26,8 +27,6 @@ export type UpdaterStatus =
 /** The release lock this build carries, read from the native coordinator. */
 interface ReleaseLock {
   readonly appVersion: string;
-  readonly node: string;
-  readonly dsh: string;
 }
 
 /** The rollback state as the native helper reports it (the
@@ -87,12 +86,11 @@ interface CancelAnswer {
 }
 
 /** The `Promise<string>` JSON methods of the `updater-native` nshm. TSX
- * keeps no filesystem, process or network grant; the module owns the Hub
- * reads, the update state and the rollback helper. */
+ * keeps no filesystem or process grant; the module owns the update state
+ * and the rollback helper. */
 export interface NativeUpdaterModule {
   releaseLock(): Promise<string>;
-  hubStatus(): Promise<string>;
-  prepareUpdate(target: string, build?: number | null): Promise<string>;
+  prepareUpdate(target: string, build?: number | null, activeWork?: number): Promise<string>;
   beginInstall(): Promise<string>;
   completeUpdate(): Promise<string>;
   cancelUpdate(): Promise<string>;
@@ -109,10 +107,11 @@ export interface NshUpdaterApi {
 }
 
 /** Test seams, as `src/shortcut.ts`'s `ShortcutOptions`: a fake NSH updater,
- * a fake native module, or neither. */
+ * a fake native module, an in-process activity gate, or none of them. */
 interface UpdaterOptions {
   updater?: NshUpdaterApi;
   native?: NativeUpdaterModule | null;
+  hub?: { activeWork(): number; drain(): Promise<void>; resume?(): Promise<void> };
 }
 
 /** The console's one update state: the version lock, the found update's
@@ -142,11 +141,12 @@ export interface UpdaterControl {
    * attempt. */
   check(): Promise<void>;
   download(): Promise<void>;
-  /** Prepares the found update natively (`prepareUpdate(update.version)`),
-   * then `beginInstall()` immediately before `installAndRestart`; a
-   * deferred or refused preparation never installs, and a failed install
-   * withdraws the attempt with `cancelUpdate()` — a failed withdrawal is
-   * surfaced with a `recovery: "cancel"` retry. */
+  /** Prepares the found update natively with `prepareUpdate(update.version, null,
+   * hub.activeWork())` before touching the in-process Hub, so a deferred or refused
+   * preparation leaves it running. Only a `prepared` answer drains the Hub
+   * (`hub.drain()`), then `beginInstall()` runs immediately before `installAndRestart`;
+   * a failed begin or install resumes the Hub and withdraws the attempt with
+   * `cancelUpdate()` — a failed withdrawal is surfaced with a `recovery: "cancel"` retry. */
   restart(): Promise<void>;
   /** After the app mounts, and retryable from the UI: settles a started
    * update with the native `completeUpdate()` and refreshes the preserved
@@ -236,10 +236,8 @@ function nullableRefusalFields(value: Record<string, unknown>): { code: string |
 
 function validateLock(value: unknown): ReleaseLock {
   const lock = asFields(value, "releaseLock");
-  if (typeof lock.appVersion !== "string" || typeof lock.node !== "string" || typeof lock.dsh !== "string") {
-    throw invalidPayload("releaseLock");
-  }
-  return { appVersion: lock.appVersion, node: lock.node, dsh: lock.dsh };
+  if (typeof lock.appVersion !== "string") throw invalidPayload("releaseLock");
+  return { appVersion: lock.appVersion };
 }
 
 function validatePrepare(value: unknown): PrepareAnswer {
@@ -306,6 +304,7 @@ interface NativeUpdaterBinding {
 }
 
 export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
+  const hub = options.hub;
   const updater = options.updater ?? {
     checkForUpdate,
     downloadUpdate: (onProgress) => downloadUpdate(onProgress),
@@ -380,12 +379,25 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     }
   }
 
+  /** Resumes a Hub drained for a prepared install that did not begin or failed; a
+   * resume failure is logged, never allowed to mask the install error. */
+  async function resumeHub(): Promise<void> {
+    if (hub?.resume === undefined) return;
+    try {
+      await hub.resume();
+    } catch (error) {
+      const refusal = namedError(error);
+      console.error(`updater: the Hub could not resume after a failed install: ${refusal.code}: ${refusal.reason}`);
+    }
+  }
+
   /** Preserves the install failure and, when the withdrawal fails too,
    * keeps the operation busy until the withdrawal settles, then shows both
    * refusals: the install error as the main code/reason, the withdrawal
    * refusal as the recovery detail a 重试撤回 retry acts on. */
   async function failInstall(mine: number, error: unknown) {
     const refusal = namedError(error);
+    await resumeHub();
     const withdrawal = await cancelNative();
     if (mine !== generation) return;
     if (withdrawal) {
@@ -452,7 +464,8 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     set({ status: "installing", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
     let prepare: PrepareAnswer;
     try {
-      prepare = await fetchNative("prepareUpdate", "prepareUpdate", validatePrepare, version);
+      const activeWork = hub ? hub.activeWork() : 0;
+      prepare = await fetchNative("prepareUpdate", "prepareUpdate", validatePrepare, version, null, activeWork);
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
@@ -468,15 +481,23 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       }
       return;
     }
+    try {
+      if (hub) await hub.drain();
+    } catch (error) {
+      await failInstall(mine, error);
+      return;
+    }
+    if (mine !== generation) {
+      await resumeHub();
+      return;
+    }
     let begin: BeginAnswer;
     try {
       begin = await fetchNative("beginInstall", "beginInstall", validateBegin);
     } catch (error) {
-      if (mine !== generation) return;
       await failInstall(mine, error);
       return;
     }
-    if (mine !== generation) return;
     if (begin.status !== "begun") {
       await failInstall(mine, {
         code: begin.code ?? "UPDATE_EXPIRED",
@@ -484,12 +505,12 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       });
       return;
     }
+    if (mine !== generation) return;
     try {
       await updater.installAndRestart();
       if (mine !== generation) return;
       set({ status: "verifying" });
     } catch (error) {
-      if (mine !== generation) return;
       await failInstall(mine, error);
     }
   }
@@ -669,6 +690,6 @@ let singleton: UpdaterControl | null = null;
  * `updater-native` nshm is not compiled (a test run, say) — the console
  * then reports the coordinator as unavailable instead of crashing. */
 export function appUpdater(): UpdaterControl {
-  singleton ??= createUpdater();
+  singleton ??= createUpdater({ hub: hubActivity() });
   return singleton;
 }

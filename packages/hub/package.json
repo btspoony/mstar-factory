@@ -5,17 +5,13 @@
   "type": "module",
   "main": "src/index.ts",
   "dependencies": {
-    "@mstar-factory/node": "workspace:*",
-    "ws": "^8.23.1"
+    "@mstar-factory/node": "workspace:*"
   },
   "scripts": {
-    "dev": "vite-node --script src/dev.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests"
   },
   "devDependencies": {
-    "@types/node": "^24.19.4",
-    "@types/ws": "^8.18.2",
-    "vite-node": "3.2.4"
+    "@types/node": "^24.19.4"
   }
 }

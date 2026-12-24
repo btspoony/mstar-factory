@@ -73,8 +73,15 @@ export const OUTCOME_ROTATED: Readonly<Record<SealReason, string>> = {
   restart: "episode sealed (restart), child reclaimed",
 };
 
-type WakeRefusal = "unmeasurable" | "over-bound" | "unavailable" | "HOST_AUTH_UNAVAILABLE";
-type EpisodeReason = "turn-failed" | "unreclaimed" | "hub-stopping";
+export const WAKE_REFUSALS = [
+  "unmeasurable",
+  "over-bound",
+  "unavailable",
+  "HOST_AUTH_UNAVAILABLE",
+] as const;
+export type WakeRefusal = (typeof WAKE_REFUSALS)[number];
+export const EPISODE_REASONS = ["turn-failed", "unreclaimed", "hub-stopping"] as const;
+export type EpisodeReason = (typeof EPISODE_REASONS)[number];
 export interface WakeInput {
   readonly factoryId: FactoryId;
   readonly cellId: CellId;
@@ -138,6 +145,13 @@ export interface ForemanEpisodeService {
   stop(): Promise<void>;
 }
 
+/** A pending timer never keeps the Hub's process alive on its own. */
+function unrefTimer(timer: unknown): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
+}
+
 /** The stored Identity snapshot is the only standing source; any other shape has no fallback. */
 function standingOf(snapshot: string): string | undefined {
   let parsed: unknown;
@@ -152,6 +166,9 @@ function standingOf(snapshot: string): string | undefined {
 }
 
 type RefusalReason = WakeRefusal | "hub-stopping" | "unreclaimed";
+
+const isWakeRefusal = (reason: RefusalReason): reason is WakeRefusal =>
+  (WAKE_REFUSALS as readonly string[]).includes(reason);
 
 interface QueuedWake {
   readonly input: WakeInput;
@@ -174,14 +191,13 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     deps.setTimer ??
     ((callback: () => void, delayMs: number): unknown => {
       const timer = setTimeout(callback, delayMs);
-      // A pending deferral never keeps the Hub's process alive on its own.
-      timer.unref?.();
+      unrefTimer(timer);
       return timer;
     });
   const clearTimer =
     deps.clearTimer ??
     ((handle: unknown): void => {
-      clearTimeout(handle as NodeJS.Timeout);
+      clearTimeout(handle as number);
     });
 
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
@@ -290,12 +306,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       occurredAt: at,
       text: OUTCOME_REFUSED,
     });
-    if (
-      reason === "unmeasurable" ||
-      reason === "over-bound" ||
-      reason === "unavailable" ||
-      reason === "HOST_AUTH_UNAVAILABLE"
-    ) {
+    if (isWakeRefusal(reason)) {
       publish({ factoryId, cellId, status: "refused", reason });
       return { status: "refused", reason };
     }
@@ -329,6 +340,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
     // Settle the previous Hub's open episodes before this wake can launch.
     await ensureRecovered();
+    if (stopped) return refuse(item, "hub-stopping");
     if (latched) return refuse(item, "unreclaimed");
     residentFor(factoryId);
 
@@ -387,7 +399,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       controller.abort();
       session.cancel();
     }, EPISODE_DEADLINE_MS);
-    deadline.unref?.();
+    unrefTimer(deadline);
     let result: ExternalBrainResult<void>;
     try {
       result = await session.turn(
@@ -700,6 +712,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   service.turn = async (input) => {
     if (stopped) return { status: "refused", reason: "hub-stopping" };
     await ensureRecovered();
+    if (stopped) return { status: "refused", reason: "hub-stopping" };
     const resident = residentFor(input.factoryId);
     if (latched) return { status: "refused", reason: "latched" };
     admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);

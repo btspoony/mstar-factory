@@ -5,6 +5,15 @@
   "build": 2,
   "theme": "../../theme.json",
   "appearance": "system",
+  "resolve": {
+    "alias": {
+      "@mstar-factory/node": "../../src/nsh-node-domain.ts",
+      "node:path": "../../src/nsh-shims/node-path.ts",
+      "node:crypto": "../../src/nsh-shims/node-crypto.ts",
+      "node:fs": "../../src/nsh-shims/node-fs.ts",
+      "node:fs/promises": "../../src/nsh-shims/node-fs-promises.ts"
+    }
+  },
   "macos": {
     "activationPolicy": "regular",
     "infoPlist": {
@@ -18,9 +27,27 @@
     "application": true,
     "clipboard": true,
     "windows": {
-      "kinds": ["normal"],
-      "levels": ["normal"],
+      "kinds": [
+        "normal"
+      ],
+      "levels": [
+        "normal"
+      ],
       "max": 1
+    }
+  },
+  "dependencies": {
+    "updater-native": {
+      "path": "../../ext/updater-native"
+    },
+    "mstar-store": {
+      "path": "../../ext/mstar-store"
+    },
+    "agents-hub-nshm": {
+      "version": "0.2.1",
+      "features": [
+        "all-drivers"
+      ]
     }
   }
 }

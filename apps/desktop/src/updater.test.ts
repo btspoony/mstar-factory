@@ -7,7 +7,7 @@ import {
   type UpdaterControl,
 } from "./updater";
 
-const LOCK = { appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" };
+const LOCK = { appVersion: "0.1.0" };
 const UPDATE: AppUpdate = { version: "0.2.0", url: "https://example.test/a.zip", canInstall: true, shell: false };
 
 function json(value: unknown): string {
@@ -81,11 +81,13 @@ function fakeUpdater(overrides: Partial<NshUpdaterApi> = {}, sink: string[] | nu
 
 /** A fake native coordinator: JSON strings in, validated answers out, every
  * call recorded. */
-function fakeNative(overrides: Partial<Record<string, () => Promise<string>>> = {}, sink: string[] | null = null) {
+function fakeNative(
+  overrides: Partial<Record<string, (...args: unknown[]) => Promise<string>>> = {},
+  sink: string[] | null = null,
+) {
   const calls: { method: string; args: unknown[] }[] = [];
   const impl: Record<string, (...args: never[]) => Promise<string>> = {
     releaseLock: () => Promise.resolve(json(LOCK)),
-    hubStatus: () => Promise.resolve(json({ status: "idle", reachable: false })),
     prepareUpdate: () => Promise.resolve(json({ status: "prepared" })),
     beginInstall: () => Promise.resolve(json({ status: "begun" })),
     completeUpdate: () => Promise.resolve(json({ status: "cleared" })),
@@ -140,35 +142,63 @@ test("restart hands the exact target version to prepareUpdate and begins the ins
   // The fake install resolves: the real app is mid-restart, settling its rollback point.
   expect(control.state().status).toBe("verifying");
   const prepare = calls.find((call) => call.method === "prepareUpdate");
-  expect(prepare?.args).toEqual(["0.2.0"]);
+  expect(prepare?.args).toEqual(["0.2.0", null, 0]);
   // One shared order across the native module and the NSH updater:
   // beginInstall runs immediately before installAndRestart, after prepareUpdate.
   expect(order.slice(-3)).toEqual(["prepareUpdate", "beginInstall", "installAndRestart"]);
   expect(updater.calls).toEqual(["checkForUpdate", "downloadUpdate", "installAndRestart"]);
 });
 
-test("a deferred preparation keeps the update; retrying the same controller after the Hub drains does not re-download", async () => {
-  let drained = false;
+test("a deferred preparation keeps the update and the Hub running; retrying after work drains does not re-download", async () => {
+  let active = 1;
+  const order: string[] = [];
+  let resumed = 0;
+  const hub = {
+    activeWork: () => active,
+    drain: () => {
+      order.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      resumed += 1;
+      order.push("resume");
+      return Promise.resolve();
+    },
+  };
   const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  const { native, calls } = fakeNative({
-    prepareUpdate: () =>
-      Promise.resolve(
-        json(drained ? { status: "prepared" } : { status: "deferred", code: "HUB_ACTIVE_WORK", reason: "active cells" }),
-      ),
-  });
-  const control = createUpdater({ updater, native });
+  const { native, calls } = fakeNative(
+    {
+      prepareUpdate: (_target: unknown, _build: unknown, activeWork: unknown) =>
+        Promise.resolve(
+          json(
+            (activeWork as number) > 0
+              ? {
+                  status: "deferred",
+                  code: "HUB_ACTIVE_WORK",
+                  reason: `the Hub has ${activeWork} active task(s) in flight`,
+                }
+              : { status: "prepared" },
+          ),
+        ),
+    },
+    order,
+  );
+  const control = createUpdater({ updater, native, hub });
   await reachReady(control);
   await control.restart();
   expect(control.state().status).toBe("deferred");
   expect(control.state().updateVersion).toBe("0.2.0");
   expect(control.state().code).toBe("HUB_ACTIVE_WORK");
-  // Deferred never began or ran an install.
+  expect(calls.find((call) => call.method === "prepareUpdate")?.args).toEqual(["0.2.0", null, 1]);
+  // Deferred never drained the Hub, began an install or ran one.
   const methods = calls.map((call) => call.method);
   expect(methods).not.toContain("beginInstall");
   expect(updater.calls).not.toContain("installAndRestart");
+  expect(order).toEqual(["prepareUpdate"]);
+  expect(resumed).toBe(0);
 
   // The Hub drains: the same controller retries the same downloaded update.
-  drained = true;
+  active = 0;
   await control.restart();
   expect(control.state().status).toBe("verifying");
   expect(updater.calls.filter((name) => name === "downloadUpdate")).toHaveLength(1);
@@ -176,6 +206,119 @@ test("a deferred preparation keeps the update; retrying the same controller afte
   expect(after.filter((name) => name === "prepareUpdate")).toHaveLength(2);
   expect(after).toContain("beginInstall");
   expect(updater.calls).toContain("installAndRestart");
+  expect(calls.filter((call) => call.method === "prepareUpdate").map((call) => call.args)).toEqual([
+    ["0.2.0", null, 1],
+    ["0.2.0", null, 0],
+  ]);
+  // The deferred prepare left the Hub untouched; the prepared one drains before beginInstall.
+  expect(order).toEqual(["prepareUpdate", "prepareUpdate", "drain", "beginInstall"]);
+  expect(resumed).toBe(0);
+});
+
+test("restart prepares before draining with zero active work and never touches hubStatus", async () => {
+  const order: string[] = [];
+  const hub = {
+    activeWork: () => {
+      order.push("activeWork");
+      return 0;
+    },
+    drain: () => {
+      order.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      order.push("resume");
+      return Promise.resolve();
+    },
+  };
+  const seen: [string, number | null | undefined, number | undefined][] = [];
+  const native: NativeUpdaterModule = {
+    releaseLock: () => Promise.resolve(json(LOCK)),
+    prepareUpdate: (target, build, activeWork) => {
+      seen.push([target, build, activeWork]);
+      order.push("prepareUpdate");
+      return Promise.resolve(json({ status: "prepared" }));
+    },
+    beginInstall: () => {
+      order.push("beginInstall");
+      return Promise.resolve(json({ status: "begun" }));
+    },
+    completeUpdate: () => Promise.resolve(json({ status: "cleared" })),
+    cancelUpdate: () => Promise.resolve(json({ status: "cancelled" })),
+    updateStatus: () => Promise.resolve(json(REAL_IDLE_ROLLBACK)),
+  };
+  expect("hubStatus" in native).toBe(false);
+  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  const control = createUpdater({ updater, native, hub });
+  await reachReady(control);
+  await control.restart();
+  expect(control.state().status).toBe("verifying");
+  expect(seen).toEqual([["0.2.0", null, 0]]);
+  expect(order).toEqual(["activeWork", "prepareUpdate", "drain", "beginInstall"]);
+});
+
+test("a failed beginInstall or install resumes the drained Hub", async () => {
+  const refusedOrder: string[] = [];
+  const refusedHub = {
+    activeWork: () => 0,
+    drain: () => {
+      refusedOrder.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      refusedOrder.push("resume");
+      return Promise.resolve();
+    },
+  };
+  const refused = fakeNative(
+    {
+      beginInstall: () =>
+        Promise.resolve(json({ status: "unavailable", code: "UPDATE_EXPIRED", reason: "helper gave up" })),
+    },
+    refusedOrder,
+  );
+  const control = createUpdater({
+    updater: fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) }),
+    native: refused.native,
+    hub: refusedHub,
+  });
+  await reachReady(control);
+  await control.restart();
+  expect(control.state().status).toBe("error");
+  expect(control.state().code).toBe("UPDATE_EXPIRED");
+  expect(refusedOrder).toEqual(["prepareUpdate", "drain", "beginInstall", "resume", "cancelUpdate"]);
+
+  const installOrder: string[] = [];
+  const installHub = {
+    activeWork: () => 0,
+    drain: () => {
+      installOrder.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      installOrder.push("resume");
+      return Promise.reject({ code: "HUB_RESUME_FAILED", message: "the brain could not reopen" });
+    },
+  };
+  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
+  const install = fakeNative({}, installOrder);
+  const control2 = createUpdater({ updater, native: install.native, hub: installHub });
+  await reachReady(control2);
+  const original = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    await control2.restart();
+  } finally {
+    console.error = original;
+  }
+  expect(control2.state().status).toBe("error");
+  expect(control2.state().code).toBe("ERR_REPLACE_FAILED");
+  expect(installOrder).toEqual(["prepareUpdate", "drain", "beginInstall", "resume", "cancelUpdate"]);
+  expect(logged.length).toBe(1);
 });
 
 test("check during the native withdrawal is a no-op and cannot discard its result", async () => {
@@ -241,13 +384,13 @@ test("a refused preparation surfaces the named code and never installs", async (
   const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
   const { native, calls } = fakeNative({
     prepareUpdate: () =>
-      Promise.resolve(json({ status: "unavailable", code: "HUB_CONTROL_UNVERIFIED", reason: "stale pair" })),
+      Promise.resolve(json({ status: "unavailable", code: "UPDATE_IN_PROGRESS", reason: "another attempt is live" })),
   });
   const control = createUpdater({ updater, native });
   await reachReady(control);
   await control.restart();
   expect(control.state().status).toBe("error");
-  expect(control.state().code).toBe("HUB_CONTROL_UNVERIFIED");
+  expect(control.state().code).toBe("UPDATE_IN_PROGRESS");
   expect(control.state().recovery).toBeNull();
   expect(updater.calls).not.toContain("installAndRestart");
   expect(calls.map((call) => call.method)).not.toContain("cancelUpdate");
@@ -684,7 +827,7 @@ test("valid JSON with the wrong shape is a named payload error, never a property
   expect(control2.state().recovery).toBe("settle");
 
   const badLock = fakeNative({
-    releaseLock: () => Promise.resolve(json({ appVersion: "0.1.0", node: "22.12.0" })),
+    releaseLock: () => Promise.resolve(json({ node: "22.12.0" })),
   });
   const control3 = createUpdater({ updater: fakeUpdater(), native: badLock.native });
   await control3.onAppMount();
@@ -717,6 +860,28 @@ test("a missing native module is reported, not thrown, and dismiss returns to id
   control.dismiss();
   expect(control.state().status).toBe("idle");
   expect(control.state().code).toBeNull();
+});
+
+test("the release lock requires only appVersion", async () => {
+  const bare = fakeNative({ releaseLock: () => Promise.resolve(json({ appVersion: "0.1.0" })) });
+  const control = createUpdater({ updater: fakeUpdater(), native: bare.native });
+  await control.onAppMount();
+  expect(control.state().lock).toEqual({ appVersion: "0.1.0" });
+  expect(control.state().status).toBe("idle");
+
+  // Legacy extra keys are neither required nor kept: the state reports appVersion only.
+  const legacy = fakeNative({
+    releaseLock: () => Promise.resolve(json({ appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" })),
+  });
+  const control2 = createUpdater({ updater: fakeUpdater(), native: legacy.native });
+  await control2.onAppMount();
+  expect(control2.state().lock).toEqual({ appVersion: "0.1.0" });
+
+  const wrongType = fakeNative({ releaseLock: () => Promise.resolve(json({ appVersion: 1 })) });
+  const control3 = createUpdater({ updater: fakeUpdater(), native: wrongType.native });
+  await control3.onAppMount();
+  expect(control3.state().code).toBe("INVALID_NATIVE_PAYLOAD");
+  expect(control3.state().lock).toBeNull();
 });
 
 test("invalid native JSON is a named error, never an unhandled throw", async () => {

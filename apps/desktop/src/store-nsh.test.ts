@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import type { StoreConnection } from "../../../packages/node/src/workspace/store-contract.ts";
+import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
 import { HUB_STORE_OPTIONS, holdHubStore, openHubStore, openStore } from "./store-nsh";
 
 // `nsh test` gives no engine an app data directory (`process.dataDir` is null headless and on
@@ -49,12 +49,14 @@ test("the opening options reach the engine: a read-only store refuses every writ
   }
 });
 
-test("the app's handle on the Hub store is read-only with a five-second busy timeout", () => {
-  expect(HUB_STORE_OPTIONS).toEqual({ readOnly: true, timeoutMs: 5_000 });
+test("the app's handle on the Hub store is read-write with a five-second busy timeout", () => {
+  expect(HUB_STORE_OPTIONS).toEqual({ readOnly: false, timeoutMs: 5_000 });
   // The production options are what the engine enforces, not a separate copy of them.
   const store = openStore(MEMORY, HUB_STORE_OPTIONS);
   try {
-    expect(() => store.exec("CREATE TABLE refused (id INTEGER)")).toThrow("readonly");
+    store.exec("CREATE TABLE owned (id INTEGER PRIMARY KEY)");
+    store.prepare("INSERT INTO owned (id) VALUES (?)").run(1);
+    expect(store.prepare("SELECT id FROM owned").get()).toEqual({ id: 1 });
   } finally {
     store.close();
   }
@@ -77,8 +79,8 @@ test("a call above the binding's eleven parameters is refused before the engine 
   }
 });
 
-test("a host without an app data directory opens no store and checks no file", async () => {
-  // nsh/test injects no data directory, so the exists/open branch below this one is not reachable
+test("a host without an app data directory opens no store and creates no directory", async () => {
+  // nsh/test injects no data directory, so the mkdir/open branch below this one is not reachable
   // here: that gap is recorded in the task report rather than faked with a path.
   if (process.dataDir !== null) return;
   expect(await openHubStore()).toBeNull();
@@ -104,11 +106,15 @@ test("a handle that arrives after the teardown is closed at once, exactly once",
   const closedSignal = new Promise<string>((resolve) => {
     signalClosed = resolve;
   });
-  const handle: StoreConnection = {
-    exec: () => {},
-    prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }),
-    get isTransaction() {
-      return false;
+  const handle: LeaseDb = {
+    path: ":memory:",
+    connection: {
+      exec: () => {},
+      prepare: () => ({ get: () => undefined, all: () => [], run: () => ({ changes: 0 }) }),
+      get isTransaction() {
+        return false;
+      },
+      close: () => {},
     },
     close: () => {
       closed.push("closed");
