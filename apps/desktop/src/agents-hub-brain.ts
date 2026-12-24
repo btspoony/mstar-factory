@@ -8,7 +8,6 @@ import type {
   ContractView,
   DiscoveryView,
   FrameView,
-  OpenOptions,
   ReclaimProofView,
   RefusalCode,
   RuntimeView,
@@ -239,11 +238,4 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub): ExternalBrainP
       }
     },
   };
-}
-
-/** Opens a fresh `agents-hub` boundary and exposes it through the brain port. */
-export async function openAgentsHubBrainPort(
-  options?: OpenOptions | null,
-): Promise<ExternalBrainPort> {
-  return createAgentsHubBrainPort(await AgentsHub.open(options));
 }

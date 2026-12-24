@@ -17,7 +17,7 @@ import {
 // Deterministic fixture data for the Factory Soft native preview. Nothing here
 // reaches a service, a store or a worker; every state is local and repeatable.
 
-export type ScenarioId = "default" | "duplicate" | "stale" | "unavailable" | "empty" | "refused";
+type ScenarioId = "default" | "duplicate" | "stale" | "unavailable" | "empty" | "refused";
 
 export const SCENARIOS: readonly { readonly id: ScenarioId; readonly label: string }[] = [
   { id: "default", label: "默认" },
@@ -150,7 +150,7 @@ function refusedState(factories: readonly ForemanFactory[]): ForemanState {
   }).state;
 }
 
-export function createScenarioState(id: ScenarioId): ForemanState {
+function createScenarioState(id: ScenarioId): ForemanState {
   switch (id) {
     case "default":
       return createForemanState(baseFactories(), "harness");

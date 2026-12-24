@@ -57,7 +57,7 @@ export interface ForemanFactory {
 
 /** The destination is captured when dispatch starts, so a later switch cannot
  * redirect the answer or its receipt. */
-export interface PendingAnswer {
+interface PendingAnswer {
   readonly factoryId: string;
   readonly decisionId: string;
   readonly turnId: string;

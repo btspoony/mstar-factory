@@ -5,7 +5,7 @@
  * rows, guide and actions inside its journey.
  */
 
-export type FactoryRowState = "waiting" | "checking" | "verified" | "attention" | "stopped";
+type FactoryRowState = "waiting" | "checking" | "verified" | "attention" | "stopped";
 
 /** The guided surface's steps: select an engine, then readiness. Stage 2 marks readiness. */
 export type OnboardingStage = 0 | 1 | 2;
