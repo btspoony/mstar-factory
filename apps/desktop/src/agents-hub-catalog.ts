@@ -4,9 +4,9 @@
  * install/login guidance; no host path or credential ever lives here.
  */
 
-export type AgentTransport = "native_sdk" | "acp" | "rpc" | "headless";
+type AgentTransport = "native_sdk" | "acp" | "rpc" | "headless";
 
-export interface AgentCatalogEntry {
+interface AgentCatalogEntry {
   readonly entry: string;
   readonly name: string;
   readonly transports: readonly AgentTransport[];
