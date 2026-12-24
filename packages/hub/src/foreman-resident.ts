@@ -80,7 +80,7 @@ export const TURN_REFUSALS = [
   "latched",
   "hub-stopping",
 ] as const;
-export type TurnRefusal = (typeof TURN_REFUSALS)[number];
+type TurnRefusal = (typeof TURN_REFUSALS)[number];
 
 export type TurnAdmission =
   | { readonly status: "admitted"; readonly turnId: string; readonly humanSequence: number }
