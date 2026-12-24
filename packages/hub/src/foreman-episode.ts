@@ -8,6 +8,7 @@ import {
   appendEpisodeTransition,
   appendModelCall,
   claimWake,
+  recordEpisodeProcess,
   replayProjection,
   type CellId,
   type FactoryId,
@@ -127,8 +128,12 @@ export interface ForemanEpisodeService {
   inFlight(): number;
   /** The human turn entry. */
   turn?(input: { readonly factoryId: FactoryId; readonly turnId: string; readonly text: string }): Promise<TurnAdmission>;
-  /** The resident conversation's turn. */
-  conversationState?(factoryId: FactoryId): { readonly inFlight: boolean; readonly humanSequence: number | null };
+  /** The resident conversation's turn; waits for restart recovery on first use. */
+  conversationState?(
+    factoryId: FactoryId,
+  ):
+    | { readonly inFlight: boolean; readonly humanSequence: number | null }
+    | Promise<{ readonly inFlight: boolean; readonly humanSequence: number | null }>;
   /** Refuses every queued wake before process start, drains every resident and aborts the active wake turn. */
   stop(): Promise<void>;
 }
@@ -182,8 +187,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
   const residents = new Map<FactoryId, ResidentEpisode>();
   // Restart recovery runs once for the db before any launch; an unproven orphan latches.
-  const recover = createRestartRecovery(db, now, onAlarm);
+  const recover = createRestartRecovery(db, port, now, onAlarm);
   let latched = false;
+  let recovery: Promise<void> | null = null;
 
   const alarm = (reason: string): void => {
     try {
@@ -193,10 +199,19 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     }
   };
 
+  /** Runs the shared restart gate once and resolves when its latch decision is known. */
+  const ensureRecovered = (): Promise<void> => {
+    if (recovery === null) {
+      recovery = recover().then((unproven) => {
+        if (unproven) latched = true;
+      });
+    }
+    return recovery;
+  };
+
   const residentFor = (factoryId: FactoryId): ResidentEpisode => {
     const cached = residents.get(factoryId);
     if (cached !== undefined) return cached;
-    latched = recover() || latched;
     // The shared latch rides the readiness assertion: a latched service launches nothing.
     const resident = createResidentEpisode({
       db,
@@ -207,8 +222,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       ...(onAlarm === undefined ? {} : { onAlarm }),
       assert: () => !latched,
     });
-    // The resident's other seals are the safe boundary a deferred wake waits for.
-    resident.onReclaimed(() => residentReclaimed(factoryId));
+    // The resident's other seals are the safe boundary a deferred wake waits for; an unproven
+    // reclaim latches the whole service so later wakes refuse before any launch.
+    resident.onReclaimed((gone) => {
+      if (!gone) latched = true;
+      residentReclaimed(factoryId);
+    });
     residents.set(factoryId, resident);
     return resident;
   };
@@ -309,8 +328,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     const wakeId = item.claim.wakeId;
 
     // Settle the previous Hub's open episodes before this wake can launch.
-    residentFor(factoryId);
+    await ensureRecovered();
     if (latched) return refuse(item, "unreclaimed");
+    residentFor(factoryId);
 
     const projection = replayProjection(db, {
       factoryId,
@@ -359,6 +379,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       return refuse(item, hostAuth ? "HOST_AUTH_UNAVAILABLE" : "unavailable");
     }
     const session = opened.value;
+    if (typeof session.pgid === "number") {
+      recordEpisodeProcess(db, { factoryId, episodeId: wakeId, pgid: session.pgid });
+    }
     activeSession = session;
     const deadline = setTimeout(() => {
       controller.abort();
@@ -388,13 +411,15 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       activeSession = undefined;
     }
 
-    recordUsage(factoryId, wakeId, wakeId, usages);
-
     let state: ExternalBrainReclaimProof["treeState"] = "unverified";
     try {
-      state = (await session.close()).treeState;
-    } catch {
-      state = "unverified";
+      recordUsage(factoryId, wakeId, wakeId, usages);
+    } finally {
+      try {
+        state = (await session.close()).treeState;
+      } catch {
+        state = "unverified";
+      }
     }
     const gone = state === null || state === "gone";
     const at = timestamp();
@@ -617,10 +642,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           settle,
           reject,
         };
-        // An open resident owns the one child slot. So does a factory with older deferred wakes
+        // An open resident owns that factory's child. So does a factory with older deferred wakes
         // still waiting for a human admission to settle: without an open episode in the gap after
         // its reclaim, a later wake would drain ahead of them and reverse the claim order.
-        if (residentFor(input.factoryId).isOpen() || deferred.has(input.factoryId)) {
+        if (residents.get(input.factoryId)?.isOpen() === true || deferred.has(input.factoryId)) {
           const entry: DeferredWake = { ...item, queuedAt: now() };
           const items = deferred.get(input.factoryId);
           if (items === undefined) deferred.set(input.factoryId, [entry]);
@@ -674,6 +699,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   service.turn = async (input) => {
     if (stopped) return { status: "refused", reason: "hub-stopping" };
+    await ensureRecovered();
     const resident = residentFor(input.factoryId);
     if (latched) return { status: "refused", reason: "latched" };
     admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);
@@ -691,7 +717,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         if (current.isOpen()) {
           // An expiry that fired during this admission keeps its claim: preempt the replacement
           // episode at its first turn boundary instead of leaving the wake without a deadline.
-          // The marker belongs to that claim until it acquires the slot or is refused.
+          // The marker belongs to that claim until it launches or is refused.
           if (expiredClaims.has(input.factoryId)) {
             void current.seal("deferral-expired").catch((cause) => {
               reportFailure("resident deferral seal failed", cause);
@@ -705,7 +731,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       }
     }
   };
-  service.conversationState = (factoryId) => residentFor(factoryId).state();
+  service.conversationState = async (factoryId) => {
+    await ensureRecovered();
+    return residents.get(factoryId)?.state() ?? { inFlight: false, humanSequence: null };
+  };
 
   return service;
 }

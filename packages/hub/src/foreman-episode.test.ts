@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cellId,
   claimHumanTurn,
@@ -10,6 +10,7 @@ import {
   listArchiveEntries,
   openEpisode,
   openLeaseDb,
+  recordEpisodeProcess,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
@@ -35,6 +36,7 @@ import {
   type ForemanEpisodeService,
   type WakeInput,
 } from "./foreman-episode.ts";
+import { EPISODE_BOUNDS } from "./foreman-resident.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./foreman-working-set.ts";
 
 const FACTORY = factoryId("factory-1");
@@ -57,6 +59,7 @@ async function open(dir: string): Promise<LeaseDb> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const db of dbs.splice(0)) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -84,6 +87,8 @@ interface BrainOptions {
   readonly open?: BrainOpen;
   readonly turn?: BrainTurn;
   readonly close?: BrainClose;
+  readonly pgid?: number | null;
+  readonly reclaim?: (pgid: number) => ExternalBrainResult<ExternalBrainReclaimProof>;
 }
 
 interface FakeBrain {
@@ -98,6 +103,7 @@ function fakeBrain(options: BrainOptions = {}): FakeBrain {
   const port: ExternalBrainPort = {
     discover: async () => ({ ok: true, value: [TARGET] }),
     probe: async () => ({ ok: true, value: undefined }),
+    ...(options.reclaim === undefined ? {} : { reclaim: async (pgid: number) => options.reclaim!(pgid) }),
     async openSession(request) {
       openCalls.push(request);
       const index = openCalls.length;
@@ -109,6 +115,7 @@ function fakeBrain(options: BrainOptions = {}): FakeBrain {
       const state: SessionState = { prompts: [], signals: [], cancelled: 0, closed: 0 };
       sessions.push(state);
       const session: ExternalBrainSession = {
+        ...(options.pgid === undefined ? {} : { pgid: options.pgid }),
         async turn(prompt, onFrame, signal) {
           state.prompts.push(prompt);
           state.signals.push(signal);
@@ -256,15 +263,16 @@ function timerHarness(): TimerHarness {
 
 async function idleResident(service: ForemanEpisodeService, factory = FACTORY): Promise<void> {
   for (let step = 0; step < 500; step += 1) {
-    if (!service.conversationState!(factory).inFlight) return;
+    if (!(await service.conversationState!(factory)).inFlight) return;
     await Promise.resolve();
   }
   throw new Error("the resident turn did not settle");
 }
 
-function seedOrphan(db: LeaseDb): string {
+function seedOrphan(db: LeaseDb, pgid?: number): string {
   const episodeId = "resident:old:1";
   openEpisode(db, { factoryId: FACTORY, episodeId, snapshot: JSON.stringify({ standing: FOREMAN_STANDING }) });
+  if (pgid !== undefined) recordEpisodeProcess(db, { factoryId: FACTORY, episodeId, pgid });
   claimHumanTurn(db, {
     factoryId: FACTORY,
     turnId: "old-turn",
@@ -539,9 +547,9 @@ describe("foreman episode service", () => {
     expect(claims(db)).toHaveLength(before);
   });
 
-  it("latches before a wake launches when a restart leaves an orphan episode", async () => {
+  it("latches before a wake launches when a restart leaves an orphan whose reclaim cannot be proven", async () => {
     const db = await open(await newDir());
-    seedOrphan(db);
+    seedOrphan(db, 55);
     const brain = fakeBrain();
     const { service, alarms } = rig(db, brain);
 
@@ -549,6 +557,51 @@ describe("foreman episode service", () => {
     expect(brain.openCalls).toHaveLength(0);
     expect(alarms).toContain("restart reclaim unproven: unverified");
     expect(transitions(db)).toEqual(["opened", "refused"]);
+  });
+
+  it("self-heals an orphan with no recorded pgid instead of latching", async () => {
+    const db = await open(await newDir());
+    seedOrphan(db);
+    const brain = fakeBrain();
+    const { service, alarms } = rig(db, brain);
+
+    expect(await service.wake(input())).toEqual({ status: "sealed" });
+    expect(brain.openCalls).toHaveLength(1);
+    expect(alarms).toEqual([]);
+    expect(transitions(db)).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("self-heals an orphan whose reclaim the port proves gone", async () => {
+    const db = await open(await newDir());
+    seedOrphan(db, 55);
+    const brain = fakeBrain({ reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "gone" } }) });
+    const { service, alarms } = rig(db, brain);
+
+    expect(await service.wake(input())).toEqual({ status: "sealed" });
+    expect(alarms).toEqual([]);
+  });
+
+  it("latches when the port's reclaim reports the orphan tree alive", async () => {
+    const db = await open(await newDir());
+    seedOrphan(db, 55);
+    const brain = fakeBrain({ reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "alive" } }) });
+    const { service, alarms } = rig(db, brain);
+
+    expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
+    expect(brain.openCalls).toHaveLength(0);
+    expect(alarms).toContain("restart reclaim unproven: alive");
+  });
+
+  it("records the headless session's pgid for restart recovery", async () => {
+    const db = await open(await newDir());
+    const brain = fakeBrain({ pgid: 61 });
+    const { service } = rig(db, brain);
+
+    expect(await service.wake(input())).toEqual({ status: "sealed" });
+    const row = db.connection
+      .prepare("SELECT pgid FROM foreman_episode_processes WHERE factory_id = ? AND episode_id = ?")
+      .get(FACTORY, "cell.ready:cell-1") as unknown as { readonly pgid: number } | undefined;
+    expect(row?.pgid).toBe(61);
   });
 });
 
@@ -565,11 +618,34 @@ describe("resident facade", () => {
     });
     await idleResident(service);
 
-    expect(service.conversationState!(FACTORY)).toEqual({ inFlight: false, humanSequence: 1 });
+    expect(await service.conversationState!(FACTORY)).toEqual({ inFlight: false, humanSequence: 1 });
     expect(brain.openCalls).toHaveLength(1);
     const residentRows = rows(db).filter((row) => row.wakeId.startsWith("resident:"));
     expect(residentRows.map((row) => row.kind)).toEqual(["human", "reply"]);
     expect(residentRows[1]?.text).toBe("hi back");
+  });
+
+  it("latches the service when a resident reclaim is unproven so a later wake refuses unreclaimed", async () => {
+    vi.useFakeTimers();
+    const db = await open(await newDir());
+    const brain = fakeBrain({
+      turn: repliesWith([{ kind: "text", text: "ok" }]),
+      close: () => ({ pgid: 88, treeState: "alive" }),
+    });
+    const { service, alarms } = rig(db, brain);
+
+    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idleResident(service);
+    await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs + 1);
+    for (let step = 0; step < 100 && !alarms.includes("resident reclaim unproven: alive"); step += 1) {
+      await Promise.resolve();
+    }
+    expect(alarms).toContain("resident reclaim unproven: alive");
+
+    const before = brain.openCalls.length;
+    expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
+    expect(brain.openCalls).toHaveLength(before);
+    expect(transitions(db)).toEqual(["opened", "refused"]);
   });
 
   it("defers a wake behind an open resident and runs it after the deferral seal", async () => {

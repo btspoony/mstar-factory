@@ -19,7 +19,7 @@ import {
   type SettlementMode,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.ts";
-import { createBus } from "./bus.ts";
+import { createBus, type Bus } from "./bus.ts";
 import { acquireControlLease, publishControlFiles, removeOwnedMetadata, type ControlLease } from "./control-lease.ts";
 import type { ExternalBrainPort } from "./external-brain-port.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
@@ -318,6 +318,7 @@ async function productionEpisodes(
   port: ExternalBrainPort,
   db: LeaseDb,
   contextFor: (factoryId: FactoryId, settlement?: SettlementMode) => Result<FactoryRuntimeContext>,
+  bus: Bus,
 ): Promise<ForemanEpisodeService | undefined> {
   const discovered = await port.discover();
   const target = discovered.ok ? discovered.value[0] : undefined;
@@ -328,6 +329,7 @@ async function productionEpisodes(
     target,
     onAlarm: residentAlarm,
     contextFor,
+    emit: (event) => bus.emit({ type: "foreman.episode", event }),
   });
 }
 
@@ -473,7 +475,7 @@ export async function startListener(
       episodes =
         seams.createEpisodes !== undefined
           ? seams.createEpisodes(brainPort, db, state.dir)
-          : await productionEpisodes(brainPort, db, contextFor);
+          : await productionEpisodes(brainPort, db, contextFor, bus);
     }
     // Readiness requires the hydrated registry to be fully prepared: any owner-open or unconfirmed
     // reconciliation result aborts the start before the listener binds or a token is published.
@@ -626,9 +628,14 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   const state = resolveStateDir(options.stateDir);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
   try {
-    await ensureStateDir(state.dir);
+    await assertStateDirPath(state.dir);
   } catch (cause) {
     return fail(`hub: ${reason(cause)}`);
+  }
+  try {
+    await ensureStateDir(state.dir);
+  } catch (cause) {
+    return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
   }
 
   let port: number;

@@ -15,6 +15,7 @@ import {
   listOpenEpisodes,
   listRecordedFactories,
   openEpisode,
+  recordEpisodeProcess,
   type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
@@ -105,7 +106,7 @@ export interface ResidentEpisode {
   /** Aborts a turn in flight and seals with `drain`; resolves like `seal`. */
   drain(): Promise<void>;
   /** Registers the observer the service runs after every reclaim completes; the last registration wins. */
-  onReclaimed(handler: () => void): void;
+  onReclaimed(handler: (gone: boolean) => void): void;
 }
 
 interface TailRow {
@@ -155,26 +156,56 @@ function provesGone(state: ExternalBrainReclaimProof["treeState"]): boolean {
   return state === null || state === "gone";
 }
 
+/** What a reclaim proves about an orphan's process group; `null` pgid never started a process. */
+async function orphanTreeState(
+  port: ExternalBrainPort,
+  pgid: number | null,
+): Promise<ExternalBrainReclaimProof["treeState"]> {
+  if (pgid === null) return "gone";
+  if (port.reclaim === undefined) return "unverified";
+  try {
+    const proof = await port.reclaim(pgid);
+    return proof.ok ? (proof.value.treeState ?? "gone") : "unverified";
+  } catch {
+    return "unverified";
+  }
+}
+
 /**
  * Settles every episode a previous Hub left open: closes it, writes one aborted row for each turn
- * that was never answered, and reports an unproven tree so the caller latches. A settlement
- * already recorded is re-read, never rewritten, so repeated recovery is idempotent. Without a
- * live session no `ReclaimProof` exists, so a restart never assumes an orphan tree gone.
+ * that was never answered, and reports an unproven tree so the caller latches. An orphan with no
+ * recorded pgid or one the port proves gone self-heals; one that cannot be proven gone latches. A
+ * settlement already recorded is re-read, never rewritten, so repeated recovery is idempotent.
  */
-export function settleOrphanedEpisodes(
+export async function settleOrphanedEpisodes(
   db: LeaseDb,
   factoryId: FactoryId,
+  port: ExternalBrainPort,
   now: () => number = Date.now,
   onAlarm?: (reason: string) => void,
-): boolean {
+): Promise<boolean> {
   const at = new Date(now()).toISOString();
   const alarm = safeAlarm(onAlarm);
   let unproven = false;
   for (const orphan of listOpenEpisodes(db, factoryId)) {
     const entries = listEpisodeEntries(db, factoryId, orphan.episodeId);
-    unproven = true;
+    const state = await orphanTreeState(port, orphan.pgid);
+    const gone = provesGone(state);
     // Attempt 0's outcome row is the settlement marker: a repeated recovery writes nothing twice.
-    if (entries.some((row) => row.kind === "outcome" && row.attempt === 0)) continue;
+    if (entries.some((row) => row.kind === "outcome" && row.attempt === 0)) {
+      if (gone) {
+        appendEpisodeTransition(db, {
+          factoryId,
+          wakeId: orphan.episodeId,
+          attempt: 0,
+          transition: "reclaimed",
+          at,
+        });
+      } else {
+        unproven = true;
+      }
+      continue;
+    }
     const unsettled: number[] = [];
     let ordinal = 0;
     let open = 0;
@@ -206,6 +237,15 @@ export function settleOrphanedEpisodes(
       transition: "sealed",
       at,
     });
+    if (gone) {
+      appendEpisodeTransition(db, {
+        factoryId,
+        wakeId: orphan.episodeId,
+        attempt: 0,
+        transition: "reclaimed",
+        at,
+      });
+    }
     appendArchiveEntry(db, {
       factoryId,
       wakeId: orphan.episodeId,
@@ -213,9 +253,12 @@ export function settleOrphanedEpisodes(
       kind: "outcome",
       occurredAt: at,
       // The rotation copy claims a reclaimed child; an unproven tree gets the failure copy.
-      text: OUTCOME_UNSUCCESSFUL,
+      text: gone ? OUTCOME_ROTATED.restart : OUTCOME_UNSUCCESSFUL,
     });
-    alarm("restart reclaim unproven: unverified");
+    if (!gone) {
+      unproven = true;
+      alarm(`restart reclaim unproven: ${state}`);
+    }
   }
   return unproven;
 }
@@ -227,25 +270,28 @@ export function settleOrphanedEpisodes(
  */
 export function createRestartRecovery(
   db: LeaseDb,
+  port: ExternalBrainPort,
   now: () => number = Date.now,
   onAlarm?: (reason: string) => void,
-): () => boolean {
+): () => Promise<boolean> {
   const alarm = safeAlarm(onAlarm);
-  let recovered: boolean | null = null;
+  let recovered: Promise<boolean> | null = null;
   return () => {
     if (recovered !== null) return recovered;
-    try {
-      let unproven = false;
-      for (const factory of listRecordedFactories(db)) {
-        if (settleOrphanedEpisodes(db, factory, now, onAlarm)) unproven = true;
+    recovered = (async () => {
+      try {
+        let unproven = false;
+        for (const factory of listRecordedFactories(db)) {
+          if (await settleOrphanedEpisodes(db, factory, port, now, onAlarm)) unproven = true;
+        }
+        return unproven;
+      } catch (cause) {
+        // A settlement that threw leaves factories unsettled: fail closed, so no later launch can
+        // sit beside an unproven orphan, and no retry runs an unproven recovery twice.
+        alarm(`restart recovery failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+        return true;
       }
-      recovered = unproven;
-    } catch (cause) {
-      // A settlement that threw leaves factories unsettled: fail closed, so no later launch can
-      // sit beside an unproven orphan, and no retry runs an unproven recovery twice.
-      alarm(`restart recovery failed: ${cause instanceof Error ? cause.message : String(cause)}`);
-      recovered = true;
-    }
+    })();
     return recovered;
   };
 }
@@ -255,6 +301,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   const { db, factoryId, port, target, assert = () => true, now = Date.now, onAlarm } = deps;
 
   let episode: ResidentState | null = null;
+  let latched = false;
   let inFlight = false;
   let admitting: Promise<TurnAdmission> | null = null;
   // A turnId enters here before its admission awaits a rotation, so a replay of the same id joins
@@ -269,9 +316,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   let idleTimer: NodeJS.Timeout | null = null;
   let unavailableAlarmed = false;
   let openCount = 0;
-  let reclaimed: (() => void) | undefined;
-  // Once a reclaim is unproven no later turn opens a second session behind it.
-  let latched = settleOrphanedEpisodes(db, factoryId, now, onAlarm);
+  let reclaimed: ((gone: boolean) => void) | undefined;
 
   const timestamp = (): string => new Date(now()).toISOString();
 
@@ -282,6 +327,16 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const detail = cause instanceof Error ? cause.message : String(cause);
     alarm(`${label}: ${redact(detail)}`);
   };
+
+  // Once a reclaim is unproven no later turn opens a second session behind it.
+  const recovery = (async () => {
+    try {
+      if (await settleOrphanedEpisodes(db, factoryId, port, now, safeAlarm(onAlarm))) latched = true;
+    } catch (cause) {
+      alarmFailure("resident restart recovery failed", cause);
+      latched = true;
+    }
+  })();
 
   const refuse = (reason: TurnRefusal): TurnAdmission => ({ status: "refused", reason });
 
@@ -370,7 +425,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         reclaiming = null;
         settle();
         // The safe boundary: a wake deferred behind this episode may run now.
-        reclaimed?.();
+        reclaimed?.(provesGone(state));
       }
     })();
     return gate;
@@ -517,6 +572,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   };
 
   const admit = async (input: { readonly turnId: string; readonly text: string }): Promise<TurnAdmission> => {
+    await recovery;
     // The measure reads the turn as delivered; a marker collision is refused, never rewritten into a pass.
     const candidate = input.text;
     let tail = episode?.tail ?? freshTail();
@@ -674,6 +730,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
           }
           live = opened.value;
           current.session = live;
+          if (typeof live.pgid === "number") {
+            recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid: live.pgid });
+          }
         }
         await runTurn(current, turnHandle, live, text, input.turnId, controller, first);
       } catch (cause) {
@@ -733,7 +792,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     state: () => ({ inFlight, humanSequence }),
     isOpen: () => episode !== null,
     seal,
-    onReclaimed(handler: () => void): void {
+    onReclaimed(handler: (gone: boolean) => void): void {
       reclaimed = handler;
     },
     async drain(): Promise<void> {

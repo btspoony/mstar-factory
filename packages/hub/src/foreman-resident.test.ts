@@ -7,8 +7,10 @@ import {
   factoryId,
   listArchiveEntries,
   listEpisodeEntries,
+  listOpenEpisodes,
   openEpisode,
   openLeaseDb,
+  recordEpisodeProcess,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
@@ -77,6 +79,8 @@ interface BrainOptions {
   readonly open?: BrainOpen;
   readonly turn?: BrainTurn;
   readonly close?: BrainClose;
+  readonly pgid?: number | null;
+  readonly reclaim?: (pgid: number) => ExternalBrainResult<ExternalBrainReclaimProof>;
 }
 
 interface FakeBrain {
@@ -91,6 +95,7 @@ function fakeBrain(options: BrainOptions = {}): FakeBrain {
   const port: ExternalBrainPort = {
     discover: async () => ({ ok: true, value: [TARGET] }),
     probe: async () => ({ ok: true, value: undefined }),
+    ...(options.reclaim === undefined ? {} : { reclaim: async (pgid: number) => options.reclaim!(pgid) }),
     async openSession(request) {
       openCalls.push(request);
       const index = openCalls.length;
@@ -103,6 +108,7 @@ function fakeBrain(options: BrainOptions = {}): FakeBrain {
       const state: SessionState = { prompts: [], signals: [], cancelled: 0, closed: 0 };
       sessions.push(state);
       const session: ExternalBrainSession = {
+        ...(options.pgid === undefined ? {} : { pgid: options.pgid }),
         async turn(prompt, onFrame, signal) {
           state.prompts.push(prompt);
           state.signals.push(signal);
@@ -466,6 +472,16 @@ describe("resident episode", () => {
     expect(alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
   });
 
+  it("records the launched session's pgid for restart recovery", async () => {
+    const db = await newDb();
+    const { episode } = resident(db, { pgid: 4242 });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(listOpenEpisodes(db, FACTORY).map((open) => open.pgid)).toEqual([4242]);
+  });
+
   it("a gone reclaim closes the session, records reclaimed and allows a new episode", async () => {
     const db = await newDb();
     const { episode, brain, alarms } = resident(db, {
@@ -531,9 +547,10 @@ describe("resident episode", () => {
 });
 
 describe("resident restart accounting", () => {
-  function seedOrphan(db: LeaseDb, unanswered = 1): string {
+  function seedOrphan(db: LeaseDb, unanswered = 1, pgid?: number): string {
     const episodeId = "resident:old:1";
     openEpisode(db, { factoryId: FACTORY, episodeId, snapshot: JSON.stringify({ standing: FOREMAN_STANDING }) });
+    if (pgid !== undefined) recordEpisodeProcess(db, { factoryId: FACTORY, episodeId, pgid });
     for (let index = 1; index <= unanswered; index += 1) {
       claimHumanTurn(db, {
         factoryId: FACTORY,
@@ -546,61 +563,132 @@ describe("resident restart accounting", () => {
     return episodeId;
   }
 
-  it("settles an orphaned episode, writes one aborted row per unsettled turn and never assumes reclaimed", async () => {
+  it("settles an orphan without a pgid as gone, writes one aborted row per unanswered turn and does not latch", async () => {
     const db = await newDb();
     const episodeId = seedOrphan(db, 2);
     const alarms: string[] = [];
+    const brain = fakeBrain();
 
-    expect(settleOrphanedEpisodes(db, FACTORY, () => CLOCK, (reason) => alarms.push(reason))).toBe(true);
+    expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
+      false,
+    );
 
-    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
     const entries = listEpisodeEntries(db, FACTORY, episodeId);
     expect(entries.filter((row) => row.kind === "outcome" && row.attempt > 0).map((row) => row.text)).toEqual([
       OUTCOME_TURN_ABORTED,
       OUTCOME_TURN_ABORTED,
     ]);
-    expect(entries.find((row) => row.kind === "outcome" && row.attempt === 0)?.text).toBe(OUTCOME_UNSUCCESSFUL);
-    expect(alarms).toEqual(["restart reclaim unproven: unverified"]);
+    expect(entries.find((row) => row.kind === "outcome" && row.attempt === 0)?.text).toBe(OUTCOME_ROTATED.restart);
+    expect(alarms).toEqual([]);
   });
 
   it("repeated settlement writes nothing twice", async () => {
     const db = await newDb();
     const episodeId = seedOrphan(db, 1);
-    settleOrphanedEpisodes(db, FACTORY, () => CLOCK);
+    const brain = fakeBrain();
+    await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK);
     const before = listEpisodeEntries(db, FACTORY, episodeId).length;
 
-    expect(settleOrphanedEpisodes(db, FACTORY, () => CLOCK)).toBe(true);
+    expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK)).toBe(false);
     expect(listEpisodeEntries(db, FACTORY, episodeId)).toHaveLength(before);
   });
 
-  it("a resident constructed over an orphan starts latched and refuses turns", async () => {
+  it("a recorded pgid the port proves gone self-heals and does not latch", async () => {
     const db = await newDb();
-    seedOrphan(db, 1);
-    const { episode, brain, alarms } = resident(db);
+    seedOrphan(db, 1, 55);
+    const brain = fakeBrain({
+      reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "gone" } }),
+    });
+    const alarms: string[] = [];
+
+    expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
+      false,
+    );
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_ROTATED.restart]);
+    expect(alarms).toEqual([]);
+  });
+
+  it.each(["alive", "unverified"] as const)(
+    "a recorded pgid whose reclaim reports %s latches and alarms",
+    async (treeState) => {
+      const db = await newDb();
+      seedOrphan(db, 1, 55);
+      const brain = fakeBrain({
+        reclaim: (pgid) => ({ ok: true, value: { pgid, treeState } }),
+      });
+      const alarms: string[] = [];
+
+      expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
+        true,
+      );
+      expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+      expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL]);
+      expect(alarms).toEqual([`restart reclaim unproven: ${treeState}`]);
+    },
+  );
+
+  it("a recorded pgid with no reclaim capability latches fail-closed and alarms", async () => {
+    const db = await newDb();
+    seedOrphan(db, 1, 55);
+    const brain = fakeBrain();
+    const alarms: string[] = [];
+
+    expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
+      true,
+    );
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL]);
+    expect(alarms).toEqual(["restart reclaim unproven: unverified"]);
+  });
+
+  it("a resident constructed over an unproven orphan starts latched and refuses turns", async () => {
+    const db = await newDb();
+    seedOrphan(db, 1, 55);
+    const { episode, brain, alarms } = resident(db, {
+      reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "alive" } }),
+    });
 
     expect(await episode.submit({ turnId: "new-turn", text: "hello" })).toEqual({
       status: "refused",
       reason: "latched",
     });
     expect(brain.openCalls).toEqual([]);
-    expect(alarms).toEqual(["restart reclaim unproven: unverified"]);
+    expect(alarms).toEqual(["restart reclaim unproven: alive"]);
+  });
+
+  it("a resident over a proven-gone orphan opens a session", async () => {
+    const db = await newDb();
+    seedOrphan(db, 1, 55);
+    const { episode, brain, alarms } = resident(db, {
+      reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "gone" } }),
+    });
+
+    expect(await episode.submit({ turnId: "new-turn", text: "hello" })).toMatchObject({ status: "admitted" });
+    await idle(episode);
+    expect(brain.openCalls).toHaveLength(1);
+    expect(alarms).toEqual([]);
   });
 
   it("restart recovery runs once and caches its latched result", async () => {
     const db = await newDb();
-    seedOrphan(db, 1);
+    seedOrphan(db, 1, 55);
+    const brain = fakeBrain({
+      reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "alive" } }),
+    });
     const alarms: string[] = [];
-    const recover = createRestartRecovery(db, () => CLOCK, (reason) => alarms.push(reason));
+    const recover = createRestartRecovery(db, brain.port, () => CLOCK, (reason) => alarms.push(reason));
 
-    expect(recover()).toBe(true);
-    expect(recover()).toBe(true);
+    expect(await recover()).toBe(true);
+    expect(await recover()).toBe(true);
     expect(alarms).toHaveLength(1);
   });
 
   it("restart recovery over an empty db reports no latch", async () => {
     const db = await newDb();
-    const recover = createRestartRecovery(db, () => CLOCK);
-    expect(recover()).toBe(false);
+    const recover = createRestartRecovery(db, fakeBrain().port, () => CLOCK);
+    expect(await recover()).toBe(false);
   });
 });
 

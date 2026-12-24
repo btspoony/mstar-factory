@@ -69,7 +69,7 @@ export interface HubDeps {
   readonly alarms?: AlarmAccess;
   /**
    * The Hub startup `MSTAR_OPERATOR_ID`, already validated. Absent when missing or invalid, which
-   * refuses acknowledgement; it is never read from a request or forwarded to dsh, MCP, or the model.
+   * refuses acknowledgement; it is never read from a request or forwarded to the model.
    */
   readonly operatorId?: string;
 }
@@ -568,7 +568,7 @@ async function handle(
     }
     // The resident's first use runs restart accounting, so the read that triggers it must project
     // after it: the turn-failed rows it writes belong to this answer.
-    const turn = episodes.conversationState(factory.id);
+    const turn = await episodes.conversationState(factory.id);
     const projected = projectConversation(listArchiveEntries(deps.db, factory.id));
     if (!projected.ok) {
       return reject(res, 503, "CONVERSATION_UNAVAILABLE", "the conversation could not be projected", {

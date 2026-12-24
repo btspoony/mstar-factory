@@ -74,6 +74,8 @@ export interface ExternalBrainOpenRequest {
 }
 
 export interface ExternalBrainSession {
+  /** The launched process group's id, when the adapter can report it; restart recovery reclaims by it. */
+  readonly pgid?: number | null;
   turn(
     prompt: string,
     onFrame: (frame: ExternalBrainFrame) => void,
@@ -89,4 +91,6 @@ export interface ExternalBrainPort {
   discover(input?: { readonly loginShell?: boolean }): Promise<ExternalBrainResult<readonly ExternalBrainTarget[]>>;
   probe(target: ExternalBrainTarget): Promise<ExternalBrainResult<void>>;
   openSession(request: ExternalBrainOpenRequest): Promise<ExternalBrainResult<ExternalBrainSession>>;
+  /** Reclaims a process group left behind by a previous Hub and proves its final state. */
+  reclaim?(pgid: number): Promise<ExternalBrainResult<ExternalBrainReclaimProof>>;
 }

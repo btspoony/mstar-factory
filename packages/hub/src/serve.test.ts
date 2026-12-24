@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ALARM_MESSAGES,
   appendArchiveEntry,
+  cellId,
   escalateToHuman,
   factoryId,
   listAlarms,
@@ -36,8 +37,14 @@ import {
   type LeaseDb,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
+import type { Bus } from "./bus.ts";
 import type { ExternalBrainPort, ExternalBrainTarget } from "./external-brain-port.ts";
-import { EVENT_TEXT, OUTCOME_SEALED, type ForemanEpisodeService } from "./foreman-episode.js";
+import {
+  EVENT_TEXT,
+  OUTCOME_SEALED,
+  type ForemanEpisodeEvent,
+  type ForemanEpisodeService,
+} from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { CONTROL_LOCK, HUB_PID_FILE, HUB_PORT_FILE } from "./control-lease.js";
 import {
@@ -749,6 +756,35 @@ describe("hub episode wiring", () => {
       expect(created.status).toBe(201);
       const conversation = await callHub(hub, "GET", "/foreman/conversation");
       expect(conversation.status).toBe(200);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("publishes a foreman episode event on the HubBus through the serve wiring", async () => {
+    let bus: Bus | undefined;
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({
+        port: fakePort(),
+        startServer: async (input) => {
+          bus = input.deps.bus;
+          return startServer(input);
+        },
+      }),
+    );
+    try {
+      const received: ForemanEpisodeEvent[] = [];
+      bus!.on("foreman.episode", (event) => received.push(event.event));
+      expect(bus).toBeDefined();
+      const created = await callHub(hub, "POST", "/factories", { name: "factory-1" });
+      const id = factoryId(created.body["id"] as string);
+      await hub.episodes!.wake({ factoryId: id, cellId: cellId("cell-1"), event: "cell.ready" });
+      expect(received).toEqual([
+        expect.objectContaining({ factoryId: id, cellId: cellId("cell-1") }),
+      ]);
     } finally {
       await stop(hub.server, hub.db);
     }

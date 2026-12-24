@@ -93,7 +93,7 @@ function matches(client: Client, event: BusEvent): boolean {
   if (client.factoryId === undefined) return true;
   if (event.type === "factory.created") return event.factory.id === client.factoryId;
   if (event.type === "cell.created") return event.cell.factoryId === client.factoryId;
-  // A sign-in attempt belongs to no factory: only `/ws/hub/summary` clients receive it.
+  if (event.type === "foreman.episode") return event.event.factoryId === client.factoryId;
   return false;
 }
 

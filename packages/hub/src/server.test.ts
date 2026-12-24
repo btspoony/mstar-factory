@@ -2286,7 +2286,7 @@ describe("hub foreman conversation route", () => {
 
     expect(sent.status).toBe(202);
     expect(record(sent.body)).toEqual({ status: "admitted", turnId: TURN_ID, humanSequence: 1 });
-    expect(episodes.conversationState!(factory.id)).toEqual({ inFlight: true, humanSequence: 1 });
+    expect(await episodes.conversationState!(factory.id)).toEqual({ inFlight: true, humanSequence: 1 });
     expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual(["human"]);
 
     opened.resolve({ ok: false, code: "PROVIDER_FAILED", message: "open failed" });
@@ -2298,7 +2298,7 @@ describe("hub foreman conversation route", () => {
         "outcome",
       ]),
     );
-    expect(episodes.conversationState!(factory.id).inFlight).toBe(false);
+    expect((await episodes.conversationState!(factory.id)).inFlight).toBe(false);
     await episodes.stop();
   });
 
