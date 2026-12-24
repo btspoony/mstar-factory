@@ -1,15 +1,12 @@
-import { exists } from "fs/promises";
+import { mkdir } from "fs/promises";
 import { Bindings, type Statement } from "mstar-store";
 import type {
-  StoreConnection,
   StoreOpener,
   StoreParameter,
   StoreStatement,
 } from "../../../packages/node/src/workspace/store-contract.ts";
+import { openLeaseDb, type LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
 import { appDataPaths } from "./app-data";
-
-/** The Hub's store: the Node Hub owns this file's schema and is its only writer. */
-const HUB_STORE = "hub-state.sqlite";
 
 /**
  * The NSH engine for the shared store contract. `mstar-store` is bound with a static import
@@ -56,32 +53,29 @@ function statement(native: Statement): StoreStatement {
 }
 
 /**
- * The app's handle on the Hub's store, or `null` when the app data directory or the store file
- * does not exist yet.
+ * The app's handle on the Hub's store, or `null` when the host has no app data directory.
  */
-type HubStore = StoreConnection | null;
+type HubStore = LeaseDb | null;
 
 /**
- * The Hub owns this file and is its only writer, so the app's handle never creates or writes it;
- * a read that meets a Hub write waits on the lock for a bounded 5 s rather than failing at once.
+ * The app is the sole writer of this file: the store is opened read-write and creates its file on
+ * first launch. A busy lock waits up to 5 s before failing.
  */
 export const HUB_STORE_OPTIONS = {
-  readOnly: true,
+  readOnly: false,
   timeoutMs: 5_000,
 } as const;
 
 /**
- * The app's one handle on the existing `<app-data>/hub-state/hub-state.sqlite`, for the
- * application lifecycle. Only two states answer `null` — a host with no data directory (headless)
- * and a first launch before the Hub created its store — and each is checked, not inferred from a
- * failed open: once the file exists, an open failure is the caller's, never a missing store.
+ * The app's one handle on `<app-data>/hub-state/hub-state.sqlite`, for the application lifecycle.
+ * A host without an app data directory (headless) answers `null`; otherwise the directory is
+ * ensured under the granted data root and any open failure propagates with its original error.
  */
 export async function openHubStore(): Promise<HubStore> {
   const paths = appDataPaths(process.dataDir);
   if (paths === null) return null;
-  const path = `${paths.hubState}/${HUB_STORE}`;
-  if (!(await exists(path))) return null;
-  return openStore(path, HUB_STORE_OPTIONS);
+  await mkdir(paths.hubState, { recursive: true });
+  return openLeaseDb(paths.hubState, (path) => openStore(path, HUB_STORE_OPTIONS));
 }
 
 /** The console line is the app's only error surface today; the original error stays with it. */

@@ -16,6 +16,14 @@
     "src/shortcut.test.ts",
     "src/store-nsh.ts",
     "src/store-nsh.test.ts",
+    "src/single-process-hub.ts",
+    "src/single-process-hub.test.ts",
+    "src/nsh-node-domain.ts",
+    "src/nsh-node-builtins.d.ts",
+    "src/nsh-shims/node-path.ts",
+    "src/nsh-shims/node-crypto.ts",
+    "src/nsh-shims/node-fs.ts",
+    "src/nsh-shims/node-fs-promises.ts",
     "src/design-contract.ts",
     "src/onboarding-window.ts",
     "src/onboarding-window.test.ts",
@@ -47,6 +55,7 @@
     "probes/factory-soft/fixtures.ts"
   ],
   "compilerOptions": {
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true
   }
 }

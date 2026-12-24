@@ -73,7 +73,14 @@ export function sealDecision(input: SealInput): SealReason | null {
   return null;
 }
 
-type TurnRefusal = "unmeasurable" | "over-bound" | "unavailable" | "latched" | "hub-stopping";
+export const TURN_REFUSALS = [
+  "unmeasurable",
+  "over-bound",
+  "unavailable",
+  "latched",
+  "hub-stopping",
+] as const;
+export type TurnRefusal = (typeof TURN_REFUSALS)[number];
 
 export type TurnAdmission =
   | { readonly status: "admitted"; readonly turnId: string; readonly humanSequence: number }
@@ -138,6 +145,13 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
     resolve = settle;
   });
   return { promise, resolve };
+}
+
+/** A pending timer never keeps the Hub's process alive on its own. */
+function unrefTimer(timer: unknown): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+    timer.unref();
+  }
 }
 
 /** Runs an observer without letting it change the episode's outcome. */
@@ -313,7 +327,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   let turnAbort: AbortController | null = null;
   let humanSequence: number | null = null;
   let reclaiming: Promise<void> | null = null;
-  let idleTimer: NodeJS.Timeout | null = null;
+  let idleTimer: number | { unref?(): void } | null = null;
   let unavailableAlarmed = false;
   let openCount = 0;
   let reclaimed: ((gone: boolean) => void) | undefined;
@@ -356,7 +370,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
   const clearIdle = (): void => {
     if (idleTimer === null) return;
-    clearTimeout(idleTimer);
+    clearTimeout(idleTimer as number);
     idleTimer = null;
   };
 
@@ -446,7 +460,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       if (stopping || episode === null || admitting !== null || inFlight) return;
       void seal("idle-bound").catch(() => alarm("resident idle seal failed"));
     }, EPISODE_BOUNDS.idleBoundMs);
-    timer.unref?.();
+    unrefTimer(timer);
     idleTimer = timer;
   };
 

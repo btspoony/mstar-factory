@@ -7,7 +7,6 @@ test("every app-owned path is one subpath of the host data directory", () => {
   expect(appDataPaths(ROOT)).toEqual({
     dataDir: ROOT,
     hubState: `${ROOT}/hub-state`,
-    dshHome: `${ROOT}/runtime/dsh`,
     locks: `${ROOT}/locks`,
     logs: `${ROOT}/logs`,
     artifacts: `${ROOT}/artifacts`,

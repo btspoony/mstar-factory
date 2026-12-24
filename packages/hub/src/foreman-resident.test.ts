@@ -26,6 +26,7 @@ import type {
 import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL } from "./foreman-episode.ts";
 import {
   EPISODE_BOUNDS,
+  TURN_REFUSALS,
   createResidentEpisode,
   createRestartRecovery,
   sealDecision,
@@ -689,6 +690,16 @@ describe("resident restart accounting", () => {
     const db = await newDb();
     const recover = createRestartRecovery(db, fakeBrain().port, () => CLOCK);
     expect(await recover()).toBe(false);
+  });
+
+  it("pins the closed turn refusal set", () => {
+    expect(TURN_REFUSALS).toEqual([
+      "unmeasurable",
+      "over-bound",
+      "unavailable",
+      "latched",
+      "hub-stopping",
+    ]);
   });
 });
 

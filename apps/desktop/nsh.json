@@ -4,6 +4,15 @@
   "version": "0.1.0",
   "build": 2,
   "icon": "assets/app-icon.png",
+  "resolve": {
+    "alias": {
+      "@mstar-factory/node": "./src/nsh-node-domain.ts",
+      "node:path": "./src/nsh-shims/node-path.ts",
+      "node:crypto": "./src/nsh-shims/node-crypto.ts",
+      "node:fs": "./src/nsh-shims/node-fs.ts",
+      "node:fs/promises": "./src/nsh-shims/node-fs-promises.ts"
+    }
+  },
   "dependencies": {
     "updater-native": {
       "path": "ext/updater-native"
