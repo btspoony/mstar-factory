@@ -4,10 +4,6 @@
   "private": true,
   "type": "module",
   "main": "src/index.ts",
-  "bin": {
-    "hub": "bin/hub",
-    "mstar-hub": "bin/hub"
-  },
   "dependencies": {
     "@mstar-factory/node": "workspace:*",
     "ws": "^8.23.1"
