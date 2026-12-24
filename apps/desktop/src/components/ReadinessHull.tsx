@@ -18,6 +18,10 @@ interface ReadinessHullProps {
   /** Whether this Hub shows its Settings view. */
   readonly settingsOpen: Accessor<boolean>;
   readonly onToggleSettings: () => void;
+  /** The selected driving engine's official product name. */
+  readonly engineName?: string;
+  /** Returns to onboarding selection to change the driving engine. */
+  readonly onChangeEngine?: () => void;
   /** The laid-out height of the surface, so the window can follow it. */
   readonly onMeasureContent?: (height: number) => void;
 }
@@ -27,6 +31,29 @@ const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
 /** The post-setup Hub: one honest landing and one Settings destination, with no
  * settings, status, update or close control leaking into setup. */
 export function ReadinessHull(props: ReadinessHullProps) {
+  const engineName = props.engineName ?? "驱动引擎";
+  const engineCard = (prefix: "hub" | "settings") => (
+    <View
+      testID={`${prefix}-engine`}
+      class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
+    >
+      <Text class="text-(length:--text-label) text-ink-dim">当前驱动引擎</Text>
+      <Text testID={`${prefix}-engine-name`} class="text-(length:--text-copy) font-semibold text-ink">
+        {engineName}
+      </Text>
+      {props.onChangeEngine ? (
+        <Button
+          testID={`${prefix}-change-engine`}
+          accessibilityLabel="更换驱动引擎"
+          onPress={props.onChangeEngine}
+          class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 ${focusRing}`}
+        >
+          <Text class="text-(length:--text-copy) text-ink">更换驱动引擎</Text>
+        </Button>
+      ) : null}
+    </View>
+  );
+
   const hub = (
     <View testID="hub" class="gap-4">
       <View class="gap-2">
@@ -39,6 +66,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
           </View>
         </View>
       </View>
+      {engineCard("hub")}
       <Button
         testID="hub-settings"
         accessibilityLabel="打开设置"
@@ -71,6 +99,8 @@ export function ReadinessHull(props: ReadinessHullProps) {
             设置
           </Text>
         </View>
+
+        {engineCard("settings")}
 
         <View testID="updates" class="gap-2 rounded-(--radius-lg) border border-edge bg-surface-raised p-3">
           <Text class="text-(length:--text-copy) font-semibold text-ink">应用更新</Text>

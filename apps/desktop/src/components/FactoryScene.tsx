@@ -1,5 +1,5 @@
 import { Canvas, type CanvasPaint } from "nsh";
-import type { OnboardingStage } from "../onboarding-flow";
+import type { OnboardingStage } from "../engine-flow";
 import { drawWorker } from "./worker-art";
 
 interface FactorySceneProps {

@@ -23,12 +23,11 @@ test("the probe's setup close follows the same quit decision as the app", async 
 test("after completion closing hides the Hub, and reopen restores it warmly", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   // Drive the real journey through its own actions to a completed Hub.
-  await app.press("id:probe-verified");
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  await app.press("id:probe-single-ready");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("环境已就绪"), { timeout: 15000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 
@@ -68,6 +67,7 @@ test("a confirmed clipboard write toggles the copy button in place once without 
       },
     },
   });
+  await app.press("id:probe-command");
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
   expect(app.accessibility("id:guide-copy-1")).toMatchObject({ label: "复制命令" });
   await app.press("id:guide-copy-1");
@@ -89,6 +89,7 @@ test("a refused clipboard write reports failure and writes nothing", async () =>
       },
     },
   });
+  await app.press("id:probe-command");
   await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
   const before = app.clipboard();
   await app.press("id:guide-copy-1");
@@ -97,16 +98,16 @@ test("a refused clipboard write reports failure and writes nothing", async () =>
   expect(app.texts()).not.toContain("已复制上方命令。");
 });
 
-test("the probe keeps a held check live across a reopen and stops it once", async () => {
+test("the probe keeps a held scan live across a reopen and stops it once", async () => {
   const app = await open("./probes/onboarding/App.tsx", DESKTOP);
   await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
-  await app.press("id:probe-missing-dsh");
+  await app.press("id:probe-none-installed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:probe-hold");
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("正在检查环境"), { timeout: 15000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("正在扫描本机驱动引擎"), { timeout: 15000 });
   await app.reopen();
-  expect(app.texts()).toContain("正在检查环境");
+  expect(app.texts()).toContain("正在扫描本机驱动引擎");
   expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
   expect(app.texts()).not.toContain("检查已停止");
   await app.press("id:onboarding-stop");

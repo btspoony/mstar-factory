@@ -11,8 +11,11 @@
     "mstar-store": {
       "path": "ext/mstar-store"
     },
-    "runtime-probe": {
-      "path": "ext/runtime-probe"
+    "agents-hub-nshm": {
+      "version": "0.2.1",
+      "features": [
+        "all-drivers"
+      ]
     }
   },
   "updater": {
@@ -34,12 +37,22 @@
     "application": true,
     "clipboard": true,
     "fs": {
-      "read": ["${dataDir}"],
-      "write": ["${dataDir}"]
+      "read": [
+        "${dataDir}"
+      ],
+      "write": [
+        "${dataDir}"
+      ]
     },
     "windows": {
-      "kinds": ["normal", "overlay"],
-      "levels": ["normal", "aboveDock"],
+      "kinds": [
+        "normal",
+        "overlay"
+      ],
+      "levels": [
+        "normal",
+        "aboveDock"
+      ],
       "overlay": true,
       "max": 2
     }

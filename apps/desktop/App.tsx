@@ -1,14 +1,11 @@
 import { computed, effect, mount, signal } from "nsh";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
+import { createAgentsHubEngine } from "./src/agents-hub-engine";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock } from "./src/components/PetDock";
 import { ReadinessHull } from "./src/components/ReadinessHull";
-import { createDshBrainAdapter } from "./src/dsh-brain";
-import { createDshEngine } from "./src/dsh-engine";
 import { createEngineFlow } from "./src/engine-flow";
-import { createForemanProfile } from "./src/foreman-profile";
-import { createHostProofTransport, nativeRuntimeProbeBridge } from "./src/host-proof-adapter";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
@@ -23,23 +20,11 @@ const PET_SHORTCUT = "mod+alt+p";
 
 const login = createLoginControl(Application);
 const petShortcut = createShortcutRegistration();
-const bridge = nativeRuntimeProbeBridge();
-const brain = createDshBrainAdapter((request) => bridge.accountCheck(request.attempt, request.runtimeId));
-const transport = createHostProofTransport({ brain, bridge });
-const CHECK_DEADLINE_MS = 35_000;
 
 const settingsOpen = signal(false);
 
-// Production ships one engine: DSH owns its own rows, recovery and account journey.
-const engines = createEngineFlow({
-  engines: [
-    createDshEngine({
-      transport,
-      deadlineMs: CHECK_DEADLINE_MS,
-      createForemanProfile,
-    }),
-  ],
-});
+// Production ships one engine adapter: it owns discovery, probing and its recovery journey.
+const engines = createEngineFlow({ engines: [createAgentsHubEngine()] });
 const journey = signal(engines.state());
 const setupFinished = computed(() => journey().finished);
 
@@ -183,6 +168,11 @@ mount(() => (
           onToggleLogin={login.toggle}
           settingsOpen={settingsOpen}
           onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+          engineName={journey().selectedEngine ?? "驱动引擎"}
+          onChangeEngine={() => {
+            settingsOpen.set(false);
+            engines.restart();
+          }}
           onMeasureContent={(height) => windowPolicy.measureContent(height)}
         />
       ) : (

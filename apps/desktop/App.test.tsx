@@ -8,22 +8,22 @@ const DESKTOP = { platform: "macos" } as const;
 
 /** The guided journey's own titles: whichever one the real probe answers, setup has started. */
 const SETUP_TITLES = [
-  "准备环境",
-  "正在检查环境",
-  "暂时无法验证",
-  "安装 Node.js",
-  "安装 DSH",
-  "更换 Node.js",
-  "更换 DSH 版本",
-  "缺少 Foreman 配置",
-  "修复专用配置目录",
-  "检查专用配置",
-  "重新确认环境",
-  "重新确认 DSH",
-  "确认 DeepSeek 账号",
-  "登录 Foreman 账号",
-  "环境已就绪",
+  "准备选择驱动引擎",
+  "正在扫描本机驱动引擎",
+  "选择驱动引擎",
+  "驱动引擎已就绪",
+  "未找到可用的驱动引擎",
+  "宿主认证不可用",
+  "驱动引擎探测失败",
+  "检查已停止",
 ] as const;
+
+const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑", "DSH", "Node.js"] as const;
+
+function expectCleanCopy(texts: readonly string[]) {
+  const joined = texts.join("\n");
+  for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+}
 
 const started = (app: { texts(): string[] }) =>
   app.texts().some((text) => (SETUP_TITLES as readonly string[]).includes(text));
@@ -32,55 +32,186 @@ test("the console opens on the guided setup and starts its own check", async () 
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => started(app), { timeout: 15000 });
   const texts = app.texts();
-  expect(texts).toContain("环境");
-  expect(texts).toContain("账号");
-  expect(texts).toContain("完成");
-  // The one shipped engine is visible without an extra click, and its rows are its own.
-  expect(texts).toContain("工厂引擎");
-  expect(texts).toContain("DSH ▾");
-  expect(texts).toContain("Node.js");
-  expect(texts).toContain("DSH");
-  // Setup starts automatically: there is no manual start button and no routine description.
+  expect(texts).toContain("选择驱动引擎");
+  expect(texts).toContain("就绪");
+  expect(texts).not.toContain("环境");
+  expect(texts).not.toContain("账号");
+  expect(texts).not.toContain("外部 Harness");
+  expectCleanCopy(texts);
+  // Setup starts automatically: there is no manual start button or legacy selector bar.
   expect(texts).not.toContain("检查已有环境");
   expect(texts).not.toContain("连接你的 Foreman");
   expect(app.shows("id:onboarding-hint")).toBe(false);
   expect(app.shows("id:onboarding-disclosure")).toBe(false);
+  expect(app.shows("id:engine-trigger")).toBe(false);
+  expect(app.shows("id:engine-bar")).toBe(false);
   // Before setup completes, no Settings, update, host-status or Hub surface renders.
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:updates")).toBe(false);
   expect(app.shows("id:hub-settings")).toBe(false);
 });
 
-test("the inline engine selector shows the one real option and closes without changing it", async () => {
-  const app = await open("./App.tsx", DESKTOP);
-  await app.waitUntil(() => app.shows("id:engine-trigger"), { timeout: 15000 });
-  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
+test("Variant A probe shows curated six plus the 26 list, auto-probes the first engine, recovers inline and switches", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  const emptyTexts = app.texts();
+  expect(emptyTexts).toContain("Claude Code");
+  expect(emptyTexts).toContain("Codex");
+  expect(emptyTexts).toContain("DeepSeek Harness");
+  expect(emptyTexts).toContain("OpenCode");
+  expect(emptyTexts).toContain("Kimi Code");
+  expect(emptyTexts).toContain("Cursor Agent");
+  expectCleanCopy(emptyTexts);
+  expect(emptyTexts).not.toContain("ACP");
+  expect(app.shows("id:curated-list")).toBe(true);
+  expect(app.shows("id:catalog-list")).toBe(false);
 
-  await app.press("id:engine-trigger");
-  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.accessibility("id:engine-option-dsh")).toMatchObject({ role: "option", selected: true });
-  expect(app.texts()).toContain("DSH / DeepSeek Harness");
+  await app.press("id:catalog-toggle");
+  await app.waitUntil(() => app.shows("id:catalog-list"), { timeout: 10000 });
+  expect(app.accessibility("id:catalog-item-claude")).toMatchObject({ label: "Claude Code，原生 SDK" });
+  expect(app.accessibility("id:catalog-item-codex")).toMatchObject({ label: "Codex，原生 SDK" });
+  expect(app.accessibility("id:catalog-item-pi")).toMatchObject({ label: "Pi，RPC" });
+  expect(app.accessibility("id:catalog-item-dsh")).toMatchObject({
+    label: "DeepSeek Harness，原生 SDK / ACP",
+  });
+  expect(app.shows("id:catalog-item-prime-agent")).toBe(true);
+  expect(app.texts()).toContain("查看全部 26 个支持列表");
+  await app.press("id:catalog-toggle");
+  await app.waitUntil(() => !app.shows("id:catalog-list"), { timeout: 10000 });
 
-  await app.press("id:engine-option-dsh");
-  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
-  expect(app.texts()).toContain("DSH ▾");
+  // 进入工厂 stays disabled on the empty state.
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  expect(app.shows("id:onboarding")).toBe(true);
+  expect(app.shows("id:hub-settings")).toBe(false);
 
-  // Escape closes an opened list because opening moves keyboard focus into the selector.
-  await app.press("id:engine-trigger");
-  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("DSH ▾");
-  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
+  await app.press("id:probe-multi-mixed");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.accessibility("id:onboarding-step-0")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-step-1")).toMatchObject({ selected: true });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({
+    role: "option",
+    selected: true,
+    label: "Claude Code：已就绪",
+  });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
+  expect(app.accessibility("id:engine-row-codex")).toMatchObject({
+    selected: false,
+    label: "Codex：待检测",
+  });
+  expect(app.accessibility("id:engine-row-dsh")).toMatchObject({
+    selected: false,
+    label: "DeepSeek Harness：待检测",
+  });
 
-  // The trigger closes the list again and the selection stays exactly as it was.
-  await app.press("id:engine-trigger");
-  await app.waitUntil(() => app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  await app.press("id:engine-trigger");
-  await app.waitUntil(() => !app.shows("id:engine-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("DSH ▾");
-  expect(app.accessibility("id:engine-trigger")).toMatchObject({ expanded: false });
+  // Selecting Codex probes it on demand and shows exact-engine auth recovery.
+  await app.press("id:engine-row-codex");
+  await app.waitUntil(() => app.texts().includes("Codex 尚未完成登录授权"), { timeout: 15000 });
+  const recovery = app.texts().join("\n");
+  expect(recovery).toContain("Codex");
+  expect(recovery).toContain("重新检查 Codex");
+  expect(recovery).toContain("需登录");
+  expectCleanCopy(app.texts());
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  expect(app.shows("id:onboarding")).toBe(true);
+
+  // Another discovered engine stays clickable and becomes the new ready selection.
+  await app.press("id:engine-row-dsh");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-dsh")).toMatchObject({
+    selected: true,
+    label: "DeepSeek Harness：已就绪",
+  });
+  expect(app.shows("id:onboarding-guide")).toBe(false);
+
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("DeepSeek Harness");
+  expect(app.texts()).toContain("更换驱动引擎");
+  expect(app.shows("id:hub-change-engine")).toBe(true);
+
+  await app.press("id:hub-settings");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("DeepSeek Harness");
+  expect(app.shows("id:settings-change-engine")).toBe(true);
+
+  await app.press("id:settings-change-engine");
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.shows("id:hub-settings")).toBe(false);
+});
+
+test("Variant A probe renders untrusted, probe-failed and auth-unavailable recovery with other engines clickable", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+
+  await app.press("id:probe-untrusted-and-probe-failed");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().join("\n").includes("Kimi Code 未通过本机信任检查"), {
+    timeout: 15000,
+  });
+  expect(app.accessibility("id:engine-row-kimi")).toMatchObject({
+    selected: true,
+    label: "Kimi Code：未通过信任",
+  });
+  expect(app.accessibility("id:engine-row-dsh")).toMatchObject({
+    selected: false,
+    label: "DeepSeek Harness：探测失败",
+  });
+  expect(app.texts().join("\n")).toContain("重新检查 Kimi Code");
+  expectCleanCopy(app.texts());
+
+  await app.press("id:engine-row-dsh");
+  await app.waitUntil(() => app.texts().join("\n").includes("DeepSeek Harness 探测失败"), {
+    timeout: 10000,
+  });
+  expect(app.accessibility("id:engine-row-dsh")).toMatchObject({ selected: true });
+  expect(app.accessibility("id:engine-row-kimi")).toMatchObject({ selected: false });
+  expect(app.texts().join("\n")).toContain("重新检查 DeepSeek Harness");
+
+  await app.press("id:probe-auth-unavailable");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("Codex 尚未完成登录授权"), { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-codex")).toMatchObject({
+    selected: true,
+    label: "Codex：需登录",
+  });
+  expect(app.texts()).toContain("重新检查 Codex");
+  expect(app.texts().join("\n")).not.toContain("credential");
+});
+
+test("a single ready engine enters the Hub, and Settings shows its official name with 更换驱动引擎", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  await app.press("id:probe-single-ready");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({
+    selected: true,
+    label: "Claude Code：已就绪",
+  });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
+
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("设置已完成");
+  expect(app.texts()).toContain("Claude Code");
+  expect(app.texts()).toContain("更换驱动引擎");
+  expect(app.shows("id:onboarding")).toBe(false);
+  expect(app.shows("id:appearance-settings")).toBe(false);
+
+  await app.press("id:hub-settings");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
+  expect(app.texts()).toContain("设置");
+  expect(app.texts()).toContain("Claude Code");
+  expect(app.shows("id:settings-change-engine")).toBe(true);
+  await app.press("id:settings-back");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+  expect(app.shows("id:appearance-settings")).toBe(false);
 });
 
 const ACTIONS = ["检查更新", "重新确认更新", "重试撤回", "下载更新", "立即重启安装"] as const;
@@ -193,113 +324,47 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
 });
 
-test("the guided probe advances from missing DSH through profile creation, account and the Hub", async () => {
-  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
-  // The journey starts itself: Node passes, DSH is missing, and its recovery path is inline.
-  await app.waitUntil(() => app.texts().includes("安装 DSH"), { timeout: 15000 });
-  const initialTexts = app.texts();
-  // One heading for the stage, no repeated guide heading, no full-row expander label, and no redundant 已通过 next to the Node tick.
-  expect(initialTexts.filter((text) => text === "安装 DSH")).toHaveLength(1);
-  expect(initialTexts).not.toContain("安装缺少的组件");
-  expect(initialTexts).not.toContain("收起指引");
-  expect(initialTexts.some((text) => text.includes("已通过"))).toBe(false);
-  expect(initialTexts).toContain("未找到");
-  expect(initialTexts).toContain("复制");
-  expect(app.shows("id:engine-trigger")).toBe(true);
-  expect(app.shows("id:guide-copy-1")).toBe(true);
-  const command = initialTexts.find((text) => text.startsWith("npm install -g @deepseek-ai/dsh@"));
-  expect(command).toBeDefined();
-
-  // The clipboard's answer decides the wording: "requested" (written, unconfirmable) asks the
-  // person to confirm it, "written" reports the copy. Exactly one of the two is shown, and never
-  // the second banner the button replaced.
-  await app.press("id:guide-copy-1");
-  await app.waitUntil(() => app.clipboard() === command, { timeout: 10000 });
-  await app.waitUntil(
-    () => app.texts().includes("已复制") || app.texts().includes("已请求复制，请确认"),
-    { timeout: 10000 },
-  );
-  const feedback = app
-    .texts()
-    .filter((text) => text === "已复制" || text === "已请求复制，请确认");
-  expect(feedback).toHaveLength(1);
-  expect(app.texts()).not.toContain("已复制上方命令。");
-
-  // The compact expander at the blocking row collapses and reopens without losing the row.
-  await app.press("id:guide-toggle");
-  await app.waitUntil(() => !app.shows("id:guide-copy-1"), { timeout: 10000 });
-  expect(app.shows("id:row-status-dsh")).toBe(true);
-  await app.press("id:guide-toggle");
-  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 10000 });
-
-  // A missing dedicated configuration offers the one deliberate creation only.
-  await app.press("id:probe-missing-profile");
-  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
-  expect(app.texts()).toContain("重新检查");
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("缺少 Foreman 配置"), { timeout: 15000 });
-  expect(app.texts()).toContain("创建 Foreman 配置");
-  await app.press("id:guide-action");
-  await app.waitUntil(() => app.texts().includes("确认 DeepSeek 账号"), { timeout: 15000 });
-
-  // The account stage shows the real selection, and its switch dismisses without losing proof.
-  expect(app.texts()).toContain("工厂引擎");
-  expect(app.texts()).toContain("DSH / DeepSeek Harness");
-  expect(app.texts()).toContain("更换引擎");
-  await app.press("id:engine-change");
-  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.accessibility("id:engine-change-option-dsh")).toMatchObject({ selected: true });
-  await app.press("id:engine-change-option-dsh");
-  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("确认 DeepSeek 账号");
-  expect(app.texts()).toContain("检查账号");
-
-  // Escape dismisses the account selector too and keeps the account stage intact.
-  await app.press("id:engine-change");
-  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("确认 DeepSeek 账号");
-  expect(app.texts()).toContain("检查账号");
-
-  // Closing the single-option list keeps the account stage and its proof exactly as they were.
-  await app.press("id:engine-change");
-  await app.waitUntil(() => app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  await app.press("id:engine-change");
-  await app.waitUntil(() => !app.shows("id:engine-change-option-dsh"), { timeout: 10000 });
-  expect(app.texts()).toContain("确认 DeepSeek 账号");
-  expect(app.texts()).toContain("检查账号");
-
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.texts().includes("环境已就绪"), { timeout: 15000 });
-  await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
-  expect(app.texts()).toContain("设置已完成");
-  expect(app.texts()).not.toContain("外观、应用更新和开机启动都在设置里。");
-  expect(app.shows("id:onboarding")).toBe(false);
-  expect(app.shows("id:appearance-settings")).toBe(false);
-
-  await app.press("id:hub-settings");
-  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 15000 });
-  expect(app.texts()).toContain("设置");
-  await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
-  expect(app.shows("id:appearance-settings")).toBe(false);
-});
-
-test("the real App starts a bounded environment check on its own and offers one stop action", async () => {
+test("the real App starts a bounded engine scan on its own and offers one stop action", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => started(app), { timeout: 15000 });
-  if (app.texts().includes("正在检查环境")) {
+  expectCleanCopy(app.texts());
+  if (app.texts().includes("正在扫描本机驱动引擎")) {
     expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
     await app.press("id:onboarding-stop");
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   }
 });
 
-test("the compact 720 x 560 surface keeps the rows, guide and one action reachable", async () => {
+test("all five probe scenarios keep the primary action inside the 720 x 560 surface", async () => {
   const app = await open("./probes/onboarding/App.tsx", { platform: "macos", width: 720, height: 700 });
-  await app.waitUntil(() => app.shows("id:guide-copy-1"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  const scenarios = [
+    { id: "multi-mixed", ready: "驱动引擎已就绪" },
+    { id: "single-ready", ready: "驱动引擎已就绪" },
+    { id: "auth-unavailable", ready: "Codex 尚未完成登录授权" },
+    { id: "untrusted-and-probe-failed", ready: "Kimi Code 未通过本机信任检查" },
+    { id: "none-installed", ready: "未找到可用的驱动引擎" },
+  ] as const;
+  for (const scenario of scenarios) {
+    await app.press(`id:probe-${scenario.id}`);
+    await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+    await app.press("id:onboarding-rescan");
+    await app.waitUntil(() => app.texts().join("\n").includes(scenario.ready), { timeout: 15000 });
+    const surface = app.layout("id:probe-surface");
+    const action = app.layout("id:onboarding-primary");
+    expect(surface).not.toBeNull();
+    expect(action).not.toBeNull();
+    expect(surface!.width).toBe(720);
+    expect(surface!.height).toBe(560);
+    expect(action!.clipped).toBe(false);
+    expect(surface!.y + surface!.height - (action!.y + action!.height) >= 8).toBe(true);
+    expectCleanCopy(app.texts());
+  }
+});
+
+test("the compact 720 x 560 surface keeps the engine list, guide and action reachable", async () => {
+  const app = await open("./probes/onboarding/App.tsx", { platform: "macos", width: 720, height: 700 });
+  await app.waitUntil(() => app.shows("id:guide-step-1"), { timeout: 15000 });
   const root = app.layout("id:onboarding");
   const surface = app.layout("id:probe-surface");
   const action = app.layout("id:onboarding-primary");
@@ -317,9 +382,9 @@ test("the compact 720 x 560 surface keeps the rows, guide and one action reachab
   expect(action!.clipped).toBe(false);
   expect(bottom - (action!.y + action!.height) >= 8).toBe(true);
 
-  // The guide's copy control is reachable in the one body scroll surface.
-  await app.scroll("id:onboarding-scroll", 400);
-  await app.waitUntil(() => app.layout("id:guide-copy-1")?.clipped === false, { timeout: 10000 });
+  // The guide's read-only steps are reachable in the one body scroll surface.
+  await app.scroll("id:onboarding-scroll", 800);
+  await app.waitUntil(() => app.layout("id:guide-step-1")?.clipped === false, { timeout: 10000 });
   expect(app.layout("id:onboarding-primary")!.clipped).toBe(false);
 });
 

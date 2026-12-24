@@ -26,6 +26,11 @@ function journeyViewModel(rows: readonly FactoryRow[]): FactoryJourneyViewModel 
     busy: false,
     needsAttention: false,
     rows,
+    choices: [],
+    curated: [],
+    catalog: [],
+    selectedEngine: null,
+    empty: false,
     guide: null,
     finished: false,
     primaryAction: primary,
@@ -248,7 +253,17 @@ test("an empty or duplicated engine list is refused", () => {
   expect(() => createEngineFlow({ engines: [first.engine, second.engine] })).toThrow("ENGINE_DUPLICATE");
 });
 
-test("the selector and account switch copy are exported once for the view", () => {
-  expect(ENGINE_SELECTOR_LABEL).toBe("工厂引擎");
-  expect(ENGINE_CHANGE_LABEL).toBe("更换引擎");
+test("restart resets the active journey and starts it again from a clean selection", () => {
+  const dsh = fakeEngine("dsh", "DSH", "DSH / DeepSeek Harness", [row("node")]);
+  const flow = createEngineFlow({ engines: [dsh.engine] });
+  flow.start();
+  expect(dsh.made[0].calls.start).toBe(1);
+  flow.restart();
+  expect(dsh.made[0].calls.reset).toBe(1);
+  expect(dsh.made[0].calls.start).toBe(2);
+});
+
+test("the selection and change-engine copy are exported once for the view", () => {
+  expect(ENGINE_SELECTOR_LABEL).toBe("选择驱动引擎");
+  expect(ENGINE_CHANGE_LABEL).toBe("更换驱动引擎");
 });
