@@ -29,9 +29,15 @@ import {
   type ConversationSnapshot,
 } from "./foreman-conversation.ts";
 import { projectTimeline } from "./foreman-timeline.ts";
-import { isAttemptId, type SigninService } from "./signin.ts";
 import type { Store } from "./store.ts";
 import { attachWebSocket } from "./ws.ts";
+
+/** The desktop mints the turn id; this rule is the only shape the Hub accepts on the wire. */
+const TURN_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
+function isTurnId(value: unknown): value is string {
+  return typeof value === "string" && TURN_ID.test(value);
+}
 
 export interface HubDeps {
   readonly store: Store;
@@ -54,12 +60,7 @@ export interface HubDeps {
   /** Test seams: the WebSocket fan-out bound and the close-to-termination grace. */
   readonly maxBufferedBytes?: number;
   readonly closeGraceMs?: number;
-  /**
-   * Absent under `pnpm dev`: `POST /signin` answers `SIGNIN_UNAVAILABLE`, and a read or a cancel
-   * reports that no attempt exists.
-   */
-  readonly signin?: SigninService;
-  /** Absent when no managed runtime was handed over: a landing succeeds without waking an episode. */
+  /** Absent when no brain port was handed over: a landing succeeds without waking an episode. */
   readonly episodes?: ForemanEpisodeService;
   /**
    * The operator alarm surface over the factory notepads. Absent under `pnpm dev`: the read and
@@ -437,8 +438,8 @@ async function handle(
   const method = req.method ?? "GET";
 
   /**
-   * Every mutating route and `GET /signin` call this first: Origin, then bearer, both before a
-   * body is read or a store is touched. `closing` already answered 503 ahead of it.
+   * Every mutating route calls this first: Origin, then bearer, both before a body is read or a
+   * store is touched. `closing` already answered 503 ahead of it.
    */
   const refused = (): boolean => {
     const verdict = authorize(
@@ -475,25 +476,6 @@ async function handle(
         episodes: deps.episodes?.inFlight() ?? 0,
       },
     });
-    return;
-  }
-
-  // GET /signin — the card's restore read; a reload must not reopen the browser.
-  if (method === "GET" && pathname === "/signin") {
-    if (refused()) return;
-    const signin = deps.signin;
-    json(
-      res,
-      200,
-      signin === undefined
-        ? { available: false, reason: "RUNTIME_UNAVAILABLE", attempt: null }
-        : signin.isStopped()
-          // Reachable after a refused close: `closing` is cleared and the Hub
-          // keeps serving with the sign-in service stopped, so the read reports
-          // that instead of claiming a runtime is available.
-          ? { available: false, reason: "SHUTTING_DOWN", attempt: signin.current() }
-          : { available: true, attempt: signin.current() },
-    );
     return;
   }
 
@@ -544,7 +526,7 @@ async function handle(
     const body = await readJson(req);
     if (!body.ok) return reject(res, 400, "BAD_REQUEST", "the request body is not JSON");
     const turnId: unknown = body.value["turnId"];
-    if (!isAttemptId(turnId)) return reject(res, 400, "BAD_REQUEST", "turnId is malformed");
+    if (!isTurnId(turnId)) return reject(res, 400, "BAD_REQUEST", "turnId is malformed");
     const text: unknown = body.value["text"];
     if (typeof text !== "string" || text.trim().length === 0) {
       return reject(res, 400, "BAD_REQUEST", "text must be a non-blank string");
@@ -600,52 +582,6 @@ async function handle(
     };
     json(res, 200, snapshot);
     return;
-  }
-
-  // POST /signin — mints the attempt and answers before the assertion or any spawn.
-  if (method === "POST" && pathname === "/signin") {
-    if (refused()) return;
-    const signin = deps.signin;
-    if (signin === undefined) return reject(res, 503, "SIGNIN_UNAVAILABLE", "no managed runtime");
-    const body = await readJson(req);
-    if (!body.ok) return fail(res, body.error);
-    const attemptId: unknown = body.value["attemptId"];
-    if (!isAttemptId(attemptId)) return reject(res, 400, "BAD_REQUEST", "attemptId is malformed");
-
-    const started = signin.start(attemptId);
-    if (started.ok) return json(res, 202, { attempt: started.attempt });
-    if (started.code === "SIGNIN_BUSY") {
-      return reject(res, 409, "SIGNIN_BUSY", "another sign-in attempt is active", {
-        attempt: started.attempt,
-      });
-    }
-    if (started.code === "SHUTTING_DOWN") {
-      return reject(res, 503, "SHUTTING_DOWN", "the hub is shutting down");
-    }
-    return reject(res, 400, "BAD_REQUEST", "attemptId is malformed");
-  }
-
-  // POST /signin/cancel — only the active attempt may be cancelled.
-  if (method === "POST" && pathname === "/signin/cancel") {
-    if (refused()) return;
-    const body = await readJson(req);
-    if (!body.ok) return fail(res, body.error);
-    const attemptId: unknown = body.value["attemptId"];
-    if (!isAttemptId(attemptId)) return reject(res, 400, "BAD_REQUEST", "attemptId is malformed");
-
-    const signin = deps.signin;
-    if (signin === undefined) {
-      return reject(res, 409, "SIGNIN_NOT_ACTIVE", "no sign-in attempt is active", { attemptId });
-    }
-    const cancelled = signin.cancel(attemptId);
-    if (cancelled.ok) return json(res, 202, { attempt: cancelled.attempt });
-    if (cancelled.code === "SHUTTING_DOWN") {
-      return reject(res, 503, "SHUTTING_DOWN", "the hub is shutting down");
-    }
-    if (cancelled.code === "BAD_REQUEST") {
-      return reject(res, 400, "BAD_REQUEST", "attemptId is malformed");
-    }
-    return reject(res, 409, "SIGNIN_NOT_ACTIVE", "no sign-in attempt is active", { attemptId });
   }
 
   if (method === "POST" && segments.length === 1 && segments[0] === "factories") {
@@ -934,14 +870,6 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
             // Nothing is closed yet: stay serving so `POST …/retry` can still finish the cleanup.
             closing = false;
             refuse();
-          }
-          // Sign-in stops with the last handler and before the transport: its `cancelled` terminal
-          // still reaches summary subscribers. A force that lands meanwhile escalates the join.
-          const signin = deps.signin;
-          if (signin !== undefined) {
-            await (forced
-              ? signin.stop(true)
-              : Promise.race([signin.stop(), stop.then(() => signin.stop(true))]));
           }
           // A stop closes every WebSocket client before the listener: gracefully with 1001, and
           // immediately once the attempt is (or becomes) forced.

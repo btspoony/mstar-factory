@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -608,7 +608,7 @@ describe("hub cli", () => {
 });
 
 describe("hub serve", () => {
-  it("calls the serve seam with assertRuntime true and returns its code", async () => {
+  it("calls the serve seam with the resolved state directory and returns its code", async () => {
     let received: ServeOptions | undefined;
     const serve = async (options: ServeOptions): Promise<number> => {
       received = options;
@@ -616,22 +616,20 @@ describe("hub serve", () => {
     };
 
     expect(await cli(["serve"], () => undefined, serve)).toBe(7);
-    expect(received).toEqual({ assertRuntime: true });
+    expect(received).toEqual({});
   });
 
-  it("derives the lock root beside the state directory and passes explicit paths", async () => {
+  it("passes MSTAR_HUB_STATE_DIR to the serve seam and leaves out MSTAR_DSH_HOME", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-serve-"));
     stateDirs.push(stateDir);
     const saved = {
       state: process.env.MSTAR_HUB_STATE_DIR,
       dsh: process.env.MSTAR_DSH_HOME,
-      lock: process.env.MSTAR_LOCK_DIR,
     };
     let received: ServeOptions | undefined;
     try {
       process.env.MSTAR_HUB_STATE_DIR = stateDir;
       process.env.MSTAR_DSH_HOME = "/managed";
-      delete process.env.MSTAR_LOCK_DIR;
       await cli(["serve"], () => undefined, async (options) => {
         received = options;
         return 0;
@@ -641,35 +639,9 @@ describe("hub serve", () => {
       else process.env.MSTAR_HUB_STATE_DIR = saved.state;
       if (saved.dsh === undefined) delete process.env.MSTAR_DSH_HOME;
       else process.env.MSTAR_DSH_HOME = saved.dsh;
-      if (saved.lock === undefined) delete process.env.MSTAR_LOCK_DIR;
-      else process.env.MSTAR_LOCK_DIR = saved.lock;
     }
 
-    expect(received).toEqual({
-      assertRuntime: true,
-      stateDir,
-      dshHome: "/managed",
-      lockDir: join(dirname(stateDir), "locks"),
-    });
-  });
-
-  it("prefers an explicit MSTAR_LOCK_DIR over the derived root", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-serve-"));
-    stateDirs.push(stateDir);
-    const saved = process.env.MSTAR_LOCK_DIR;
-    let received: ServeOptions | undefined;
-    try {
-      process.env.MSTAR_HUB_STATE_DIR = stateDir;
-      process.env.MSTAR_LOCK_DIR = "/explicit/locks";
-      await cli(["serve"], () => undefined, async (options) => {
-        received = options;
-        return 0;
-      });
-    } finally {
-      if (saved === undefined) delete process.env.MSTAR_LOCK_DIR;
-      else process.env.MSTAR_LOCK_DIR = saved;
-    }
-    expect(received?.lockDir).toBe("/explicit/locks");
+    expect(received).toEqual({ stateDir });
   });
 
   it("refuses a --port flag and never calls the seam", async () => {

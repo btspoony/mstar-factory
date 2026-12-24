@@ -1,18 +1,3 @@
-export { assertDsh, type GuardReport, type GuardViolation } from "./dsh/guard.js";
-export { DSH_PIN, type DshTarget } from "./dsh/pin.js";
-export {
-  createSigninService,
-  SIGNIN_CANCEL_GRACE_MS,
-  SIGNIN_DEADLINE_MS,
-  type SigninAttempt,
-  type SigninCancel,
-  type SigninErrorCode,
-  type SigninReason,
-  type SigninService,
-  type SigninStart,
-  type SigninStatus,
-} from "./signin.js";
-
 export { redact } from "./foreman-redact.js";
 export {
   EXTERNAL_BRAIN_REFUSAL_CODES,

@@ -14,13 +14,12 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ALARM_MESSAGES,
   appendArchiveEntry,
-  cellId,
   escalateToHuman,
   factoryId,
   listAlarms,
@@ -37,23 +36,10 @@ import {
   type LeaseDb,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
-import type { GuardReport } from "./dsh/guard.js";
-import { openManagedHome, resolveManagedHome } from "./dsh/managed-home.js";
-import { prepareManagedHome } from "./runtime/managed-home-node.ts";
-import { createRunner } from "./dsh/runner.js";
-import { configureLockRoot, openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
-import {
-  createForemanEpisodeService,
-  EVENT_TEXT,
-  OUTCOME_CARRIER_UNAVAILABLE,
-  OUTCOME_SEALED,
-  type ForemanEpisodeService,
-} from "./foreman-episode.js";
+import type { ExternalBrainPort, ExternalBrainTarget } from "./external-brain-port.ts";
+import { EVENT_TEXT, OUTCOME_SEALED, type ForemanEpisodeService } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
-import { installNodeRuntime } from "./node-runtime.js";
 import { CONTROL_LOCK, HUB_PID_FILE, HUB_PORT_FILE } from "./control-lease.js";
-import { APP_RELEASE_LOCK } from "./release-lock.js";
-import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   factoryAlarms,
   residentAlarm,
@@ -67,21 +53,6 @@ import {
   validatedOperatorId,
 } from "./serve.js";
 import { readToken } from "./token.js";
-
-/** The suite's one explicit lock root: the host passes this in production, never the environment. */
-let suiteLockRoot: string;
-let suiteValidationRoot: string;
-
-beforeAll(() => {
-  suiteLockRoot = mkdtempSync(join(tmpdir(), "mstar-serve-locks-"));
-  suiteValidationRoot = mkdtempSync(join(tmpdir(), "mstar-serve-validation-"));
-  configureLockRoot(suiteLockRoot);
-});
-
-afterAll(() => {
-  rmSync(suiteLockRoot, { recursive: true, force: true });
-  rmSync(suiteValidationRoot, { recursive: true, force: true });
-});
 
 /** Every lease handle the listener opened, so a failed start can be checked for closing it. */
 const opened: LeaseDb[] = [];
@@ -225,7 +196,6 @@ describe("hub startListener", () => {
     const cleanup = ownSignals();
     try {
       const code = await serveMain({
-        assertRuntime: false,
         stateDir: link,
         exit: () => undefined,
       });
@@ -494,725 +464,22 @@ const fakeHub = {
   port: 4270,
 } as unknown as RunningHub;
 
-/** The owned interpreter identity every production step receives after the Node preflight. */
-const NODE_PATH = "/managed/node/bin/node";
-function nodeRuntime(): {
-  version: string;
-  target: "darwin-arm64";
-  platform: string;
-  arch: string;
-  root: string;
-  executable: string;
-  archiveSha256: string;
-} {
-  return {
-    version: "24.23.0",
-    target: "darwin-arm64",
-    platform: "darwin",
-    arch: "arm64",
-    root: "/managed/node",
-    executable: NODE_PATH,
-    archiveSha256: "0".repeat(64),
-  };
-}
+const TARGET: ExternalBrainTarget = { id: "fixture-brain", executable: "/opt/fixture-brain" };
 
-/** Recording runtime seams: each call appends its name, so the startup order is observable. */
-function runtimeSeams(
-  calls: string[],
-  overrides: Partial<Pick<ServeOptions, "prepareHome" | "installNode" | "install" | "assert" | "start">> = {},
-): Pick<ServeOptions, "prepareHome" | "installNode" | "install" | "assert" | "start" | "validationHomeRoot" | "lockDir"> {
+/** An in-memory brain port: discovery yields `targets`; every session open refuses locally. */
+function fakePort(targets: readonly ExternalBrainTarget[] = [TARGET]): ExternalBrainPort {
   return {
-    lockDir: suiteLockRoot,
-    validationHomeRoot: suiteValidationRoot,
-    prepareHome: async () => {
-      calls.push("prepareHome");
-      return { ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent" };
-    },
-    installNode: async () => {
-      calls.push("installNode");
-      return { ok: true, status: "installed", runtime: nodeRuntime() };
-    },
-    install: async () => {
-      calls.push("install");
-      return {
-        ok: true,
-        status: "installed",
-        runtime: { executable: "/managed/runtime/bin.js", node: NODE_PATH, version: "0.2.3-alpha.3" },
-      };
-    },
-    assert: async () => {
-      calls.push("assert");
-      return { ok: true, version: "0.2.3-alpha.3", profiles: [], violations: [] };
-    },
-    start: async () => {
-      calls.push("start");
-      return fakeHub;
-    },
-    ...overrides,
+    discover: async () => ({ ok: true, value: targets }),
+    probe: async () => ({ ok: true, value: undefined }),
+    openSession: async () => ({ ok: false, code: "NOT_INSTALLED", message: "no session in this test" }),
   };
 }
 
 describe("hub serveMain", () => {
-  it("runs prepareHome, install, assert and start in order", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls),
-      });
-      expect(code).toBe(0);
-      expect(exits).toEqual([]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("refuses VERSION_LOCK_MISMATCH before any runtime work when the lock and pins disagree", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const errors: string[] = [];
-    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        lockPins: { node: "0.0.0-wrong" },
-        ...runtimeSeams(calls),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual([]);
-      expect(errors).toEqual([
-        `hub: VERSION_LOCK_MISMATCH: node: lock ${APP_RELEASE_LOCK.node} != pin 0.0.0-wrong`,
-      ]);
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("refuses a stale snapshot generation before any runtime seam runs", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const errors: string[] = [];
-    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        snapshotPins: [
-          { file: "headless.json", pin: APP_RELEASE_LOCK.dsh },
-          { file: "sdk.json", pin: "0.0.1-stale" },
-        ],
-        ...runtimeSeams(calls),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual([]);
-      expect(errors).toEqual([
-        `hub: VERSION_LOCK_MISMATCH: sdk.json: lock dsh ${APP_RELEASE_LOCK.dsh} != snapshot pin 0.0.1-stale`,
-      ]);
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("hands the owned Node executable to the dsh install and the guard", async () => {
-    const calls: string[] = [];
-    const seen: { install?: string; assert?: string } = {};
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: () => undefined,
-        ...runtimeSeams(calls, {
-          install: async (_home, installOptions) => {
-            seen.install = installOptions?.node;
-            expect(installOptions?.node).toBe(NODE_PATH);
-            return {
-              ok: true,
-              status: "satisfied",
-              runtime: { executable: "/managed/runtime/bin.js", node: NODE_PATH, version: "0.2.3-alpha.3" },
-            };
-          },
-          assert: async (target) => {
-            seen.assert = target.node;
-            return { ok: true, version: "0.2.3-alpha.3", profiles: [], violations: [] };
-          },
-        }),
-      });
-
-      expect(code).toBe(0);
-      expect(seen).toEqual({ install: NODE_PATH, assert: NODE_PATH });
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("exits 1 on a Node preflight refusal and never opens or installs dsh", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-
-    const code = await serveMain({
-      assertRuntime: true,
-      stateDir: stateDir(), dshHome: "/managed",
-      exit: (value) => exits.push(value),
-      ...runtimeSeams(calls, {
-        installNode: async () => ({
-          ok: false,
-          code: "NODE_RUNTIME_CHECKSUM_MISMATCH",
-          message: "NODE_RUNTIME_CHECKSUM_MISMATCH: the archive digest did not match",
-          cleanup: ["/state/runtime/.node-staging-1"],
-          recovery: ["/state/runtime/node.old-1"],
-        }),
-      }),
-    });
-
-    expect(code).toBe(1);
-    expect(exits).toEqual([1]);
-    expect(calls).toEqual(["prepareHome"]);
-    const lines = error.mock.calls.map((call) => String(call[0]));
-    expect(lines[0]).toBe("hub: NODE_RUNTIME_CHECKSUM_MISMATCH: the archive digest did not match");
-    expect(lines).toContain("hub: cleanup: /state/runtime/.node-staging-1");
-    expect(lines).toContain("hub: recovery: /state/runtime/node.old-1");
-  });
-
-  it("exits 1 on an install refusal and never asserts or starts", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-
-    const code = await serveMain({
-      assertRuntime: true,
-      stateDir: stateDir(), dshHome: "/managed",
-      exit: (value) => exits.push(value),
-      ...runtimeSeams(calls, {
-        install: async () => ({ ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" }),
-      }),
-    });
-
-    expect(code).toBe(1);
-    expect(exits).toEqual([1]);
-    expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
-    expect(calls).toEqual(["prepareHome", "installNode"]);
-  });
-
-  it("renders install refusal cleanup and recovery as separate redacted hub lines", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-
-    const code = await serveMain({
-      assertRuntime: true,
-      stateDir: stateDir(), dshHome: "/managed",
-      exit: (value) => exits.push(value),
-      ...runtimeSeams(calls, {
-        install: async () => ({
-          ok: false,
-          code: "DSH_INSTALL_PUBLISH_FAILED",
-          message: "DSH_INSTALL_PUBLISH_FAILED: publication refused",
-          cleanup: ["/managed/.staging-leftover"],
-          recovery: ["/managed/runtime.old-1 sk-live-abcdefghijklmnopqrstuvwx"],
-        }),
-      }),
-    });
-
-    expect(code).toBe(1);
-    expect(exits).toEqual([1]);
-    expect(calls).toEqual(["prepareHome", "installNode"]);
-    const lines = error.mock.calls.map((call) => String(call[0]));
-    expect(lines[0]).toBe("hub: DSH_INSTALL_PUBLISH_FAILED: publication refused");
-    expect(lines).toContain("hub: cleanup: /managed/.staging-leftover");
-    expect(lines).toContain("hub: recovery: /managed/runtime.old-1 [redacted]");
-    for (const line of lines) expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
-  });
-
-  it("reports install and home cleanup residue while keeping a usable start", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          prepareHome: async () => {
-            calls.push("prepareHome");
-            return { ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent", cleanup: ["/managed/.marker.tmp"] };
-          },
-          install: async () => {
-            calls.push("install");
-            return {
-              ok: true,
-              status: "installed",
-              runtime: { executable: "/managed/runtime/bin.js", node: NODE_PATH, version: "0.2.3-alpha.3" },
-              cleanup: ["/managed/.install.lock"],
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(0);
-      expect(exits).toEqual([]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines).toContain("hub: cleanup: /managed/.marker.tmp");
-      expect(lines).toContain("hub: cleanup: /managed/.install.lock");
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("prepares the managed home before the listener starts", async () => {
-    const calls: string[] = [];
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: () => undefined,
-        ...runtimeSeams(calls),
-      });
-
-      expect(code).toBe(0);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("prepares the managed home before a non-returning install refusal exits", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-
-    const code = await serveMain({
-      assertRuntime: true,
-      stateDir: stateDir(), dshHome: "/managed",
-      exit: (value) => {
-        calls.push(`exit:${value}`);
-        exits.push(value);
-      },
-      ...runtimeSeams(calls, {
-        install: async () => {
-          calls.push("install");
-          return { ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" };
-        },
-      }),
-    });
-
-    expect(code).toBe(1);
-    expect(exits).toEqual([1]);
-    expect(calls).toEqual(["prepareHome", "installNode", "install", "exit:1"]);
-    expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
-  });
-
-  it("prints exactly one redacted line per assert violation, even with multiline messages", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const failing: GuardReport = {
-      ok: false,
-      version: null,
-      profiles: [],
-      violations: [
-        {
-          kind: "launch",
-          stage: "version",
-          code: "BAD_OUTPUT",
-          message: "failed sk-live-abcdefghijklmnopqrstuvwx\ndsh stderr: second line\r\nthird\u001b[2K\u2028fourth",
-        },
-        { kind: "version", expected: "0.2.3-alpha.3", found: null },
-        { kind: "boundary", profile: "console", rule: "provider-key", message: "first line\nsecond line" },
-      ],
-    };
-
-    const code = await serveMain({
-      assertRuntime: true,
-      stateDir: stateDir(), dshHome: "/managed",
-      exit: (value) => exits.push(value),
-      ...runtimeSeams(calls, {
-        assert: async () => {
-          calls.push("assert");
-          return failing;
-        },
-      }),
-    });
-
-    expect(code).toBe(1);
-    expect(exits).toEqual([1]);
-    expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
-    expect(error.mock.calls.length).toBe(4);
-    const lines = error.mock.calls.map((call) => String(call[0]));
-    expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(true);
-    expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
-    for (const line of lines) {
-      expect(line).not.toMatch(/[\r\n]/);
-      // oxlint-disable-next-line no-control-regex -- the assertion is that none survived
-      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
-      expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
-    }
-    expect(lines.join("\n")).toContain("dsh stderr: second line");
-    expect(lines.join("\n")).toContain("\\u001b[2K");
-    expect(lines.join("\n")).toContain("\\u2028");
-  });
-
-  it("fails through DSH_ASSERT_FAILED without opening a listener when the validation home cannot be created", () => {
-    const work = mkdtempSync(join(tmpdir(), "mstar-serve-tmp-"));
-    dirs.push(work);
-    // Never created: `mkdtempSync` cannot use this TMPDIR.
-    const missing = join(work, "missing-tmp");
-    const marker = join(work, "started");
-    const script = join(work, "child.mjs");
-    const serveUrl = new URL("./serve.ts", import.meta.url).href;
-    writeFileSync(
-      script,
-      `
-import { writeFileSync } from "node:fs";
-import { serveMain } from ${JSON.stringify(serveUrl)};
-
-const home = {
-  identity: { path: "/managed", dev: 1, ino: 2 },
-  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
-  verify: () => undefined,
-  close: () => undefined,
-};
-
-await serveMain({
-  assertRuntime: true,
-  stateDir: process.env.MSTAR_HUB_STATE_DIR,
-  dshHome: "/managed",
-  lockDir: process.env.MSTAR_TEST_LOCK_ROOT,
-  validationHomeRoot: process.env.MSTAR_TEST_VALIDATION_ROOT,
-  prepareHome: async () => ({ ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent" }),
-  installNode: async () => ({ ok: true, status: "installed", runtime: { version: "24.23.0", target: "darwin-arm64", platform: "darwin", arch: "arm64", root: "/managed/node", executable: "/managed/node/bin/node", archiveSha256: "0000000000000000000000000000000000000000000000000000000000000000" } }),
-  install: async () => ({
-    ok: true,
-    status: "installed",
-    runtime: { executable: "/managed/runtime/bin.js", node: "/managed/node/bin/node", version: "0.2.3-alpha.3" },
-  }),
-  assert: async () => {
-    throw new Error("the guard must not run without a validation home");
-  },
-  start: async () => {
-    writeFileSync(process.env.MSTAR_TEST_STARTED, "started");
-    throw new Error("the listener must not start");
-  },
-});
-
-// Reaching this line means the named assertion route did not fire.
-process.exit(9);
-`,
-    );
-
-    const result = spawnSync(process.execPath, [script], {
-      encoding: "utf8",
-      timeout: 30_000,
-      env: {
-        ...process.env,
-        TMPDIR: missing,
-        MSTAR_HUB_STATE_DIR: join(work, "state"),
-        MSTAR_TEST_LOCK_ROOT: suiteLockRoot,
-        MSTAR_TEST_VALIDATION_ROOT: missing,
-        MSTAR_TEST_STARTED: marker,
-      },
-    });
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("DSH_ASSERT_FAILED");
-    expect(result.stderr).toContain("validation home unavailable");
-    expect(existsSync(marker)).toBe(false);
-  });
-
-  it("preserves the guard report when the validation home cannot be removed", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    let leaked: string | undefined;
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          assert: async (target) => {
-            calls.push("assert");
-            writeFileSync(join(target.dshHome, "kept"), "x");
-            // Without write permission on the directory, `rmSync` cannot remove the entry.
-            chmodSync(target.dshHome, 0o500);
-            leaked = target.dshHome;
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [{ kind: "version", expected: "0.2.3-alpha.3", found: null }],
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 2 violations");
-      // The guard's own report is preserved beside the cleanup failure.
-      expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
-      expect(lines.some((line) => line.includes("validation home not removed"))).toBe(true);
-    } finally {
-      if (leaked !== undefined) {
-        chmodSync(leaked, 0o700);
-        rmSync(leaked, { recursive: true, force: true });
-      }
-    }
-  });
-
-  it("retains the validation home and renders guard cleanup and recovery without changing the verdict", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    let retained: string | undefined;
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          assert: async (target) => {
-            calls.push("assert");
-            retained = target.dshHome;
-            // The artifact the guard retained while it could not prove the writer gone.
-            writeFileSync(join(target.dshHome, ".guard-materialize.lock"), "kept");
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [
-                {
-                  kind: "launch",
-                  stage: "dump",
-                  code: "TARGET_INVALID",
-                  profile: "console",
-                  message: "TARGET_INVALID: MATERIALIZE_FAILED: the console materialization was not confirmed reaped",
-                },
-              ],
-              cleanup: [`${target.dshHome}/.guard-materialize.lock.<owner>: not this run's acquisition; retained`],
-              recovery: [target.dshHome],
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
-      expect(lines).toContain(
-        `hub: cleanup: ${retained}/.guard-materialize.lock.<owner>: not this run's acquisition; retained`,
-      );
-      expect(lines).toContain(`hub: recovery: ${retained}`);
-      // A recovery home is evidence: it is retained with its artifact instead of being deleted.
-      expect(existsSync(join(retained!, ".guard-materialize.lock"))).toBe(true);
-      expect(statSync(retained!).isDirectory()).toBe(true);
-    } finally {
-      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
-    }
-  });
-
-  it("retains the validation home when only retained ownership evidence is reported", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    let retained: string | undefined;
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          assert: async (target) => {
-            calls.push("assert");
-            retained = target.dshHome;
-            // A foreign entry the guard refused to touch: no recovery path, only cleanup evidence.
-            writeFileSync(join(target.dshHome, ".guard-materialize.lock.foreign"), "another-run");
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [
-                {
-                  kind: "launch",
-                  stage: "dump",
-                  code: "TARGET_INVALID",
-                  profile: "console",
-                  message: "TARGET_INVALID: HOME_BUSY: a foreign lock is present",
-                },
-              ],
-              cleanup: [`${target.dshHome}/.guard-materialize.lock.foreign: not this run's acquisition; retained`],
-              retainHome: true,
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
-      expect(lines.some((line) => line.startsWith("hub: cleanup: ") && line.includes(".guard-materialize.lock.foreign"))).toBe(true);
-      // The retained veto outranks this start's disposal authority; the foreign entry is untouched.
-      expect(existsSync(join(retained!, ".guard-materialize.lock.foreign"))).toBe(true);
-      expect(readFileSync(join(retained!, ".guard-materialize.lock.foreign"), "utf8")).toBe("another-run");
-      // The home is reported as recovery evidence so the operator knows what was kept.
-      expect(lines).toContain(`hub: recovery: ${retained}`);
-    } finally {
-      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
-    }
-  });
-
-  it("retains a rejected home identity and the replacement it protects", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    let retained: string | undefined;
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          assert: async (target) => {
-            calls.push("assert");
-            retained = target.dshHome;
-            // The guard's own post-copy revalidation found a replacement at the approved name; its
-            // refusal carries the veto and no recovery path of its own.
-            writeFileSync(join(target.dshHome, "replacement.txt"), "not the approved home\n");
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [
-                {
-                  kind: "launch",
-                  stage: "dump",
-                  code: "TARGET_INVALID",
-                  profile: "console",
-                  message: `TARGET_INVALID: HOME_CHANGED: ${target.dshHome}`,
-                },
-              ],
-              cleanup: [`TARGET_INVALID: HOME_CHANGED: ${target.dshHome}`],
-              retainHome: true,
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
-      expect(lines).toContain(`hub: cleanup: TARGET_INVALID: HOME_CHANGED: ${retained}`);
-      // The veto outranks this start's disposal authority: the name it refused is not deleted.
-      expect(readFileSync(join(retained!, "replacement.txt"), "utf8")).toBe("not the approved home\n");
-      expect(lines).toContain(`hub: recovery: ${retained}`);
-    } finally {
-      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
-    }
-  });
-
-  it("removes the validation home before the real exit terminates the process", () => {
-    const work = mkdtempSync(join(tmpdir(), "mstar-serve-exit-"));
-    dirs.push(work);
-    const childTmp = join(work, "tmp");
-    mkdirSync(childTmp);
-    const marker = join(work, "home");
-    const script = join(work, "child.mjs");
-    const serveUrl = new URL("./serve.ts", import.meta.url).href;
-    writeFileSync(
-      script,
-      `
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { serveMain } from ${JSON.stringify(serveUrl)};
-
-const home = {
-  identity: { path: "/managed", dev: 1, ino: 2 },
-  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
-  verify: () => undefined,
-  close: () => undefined,
-};
-
-await serveMain({
-  assertRuntime: true,
-  stateDir: process.env.MSTAR_HUB_STATE_DIR,
-  dshHome: "/managed",
-  lockDir: process.env.MSTAR_TEST_LOCK_ROOT,
-  validationHomeRoot: process.env.MSTAR_TEST_VALIDATION_ROOT,
-  prepareHome: async () => ({ ok: true, path: "/managed", dev: 1, ino: 2, ownership: "absent" }),
-  installNode: async () => ({ ok: true, status: "installed", runtime: { version: "24.23.0", target: "darwin-arm64", platform: "darwin", arch: "arm64", root: "/managed/node", executable: "/managed/node/bin/node", archiveSha256: "0000000000000000000000000000000000000000000000000000000000000000" } }),
-  install: async () => ({
-    ok: true,
-    status: "installed",
-    runtime: { executable: "/managed/runtime/bin.js", node: "/managed/node/bin/node", version: "0.2.3-alpha.3" },
-  }),
-  assert: async (target) => {
-    writeFileSync(join(target.dshHome, "guard-output.txt"), "guard");
-    writeFileSync(process.env.MSTAR_TEST_HOME_MARKER, target.dshHome);
-    return { ok: false, version: null, profiles: [], violations: [] };
-  },
-});
-
-// Reaching this line means the real exit did not fire.
-process.exit(9);
-`,
-    );
-
-    const result = spawnSync(process.execPath, [script], {
-      encoding: "utf8",
-      timeout: 30_000,
-      env: {
-        ...process.env,
-        TMPDIR: childTmp,
-        MSTAR_HUB_STATE_DIR: join(work, "state"),
-        MSTAR_TEST_LOCK_ROOT: suiteLockRoot,
-        MSTAR_TEST_VALIDATION_ROOT: childTmp,
-        MSTAR_TEST_HOME_MARKER: marker,
-      },
-    });
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("DSH_ASSERT_FAILED");
-    // The child asserted against this isolated home, and it is gone after the non-returning exit.
-    const created = readFileSync(marker, "utf8");
-    expect(dirname(created)).toBe(childTmp);
-    expect(existsSync(created)).toBe(false);
-    expect(readdirSync(childTmp).filter((entry) => entry.startsWith("mstar-dsh-assert-"))).toEqual([]);
-  });
-
   it("starts the listener, prints the ready line and returns 0", async () => {
     const dir = stateDir();
     const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const cleanup = ownSignals();
-    const calls: string[] = [];
     const exits: number[] = [];
     let hub: RunningHub | undefined;
     const start: NonNullable<ServeOptions["start"]> = async (state, port) => {
@@ -1221,10 +488,10 @@ process.exit(9);
     };
     try {
       const code = await serveMain({
-        assertRuntime: true,
-        stateDir: dir, dshHome: "/managed", env: { MSTAR_HUB_PORT: "0" },
+        stateDir: dir,
+        env: { MSTAR_HUB_PORT: "0" },
         exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, { start }),
+        start,
       });
       expect(code).toBe(0);
       expect(exits).toEqual([]);
@@ -1237,324 +504,112 @@ process.exit(9);
     }
   });
 
-  it("skips the runtime steps and starts when assertRuntime is false", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
+  it("hands the injected external brain port to the listener", async () => {
+    const port = fakePort();
+    let received: ListenerSeams | undefined;
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
     const cleanup = ownSignals();
     try {
       const code = await serveMain({
-        assertRuntime: false,
         stateDir: stateDir(),
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls),
+        env: { MSTAR_HUB_PORT: "0" },
+        exit: () => undefined,
+        port,
+        start: async (_state, _port, seams) => {
+          received = seams;
+          return fakeHub;
+        },
       });
       expect(code).toBe(0);
-      expect(exits).toEqual([]);
-      expect(calls).toEqual(["start"]);
+      expect(received?.port).toBe(port);
     } finally {
       cleanup();
     }
   });
 
-  it("exits 1 before any runtime step when MSTAR_HUB_STATE_DIR is missing", async () => {
-    const calls: string[] = [];
+  it("exits 1 before opening anything when MSTAR_HUB_STATE_DIR is missing", async () => {
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const start = vi.fn(async () => fakeHub);
 
-    const code = await serveMain({
-      assertRuntime: true,
-      env: {},
-      exit: (value) => exits.push(value),
-      ...runtimeSeams(calls),
-    });
+    const code = await serveMain({ env: {}, exit: (value) => exits.push(value), start });
 
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
-    expect(calls).toEqual([]);
+    expect(start).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
   });
 
   it("refuses a linked state directory, including a trailing separator, without touching its referent", async () => {
-    const calls: string[] = [];
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
     const referent = stateDir();
     chmodSync(referent, 0o755);
+    writeFileSync(join(referent, "keep.txt"), "keep\n");
     const linked = join(stateDir(), "state");
     symlinkSync(referent, linked);
 
     try {
-      // Both spellings name the same entry: normalization must not change which one is refused.
       for (const spelling of [linked, `${linked}${sep}`]) {
-        calls.length = 0;
+        const start = vi.fn(async () => fakeHub);
         const code = await serveMain({
-          assertRuntime: true,
-          stateDir: spelling, dshHome: "/managed",
+          stateDir: spelling,
+          env: { MSTAR_HUB_PORT: "0" },
           exit: (value) => exits.push(value),
-          ...runtimeSeams(calls, { installNode: (options) => installNodeRuntime(options) }),
+          start,
         });
 
         expect(code).toBe(1);
-        // The owned installer, not `ensureStateDir`, owns production state preparation.
-        expect(error).toHaveBeenCalledWith(expect.stringContaining("NODE_RUNTIME_PATH_UNSAFE"));
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_UNSAFE"));
+        expect(start).not.toHaveBeenCalled();
         expect(statSync(referent).mode & 0o777).toBe(0o755);
-        expect(readdirSync(referent)).toEqual([]);
-        // The refusal precedes every later dsh step.
-        expect(calls).toEqual(["prepareHome"]);
+        expect(readdirSync(referent)).toEqual(["keep.txt"]);
       }
       expect(exits).toEqual([1, 1]);
     } finally {
-      cleanup();
+      chmodSync(referent, 0o700);
     }
   });
 
-  it("rejects the filesystem root as the state directory before any runtime step", async () => {
-    const calls: string[] = [];
+  it("rejects the filesystem root as the state directory", async () => {
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const start = vi.fn(async () => fakeHub);
 
     const code = await serveMain({
-      assertRuntime: true,
-      stateDir: "/tmp/..", dshHome: "/managed",
+      stateDir: "/tmp/..",
       exit: (value) => exits.push(value),
-      ...runtimeSeams(calls),
+      start,
     });
 
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
-    expect(calls).toEqual([]);
+    expect(start).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
   });
 
-  it("exits 1 before opening anything when MSTAR_DSH_HOME is missing", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-
-    const code = await serveMain({
-      assertRuntime: true,
-      stateDir: stateDir(),
-      exit: (value) => exits.push(value),
-      ...runtimeSeams(calls, { prepareHome: (request) => prepareManagedHome(request) }),
-    });
-
-    expect(code).toBe(1);
-    expect(exits).toEqual([1]);
-    expect(calls).toEqual([]);
-    expect(error).toHaveBeenCalledWith(expect.stringContaining("DSH_HOME_INVALID"));
-  });
-
-  it("cancels an in-flight install through HUB_STARTUP_CANCELLED after closing the home", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    const before = new Set(process.listeners("SIGINT"));
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => {
-          calls.push(`exit:${value}`);
-          exits.push(value);
-        },
-        ...runtimeSeams(calls, {
-          install: async (_home, installOptions) => {
-            calls.push("install");
-            expect(installOptions?.signal).toBeInstanceOf(AbortSignal);
-            // The npm child is in flight; the operator's SIGINT reaches the startup's own handler.
-            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
-            return {
-              ok: false,
-              code: "DSH_INSTALL_CANCELLED",
-              message: "DSH_INSTALL_CANCELLED: cancelled",
-              cleanup: ["/managed/.staging-1"],
-              recovery: ["/managed/runtime.old-1"],
-            };
-          },
-          start: async () => {
-            calls.push("start");
-            return fakeHub;
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "exit:1"]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
-      expect(lines).toContain("hub: cleanup: /managed/.staging-1");
-      expect(lines).toContain("hub: recovery: /managed/runtime.old-1");
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("cancels a signal-aborted guard through HUB_STARTUP_CANCELLED without starting", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    const before = new Set(process.listeners("SIGINT"));
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => {
-          calls.push(`exit:${value}`);
-          exits.push(value);
-        },
-        ...runtimeSeams(calls, {
-          assert: async (_target, guardOptions) => {
-            calls.push("assert");
-            expect(guardOptions?.signal).toBeInstanceOf(AbortSignal);
-            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [
-                { kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: the version stage was cancelled" },
-              ],
-            };
-          },
-          start: async () => {
-            calls.push("start");
-            return fakeHub;
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "exit:1"]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
-      expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(false);
-    } finally {
-      cleanup();
-    }
-  });
-
   it("cancels a listener start through HUB_STARTUP_CANCELLED", async () => {
-    const calls: string[] = [];
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const cleanup = ownSignals();
     const before = new Set(process.listeners("SIGINT"));
     try {
       const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => {
-          calls.push(`exit:${value}`);
-          exits.push(value);
+        stateDir: stateDir(),
+        env: { MSTAR_HUB_PORT: "0" },
+        exit: (value) => exits.push(value),
+        start: async (_state, _port, seams) => {
+          for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+          expect(seams?.signal?.aborted).toBe(true);
+          throw new Error("HUB_STARTUP_CANCELLED: startup signalled");
         },
-        ...runtimeSeams(calls, {
-          start: async (_state, _port, seams) => {
-            calls.push("start");
-            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
-            expect(seams?.signal?.aborted).toBe(true);
-            throw new Error("HUB_STARTUP_CANCELLED: startup signalled");
-          },
-        }),
       });
 
       expect(code).toBe(1);
       expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start", "exit:1"]);
       expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
         "hub: HUB_STARTUP_CANCELLED: startup signalled",
       ]);
-    } finally {
-      cleanup();
-    }
-  });
-
-  it("keeps a cancelled start's validation-home removal failure as cleanup evidence", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    const before = new Set(process.listeners("SIGINT"));
-    let leaked: string | undefined;
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => {
-          calls.push(`exit:${value}`);
-          exits.push(value);
-        },
-        ...runtimeSeams(calls, {
-          assert: async (target) => {
-            calls.push("assert");
-            writeFileSync(join(target.dshHome, "kept"), "x");
-            // Without write permission on the directory, `rmSync` cannot remove the entry.
-            chmodSync(target.dshHome, 0o500);
-            leaked = target.dshHome;
-            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [
-                { kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: the version stage was cancelled" },
-              ],
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "exit:1"]);
-      const lines = error.mock.calls.map((call) => String(call[0]));
-      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
-      const residue = lines.find((line) => line.startsWith("hub: cleanup: validation home not removed: "));
-      expect(residue).toBeDefined();
-      expect(residue).toContain(leaked!);
-    } finally {
-      if (leaked !== undefined) {
-        chmodSync(leaked, 0o700);
-        rmSync(leaked, { recursive: true, force: true });
-      }
-      cleanup();
-    }
-  });
-
-  it("releases both startup signal handlers after an ordinary guard refusal with a returning exit", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    const beforeInt = new Set(process.listeners("SIGINT"));
-    const beforeTerm = new Set(process.listeners("SIGTERM"));
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          assert: async () => {
-            calls.push("assert");
-            return {
-              ok: false,
-              version: null,
-              profiles: [],
-              violations: [{ kind: "launch", stage: "version", code: "BAD_OUTPUT", message: "BAD_OUTPUT: boom" }],
-            };
-          },
-        }),
-      });
-
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert"]);
-      expect(process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener))).toEqual([]);
-      expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toEqual([]);
     } finally {
       cleanup();
     }
@@ -1568,16 +623,14 @@ process.exit(9);
     let startupHandlers: Function[] = [];
     try {
       const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(), dshHome: "/managed",
+        stateDir: stateDir(),
+        env: { MSTAR_HUB_PORT: "0" },
         exit: (value) => exits.push(value),
-        ...runtimeSeams([], {
-          start: async () => {
-            // Still the startup's own handler while the listener is not yet ready.
-            startupHandlers = process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener));
-            return fakeHub;
-          },
-        }),
+        start: async () => {
+          // Still the startup's own handler while the listener is not yet ready.
+          startupHandlers = process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener));
+          return fakeHub;
+        },
       });
 
       expect(code).toBe(0);
@@ -1587,194 +640,6 @@ process.exit(9);
       expect(shutdownHandlers).toHaveLength(1);
       expect(shutdownHandlers[0]).not.toBe(startupHandlers[0]);
       expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toHaveLength(1);
-    } finally {
-      cleanup();
-    }
-  });
-});
-
-describe("hub sign-in hand-off", () => {
-  const runtime: SigninRuntime = { executable: "/managed/runtime/bin.js", node: NODE_PATH, dshHome: { path: "/managed", dev: 1, ino: 2 } };
-
-  it("builds the sign-in service from the managed runtime and exposes it on the running hub", async () => {
-    const dir = stateDir();
-    let received: SigninRuntime | undefined;
-    const stops: boolean[] = [];
-    const service = {
-      start: () => ({ ok: false, code: "BAD_REQUEST" }),
-      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
-      current: () => null,
-      stop: async (force?: boolean) => {
-        stops.push(force === true);
-      },
-    } as unknown as SigninService;
-
-    const hub = await startListener(
-      { dir },
-      0,
-      trackingSeams({
-        runtime,
-        // The episode service is the case under test elsewhere; this fake home cannot be re-opened.
-        createEpisodes: () => undefined,
-        createSignin: (given) => {
-          received = given;
-          return service;
-        },
-      }),
-    );
-    try {
-      expect(received).toEqual(runtime);
-      // The hand-off is the managed runtime alone: no bearer and no credential path cross it.
-      expect(Object.keys(received ?? {}).sort()).toEqual(["dshHome", "executable", "node"]);
-      expect(JSON.stringify(received)).not.toContain(hub.token);
-      expect(hub.signin).toBe(service);
-    } finally {
-      await hub.signin?.stop(true);
-      await stop(hub.server, hub.db);
-    }
-    // The explicit force, then the graceful close's own stop of the same service.
-    expect(stops).toEqual([true, false]);
-  });
-
-  it("releases the sign-in home pin when the listener start refuses", async () => {
-    const path = realpathSync(mkdtempSync(join(tmpdir(), "mstar-signin-")));
-    dirs.push(path);
-    mkdirSync(join(path, "runtime"));
-    const executable = join(path, "runtime", "bin.js");
-    writeFileSync(executable, "");
-    const stats = statSync(path);
-    const runtime: SigninRuntime = { executable, node: process.execPath, dshHome: { path, dev: stats.dev, ino: stats.ino } };
-    let closes = 0;
-    let service: SigninService | undefined;
-
-    await expect(
-      startListener(
-        { dir: stateDir() },
-        0,
-        trackingSeams({
-          runtime,
-          createEpisodes: () => undefined,
-          createSignin: (given) => {
-            service = createSigninService({
-              ...given,
-              open: (approved) => {
-                const handle = openHome(approved);
-                return {
-                  ...handle,
-                  close: () => {
-                    closes += 1;
-                    handle.close();
-                  },
-                };
-              },
-            });
-            return service;
-          },
-          startServer: async () => {
-            throw new Error("HUB_PORT_OCCUPIED");
-          },
-        }),
-      ),
-    ).rejects.toThrow("HUB_PORT_OCCUPIED");
-
-    // The bind error stays the reported cause, and the service is stopped with its pin released.
-    expect(service?.isStopped()).toBe(true);
-    expect(closes).toBe(1);
-  });
-
-  it("closes the listener and lease without a token when the sign-in service cannot be built", async () => {
-    const dir = stateDir();
-    await expect(
-      startListener(
-        { dir },
-        0,
-        trackingSeams({
-          runtime,
-          createEpisodes: () => undefined,
-          createSignin: () => {
-            throw new Error("SIGNIN_BUILD_FAILED");
-          },
-        }),
-      ),
-    ).rejects.toThrow("SIGNIN_BUILD_FAILED");
-    expect(readToken(dir)).toBeUndefined();
-    expect(opened).toHaveLength(1);
-    expectClosed(opened[0]);
-  });
-
-  it("stops the acquired service when a later startup step refuses", async () => {
-    const dir = stateDir();
-    const stops: boolean[] = [];
-    const service = {
-      start: () => ({ ok: false, code: "BAD_REQUEST" }),
-      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
-      current: () => null,
-      stop: async (force?: boolean) => {
-        stops.push(force === true);
-      },
-    } as unknown as SigninService;
-
-    await expect(
-      startListener(
-        { dir },
-        0,
-        trackingSeams({
-          runtime,
-          createEpisodes: () => undefined,
-          createSignin: () => service,
-          publishToken: () => {
-            throw new Error("EPERM");
-          },
-        }),
-      ),
-    ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: EPERM/);
-    expect(stops).toEqual([true]);
-    expect(readToken(dir)).toBeUndefined();
-    expect(opened).toHaveLength(1);
-    expectClosed(opened[0]);
-  });
-
-  it("leaves sign-in unavailable when no runtime is handed over", async () => {
-    const dir = stateDir();
-    const hub = await startListener({ dir }, 0);
-    try {
-      expect(hub.signin).toBeUndefined();
-    } finally {
-      await stop(hub.server, hub.db);
-    }
-  });
-
-  it("hands the installed executable and the managed home identity to the listener", async () => {
-    const calls: string[] = [];
-    const exits: number[] = [];
-    let received: ListenerSeams | undefined;
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const cleanup = ownSignals();
-    try {
-      const code = await serveMain({
-        assertRuntime: true,
-        stateDir: stateDir(),
-        dshHome: "/managed",
-        env: { MSTAR_OPERATOR_ID: "operator-a" },
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, {
-          start: async (_state, _port, seams) => {
-            received = seams;
-            calls.push("start");
-            return fakeHub;
-          },
-        }),
-      });
-      expect(code).toBe(0);
-      expect(exits).toEqual([]);
-      expect(calls).toEqual(["prepareHome", "installNode", "install", "assert", "start"]);
-      expect(received?.runtime).toEqual({
-        executable: "/managed/runtime/bin.js",
-        node: NODE_PATH,
-        dshHome: { path: "/managed", dev: 1, ino: 2 },
-      });
-      // The raw startup value crosses only to the listener, which validates it once.
-      expect(received?.operatorId).toBe("operator-a");
     } finally {
       cleanup();
     }
@@ -1795,18 +660,6 @@ describe("resident alarm line", () => {
 });
 
 describe("hub episode wiring", () => {
-  const runtime: SigninRuntime = { executable: "/managed/runtime/bin.js", node: NODE_PATH, dshHome: { path: "/managed", dev: 1, ino: 2 } };
-
-  /** A sign-in stub: these cases observe the episode lifecycle, not sign-in. */
-  function stubSignin(): SigninService {
-    return {
-      start: () => ({ ok: false, code: "BAD_REQUEST" }),
-      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
-      current: () => null,
-      stop: async () => undefined,
-    } as unknown as SigninService;
-  }
-
   /** An episode service stub whose stop is observable, so the shutdown order is checkable. */
   function stubEpisodes(order: string[]): ForemanEpisodeService {
     return {
@@ -1843,630 +696,46 @@ describe("hub episode wiring", () => {
     };
   }
 
-  /** The runtime production hands over: a real managed home, released again before the listener. */
-  async function managedRuntime(): Promise<SigninRuntime> {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "mstar-episode-home-")));
-    dirs.push(root);
-    const path = join(root, "dsh");
-    const resolved = resolveManagedHome(path, join(root, "state"));
-    if (!resolved.ok) throw new Error(resolved.message);
-    const home = await openManagedHome(resolved);
+  it("keeps /foreman/* unavailable when no port is handed over", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener({ dir: stateDir() }, 0);
     try {
-      return { executable: join(path, "bin.js"), node: process.execPath, dshHome: home.identity };
-    } finally {
-      home.close();
-    }
-  }
-
-  /**
-   * The pinned client entry the managed runtime provides. The plugin cannot be proven without it, so
-   * a fixture home gets the one readable file the Hub resolves and containment-checks.
-   */
-  function fakeMcpClientEntry(runtime: SigninRuntime): string {
-    // A resolvable package entry inside the home that handed the runtime over.
-    const dir = join(runtime.dshHome.path, "node_modules", "@deepseek-ai", "dsh-mcp-client");
-    mkdirSync(join(dir, "lib"), { recursive: true });
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
-    writeFileSync(join(dir, "lib", "index.js"), "export class McpClientHost {}\n");
-    return join(dir, "lib", "index.js");
-  }
-
-  it("builds the resident turn surface over the managed runtime", async () => {
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpClientEntry: fakeMcpClientEntry(handedOver),
-      }),
-    );
-    try {
-      expect(hub.episodes?.turn).toBeTypeOf("function");
-      const factory = factoryId("factory-1");
-      const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-
-      // The runtime file does not exist, so the SDK open fails after the claim. The claim is
-      // admission: the turn is admitted and its failure is durable, never reported as a refusal.
-      expect(result).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
-      const archiveRows = () =>
-        hub.db.connection
-          .prepare("SELECT kind, text FROM foreman_archive WHERE factory_id = ? ORDER BY sequence")
-          .all(factory) as unknown as { readonly kind: string; readonly text: string }[];
-      // Admission answers before the open settles: the failure's rows arrive on a later tick.
-      await vi.waitFor(
-        () => expect(archiveRows().map((row) => row.kind)).toEqual(["human", "outcome", "outcome"]),
-        { timeout: 5_000 },
-      );
-      expect(archiveRows().slice(1).map((row) => row.text)).toEqual([
-        OUTCOME_CARRIER_UNAVAILABLE,
-        "episode sealed (turn-failed), child reclaimed",
-      ]);
-      await vi.waitFor(
-        () => expect(hub.episodes?.conversationState?.(factory)).toEqual({ inFlight: false, humanSequence: 1 }),
-        { timeout: 5_000 },
-      );
-      // Production composition opened the factory's own notepad through the trusted resolver.
-      expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(true);
+      expect(hub.episodes).toBeUndefined();
+      const created = await callHub(hub, "POST", "/factories", { name: "factory-1" });
+      expect(created.status).toBe(201);
+      const read = await callHub(hub, "GET", "/foreman/conversation");
+      expect(read.status).toBe(503);
+      expect((read.body["error"] as Record<string, unknown>)["code"]).toBe("CONVERSATION_UNAVAILABLE");
+      const sent = await callHub(hub, "POST", "/foreman/messages", { turnId: "turn-0001", text: "hi" });
+      expect(sent.status).toBe(503);
+      expect((sent.body["error"] as Record<string, unknown>)["code"]).toBe("CONVERSATION_UNAVAILABLE");
     } finally {
       await stop(hub.server, hub.db);
     }
   });
 
-  it("refuses a resident turn before the claim when the factory context is unsafe", async () => {
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    // A symlinked `factories` parent is a root-safety refusal the resolver reports, so the
-    // resident path must refuse before the turn claim instead of launching a child.
-    symlinkSync(stateDir(), join(state, "factories"));
+  it("leaves episodes unbuilt when discovery finds no target", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
-      { dir: state },
+      { dir: stateDir() },
       0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpClientEntry: fakeMcpClientEntry(handedOver),
-      }),
-    );
-    try {
-      const factory = factoryId("factory-1");
-      const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-
-      expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
-      const count = (table: string): number => {
-        // The store returns an untyped row; the aggregate alias is fixed by this query.
-        const row = hub.db.connection
-          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
-          .get(factory) as unknown as { readonly count: number };
-        return row.count;
-      };
-      expect(count("foreman_turn_claims")).toBe(0);
-      expect(count("foreman_archive")).toBe(0);
-      expect(count("foreman_episode_transitions")).toBe(0);
-    } finally {
-      await stop(hub.server, hub.db);
-    }
-  });
-
-  it("refuses admission when the managed client target moves out of the home after construction", async () => {
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    const entry = fakeMcpClientEntry(handedOver);
-    // `entry` is `<package>/lib/index.js`; `dirname(entry)` is the `lib` directory.
-    expect(entry.endsWith(join("lib", "index.js"))).toBe(true);
-    // No `mcpClientEntry` seam: the production resolver is the code under test.
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
-    );
-    try {
-      const factory = factoryId("factory-1");
-      const home = realpathSync(handedOver.dshHome.path);
-      expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
-      const claims = (): number =>
-        (
-          hub.db.connection
-            .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
-            .get(factory) as unknown as { readonly count: number }
-        ).count;
-
-      // Positive control through the same production path: with the in-home entry intact, admission
-      // passes and the turn is claimed before any launch is attempted.
-      const first = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-0", text: "hello" });
-      expect(first).toEqual({ status: "admitted", turnId: "turn-0", humanSequence: 1 });
-      expect(claims()).toBe(1);
-      // The launch then fails (the fixture runtime has no executable); let the episode settle first.
-      await vi.waitFor(() => expect(hub.episodes?.conversationState?.(factory)?.inFlight).toBe(false), {
-        timeout: 10_000,
-      });
-
-      // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
-      const outside = join(stateDir(), "outside-client");
-      mkdirSync(outside, { recursive: true });
-      writeFileSync(join(outside, "index.js"), "export class McpClientHost {}\n");
-      const lib = dirname(entry);
-      rmSync(lib, { recursive: true, force: true });
-      symlinkSync(outside, lib, "dir");
-      // The real entry is now the outside file, still readable through the link.
-      const linked = join(lib, "index.js");
-      expect(readFileSync(linked, "utf8")).toContain("McpClientHost");
-      expect(realpathSync(linked).startsWith(`${home}${sep}`)).toBe(false);
-
-      // The same admission path now refuses before a claim: no new claim row exists.
-      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
-      expect(claims()).toBe(1);
-    } finally {
-      await stop(hub.server, hub.db);
-    }
-  });
-
-  it("refuses both admissions before the claim when the MCP entrypoint is missing", async () => {
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpEntry: join(state, "missing-factory-mcp.ts"),
-      }),
-    );
-    try {
-      const factory = factoryId("factory-1");
-      const wake = await hub.episodes!.wake!({
-        factoryId: factory,
-        cellId: cellId("cell-1"),
-        event: "cell.ready",
-      });
-      expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
-
-      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
-
-      const count = (table: string): number => {
-        const row = hub.db.connection
-          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
-          .get(factory) as unknown as { readonly count: number };
-        return row.count;
-      };
-      expect(count("foreman_wake_claims")).toBe(0);
-      expect(count("foreman_turn_claims")).toBe(0);
-      expect(count("foreman_archive")).toBe(0);
-      expect(count("foreman_episode_transitions")).toBe(0);
-      // The prerequisite refused before tenancy resolution: no factory state was created.
-      expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
-    } finally {
-      await stop(hub.server, hub.db);
-    }
-  });
-
-  it.each([
-    ["headless", "missing"],
-    ["headless", "invalid"],
-    ["sdk", "missing"],
-    ["sdk", "invalid"],
-  ] as const)(
-    "refuses %s admission before the claim when the %s YAML profile cannot load",
-    async (profile, kind) => {
-      const handedOver = await managedRuntime();
-      const state = stateDir();
-      const broken =
-        kind === "missing"
-          ? join(state, `missing-${profile}.yml`)
-          : join(state, `invalid-${profile}.yml`);
-      if (kind === "invalid") writeFileSync(broken, "- id: [\n");
-      const profiles =
-        profile === "headless"
-          ? { headless: broken, sdk: PROFILE_PATCHES.sdk }
-          : { headless: PROFILE_PATCHES.headless, sdk: broken };
-      const hub = await startListener(
-        { dir: state },
-        0,
-        trackingSeams({
-          runtime: handedOver,
-          createSignin: () => stubSignin(),
-          profiles,
-        }),
-      );
-      try {
-        const factory = factoryId("factory-1");
-        if (profile === "headless") {
-          const wake = await hub.episodes!.wake!({
-            factoryId: factory,
-            cellId: cellId("cell-1"),
-            event: "cell.ready",
-          });
-          expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
-        } else {
-          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-          expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
-        }
-
-        const count = (table: string): number => {
-          const row = hub.db.connection
-            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
-            .get(factory) as unknown as { readonly count: number };
-          return row.count;
-        };
-        expect(count("foreman_wake_claims")).toBe(0);
-        expect(count("foreman_turn_claims")).toBe(0);
-        expect(count("foreman_archive")).toBe(0);
-        expect(count("foreman_episode_transitions")).toBe(0);
-        expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
-      } finally {
-        await stop(hub.server, hub.db);
-      }
-    },
-  );
-
-  it("treats an explicit null overlay as no overlay, not as the tracked default", async () => {
-    const headless = PROFILE_PATCHES.headless;
-    const sdk = PROFILE_PATCHES.sdk;
-    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    // A null headless seam names "no overlay": no episode service is built at all, so the tracked
-    // `foreman-headless.yml` can never be substituted behind the caller's back.
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        profiles: { headless: null, sdk },
-      }),
+      trackingSeams({ port: fakePort([]) }),
     );
     try {
       expect(hub.episodes).toBeUndefined();
     } finally {
       await stop(hub.server, hub.db);
     }
-
-    // A null SDK seam keeps the service but disables its channel: every turn refuses pre-claim
-    // instead of launching the tracked `foreman-sdk.yml`.
-    const sdkDisabled = await startListener(
-      { dir: stateDir() },
-      0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        profiles: { headless, sdk: null },
-      }),
-    );
-    try {
-      const turn = await sdkDisabled.episodes!.turn!({
-        factoryId: factoryId("factory-2"),
-        turnId: "turn-1",
-        text: "hello",
-      });
-      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
-    } finally {
-      await stop(sdkDisabled.server, sdkDisabled.db);
-    }
   });
 
-  /** Moves the carrier row out of its `insert:` wrapper into a normal patch position. */
-  function moveCarrierToPatch(text: string): string {
-    const start = text.indexOf("- insert:");
-    const end = text.indexOf("- id: mcp-resources");
-    if (start < 0 || end <= start) throw new Error("the carrier insert block is missing");
-    const moved = text
-      .slice(start, end)
-      .replace("- insert:\n", "")
-      .split("\n")
-      .map((line) => (line.startsWith("    ") ? line.slice(4) : line))
-      .join("\n");
-    return `${text.slice(0, start)}${text.slice(end)}${moved}`;
-  }
-
-  it("refuses parseable overlays that break the full launch boundary", async () => {
-    const headless = PROFILE_PATCHES.headless;
-    const sdk = PROFILE_PATCHES.sdk;
-    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
-    const headlessText = readFileSync(headless, "utf8");
-    const sdkText = readFileSync(sdk, "utf8");
-    const cases = [
-      {
-        profile: "headless" as const,
-        name: "missing args",
-        text: headlessText.replace(
-          "        args:\n          - !!js process.env.MSTAR_FACTORY_MCP_ENTRY\n",
-          "",
-        ),
-      },
-      {
-        profile: "headless" as const,
-        name: "disabled carrier row",
-        text: headlessText.replace(
-          "    - id: mcp-factory\n",
-          "    - id: mcp-factory\n      disabled: true\n",
-        ),
-      },
-      {
-        profile: "headless" as const,
-        name: "extra enabled MCP row",
-        text: `${headlessText}\n- id: mcp-extra\n  name: '@deepseek-ai/dsh-mcp-extra'\n`,
-      },
-      {
-        profile: "headless" as const,
-        name: "re-enabled shell row",
-        text: headlessText.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
-      },
-      {
-        profile: "headless" as const,
-        name: "removed shell closure",
-        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", ""),
-      },
-      {
-        profile: "headless" as const,
-        name: "removed carrier insert",
-        text: headlessText.replace("- insert:", "- inserted:"),
-      },
-      {
-        profile: "headless" as const,
-        name: "dropped shell disabled flag",
-        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", "- id: tool-bash\n"),
-      },
-      {
-        profile: "headless" as const,
-        name: "dropped carrier config field",
-        text: headlessText.replace("        failOnStartupError: true\n", ""),
-      },
-      {
-        profile: "headless" as const,
-        name: "carrier moved to patch position",
-        text: moveCarrierToPatch(headlessText),
-      },
-      {
-        profile: "headless" as const,
-        name: "nonexistent insert target",
-        text: headlessText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
-      },
-      {
-        profile: "headless" as const,
-        name: "mismatched insert target",
-        text: headlessText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
-      },
-      {
-        profile: "headless" as const,
-        name: "extra insert with a missing target",
-        text: `${headlessText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
-      },
-      {
-        profile: "headless" as const,
-        name: "extra insert with a non-group target",
-        text: `${headlessText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
-      },
-      {
-        profile: "headless" as const,
-        name: "forward-referenced insert target",
-        text: `${headlessText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
-      },
-      {
-        profile: "headless" as const,
-        name: "empty overlay",
-        text: "[]\n",
-      },
-      {
-        profile: "headless" as const,
-        name: "drifted permission default",
-        text: headlessText.replace(
-          "    defaultPreset: factory-workspace-write",
-          "    defaultPreset: workspace-write",
-        ),
-      },
-      {
-        profile: "sdk" as const,
-        name: "enabled manager",
-        text: sdkText.replace("- id: mcp-manager\n  disabled: true", "- id: mcp-manager\n  disabled: false"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "wrong startup wait",
-        text: sdkText.replace("startupWaitMs: 0", "startupWaitMs: 5000"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "re-enabled native file row",
-        text: sdkText.replace("- id: tool-fs\n  disabled: true", "- id: tool-fs\n  disabled: false"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "removed native closure",
-        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", ""),
-      },
-      {
-        profile: "sdk" as const,
-        name: "removed carrier insert",
-        text: sdkText.replace("- insert:", "- inserted:"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "dropped native disabled flag",
-        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", "- id: tool-fs\n"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "dropped carrier config field",
-        text: sdkText.replace("        closeTimeoutMs: 5000\n", ""),
-      },
-      {
-        profile: "sdk" as const,
-        name: "carrier moved to patch position",
-        text: moveCarrierToPatch(sdkText),
-      },
-      {
-        profile: "sdk" as const,
-        name: "nonexistent insert target",
-        text: sdkText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "mismatched insert target",
-        text: sdkText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "extra insert with a missing target",
-        text: `${sdkText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
-      },
-      {
-        profile: "sdk" as const,
-        name: "extra insert with a non-group target",
-        text: `${sdkText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
-      },
-      {
-        profile: "sdk" as const,
-        name: "forward-referenced insert target",
-        text: `${sdkText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
-      },
-      {
-        profile: "sdk" as const,
-        name: "empty overlay",
-        text: "[]\n",
-      },
-      {
-        profile: "sdk" as const,
-        name: "drifted approval policy",
-        text: sdkText.replace(
-          "- id: approval\n  config:\n    policy: never",
-          "- id: approval\n  config:\n    policy: ask",
-        ),
-      },
-      {
-        profile: "sdk" as const,
-        name: "reopened condensation row",
-        text: sdkText.replace(
-          "- id: compaction-basic\n  disabled: true",
-          "- id: compaction-basic\n  disabled: false",
-        ),
-      },
-      {
-        profile: "headless" as const,
-        name: "enabled insert outside the pinned boundary",
-        text: `${headlessText}\n- insert:\n    - id: plugin-extra\n      name: '@deepseek-ai/dsh-extra'\n`,
-      },
-      {
-        profile: "headless" as const,
-        name: "field added to a normative row",
-        text: headlessText.replace("- id: system-prompt\n  config:", "- id: system-prompt\n  disabled: false\n  config:"),
-      },
-      {
-        profile: "sdk" as const,
-        name: "enabled row outside the pinned boundary",
-        text: `${sdkText}\n- id: timer\n  config:\n    tickMs: 1\n`,
-      },
-      {
-        profile: "headless" as const,
-        name: "model row names another plugin",
-        text: `${headlessText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
-      },
-      {
-        profile: "sdk" as const,
-        name: "model row names another plugin",
-        text: `${sdkText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
-      },
-    ];
-    for (const item of cases) {
-      const source = item.profile === "headless" ? headlessText : sdkText;
-      expect(item.text, item.name).not.toBe(source);
-    }
-
-    for (const item of cases) {
-      const handedOver = await managedRuntime();
-      const state = stateDir();
-      const broken = join(state, `broken-${item.profile}-${item.name.replaceAll(" ", "-")}.yml`);
-      writeFileSync(broken, item.text);
-      const profiles =
-        item.profile === "headless"
-          ? { headless: broken, sdk }
-          : { headless, sdk: broken };
-      const hub = await startListener(
-        { dir: state },
-        0,
-        trackingSeams({
-          runtime: handedOver,
-          createSignin: () => stubSignin(),
-          profiles,
-          // Without a resolvable client entry readiness fails first and the overlay guard would
-          // never be reached; the rejection below must be the overlay, not readiness.
-          mcpClientEntry: fakeMcpClientEntry(handedOver),
-        }),
-      );
-      try {
-        const factory = factoryId("factory-1");
-        if (item.profile === "headless") {
-          const wake = await hub.episodes!.wake!({
-            factoryId: factory,
-            cellId: cellId("cell-1"),
-            event: "cell.ready",
-          });
-          expect(wake, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
-        } else {
-          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-          expect(turn, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
-        }
-        const count = (table: string): number => {
-          const row = hub.db.connection
-            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
-            .get(factory) as unknown as { readonly count: number };
-          return row.count;
-        };
-        expect(count("foreman_wake_claims"), item.name).toBe(0);
-        expect(count("foreman_turn_claims"), item.name).toBe(0);
-        expect(count("foreman_archive"), item.name).toBe(0);
-        expect(count("foreman_episode_transitions"), item.name).toBe(0);
-        expect(existsSync(join(state, "factories", factory, "notepad.sqlite")), item.name).toBe(false);
-        // No attempt directory exists, so no child, prompt, or carrier alarm path was reached.
-        expect(existsSync(join(state, "factories", factory, "runtime")), item.name).toBe(false);
-      } finally {
-        await stop(hub.server, hub.db);
-      }
-    }
-  });
-
-  it("admits a claim under the same seams when the overlay is valid", async () => {
-    // Positive control for the rejection cases above: identical seams, valid profiles. If readiness
-    // were the refusing stage, this would refuse too; a claim proves the overlay guard is the
-    // discriminator there and that the valid composition still admits.
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpClientEntry: fakeMcpClientEntry(handedOver),
-      }),
-    );
-    try {
-      const factory = factoryId("factory-1");
-      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
-      expect(turn.status).toBe("admitted");
-      const claims = hub.db.connection
-        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
-        .get(factory) as unknown as { readonly count: number };
-      expect(claims.count).toBe(1);
-    } finally {
-      await stop(hub.server, hub.db);
-    }
-  }, 30_000);
-
-  it("passes the episode service to the server when a runtime is handed over", async () => {
-    const handedOver = await managedRuntime();
+  it("passes the episode service to the server when a port is handed over", async () => {
     let received: ForemanEpisodeService | undefined;
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: stateDir() },
       0,
       trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
+        port: fakePort(),
         startServer: async (input) => {
           received = input.deps.episodes;
           return startServer(input);
@@ -2476,6 +745,10 @@ describe("hub episode wiring", () => {
     try {
       expect(received).toBeDefined();
       expect(hub.episodes).toBe(received);
+      const created = await callHub(hub, "POST", "/factories", { name: "factory-1" });
+      expect(created.status).toBe(201);
+      const conversation = await callHub(hub, "GET", "/foreman/conversation");
+      expect(conversation.status).toBe(200);
     } finally {
       await stop(hub.server, hub.db);
     }
@@ -2488,9 +761,8 @@ describe("hub episode wiring", () => {
         { dir: stateDir() },
         0,
         trackingSeams({
-          runtime,
+          port: fakePort(),
           createEpisodes: () => stubEpisodes(order),
-          createSignin: () => stubSignin(),
           openDb: orderedDb(order),
           startServer: async () => {
             throw new Error("HUB_PORT_OCCUPIED");
@@ -2510,9 +782,8 @@ describe("hub episode wiring", () => {
         { dir: stateDir() },
         0,
         trackingSeams({
-          runtime,
+          port: fakePort(),
           createEpisodes: stuckEpisodes,
-          createSignin: () => stubSignin(),
           openDb: orderedDb(order),
           startServer: async () => {
             throw new Error("HUB_PORT_OCCUPIED");
@@ -2532,9 +803,8 @@ describe("hub episode wiring", () => {
       { dir: stateDir() },
       0,
       trackingSeams({
-        runtime,
+        port: fakePort(),
         createEpisodes: stuckEpisodes,
-        createSignin: () => stubSignin(),
         openDb: orderedDb(order),
       }),
     );
@@ -2546,13 +816,13 @@ describe("hub episode wiring", () => {
 
   it("stops the episode service on shutdown before the lease db closes", async () => {
     const order: string[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: stateDir() },
       0,
       trackingSeams({
-        runtime,
+        port: fakePort(),
         createEpisodes: () => stubEpisodes(order),
-        createSignin: () => stubSignin(),
         openDb: orderedDb(order),
       }),
     );
@@ -2566,13 +836,12 @@ describe("hub episode wiring", () => {
   });
 
   it("serves closed-reason alarm reads and operator acknowledgements from the production notepad owner", async () => {
-    const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let notepad: FactoryNotepadOwner | undefined;
     try {
@@ -2646,13 +915,13 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("reads and acknowledges an alarm a registered-factory CLI wrote", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "cli factory" });
@@ -2699,13 +968,13 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("serves a successful escalation to the operator read and acknowledgement routes", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let notepad: FactoryNotepadOwner | undefined;
     try {
@@ -2751,7 +1020,7 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("reconciles a pending escalation when the production owner reopens after a restart", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
 
@@ -2759,7 +1028,7 @@ describe("hub episode wiring", () => {
     const first = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let id: FactoryId | undefined;
     try {
@@ -2789,7 +1058,7 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     try {
       // Startup reconciliation ran before the listener reported ready: the durable marker is
@@ -2837,13 +1106,13 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("refuses a request-path reconciliation while a claim is live, then settles it after expiry", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let notepad: FactoryNotepadOwner | undefined;
     try {
@@ -2898,14 +1167,14 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("refuses startup when restart reconciliation cannot read the notepad", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
 
     const first = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let id: FactoryId | undefined;
     try {
@@ -2931,7 +1200,7 @@ describe("hub episode wiring", () => {
       startListener(
         { dir: state },
         0,
-        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+        trackingSeams({ operatorId: "operator-a" }),
       ),
     ).rejects.toThrow(
       /HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED: .*: The factory notepad could not be opened/,
@@ -2941,14 +1210,14 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("refuses startup when the restart marker cannot be written", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
 
     const first = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let id: FactoryId | undefined;
     try {
@@ -2981,7 +1250,7 @@ describe("hub episode wiring", () => {
       startListener(
         { dir: state },
         0,
-        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+        trackingSeams({ operatorId: "operator-a" }),
       ),
     ).rejects.toThrow(
       /HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED: .*: The factory notepad could not be reconciled: A pending escalation could not be given a durable reconciliation marker/,
@@ -2991,14 +1260,14 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("refuses startup when a stored reconciliation marker names another intent", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
 
     const first = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let id: FactoryId | undefined;
     try {
@@ -3037,7 +1306,7 @@ describe("hub episode wiring", () => {
       startListener(
         { dir: state },
         0,
-        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+        trackingSeams({ operatorId: "operator-a" }),
       ),
     ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
     // A mismatched marker keeps admission closed and leaves the previous bearer untouched.
@@ -3045,7 +1314,7 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("closes the startup handle when registry hydration throws", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
 
@@ -3055,8 +1324,6 @@ describe("hub episode wiring", () => {
         { dir: state },
         0,
         trackingSeams({
-          runtime: handedOver,
-          createSignin: () => stubSignin(),
           operatorId: "operator-a",
           openDb: async (dir) => {
             const db = await openLeaseDb(dir, openStore);
@@ -3073,17 +1340,13 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("projects resolver refusals over HTTP without paths or filesystem details", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpClientEntry: fakeMcpClientEntry(handedOver),
-      }),
+      trackingSeams(),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
@@ -3111,17 +1374,13 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("projects notepad-open failures over HTTP without OS diagnostics", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpClientEntry: fakeMcpClientEntry(handedOver),
-      }),
+      trackingSeams(),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });
@@ -3148,17 +1407,12 @@ describe("hub episode wiring", () => {
 
   it("refuses acknowledgement when the startup operator id is missing or invalid", async () => {
     for (const operatorId of [undefined, "invalid id", "operator/one"]) {
-      const handedOver = await managedRuntime();
       const state = stateDir();
       vi.spyOn(console, "log").mockImplementation(() => undefined);
       const hub = await startListener(
         { dir: state },
         0,
-        trackingSeams({
-          runtime: handedOver,
-          createSignin: () => stubSignin(),
-          ...(operatorId === undefined ? {} : { operatorId }),
-        }),
+        trackingSeams(operatorId === undefined ? {} : { operatorId }),
       );
       try {
         const created = await callHub(hub, "POST", "/factories", { name: "operator factory" });
@@ -3173,13 +1427,13 @@ describe("hub episode wiring", () => {
   }, 30_000);
 
   it("pages past the read bound and acknowledges the last alarm over HTTP", async () => {
-    const handedOver = await managedRuntime();
+
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ operatorId: "operator-a" }),
     );
     let notepad: FactoryNotepadOwner | undefined;
     try {
@@ -3235,7 +1489,7 @@ describe("hub episode wiring", () => {
 });
 
 describe("factory teardown order", () => {
-  it("awaits child reclamation before closing notepad owners and the home", async () => {
+  it("awaits child reclamation before closing notepad owners", async () => {
     const order: string[] = [];
 
     await stopFactoryEpisodes(
@@ -3245,96 +1499,23 @@ describe("factory teardown order", () => {
         },
       },
       [{ close: () => order.push("notepad") }],
-      { close: () => order.push("home") },
     );
 
-    expect(order).toEqual(["children", "notepad", "home"]);
+    expect(order).toEqual(["children", "notepad"]);
   });
 
-  it("still releases notepad owners and the home when child reclamation fails", async () => {
+  it("still releases notepad owners when child reclamation fails", async () => {
     const order: string[] = [];
 
     await expect(
       stopFactoryEpisodes(
         { stop: () => Promise.reject(new Error("CHILD_STUCK")) },
         [{ close: () => order.push("notepad") }],
-        { close: () => order.push("home") },
       ),
     ).rejects.toThrow("CHILD_STUCK");
 
-    expect(order).toEqual(["notepad", "home"]);
+    expect(order).toEqual(["notepad"]);
   });
-
-  it("closes the notepad owner only after the real child has left the process table", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "mstar-teardown-")));
-    dirs.push(root);
-    const state = join(root, "state");
-    mkdirSync(state);
-    const resolved = resolveManagedHome(join(root, "home"), state);
-    if (!resolved.ok) throw new Error(resolved.message);
-    const home = await openManagedHome(resolved);
-    const pidFile = join(root, "child.pid");
-    const executable = join(home.identity.path, "bin", "slow.mjs");
-    mkdirSync(dirname(executable), { recursive: true });
-    writeFileSync(
-      executable,
-      `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], String(process.pid));\nsetInterval(() => {}, 1_000);`,
-    );
-
-    const db = await openLeaseDb(state, openStore);
-    opened.push(db);
-    const factory = factoryId("factory-1");
-    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: factory });
-    if (!context.ok) throw new Error(context.error.message);
-    const notepad = openFactoryNotepad(context.value, openStore);
-    const episodes = createForemanEpisodeService({
-      db,
-      runner: createRunner({ home, executable, node: process.execPath }),
-      headlessArgs: ["--pid-file", pidFile],
-    });
-
-    let wake: Promise<unknown> | undefined;
-    try {
-      wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
-      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
-      const pid = Number(readFileSync(pidFile, "utf8").trim());
-      expect(Number.isInteger(pid) && pid > 0).toBe(true);
-      // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
-      expect(() => process.kill(pid, 0)).not.toThrow();
-
-      let aliveAtOwnerClose: boolean | undefined;
-      await stopFactoryEpisodes(
-        episodes,
-        [
-          {
-            close: () => {
-              // The fixed production order is children first: a live pid here would be the defect.
-              try {
-                process.kill(pid, 0);
-                aliveAtOwnerClose = true;
-              } catch {
-                aliveAtOwnerClose = false;
-              }
-              notepad.close();
-            },
-          },
-        ],
-        { close: () => home.close() },
-      );
-      await wake.catch(() => undefined);
-
-      expect(aliveAtOwnerClose).toBe(false);
-      expect(notepad.closed).toBe(true);
-      expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
-    } finally {
-      // A readiness timeout or failed assertion precedes the teardown call: stop the child first,
-      // then settle the wake and release the owner and home (each close is idempotent).
-      await episodes.stop().catch(() => undefined);
-      await wake?.catch(() => undefined);
-      if (!notepad.closed) notepad.close();
-      home.close();
-    }
-  }, 20_000);
 });
 
 describe("operator identity", () => {
@@ -3357,10 +1538,9 @@ describe("operability diagnostics", () => {
       for (const operatorId of ["invalid id", "operator/one"]) {
         error.mockClear();
         const code = await serveMain({
-          assertRuntime: false,
           stateDir: stateDir(), env: { MSTAR_OPERATOR_ID: operatorId },
           exit: () => undefined,
-          ...runtimeSeams([]),
+          start: async () => fakeHub,
         });
         expect(code).toBe(0);
         const lines = error.mock.calls.map((call) => String(call[0]));
@@ -3369,10 +1549,9 @@ describe("operability diagnostics", () => {
 
       error.mockClear();
       await serveMain({
-        assertRuntime: false,
         stateDir: stateDir(),
         exit: () => undefined,
-        ...runtimeSeams([]),
+        start: async () => fakeHub,
       });
       // Absent stays the intentional no-operator Hub: no warning names the key.
       expect(error.mock.calls.map((call) => String(call[0])).some((line) => line.includes("MSTAR_OPERATOR_ID"))).toBe(
