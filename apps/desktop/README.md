@@ -19,24 +19,18 @@ runtime token names, because Tailwind's palette would win over a same-named them
 agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
 First launch opens guided external-first Foreman onboarding directly with an inline `工厂引擎`
-selector (default `DSH ▾`, only real shipped choice `DSH · DeepSeek Harness`, auto-started;
-adapter-owned ordered rows rather than globally hard-coded Node/DSH, with active engine display
-and `更换引擎` on the account stage). For the DSH adapter, bounded native discovery
-(`ext/runtime-probe`) checks external `Node.js` (`24.23.0`, range `^24.22.3 || >=26.13.1`) and
-`DSH` (`0.3.0-rc.1`) in order, ticks Node independently on compatible `nodeTickEvidence` when DSH
-is absent (without synthesizing `runtimeId`), and keeps the verified pair mandatory for runtime
-identity and later checks. Inline guidance appears beside the affected row with click-only exact
-command copy (accurate success/failure feedback, zero clipboard reads), offers explicit
-`创建 Foreman 配置` only when the dedicated `${dataDir}` profile directory is genuinely absent
-(refusing and preserving existing, linked or unsafe entries, then rechecking), triggers a single
-application-lifecycle return recheck only when returning to an already-shown installation guide,
-and keeps account verification explicit and separate (guiding sign-in/expiry via the displayed
-dedicated `HOME` + `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal
-paths—so the user confirms identity in the browser account UI and returns to press `检查账号`,
-without executing sign-in automatically or claiming a live login run). Incompatible-version guidance explains
-impact on existing setups; dedicated-profile and account recovery stay distinct from version
-mismatches; no `sudo` instructions, self-diagnosis commands, raw developer diagnostic list,
-default negative disclaimer, retired console drawer or pre-setup Settings surface is exposed
+selector (default `Agents Hub ▾`, the one shipped engine `Agents Hub / 外部 Harness`, auto-started;
+adapter-owned ordered rows with active engine display and `更换引擎`). The Agents Hub engine
+discovers externally installed coding-agent Harnesses through `agents-hub-nshm`
+(`AgentsHub.discover()`), filters to runtimes whose adaptation supports the `agentic` profile,
+probes the selected candidate with `probeFor(runtime, "agentic")`, and renders honest `ready`,
+`no-runtimes`, `untrusted`, `probe-failed` and `auth-unavailable` states. It never reads or stores
+provider credentials; inline guidance appears beside the affected row with click-only exact command
+copy (accurate success/failure feedback, zero clipboard reads), offers `重新检查` after installing a
+Harness or fixing trust, triggers a single application-lifecycle return recheck only when returning
+to an already-shown guide, and guides the user to sign in to the external Harness itself on the
+`auth-unavailable` state. No `sudo` instructions, self-diagnosis commands, raw developer diagnostic
+list, default negative disclaimer, retired console drawer or pre-setup Settings surface is exposed
 during onboarding.
 
 The window starts at a `720 × 560` point minimum content area, measures intrinsic content height
@@ -196,10 +190,10 @@ both off-thread paths against throwaway bundles, and one app's whole life in seq
 cell defers, the same Hub drains for a healthy install, and the next install that never starts is
 restored.
 
-Guided onboarding verifies the user's external Node and DSH solely through the bounded native
-`ext/runtime-probe` extension (`apps/desktop/nsh.json` keeps empty TypeScript `execute`, `env`
-and `network` grants and no `homeDir`). Conversation and worker dispatch remain closed after setup
-completes, and no unmigrated Hub runtime surface is claimed.
+Guided onboarding discovers and probes the user's externally installed coding-agent Harnesses
+solely through the `agents-hub-nshm` module (`apps/desktop/nsh.json` keeps empty TypeScript
+`execute`, `env` and `network` grants and no `homeDir`). Conversation and worker dispatch remain
+closed after setup completes, and no unmigrated Hub runtime surface is claimed.
 
 ## The update flow
 
