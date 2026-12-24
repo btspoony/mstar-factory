@@ -21,6 +21,8 @@
     "src/onboarding-window.test.ts",
     "src/engine-flow.ts",
     "src/engine-flow.test.ts",
+    "src/agents-hub-catalog.ts",
+    "src/agents-hub-catalog.test.ts",
     "src/agents-hub-engine.ts",
     "src/agents-hub-engine.test.ts",
     "src/agents-hub-brain.ts",

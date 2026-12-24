@@ -7,8 +7,34 @@
 
 export type FactoryRowState = "waiting" | "checking" | "verified" | "attention" | "stopped";
 
-/** The guided surface's three steps: environment, account and completion. */
+/** The guided surface's steps: select an engine, then readiness. Stage 2 marks readiness. */
 export type OnboardingStage = 0 | 1 | 2;
+
+export type EngineChoiceState =
+  | "ready"
+  | "pending"
+  | "checking"
+  | "auth_unavailable"
+  | "untrusted"
+  | "probe_failed";
+
+/** One discovered driving engine, selectable while every other row stays clickable. */
+export interface FactoryEngineChoice {
+  readonly id: string;
+  readonly label: string;
+  readonly state: EngineChoiceState;
+  readonly status: string;
+  readonly selected: boolean;
+  readonly select: () => void;
+}
+
+/** One entry of the full supported-engine list; transport labels live only here. */
+export interface FactoryCatalogItem {
+  readonly id: string;
+  readonly label: string;
+  readonly transportLabel: string;
+  readonly guidance: string;
+}
 
 /** One always-visible setup row; the adapter owns the ids, order and wording. */
 export interface FactoryRow {
@@ -44,6 +70,8 @@ export interface FactoryGuide {
 export interface FactoryAction {
   readonly label: string;
   readonly run: () => void;
+  /** Absent means enabled; false renders the action disabled. */
+  readonly enabled?: boolean;
 }
 
 export interface FactoryJourneyViewModel {
@@ -55,6 +83,16 @@ export interface FactoryJourneyViewModel {
   readonly needsAttention: boolean;
   /** Arbitrary ordered rows: the adapter decides how many and in which order. */
   readonly rows: readonly FactoryRow[];
+  /** Discovered driving engines, each with its own state and selection action. */
+  readonly choices: readonly FactoryEngineChoice[];
+  /** Curated engines shown when nothing is installed. */
+  readonly curated: readonly FactoryCatalogItem[];
+  /** The complete supported list, with accurate transport labels. */
+  readonly catalog: readonly FactoryCatalogItem[];
+  /** The selected engine's official product name; null before discovery selects one. */
+  readonly selectedEngine: string | null;
+  /** True only after a scan found no installed engine. */
+  readonly empty: boolean;
   /** The first blocker's actionable steps; null once nothing blocks setup. */
   readonly guide: FactoryGuide | null;
   /** Only after the user enters the Hub from a valid completion. */
@@ -94,9 +132,9 @@ export interface FactoryEngine {
   create(): FactoryJourney;
 }
 
-/** The inline selector's heading and the account stage's switch label. */
-export const ENGINE_SELECTOR_LABEL = "工厂引擎";
-export const ENGINE_CHANGE_LABEL = "更换引擎";
+/** The onboarding selection heading and the post-setup change-engine label. */
+export const ENGINE_SELECTOR_LABEL = "选择驱动引擎";
+export const ENGINE_CHANGE_LABEL = "更换驱动引擎";
 
 export interface EngineViewModel extends FactoryJourneyViewModel {
   /** The active adapter. */
@@ -111,6 +149,8 @@ export interface EngineFlow {
   start(): void;
   /** Selects an engine: the same id is a no-op, another id replaces and starts its journey. */
   select(engineId: string): void;
+  /** Restarts the active journey from a clean selection, used by 更换驱动引擎. */
+  restart(): void;
   setFocused(focused: boolean): void;
   reopenSnapshot(): EngineViewModel;
   reset(): EngineViewModel;
@@ -181,6 +221,13 @@ export function createEngineFlow(options: EngineFlowOptions): EngineFlow {
       active.unsubscribe();
       active.journey.dispose();
       active = open(next);
+      started = true;
+      active.journey.start();
+      notify();
+    },
+    restart() {
+      if (disposed) return;
+      active.journey.reset();
       started = true;
       active.journey.start();
       notify();

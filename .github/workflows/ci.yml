@@ -48,6 +48,7 @@ jobs:
           nsh test App.lifecycle.test.ts
           nsh test src/shortcut.test.ts
           nsh test src/login.test.ts
+          nsh test src/agents-hub-catalog.test.ts
           nsh test src/agents-hub-engine.test.ts
           nsh test src/agents-hub-brain.test.ts
           nsh test src/agents-hub-nshm.probe.test.ts

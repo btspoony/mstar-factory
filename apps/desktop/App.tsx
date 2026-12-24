@@ -23,7 +23,7 @@ const petShortcut = createShortcutRegistration();
 
 const settingsOpen = signal(false);
 
-// Production ships one engine: Agents Hub owns discovery, probing and its recovery journey.
+// Production ships one engine adapter: it owns discovery, probing and its recovery journey.
 const engines = createEngineFlow({ engines: [createAgentsHubEngine()] });
 const journey = signal(engines.state());
 const setupFinished = computed(() => journey().finished);
@@ -168,6 +168,11 @@ mount(() => (
           onToggleLogin={login.toggle}
           settingsOpen={settingsOpen}
           onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+          engineName={journey().selectedEngine ?? "驱动引擎"}
+          onChangeEngine={() => {
+            settingsOpen.set(false);
+            engines.restart();
+          }}
           onMeasureContent={(height) => windowPolicy.measureContent(height)}
         />
       ) : (

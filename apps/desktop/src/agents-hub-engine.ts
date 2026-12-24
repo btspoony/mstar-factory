@@ -1,19 +1,21 @@
 /**
- * The shipped factory engine: Agents Hub. It owns discovery and probing of externally
- * installed agentic Harnesses through the narrow injected client; the generic engine flow
+ * The shipped factory engine adapter. It owns discovery and probing of externally
+ * installed agentic runtimes through the narrow injected client; the generic engine flow
  * only selects it and renders its journey. No provider credential is read or stored here.
  */
 import { AgentsHub } from "agents-hub";
 import type { RuntimeView } from "agents-hub";
+import { AGENT_CATALOG, POPULAR_AGENTS, agentName } from "./agents-hub-catalog";
 import type {
+  EngineChoiceState,
   FactoryAction,
+  FactoryCatalogItem,
   FactoryEngine,
+  FactoryEngineChoice,
   FactoryEngineDescriptor,
   FactoryGuide,
   FactoryJourney,
   FactoryJourneyViewModel,
-  FactoryRow,
-  FactoryRowState,
   OnboardingStage,
 } from "./engine-flow";
 
@@ -49,63 +51,68 @@ interface AgentsHubEngineOptions {
 
 export const AGENTS_HUB_ENGINE_DESCRIPTOR: FactoryEngineDescriptor = {
   id: "agents-hub",
-  label: "Agents Hub",
-  optionLabel: "Agents Hub / 外部 Harness",
+  label: "驱动引擎",
+  optionLabel: "驱动引擎",
 };
 
 type Phase =
   | "idle"
   | "checking"
   | "ready"
-  | "no-runtimes"
-  | "untrusted"
-  | "probe-failed"
+  | "empty"
+  | "stopped"
   | "auth-unavailable"
-  | "stopped";
+  | "probe-failed";
+
+type EngineState = EngineChoiceState;
+
+interface DiscoveredEngine {
+  readonly entry: string;
+  readonly runtime: AgentsHubRuntimeView | null;
+  state: EngineState;
+}
 
 const TITLE: Readonly<Record<Phase, string>> = {
-  idle: "准备检查外部 Harness",
-  checking: "正在检查外部 Harness",
-  ready: "外部 Harness 已就绪",
-  "no-runtimes": "未找到可用的外部 Harness",
-  untrusted: "外部 Harness 未通过信任检查",
-  "probe-failed": "外部 Harness 探测失败",
-  "auth-unavailable": "宿主认证不可用",
+  idle: "准备选择驱动引擎",
+  checking: "正在扫描本机驱动引擎",
+  ready: "选择驱动引擎",
+  empty: "未找到可用的驱动引擎",
   stopped: "检查已停止",
+  "auth-unavailable": "宿主认证不可用",
+  "probe-failed": "驱动引擎探测失败",
 };
 
-const ROW_STATUS: Readonly<Record<Phase, string>> = {
-  idle: "等待",
-  checking: "检查中",
+const ENGINE_STATUS: Readonly<Record<EngineState, string>> = {
   ready: "已就绪",
-  "no-runtimes": "未找到",
-  untrusted: "未通过信任检查",
-  "probe-failed": "探测失败",
-  "auth-unavailable": "认证不可用",
-  stopped: "已停止",
+  pending: "待检测",
+  checking: "检查中",
+  auth_unavailable: "需登录",
+  untrusted: "未通过信任",
+  probe_failed: "探测失败",
 };
 
-const ROW_STATE: Readonly<Record<Phase, FactoryRowState>> = {
-  idle: "waiting",
-  checking: "checking",
-  ready: "verified",
-  "no-runtimes": "attention",
-  untrusted: "attention",
-  "probe-failed": "attention",
-  "auth-unavailable": "attention",
-  stopped: "stopped",
-};
-
-const ATTENTION: Readonly<Record<Phase, true | undefined>> = {
-  idle: undefined,
-  checking: undefined,
-  ready: undefined,
-  "no-runtimes": true,
+const ATTENTION_STATE: Readonly<Record<EngineState, boolean>> = {
+  ready: false,
+  pending: false,
+  checking: false,
+  auth_unavailable: true,
   untrusted: true,
-  "probe-failed": true,
-  "auth-unavailable": true,
-  stopped: undefined,
+  probe_failed: true,
 };
+
+const CATALOG: readonly FactoryCatalogItem[] = AGENT_CATALOG.map((entry) => ({
+  id: entry.entry,
+  label: entry.name,
+  transportLabel: entry.transportLabel,
+  guidance: entry.guidance,
+}));
+
+const CURATED: readonly FactoryCatalogItem[] = POPULAR_AGENTS.map((entry) => ({
+  id: entry.entry,
+  label: entry.name,
+  transportLabel: entry.transportLabel,
+  guidance: entry.guidance,
+}));
 
 function refusalCode(error: unknown): string | null {
   return AgentsHub.parseRefusal(error)?.code ?? null;
@@ -189,84 +196,74 @@ export function createAgentsHubClient(
   };
 }
 
-interface CheckOutcome {
-  readonly phase: Phase;
-  readonly candidates: readonly AgentsHubRuntimeView[];
-  readonly current: AgentsHubRuntimeView | null;
-  readonly untrusted: readonly string[];
-  readonly probeFailed: readonly string[];
-}
-
-function guideFor(
-  phase: Phase,
-  current: AgentsHubRuntimeView | null,
-  untrusted: readonly string[],
-  probeFailed: readonly string[],
-): { readonly title: string; readonly steps: readonly { readonly detail: string; readonly command?: string }[] } {
-  const harness = current?.entry ?? "外部 Harness";
-  switch (phase) {
-    case "idle":
-      return {
-        title: TITLE.idle,
-        steps: [{ detail: "点击“重新检查”发现本机可用的外部 Harness。" }],
-      };
-    case "ready":
-      return {
-        title: TITLE.ready,
-        steps: [
-          { detail: `当前 Harness：${harness}。` },
-          { detail: "点击“进入工厂”开始使用 Foreman 脑。" },
-        ],
-      };
-    case "no-runtimes":
-      return {
-        title: TITLE["no-runtimes"],
-        steps: [
-          {
-            detail:
-              "请先安装任一支持 ACP 的外部 Harness，例如 Claude Code、Codex、Pi 或 OMP（请从各自官方网站安装并完成登录）。",
-          },
-          { detail: "安装完成后点击“重新检查”。" },
-        ],
-      };
-    case "untrusted":
-      return {
-        title: TITLE.untrusted,
-        steps: [
-          { detail: `以下 Harness 未通过本机信任检查：${untrusted.join("、") || harness}。` },
-          { detail: "请确认它们来自可信来源，然后点击“重新检查”。" },
-        ],
-      };
-    case "probe-failed":
-      return {
-        title: TITLE["probe-failed"],
-        steps: [
-          { detail: `无法完成对 ${probeFailed.join("、") || harness} 的 agentic 探测。` },
-          { detail: "请确认该 Harness 可在终端正常运行，然后点击“重新检查”。" },
-        ],
-      };
-    case "auth-unavailable":
-      return {
-        title: TITLE["auth-unavailable"],
-        steps: [
-          { detail: `${harness} 需要宿主认证才能运行。` },
-          { detail: "请先在本机完成该 Harness 自身的登录，然后点击“重新检查”。" },
-        ],
-      };
-    case "stopped":
-      return {
-        title: TITLE.stopped,
-        steps: [
-          { detail: "检查已由用户停止。" },
-          { detail: "点击“重新检查”重新发现外部 Harness。" },
-        ],
-      };
-    case "checking":
-      return { title: TITLE.checking, steps: [] };
+function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[] {
+  const agentic = new Set(
+    discovery.adaptations
+      .filter((adaptation) => adaptation.supportedProfiles.includes("agentic"))
+      .map((adaptation) => adaptation.entry),
+  );
+  const engines: DiscoveredEngine[] = [];
+  const seen = new Set<string>();
+  for (const runtime of discovery.runtimes) {
+    if (!agentic.has(runtime.entry) || seen.has(runtime.entry)) continue;
+    seen.add(runtime.entry);
+    engines.push({ entry: runtime.entry, runtime, state: "pending" });
   }
+  for (const entry of discovery.untrusted) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    engines.push({ entry, runtime: null, state: "untrusted" });
+  }
+  for (const entry of discovery.probeFailed) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    engines.push({ entry, runtime: null, state: "probe_failed" });
+  }
+  return engines;
 }
 
-/** Builds the Agents Hub engine; its journey runs only when the selection flow selects it. */
+function recoveryGuide(entry: string, state: EngineState, retry: () => void): FactoryGuide | null {
+  const name = agentName(entry);
+  if (state === "auth_unavailable") {
+    return {
+      title: `${name} 尚未完成登录授权`,
+      steps: [
+        {
+          detail: `${name} 需要先在本机完成自身登录。请在终端按 ${name} 官方说明完成登录，无需在本应用填写 API Key。`,
+        },
+        { detail: `登录完成后点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
+      ],
+      action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null },
+    };
+  }
+  if (state === "untrusted") {
+    return {
+      title: `${name} 未通过本机信任检查`,
+      steps: [
+        {
+          detail: `${name} 的可执行入口或配置文件未通过本机信任检查。请确认它来自可信来源，并检查相关文件权限。`,
+        },
+        { detail: `修正后点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
+      ],
+      action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null },
+    };
+  }
+  if (state === "probe_failed") {
+    return {
+      title: `${name} 探测失败`,
+      steps: [
+        {
+          detail: `无法确认 ${name} 的运行能力。请确认 ${name} 可在终端正常运行。`,
+        },
+        { detail: `确认后点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
+      ],
+      action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null },
+    };
+  }
+  return null;
+}
+
+/** Builds the driving-engine journey; it runs only when the selection flow selects it. */
 export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): FactoryEngine {
   const client = options.client ?? createAgentsHubClient();
   return {
@@ -278,11 +275,9 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       let disposed = false;
       let operation = 0;
       let latestCheck = 0;
-      let candidatePreference = 0;
-      let candidates: readonly AgentsHubRuntimeView[] = [];
-      let current: AgentsHubRuntimeView | null = null;
-      let untrusted: readonly string[] = [];
-      let probeFailed: readonly string[] = [];
+      let probeInFlight = false;
+      let engines: DiscoveredEngine[] = [];
+      let selectedEntry: string | null = null;
       const listeners = new Set<() => void>();
 
       const notify = () => {
@@ -290,190 +285,225 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         for (const listener of listeners) listener();
       };
 
-      const apply = (outcome: CheckOutcome): void => {
-        phase = outcome.phase;
-        candidates = outcome.candidates;
-        current = outcome.current;
-        untrusted = outcome.untrusted;
-        probeFailed = outcome.probeFailed;
-        notify();
+      const closeClient = async (): Promise<void> => {
+        try {
+          await client.close?.();
+        } catch {
+          // A close failure is not a check answer; the next check opens cleanly.
+        }
       };
 
-      const runCheck = (): void => {
+      const maybeProbeSelected = (): boolean => {
+        const readyPhase = phase === "ready";
+        if (disposed || probeInFlight || !readyPhase || selectedEntry === null) return false;
+        const engine = engines.find((item) => item.entry === selectedEntry);
+        if (engine === undefined || engine.state !== "pending" || engine.runtime === null) return false;
+        probeInFlight = true;
+        engine.state = "checking";
+        const seq = operation;
+        const entry = engine.entry;
+        const runtime = engine.runtime;
+        notify();
+        void (async () => {
+          let next: EngineState = "probe_failed";
+          try {
+            await client.probeFor(runtime, "agentic");
+            next = "ready";
+          } catch (error) {
+            const code = refusalCode(error);
+            next =
+              code === "HOST_AUTH_UNAVAILABLE"
+                ? "auth_unavailable"
+                : code === "UNTRUSTED_FILE"
+                  ? "untrusted"
+                  : "probe_failed";
+          }
+          probeInFlight = false;
+          if (disposed) return;
+          if (seq !== operation) {
+            if (!maybeProbeSelected() && phase !== "checking") await closeClient();
+            return;
+          }
+          const target = engines.find((item) => item.entry === entry);
+          if (target !== undefined) target.state = next;
+          notify();
+          if (!maybeProbeSelected()) await closeClient();
+        })();
+        return true;
+      };
+
+      const runScan = (preserveEntry: string | null): void => {
         if (disposed) return;
         const seq = ++operation;
         latestCheck = seq;
         finished = false;
         phase = "checking";
+        engines = [];
+        selectedEntry = null;
         notify();
-
-        const bounded = async (): Promise<void> => {
-          let outcome: CheckOutcome | null = null;
+        void (async () => {
+          let discovery: AgentsHubDiscoveryView | null = null;
+          let error: unknown = null;
           try {
-            const discovery = await client.discover();
-            const agentic = new Set(
-              discovery.adaptations
-                .filter((adaptation) => adaptation.supportedProfiles.includes("agentic"))
-                .map((adaptation) => adaptation.entry),
-            );
-            const available = discovery.runtimes.filter((runtime) => agentic.has(runtime.entry));
-            if (available.length === 0) {
-              if (discovery.untrusted.length > 0) {
-                outcome = {
-                  phase: "untrusted",
-                  candidates: [],
-                  current: null,
-                  untrusted: discovery.untrusted,
-                  probeFailed: [],
-                };
-              } else if (discovery.probeFailed.length > 0) {
-                outcome = {
-                  phase: "probe-failed",
-                  candidates: [],
-                  current: null,
-                  untrusted: [],
-                  probeFailed: discovery.probeFailed,
-                };
-              } else {
-                outcome = {
-                  phase: "no-runtimes",
-                  candidates: [],
-                  current: null,
-                  untrusted: [],
-                  probeFailed: [],
-                };
-              }
-            } else {
-              const selected = available[candidatePreference % available.length];
-              try {
-                await client.probeFor(selected, "agentic");
-                outcome = {
-                  phase: "ready",
-                  candidates: available,
-                  current: selected,
-                  untrusted: [],
-                  probeFailed: [],
-                };
-              } catch (error) {
-                const code = refusalCode(error);
-                const auth = code === "HOST_AUTH_UNAVAILABLE";
-                outcome = {
-                  phase: auth ? "auth-unavailable" : "probe-failed",
-                  candidates: available,
-                  current: selected,
-                  untrusted: [],
-                  probeFailed: auth ? [] : [selected.entry],
-                };
-              }
-            }
-          } catch (error) {
-            const auth = refusalCode(error) === "HOST_AUTH_UNAVAILABLE";
-            outcome = {
-              phase: auth ? "auth-unavailable" : "probe-failed",
-              candidates: [],
-              current: null,
-              untrusted: [],
-              probeFailed: auth ? [] : ["外部 Harness"],
-            };
-          } finally {
-            if (!disposed && seq === latestCheck) {
-              try {
-                await client.close?.();
-              } catch {
-                // A close failure is not a check answer; the next check opens cleanly.
-              }
-            }
+            discovery = await client.discover();
+          } catch (caught) {
+            error = caught;
           }
-          if (seq !== operation || disposed || outcome === null) return;
-          apply(outcome);
-        };
-        void bounded();
+          if (disposed) return;
+          if (seq !== operation) {
+            if (seq === latestCheck && !probeInFlight) await closeClient();
+            return;
+          }
+          if (discovery === null) {
+            const auth = refusalCode(error) === "HOST_AUTH_UNAVAILABLE";
+            phase = auth ? "auth-unavailable" : "probe-failed";
+            engines = [];
+            selectedEntry = null;
+            notify();
+            await closeClient();
+            return;
+          }
+          const next = discoveredEngines(discovery);
+          engines = next;
+          if (next.length === 0) {
+            selectedEntry = null;
+            phase = "empty";
+            notify();
+            await closeClient();
+            return;
+          }
+          const preferred =
+            preserveEntry !== null && next.some((item) => item.entry === preserveEntry)
+              ? preserveEntry
+              : next[0].entry;
+          selectedEntry = preferred;
+          phase = "ready";
+          notify();
+          if (probeInFlight) return;
+          if (!maybeProbeSelected()) await closeClient();
+        })();
+      };
+
+      const selectEngine = (entry: string): void => {
+        if (disposed || finished || phase !== "ready") return;
+        const target = engines.find((item) => item.entry === entry);
+        if (target === undefined) return;
+        if (selectedEntry === entry) {
+          if (target.state === "pending") maybeProbeSelected();
+          return;
+        }
+        selectedEntry = entry;
+        notify();
+        if (target.state === "pending") maybeProbeSelected();
       };
 
       const stop = (): void => {
         if (disposed || phase !== "checking") return;
         operation += 1;
         phase = "stopped";
+        engines = [];
+        selectedEntry = null;
         notify();
       };
 
       const enterFactory = (): void => {
-        if (disposed || phase !== "ready" || finished) return;
+        if (disposed || finished || phase !== "ready") return;
+        const selected = engines.find((item) => item.entry === selectedEntry);
+        if (selected === undefined || selected.state !== "ready") return;
         finished = true;
         notify();
       };
 
-      const switchHarness = (): void => {
-        if (disposed || candidates.length <= 1) return;
-        candidatePreference += 1;
-        runCheck();
+      const rescan = (): void => {
+        if (disposed || finished) return;
+        runScan(null);
       };
 
-      const recheck = (): void => {
-        candidatePreference = 0;
-        runCheck();
+      const recheckSelected = (): void => {
+        if (disposed || finished) return;
+        runScan(selectedEntry);
       };
 
       const action = (label: string, run: () => void): FactoryAction => ({ label, run });
 
       const derive = (): FactoryJourneyViewModel => {
-        const shown = finished ? "finish" : phase;
-        const stage: OnboardingStage = shown === "ready" || shown === "finish" ? 2 : 0;
+        const selected = engines.find((item) => item.entry === selectedEntry) ?? null;
+        const selectedState = selected?.state ?? null;
+        const ready = selectedState === "ready";
         const busy = phase === "checking";
-        const ready = phase === "ready";
-        const multiple = candidates.length > 1;
-        const status =
-          ready && current !== null ? `${current.entry} ${ROW_STATUS.ready}` : ROW_STATUS[phase];
-        const row: FactoryRow = {
-          id: "harness",
-          label: "外部 Harness",
-          purpose: "运行 Foreman 脑",
-          state: ROW_STATE[phase],
-          status,
-        };
+        const choices: readonly FactoryEngineChoice[] = engines.map((item) => ({
+          id: item.entry,
+          label: agentName(item.entry),
+          state: item.state,
+          status: ENGINE_STATUS[item.state],
+          selected: item.entry === selectedEntry,
+          select: () => selectEngine(item.entry),
+        }));
+        const title = finished
+          ? "已完成设置"
+          : phase === "ready"
+            ? ready
+              ? "驱动引擎已就绪"
+              : TITLE.ready
+            : TITLE[phase];
+        const stage: OnboardingStage = ready || finished ? 2 : 0;
 
-        const guideTitle = guideFor(phase, current, untrusted, probeFailed);
         let guide: FactoryGuide | null = null;
         if (!busy && !finished) {
-          guide = {
-            title: guideTitle.title,
-            steps: guideTitle.steps,
-          };
-          if (ready) {
+          if (phase === "empty") {
             guide = {
-              ...guide,
-              action: { label: "重新检查", run: recheck, busy: false, failure: null },
+              title: TITLE.empty,
+              steps: [
+                { detail: "安装并登录下方任一驱动引擎后点击“重新扫描”，无需在本应用填写 API Key。" },
+                { detail: "也可以展开“查看全部 26 个支持列表”，查看全部已支持的驱动引擎。" },
+              ],
             };
-          } else if (multiple) {
+          } else if (phase === "auth-unavailable") {
             guide = {
-              ...guide,
-              action: { label: "改用下一个 Harness", run: switchHarness, busy: false, failure: null },
+              title: TITLE["auth-unavailable"],
+              steps: [
+                { detail: "本机宿主认证暂不可用，无法读取已安装的驱动引擎。" },
+                { detail: "请确认本机账号状态后点击“重新扫描”。" },
+              ],
             };
+          } else if (phase === "probe-failed") {
+            guide = {
+              title: TITLE["probe-failed"],
+              steps: [
+                { detail: "无法读取本机已安装的驱动引擎列表。" },
+                { detail: "请稍后点击“重新扫描”重试。" },
+              ],
+            };
+          } else if (phase === "ready" && selected !== null && ATTENTION_STATE[selected.state]) {
+            guide = recoveryGuide(selected.entry, selected.state, recheckSelected);
           }
         }
 
         let primaryAction: FactoryAction | null = null;
         let secondaryAction: FactoryAction | null = null;
-        if (finished) {
-          primaryAction = null;
-        } else if (ready) {
-          primaryAction = action("进入工厂", enterFactory);
-          if (multiple) secondaryAction = action("改用下一个 Harness", switchHarness);
-        } else if (busy) {
-          primaryAction = null;
-          secondaryAction = action("停止检查", stop);
-        } else {
-          primaryAction = action("重新检查", recheck);
+        if (!finished) {
+          primaryAction = { label: "进入工厂", run: enterFactory, enabled: ready };
+          secondaryAction =
+            phase === "checking" ? action("停止检查", stop) : action("重新扫描", rescan);
         }
 
         return {
-          scene: shown,
+          scene: finished ? "finish" : phase,
           stage,
           litFactory: ready || finished,
-          title: finished ? "已完成设置" : TITLE[phase],
+          title,
           busy,
-          needsAttention: ATTENTION[phase] === true,
-          rows: [row],
+          needsAttention:
+            phase === "empty" ||
+            phase === "auth-unavailable" ||
+            phase === "probe-failed" ||
+            (selectedState !== null && ATTENTION_STATE[selectedState]),
+          rows: [],
+          choices,
+          curated: CURATED,
+          catalog: CATALOG,
+          selectedEngine: selected === null ? null : agentName(selected.entry),
+          empty: phase === "empty",
           guide,
           finished,
           primaryAction,
@@ -488,13 +518,19 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         start() {
           if (disposed || started) return;
           started = true;
-          runCheck();
+          runScan(null);
         },
         setFocused(focused) {
-          if (disposed || !focused) return;
-          // A lifecycle return rechecks blocking answers with the same Harness, never ready or running.
-          if (finished || ATTENTION[phase] !== true) return;
-          runCheck();
+          if (disposed || !focused || finished) return;
+          // A lifecycle return rechecks only blocking answers with the same selection.
+          if (phase === "checking" || probeInFlight) return;
+          if (phase === "empty" || phase === "auth-unavailable" || phase === "probe-failed") {
+            runScan(selectedEntry);
+            return;
+          }
+          if (phase !== "ready") return;
+          const selected = engines.find((item) => item.entry === selectedEntry);
+          if (selected !== undefined && ATTENTION_STATE[selected.state]) runScan(selectedEntry);
         },
         reopenSnapshot() {
           const view = derive();
@@ -506,11 +542,9 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           operation += 1;
           finished = false;
           phase = "stopped";
-          candidates = [];
-          current = null;
-          untrusted = [];
-          probeFailed = [];
-          candidatePreference = 0;
+          engines = [];
+          selectedEntry = null;
+          started = false;
           const view = derive();
           notify();
           return view;

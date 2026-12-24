@@ -18,20 +18,21 @@ runtime token names, because Tailwind's palette would win over a same-named them
 `src/design-contract.ts` checks that theme, the hull's token classes and both DESIGN files
 agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
-First launch opens guided external-first Foreman onboarding directly with an inline `工厂引擎`
-selector (default `Agents Hub ▾`, the one shipped engine `Agents Hub / 外部 Harness`, auto-started;
-adapter-owned ordered rows with active engine display and `更换引擎`). The Agents Hub engine
-discovers externally installed coding-agent Harnesses through `agents-hub-nshm`
-(`AgentsHub.discover()`), filters to runtimes whose adaptation supports the `agentic` profile,
-probes the selected candidate with `probeFor(runtime, "agentic")`, and renders honest `ready`,
-`no-runtimes`, `untrusted`, `probe-failed` and `auth-unavailable` states. It never reads or stores
-provider credentials; read-only Chinese guidance appears beside the affected row naming the
-official external Harness options, offers `重新检查` after installing a Harness or fixing trust,
-triggers a single application-lifecycle return recheck only for a blocking/attention state while
-preserving the selected Harness, and guides the user to sign in to the external Harness itself on
-the `auth-unavailable` state. No `sudo` instructions, self-diagnosis commands, copyable diagnostic
-commands, raw developer diagnostic list, default negative disclaimer, retired console drawer or
-pre-setup Settings surface is exposed during onboarding.
+First launch opens the discovery-first two-step driving-engine onboarding
+(`1 选择驱动引擎 → 2 就绪`) directly. The shipped engine adapter discovers externally installed
+coding agents through `agents-hub-nshm` (`AgentsHub.discover()`), lists every agentic runtime by
+its official product name from `src/agents-hub-catalog.ts` (26-entry registry, curated six), and
+auto-probes only the first discovered engine with `probeFor(runtime, "agentic")`; other discovered
+engines are probed on demand when selected, without concurrent probes. Each row carries its own
+`已就绪` / `待检测` / `检查中` / `需登录` / `未通过信任` / `探测失败` state, while inline recovery names
+the exact official engine and keeps every other discovered engine clickable. With nothing
+installed it shows the curated six plus an expandable `查看全部 26 个支持列表` with accurate
+protocol labels, and `进入工厂` is enabled only while the selected engine is ready. The post-setup
+Hub and Settings show the current engine's official name and a `更换驱动引擎` entry that returns to
+onboarding selection. It never reads or stores provider credentials; no `sudo` instructions,
+self-diagnosis commands, copyable production diagnostic commands, raw developer diagnostic list,
+default negative disclaimer, retired console drawer or pre-setup Settings surface is exposed during
+onboarding, and user-facing copy uses `驱动引擎` rather than internal library or brain names.
 
 The window starts at a `720 × 560` point minimum content area, measures intrinsic content height
 and animates `setBounds` within the active display work area, preserves deliberate manual
@@ -190,7 +191,7 @@ both off-thread paths against throwaway bundles, and one app's whole life in seq
 cell defers, the same Hub drains for a healthy install, and the next install that never starts is
 restored.
 
-Guided onboarding discovers and probes the user's externally installed coding-agent Harnesses
+Guided onboarding discovers and probes the user's externally installed coding agents
 solely through the `agents-hub-nshm` module (`apps/desktop/nsh.json` keeps empty TypeScript
 `execute`, `env` and `network` grants and no `homeDir`). Conversation and worker dispatch remain
 closed after setup completes, and no unmigrated Hub runtime surface is claimed.

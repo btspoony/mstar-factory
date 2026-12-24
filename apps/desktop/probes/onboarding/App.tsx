@@ -19,30 +19,30 @@ import { appUpdater } from "../../src/updater";
 
 // Deterministic local fixture probe for the guided journey and the post-setup Hub.
 // Never imported by production App.tsx: it drives the real OnboardingView,
-// ReadinessHull, engine selection and Agents Hub journey with a fake client, no
+// ReadinessHull, engine selection and driving-engine journey with a fake client, no
 // timers pretending to be production progress, no shell, no credentials and no
 // real installation. The control strip below the framed 720 x 560 product view
 // is probe-only and must never ship.
 
 const CLAUDE: AgentsHubRuntimeView = { handle: `rt_${"1".repeat(32)}`, entry: "claude" };
 const CODEX: AgentsHubRuntimeView = { handle: `rt_${"2".repeat(32)}`, entry: "codex" };
+const DEEPSEEK: AgentsHubRuntimeView = { handle: `rt_${"3".repeat(32)}`, entry: "dsh" };
+const OPENCODE: AgentsHubRuntimeView = { handle: `rt_${"4".repeat(32)}`, entry: "opencode" };
 
 type ProbeScenario =
-  | "ready"
-  | "no-runtimes"
-  | "untrusted"
-  | "probe-failed"
+  | "multi-mixed"
+  | "single-ready"
   | "auth-unavailable"
-  | "switch"
+  | "untrusted-and-probe-failed"
+  | "none-installed"
   | "command";
 
 const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }[] = [
-  { id: "ready", label: "已就绪" },
-  { id: "no-runtimes", label: "无可用 Harness" },
-  { id: "untrusted", label: "未通过信任" },
-  { id: "probe-failed", label: "探测失败" },
-  { id: "auth-unavailable", label: "认证不可用" },
-  { id: "switch", label: "切换 Harness" },
+  { id: "multi-mixed", label: "多引擎混合" },
+  { id: "single-ready", label: "单引擎就绪" },
+  { id: "auth-unavailable", label: "需登录" },
+  { id: "untrusted-and-probe-failed", label: "信任与探测失败" },
+  { id: "none-installed", label: "未安装任何引擎" },
   { id: "command", label: "探针命令指引" },
 ];
 
@@ -55,15 +55,12 @@ const probeGuideView: FactoryJourneyViewModel = {
   title: "探针命令指引",
   busy: false,
   needsAttention: true,
-  rows: [
-    {
-      id: "harness",
-      label: "外部 Harness",
-      purpose: "运行 Foreman 脑",
-      state: "attention",
-      status: "需处理",
-    },
-  ],
+  rows: [],
+  choices: [],
+  curated: [],
+  catalog: [],
+  selectedEngine: null,
+  empty: false,
   guide: {
     title: "探针命令指引",
     steps: [
@@ -80,8 +77,8 @@ const probeGuideView: FactoryJourneyViewModel = {
 const probeGuideEngine: FactoryEngine = {
   descriptor: {
     id: PROBE_GUIDE,
-    label: "Probe Guide",
-    optionLabel: "Probe Guide / 探针指引",
+    label: "探针指引",
+    optionLabel: "探针指引",
   },
   create() {
     return {
@@ -101,7 +98,7 @@ const adaptation = (entry: string) => ({
   supportedProfiles: ["agentic"],
 });
 
-function createFixture(initial: ProbeScenario = "no-runtimes") {
+function createFixture(initial: ProbeScenario = "none-installed") {
   let scenario = initial;
   let hold = false;
   let releaseGate: (() => void) | null = null;
@@ -120,7 +117,21 @@ function createFixture(initial: ProbeScenario = "no-runtimes") {
           releaseGate = resolve;
         });
       }
-      if (scenario === "ready") {
+      if (scenario === "multi-mixed") {
+        return {
+          runtimes: [CLAUDE, CODEX, DEEPSEEK, OPENCODE],
+          notInstalled: [],
+          untrusted: [],
+          probeFailed: [],
+          adaptations: [
+            adaptation("claude"),
+            adaptation("codex"),
+            adaptation("dsh"),
+            adaptation("opencode"),
+          ],
+        };
+      }
+      if (scenario === "single-ready") {
         return {
           runtimes: [CLAUDE],
           notInstalled: [],
@@ -129,46 +140,34 @@ function createFixture(initial: ProbeScenario = "no-runtimes") {
           adaptations: [adaptation("claude")],
         };
       }
-      if (scenario === "switch") {
+      if (scenario === "auth-unavailable") {
         return {
-          runtimes: [CLAUDE, CODEX],
+          runtimes: [CODEX],
           notInstalled: [],
           untrusted: [],
           probeFailed: [],
-          adaptations: [adaptation("claude"), adaptation("codex")],
+          adaptations: [adaptation("codex")],
         };
       }
-      if (scenario === "untrusted") {
+      if (scenario === "untrusted-and-probe-failed") {
         return {
           runtimes: [],
           notInstalled: [],
-          untrusted: ["claude"],
-          probeFailed: [],
+          untrusted: ["kimi"],
+          probeFailed: ["dsh"],
           adaptations: [],
-        };
-      }
-      if (scenario === "probe-failed" || scenario === "auth-unavailable") {
-        return {
-          runtimes: [CLAUDE],
-          notInstalled: [],
-          untrusted: [],
-          probeFailed: [],
-          adaptations: [adaptation("claude")],
         };
       }
       return {
         runtimes: [],
-        notInstalled: ["claude", "codex"],
+        notInstalled: ["claude", "codex", "dsh", "opencode", "kimi", "cursor-agent"],
         untrusted: [],
         probeFailed: [],
         adaptations: [],
       };
     },
-    async probeFor() {
-      if (scenario === "probe-failed") {
-        throw { code: "PROBE_FAILED", message: "fixture probe failed" };
-      }
-      if (scenario === "auth-unavailable") {
+    async probeFor(runtime) {
+      if (runtime.entry === "codex" && (scenario === "multi-mixed" || scenario === "auth-unavailable")) {
         throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture host auth unavailable" };
       }
       return {};
@@ -194,7 +193,7 @@ const engines = createEngineFlow({
   engines: [createAgentsHubEngine({ client: fixture.client }), probeGuideEngine],
 });
 const journey = signal(engines.state());
-const scenario = signal<ProbeScenario>("no-runtimes");
+const scenario = signal<ProbeScenario>("none-installed");
 const settingsOpen = signal(false);
 const login = signal<LoginState>("off");
 const updater = appUpdater();
@@ -218,11 +217,12 @@ effect(() => {
 });
 
 /** Probe-only scenario change: select the fixture answer, reset the journey to stopped,
- *  and let the product's own 重新检查 action start the next bounded check. */
+ *  and let the product's own 重新扫描 action start the next bounded check. */
 function chooseScenario(next: ProbeScenario) {
   scenario.set(next);
   if (next === "command") {
     engines.select(PROBE_GUIDE);
+    journey.set(engines.state());
     return;
   }
   fixture.select(next);
@@ -262,6 +262,12 @@ mount(() => (
             onToggleLogin={() => login.set(login() === "on" ? "off" : "on")}
             settingsOpen={settingsOpen}
             onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+            engineName={journey().selectedEngine ?? "驱动引擎"}
+            onChangeEngine={() => {
+              settingsOpen.set(false);
+              engines.restart();
+              journey.set(engines.state());
+            }}
           />
         ) : (
           <OnboardingView flow={engines} />
