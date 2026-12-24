@@ -3,9 +3,9 @@
 Status: proposed — the Native Shell shell choice is decided and its windowless shell slice is delivered (merged PR #50); the former Hub CLI owned Node bootstrap and managed dsh install model is retired in favor of `agents-hub-nshm` linked in-process with external user-owned Harnesses, and the pet overlay and packaging acceptance criteria below are not all met.
 Date: 2026-12-08
 Desktop scope: aligned with [external-first onboarding](../../implemented/architecture/2026-12-12-external-first-foreman-onboarding.md) — the desktop discovers user-installed external Harnesses through `agents-hub-nshm` built-in pure-Rust `PathEnrichment`, never bootstraps or downloads a Node/Harness runtime itself, and never touches Harness credentials.
-Depends on: `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`, `proposed/architecture/2026-12-01-hc-session-isolation-model.md`
+Depends on: `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md`, `proposed/architecture/2026-12-01-hc-session-isolation-model.md`
 Supersedes: `rejected/architecture/2026-12-01-pet-shell-technology.md`, `rejected/architecture/2026-12-01-app-distribution-and-update.md`
-Superseded in part by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Owner-locked target for the external brain runtime
 
 ## Problem
 

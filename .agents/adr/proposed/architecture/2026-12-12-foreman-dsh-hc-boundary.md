@@ -2,8 +2,8 @@
 
 Status: proposed — the role split and brain-layer ownership are decided and aligned with the `agents-hub` cutover; full target boundary is not implemented (`mstar-proc` cleanup, in-process `agents-hub-nshm` migration of the pure-domain Hub core and the `hc` write surface remain to land, and Mindcore is still a port with a fake adapter).
 Date: 2026-12-12
-Superseded in part by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
-Supersedes: P42 `mstar-proc`, its fd-3 private channel, the P43 app-to-MCP escalation callback and custom process supervision, and (for the Foreman brain/harness slot) the dsh-bound brain assignment in earlier channel records
+Supersedes: P42 `mstar-proc`, its fd-3 private channel, the P43 app-to-MCP escalation callback and custom process supervision
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Owner-locked target for the external brain runtime
 
 ## Problem
 
@@ -33,7 +33,7 @@ The factory is one production line with one head. Its layers are fixed as follow
 | Hub and pet | Interaction surfaces in the same NSH process | Conversation, task projections, approvals, gates, alarms; pet presence and quick actions reading Factory state | Hold a model of their own, a second brain or a second state store; talk to a Node Hub gateway |
 | HC / `herdr-core` | Sole worker orchestration and terminal control plane | Worker terminals and process groups, PTYs and pipes, labels, settlement, `hc` supervision and the owner's human takeover window | Carry Factory task/gate semantics; write the Factory ledger; host the Foreman brain loop |
 | Worker | An HC agent or another compatible agent in an HC terminal | One task in its terminal and worktree: execution, artifacts, structured evidence and exit codes | Write the Factory ledger; address other workers directly; require a factory-private channel |
-| Mindcore | Independent memory layer (tenant per factory) and consumer of `agents-hub` reasoning | Durable knowledge and memory under its own store root; model calls for reasoning go through `agents-hub` (`pure_reasoning` / `structured_shot`) | Serve as Factory's business store; hold task state, approvals or gates; spawn its own dsh child |
+| Mindcore | Independent memory layer (tenant per factory) and consumer of `agents-hub` reasoning | Durable knowledge and memory under its own store root; model calls for reasoning go through `agents-hub` (`pure_reasoning` / `structured_shot`) | Serve as Factory's business store; hold task state, approvals or gates; spawn its own Harness child |
 
 A higher-level manager may later sit above the Foreman. No role, interface or state is assigned to it here; it is reserved space, not a current actor.
 

@@ -5,7 +5,7 @@ Date: 2026-12-13
 Scope: Future presentation directions beyond the confirmed console and Pet surfaces. It does not authorize implementation, new windows, storage or permissions.
 Depends on: [Factory Soft design language](../../implemented/architecture/2026-12-13-factory-soft-design-language.md) for the pinned source, catalog and licence boundary.
 Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md)
-Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) governs `agents-hub` discovery, external brain sessions and usage reporting behind Foreman surfaces; [guided onboarding](../../implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs first-use setup through `agents-hub` discovery with no DSH profile setup steps.
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) governs `agents-hub` discovery and external brain sessions behind Foreman surfaces; [guided onboarding](../../implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs first-use setup through `agents-hub` discovery with no DSH profile setup steps.
 
 ## Problem
 
@@ -47,7 +47,7 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 **Upstream evidence (reference only).** `line-chart`, `stat-cards`, `health-score`; the site's bar, donut, funnel and heatmap page content is illustrative markup without component status.
 
-**Identity and data.** Metric windows keyed by `factoryId` and period. Requires a real meter from the Factory/`agents-hub` session boundary (usage token and timing fields reported by `agents-hub` turns/sessions, and provider cost rates only from an explicit configured price source — never copied guesses); no desktop meter existed at the ITER 10 baseline, and no chart may estimate missing values or fabricate cost, thought or progress. A score such as `health-score` additionally needs a defined, documented metric before it can render.
+**Identity and data.** Metric windows keyed by `factoryId` and period. A usage or cost surface would require a real usage meter from the `agents-hub` session boundary; no such meter is specified yet. Provider cost rates could come only from an explicit configured price source — never copied guesses. No desktop meter existed at the ITER 10 baseline, and no chart may estimate missing values or fabricate cost, thought or progress. A score such as `health-score` additionally needs a defined, documented metric before it can render.
 
 **Trigger.** A meter is implemented and verified to expose cost, token, duration or latency facts, and the owner wants them aggregated.
 

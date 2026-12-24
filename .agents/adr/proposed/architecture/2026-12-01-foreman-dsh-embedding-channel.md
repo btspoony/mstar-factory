@@ -38,7 +38,7 @@ Routing by the shape of the turn:
 
 Degradation is part of the routing rule, not an exception path:
 
-- A failed version or composition assertion (`implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md`), or an unusable `dsh` binary → every turn runs `deterministic` and the factory raises `ESCALATE_ALARM`.
+- A failed version or composition assertion (`archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md`), or an unusable `dsh` binary → every turn runs `deterministic` and the factory raises `ESCALATE_ALARM`.
 - The `headless` profile failing its assertion → single-turn wakes move to `sdk`, one process per turn (spawn → turn → reclaim), or to `deterministic`. The `sdk` profile failing → human turns move to `headless`: the first opens a fresh headless session, since there is no predecessor to adopt, and each later one continues it with `--session-id`, so the episode runs one process per turn across processes until it is sealed. Both failing → `deterministic` with one alarm.
 - Turns whose input a template fully expresses go `deterministic` without starting dsh.
 
@@ -86,10 +86,10 @@ Credentials flow only through dsh's own mechanism — its managed credential sto
 
 - `headless` cannot open a browser sign-in. The grant is created at onboarding and renewed after a rejection through the console's sign-in entry, which hosts dsh's own account service in a dedicated sign-in profile (`proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`); until a human re-signs in, unattended turns degrade as above. The factory itself never re-authenticates.
 - The `sdk` channel keeps one agent per `sessionId` until process exit; a router that opens a session per event without reclaiming leaks memory. Borne by opening `sdk` sessions only for episodes and per-turn wakes under degradation, always through `closeSession()`. A continuous timeline has no conversation end to reclaim on, so the episode bounds are what make the reclaim happen; without them one process stays resident per factory.
-- Each dsh profile must be pinned and asserted independently (`implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md`): `headless` inherits the base tool roster, `sdk` inherits base plus the `sdk-app` additions.
+- Each dsh profile must be pinned and asserted independently (`archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md`): `headless` inherits the base tool roster, `sdk` inherits base plus the `sdk-app` additions.
 - Re-enabling the three credential rows changes the `headless` composition tree the version-pin snapshot asserts, and closing the four condensation rows changes both foreman trees; both snapshots are regenerated in one reviewed change.
 - `deterministic` cannot invoke the ten controlled tools; the factory translates the JSON decision into in-process calls (`proposed/architecture/2026-12-01-foreman-tool-carrier.md`), so its acceptance tests exercise a different code path than the dsh adapters.
 - Headless background jobs may not settle in persisted history, so a foreman profile that mounts `jobs` can end a turn with unreadable job outcomes. The foreman profiles do not mount `jobs`.
 - SDK permission and extra writable roots have no launch-time entry point (`initialize` carries none), so the SDK side is constrained only at the profile layer.
-- dsh 0.2.3 is on the alpha line today and moves to rc before the first release; its SDK states it may change before its first stable release. The pin follows per `implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md`.
+- dsh 0.2.3 is on the alpha line today and moves to rc before the first release; its SDK states it may change before its first stable release. The pin follows per `archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md`.
 - The first-input composition keeps the baseline ahead of the turn's input only for text the factory authors. Anything dsh itself places ahead of it in a later version would sit between the tool schemas and the baseline; the cross-episode prefix test of `proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md` and the pin are what catch that.

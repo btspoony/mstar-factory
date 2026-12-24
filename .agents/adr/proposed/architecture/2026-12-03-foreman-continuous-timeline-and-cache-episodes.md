@@ -3,7 +3,7 @@
 Status: proposed — direction awaiting user approval; Archive/Identity/Working Set and the read-only timeline projection with its desktop view exist on the legacy episode runtime, while rebinding episode open/seal/reclaim and the request layout onto `agents-hub` Foreman sessions, write-ahead offloading, cache-hit share and full admitted-history composition remain unbuilt or unmeasured.
 Date: 2026-12-03
 Depends on: `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`
-Superseded in part by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Owner-locked target for the external brain runtime
 
 ## Problem
 

@@ -2,7 +2,6 @@
 
 Status: proposed — decided; PRD §1 has not yet been rewritten in these terms, and the Foreman brain slot now runs on external Harnesses through `agents-hub` rather than a fixed dsh profile.
 Date: 2026-12-02
-Superseded in part by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Foreman brain and Mindcore reasoning on `agents-hub`, `hc` locked as sole worker control plane
 
 ## Problem

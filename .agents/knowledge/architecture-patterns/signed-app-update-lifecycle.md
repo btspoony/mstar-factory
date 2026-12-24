@@ -90,7 +90,7 @@ prevent with an explicit ownership or identity gate.
 
 ## When to Apply
 
-- Adding or reviewing a signed updater, release workflow or runtime lock.
+- Adding or reviewing a signed updater or release workflow.
 - A pending update can outlive the process that created it.
 - Multiple bundles, state directories or release tags can exist at once.
 - A test report is used to support a release or rollback acceptance claim.
