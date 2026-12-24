@@ -1,6 +1,8 @@
 # ADR: Pinning the dsh version and asserting the composition tree, once per profile
 
 Status: implemented — Phase 0 proved repeatable alpha.3 snapshots and the guard enforces the pinned composition before profile work; amended with the episode profiles, whose four closed condensation rows and literal `personaPrefix` are asserted on both foreman snapshots
+Archived: 2026-12-24 — superseded by proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
+Superseded by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md, proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md
 Date: 2026-12-01
 

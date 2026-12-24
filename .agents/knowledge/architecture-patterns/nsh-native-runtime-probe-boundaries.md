@@ -1,74 +1,76 @@
 ---
-module: apps/desktop/ext/runtime-probe, apps/desktop/src/host-proof
+module: apps/desktop native NSH module boundary
 date: 2026-12-13
-last_updated: 2026-12-14
+last_updated: 2026-12-24
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
 applies_when:
-  - A native NSH extension resolves app-owned paths or spawns external runtimes from worker threads
+  - A native NSH extension resolves app-owned paths or spawns external processes from worker threads
   - A desktop capability probe must fail closed under a cold LaunchServices environment without widening TypeScript grants
-  - A host check validates an external CLI's effective configuration, version pin, and single-shot process isolation
+  - A host check validates an external Harness's discovery, binding readiness, or subprocess reclamation
 plan_id: 53-nsh-runtime-proof
 tags:
   - nsh
-  - runtime-probe
+  - native-module
   - rust
   - cold-launch
+  - path-enrichment
   - process-group
-  - version-lock
   - fail-closed
 related_components:
-  - apps/desktop/ext/runtime-probe/src/lib.rs
+  - apps/desktop/nsh.json
+  - apps/desktop/package.json
   - apps/desktop/src/host-proof.ts
   - apps/desktop/src/host-proof-adapter.ts
-  - apps/desktop/src/node-check.ts
-  - apps/desktop/src/node-check-controller.ts
-  - apps/desktop/probes/host-proof/evaluate.ts
-  - packages/hub/src/release-lock.json
-  - packages/hub/src/dsh/profiles/factory-official-plugin/index.js
+  - apps/desktop/src/brain-check.ts
+  - apps/desktop/ext/mstar-store/src/lib.rs
 ---
 
-# NSH native runtime probe: thread-bound dataDir, single-join roots, and fail-closed observation
+# NSH native module boundaries: thread-bound dataDir, single-join roots, and fail-closed observation
 
 ## Context
 
-A cold macOS desktop application launched by LaunchServices (`PPID=1`) inherits only a minimal system `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`) and holds no TypeScript `process.execute`, `network`, or `homeDir` grants. To verify external Node and DSH runtimes without expanding renderer capabilities, a native NSH Rust extension (`apps/desktop/ext/runtime-probe`) runs fixed discovery, composition, and one-shot account probes. Subtle integration failures arise across three boundaries: NSH engine thread-local context, native filesystem root construction, and bounded subprocess observation.
+A cold macOS desktop application launched by LaunchServices (`PPID=1`) inherits only a minimal system `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`). In the Native Shell (NSH) architecture, TypeScript holds no `process` or `network` grants in `apps/desktop/nsh.json`, and the application stays one Mach-O binary bundling no Node, dsh, or `hc`.
+
+This lesson was originally learned in the retired `apps/desktop/ext/runtime-probe` Rust extension, which used to spawn a managed Node runtime and probe pinned dsh composition rows, `$DSH_HOME` patch overrides, and a dsh sign-in bridge. That native `runtime-probe` module and the self-managed Node/dsh runtime are retired as active components by the `agents-hub` external brain cutover: external Harness discovery and brain sessions now run through `agents-hub-nshm` linked inside the single-process NSH shell. What survives from `runtime-probe` is not its dsh composition checking, but the native-boundary discipline below — how an NSH native module captures engine context, resolves app-owned directories, bounds child I/O, and refuses to turn observation failures into false positives. The same rules apply to any remaining or future native module (such as native store helpers) and to the thin TypeScript adapter over `agents-hub`.
 
 ## Guidance
 
 1. **Capture `nsh_core::data_dir()` inside `Registry::setup`, never only on a worker thread.**
    `nsh_core::data_dir()` reads thread-local NSH engine context. Offloaded module tasks (`off_thread`) do not run on the engine thread and observe `None` if they query it lazily. Register a `registry.setup(...)` hook at native-module initialization to snapshot `nsh_core::data_dir()` into module state (`DATA_DIR`), then consult the live context first and fall back to the setup capture. Never accept a data-directory path from TypeScript.
 
-2. **Join the dedicated subdirectory in exactly one place and surface native refusal codes.**
-   Store the raw application data root on `Options::foreman_root` (from `Options::production_with_data_dir()`), and let `foreman_target()` append `"foreman"` once when resolving `<dataDir>/foreman/{dsh-home,workspace,profiles/factory-brain}`. Joining `"foreman"` both when capturing options and when building the target silently looks up `<dataDir>/foreman/foreman`. Return distinct allowlisted refusal codes (`DATA_DIR_UNAVAILABLE`, `FOREMAN_TARGET_MISSING`, `FOREMAN_TARGET_UNSAFE`, `nodeVersionCode`) through sanitized diagnostics rather than collapsing failures into generic unavailability.
+2. **Join a dedicated subdirectory in exactly one place and surface native refusal codes.**
+   Keep the raw application data root as the single stored root value, and let one resolver append the dedicated subdirectory (for example `"foreman"`) exactly once. Pre-joining the subdirectory into options and appending it again in the resolver silently looks up `<dataDir>/foreman/foreman`. Return distinct allowlisted refusal codes (such as `DATA_DIR_UNAVAILABLE` or `TARGET_MISSING` / `TARGET_UNSAFE`) through sanitized diagnostics rather than collapsing distinct failures into generic unavailability. Letting native codes survive across the adapter boundary is what makes an operator or retry path able to tell a missing directory from an unsafe one.
 
-3. **Never swallow version-probe failures or timeouts into `found` with a `null` version.**
-   Running `<node> --version` after PATH discovery can time out, be cancelled, exit non-zero, or emit empty/malformed text. Propagate every child execution error from `node_version()` as a native failure (`TIMEOUT`, `STOPPED_BY_USER`, `RUNTIME_UNAVAILABLE`) and attach an explicit `nodeVersionCode` (`VERSION_EMPTY`, `VERSION_MALFORMED`) when output is unreadable. The TypeScript adapter must reject a missing or unparseable version as `unverified / MALFORMED_RESPONSE`, never `missing` or `verified`.
+3. **Never swallow probe failures or timeouts into `found` with empty proof.**
+   Running an external CLI's `--version` — or probing an `agents-hub` binding — can time out, be cancelled, exit non-zero, or return malformed output. In a native subprocess helper, propagate child execution errors as explicit failures (`TIMEOUT`, `STOPPED_BY_USER`, `RUNTIME_UNAVAILABLE`) and classify unreadable output with a specific code (`VERSION_EMPTY`, `VERSION_MALFORMED`). In an `agents-hub` adapter, distinguish an absent Harness after exhaustive discovery (`missing`) from a found Harness or binding that fails to drive a session (`incompatible`), and keep timeouts or malformed probe responses fail-closed (`unverified` / malformed response), never `verified` and never `missing`.
 
-4. **Bound the entire subprocess attempt with non-blocking `poll` reads and unconditional group teardown.**
-   Avoid blocking stdout reader threads joined after `child.wait()`: a background descendant spawned by a user shell startup file can inherit stdout and hang `join()` indefinitely even after the shell exits. Set `O_NONBLOCK` on stdout, read under one attempt deadline via `poll()`, stop as soon as the randomized nonce frame closes, detach the PID under the active-check mutex before reaping, and send `TERM` → bounded grace → `KILL` + reap to the owned process group on every exit path (normal, timeout, cancel, or replacement). Revalidate canonical executables and interpreter targets by device, inode, size, and mtime on every reuse of `runtimeId`.
+4. **Bound child observation with non-blocking reads, and prefer `agents-hub` session reclamation over ad-hoc process management.**
+   When native code must run a bounded child command, avoid blocking stdout reader threads joined after `child.wait()`: a background descendant spawned by a shell startup file can inherit stdout and hang `join()` indefinitely even after the shell exits. Set `O_NONBLOCK` on stdout, read under one attempt deadline via `poll()`, stop once the expected frame closes, and send `TERM` → bounded grace → `KILL` + reap to the owned process group on every exit path (normal, timeout, cancel, or replacement).
+   For the external brain itself, do not rebuild custom process-group supervision in Factory code: open, drive, cancel, and close `agents-hub` sessions and require `close()` to return `ReclaimProof` with `tree_exit == Gone` on success, failure, cancellation, and timeout alike. A verification session that cannot prove its tree gone fails verification; it is never adopted as a worker process and never leaves Factory holding credentials for it.
 
-5. **Validate the effective composed runtime against one machine-readable lock and prove it cold.**
-   Keep `packages/hub/src/release-lock.json` (`appVersion`, `node`, `nodeRange`, `dsh`) as the sole handwritten version and Node-range lock; compile it into Rust via `include_str!`, import it as static JSON in desktop TypeScript, and generate `packages/hub/src/dsh/profiles/factory-official-plugin/package.json` `engines.dsh` from it. Validate DSH composition via `<node> <dsh> --profile factory-brain --dump-config` (which folds `$DSH_HOME/cordis.patch.yml` overrides) plus the SHA-256 digest of the official plugin `index.js`, and require a fresh one-process, single-`getProfile` (`prefetched: false`) account check. Treat a packaged LaunchServices cold launch with conjunctive positive and negative controls (denied fs/process/network/home, empty env, stale runtime, home override, stop) as the capability gate; an unauthenticated reply proves route connectivity only.
+5. **Rely on built-in pure-Rust `PathEnrichment` for cold-launch discovery; treat login shell as optional.**
+   `agents-hub-nshm` `discover()` resolves through `discover_default()` → `Discovery::run()`, which calls pure-Rust `PathEnrichment::detect(&env.home, &env.env)` by default — independent of the LaunchServices `PATH`. It already covers `/opt/homebrew/{bin,sbin}`, `/usr/local/{bin,sbin}`, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.kimi-code/bin`, `~/.asdf/shims`, `~/.local/share/mise/shims`, `VOLTA_HOME/bin`, the fnm default alias, `NVM_DIR` node bin, pnpm, and `~/.yarn/bin`. Therefore `discover({ loginShell: true })` is not a hard prerequisite for Homebrew or nvm discovery. Even when invoked, upstream `Discovery::run_with_login_shell` runs against a temporary `StagingDir` HOME and does not execute the user's `~/.zshrc`.
+   Non-standard install roots (Nix profiles, `/etc/paths.d` entries) and multi-binding Harnesses whose `acp` binding is not auto-probed are extension cases: optional `extraDirs` / `loginShell` and `probeForBinding` / `inspectProfileBinding` can be layered in on the additive NSHM API line (upstream PR #76 states that line's NSHM changes are additive and non-breaking) once adopted and confirmed. Version literals stay in the owning manifests (`apps/desktop/package.json`, `apps/desktop/nsh.json`), never in prose or a hand-maintained Node/dsh release lock.
 
-6. **Report independent lone-Node version proof on `missing` without synthesizing `runtimeId`.**
-   When `environmentCheck` finds `node` while `dsh` is absent, run the same bounded `run_child` `<node> --version` read under the same stop/generation guards and attach `nodeVersion` (version-shaped string or `null`) plus `nodeVersionCode` (`null | "VERSION_EMPTY" | "VERSION_NON_TEXT" | "VERSION_MALFORMED"`) to the existing `missing` JSON while keeping `runtimeId: null`—no new native method, privilege or profile write. In `host-proof-adapter.ts`, forward `nodeVersion` only when the same reply reports `tools.node === "found"` and the text is version-shaped; in `node-check.ts` and `node-check-controller.ts`, expose normalized `observedVersion` alongside optional `nodeFound`/`dshFound` while keeping `verifiedNode` pair-only, and gate the standalone Node tick exclusively through `nodeTickEvidence(snapshot)` (compatible validated `observedVersion` with either a verified pair or `status === "missing" && nodeFound === true`). Bare `found`, out-of-range, malformed, timed-out (`unverified`) or stopped results never tick Node, and the verified Node + DSH pair remains mandatory for `runtimeId`, DSH checks and account checks.
+6. **Report partial observations honestly without synthesizing a verified brain identity.**
+   When discovery observes a bare CLI or partial toolchain fact (for example a Node binary on `PATH` without a usable Harness binding), report the observed fact with explicit provenance and a nullable handle — never mint a `runtimeId`-style identity or mark a brain `verified` from a single CLI check. And when a brain check fails, propagate native or driver refusal codes instead of re-deriving composition or directory rules in TypeScript mirror logic.
 
 ## Why This Matters
 
-- Reading `nsh_core::data_dir()` off the engine thread fails only in the real packaged runtime while unit tests injecting custom `Options` stay green.
-- Doubling a fixed subdirectory segment produces a valid-looking `FOREMAN_TARGET_MISSING` refusal whose real cause is invisible when native codes are stripped from probe summaries.
-- Swallowing a timed-out or failed version read hides broken runtimes behind `found` / `null` or misclassifies observation failure as `missing`.
-- Checking only `profiles/<name>/cordis.patch.yml` misses `$DSH_HOME/cordis.patch.yml`, which outranks per-profile layers and can load disallowed tools or prefetch account state.
-- Ticking Node from `tools.node === "found"` alone or synthesizing a `runtimeId` when DSH is absent would tick an incompatible or unreadable Node and weaken the paired-runtime gate.
+- Reading `nsh_core::data_dir()` off the engine thread fails only in the real packaged runtime while unit tests injecting custom options stay green. This applies to every native NSH module, not just the retired `runtime-probe`.
+- Doubling a fixed subdirectory segment produces a valid-looking `TARGET_MISSING` refusal whose real cause is invisible when native codes are stripped from probe summaries.
+- Swallowing a timed-out or failed version or binding check hides broken Harnesses behind `found` / `null` or misclassifies observation failure as `missing`.
+- Historically, checking only a per-profile Cordis patch file missed `$DSH_HOME/cordis.patch.yml` and pinned patch-row names drifted silently. The deeper lesson is that internal plugin-graph composition is a brittle security boundary: with `agents-hub`, Factory enforces safety at deterministic sinks (single-writer SQLite, external merge gates, `hc` terminal isolation, and `ReclaimProof`) instead of inspecting a Harness's patch rows.
+- Gating external brain readiness on a custom Node version lock or on `loginShell: true` would break cold LaunchServices startup or exclude bindings (`native_sdk`, `pi-rpc`) without adding safety.
 
 ## When to Apply
 
-- Adding or modifying an NSH native Rust module (`apps/desktop/ext/*`) that accesses `nsh_core::data_dir()` or runs background tasks.
-- Spawning login/interactive shells or external CLI binaries with strict deadlines, output caps, and cancellation guarantees.
-- Adding a consumer of `packages/hub/src/release-lock.json` or validating an isolated DSH profile composition.
-- Defining or auditing a packaged cold-launch capability probe under a fixed `apps/desktop/nsh.json` ceiling.
+- Adding or modifying any NSH native Rust module under `apps/desktop/ext/` that accesses `nsh_core::data_dir()` or runs background tasks.
+- Writing the thin TypeScript adapter over `agents-hub-nshm` for cold-start discovery, `probeFor` binding checks, or session probes.
+- Running a bounded native subprocess helper that must survive timeouts, cancellation, and leaked shell descendants.
+- Auditing a packaged macOS `.app` cold-launch capability check under the fixed `apps/desktop/nsh.json` permission ceiling.
 
 ## Examples
 
@@ -76,7 +78,7 @@ A cold macOS desktop application launched by LaunchServices (`PPID=1`) inherits 
 
 ```rust
 // Lazy call on an offloaded worker thread loses engine context,
-// and pre-joining "foreman" doubles the segment when foreman_target() appends it again.
+// and pre-joining "foreman" doubles the segment when the target resolver appends it again.
 fn production_with_data_dir() -> Self {
     let mut options = Self::production();
     options.foreman_root = nsh_core::data_dir().map(|data| data.join("foreman"));
@@ -91,29 +93,48 @@ let output = match run_child(...) {
 };
 ```
 
+```ts
+// Retired pattern: gating Homebrew/nvm discovery on loginShell or a pinned dsh composition snapshot.
+const env = await hub.discover({ loginShell: true }); // treated as mandatory, fails on shell init stalls
+```
+
 ### After
 
 ```rust
 static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-#[native_module("runtime-probe")]
+// Inside any native NSH module's registration hook (illustrative name):
+#[native_module("app-native-boundary")]
 fn native(registry: &mut Registry) {
     registry.setup(|| {
         if let Ok(mut slot) = DATA_DIR.lock() {
             *slot = nsh_core::data_dir();
         }
     });
-    registry.module::<RuntimeProbe>();
+    registry.module::<AppNativeBoundary>();
 }
 
-// Store the raw data root once; foreman_target() appends "foreman" once.
+// Store the raw data root once; the subdirectory resolver appends "foreman" once.
 fn production_with_data_dir() -> Self {
     let mut options = Self::production();
     let captured = DATA_DIR.lock().ok().and_then(|slot| slot.clone());
-    options.foreman_root = nsh_core::data_dir().or(captured);
+    options.root = nsh_core::data_dir().or(captured);
     options
 }
 
 // Propagate every child observation failure; classify unreadable text with an explicit code.
 let output = run_child(...)?;
+```
+
+```ts
+// Default discover() already runs pure-Rust PathEnrichment::detect; loginShell is optional for Nix/extraDirs.
+const env = await hub.discover(options?.extraDirs ? { extraDirs: options.extraDirs } : undefined);
+// Verify an opened agents-hub session on every exit path, and trust only ReclaimProof for reclamation.
+const session = await hub.openSession(bindingContract);
+try {
+  return await runBoundedProbe(session, signal);
+} finally {
+  const proof = await session.close();
+  if (proof?.tree_exit !== "Gone") throw new Error("BRAIN_RECLAIM_UNPROVEN");
+}
 ```

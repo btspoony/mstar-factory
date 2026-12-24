@@ -1,7 +1,8 @@
 # ADR: A factory sleeps only on explicit request, with zero active cells
 
-Status: proposed — the pending-intent gate is delivered: `requestSleep` requires the caller's pending-intent collection and refuses sleep for active cells or pending intents (`packages/node/src/domain/pipeline.ts:89-107`); the layered wake path and its L1/L2 measurements remain pending Phase 1
+Status: proposed — the pending-intent gate is delivered: `requestSleep` requires the caller's pending-intent collection and refuses sleep for active cells or pending intents (`packages/node/src/domain/pipeline.ts:89-107`); the layered wake path, `agents-hub` brain-session drain on sleep and its L1/L2 measurements remain pending.
 Date: 2026-12-01
+Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (owns the `agents-hub` Foreman brain sessions closed on sleep) and [single-process factory runtime](../../proposed/architecture/2026-12-08-single-process-factory-runtime.md) (sleep as in-process scheduling of the factory runtime while `hc` workers stay external)
 
 ## Problem
 
@@ -9,38 +10,40 @@ Date: 2026-12-01
 
 The wake side has the same shape of problem. The PRD writes wake-up through OSC 7501 as if the terminal produced a state the factory could key on, but `unknown` is not an OSC 7501 status, and a sleeping factory has no running terminals, so there is no OSC producer to listen to.
 
+With the Foreman brain running in `agents-hub` external Harness sessions rather than a dsh child owned by a Node Hub, "brain is asleep" has a precise meaning independent of process exit: no live `agents-hub` Foreman session process tree remains for the sleeping factory, and no external Harness child is left running while its timers and worker supervision are paused or stopped.
+
 ## Proposal
 
 Sleep is **explicit only** and has one precondition.
 
 - **Precondition**: `active_cells` is empty **and** the intent log holds no pending intent. A sleep request that fails the precondition is refused and logged (it may be downgraded to standby); it is never queued to fire later.
-- **Sequence**: drain in-flight turns → checkpoint (SQLite WAL) → exit. After exit no factory process remains and `hc` shows no live terminals labelled with that `factory_id`.
+- **Sequence**: drain in-flight turns → cancel and close any remaining `agents-hub` Foreman brain session (awaiting `ReclaimProof` with `tree_exit == Gone`) → checkpoint (SQLite WAL via `mstar-store`) → transition the factory's runtime instance to sleeping. No `agents-hub` brain session or external Harness child process tree remains for that factory, no `hc` terminal labelled with that `factory_id` is left running as a live cell worker, and the other factory's sessions and tasks are unaffected. (In single-process NSH this exits the factory's active runtime tasks and brain residency rather than killing the shared shell process that hosts other factories.)
 - **Idle standby** is a separate state: the process stays alive, the `hc` subscription is held, timers run slowed, the reasoning brain is not woken. Standby is where the reflex arc lives; sleep is where it does not.
 - **No idle auto-sleep.** The factory never decides on its own to sleep.
-- **Wake** = a human action (hotline message, pet click) or a timer. The Hub does **not** subscribe to OSC 7501 and does not relay events to sleeping factories; the Hub is a process supervisor with no business state machine.
-- The Hub records **desired state** (`running` / `sleeping`) and **observed state** separately; a mismatch is reported, never reconciled by guessing.
+- **Wake** = a human action (hotline message, pet click) or a timer. Factory/Hub does **not** subscribe to OSC 7501 and does not relay terminal events to sleeping factories; waking is driven by explicit user/timer intent through Factory's state machine, not by terminal output heuristics.
+- Factory/Hub records **desired state** (`running` / `sleeping`) and **observed state** separately; a mismatch is reported, never reconciled by guessing.
 
-Wake is layered and measured, not assumed: L0 pet visible (Hub cache) → L1 Notepad readable (one row under WAL) → L2 reflex arc ready (hc socket, `events.subscribe`, intent reconciliation) → L3 reasoning brain, on demand.
+Wake is layered and measured, not assumed: L0 pet visible (Hub cache) → L1 Notepad readable (one row under WAL via `mstar-store`) → L2 reflex arc ready (`hc` socket, `events.subscribe`, intent reconciliation) → L3 reasoning brain opened on demand through `agents-hub` (`openSession` on the factory's selected external Harness).
 
 ## Alternatives considered
 
 - **Sleep at any time; the Hub supervises subscriptions and timeouts on the factory's behalf.** Requires the Hub to interpret cell status, which violates the "Hub has no business state machine" rule. Rejected.
-- **Never sleep, only throttle.** Keeps the reflex arc simple but gives up the "OS reclaims 100%" property the PRD promises. Rejected as the only mode; kept as the standby state.
+- **Never sleep, only throttle.** Keeps the reflex arc simple but gives up the "OS reclaims 100%" residency reclamation property the PRD promises. Rejected as the only mode; kept as the standby state. Closing `agents-hub` sessions on sleep reclaims the external Harness child memory even though the shell stays alive.
 - **Hub subscribes OSC 7501 and forwards wake-ups to sleeping factories.** Under explicit sleep a sleeping factory has no cells and so no OSC events; the subscription would only re-open the door to "sleep with live cells" and touch the Hub rule. Rejected.
 - **Idle auto-sleep after N minutes.** Convenient, but an idle moment mid-conversation or mid-patrol is indistinguishable from a finished one, and a wrong auto-sleep loses the resident state the user expected. Rejected.
 
 ## Acceptance criteria
 
-- A sleep request with non-empty `active_cells` or with a pending intent is refused and logged; a sleep request meeting the precondition results in no factory process and no live `hc` terminals for that factory.
+- A sleep request with non-empty `active_cells` or with a pending intent is refused and logged; a sleep request meeting the precondition results in `ReclaimProof` (`tree_exit == Gone`) for every `agents-hub` brain session of that factory, no live external Harness brain child process for it, and no live `hc` terminals labelled with that `factory_id`, while other factories keep running.
 - No code path transitions a factory to `sleeping` without an explicit request (static check: the sleep transition has exactly one caller, the request handler).
-- In standby the `hc` subscription stays established and timer frequency is observably lower than in `running`.
-- Wake L1 (Notepad readable) completes in under 50 ms on the target machine; L2 (subscription re-established plus one reconciliation pass) is measured and recorded.
-- The Hub exposes desired and observed state as two fields; a factory killed without a sleep request shows `running` desired, `absent` observed.
-- Discipline carrier: the precondition check is a factory discipline over its own intent log; the Hub's non-reading of OSC is a design absence with no code to test, verified by the Hub having no OSC parser.
+- In standby the `hc` subscription stays established and timer frequency is observably lower than in `running`, and no `agents-hub` brain session is opened by timers.
+- Wake L1 (Notepad readable) completes in under 50 ms on the target machine; L2 (`hc` subscription re-established plus one reconciliation pass) and L3 (`agents-hub` session open) are measured and recorded.
+- Factory/Hub exposes desired and observed state as two fields; a factory killed without a sleep request shows `running` desired, `absent` observed (and any orphaned brain session discovered after restart is closed with `ReclaimProof` and alarmed, never adopted as a live sleeping state).
+- Discipline carrier: the precondition check is a Factory discipline over its own intent log; non-reading of OSC 7501 is a design absence with no code to test, verified by the application having no OSC parser.
 
 ## Risks
 
-- Standby still costs one process per factory; memory is not reclaimed until the user explicitly sleeps. Accepted in exchange for never losing live state.
-- A user who expects auto-sleep finds idle factories resident; the pet shows standby so the state is visible.
-- Wake-path readiness beyond L1 is unmeasured; the L2 reconciliation cost on a factory with many historical terminals is a Phase 1 measurement.
-- The foreman's resident `sdk` process is reclaimed on sleep through `closeSession()`, which is what makes the SDK channel's zero-residency claim true: drain must include the channel process. An interrupted `headless` session (`proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`) must await process exit before `--session-id` resume.
+- Standby still keeps the factory's runtime tasks and timers resident in memory; residency is fully reclaimed (including external Harness processes) only when the user explicitly sleeps. Accepted in exchange for never losing live state.
+- A user who expects auto-sleep finds idle factories in standby; the pet shows standby so the state is visible.
+- Wake-path readiness beyond L1 is unmeasured; the L2 reconciliation cost on a factory with many historical terminals and L3 `agents-hub` cold session-open latency are measurements of the implementing phase.
+- **Sleep leaks external Harness children if only the session handle is dropped.** Reclaiming a Foreman session on sleep must await `close` and verify `ReclaimProof` (`tree_exit == Gone`), and an in-flight turn must be cancelled through `agents-hub` `cancel` before close so no orphaned model child survives sleep. An interrupted session's later continuity is handled by the episode rotation/replay rules of [the timeline ADR](2026-12-03-foreman-continuous-timeline-and-cache-episodes.md) rather than by relying on dsh `--session-id` flags, and sleep drain includes the full `agents-hub` session close budget.

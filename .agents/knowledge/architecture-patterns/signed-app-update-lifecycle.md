@@ -1,19 +1,20 @@
 ---
-module: apps/desktop updater, packages/hub release lock, GitHub release workflow
+module: apps/desktop updater and GitHub release workflow
 date: 2026-12-10
+last_updated: 2026-12-24
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
 applies_when:
-  - a signed whole-application updater coordinates a separately installed runtime owner
-  - release publication and runtime reconciliation cross multiple artifacts
+  - a signed whole-application updater replaces a single-Mach-O application bundle
+  - release publication and local state ownership cross process and filesystem boundaries
   - rollback recovery must distinguish the installed target from a previous or foreign bundle
 plan_id: 36-signed-app-updater
 tags:
   - updater
   - release
   - rollback
-  - version-lock
+  - single-mach-o
   - signing
   - ownership
   - draft-release
@@ -21,7 +22,8 @@ tags:
 related_components:
   - apps/desktop/ext/updater-native
   - apps/desktop/src/updater.ts
-  - packages/hub/src/release-lock.ts
+  - apps/desktop/nsh.json
+  - apps/desktop/package.json
   - .github/workflows/release.yml
 ---
 
@@ -30,20 +32,44 @@ related_components:
 ## Context
 
 A whole-application updater is not only a download and replace operation. In this repository the
-application carries the release lock and rollback helper, while the Hub owns the Node/dsh installer
-and the release workflow publishes signed assets. Those boundaries can agree in source and still
-drift in an installed fleet when state paths, bundle identity or publication order are left
-implicit.
+macOS `.app` is one Mach-O binary and bundles no Node, dsh, or `hc`: external Harnesses are installed
+and versioned by the user outside the app bundle and discovered at runtime through `agents-hub`
+(`PathEnrichment` discovery, independent of the LaunchServices `PATH`). The updater owns the app
+bundle and its rollback helper while the release workflow publishes signed assets. Those boundaries
+can agree in source and still drift in an installed fleet when state paths, bundle identity or
+publication order are left implicit. Earlier revisions of this note coordinated a separately
+installed Node Hub and its dsh/Node runtime lock. Retiring that Hub and its Node/DSH lock authority is
+the post-cutover target under the pending `agents-hub` cutover: until that cutover migrates them, the
+shipped `updater-native` (`apps/desktop/ext/updater-native/src/coordinator.rs`) embeds
+`packages/hub/src/release-lock.json`, resolves the managed Hub state directory and enforces
+Hub-state checks (`hub.port`/`hub.pid`), while `.github/workflows/release.yml` checks that lock's
+`appVersion` against the release tag. `apps/desktop/src/updater.ts` only surfaces the release lock
+and forwards native `prepareUpdate` refusals; it holds no filesystem grant and resolves no Hub
+state. The identity, single-flight, draft-publication, and recovery-ownership lessons below stand on
+their own.
 
 ## Guidance
 
-1. **Gate one release identity before packaging.** The tag, application manifest and embedded
-   release lock must name the same application version. A package-only check cannot protect a tag
-   workflow that publishes independently.
-2. **Fail closed on the Hub association.** A missing control directory is not proof that no Hub is
-   running. Resolve the same selected state directory as the Hub and refuse preparation when that
-   association cannot be inspected. An existing readable directory without control files is the
-   explicit no-Hub case.
+1. **Gate one release identity before packaging.** Today (until the post-cutover updater migration
+   lands) `.github/workflows/release.yml` requires the release tag, `apps/desktop/nsh.json` `version`
+   and `packages/hub/src/release-lock.json` `appVersion` to agree, while `updater-native` embeds that
+   same `release-lock.json` (`appVersion`, `node`, `dsh`) and `apps/desktop/src/updater.ts` surfaces
+   it as the build's release lock. Post-cutover target: once the Node/DSH lock retires with the Hub
+   cutover, the application manifests (`apps/desktop/package.json` and `apps/desktop/nsh.json`) are
+   the release version source with no second hand-maintained runtime lock. Either way, a package-only
+   check cannot protect a tag workflow that publishes independently.
+2. **Fail closed on the active state owner.** A missing control directory is not proof that no
+   process is writing state. Today — until the cutover migrates the updater — `updater-native`
+   (`apps/desktop/ext/updater-native/src/coordinator.rs`) resolves the managed Hub state directory and
+   enforces Hub-state checks via `hub.port`/`hub.pid`, while `apps/desktop/src/updater.ts` holds no
+   filesystem grant and only forwards the native `prepareUpdate` refusal: treat only a readable
+   directory without control files as the explicit no-Hub case, and refuse preparation with an
+   explicit unverified-state refusal when that association cannot be verified. Post-cutover target
+   (once the single-process NSH runtime has no separate Hub daemon to associate with via
+   `hub.port`/`hub.pid`): resolve the exact selected application state directory and verify the
+   running bundle identity and in-process Factory write/activity state before preparing an update.
+   In both regimes, when inspection of the active state owner fails, refuse preparation with an
+   explicit unverified-state refusal rather than assuming the update is safe to stage.
 3. **Classify bundle identity before recovery.** A pending marker owns one app path and records the
    previous and target version/build. Only the target may settle. Only the exact recorded previous
    bundle may withdraw an interrupted install. A third bundle at the same path and a foreign path
@@ -62,21 +88,24 @@ implicit.
    archive hash and patch metadata. It does not prove the NSH client verifier, HTTPS transport or a
    real signed install. Keep those as explicit operator gaps rather than folding them into a
    passing claim.
-8. **Keep runtime delivery boundaries visible.** Replacing the `.app` does not update an independently
-   installed Hub's source or lock. If in-app Hub delivery is owned by another issue, record that
-   residual instead of implying the whole-app archive closed it.
+8. **Keep runtime delivery boundaries visible and keep the bundle lean.** Replacing the `.app`
+   updates only the single Mach-O application binary and its embedded NSH native modules (such as
+   `mstar-store` and `agents-hub-nshm`). It never installs, updates, or bundles Node, dsh, `hc`, or a
+   user's external Harness CLI. Do not close an updater ticket by implying external Harness versions
+   or user credential state were migrated by the archive: external Harness availability and binding
+   compatibility remain a separate `agents-hub` discovery/probe concern surfaced in onboarding.
 
 ## Why This Matters
 
-The expensive failures are cross-boundary: an update skips deferral because it reads the wrong Hub
-directory; a restored app keeps showing a stale pending rollback; a foreign copy cancels the owning
-app's helper; an older release moves `latest` backward; or a valid signature from the wrong key
-publishes an update clients reject. Each is invisible to a single-module test and cheap to prevent
-with an explicit ownership or identity gate.
+The expensive failures are cross-boundary: an update stages over live state because it inspected the
+wrong state directory; a restored app keeps showing a stale pending rollback; a foreign copy cancels
+the owning app's helper; an older release moves `latest` backward; or a valid signature from the
+wrong key publishes an update clients reject. Each is invisible to a single-module test and cheap to
+prevent with an explicit ownership or identity gate.
 
 ## When to Apply
 
-- Adding or reviewing a signed updater, release workflow or runtime lock.
+- Adding or reviewing a signed updater or release workflow.
 - A pending update can outlive the process that created it.
 - Multiple bundles, state directories or release tags can exist at once.
 - A test report is used to support a release or rollback acceptance claim.
@@ -86,7 +115,7 @@ with an explicit ownership or identity gate.
 ### Before
 
 ```text
-missing hub.port + missing hub.pid -> no Hub -> prepare
+missing hub.port + missing hub.pid (legacy multi-process heuristic) -> assume idle -> prepare
 completeUpdate(target mismatch) -> retry settlement forever
 cancelUpdate(any non-target bundle) -> stop helper and delete backup
 create public release -> upload assets -> move latest
@@ -96,10 +125,11 @@ verify manifest with keys/update.pub -> publish
 ### After
 
 ```text
-selected Hub directory missing/unreadable -> HUB_STATE_UNVERIFIED
+selected state dir uninspectable or active writer unverified -> STATE_UNVERIFIED (refuse prepare)
 running bundle == target -> complete
 running bundle == recorded previous -> withdraw interrupted install
 running bundle == third/foreign -> operator refusal, no cancellation
 create draft -> upload/verify assets -> re-check published set -> publish
 verify manifest with nsh.json updater.publicKey -> publish
+# external Harnesses stay outside the .app: no bundled Node, dsh, or hc; discover via agents-hub
 ```
