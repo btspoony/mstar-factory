@@ -95,8 +95,10 @@ every call runs the process and disk work off the NSH engine thread (`tokio::tas
 
 `prepareUpdate` answers `deferred` (`HUB_ACTIVE_WORK`) when `activeWork` is above zero — the
 in-process NSH Hub's count of active tasks in flight — and touches nothing when it does. The
-controller drains that in-process Hub first (`hub.drain()`) and passes `hub.activeWork()`; there
-is no loopback probe, port or pid control file, or signal. It then copies the current `.app` with
+controller reads `hub.activeWork()` and calls `prepareUpdate` before touching the Hub, so a
+deferred answer leaves it running; only a `prepared` answer drains the in-process Hub
+(`hub.drain()`) before `beginInstall`, and a failed begin or install resumes it (`hub.resume()`).
+There is no loopback probe, port or pid control file, or signal. It then copies the current `.app` with
 `ditto` into `updates/backups/`, writes `updates/pending.json`
 with the target and the version it replaces, and starts `updates/rollback.sh` with `/bin/sh` in a
 process group of its own. One attempt runs at a time: a second `prepareUpdate` while a helper is
@@ -176,7 +178,9 @@ Guided onboarding discovers and probes the user's externally installed coding ag
 solely through the `agents-hub-nshm` module (`apps/desktop/nsh.json` keeps empty TypeScript
 `execute`, `env` and `network` grants and no `homeDir`). The single-process NSH Hub runs in the
 desktop app over `hub-state/hub-state.sqlite`, with no standalone Hub process or loopback control
-files.
+files. `src/single-process-hub.ts` mounts the runtime and exposes the held instance through
+`currentSingleProcessHub()`; the updater's active-work/drain gate (`hubActivity()`) is its current
+consumer. No UI route drives the episode service's `wake`/`turn` entries yet.
 
 ## The update flow
 
@@ -188,14 +192,16 @@ shows the current app version from the release lock and the update state (`idle`
 `available`, `downloading`, `ready`, `deferred`, `installing`, `verifying`, `error`) with download
 progress and every refusal's named code.
 
-Restarting is guarded by the native coordinator: the controller drains the in-process NSH Hub
-(`hub.drain()`), calls `prepareUpdate(AppUpdate.version, null, hub.activeWork())` — the version is
-the update identity, NSH's `AppUpdate` names no build — and `beginInstall()` immediately before
-`installAndRestart`. A `deferred` answer keeps the downloaded update and tells the user active Hub
-work must finish; a `deferred`, expired or
-refused preparation never installs. A tray or panel check while a step runs does nothing, so an
-in-flight operation keeps owning the state and its native attempt. An `installAndRestart` failure
-preserves the install error and calls `cancelUpdate()`; a refused or rejected withdrawal stays
+Restarting is guarded by the native coordinator: the controller calls
+`prepareUpdate(AppUpdate.version, null, hub.activeWork())` — the version is the update identity,
+NSH's `AppUpdate` names no build — before touching the in-process NSH Hub. A `deferred` answer keeps
+the downloaded update, tells the user active Hub work must finish, and leaves the Hub running; a
+`deferred`, expired or refused preparation never installs. Only a `prepared` answer drains the Hub
+(`hub.drain()`) and calls `beginInstall()` immediately before `installAndRestart`. A tray or panel
+check while a step runs does nothing, so an
+in-flight operation keeps owning the state and its native attempt. A failed begin or install resumes
+the drained Hub (`hub.resume()`) and calls `cancelUpdate()`, preserving the install error; a refused
+or rejected withdrawal stays
 visible with a 重试撤回 action that returns to the retained update. Every native answer is parsed
 and validated at the controller boundary; malformed JSON or a wrong shape is a named error, never
 an unhandled throw.

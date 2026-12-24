@@ -111,7 +111,7 @@ export interface NshUpdaterApi {
 interface UpdaterOptions {
   updater?: NshUpdaterApi;
   native?: NativeUpdaterModule | null;
-  hub?: { activeWork(): number; drain(): Promise<void> };
+  hub?: { activeWork(): number; drain(): Promise<void>; resume?(): Promise<void> };
 }
 
 /** The console's one update state: the version lock, the found update's
@@ -141,12 +141,12 @@ export interface UpdaterControl {
    * attempt. */
   check(): Promise<void>;
   download(): Promise<void>;
-  /** Drains the in-process Hub (`hub.drain()`), then prepares the found update
-   * natively with `prepareUpdate(update.version, null, hub.activeWork())` and
-   * `beginInstall()` immediately before `installAndRestart`; a deferred or
-   * refused preparation never installs, and a failed install withdraws the
-   * attempt with `cancelUpdate()` — a failed withdrawal is surfaced with a
-   * `recovery: "cancel"` retry. */
+  /** Prepares the found update natively with `prepareUpdate(update.version, null,
+   * hub.activeWork())` before touching the in-process Hub, so a deferred or refused
+   * preparation leaves it running. Only a `prepared` answer drains the Hub
+   * (`hub.drain()`), then `beginInstall()` runs immediately before `installAndRestart`;
+   * a failed begin or install resumes the Hub and withdraws the attempt with
+   * `cancelUpdate()` — a failed withdrawal is surfaced with a `recovery: "cancel"` retry. */
   restart(): Promise<void>;
   /** After the app mounts, and retryable from the UI: settles a started
    * update with the native `completeUpdate()` and refreshes the preserved
@@ -379,12 +379,25 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     }
   }
 
+  /** Resumes a Hub drained for a prepared install that did not begin or failed; a
+   * resume failure is logged, never allowed to mask the install error. */
+  async function resumeHub(): Promise<void> {
+    if (hub?.resume === undefined) return;
+    try {
+      await hub.resume();
+    } catch (error) {
+      const refusal = namedError(error);
+      console.error(`updater: the Hub could not resume after a failed install: ${refusal.code}: ${refusal.reason}`);
+    }
+  }
+
   /** Preserves the install failure and, when the withdrawal fails too,
    * keeps the operation busy until the withdrawal settles, then shows both
    * refusals: the install error as the main code/reason, the withdrawal
    * refusal as the recovery detail a 重试撤回 retry acts on. */
   async function failInstall(mine: number, error: unknown) {
     const refusal = namedError(error);
+    await resumeHub();
     const withdrawal = await cancelNative();
     if (mine !== generation) return;
     if (withdrawal) {
@@ -451,8 +464,6 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     set({ status: "installing", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
     let prepare: PrepareAnswer;
     try {
-      if (hub) await hub.drain();
-      if (mine !== generation) return;
       const activeWork = hub ? hub.activeWork() : 0;
       prepare = await fetchNative("prepareUpdate", "prepareUpdate", validatePrepare, version, null, activeWork);
     } catch (error) {
@@ -470,15 +481,23 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       }
       return;
     }
+    try {
+      if (hub) await hub.drain();
+    } catch (error) {
+      await failInstall(mine, error);
+      return;
+    }
+    if (mine !== generation) {
+      await resumeHub();
+      return;
+    }
     let begin: BeginAnswer;
     try {
       begin = await fetchNative("beginInstall", "beginInstall", validateBegin);
     } catch (error) {
-      if (mine !== generation) return;
       await failInstall(mine, error);
       return;
     }
-    if (mine !== generation) return;
     if (begin.status !== "begun") {
       await failInstall(mine, {
         code: begin.code ?? "UPDATE_EXPIRED",
@@ -486,12 +505,12 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       });
       return;
     }
+    if (mine !== generation) return;
     try {
       await updater.installAndRestart();
       if (mine !== generation) return;
       set({ status: "verifying" });
     } catch (error) {
-      if (mine !== generation) return;
       await failInstall(mine, error);
     }
   }

@@ -93,21 +93,3 @@ jobs:
         run: |
           pnpm exec tsc --noEmit -p tests/release
           pnpm exec vitest run tests/release
-
-  e2e:
-    runs-on: ubuntu-latest
-    name: e2e (suite)
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          lfs: true
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.21.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24.22.3
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm e2e

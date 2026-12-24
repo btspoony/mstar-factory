@@ -12,6 +12,7 @@ import type {
 import { appendArchiveEntry, escalateToHuman, readFactories } from "./nsh-node-domain";
 import {
   createSingleProcessHub,
+  currentSingleProcessHub,
   holdSingleProcessHub,
   hubActivity,
   type MindcoreReasoner,
@@ -122,7 +123,9 @@ test("a null database leaves the hub inert and keeps the injected reasoner", asy
     },
   };
   const hub = createSingleProcessHub({ openDb: async () => null, reasoner });
+  await hub.resume();
   await hub.drain();
+  await hub.resume();
   await hub.dispose();
   await hub.dispose();
 
@@ -183,10 +186,26 @@ test("activeWork counts an in-flight wake and drain stops new work", async () =>
   expect(await wake).toEqual({ status: "sealed" });
   expect(hub.activeWork()).toBe(0);
 
+  const beforeDrain = hub.episodes;
+  await hub.resume();
+  expect(hub.episodes).toBe(beforeDrain);
+
   await hub.drain();
   expect(
     await hub.episodes!.wake({ factoryId: FACTORY, cellId: cellId("cell-2"), event: "cell.ready" }),
   ).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+  expect(await hub.episodes!.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toEqual({
+    status: "refused",
+    reason: "hub-stopping",
+  });
+
+  await hub.resume();
+  expect(hub.episodes).not.toBe(beforeDrain);
+  const wakeAfterResume = hub.episodes!.wake({ factoryId: FACTORY, cellId: cellId("cell-3"), event: "cell.ready" });
+  for (let step = 0; step < 200 && brain.turnStarted() === 1; step += 1) await Promise.resolve();
+  expect(brain.turnStarted()).toBe(2);
+  brain.finishTurn();
+  expect(await wakeAfterResume).toEqual({ status: "sealed" });
   await hub.dispose();
 });
 
@@ -241,8 +260,28 @@ test("dispose is idempotent and closes the brain and store exactly once", async 
 
   await Promise.all([hub.dispose(), hub.dispose()]);
   await hub.dispose();
+  const disposedEpisodes = hub.episodes;
+  await hub.resume();
+  expect(hub.episodes).toBe(disposedEpisodes);
   expect(brainCloses).toBe(1);
   expect(closes()).toBe(1);
+});
+
+test("currentSingleProcessHub exposes the held runtime until teardown", async () => {
+  expect(currentSingleProcessHub()).toBeNull();
+  const { db } = memoryDb();
+  const release = holdSingleProcessHub({ openDb: async () => db, brain: fakeBrain().port, target: TARGET });
+  await settle();
+  const runtime = currentSingleProcessHub();
+  expect(runtime).not.toBeNull();
+  expect(runtime?.episodes).not.toBeNull();
+  expect(typeof hubActivity().resume).toBe("function");
+  await hubActivity().resume();
+  expect(currentSingleProcessHub()).toBe(runtime);
+  release();
+  await settle();
+  expect(currentSingleProcessHub()).toBeNull();
+  await hubActivity().resume();
 });
 
 test("the holder disposes a mounted runtime on teardown and closes a late handle at once", async () => {
@@ -295,4 +334,5 @@ test("a rejected open is reported with its original error and hubActivity stays 
   }
   expect(hubActivity().activeWork()).toBe(0);
   await hubActivity().drain();
+  await hubActivity().resume();
 });

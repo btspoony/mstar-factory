@@ -149,13 +149,19 @@ test("restart hands the exact target version to prepareUpdate and begins the ins
   expect(updater.calls).toEqual(["checkForUpdate", "downloadUpdate", "installAndRestart"]);
 });
 
-test("a deferred preparation keeps the update; retrying the same controller after the Hub drains does not re-download", async () => {
+test("a deferred preparation keeps the update and the Hub running; retrying after work drains does not re-download", async () => {
   let active = 1;
   const order: string[] = [];
+  let resumed = 0;
   const hub = {
     activeWork: () => active,
     drain: () => {
       order.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      resumed += 1;
+      order.push("resume");
       return Promise.resolve();
     },
   };
@@ -184,10 +190,12 @@ test("a deferred preparation keeps the update; retrying the same controller afte
   expect(control.state().updateVersion).toBe("0.2.0");
   expect(control.state().code).toBe("HUB_ACTIVE_WORK");
   expect(calls.find((call) => call.method === "prepareUpdate")?.args).toEqual(["0.2.0", null, 1]);
-  // Deferred never began or ran an install.
+  // Deferred never drained the Hub, began an install or ran one.
   const methods = calls.map((call) => call.method);
   expect(methods).not.toContain("beginInstall");
   expect(updater.calls).not.toContain("installAndRestart");
+  expect(order).toEqual(["prepareUpdate"]);
+  expect(resumed).toBe(0);
 
   // The Hub drains: the same controller retries the same downloaded update.
   active = 0;
@@ -202,11 +210,12 @@ test("a deferred preparation keeps the update; retrying the same controller afte
     ["0.2.0", null, 1],
     ["0.2.0", null, 0],
   ]);
-  // Every prepareUpdate is preceded by the Hub drain.
-  expect(order).toEqual(["drain", "prepareUpdate", "drain", "prepareUpdate", "beginInstall"]);
+  // The deferred prepare left the Hub untouched; the prepared one drains before beginInstall.
+  expect(order).toEqual(["prepareUpdate", "prepareUpdate", "drain", "beginInstall"]);
+  expect(resumed).toBe(0);
 });
 
-test("restart drains before prepareUpdate with zero active work and never touches hubStatus", async () => {
+test("restart prepares before draining with zero active work and never touches hubStatus", async () => {
   const order: string[] = [];
   const hub = {
     activeWork: () => {
@@ -215,6 +224,10 @@ test("restart drains before prepareUpdate with zero active work and never touche
     },
     drain: () => {
       order.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      order.push("resume");
       return Promise.resolve();
     },
   };
@@ -241,7 +254,71 @@ test("restart drains before prepareUpdate with zero active work and never touche
   await control.restart();
   expect(control.state().status).toBe("verifying");
   expect(seen).toEqual([["0.2.0", null, 0]]);
-  expect(order).toEqual(["drain", "activeWork", "prepareUpdate", "beginInstall"]);
+  expect(order).toEqual(["activeWork", "prepareUpdate", "drain", "beginInstall"]);
+});
+
+test("a failed beginInstall or install resumes the drained Hub", async () => {
+  const refusedOrder: string[] = [];
+  const refusedHub = {
+    activeWork: () => 0,
+    drain: () => {
+      refusedOrder.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      refusedOrder.push("resume");
+      return Promise.resolve();
+    },
+  };
+  const refused = fakeNative(
+    {
+      beginInstall: () =>
+        Promise.resolve(json({ status: "unavailable", code: "UPDATE_EXPIRED", reason: "helper gave up" })),
+    },
+    refusedOrder,
+  );
+  const control = createUpdater({
+    updater: fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) }),
+    native: refused.native,
+    hub: refusedHub,
+  });
+  await reachReady(control);
+  await control.restart();
+  expect(control.state().status).toBe("error");
+  expect(control.state().code).toBe("UPDATE_EXPIRED");
+  expect(refusedOrder).toEqual(["prepareUpdate", "drain", "beginInstall", "resume", "cancelUpdate"]);
+
+  const installOrder: string[] = [];
+  const installHub = {
+    activeWork: () => 0,
+    drain: () => {
+      installOrder.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      installOrder.push("resume");
+      return Promise.reject({ code: "HUB_RESUME_FAILED", message: "the brain could not reopen" });
+    },
+  };
+  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
+  const install = fakeNative({}, installOrder);
+  const control2 = createUpdater({ updater, native: install.native, hub: installHub });
+  await reachReady(control2);
+  const original = console.error;
+  const logged: unknown[][] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args);
+  };
+  try {
+    await control2.restart();
+  } finally {
+    console.error = original;
+  }
+  expect(control2.state().status).toBe("error");
+  expect(control2.state().code).toBe("ERR_REPLACE_FAILED");
+  expect(installOrder).toEqual(["prepareUpdate", "drain", "beginInstall", "resume", "cancelUpdate"]);
+  expect(logged.length).toBe(1);
 });
 
 test("check during the native withdrawal is a no-op and cannot discard its result", async () => {

@@ -51,6 +51,7 @@ export interface SingleProcessHub {
   readonly reasoner: MindcoreReasoner | null;
   activeWork(): number;
   drain(): Promise<void>;
+  resume(): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -73,8 +74,10 @@ function build(options: SingleProcessHubOptions): BuiltHub {
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
   let db: LeaseDb | null = null;
+  let port: ExternalBrainPort | null = null;
   let closeBrain: (() => Promise<void>) | null = null;
   let disposed = false;
+  let drained = false;
   let disposePromise: Promise<void> | null = null;
 
   const report = (label: string, cause: unknown): void => {
@@ -103,6 +106,8 @@ function build(options: SingleProcessHubOptions): BuiltHub {
       await current.stop();
     } catch (cause) {
       report("episode stop failed", cause);
+    } finally {
+      drained = true;
     }
   };
 
@@ -119,15 +124,15 @@ function build(options: SingleProcessHubOptions): BuiltHub {
       opened.close();
       return;
     }
-    let port: ExternalBrainPort;
+    let brainPort: ExternalBrainPort;
     let closer: (() => Promise<void>) | null = null;
     if (options.brain != null) {
-      port = options.brain;
+      brainPort = options.brain;
       closer = options.closeBrain ?? null;
     } else {
       try {
         const native = await AgentsHub.open();
-        port = createAgentsHubBrainPort(native);
+        brainPort = createAgentsHubBrainPort(native);
         closer = () => native.close();
       } catch (cause) {
         console.error("SINGLE_PROCESS_HUB_BRAIN_FAILED: the brain could not be opened", cause);
@@ -148,11 +153,12 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     }
     try {
       db = opened;
+      port = brainPort;
       store = createStore(opened);
       closeBrain = closer;
       episodes = createForemanEpisodeService({
         db: opened,
-        port,
+        port: brainPort,
         target,
         now,
         emit,
@@ -161,6 +167,7 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     } catch (cause) {
       console.error("SINGLE_PROCESS_HUB_MOUNT_FAILED: the Hub runtime could not be mounted", cause);
       db = null;
+      port = null;
       store = createStore();
       closeBrain = null;
       if (closer !== null) {
@@ -179,6 +186,27 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     await stopEpisodes();
   };
 
+  const resume = async (): Promise<void> => {
+    await ready;
+    if (disposed || !drained) return;
+    const handle = db;
+    const brainPort = port;
+    if (episodes === null || handle === null || brainPort === null) return;
+    try {
+      episodes = createForemanEpisodeService({
+        db: handle,
+        port: brainPort,
+        target,
+        now,
+        emit,
+        onAlarm,
+      });
+      drained = false;
+    } catch (cause) {
+      report("episode resume failed", cause);
+    }
+  };
+
   const dispose = (): Promise<void> => {
     if (disposePromise !== null) return disposePromise;
     disposed = true;
@@ -194,6 +222,7 @@ function build(options: SingleProcessHubOptions): BuiltHub {
           report("brain close failed", cause);
         }
       }
+      port = null;
       const handle = db;
       db = null;
       if (handle !== null) {
@@ -222,6 +251,7 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     },
     activeWork: () => episodes?.inFlight() ?? 0,
     drain,
+    resume,
     dispose,
   };
 
@@ -250,12 +280,21 @@ export function holdSingleProcessHub(options: SingleProcessHubOptions = {}): () 
   };
 }
 
-export function hubActivity(): { activeWork(): number; drain(): Promise<void> } {
+/** The runtime a mount currently holds, or null when none is mounted. */
+export function currentSingleProcessHub(): SingleProcessHub | null {
+  return heldRuntime;
+}
+
+export function hubActivity(): { activeWork(): number; drain(): Promise<void>; resume(): Promise<void> } {
   return {
     activeWork: () => heldRuntime?.activeWork() ?? 0,
     drain: async () => {
       const runtime = heldRuntime;
       if (runtime !== null) await runtime.drain();
+    },
+    resume: async () => {
+      const runtime = heldRuntime;
+      if (runtime !== null) await runtime.resume();
     },
   };
 }

@@ -8,6 +8,7 @@ import {
   appendEpisodeTransition,
   appendModelCall,
   claimWake,
+  recordEpisodeProcess,
   replayProjection,
   type CellId,
   type FactoryId,
@@ -390,6 +391,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       return refuse(item, hostAuth ? "HOST_AUTH_UNAVAILABLE" : "unavailable");
     }
     const session = opened.value;
+    if (typeof session.pgid === "number") {
+      recordEpisodeProcess(db, { factoryId, episodeId: wakeId, pgid: session.pgid });
+    }
     activeSession = session;
     const deadline = setTimeout(() => {
       controller.abort();
