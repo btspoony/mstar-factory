@@ -275,9 +275,18 @@ test("currentSingleProcessHub exposes the held runtime until teardown", async ()
   const runtime = currentSingleProcessHub();
   expect(runtime).not.toBeNull();
   expect(runtime?.episodes).not.toBeNull();
-  expect(typeof hubActivity().resume).toBe("function");
+  const before = runtime!.episodes;
+  await hubActivity().drain();
+  expect(runtime!.episodes).toBe(before);
   await hubActivity().resume();
   expect(currentSingleProcessHub()).toBe(runtime);
+  expect(currentSingleProcessHub()?.episodes).not.toBe(before);
+  const wake = await currentSingleProcessHub()!.episodes!.wake({
+    factoryId: FACTORY,
+    cellId: cellId("cell-1"),
+    event: "cell.ready",
+  });
+  expect(wake).toEqual({ status: "sealed" });
   release();
   await settle();
   expect(currentSingleProcessHub()).toBeNull();
