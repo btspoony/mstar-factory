@@ -16,7 +16,7 @@ const SHAPES: readonly { readonly name: string; readonly sentinel: string }[] = 
 const PRESERVED: readonly string[] = [
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "0.3.0-rc.1",
-  "factory-console-signin",
+  "factory-console-profile",
   "/a/b/c",
   "EXIT_NONZERO",
   "row authorization is disabled",

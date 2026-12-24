@@ -69,7 +69,7 @@ export interface HubDeps {
   readonly alarms?: AlarmAccess;
   /**
    * The Hub startup `MSTAR_OPERATOR_ID`, already validated. Absent when missing or invalid, which
-   * refuses acknowledgement; it is never read from a request or forwarded to dsh/MCP/model.
+   * refuses acknowledgement; it is never read from a request or forwarded to dsh, MCP, or the model.
    */
   readonly operatorId?: string;
 }
