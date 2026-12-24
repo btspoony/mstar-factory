@@ -5,7 +5,7 @@
 import type { ArchiveEntry } from "@mstar-factory/node";
 
 // `.ts` specifiers keep `node cli.ts` runnable: type stripping does not map `./x.js` to `./x.ts`.
-import { redact } from "./dsh/redact.ts";
+import { redact } from "./foreman-redact.ts";
 import {
   EVENT_TEXT,
   OUTCOME_CARRIER_UNAVAILABLE,

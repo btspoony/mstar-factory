@@ -1,12 +1,21 @@
 import type { AlarmProjection, ArchiveEntry, ArchiveKind } from "@mstar-factory/node";
-import { redact } from "./dsh/redact.ts";
+import { redact } from "./foreman-redact.ts";
 import {
   EVENT_TEXT,
   OUTCOME_CARRIER_UNAVAILABLE,
   OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
 } from "./foreman-episode.ts";
-import type { CarrierUnavailableOutcome } from "./factory-carrier.ts";
 import { isInstant, OUTCOMES } from "./foreman-projection.ts";
+
+/** The closed post-claim, pre-provider result a legacy Archive outcome row can carry. */
+export interface CarrierUnavailableOutcome {
+  readonly outcome: "aborted";
+  readonly reason: "carrier-unavailable";
+  readonly actionTaken: false;
+  readonly providerRequested: false;
+  readonly alarm: AlarmProjection | null;
+  readonly message: string;
+}
 
 /** The presentation contract's record; a carrier failure row additionally carries the closed result. */
 export interface TimelineRecord {

@@ -1,10 +1,12 @@
 /**
- * The headless episode service: one wake claim, one working-set admission, one supervised dsh
- * child and one ordered Archive record set per episode (`#headless-episode-runtime-contract`).
+ * The headless episode service: one wake claim, one working-set admission, one bounded
+ * `ExternalBrainPort` session and one ordered Archive record set per episode
+ * (`#headless-episode-runtime-contract`).
  */
 import {
   appendArchiveEntry,
   appendEpisodeTransition,
+  appendModelCall,
   claimWake,
   replayProjection,
   type CellId,
@@ -14,28 +16,25 @@ import {
   type Result,
   type WakeClaim,
 } from "@mstar-factory/node";
-import { materializeOverlay, overlayArgs, type LaunchComposition } from "./dsh/launch-overlay.ts";
-import type { DshRunner, RunOutcome, RunnerCode } from "./dsh/runner.ts";
+import type {
+  ExternalBrainPort,
+  ExternalBrainReclaimProof,
+  ExternalBrainResult,
+  ExternalBrainSession,
+  ExternalBrainTarget,
+  ExternalBrainUsage,
+} from "./external-brain-port.ts";
 import { redact } from "./foreman-redact.ts";
 import { FOREMAN_STANDING, measureWorkingSet, neutralizeMarkers } from "./foreman-working-set.ts";
 import {
-  carrierUnavailable,
-  CARRIER_UNAVAILABLE_OUTCOME,
-  CARRIER_UNAVAILABLE_OUTCOME_NO_ALARM,
-  noAlarmOutcome,
-  type CarrierAttempt,
-  type CarrierUnavailableOutcome,
-  type FactoryCarrier,
-} from "./factory-carrier.ts";
-import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
-import {
+  createResidentEpisode,
   createRestartRecovery,
   EPISODE_BOUNDS,
   type ResidentEpisode,
   type TurnAdmission,
 } from "./foreman-resident.ts";
 
-/** The bound phase0.ts:990 already runs a headless one-shot under. */
+/** The bound a headless wake turn runs under. */
 export const EPISODE_DEADLINE_MS = 120_000;
 
 const EPISODE_ATTEMPT = 1;
@@ -46,9 +45,11 @@ export const OUTCOME_REFUSED = "episode refused before process start";
 export const OUTCOME_UNSUCCESSFUL = "episode ended without a clean seal/reclaim outcome";
 /** A human turn that was admitted and then ended without a reply. */
 export const OUTCOME_TURN_ABORTED = "human turn ended without a reply";
-/** The post-claim carrier failure's product-visible outcome; the carrier module owns both copies. */
-export const OUTCOME_CARRIER_UNAVAILABLE = CARRIER_UNAVAILABLE_OUTCOME;
-export const OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM = CARRIER_UNAVAILABLE_OUTCOME_NO_ALARM;
+/** Legacy carrier failure copies kept in the closed outcome set so older Archive rows still project. */
+export const OUTCOME_CARRIER_UNAVAILABLE =
+  "The factory action carrier is unavailable. No action was taken and no model request was sent. An operator alarm has been recorded.";
+export const OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM =
+  "The factory action carrier is unavailable. No action was taken and no model request was sent. The operator alarm could not be durably recorded.";
 /** The closed list of seal causes; each writes one rotation outcome row. */
 export const SEAL_REASONS = [
   "growth-bound",
@@ -71,16 +72,8 @@ export const OUTCOME_ROTATED: Readonly<Record<SealReason, string>> = {
   restart: "episode sealed (restart), child reclaimed",
 };
 
-type WakeRefusal = "unmeasurable" | "over-bound" | "carrier-unavailable";
-type EpisodeReason =
-  | "completed" // runner ok, final frame present, reason.kind === "completed"
-  | "no-final" // runner ok but the stdout carries no final frame
-  | "incomplete" // a final frame whose reason.kind is not "completed"
-  | "runner-failed" // RunOutcome.ok === false
-  | "carrier-unavailable" // no readiness receipt was accepted before the task input
-  | "child-unreclaimed" // descendants reported alive or unverified
-  | "hub-stopping"; // a queued wake refused by stop()
-
+type WakeRefusal = "unmeasurable" | "over-bound" | "unavailable" | "HOST_AUTH_UNAVAILABLE";
+type EpisodeReason = "turn-failed" | "unreclaimed" | "hub-stopping";
 export interface WakeInput {
   readonly factoryId: FactoryId;
   readonly cellId: CellId;
@@ -89,7 +82,7 @@ export interface WakeInput {
 export type WakeResult =
   | { readonly status: "duplicate" }
   | { readonly status: "refused"; readonly reason: WakeRefusal }
-  | { readonly status: "aborted"; readonly reason: "carrier-unavailable" }
+  | { readonly status: "aborted"; readonly reason: "HOST_AUTH_UNAVAILABLE" }
   | { readonly status: "sealed" }
   | { readonly status: "unsuccessful"; readonly reason: EpisodeReason };
 
@@ -100,31 +93,21 @@ export interface ForemanEpisodeEvent {
   readonly reason?: WakeRefusal | EpisodeReason;
 }
 
-interface ForemanEpisodeDeps {
+export interface ForemanEpisodeDeps {
   /** The Hub's lease db: every P18 operation takes it first and opens nothing. */
   readonly db: LeaseDb;
-  readonly runner: DshRunner;
-  readonly headlessArgs: readonly string[];
-  /** The one owner of the factory's `dsh` child; defaults to a lease this service alone holds. */
-  readonly lease?: ChildLease;
+  /** The external brain adapter the episodes and residents run over. */
+  readonly port: ExternalBrainPort;
+  /** The one brain target this service launches for every factory. */
+  readonly target: ExternalBrainTarget;
   /** Timestamp seam; production is `Date.now`. */
   readonly now?: () => number;
   readonly emit?: (event: ForemanEpisodeEvent) => void;
-  /** The resident episode of a factory; built on first use and drained by `stop()`. */
-  readonly resident?: (factoryId: FactoryId) => ResidentEpisode | undefined;
-  /** The per-factory carrier composition: attempt directory, launch env, and the durable failure alarm. */
-  readonly carrierFor?: (factoryId: FactoryId) => FactoryCarrier | undefined;
-  /**
-   * Static carrier prerequisites for a headless wake and the composition admission validated for
-   * it: the MCP entrypoint is accessible and the headless contract is valid. Evaluated before the
-   * claim, never cached, and the returned bytes are the ones the launch loads.
-   */
-  readonly headlessLaunch?: () => LaunchComposition | undefined;
-  /** The alarm observer the residents use; shared restart recovery reports a survivor through it. */
+  /** The alarm observer the residents and restart recovery report through. */
   readonly onAlarm?: (reason: string) => void;
   /**
    * Resolves the trusted factory context before any claim. A refusal is pre-admission: no claim,
-   * transition, Archive row, child launch, or prompt follows.
+   * transition, Archive row, session open, or prompt follows.
    */
   readonly contextFor?: (factoryId: FactoryId) => Result<FactoryRuntimeContext>;
   /** How long a wake defers behind an open resident episode; defaults to the measured seed. */
@@ -142,63 +125,12 @@ export interface ForemanEpisodeService {
    * desktop updater) reads one number instead of reconstructing it from cell state.
    */
   inFlight(): number;
-  /** The human turn entry; absent when no resident target is wired. */
+  /** The human turn entry. */
   turn?(input: { readonly factoryId: FactoryId; readonly turnId: string; readonly text: string }): Promise<TurnAdmission>;
-  /** The resident conversation's turn; absent when no resident target is wired. */
+  /** The resident conversation's turn. */
   conversationState?(factoryId: FactoryId): { readonly inFlight: boolean; readonly humanSequence: number | null };
-  /** Refuses every queued wake before process start, drains every resident, aborts the owned child and waits for its result. */
+  /** Refuses every queued wake before process start, drains every resident and aborts the active wake turn. */
   stop(): Promise<void>;
-}
-
-type Verdict =
-  | { readonly completed: true; readonly replyText: string }
-  | { readonly completed: false; readonly reason: EpisodeReason };
-
-/** The launch refusals that are definitive before any task input exists. Cancellation is not one. */
-const PRE_PROVIDER_LAUNCH_FAILURES: Readonly<Partial<Record<RunnerCode, true>>> = {
-  HOME_CHANGED: true,
-  LAUNCH_FAILED: true,
-};
-
-/** The last `final` event of a `--json` run; null when the stream never closed (phase0's rule). */
-function finalFrame(stdout: string): Record<string, unknown> | null {
-  let final: Record<string, unknown> | null = null;
-  for (const line of stdout.split("\n")) {
-    if (line.trim().length === 0) continue;
-    let frame: unknown;
-    try {
-      frame = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (frame !== null && typeof frame === "object" && "type" in frame && frame.type === "final") {
-      // Parsed JSON at the protocol boundary; the pinned dsh frame owns this shape.
-      final = frame as Record<string, unknown>;
-    }
-  }
-  return final;
-}
-
-/** Protocol evidence decides the outcome; the runner's own diagnostics never take part. */
-function classify(outcome: RunOutcome, carrierAttempt: boolean): Verdict {
-  if (!outcome.ok) {
-    // No task input was written, so a carrier launch refusal is the post-claim pre-provider
-    // carrier failure, not a run failure. A launched tree that survived stays child-unreclaimed.
-    if (outcome.code === "CARRIER_UNAVAILABLE") return { completed: false, reason: "carrier-unavailable" };
-    if (carrierAttempt && outcome.descendants === undefined && PRE_PROVIDER_LAUNCH_FAILURES[outcome.code] === true) {
-      return { completed: false, reason: "carrier-unavailable" };
-    }
-    return {
-      completed: false,
-      reason: outcome.descendants === undefined ? "runner-failed" : "child-unreclaimed",
-    };
-  }
-  const frame = finalFrame(outcome.stdout);
-  if (frame === null) return { completed: false, reason: "no-final" };
-  const reason = frame["reason"];
-  const kind = reason !== null && typeof reason === "object" && "kind" in reason ? reason.kind : undefined;
-  if (kind !== "completed") return { completed: false, reason: "incomplete" };
-  return { completed: true, replyText: typeof frame["text"] === "string" ? frame["text"] : "" };
 }
 
 /** The stored Identity snapshot is the only standing source; any other shape has no fallback. */
@@ -214,17 +146,13 @@ function standingOf(snapshot: string): string | undefined {
   return typeof standing === "string" && standing.length > 0 ? standing : undefined;
 }
 
-type RefusalReason = WakeRefusal | "hub-stopping" | "child-unreclaimed";
+type RefusalReason = WakeRefusal | "hub-stopping" | "unreclaimed";
 
 interface QueuedWake {
   readonly input: WakeInput;
   readonly claim: WakeClaim;
   /** The opening event's sequence: the replay cutoff for this episode's input. */
   readonly openingSequence: number;
-  /** Resolved before the claim; the child receives exactly this tenancy. */
-  readonly context?: FactoryRuntimeContext;
-  /** The composition admission validated before the claim; the launch loads exactly these bytes. */
-  readonly launch?: LaunchComposition;
   readonly settle: (result: WakeResult) => void;
   readonly reject: (cause: unknown) => void;
 }
@@ -235,9 +163,7 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm, contextFor, carrierFor, headlessLaunch } =
-    deps;
-  const lease = deps.lease ?? createChildLease();
+  const { db, port, target, now = Date.now, emit, onAlarm, contextFor } = deps;
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
   const setTimer =
     deps.setTimer ??
@@ -255,21 +181,36 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
   const residents = new Map<FactoryId, ResidentEpisode>();
-  // One lease covers every factory, so its recovery runs once for all of them before any launch.
-  const recover = createRestartRecovery(db, lease, now, onAlarm);
-  const residentFor = (factoryId: FactoryId): ResidentEpisode | undefined => {
-    if (resident === undefined) return undefined;
+  // Restart recovery runs once for the db before any launch; an unproven orphan latches.
+  const recover = createRestartRecovery(db, now, onAlarm);
+  let latched = false;
+
+  const alarm = (reason: string): void => {
+    try {
+      onAlarm?.(reason);
+    } catch {
+      // An observer never changes an episode's outcome.
+    }
+  };
+
+  const residentFor = (factoryId: FactoryId): ResidentEpisode => {
     const cached = residents.get(factoryId);
     if (cached !== undefined) return cached;
-    recover();
-    const target = resident(factoryId);
-    // A refused composition (live claim, transient failure) is never cached: a later admission
-    // retries it after expiry or recovery instead of inheriting a permanent refusal.
-    if (target === undefined) return undefined;
+    latched = recover() || latched;
+    // The shared latch rides the readiness assertion: a latched service launches nothing.
+    const resident = createResidentEpisode({
+      db,
+      factoryId,
+      port,
+      target,
+      now,
+      ...(onAlarm === undefined ? {} : { onAlarm }),
+      assert: () => !latched,
+    });
     // The resident's other seals are the safe boundary a deferred wake waits for.
-    target.onReclaimed(() => residentReclaimed(factoryId));
-    residents.set(factoryId, target);
-    return target;
+    resident.onReclaimed(() => residentReclaimed(factoryId));
+    residents.set(factoryId, resident);
+    return resident;
   };
 
   const queue: QueuedWake[] = [];
@@ -277,6 +218,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   /** Wakes in a launch right now: a drain with an emptied queue still has one playing. */
   let playing = 0;
   let active: AbortController | undefined;
+  let activeSession: ExternalBrainSession | undefined;
   let stopped = false;
   /** Wakes claimed while their factory's resident episode was open, in claim order. */
   const deferred = new Map<FactoryId, DeferredWake[]>();
@@ -329,7 +271,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       occurredAt: at,
       text: OUTCOME_REFUSED,
     });
-    if (reason === "unmeasurable" || reason === "over-bound" || reason === "carrier-unavailable") {
+    if (
+      reason === "unmeasurable" ||
+      reason === "over-bound" ||
+      reason === "unavailable" ||
+      reason === "HOST_AUTH_UNAVAILABLE"
+    ) {
       publish({ factoryId, cellId, status: "refused", reason });
       return { status: "refused", reason };
     }
@@ -337,13 +284,33 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     return { status: "unsuccessful", reason };
   };
 
+  const recordUsage = (
+    factoryId: FactoryId,
+    turnId: string,
+    episodeId: string,
+    usages: readonly ExternalBrainUsage[],
+  ): void => {
+    usages.forEach((usage, index) => {
+      appendModelCall(db, {
+        factoryId,
+        episodeId,
+        turnId,
+        callIndex: index + 1,
+        inputTokens: usage.inputTokens,
+        cacheReadTokens: usage.cacheReadTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+        outputTokens: usage.outputTokens,
+      });
+    });
+  };
+
   const play = async (item: QueuedWake): Promise<WakeResult> => {
     const { factoryId, cellId } = item.input;
     const wakeId = item.claim.wakeId;
 
-    // Settle the previous Hub's open episodes for every factory sharing this lease before this wake
-    // can launch. When a resident is wired, its construction runs the same one-shot gate first.
-    if (residentFor(factoryId) === undefined) recover();
+    // Settle the previous Hub's open episodes before this wake can launch.
+    residentFor(factoryId);
+    if (latched) return refuse(item, "unreclaimed");
 
     const projection = replayProjection(db, {
       factoryId,
@@ -362,16 +329,6 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     });
     if (!measure.ok) return refuse(item, measure.refusal);
 
-    const hold = lease.tryAcquire() ?? (await lease.acquire());
-    if (hold === null) return refuse(item, stopped ? "hub-stopping" : "child-unreclaimed");
-    // A hold handed off by the holder's release just before stop() resumes here after stop began.
-    if (stopped) {
-      hold.release("gone");
-      return refuse(item, "hub-stopping");
-    }
-    // The overdue claim now owns the slot: only its own retained preemption is spent.
-    if (expiredClaims.get(factoryId) === wakeId) expiredClaims.delete(factoryId);
-
     appendEpisodeTransition(db, {
       factoryId,
       wakeId,
@@ -380,97 +337,75 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       at: timestamp(),
     });
 
-    const attemptId = `${wakeId}:${EPISODE_ATTEMPT}`;
-    const carrier = carrierFor?.(factoryId);
-    let attempt: CarrierAttempt | undefined;
-    let unready: CarrierUnavailableOutcome | undefined;
-    // A wired carrier that cannot compose is a readiness failure, never an ungated launch.
-    if (carrierFor !== undefined && carrier === undefined) {
-      unready = noAlarmOutcome();
-    } else if (carrier !== undefined) {
-      try {
-        attempt = carrier.attempt(attemptId);
-      } catch {
-        // The attempt directory is the readiness proof's home: no launch without it.
-        unready = carrierUnavailable(carrier, attemptId);
-      }
-    }
-
-    /** One post-claim, pre-provider failure: durable outcome, no reply, no retry, no second child. */
-    const abortCarrier = (failure: CarrierUnavailableOutcome): WakeResult => {
-      const at = timestamp();
-      appendEpisodeTransition(db, { factoryId, wakeId, attempt: EPISODE_ATTEMPT, transition: "sealed", at });
-      appendEpisodeTransition(db, { factoryId, wakeId, attempt: EPISODE_ATTEMPT, transition: "reclaimed", at });
-      appendArchiveEntry(db, {
-        factoryId,
-        wakeId,
-        attempt: EPISODE_ATTEMPT,
-        kind: "outcome",
-        occurredAt: at,
-        text: failure.message,
-      });
-      publish({ factoryId, cellId, status: "aborted", reason: "carrier-unavailable" });
-      return { status: "aborted", reason: "carrier-unavailable" };
-    };
-
-    if (unready !== undefined) {
-      hold.release("gone");
-      return abortCarrier(unready);
-    }
-
-    // The launch loads the bytes admission validated, never the live path: a replacement written
-    // while this wake waited for the lease must not become the child's composition. The attempt
-    // directory owns the materialized file and its plugin link.
-    let args: readonly string[] = headlessArgs;
-    if (item.launch !== undefined) {
-      const materialized = attempt === undefined ? null : materializeOverlay(item.launch, attempt.readyDir);
-      const bound = materialized === null ? null : overlayArgs(headlessArgs, materialized.patch);
-      if (bound === null) {
-        // Without a bound composition the live overlay would launch unchecked. This is the same
-        // post-claim, pre-provider failure as an unproven carrier: no child, one durable outcome,
-        // one alarm keyed by the attempt, and a seal/reclaim.
-        hold.release("gone");
-        return abortCarrier(carrierUnavailable(carrier, attemptId));
-      }
-      args = bound;
-    }
-
     const controller = new AbortController();
     active = controller;
-    let outcome: RunOutcome;
+    const texts: string[] = [];
+    const usages: ExternalBrainUsage[] = [];
+    let opened: ExternalBrainResult<ExternalBrainSession>;
     try {
-      outcome = await runner.run(
-        {
-          args,
-          stdin: measure.firstInput,
-          deadlineMs: EPISODE_DEADLINE_MS,
-          ...(attempt === undefined ? {} : { carrier: attempt }),
-          ...(item.context === undefined ? {} : { factoryContext: item.context }),
+      opened = await port.openSession({ target });
+    } catch (cause) {
+      opened = {
+        ok: false,
+        code: "PROVIDER_FAILED",
+        message: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+    if (!opened.ok) {
+      active = undefined;
+      const hostAuth = opened.code === "HOST_AUTH_UNAVAILABLE";
+      alarm(`wake open failed: ${opened.code}: ${redact(opened.message)}`);
+      // No process ever started: the wake is refused with the port's classified code.
+      return refuse(item, hostAuth ? "HOST_AUTH_UNAVAILABLE" : "unavailable");
+    }
+    const session = opened.value;
+    activeSession = session;
+    const deadline = setTimeout(() => {
+      controller.abort();
+      session.cancel();
+    }, EPISODE_DEADLINE_MS);
+    deadline.unref?.();
+    let result: ExternalBrainResult<void>;
+    try {
+      result = await session.turn(
+        measure.firstInput,
+        (frame) => {
+          // All five frame kinds are observed; only assistant text becomes the stored reply.
+          if (frame.kind === "text") texts.push(frame.text);
+          if (frame.usage !== undefined) usages.push(frame.usage);
         },
         controller.signal,
       );
     } catch (cause) {
-      // A run that threw proved nothing about the tree: the lease latches like a survivor report.
-      hold.release("unverified");
-      throw cause;
+      result = {
+        ok: false,
+        code: "CANCELLED",
+        message: cause instanceof Error ? cause.message : String(cause),
+      };
     } finally {
+      clearTimeout(deadline);
       active = undefined;
+      activeSession = undefined;
     }
-    hold.release(outcome.ok || outcome.descendants === undefined ? "gone" : outcome.descendants);
 
-    const verdict = classify(outcome, attempt !== undefined);
-    const carrierFailure =
-      !verdict.completed && verdict.reason === "carrier-unavailable"
-        ? carrierUnavailable(carrier, attemptId)
-        : undefined;
-    if (verdict.completed) {
+    recordUsage(factoryId, wakeId, wakeId, usages);
+
+    let state: ExternalBrainReclaimProof["treeState"] = "unverified";
+    try {
+      state = (await session.close()).treeState;
+    } catch {
+      state = "unverified";
+    }
+    const gone = state === null || state === "gone";
+    const at = timestamp();
+    if (result.ok) {
       appendArchiveEntry(db, {
         factoryId,
         wakeId,
         attempt: EPISODE_ATTEMPT,
         kind: "reply",
-        occurredAt: timestamp(),
-        text: neutralizeMarkers(redact(verdict.replyText)),
+        occurredAt: at,
+        text: neutralizeMarkers(redact(texts.join(""))),
       });
     }
     appendEpisodeTransition(db, {
@@ -478,37 +413,51 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       wakeId,
       attempt: EPISODE_ATTEMPT,
       transition: "sealed",
-      at: timestamp(),
+      at,
     });
-    // A success outcome proves the tree gone by construction; a failure reports it in `descendants`.
-    if (outcome.ok || outcome.descendants === undefined) {
+    // A success outcome proves the tree gone by construction; a failed close reports its state.
+    if (gone) {
       appendEpisodeTransition(db, {
         factoryId,
         wakeId,
         attempt: EPISODE_ATTEMPT,
         transition: "reclaimed",
-        at: timestamp(),
+        at,
       });
+    }
+    const hostAuth = !result.ok && result.code === "HOST_AUTH_UNAVAILABLE";
+    if (!result.ok) alarm(`wake turn failed: ${result.code}: ${redact(result.message)}`);
+    if (!gone) {
+      latched = true;
+      alarm(`wake reclaim unproven: ${state}`);
     }
     appendArchiveEntry(db, {
       factoryId,
       wakeId,
       attempt: EPISODE_ATTEMPT,
       kind: "outcome",
-      occurredAt: timestamp(),
-      text: verdict.completed ? OUTCOME_SEALED : (carrierFailure?.message ?? OUTCOME_UNSUCCESSFUL),
+      occurredAt: at,
+      text: result.ok && gone ? OUTCOME_SEALED : OUTCOME_UNSUCCESSFUL,
     });
 
-    if (verdict.completed) {
-      publish({ factoryId, cellId, status: "sealed" });
-      return { status: "sealed" };
+    if (result.ok) {
+      if (gone) {
+        publish({ factoryId, cellId, status: "sealed" });
+        return { status: "sealed" };
+      }
+      publish({ factoryId, cellId, status: "unsuccessful", reason: "unreclaimed" });
+      return { status: "unsuccessful", reason: "unreclaimed" };
     }
-    if (carrierFailure !== undefined) {
-      publish({ factoryId, cellId, status: "aborted", reason: "carrier-unavailable" });
-      return { status: "aborted", reason: "carrier-unavailable" };
+    if (hostAuth) {
+      publish({ factoryId, cellId, status: "aborted", reason: "HOST_AUTH_UNAVAILABLE" });
+      return { status: "aborted", reason: "HOST_AUTH_UNAVAILABLE" };
     }
-    publish({ factoryId, cellId, status: "unsuccessful", reason: verdict.reason });
-    return { status: "unsuccessful", reason: verdict.reason };
+    if (!gone) {
+      publish({ factoryId, cellId, status: "unsuccessful", reason: "unreclaimed" });
+      return { status: "unsuccessful", reason: "unreclaimed" };
+    }
+    publish({ factoryId, cellId, status: "unsuccessful", reason: "turn-failed" });
+    return { status: "unsuccessful", reason: "turn-failed" };
   };
 
   const drain = (): void => {
@@ -520,7 +469,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         playing += 1;
         try {
           item.settle(
-            stopped ? refuse(item, "hub-stopping") : lease.latched ? refuse(item, "child-unreclaimed") : await play(item),
+            stopped ? refuse(item, "hub-stopping") : latched ? refuse(item, "unreclaimed") : await play(item),
           );
         } catch (cause) {
           item.reject(cause);
@@ -566,16 +515,16 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     const oldest = pending[0];
     if (oldest === undefined) return;
     const target = residentFor(factoryId);
-    if (target !== undefined && target.isOpen()) {
+    if (target.isOpen()) {
       if (draining !== undefined) {
         // Another factory's wake already owns the drain, so handing this claim over now would let
-        // a human replacement admission register its lease wait first and keep the slot past the
+        // a human replacement admission register its wait first and keep the slot past the
         // deadline. Keep the claim deferred and preempt that replacement at its first turn
         // boundary instead; its reclaim releases the overdue wake.
         expiredClaims.set(factoryId, oldest.claim.wakeId);
       } else {
-        // Hand the claim to the drain before sealing: its acquire queues behind the resident's own
-        // hold but ahead of a human admission that has not opened its replacement episode yet, so an
+        // Hand the claim to the drain before sealing: its launch queues behind the resident's hold
+        // but ahead of a human admission that has not opened its replacement episode yet, so an
         // expired wake keeps the next slot instead of yielding to that admission.
         releaseDeferred(factoryId);
       }
@@ -590,7 +539,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     // stop() voids the queue itself; a raced expiry must not hand a voided wake to the drain.
     if (stopped) return;
     if ((admittingTurns.get(factoryId) ?? 0) > 0) {
-      // No episode to seal and the human admission already owns the next lease position: releasing
+      // No episode to seal and the human admission already owns the next launch position: releasing
       // to the drain would spend the deadline behind that admission. Keep the claim's preemption
       // and honor it at the replacement episode's first turn boundary.
       expiredClaims.set(factoryId, oldest.claim.wakeId);
@@ -620,26 +569,18 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   const service: ForemanEpisodeService = {
     wake(input: WakeInput): Promise<WakeResult> {
-      // A stopped service may already be behind the lease handle's close, so it refuses before the
+      // A stopped service may already be behind the store's close, so it refuses before the
       // claim: the insert-once claim is not spent, and no transition or Archive row is written.
       if (stopped) {
         publish({ factoryId: input.factoryId, cellId: input.cellId, status: "unsuccessful", reason: "hub-stopping" });
         return Promise.resolve({ status: "unsuccessful", reason: "hub-stopping" });
       }
-      // Static carrier prerequisites and the launch composition are decided before the claim: a
-      // missing entrypoint, an invalid contract, or a drifted overlay spends no claim and writes no
-      // row, child, or alarm. The validated bytes travel with the wake into the launch.
-      const launch = headlessLaunch?.();
-      if (headlessLaunch !== undefined && launch === undefined) {
-        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "refused", reason: "carrier-unavailable" });
-        return Promise.resolve({ status: "refused", reason: "carrier-unavailable" });
-      }
       // Trusted tenancy is resolved before the claim: a refusal spends no claim, writes no row and
-      // starts no child or prompt.
+      // starts no session or prompt.
       const resolved = contextFor?.(input.factoryId);
       if (resolved !== undefined && !resolved.ok) {
-        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "refused", reason: "carrier-unavailable" });
-        return Promise.resolve({ status: "refused", reason: "carrier-unavailable" });
+        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "refused", reason: "unavailable" });
+        return Promise.resolve({ status: "refused", reason: "unavailable" });
       }
       const wakeId = `cell.ready:${input.cellId}`;
       const claimed = claimWake(db, {
@@ -673,15 +614,13 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           input,
           claim: claimed.claim,
           openingSequence: opening.sequence,
-          ...(resolved === undefined ? {} : { context: resolved.value }),
-          ...(launch === undefined ? {} : { launch }),
           settle,
           reject,
         };
         // An open resident owns the one child slot. So does a factory with older deferred wakes
         // still waiting for a human admission to settle: without an open episode in the gap after
         // its reclaim, a later wake would drain ahead of them and reverse the claim order.
-        if (residentFor(input.factoryId)?.isOpen() === true || deferred.has(input.factoryId)) {
+        if (residentFor(input.factoryId).isOpen() || deferred.has(input.factoryId)) {
           const entry: DeferredWake = { ...item, queuedAt: now() };
           const items = deferred.get(input.factoryId);
           if (items === undefined) deferred.set(input.factoryId, [entry]);
@@ -709,21 +648,19 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         deferred.delete(factoryId);
         for (const item of items) item.settle(refuse(item, "hub-stopping"));
       }
-      // Close the shared slot's admission before any resident drain: a reclaim released while a
-      // resident drains cannot hand a waiting admission a hold it would spend after stop began.
-      lease.stop();
       // Every resident stops admitting before any of them is awaited; each drain settles the
-      // admission it owns, including a hold already granted but never used.
+      // admission it owns, including a session open already granted but never used.
       await Promise.all(
         [...residents.values()].map(async (target) => {
           try {
-            await target?.drain();
+            await target.drain();
           } catch (cause) {
             reportFailure("resident episode drain failed", cause);
           }
         }),
       );
       active?.abort();
+      activeSession?.cancel();
       // Every expiry already sealing its resident must settle before stop resolves.
       while (expiring.size > 0) await Promise.all([...expiring]);
       // An admission released by the closed slot still owns its cleanup rows.
@@ -735,45 +672,40 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     },
   };
 
-  if (resident !== undefined) {
-    service.turn = async (input) => {
-      if (stopped) return { status: "refused", reason: "hub-stopping" };
-      // No cached resident means its carrier composition is not available yet; a later admission
-      // retries composition after expiry or recovery.
-      const target = residentFor(input.factoryId);
-      if (target === undefined) return { status: "refused", reason: "carrier-unavailable" };
-      admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);
-      const admission = target.submit({ turnId: input.turnId, text: input.text });
-      admissions.add(admission);
-      try {
-        return await admission;
-      } finally {
-        admissions.delete(admission);
-        const left = (admittingTurns.get(input.factoryId) ?? 1) - 1;
-        if (left > 0) admittingTurns.set(input.factoryId, left);
-        else {
-          admittingTurns.delete(input.factoryId);
-          const current = residentFor(input.factoryId);
-          if (current?.isOpen() === true) {
-            // An expiry that fired during this admission keeps its claim: preempt the replacement
-            // episode at its first turn boundary instead of leaving the wake without a deadline.
-            // The marker belongs to that claim until it acquires the lease or is refused.
-            if (expiredClaims.has(input.factoryId)) {
-              void current.seal("deferral-expired").catch((cause) => {
-                reportFailure("resident deferral seal failed", cause);
-                releaseDeferred(input.factoryId);
-              });
-            }
-          } else {
-            // An admission that ended without an episode is a safe boundary the reclaim hook missed.
-            releaseDeferred(input.factoryId);
+  service.turn = async (input) => {
+    if (stopped) return { status: "refused", reason: "hub-stopping" };
+    const resident = residentFor(input.factoryId);
+    if (latched) return { status: "refused", reason: "latched" };
+    admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);
+    const admission = resident.submit({ turnId: input.turnId, text: input.text });
+    admissions.add(admission);
+    try {
+      return await admission;
+    } finally {
+      admissions.delete(admission);
+      const left = (admittingTurns.get(input.factoryId) ?? 1) - 1;
+      if (left > 0) admittingTurns.set(input.factoryId, left);
+      else {
+        admittingTurns.delete(input.factoryId);
+        const current = residentFor(input.factoryId);
+        if (current.isOpen()) {
+          // An expiry that fired during this admission keeps its claim: preempt the replacement
+          // episode at its first turn boundary instead of leaving the wake without a deadline.
+          // The marker belongs to that claim until it acquires the slot or is refused.
+          if (expiredClaims.has(input.factoryId)) {
+            void current.seal("deferral-expired").catch((cause) => {
+              reportFailure("resident deferral seal failed", cause);
+              releaseDeferred(input.factoryId);
+            });
           }
+        } else {
+          // An admission that ended without an episode is a safe boundary the reclaim hook missed.
+          releaseDeferred(input.factoryId);
         }
       }
-    };
-    service.conversationState = (factoryId) =>
-      residentFor(factoryId)?.state() ?? { inFlight: false, humanSequence: null };
-  }
+    }
+  };
+  service.conversationState = (factoryId) => residentFor(factoryId).state();
 
   return service;
 }
