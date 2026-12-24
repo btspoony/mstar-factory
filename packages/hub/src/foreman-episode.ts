@@ -79,15 +79,15 @@ export const WAKE_REFUSALS = [
   "unavailable",
   "HOST_AUTH_UNAVAILABLE",
 ] as const;
-export type WakeRefusal = (typeof WAKE_REFUSALS)[number];
+type WakeRefusal = (typeof WAKE_REFUSALS)[number];
 export const EPISODE_REASONS = ["turn-failed", "unreclaimed", "hub-stopping"] as const;
-export type EpisodeReason = (typeof EPISODE_REASONS)[number];
+type EpisodeReason = (typeof EPISODE_REASONS)[number];
 export interface WakeInput {
   readonly factoryId: FactoryId;
   readonly cellId: CellId;
   readonly event: "cell.ready";
 }
-export type WakeResult =
+type WakeResult =
   | { readonly status: "duplicate" }
   | { readonly status: "refused"; readonly reason: WakeRefusal }
   | { readonly status: "aborted"; readonly reason: "HOST_AUTH_UNAVAILABLE" }
