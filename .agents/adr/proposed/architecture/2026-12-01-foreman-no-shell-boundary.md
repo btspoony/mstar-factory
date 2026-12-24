@@ -1,6 +1,6 @@
 # ADR: Enforcing "the foreman never merges main" with three layers
 
-Status: proposed — layer 3's deterministic merge gate and the single-writer intent boundary remain the target enforcement; layer 1 is restated as the zero-extra-friction external Harness policy after the `factory-mcp` carrier, Cordis profile assertions and dual-file `hrtime` receipts were retired by the `agents-hub` cutover.
+Status: proposed — layer 3's deterministic merge gate and the single-writer intent boundary remain the target enforcement; layer 1 is restated as the target zero-extra-friction external Harness policy, under which the `factory-mcp` carrier, Cordis profile assertions and dual-file `hrtime` receipts are to be retired by the pending `agents-hub` cutover (they remain in the tree today until that cutover lands).
 Date: 2026-12-01
 Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (supersedes `proposed/architecture/2026-12-01-foreman-tool-carrier.md` and the dsh version/composition assertion record)
 

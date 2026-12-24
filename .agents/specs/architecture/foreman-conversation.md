@@ -38,7 +38,7 @@ The conversation slice is plain text. Live result cards, attachments, voice, scr
 - Factory is the sole writer of Archive and episode state through `mstar-store`; conversation projection is a pure read of Archive rows plus idempotent restart accounting.
 - The current console hull claims only host readiness, the real shortcut state and explicitly unmigrated runtime slices; it claims no Hub connectivity and holds no model client or second store.
 - The runtime `theme.json` and the hull's token classes match `DESIGN.md`/`DESIGN.dark.md`; the design-contract check fails closed on drift.
-- Development evidence uses isolated fixtures, thin TypeScript adapter fakes, `hub.registerAcpAgent()` stdio ACP mocks and scoped checks; live provider/account/browser/device behavior is not implied.
+- Development evidence uses isolated fixtures and scoped checks today; thin TypeScript adapter fakes and `hub.registerAcpAgent()` stdio ACP mocks are **post-cutover target** evidence once Track B/C land — `hub.registerAcpAgent()` has zero occurrences in the code today. Live provider/account/browser/device behavior is not implied.
 
 ## Where it lives
 

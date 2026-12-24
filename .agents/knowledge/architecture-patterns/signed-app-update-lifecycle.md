@@ -38,23 +38,34 @@ and versioned by the user outside the app bundle and discovered at runtime throu
 bundle and its rollback helper while the release workflow publishes signed assets. Those boundaries
 can agree in source and still drift in an installed fleet when state paths, bundle identity or
 publication order are left implicit. Earlier revisions of this note coordinated a separately
-installed Node Hub and its dsh/Node runtime lock; that Hub and owned runtime are retired, and the
-identity, single-flight, draft-publication, and recovery-ownership lessons below stand on their own.
+installed Node Hub and its dsh/Node runtime lock. Retiring that Hub and its Node/DSH lock authority is
+the post-cutover target under the pending `agents-hub` cutover: until that cutover migrates them, the
+shipped `updater-native` (`apps/desktop/ext/updater-native/src/coordinator.rs`),
+`apps/desktop/src/updater.ts` and `.github/workflows/release.yml` still read and enforce
+`packages/hub/src/release-lock.json` and Hub-state checks (`hub.port`/`hub.pid`). The identity,
+single-flight, draft-publication, and recovery-ownership lessons below stand on their own.
 
 ## Guidance
 
-1. **Gate one release identity before packaging.** The tag, application manifest and release
-   version source (the manifests in `apps/desktop/package.json` and `apps/desktop/nsh.json`, never a
-   second hand-maintained runtime lock) must agree on the application version. A package-only check
-   cannot protect a tag workflow that publishes independently.
+1. **Gate one release identity before packaging.** Today (until the post-cutover updater migration
+   lands) `.github/workflows/release.yml` requires the release tag, `apps/desktop/nsh.json` `version`
+   and `packages/hub/src/release-lock.json` `appVersion` to agree, while `updater-native` embeds that
+   same `release-lock.json` (`appVersion`, `node`, `dsh`) and `apps/desktop/src/updater.ts` surfaces
+   it as the build's release lock. Post-cutover target: once the Node/DSH lock retires with the Hub
+   cutover, the application manifests (`apps/desktop/package.json` and `apps/desktop/nsh.json`) are
+   the release version source with no second hand-maintained runtime lock. Either way, a package-only
+   check cannot protect a tag workflow that publishes independently.
 2. **Fail closed on the active state owner.** A missing control directory is not proof that no
-   process is writing state. In the single-process NSH runtime there is no separate Hub daemon to
-   associate with via `hub.port`/`hub.pid`; instead, resolve the exact selected application state
-   directory and verify the running bundle identity and in-process Factory write/activity state
-   before preparing an update. When inspection of that association fails, refuse preparation with
-   an explicit unverified-state refusal rather than assuming the update is safe to stage. (In the
-   retired multi-process Hub layout, the same rule applied to resolving the Hub's control directory
-   and treating only a readable directory without control files as the explicit no-Hub case.)
+   process is writing state. Today — until the cutover migrates the updater — `updater-native` and
+   `apps/desktop/src/updater.ts` still resolve the managed Hub state directory and enforce Hub-state
+   checks via `hub.port`/`hub.pid`: treat only a readable directory without control files as the
+   explicit no-Hub case, and refuse preparation with an explicit unverified-state refusal when that
+   association cannot be verified. Post-cutover target (once the single-process NSH runtime has no
+   separate Hub daemon to associate with via `hub.port`/`hub.pid`): resolve the exact selected
+   application state directory and verify the running bundle identity and in-process Factory
+   write/activity state before preparing an update. In both regimes, when inspection of the active
+   state owner fails, refuse preparation with an explicit unverified-state refusal rather than
+   assuming the update is safe to stage.
 3. **Classify bundle identity before recovery.** A pending marker owns one app path and records the
    previous and target version/build. Only the target may settle. Only the exact recorded previous
    bundle may withdraw an interrupted install. A third bundle at the same path and a foreign path
