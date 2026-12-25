@@ -94,6 +94,8 @@
     "src/components/EngineSwitcher.test.tsx",
     "src/components/EngineSwitcher.test-entry.tsx",
     "src/components/DynamicSurfaceSlot.tsx",
+    "src/components/DynamicSurfaceSlot.test.tsx",
+    "src/components/DynamicSurfaceSlot.test-entry.tsx",
     "src/components/CanvasStage.tsx",
     "src/components/CanvasStage.test.tsx",
     "src/components/CanvasStage.test-entry.tsx",
@@ -115,6 +117,8 @@
     "src/openui/actions.ts",
     "src/openui/parser.ts",
     "src/openui/prompt.ts",
+    "src/openui/presets.tsx",
+    "src/openui/OpenUISurfaceRenderer.tsx",
     "src/openui/openui.test.ts",
     "probes/**/*.tsx",
     "probes/factory-soft/fixtures.ts"
