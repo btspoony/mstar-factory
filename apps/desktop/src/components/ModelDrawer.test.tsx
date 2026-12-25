@@ -1,4 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
+import type { ExternalBrainProvider } from "../../../../packages/hub/src/external-brain-port.ts";
+import { modelDrawerState, selectableModel } from "../model-catalog";
 
 const ENTRY = "./ModelDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
@@ -46,8 +48,88 @@ test("catalog tier renders real selectable rows, disabled host-managed rows, met
   await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
   await app.press("id:drawer-reopen");
   await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
+  await app.press("id:drawer-reopen");
+  await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
   await app.press("id:model-drawer-done");
   await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("catalog tier renders loading and error states instead of blank provider groups", async () => {
+  const app = await ready();
+  await app.press("id:scenario-catalog-loading");
+  await app.waitUntil(() => app.shows("id:model-loading"), { timeout: 10000 });
+  expect(app.texts()).toContain("正在读取模型目录…");
+  expect(app.shows("id:model-drawer-real-providers")).toBe(false);
+  expect(app.count("role:radio")).toBe(0);
+
+  await app.press("id:scenario-catalog-error");
+  await app.waitUntil(() => app.shows("id:model-error"), { timeout: 10000 });
+  expect(app.texts()).toContain("暂时无法读取模型目录");
+  expect(app.shows("id:model-loading")).toBe(false);
+  expect(app.shows("id:model-drawer-real-providers")).toBe(false);
+
+  await app.press("id:scenario-catalog");
+  await app.waitUntil(() => app.shows("id:model-option-openai-gpt-5.2"), { timeout: 10000 });
+  expect(app.shows("id:model-error")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
+test("host_managed provider is never selectable or passed as model.provider", async () => {
+  const hostProvider: ExternalBrainProvider = {
+    id: "claude-host",
+    kind: "host_managed",
+    displayName: "Claude 宿主账号",
+    isDefault: false,
+    models: [
+      {
+        modelId: "sonnet-managed",
+        displayName: "Sonnet 托管",
+        isDefault: true,
+        capabilities: ["文本"],
+        reasoningEfforts: [],
+      },
+    ],
+  };
+  const realProvider: ExternalBrainProvider = {
+    id: "openai",
+    kind: "real",
+    displayName: "OpenAI",
+    isDefault: true,
+    models: hostProvider.models,
+  };
+  expect(selectableModel({ provider: hostProvider, model: hostProvider.models[0] })).toBeNull();
+  expect(selectableModel({ provider: realProvider, model: hostProvider.models[0] })).toEqual({
+    provider: "openai",
+    modelId: "sonnet-managed",
+  });
+  const view = modelDrawerState({
+    tier: "catalog",
+    catalog: {
+      providers: [realProvider, hostProvider],
+      defaultProvider: "openai",
+      defaultModel: "sonnet-managed",
+      customizable: true,
+      source: "test",
+    },
+    selected: null,
+    sessionOpen: false,
+    advertised: [],
+    current: null,
+  });
+  expect(view.kind).toBe("catalog");
+  if (view.kind !== "catalog") return;
+  expect(view.realProviders.map((provider) => provider.id)).toEqual(["openai"]);
+  expect(view.managedProviders.map((provider) => provider.id)).toEqual(["claude-host"]);
+
+  const app = await ready();
+  const managedId = "id:model-option-claude-host-sonnet-managed";
+  await app.waitUntil(() => app.shows(managedId), { timeout: 10000 });
+  expect(app.enabled(managedId)).toBe(false);
+  await expect(app.press(managedId)).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  expect(app.texts()).toContain("none");
   expectCleanCopy(app.texts());
 });
 

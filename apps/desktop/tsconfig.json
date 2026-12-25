@@ -48,6 +48,7 @@
     "src/components/OnboardingView.tsx",
     "src/components/PetDock.tsx",
     "src/components/PetDock.test.tsx",
+    "src/components/PetDock.test-entry.tsx",
     "src/components/SoftStatusPill.tsx",
     "src/components/SoftAttentionQueue.tsx",
     "src/components/SoftDecisionPrompt.tsx",

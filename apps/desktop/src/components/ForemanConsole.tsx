@@ -106,6 +106,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const creating = signal(false);
   const newName = signal("");
   const createFailed = signal(false);
+  const hubReady = signal(false);
+  const hubFailed = signal(false);
   const modelOpen = signal(false);
   const drawerView = signal<ModelDrawerViewState>(
     modelDrawerState({
@@ -115,6 +117,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       sessionOpen: false,
       advertised: [],
       current: null,
+      loading: props.catalogTier === "catalog",
     }),
   );
   let modelLoadSeq = 0;
@@ -155,18 +158,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       factories.set(nextFactories);
       alarms.set(nextAlarms);
       conversations.set(nextConversations);
-      let nextWorking = workingIds();
-      if (hub.activeWork() === 0 && nextWorking.size > 0) {
-        nextWorking = new Set();
-        workingIds.set(nextWorking);
-      }
-      rebuild(nextWorking);
+      rebuild();
     });
   };
 
   effect(() => {
     const hub = props.hub;
-    untracked(() => streamingText.set({}));
+    untracked(() => {
+      streamingText.set({});
+      hubReady.set(false);
+      hubFailed.set(false);
+    });
     if (hub === null) {
       untracked(() => {
         factories.set([]);
@@ -175,12 +177,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         workingIds.set(new Set());
         rebuild(new Set());
       });
-      return;
+      const timer = setTimeout(() => hubFailed.set(true), 5000);
+      return () => clearTimeout(timer);
     }
     let stale = false;
     const isStale = () => stale;
-    rebuild();
-    void loadSnapshot(hub, isStale);
+    void hub
+      .whenReady()
+      .then(() => {
+        if (stale) return;
+        untracked(() => hubReady.set(true));
+        rebuild();
+        return loadSnapshot(hub, isStale);
+      })
+      .catch(() => {
+        if (stale) return;
+        untracked(() => hubFailed.set(true));
+      });
 
     const off = hub.bus.onAny((event) => {
       if (stale) return;
@@ -206,6 +219,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         return;
       }
       if (event.type === "foreman.alarm") {
+        void loadSnapshot(hub, isStale);
+        return;
+      }
+      if (event.type === "foreman.turn") {
+        untracked(() => {
+          const nextWorking = new Set(workingIds());
+          nextWorking.delete(event.factoryId);
+          workingIds.set(nextWorking);
+          const nextDrafts = { ...streamingText() };
+          delete nextDrafts[event.factoryId];
+          streamingText.set(nextDrafts);
+          rebuild();
+        });
         void loadSnapshot(hub, isStale);
         return;
       }
@@ -282,27 +308,33 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         sessionOpen: false,
         advertised: [],
         current: null,
+        loading: tier === "catalog",
+        error: null,
       }),
     );
     void (async () => {
       let catalog: ExternalBrainModelCatalog | null = null;
+      let catalogError: string | null = null;
       let sessionOpen = false;
       let advertised: readonly ExternalBrainModel[] = [];
       let current: ExternalBrainModel | null = null;
-      if (hub !== null) {
-        if (tier === "catalog" || tier === "default_only") {
+      if (tier === "catalog" || tier === "default_only") {
+        if (hub !== null) {
           const result = await hub.listModels();
           if (result.ok) catalog = result.value;
-        } else if (tier === "session_advertised" && factoryId !== null) {
-          const [advertisedResult, currentResult] = await Promise.all([
-            hub.advertisedModels(factoryId as FactoryId),
-            hub.currentModel(factoryId as FactoryId),
-          ]);
-          if (advertisedResult.ok) {
-            sessionOpen = true;
-            advertised = advertisedResult.value;
-            current = currentResult.ok ? currentResult.value : null;
-          }
+          else if (tier === "catalog") catalogError = "暂时无法读取模型目录";
+        } else if (tier === "catalog") {
+          catalogError = "暂时无法读取模型目录";
+        }
+      } else if (tier === "session_advertised" && factoryId !== null && hub !== null) {
+        const [advertisedResult, currentResult] = await Promise.all([
+          hub.advertisedModels(factoryId as FactoryId),
+          hub.currentModel(factoryId as FactoryId),
+        ]);
+        if (advertisedResult.ok) {
+          sessionOpen = true;
+          advertised = advertisedResult.value;
+          current = currentResult.ok ? currentResult.value : null;
         }
       }
       if (request !== modelLoadSeq) return;
@@ -314,6 +346,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           sessionOpen,
           advertised,
           current,
+          loading: false,
+          error: catalogError,
         }),
       );
     })();
@@ -322,6 +356,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const closeModelDrawer = (): void => {
     modelLoadSeq += 1;
     modelOpen.set(false);
+  };
+
+  const globalAlarms = () =>
+    alarms().filter((alarm) => alarm.factoryId === null && alarm.acknowledgedAt === null);
+
+  const acknowledgeGlobalAlarm = async (alarmId: string): Promise<void> => {
+    const hub = props.hub;
+    if (hub === null) return;
+    hub.acknowledgeAlarm(alarmId);
+    if (props.hub !== hub) return;
+    await loadSnapshot(hub, () => false);
   };
 
   const editMessage = (text: string): void => {
@@ -421,7 +466,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const createNewFactory = async (): Promise<void> => {
     const hub = props.hub;
     const name = newName().trim();
-    if (hub === null || name === "") return;
+    if (name === "") return;
+    if (hub === null) {
+      createFailed.set(true);
+      return;
+    }
     const created = await hub.createFactory(name);
     if (props.hub !== hub) return;
     if (created === null) {
@@ -440,9 +489,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   return (
     <View
       testID="foreman-console"
-      class="h-full w-full flex-col bg-surface font-sans text-(length:--text-copy) text-ink"
+      class="relative h-full w-full flex-col bg-surface font-sans text-(length:--text-copy) text-ink"
     >
-      {props.settingsOpen() ? (
+      {props.hub === null || !hubReady() ? (
+        <View testID="hub-connecting" class="flex-1 items-center justify-center bg-surface px-6">
+          {hubFailed() ? (
+            <Text testID="factory-error" class="text-(length:--text-copy) text-warn">
+              暂时无法保存工厂，请稍后重试。
+            </Text>
+          ) : (
+            <Text class="text-(length:--text-copy) text-ink-dim">正在连接驱动引擎…</Text>
+          )}
+        </View>
+      ) : props.settingsOpen() ? (
         <ReadinessHull
           login={props.login}
           updater={props.updater}
@@ -488,8 +547,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   class="min-h-9 w-full rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-copy) text-ink focus-visible:ring-2 focus-visible:ring-focus"
                 />
                 {createFailed() ? (
-                  <Text testID="new-factory-error" class="text-(length:--text-label) text-warn">
-                    暂时无法创建，请检查名称后重试。
+                  <Text testID="factory-error" class="text-(length:--text-label) text-warn">
+                    暂时无法保存工厂，请稍后重试。
                   </Text>
                 ) : null}
                 <View class="flex-row gap-1">
@@ -561,6 +620,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 <Text class="text-(length:--text-label) text-ink">设置</Text>
               </Button>
             </View>
+
+            {globalAlarms().map((alarm) => (
+              <View
+                testID="global-alarm"
+                class="flex-row items-center justify-between gap-2 border-b border-edge bg-surface-raised px-3 py-2"
+              >
+                <Text class="min-w-0 flex-1 text-(length:--text-copy) text-ink">{alarm.reason}</Text>
+                <Button
+                  testID="global-alarm-ack"
+                  onPress={() => void acknowledgeGlobalAlarm(alarm.alarmId)}
+                  class="min-h-8 rounded-(--radius-sm) bg-accent px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">确认已阅</Text>
+                </Button>
+              </View>
+            ))}
 
             <Scroll testID="conversation-scroll" class="flex-1" contentClass="gap-3 px-4 py-3">
               {selected() === null || session() === null ? (

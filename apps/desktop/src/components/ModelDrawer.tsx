@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { Scroll, Text, View, effect, keymap } from "nsh";
 import { Button } from "nsh/base";
 import type {
   ExternalBrainModel,
@@ -46,7 +46,26 @@ function activeCatalogModel(
 
 /** Four-tier model and Provider picker; host-managed rows stay read-only and never select. */
 export function ModelDrawer(props: ModelDrawerProps) {
+  effect(() => {
+    if (!props.open) return;
+    return keymap.bind("escape", () => props.onClose());
+  });
+
   const renderCatalog = (view: Extract<ModelDrawerViewState, { kind: "catalog" }>) => {
+    if (view.loading) {
+      return (
+        <Text testID="model-loading" class="py-4 text-(length:--text-copy) text-ink-dim">
+          正在读取模型目录…
+        </Text>
+      );
+    }
+    if (view.error !== null) {
+      return (
+        <Text testID="model-error" class="py-4 text-(length:--text-copy) text-warn">
+          暂时无法读取模型目录
+        </Text>
+      );
+    }
     const active = activeCatalogModel(view, props.selected);
     return (
       <>

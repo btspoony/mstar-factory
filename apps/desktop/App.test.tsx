@@ -1,4 +1,10 @@
 import { expect, open, test } from "nsh/test";
+import {
+  clearPreferences,
+  readPreferences,
+  writePreferences,
+  type PreferencesIo,
+} from "./src/preferences";
 
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
 // and on `nsh test App.test.tsx --target macos`. The stand-ins and steps that
@@ -27,6 +33,40 @@ function expectCleanCopy(texts: readonly string[]) {
 
 const started = (app: { texts(): string[] }) =>
   app.texts().some((text) => (SETUP_TITLES as readonly string[]).includes(text));
+
+test("changing the driving engine clears the stored model preference", async () => {
+  const root = "/Users/example/Library/Application Support/dev.42ch.mstar-factory";
+  const files = new Map<string, string>();
+  const io: PreferencesIo = {
+    async mkdir() {},
+    async readFile(path) {
+      const value = files.get(path);
+      if (value === undefined) throw new Error("ENOENT");
+      return value;
+    },
+    async writeFile(path, data) {
+      files.set(path, data);
+    },
+    async rename(from, to) {
+      const value = files.get(from);
+      if (value === undefined) throw new Error("ENOENT");
+      files.delete(from);
+      files.set(to, value);
+    },
+    async unlink(path) {
+      files.delete(path);
+    },
+  };
+  const stored = {
+    selectedEngineId: "claude",
+    model: { provider: "openai", modelId: "gpt-5.2" },
+  };
+  expect(await writePreferences(root, stored, io)).toBe(true);
+  expect(await readPreferences(root, io)).toEqual(stored);
+
+  expect(await clearPreferences(root, io)).toBe(true);
+  expect(await readPreferences(root, io)).toBeNull();
+});
 
 test("the console opens on the guided setup and starts its own check", async () => {
   const app = await open("./App.tsx", DESKTOP);

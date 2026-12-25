@@ -75,7 +75,14 @@ const ADVERTISED: readonly ExternalBrainModel[] = [
   },
 ];
 
-type Scenario = "catalog" | "default_only" | "session_closed" | "session_open" | "unavailable";
+type Scenario =
+  | "catalog"
+  | "catalog_loading"
+  | "catalog_error"
+  | "default_only"
+  | "session_closed"
+  | "session_open"
+  | "unavailable";
 
 const scenario = signal<Scenario>("catalog");
 const open = signal(true);
@@ -95,6 +102,7 @@ function switchScenario(next: Scenario): void {
 
 function tierOf(value: Scenario): CatalogTier {
   if (value === "session_closed" || value === "session_open") return "session_advertised";
+  if (value === "catalog_loading" || value === "catalog_error") return "catalog";
   return value;
 }
 
@@ -118,6 +126,12 @@ mount(() => (
           <Button testID="scenario-unavailable" onPress={() => switchScenario("unavailable")} class="px-2 py-1">
             <Text class="text-(length:--text-label) text-ink">unavailable</Text>
           </Button>
+          <Button testID="scenario-catalog-loading" onPress={() => switchScenario("catalog_loading")} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">loading</Text>
+          </Button>
+          <Button testID="scenario-catalog-error" onPress={() => switchScenario("catalog_error")} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">error</Text>
+          </Button>
         </View>
         <View class="flex-row items-center gap-2">
           <Button testID="drawer-reopen" onPress={() => open.set(true)} class="px-2 py-1">
@@ -136,11 +150,13 @@ mount(() => (
           tier={tierOf(scenario())}
           view={modelDrawerState({
             tier: tierOf(scenario()),
-            catalog: CATALOG,
+            catalog: scenario() === "catalog_loading" || scenario() === "catalog_error" ? null : CATALOG,
             selected: selected(),
             sessionOpen: scenario() === "session_open",
             advertised: ADVERTISED,
             current: ADVERTISED[0],
+            loading: scenario() === "catalog_loading",
+            error: scenario() === "catalog_error" ? "暂时无法读取模型目录" : null,
           })}
           selected={selected()}
           onSelect={(pref) => {

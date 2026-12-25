@@ -22,6 +22,10 @@ interface SoftAttentionQueueProps {
 }
 
 export function SoftAttentionQueue(props: SoftAttentionQueueProps) {
+  const rows = () => {
+    const state = props.state;
+    return props.filtered ? attentionFactories(state) : state.factories;
+  };
   return (
     <View class="flex-1 flex-col">
       <View class="gap-1 px-2 pb-1 pt-2">
@@ -46,32 +50,25 @@ export function SoftAttentionQueue(props: SoftAttentionQueueProps) {
         </Text>
       </View>
       <Scroll class="flex-1" contentClass="gap-1 px-2 pb-2">
-        {Rows(props)}
+        {rows().length === 0 ? (
+          <Text testID="attention-empty" class="px-2 py-2 text-(length:--text-label) text-ink-faint">
+            暂时没有待处理事项。
+          </Text>
+        ) : (
+          rows().map((factory) => (
+            <FactoryRow
+              factory={factory}
+              label={displayName(factory, props.state.factories)}
+              selected={factory.factoryId === props.state.selectedFactoryId}
+              draft={sessionOf(props.state, factory.factoryId).messageDraft.trim() !== ""}
+              attention={needsAttention(props.state, factory.factoryId)}
+              onSelect={props.onSelectFactory}
+            />
+          ))
+        )}
       </Scroll>
     </View>
   );
-}
-
-function Rows(props: SoftAttentionQueueProps) {
-  const attention = attentionFactories(props.state);
-  const rows = props.filtered ? attention : props.state.factories;
-  if (rows.length === 0) {
-    return (
-      <Text testID="attention-empty" class="px-2 py-2 text-(length:--text-label) text-ink-faint">
-        暂时没有待处理事项。
-      </Text>
-    );
-  }
-  return rows.map((factory) => (
-    <FactoryRow
-      factory={factory}
-      label={displayName(factory, props.state.factories)}
-      selected={factory.factoryId === props.state.selectedFactoryId}
-      draft={sessionOf(props.state, factory.factoryId).messageDraft.trim() !== ""}
-      attention={needsAttention(props.state, factory.factoryId)}
-      onSelect={props.onSelectFactory}
-    />
-  ));
 }
 
 interface FactoryRowProps {

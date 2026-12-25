@@ -11,7 +11,7 @@ import { petActivityFor } from "./src/console-state";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
-import { readPreferences, writePreferences, type StoredPreferences } from "./src/preferences";
+import { clearPreferences, readPreferences, writePreferences, type StoredPreferences } from "./src/preferences";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import {
   currentSingleProcessHub,
@@ -203,7 +203,7 @@ function Shell() {
     }
     const refresh = () => {
       const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
-      const next = petActivityFor(openAlarms, hub.activeWork() > 0);
+      const next = petActivityFor(openAlarms, hub.turnActive());
       const prev = petActivity();
       if (prev.mode !== next.mode || prev.count !== next.count || prev.label !== next.label) {
         petActivity.set(next);
@@ -211,7 +211,12 @@ function Shell() {
     };
     refresh();
     const off = hub.bus.onAny((event) => {
-      if (event.type === "foreman.frame" || event.type === "foreman.alarm" || event.type === "foreman.episode") {
+      if (
+        event.type === "foreman.frame" ||
+        event.type === "foreman.alarm" ||
+        event.type === "foreman.episode" ||
+        event.type === "foreman.turn"
+      ) {
         refresh();
         queueMicrotask(refresh);
       }
@@ -286,6 +291,7 @@ mount(() => (
             modelSummary={describeModelPreference(prefs()?.model, journey()?.selectedEngine ?? "驱动引擎")}
             onChangeEngine={() => {
               settingsOpen.set(false);
+              void clearPreferences(process.dataDir);
               prefs.set(null);
               engineFlow()?.restart();
             }}

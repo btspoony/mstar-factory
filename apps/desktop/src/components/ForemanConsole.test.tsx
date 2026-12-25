@@ -147,3 +147,51 @@ test("streaming activity, cancel, attention filter and explicit alarm confirmati
   expect(app.texts()).toContain("暂时没有待处理事项。");
   expectCleanCopy(app.texts());
 });
+
+test("a natural turn completion unlocks the composer and keeps the roster row reactive", async () => {
+  const app = await ready();
+  await createFactoryViaUi(app, "连续对话工厂");
+  expect(app.count("id:factory-row-factory-1")).toBe(1);
+
+  await app.paste("id:composer-input", { text: "请自然完成这轮回复" });
+  await app.press("id:composer-send");
+  await app.waitUntil(() => app.shows("id:conversation-foreman-2"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:streaming-reply") === false, { timeout: 10000 });
+
+  expect(app.texts()).toContain("已整理完成，可以继续留言。");
+  expect(app.enabled("id:composer-input")).toBe(true);
+  await app.paste("id:composer-input", { text: "继续下一句" });
+  expect(app.enabled("id:composer-send")).toBe(true);
+  expect(app.shows("id:composer-cancel")).toBe(false);
+  // The roster row must stay mounted after send and turn completion.
+  expect(app.count("id:factory-row-factory-1")).toBe(1);
+  expect(app.shows("id:attention-empty")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
+test("createFactory returning null surfaces factory-error copy instead of failing silently", async () => {
+  const app = await ready();
+  await app.press("id:new-factory");
+  await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
+  await app.paste("id:new-factory-input", { text: "保存失败" });
+  await app.press("id:new-factory-create");
+  await app.waitUntil(() => app.shows("id:factory-error"), { timeout: 10000 });
+  expect(app.texts()).toContain("暂时无法保存工厂，请稍后重试。");
+  expect(app.count("id:factory-row-factory-1")).toBe(0);
+});
+
+test("a global alarm with no factory renders a row and its confirm button clears it", async () => {
+  const app = await ready();
+  await createFactoryViaUi(app, "全局告警工厂");
+
+  await app.paste("id:composer-input", { text: "触发全局告警" });
+  await app.press("id:composer-send");
+  await app.waitUntil(() => app.shows("id:global-alarm"), { timeout: 10000 });
+  expect(app.texts()).toContain("重启恢复未完成，需要确认状态");
+  expect(app.shows("id:global-alarm-ack")).toBe(true);
+
+  await app.press("id:global-alarm-ack");
+  await app.waitUntil(() => !app.shows("id:global-alarm"), { timeout: 10000 });
+  expect(app.shows("id:decision-prompt")).toBe(false);
+  expectCleanCopy(app.texts());
+});

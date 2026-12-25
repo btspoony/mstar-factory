@@ -51,14 +51,14 @@ function createFakeHub(): SingleProcessHub {
     reasoner: null,
     activeWork: () => working.size,
     whenReady: async () => {},
-    turnActive: () => false,
+    turnActive: () => working.size > 0,
     drain: async () => {},
     resume: async () => {},
     dispose: async () => {},
     listFactories: () => [...factories],
     createFactory: async (name) => {
       const trimmed = name.trim();
-      if (trimmed === "" || trimmed.length > 80) return null;
+      if (trimmed === "" || trimmed.length > 80 || trimmed === "保存失败") return null;
       factoryCounter += 1;
       const created: Factory = {
         id: `factory-${factoryCounter}` as FactoryId,
@@ -82,24 +82,34 @@ function createFakeHub(): SingleProcessHub {
     sendMessage: async (factoryId, text) => {
       const humanSequence = pushEntry(factoryId, "human", text);
       if (text.includes("告警")) {
+        const global = text.includes("全局");
         const at = new Date().toISOString();
         const alarm: ForemanAlarm = {
           alarmId: `alarm-${++alarmCounter}`,
-          factoryId,
-          reason: "模型请求超时，需要确认已恢复",
+          factoryId: global ? null : factoryId,
+          reason: global ? "重启恢复未完成，需要确认状态" : "模型请求超时，需要确认已恢复",
           createdAt: at,
           acknowledgedAt: null,
         };
         alarms = [alarm, ...alarms];
         bus.emit({ type: "foreman.alarm", alarm });
-        return { status: "admitted", turnId: `turn-${humanSequence}`, humanSequence };
+        return { status: "refused", reason: "latched" };
       }
       working.add(factoryId);
       emitFrame(factoryId, { kind: "thought", text: "先核对目录结构" });
       emitFrame(factoryId, { kind: "tool_call", callId: "call-1", name: "list_files" });
       emitFrame(factoryId, { kind: "status", status: "failed" });
-      emitFrame(factoryId, { kind: "text", text: "正在整理变更，" });
-      emitFrame(factoryId, { kind: "text", text: "稍等片刻。" });
+      if (text.includes("自然完成")) {
+        emitFrame(factoryId, { kind: "text", text: "正在整理变更，" });
+        setTimeout(() => {
+          working.delete(factoryId);
+          pushEntry(factoryId, "foreman", "已整理完成，可以继续留言。");
+          bus.emit({ type: "foreman.turn", factoryId, status: "completed" });
+        }, 120);
+      } else {
+        emitFrame(factoryId, { kind: "text", text: "正在整理变更，" });
+        emitFrame(factoryId, { kind: "text", text: "稍等片刻。" });
+      }
       return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
     },
     cancelTurn: async (factoryId) => {
