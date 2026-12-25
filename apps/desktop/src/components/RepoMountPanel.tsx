@@ -4,7 +4,7 @@ import type { AttachedRepo } from "../factory-exec";
 import type { SingleProcessHub } from "../single-process-hub";
 import { factoryRefusalText } from "../console-state";
 
-export interface RepoMountPanelProps {
+interface RepoMountPanelProps {
   readonly hub: SingleProcessHub | null;
   readonly open: boolean;
   readonly onClose: () => void;
