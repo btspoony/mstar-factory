@@ -372,8 +372,24 @@ jobs:
           PREVIOUS=()
           if [ -n "${PREV_TAG:-}" ]; then
             mkdir -p previous
-            gh release download "$PREV_TAG" --pattern "*-$PLATFORM.tar.gz" --dir previous
-            for old in previous/*.tar.gz; do PREVIOUS+=(--previous "$old"); done
+            PATTERNS=("*-$PLATFORM.tar.gz")
+            # Releases published before the aarch64 rename carry the legacy macos-arm64 name.
+            if [ "$PLATFORM" = "macos-aarch64" ]; then
+              PATTERNS+=("*-macos-arm64.tar.gz")
+            fi
+            for pattern in "${PATTERNS[@]}"; do
+              if gh release download "$PREV_TAG" --pattern "$pattern" --dir previous; then
+                break
+              fi
+              rm -f previous/*.tar.gz
+            done
+            shopt -s nullglob
+            ARCHIVES=(previous/*.tar.gz)
+            if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+              echo "::error::No previous release archive in $PREV_TAG matched any of: ${PATTERNS[*]}" >&2
+              exit 1
+            fi
+            for old in "${ARCHIVES[@]}"; do PREVIOUS+=(--previous "$old"); done
           fi
           NOTES=release-notes.md
           if [ -n "${PREV_TAG:-}" ]; then

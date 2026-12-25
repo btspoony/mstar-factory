@@ -628,24 +628,76 @@ it("archives the stapled app under the updater's macos-<arch> key and exports th
   }
 }, 60_000);
 
-it("downloads the previous release with the exported platform key", () => {
-  const archive = runOf("Archive the stapled app");
-  const manifest = runOf("Generate the signed manifest and the differential patch");
-  for (const { machine, arch } of ARCHIVE_MACHINES) {
-    const f = archiveFixture(machine);
-    try {
-      f.stub("gh", `#!/bin/sh
+/** `gh` for the patch base: `release download` writes an archive only when `--pattern` matches
+ * an advertised asset in `GH_ASSETS`, and exits non-zero like the real CLI when none matches. */
+const GH_DOWNLOAD_STUB = `#!/bin/sh
 printf '%s\\n' "$*" >> "$GH_LOG"
 if [ "$1 $2" = "release download" ]; then
+  shift 2
+  dir=""
+  pattern=""
   while [ $# -gt 0 ]; do
-    if [ "$1" = "--dir" ]; then mkdir -p "$2"; : > "$2/previous.tar.gz"; fi
-    shift
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --pattern) pattern="$2"; shift 2 ;;
+      *) shift ;;
+    esac
   done
+  for asset in $GH_ASSETS; do
+    # shellcheck disable=SC2053
+    case "$asset" in
+      $pattern) mkdir -p "$dir"; : > "$dir/$asset"; exit 0 ;;
+    esac
+  done
+  echo "no release assets match $pattern" >&2
+  exit 1
 fi
 exit 0
-`);
+`;
+
+interface DownloadCase {
+  name: string;
+  machine: string;
+  assets: string;
+  archive: string;
+  attempts: number;
+}
+
+it("downloads the previous release archive by pattern and falls back to the legacy arm64 name", () => {
+  const archive = runOf("Archive the stapled app");
+  const manifest = runOf("Generate the signed manifest and the differential patch");
+  const cases: DownloadCase[] = [
+    {
+      name: "aarch64 archive",
+      machine: "arm64",
+      assets: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz latest.json",
+      archive: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz",
+      attempts: 1,
+    },
+    {
+      name: "x86_64 archive",
+      machine: "x86_64",
+      assets: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz latest.json",
+      archive: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz",
+      attempts: 1,
+    },
+    {
+      name: "legacy arm64 archive",
+      machine: "arm64",
+      assets: "Morning-Star-Factory-0.1.0-macos-arm64.tar.gz latest.json",
+      archive: "Morning-Star-Factory-0.1.0-macos-arm64.tar.gz",
+      attempts: 2,
+    },
+  ];
+  for (const { name, machine, assets, archive: previous, attempts } of cases) {
+    const f = archiveFixture(machine);
+    try {
+      f.stub("gh", GH_DOWNLOAD_STUB);
       f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
-      f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
+      f.stub(
+        "nsh",
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> "$NSH_LOG"\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`,
+      );
       const archived = f.run(archive, { VERSION: "0.2.1" });
       expect(archived.status, archived.stderr).toBe(0);
       const result = f.run(manifest, {
@@ -655,12 +707,46 @@ exit 0
         GITHUB_REPOSITORY: "btspoony/mstar-factory",
         MSTAR_UPDATE_SECRET: "test-secret",
         GH_LOG: join(f.root, "gh.log"),
+        GH_ASSETS: assets,
+        NSH_LOG: join(f.root, "nsh.log"),
       });
-      expect(result.status, `stderr: ${result.stderr}`).toBe(0);
-      const log = readFileSync(join(f.root, "gh.log"), "utf8");
-      expect(log).toContain(`release download v0.1.0 --pattern *-macos-${arch}.tar.gz --dir previous`);
+      expect(result.status, `${name}: ${result.stderr}`).toBe(0);
+      const downloads = readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n");
+      expect(downloads, name).toHaveLength(attempts);
+      expect(readFileSync(join(f.root, "nsh.log"), "utf8"), name).toContain(
+        `--previous previous/${previous}`,
+      );
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
+  }
+}, 60_000);
+
+it("fails the manifest step when no previous release archive matches any pattern", () => {
+  const archive = runOf("Archive the stapled app");
+  const manifest = runOf("Generate the signed manifest and the differential patch");
+  const f = archiveFixture("arm64");
+  try {
+    f.stub("gh", GH_DOWNLOAD_STUB);
+    f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
+    f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
+    const archived = f.run(archive, { VERSION: "0.2.1" });
+    expect(archived.status, archived.stderr).toBe(0);
+    const result = f.run(manifest, {
+      ...exportedEnv(f.root),
+      PREV_TAG: "v0.1.0",
+      TAG: "v0.2.0",
+      GITHUB_REPOSITORY: "btspoony/mstar-factory",
+      MSTAR_UPDATE_SECRET: "test-secret",
+      GH_LOG: join(f.root, "gh.log"),
+      GH_ASSETS: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz latest.json",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("::error::");
+    expect(result.stderr).toContain("v0.1.0");
+    expect(result.stderr).toContain("*-macos-aarch64.tar.gz");
+    expect(result.stderr).toContain("*-macos-arm64.tar.gz");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
   }
 }, 60_000);
