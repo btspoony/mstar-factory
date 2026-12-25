@@ -25,6 +25,7 @@
     "src/factory-exec.ts",
     "src/factory-exec.test.ts",
     "src/foreman-console.integration.test.ts",
+    "src/hc-worker.integration.test.ts",
     "src/updater.test.ts",
     "src/nsh-node-domain.ts",
     "src/nsh-node-builtins.d.ts",
