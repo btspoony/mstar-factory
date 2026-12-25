@@ -795,6 +795,67 @@ fn create_worktree_requires_gitignore_and_valid_ids() {
 }
 
 #[test]
+fn create_worktree_rolls_back_anchor_and_new_branch_after_post_add_failure() {
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // An older base commit whose tree does not ignore `.mstar/`: the repo checkout passes the
+    // pre-add ignore check, while `write_charter` inside the new worktree fails.
+    git_ok_text(&["checkout", "-q", "--orphan", "old"], &repo.repo);
+    std::fs::write(repo.repo.join(".gitignore"), "*.log\n").unwrap();
+    git_ok_text(&["add", "-A"], &repo.repo);
+    git_ok_text(&["commit", "-q", "-m", "old base"], &repo.repo);
+    git_ok_text(&["checkout", "-q", "main"], &repo.repo);
+
+    let failing = json!({
+        "repoHandle": repo_handle,
+        "factoryId": "f1",
+        "cellId": "c1",
+        "baseRef": "old",
+        "charterText": "# charter in worktree\n",
+    })
+    .to_string();
+    assert_eq!(code_of(worktree::create(&failing)), "GITIGNORE_MISSING_MSTAR");
+    let anchor = repo.anchor("f1", "c1");
+    assert!(!anchor.exists());
+    let listed = git_ok_text(&["worktree", "list", "--porcelain"], &repo.repo);
+    assert!(!listed.contains("factory/f1/c1"));
+    assert!(!listed.contains(&anchor.display().to_string()));
+    let branches = git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo);
+    assert!(branches.trim().is_empty(), "newly created branch must be deleted: {branches}");
+
+    let retry = json!({
+        "repoHandle": repo_handle,
+        "factoryId": "f1",
+        "cellId": "c1",
+        "charterText": "# charter in worktree\n",
+    })
+    .to_string();
+    let created = value_of(worktree::create(&retry));
+    assert!(created["worktreeHandle"].as_str().unwrap().starts_with("wt_"));
+    assert!(anchor.is_dir());
+
+    // A pre-existing branch survives a failed create for a different cell.
+    git_ok_text(&["branch", "factory/f1/c2", "old"], &repo.repo);
+    let failing_existing = json!({
+        "repoHandle": repo_handle,
+        "factoryId": "f1",
+        "cellId": "c2",
+        "charterText": "# charter in worktree\n",
+    })
+    .to_string();
+    assert_eq!(
+        code_of(worktree::create(&failing_existing)),
+        "GITIGNORE_MISSING_MSTAR"
+    );
+    assert!(!repo.anchor("f1", "c2").exists());
+    let kept = git_ok_text(&["branch", "--list", "factory/f1/c2"], &repo.repo);
+    assert!(kept.contains("factory/f1/c2"));
+}
+
+#[test]
 fn worktree_lifecycle_status_diff_head() {
     let repo = TempRepo::new(true);
     let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]

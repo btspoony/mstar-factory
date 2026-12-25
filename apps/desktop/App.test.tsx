@@ -80,8 +80,6 @@ test("pet worker aggregate drives working state and keeps open-alarm precedence"
   expect(active).toEqual({ active: 1 });
   const working = petActivityFor(0, false, active.active);
   expect(working).toEqual({ mode: "working", label: "运行中", count: 0 });
-  const nextPet = { ...working, activeWorkers: active.active };
-  expect(nextPet.activeWorkers).toBe(1);
   expect(petActivityFor(1, false, active.active).mode).toBe("needs-attention");
   expect(petActivityFor(0, false, workerActivityFor([]).active).mode).toBe("idle");
 });

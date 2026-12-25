@@ -371,11 +371,28 @@ pub(crate) fn create(request_json: &str) -> Outcome {
     if !added {
         return Err(Code::IoFailed);
     }
-    let base_head = read_head(&anchor)?;
-    if let Some(text) = charter {
-        write_charter(&anchor, text)?;
-    }
-    let identity = crate::stat_identity(&anchor).ok_or(Code::IoFailed)?;
+    let prepared = (|| -> Result<(String, Identity), Code> {
+        let base_head = read_head(&anchor)?;
+        if let Some(text) = charter {
+            write_charter(&anchor, text)?;
+        }
+        let identity = crate::stat_identity(&anchor).ok_or(Code::IoFailed)?;
+        Ok((base_head, identity))
+    })();
+    let (base_head, identity) = match prepared {
+        Ok(values) => values,
+        Err(code) => {
+            let _ = crate::git_ok(&repo_path, &["worktree", "unlock", anchor_str]);
+            let _ = crate::git_ok(
+                &repo_path,
+                &["worktree", "remove", "--force", "--force", anchor_str],
+            );
+            if !branch_exists {
+                let _ = crate::git_ok(&repo_path, &["branch", "-D", &branch]);
+            }
+            return Err(code);
+        }
+    };
     let worktree_handle = handle("wt", &anchor);
     let mount = WorktreeMount {
         repo: repo_path,
