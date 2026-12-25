@@ -20,12 +20,12 @@ import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort } from "./agents-hub-brain";
 import { openHubStore } from "./store-nsh";
 
-export interface MindcoreReasoningRequest {
+interface MindcoreReasoningRequest {
   readonly kind: "pure_reasoning" | "structured_shot";
   readonly input: unknown;
 }
 
-export interface MindcoreReasoningResult {
+interface MindcoreReasoningResult {
   readonly ok: boolean;
   readonly value?: unknown;
   readonly code?: string;
@@ -35,7 +35,7 @@ export interface MindcoreReasoner {
   reason(request: MindcoreReasoningRequest): Promise<MindcoreReasoningResult>;
 }
 
-export interface SingleProcessHubOptions {
+interface SingleProcessHubOptions {
   readonly openDb?: () => Promise<LeaseDb | null>;
   readonly brain?: ExternalBrainPort | null;
   readonly closeBrain?: () => Promise<void>;
