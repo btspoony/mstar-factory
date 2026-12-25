@@ -533,6 +533,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
           clearTimer(timer);
           timer = null;
         }
+        await options.factoryExec.stopHcEvents?.({ subscriptionId: activeId });
       }
       checkReadiness();
       return { drainedCount: processed, dropped: result.value.dropped };

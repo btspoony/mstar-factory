@@ -191,6 +191,20 @@ test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards 
     }),
   ).toMatchObject({ ok: false, code: "INVALID_BUNDLE" });
 
+  // Reject missing / non-string-or-number / NaN revision before coercing to string.
+  for (const badRevision of [undefined, null, {}, Number.NaN, "   "]) {
+    expect(
+      await bridge.decide({
+        bundle: "b-1",
+        key: "k-1",
+        revision: badRevision as string | number,
+        action: "approve",
+        humanConfirmed: true,
+        source: "owner_click",
+      }),
+    ).toMatchObject({ ok: false, code: "INVALID_INPUT" });
+  }
+
   expect(nativeCalls).toBe(0);
 
   const ok = await bridge.decide({

@@ -48,12 +48,13 @@ impl EventBuffer {
         self.events.push_back(value);
     }
 
-    fn drain(&mut self, limit: usize) -> (Vec<Value>, u64, bool) {
+    fn drain(&mut self, limit: usize) -> (Vec<Value>, u64, bool, bool) {
         let count = limit.min(self.events.len());
         let events: Vec<Value> = self.events.drain(..count).collect();
         let dropped = self.dropped;
         self.dropped = 0;
-        (events, dropped, self.closed)
+        let fully_closed = self.closed && self.events.is_empty();
+        (events, dropped, self.closed, fully_closed)
     }
 }
 
@@ -267,10 +268,20 @@ pub(crate) fn drain_hc_events(request_json: &str) -> Outcome {
             .map(|sub| Arc::clone(&sub.buffer))
             .ok_or(Code::InvalidInput)?
     };
-    let (events, dropped, closed) = buffer
+    let (events, dropped, closed, fully_closed) = buffer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .drain(limit);
+    // Evict and reap once EOF is reached and the buffer is empty so closed children never leak.
+    if fully_closed {
+        let removed = SUBSCRIPTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(sub_id);
+        if let Some(sub) = removed {
+            sub.shutdown();
+        }
+    }
     Ok(json!({
         "subscriptionId": sub_id,
         "events": events,

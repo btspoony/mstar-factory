@@ -391,6 +391,8 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       request.key.trim().length === 0 ||
       typeof request.action !== "string" ||
       request.action.trim().length === 0 ||
+      (typeof request.revision !== "string" &&
+        !(typeof request.revision === "number" && Number.isFinite(request.revision))) ||
       String(request.revision).trim().length === 0
     ) {
       return {

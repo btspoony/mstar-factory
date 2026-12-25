@@ -381,3 +381,63 @@ test("does not ack unconfirmed L2 items dropped by flush and honors persistent i
   });
   expect(ackedBatches).toEqual([["seen.json"]]);
 });
+
+test("deduplicates same-scan duplicate outbox envelopes after flush confirmation", async () => {
+  let failFlush = true;
+  const { gate, ingested } = fakeGate({ throwOnFlush: () => failFlush });
+  const ackedBatches: string[][] = [];
+  const files = [
+    {
+      fileName: "a.json",
+      content: JSON.stringify({ eventId: "e-dup", factoryId: "f1", kind: "report", summary: "First" }),
+      bytes: 70,
+    },
+    {
+      fileName: "b.json",
+      content: JSON.stringify({ eventId: "e-dup", factoryId: "f1", kind: "report", summary: "Second" }),
+      bytes: 71,
+    },
+  ];
+  const exec = fakeExec({
+    scanOutbox: async () => ({ ok: true, value: { files } }),
+    ackOutbox: async (req) => {
+      ackedBatches.push([...req.fileNames]);
+      return { ok: true, value: { acked: req.fileNames } };
+    },
+  });
+  const ingestor = createOutboxIngestor({
+    factoryExec: exec,
+    factoryId: "f1",
+    outboxDir: "/outbox",
+    attentionGate: gate,
+  });
+
+  // Flush failure leaves BOTH files unacked.
+  const first = await ingestor.scanOnce();
+  expect(first).toEqual({
+    scanned: 2,
+    ingested: 0,
+    duplicates: 0,
+    quarantined: 0,
+    failed: 2,
+    acked: 0,
+  });
+  expect(ackedBatches).toEqual([]);
+  expect(ingested).toHaveLength(1);
+  expect(ingested[0]?.summary).toBe("First");
+
+  // Retry succeeds: first is ingested, second is counted as duplicate, both acked.
+  failFlush = false;
+  const second = await ingestor.scanOnce();
+  expect(second).toEqual({
+    scanned: 2,
+    ingested: 1,
+    duplicates: 1,
+    quarantined: 0,
+    failed: 0,
+    acked: 2,
+  });
+  expect(ackedBatches).toEqual([["a.json", "b.json"]]);
+  expect(ingested).toHaveLength(2);
+  expect(ingested[1]?.summary).toBe("First");
+});

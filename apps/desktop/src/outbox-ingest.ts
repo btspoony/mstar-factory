@@ -224,6 +224,19 @@ export interface OutboxIngestor {
   stats(): OutboxIngestorStats;
 }
 
+const MAX_COMMITTED_DEDUPE_KEYS = 4_096;
+const MAX_QUARANTINED_FILES = 1_024;
+
+function rememberBounded(set: Set<string>, key: string, maxEntries: number): void {
+  if (set.has(key)) {
+    set.delete(key);
+  } else if (set.size >= maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(key);
+}
+
 export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxIngestor {
   const now = options.now ?? Date.now;
   const pollIntervalMs = Math.min(
@@ -259,10 +272,12 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
     let quarantined = 0;
     let failed = 0;
     const toAck: string[] = [];
+    const seenInScan = new Set<string>();
     const pendingGateAck: {
       readonly fileName: string;
       readonly envelope: OutboxEnvelope;
       readonly tier: EventTier;
+      readonly isSameScanDuplicate: boolean;
     }[] = [];
     try {
       if (watchId !== null && options.factoryExec.drainWatchEvents !== undefined) {
@@ -284,7 +299,7 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
         const parsed = parseOutboxEnvelope(file.content);
         if (!parsed.ok) {
           if (!quarantinedFiles.has(file.fileName)) {
-            quarantinedFiles.add(file.fileName);
+            rememberBounded(quarantinedFiles, file.fileName, MAX_QUARANTINED_FILES);
             quarantined += 1;
             quarantinedTotal += 1;
             options.onQuarantine?.({
@@ -299,10 +314,21 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
 
         const envelope = parsed.value;
         if (committedDedupeKeys.has(envelope.dedupeKey) || options.isDuplicate?.(envelope.dedupeKey) === true) {
-          committedDedupeKeys.add(envelope.dedupeKey);
+          rememberBounded(committedDedupeKeys, envelope.dedupeKey, MAX_COMMITTED_DEDUPE_KEYS);
           duplicates += 1;
           duplicatesTotal += 1;
           toAck.push(file.fileName);
+          continue;
+        }
+
+        if (seenInScan.has(envelope.dedupeKey)) {
+          // Defer duplicate resolution/ack until the first entry's flush confirms durability.
+          pendingGateAck.push({
+            fileName: file.fileName,
+            envelope,
+            tier: envelope.tier ?? defaultTierForKind(envelope.kind),
+            isSameScanDuplicate: true,
+          });
           continue;
         }
 
@@ -337,10 +363,16 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
               },
               at: now(),
             });
+            seenInScan.add(envelope.dedupeKey);
             // Defer committedDedupeKeys and ack until attentionGate.flush() persists to hub_inbox.
-            pendingGateAck.push({ fileName: file.fileName, envelope, tier });
+            pendingGateAck.push({
+              fileName: file.fileName,
+              envelope,
+              tier,
+              isSameScanDuplicate: false,
+            });
           } else {
-            committedDedupeKeys.add(envelope.dedupeKey);
+            rememberBounded(committedDedupeKeys, envelope.dedupeKey, MAX_COMMITTED_DEDUPE_KEYS);
             ingested += 1;
             ingestedTotal += 1;
             toAck.push(file.fileName);
@@ -361,9 +393,14 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
           for (const entry of pendingGateAck) {
             // L0 events project directly to Canvas with no hub_inbox row by design.
             if (entry.tier === "L0" || durableKeys.has(entry.envelope.dedupeKey)) {
-              committedDedupeKeys.add(entry.envelope.dedupeKey);
-              ingested += 1;
-              ingestedTotal += 1;
+              rememberBounded(committedDedupeKeys, entry.envelope.dedupeKey, MAX_COMMITTED_DEDUPE_KEYS);
+              if (entry.isSameScanDuplicate) {
+                duplicates += 1;
+                duplicatesTotal += 1;
+              } else {
+                ingested += 1;
+                ingestedTotal += 1;
+              }
               toAck.push(entry.fileName);
             } else {
               // Item was not confirmed durable by flush (e.g. invalid L2 card or cooldown drop).

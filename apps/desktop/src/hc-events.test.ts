@@ -247,3 +247,32 @@ test("unwraps hc 0.1.23 JSON-RPC 2.0 event envelopes and ignores snapshot/heartb
   expect(consumer.stats().titleNoiseFiltered).toBe(1);
   expect(consumer.stats().totalEvents).toBe(3);
 });
+
+test("reaps closed hc-events subscription via stopHcEvents instead of dropping its id", async () => {
+  const stopped: string[] = [];
+  let cleared = 0;
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec({
+      startHcEvents: async () => ({ ok: true, value: { subscriptionId: "sub_closed", maxBuffer: 64 } }),
+      drainHcEvents: async () => ({
+        ok: true,
+        value: { subscriptionId: "sub_closed", events: [], dropped: 0, closed: true },
+      }),
+      stopHcEvents: async (req) => {
+        stopped.push(req?.subscriptionId ?? "");
+        return { ok: true, value: { stopped: true, count: 1 } };
+      },
+    }),
+    factoryId: "f1",
+    setIntervalFn: () => 999 as unknown as ReturnType<typeof setInterval>,
+    clearIntervalFn: () => {
+      cleared += 1;
+    },
+  });
+
+  expect((await consumer.start()).ok).toBe(true);
+  await consumer.pollOnce();
+  expect(consumer.isRunning()).toBe(false);
+  expect(cleared).toBe(1);
+  expect(stopped).toEqual(["sub_closed"]);
+});
