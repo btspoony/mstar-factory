@@ -8,7 +8,7 @@ import { agentName } from "./agents-hub-catalog";
 import type { CatalogTier } from "./model-catalog";
 import type { StoredPreferences } from "./preferences";
 
-export type StartupView = "loading" | "onboarding" | "console";
+type StartupView = "loading" | "onboarding" | "console";
 
 /** Onboarding belongs only to a true first launch without stored preferences. */
 export function startupView(saved: StoredPreferences | null | undefined): StartupView {

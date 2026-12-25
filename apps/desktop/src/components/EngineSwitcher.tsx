@@ -10,7 +10,7 @@ import {
 import { agentName } from "../agents-hub-catalog";
 import type { EngineChoiceState } from "../engine-flow";
 
-export interface EngineSwitcherProps {
+interface EngineSwitcherProps {
   readonly open: boolean;
   readonly currentEngineId: string | null;
   readonly onCancel: () => void;

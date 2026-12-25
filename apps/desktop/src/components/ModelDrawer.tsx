@@ -7,7 +7,7 @@ import type {
 } from "../../../../packages/hub/src/external-brain-port.ts";
 import { selectableModel, type CatalogTier, type ModelDrawerViewState } from "../model-catalog";
 
-export interface ModelDrawerProps {
+interface ModelDrawerProps {
   readonly open: boolean;
   readonly engineName: string;
   readonly tier: CatalogTier;
