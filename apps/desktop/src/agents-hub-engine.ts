@@ -568,9 +568,10 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           selectedEntry = null;
           pendingRestore = null;
           restoreTarget = null;
-          started = true;
-          runScan(null);
-          return derive();
+          started = false;
+          const view = derive();
+          notify();
+          return view;
         },
         subscribe(listener) {
           if (disposed) return () => {};

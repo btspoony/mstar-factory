@@ -542,6 +542,18 @@ test("stop, reset and dispose invalidate pending discovery and probe results", a
   await settle();
   expect(resetJourney.state().title).toBe("未找到可用的驱动引擎");
   resetJourney.reset();
+  expect(resetJourney.state()).toMatchObject({
+    title: "检查已停止",
+    busy: false,
+    finished: false,
+    choices: [],
+  });
+  expect(resetJourney.state().primaryAction).toMatchObject({ enabled: false });
+  expect(resetJourney.state().secondaryAction?.label).toBe("重新扫描");
+  await settle();
+  expect(resetJourney.state().title).toBe("检查已停止");
+  expect(resetting.calls.discovers()).toBe(1);
+  resetJourney.start();
   expect(resetJourney.state()).toMatchObject({ title: "正在扫描本机驱动引擎", busy: true, finished: false });
   await settle();
   expect(resetJourney.state().title).toBe("未找到可用的驱动引擎");
@@ -781,11 +793,16 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
 
   restored.reset();
   expect(restored.state()).toMatchObject({
-    title: "正在扫描本机驱动引擎",
-    busy: true,
+    title: "检查已停止",
+    busy: false,
     finished: false,
     selectedEngineId: null,
+    choices: [],
   });
+  await settle();
+  expect(restoring.calls.discovers()).toBe(1);
+  restored.start();
+  expect(restored.state()).toMatchObject({ title: "正在扫描本机驱动引擎", busy: true, finished: false });
   await settle();
   expect(restoring.calls.discovers()).toBe(2);
   expect(restoring.calls.probes.map((call) => call.runtime.entry)).toEqual(["codex", "claude"]);
