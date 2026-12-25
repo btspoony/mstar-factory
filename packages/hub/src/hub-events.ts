@@ -884,14 +884,6 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
     });
     markWindow(at);
 
-    bus?.emit({
-      type: "hub.inbox",
-      eventId,
-      sessionKey: input.sessionKey,
-      tier,
-      status: "pending",
-    });
-
     return { tier, disposition: "queued", dedupeKey, reason: "queued-for-flush" };
   }
 
@@ -962,7 +954,8 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
       const flushedAt = now ?? clock();
       const l0Projections = Array.from(l0Pending.values());
       const l1Feed = Array.from(l1Pending.values());
-      const l2Interrupts = Array.from(l2Pending.values());
+      const l2Candidates = Array.from(l2Pending.values());
+      const l2Interrupts: AttentionBatchItem[] = [];
       const suppressedCount = suppressedSinceFlush;
 
       l0Pending.clear();
@@ -973,8 +966,17 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
 
       const activeDb = resolveDb();
       const persistInbox = (item: AttentionBatchItem): void => {
-        if (activeDb === null) return;
-        enqueueInboxEvent(activeDb, {
+        if (activeDb === null) {
+          bus?.emit({
+            type: "hub.inbox",
+            eventId: item.eventId,
+            sessionKey: item.sessionKey,
+            tier: item.tier,
+            status: "pending",
+          });
+          return;
+        }
+        const enqueued = enqueueInboxEvent(activeDb, {
           eventId: item.eventId,
           dedupeKey: item.dedupeKey,
           sessionKey: item.sessionKey,
@@ -990,29 +992,40 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           },
           now: flushedAt,
         });
+        if (enqueued.outcome === "enqueued") {
+          bus?.emit({
+            type: "hub.inbox",
+            eventId: enqueued.event.eventId,
+            sessionKey: item.sessionKey,
+            tier: item.tier,
+            status: enqueued.event.status,
+          });
+        }
       };
 
       for (const item of l1Feed) {
         lastEmittedAt.set(item.dedupeKey, flushedAt);
         persistInbox(item);
       }
-      for (const item of l2Interrupts) {
+      for (const item of l2Candidates) {
         lastEmittedAt.set(item.dedupeKey, flushedAt);
-        persistInbox(item);
+        const conclusion = item.summary.trim().length > 0 ? item.summary : item.eventType;
+        const body = truncateCodePoints(conclusion, L2_MAX_CHARS);
+        const cardInput: AppendOutboxCardInput = {
+          cardId: item.cardId,
+          factoryId: item.factoryId,
+          tier: "L2",
+          conclusion,
+          deliverableRef: item.deliverableRef ?? null,
+          body,
+          ...(item.options !== undefined ? { options: item.options } : {}),
+          now: flushedAt,
+        };
         if (activeDb !== null) {
-          const conclusion = item.summary.trim().length > 0 ? item.summary : item.eventType;
-          const body = truncateCodePoints(conclusion, L2_MAX_CHARS);
-          const appended = appendOutboxCard(activeDb, {
-            cardId: item.cardId,
-            factoryId: item.factoryId,
-            tier: "L2",
-            conclusion,
-            deliverableRef: item.deliverableRef ?? null,
-            body,
-            ...(item.options !== undefined ? { options: item.options } : {}),
-            now: flushedAt,
-          });
+          persistInbox(item);
+          const appended = appendOutboxCard(activeDb, cardInput);
           if (!appended.ok) continue;
+          l2Interrupts.push(item);
           bus?.emit({
             type: "hub.outbox",
             seq: appended.card.seq,
@@ -1021,6 +1034,9 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
             status: "pending",
           });
         } else {
+          if (validateOutboxInput(cardInput) !== null) continue;
+          persistInbox(item);
+          l2Interrupts.push(item);
           outboxSeq += 1;
           bus?.emit({
             type: "hub.outbox",

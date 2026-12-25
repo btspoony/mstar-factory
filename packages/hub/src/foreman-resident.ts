@@ -35,11 +35,13 @@ import {
   composeFirstInput,
   EPISODE_GROWTH_BOUND_BYTES,
   EPISODE_RESERVED_MARGIN_BYTES,
+  EPISODE_WORKING_SET_LIMIT_BYTES,
   FOREMAN_STANDING,
   measureEpisodeWorkingSet,
   neutralizeMarkers,
   type EpisodeWorkingSetMeasure,
 } from "./foreman-working-set.ts";
+import { utf8ByteLength } from "./mindcore-port.ts";
 import {
   OUTCOME_ROTATED,
   OUTCOME_TURN_ABORTED,
@@ -159,6 +161,7 @@ interface TailRow {
 interface ResidentState {
   readonly episodeId: string;
   readonly baseline: string;
+  readonly handoffBlock: string;
   readonly tail: readonly TailRow[];
   readonly admitted: string[];
   session: ExternalBrainSession | null;
@@ -421,12 +424,37 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       byteBudget: EPISODE_BOUNDS.tailBudgetBytes,
     });
 
+  const readHandoffBlock = (): string => {
+    if (handoffHeader === undefined) return "";
+    try {
+      const rawHeader = handoffHeader();
+      if (typeof rawHeader === "string" && rawHeader.trim().length > 0) {
+        const safeHeader = truncateUtf8Bytes(neutralizeMarkers(rawHeader.trim()), HANDOFF_MAX_BYTES);
+        if (safeHeader.length > 0) {
+          return `handoff_header: ${safeHeader}`;
+        }
+      }
+    } catch {
+      // A handoff header lookup failure never prevents opening an episode.
+    }
+    return "";
+  };
+
   const measure = (
     tail: readonly TailRow[],
     admitted: readonly string[],
     candidate: string,
-  ): EpisodeWorkingSetMeasure =>
-    measureEpisodeWorkingSet({ standing: FOREMAN_STANDING, tail, admitted, candidate });
+    handoffBlock = "",
+  ): EpisodeWorkingSetMeasure => {
+    const base = measureEpisodeWorkingSet({ standing: FOREMAN_STANDING, tail, admitted, candidate });
+    if (!base.ok || handoffBlock.length === 0) return base;
+    const baseline = `${base.baseline}${base.baseline.endsWith("\n") ? "" : "\n"}${handoffBlock}`;
+    const bytes = utf8ByteLength(JSON.stringify({ baseline, admitted, candidate }));
+    if (bytes > EPISODE_WORKING_SET_LIMIT_BYTES) {
+      return { ok: false, refusal: "over-bound", bytes, limit: EPISODE_WORKING_SET_LIMIT_BYTES };
+    }
+    return { ok: true, baseline, bytes };
+  };
 
   const clearIdle = (): void => {
     if (idleTimer === null) return;
@@ -637,7 +665,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       });
       state.admitted.push(text, reply);
       state.lastAdmittedAt = now();
-      const after = measure(state.tail, state.admitted, "");
+      const after = measure(state.tail, state.admitted, "", state.handoffBlock);
       if (after.ok) state.projectedBytes = after.bytes;
       endTurn(handle, "completed", reply.length > 0 ? reply : undefined);
       armIdle();
@@ -667,7 +695,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     // The measure reads the turn as delivered; a marker collision is refused, never rewritten into a pass.
     const candidate = input.text;
     let tail = episode?.tail ?? freshTail();
-    let measurement = measure(tail, episode?.admitted ?? [], candidate);
+    let handoffBlock = episode !== null ? episode.handoffBlock : readHandoffBlock();
+    let measurement = measure(tail, episode?.admitted ?? [], candidate, handoffBlock);
     // An overflow on an open episode's projection is a rotation, not a refusal: only a candidate
     // that also overflows a fresh baseline is over-bound.
     if (!measurement.ok && measurement.refusal === "unmeasurable") return refuse(measurement.refusal);
@@ -698,7 +727,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       if (stopping) return refuse("hub-stopping");
       if (latched) return refuse("latched");
       tail = freshTail();
-      measurement = measure(tail, [], candidate);
+      handoffBlock = readHandoffBlock();
+      measurement = measure(tail, [], candidate, handoffBlock);
       if (!measurement.ok) return refuse(measurement.refusal);
       if (!ensureReady()) return refuse("unavailable");
     }
@@ -715,7 +745,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         if (stopping) return refuse("hub-stopping");
         if (latched) return refuse("latched");
         tail = freshTail();
-        measurement = measure(tail, [], candidate);
+        handoffBlock = readHandoffBlock();
+        measurement = measure(tail, [], candidate, handoffBlock);
         if (!measurement.ok) return refuse(measurement.refusal);
       }
     }
@@ -729,27 +760,10 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (episode === null) {
       const episodeId = `resident:${now()}:${++openCount}`;
       openEpisode(db, { factoryId, episodeId, snapshot: JSON.stringify({ standing: FOREMAN_STANDING }) });
-      let handoffBlock = "";
-      if (handoffHeader !== undefined) {
-        try {
-          const rawHeader = handoffHeader();
-          if (typeof rawHeader === "string" && rawHeader.trim().length > 0) {
-            const safeHeader = truncateUtf8Bytes(neutralizeMarkers(rawHeader.trim()), HANDOFF_MAX_BYTES);
-            if (safeHeader.length > 0) {
-              handoffBlock = `handoff_header: ${safeHeader}`;
-            }
-          }
-        } catch {
-          // A handoff header lookup failure never prevents opening an episode.
-        }
-      }
-      const baseline =
-        handoffBlock.length === 0
-          ? measurement.baseline
-          : `${measurement.baseline}${measurement.baseline.endsWith("\n") ? "" : "\n"}${handoffBlock}`;
       episode = {
         episodeId,
-        baseline,
+        baseline: measurement.baseline,
+        handoffBlock,
         tail,
         admitted: [],
         session: null,

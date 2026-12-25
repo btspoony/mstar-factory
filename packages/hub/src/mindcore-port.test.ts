@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCaptureExtensions,
+  DEFAULT_RECALL_CONTEXT_MAX_BYTES,
   driveIngestLoop,
   filterAndRankSuperseded,
   isSupersededRecord,
   profileSubjectIdFor,
   resolveMindDirectory,
   utf8ByteLength,
+  validateMindcoreExtensions,
   type MindcoreHandlePort,
   type MindcoreIngestStep,
   type MindcoreRoleReply,
@@ -25,6 +28,44 @@ describe("utf8ByteLength", () => {
   it("handles unpaired surrogates as 3 bytes (U+FFFD)", () => {
     expect(utf8ByteLength("\ud800")).toBe(3);
     expect(utf8ByteLength("a\ud800b")).toBe(5);
+  });
+});
+
+describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
+  it("builds nested extensions.mindcore.{source_id, quote_span} and preserves extra fields", () => {
+    expect(DEFAULT_RECALL_CONTEXT_MAX_BYTES).toBe(16_384);
+    const built = buildCaptureExtensions(
+      { sourceId: "doc-1", start: 4, end: 18 },
+      { custom: "value", mindcore: { tag: "c1" } },
+    );
+    expect(built).toEqual({
+      ok: true,
+      value: {
+        custom: "value",
+        mindcore: {
+          tag: "c1",
+          source_id: "doc-1",
+          quote_span: { start: 4, end: 18 },
+        },
+      },
+    });
+  });
+
+  it("rejects empty sourceId, invalid spans, non-objects, and flat dotted mindcore.* keys", () => {
+    expect(buildCaptureExtensions({ sourceId: "   ", start: 0, end: 1 }).ok).toBe(false);
+    expect(buildCaptureExtensions({ sourceId: "doc-1", start: -1, end: 1 }).ok).toBe(false);
+    expect(buildCaptureExtensions({ sourceId: "doc-1", start: 5, end: 4 }).ok).toBe(false);
+    expect(buildCaptureExtensions({ sourceId: "doc-1", start: 0.5, end: 4 }).ok).toBe(false);
+    expect(buildCaptureExtensions({ sourceId: "doc-1", start: 0, end: 4 }, "bad").ok).toBe(false);
+    expect(
+      buildCaptureExtensions({ sourceId: "doc-1", start: 0, end: 4 }, { "mindcore.source_id": "x" })
+        .ok,
+    ).toBe(false);
+    expect(validateMindcoreExtensions({ "mindcore.quote_span": { start: 0, end: 1 } }).ok).toBe(
+      false,
+    );
+    expect(validateMindcoreExtensions(["not-an-object"]).ok).toBe(false);
+    expect(validateMindcoreExtensions({ mindcore: "not-an-object" }).ok).toBe(false);
   });
 });
 

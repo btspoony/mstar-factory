@@ -90,6 +90,65 @@ export interface MindcoreContextPack {
   readonly truncated?: boolean;
 }
 
+/** Default `recallContext` budget in UTF-8 bytes (raised from 8 KiB to avoid starving knowledge). */
+export const DEFAULT_RECALL_CONTEXT_MAX_BYTES = 16_384;
+
+/** Wire selection modes accepted by `mindcore-nshm` `recallContext`. */
+export type MindcoreSelectionMode = "subject_all" | "shared_only" | "selected_contexts";
+
+/** Wire review actions accepted by `mindcore-nshm` `review`. */
+export type MindcoreReviewAction = "promote" | "fragment" | "drop";
+
+/** Caller-facing review decisions accepted by `MindcoreHandlePort.review`. */
+export type MindcoreReviewDecision =
+  | "promote"
+  | "fragment"
+  | "drop"
+  | "approve"
+  | "accept"
+  | "reject"
+  | "defer";
+
+/** Source anchor metadata placed under nested `extensions.mindcore.{source_id, quote_span}`. */
+export interface MindcoreSourceAnchor {
+  readonly sourceId: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Input for saving a Mind's profile definition (`saveProfile`). */
+export interface MindcoreProfileInput {
+  readonly name: string;
+  readonly tags: readonly string[];
+  readonly description?: string | null;
+  readonly aliases: readonly string[];
+}
+
+/** Saved Mind profile definition returned by `saveProfile`. */
+export interface MindcoreProfileView {
+  readonly name: string;
+  readonly tags: readonly string[];
+  readonly description?: string | null;
+  readonly aliases: readonly string[];
+  readonly profileDigest: string;
+  readonly savedAt: string;
+}
+
+/** Settled artifact ids contributed by a single ingest run. */
+export interface MindcoreRunContributions {
+  readonly runId: string;
+  readonly memoryRecordIds: readonly string[];
+  readonly knowledgeEntryIds: readonly string[];
+  readonly cognitionAppendSeqs: readonly number[];
+  readonly revisedCognitionAppendSeqs: readonly number[];
+}
+
+/** One bounded page of a Mind's Knowledge collection. */
+export interface MindcoreKnowledgePage {
+  readonly entries: readonly MindcoreKnowledgeEntry[];
+  readonly nextCursor?: string | null;
+}
+
 /**
  * Request passed to `recallContext`.
  *
@@ -97,8 +156,14 @@ export interface MindcoreContextPack {
  */
 export interface MindcoreRecallContextRequest {
   readonly query: string;
-  /** Budget in UTF-8 bytes (1 byte == 1 Mindcore token). */
-  readonly maxBytes: number;
+  /** Budget in UTF-8 bytes (1 byte == 1 Mindcore token). Defaults to `DEFAULT_RECALL_CONTEXT_MAX_BYTES`. */
+  readonly maxBytes?: number;
+  /** Read selection mode sent as `recall.selection.mode`. Defaults to `"subject_all"`. */
+  readonly selectionMode?: MindcoreSelectionMode;
+  /** Context ids forwarded when `selectionMode` is `"selected_contexts"`. */
+  readonly contextIds?: readonly string[];
+  /** When `false`, skips the `knowledgeListPage` fallback merge when `pack.knowledge` is empty. */
+  readonly includeKnowledgeFallback?: boolean;
   /** When `true`, superseded/tombstoned items are kept but strictly ranked after active ones. */
   readonly includeSuperseded?: boolean;
   readonly kinds?: readonly string[];
@@ -118,6 +183,7 @@ export interface MindcoreCaptureRequest {
   readonly kind?: string;
   readonly content: string;
   readonly subjectId?: string;
+  readonly sourceAnchor?: MindcoreSourceAnchor;
   readonly provenance?: unknown;
   readonly extensions?: unknown;
 }
@@ -125,7 +191,7 @@ export interface MindcoreCaptureRequest {
 /** Input for reviewing a candidate memory record (serialized per `mindId` in the bridge). */
 export interface MindcoreReviewRequest {
   readonly candidateId: string;
-  readonly decision: "accept" | "reject" | "supersede" | "defer" | string;
+  readonly decision: MindcoreReviewDecision;
   readonly reason?: string;
   readonly supersedesId?: string;
   readonly payload?: unknown;
@@ -135,6 +201,8 @@ export interface MindcoreReviewRequest {
 export interface MindcoreAbsorbRequest {
   readonly runId?: string;
   readonly candidateIds?: readonly string[];
+  readonly sourceAnchor?: MindcoreSourceAnchor;
+  readonly extensions?: unknown;
   readonly payload?: unknown;
 }
 
@@ -255,6 +323,11 @@ export interface MindcoreHandlePort {
   ingestStep(runId: string): Promise<MindcoreResult<MindcoreIngestStep>>;
   ingestAnswer(runId: string, reply: MindcoreRoleReply): Promise<MindcoreResult<MindcoreIngestStatus>>;
   ingestStatus(runId: string): Promise<MindcoreResult<MindcoreIngestStatus>>;
+  runContributions(runId: string): Promise<MindcoreResult<MindcoreRunContributions>>;
+  knowledgeListPage(options?: {
+    readonly limit?: number;
+    readonly cursor?: string | null;
+  }): Promise<MindcoreResult<MindcoreKnowledgePage>>;
   close(): Promise<MindcoreResult<void>>;
 }
 
@@ -265,6 +338,7 @@ export interface MindcoreClientPort {
   createMind(request: MindcoreCreateMindRequest): Promise<MindcoreResult<MindcoreMindInfo>>;
   getMind(mindId: string): Promise<MindcoreResult<MindcoreMindInfo | null>>;
   listMinds(): Promise<MindcoreResult<readonly MindcoreMindInfo[]>>;
+  saveProfile(mindId: string, input: MindcoreProfileInput): Promise<MindcoreResult<MindcoreProfileView>>;
   openMind(mindId: string): Promise<MindcoreResult<MindcoreHandlePort>>;
   openMindAs(mindId: string, principalId: string): Promise<MindcoreResult<MindcoreHandlePort>>;
   close(): Promise<MindcoreResult<void>>;
@@ -446,9 +520,145 @@ export function isSupersededRecord(record: MindcoreSupersedable): boolean {
   return false;
 }
 
+const DOTTED_MINDCORE_KEY_PREFIX = "mindcore.";
+
+function validateQuoteSpan(
+  span: unknown,
+): MindcoreResult<{ readonly start: number; readonly end: number }> {
+  if (!isPlainObject(span)) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "Mindcore quote_span must be a plain object.",
+    };
+  }
+  const { start, end } = span;
+  if (
+    typeof start !== "number" ||
+    !Number.isInteger(start) ||
+    start < 0 ||
+    typeof end !== "number" ||
+    !Number.isInteger(end) ||
+    end < start
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "Mindcore quote_span requires integer start >= 0 and end >= start.",
+    };
+  }
+  return { ok: true, value: { start, end } };
+}
+
+/**
+ * Validates caller-supplied `extensions`, rejecting non-objects and flat dotted keys such as
+ * `"mindcore.source_id"` or `"mindcore.quote_span"`.
+ */
+export function validateMindcoreExtensions(
+  extensions: unknown,
+): MindcoreResult<Record<string, unknown> | undefined> {
+  if (extensions === undefined || extensions === null) {
+    return { ok: true, value: undefined };
+  }
+  if (!isPlainObject(extensions)) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "Mindcore extensions must be a plain object.",
+    };
+  }
+  for (const key of Object.keys(extensions)) {
+    if (key.startsWith(DOTTED_MINDCORE_KEY_PREFIX)) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: "Mindcore extensions must nest under extensions.mindcore instead of flat dotted keys.",
+      };
+    }
+  }
+  if (extensions.mindcore !== undefined) {
+    if (!isPlainObject(extensions.mindcore)) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: "Mindcore extensions.mindcore must be a plain object.",
+      };
+    }
+    const mc = extensions.mindcore;
+    if (
+      mc.source_id !== undefined &&
+      (typeof mc.source_id !== "string" || mc.source_id.trim().length === 0)
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: "Mindcore extensions.mindcore.source_id must be a non-empty string.",
+      };
+    }
+    if (mc.quote_span !== undefined) {
+      const spanCheck = validateQuoteSpan(mc.quote_span);
+      if (!spanCheck.ok) return spanCheck;
+    }
+  }
+  return { ok: true, value: extensions };
+}
+
+/**
+ * Builds nested `extensions.mindcore.{source_id, quote_span}` for `capture`/`absorb`,
+ * validating integer `start >= 0`, `end >= start`, non-empty `sourceId`, and rejecting
+ * non-object `extra` or flat dotted keys such as `"mindcore.source_id"`.
+ */
+export function buildCaptureExtensions(
+  anchor: MindcoreSourceAnchor,
+  extra?: unknown,
+): MindcoreResult<Record<string, unknown>> {
+  if (typeof anchor.sourceId !== "string" || anchor.sourceId.trim().length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "Mindcore sourceAnchor.sourceId must be a non-empty string.",
+    };
+  }
+  if (
+    typeof anchor.start !== "number" ||
+    !Number.isInteger(anchor.start) ||
+    anchor.start < 0 ||
+    typeof anchor.end !== "number" ||
+    !Number.isInteger(anchor.end) ||
+    anchor.end < anchor.start
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "Mindcore sourceAnchor requires integer start >= 0 and end >= start.",
+    };
+  }
+  const extraCheck = validateMindcoreExtensions(extra);
+  if (!extraCheck.ok) {
+    return extraCheck;
+  }
+  const baseExtra = extraCheck.value ?? {};
+  const existingMindcore = isPlainObject(baseExtra.mindcore) ? baseExtra.mindcore : {};
+  return {
+    ok: true,
+    value: {
+      ...baseExtra,
+      mindcore: {
+        ...existingMindcore,
+        source_id: anchor.sourceId,
+        quote_span: { start: anchor.start, end: anchor.end },
+      },
+    },
+  };
+}
+
 /**
  * Removes superseded/tombstoned entries by default. When `includeSuperseded` is `true`,
  * stably partitions active entries strictly before superseded entries.
+ *
+ * Note: `mindcore-nshm@0ea5c933` currently returns `extensions: {}` and `tombstone: null`
+ * on readback, so superseded filtering takes effect once upstream exposes those fields
+ * (tracked under I-000389).
  */
 export function filterAndRankSuperseded<T extends MindcoreSupersedable>(
   items: readonly T[],

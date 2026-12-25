@@ -2194,6 +2194,8 @@ function fakeMindHandle(mindId: string, onClose: () => Promise<void>): MindcoreH
     ingestStep: unsupported,
     ingestAnswer: unsupported,
     ingestStatus: unsupported,
+    runContributions: unsupported,
+    knowledgeListPage: unsupported,
     close: async () => {
       await onClose();
       return { ok: true, value: undefined };
@@ -2522,6 +2524,16 @@ test("default attentionGate persists worker exit and L2 cards durably to hub_inb
   ];
   await hub.listWorkers({ factoryId: FACTORY });
 
+  // B4: listWorkers flushes worker.exited immediately into hub_inbox.
+  const exitRowsImmediately = listInboxEvents(db, { factoryId: FACTORY });
+  const exitRow = exitRowsImmediately.find((row) => row.eventType === "worker.exited");
+  expect(exitRow).toBeDefined();
+  expect(JSON.parse(exitRow!.payloadJson)).toMatchObject({
+    dispatchId,
+    state: "finished",
+    reclaimStatus: "unverified",
+  });
+
   hub.attentionGate.ingest({
     sessionKey: FACTORY,
     factoryId: FACTORY,
@@ -2534,17 +2546,10 @@ test("default attentionGate persists worker exit and L2 cards durably to hub_inb
 
   nowMs += 2_000;
   const flushed = hub.attentionGate.flush(nowMs);
-  expect(flushed.l1Feed).toHaveLength(1);
+  expect(flushed.l1Feed).toHaveLength(0);
   expect(flushed.l2Interrupts).toHaveLength(1);
 
   const inboxRows = listInboxEvents(db, { factoryId: FACTORY });
-  const exitRow = inboxRows.find((row) => row.eventType === "worker.exited");
-  expect(exitRow).toBeDefined();
-  expect(JSON.parse(exitRow!.payloadJson)).toMatchObject({
-    dispatchId,
-    state: "finished",
-    reclaimStatus: "unverified",
-  });
   expect(inboxRows.find((row) => row.eventType === "approval.required")?.tier).toBe("L2");
 
   const outboxRows = readOutboxFromCursor(db, 0);
@@ -2557,4 +2562,81 @@ test("default attentionGate persists worker exit and L2 cards durably to hub_inb
     body: "Approve merge",
   });
   await hub.dispose();
+});
+
+test("dispose flushes pending attentionGate events before closing db and listWorkers uses killWorker reclaimProof", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let workers: WorkerSnapshot[] = [];
+    const fake = fakeFactoryExec({
+      listWorkers: async () => ({ ok: true, value: { workers } }),
+      killWorker: async () => ({
+        ok: true,
+        value: {
+          killed: true,
+          state: "finished",
+          reclaimProof: { class: "Reclaimed", treeExit: "gone" },
+        } as { killed: boolean; state: string },
+      }),
+    });
+    let nowMs = 5_000;
+    const hub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: fake.port,
+      now: () => nowMs,
+    });
+    await mounted(hub);
+    await hub.attachRepo("/fixture/repo");
+
+    const dispatchId = `${FACTORY}/o1/c2/1`;
+    await hub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c2", attemptNo: 1, dispatchId, workerProfile: "omp" },
+      dispatchText("c2", "Kill with proof"),
+    );
+    await hub.killWorker({
+      address: "t7",
+      expectedFactoryId: FACTORY,
+      expectedCellId: "c2",
+      expectedDispatchId: dispatchId,
+    });
+    workers = [
+      {
+        address: "t7",
+        name: "mf-worker",
+        state: "finished",
+        labels: { factory_id: FACTORY, dispatch_id: dispatchId, owner_app: "mstar-factory" },
+      },
+    ];
+    await hub.listWorkers({ factoryId: FACTORY });
+
+    const exitRow = listInboxEvents(shared, { factoryId: FACTORY }).find(
+      (row) => row.eventType === "worker.exited",
+    );
+    expect(exitRow).toBeDefined();
+    expect(JSON.parse(exitRow!.payloadJson)).toMatchObject({
+      dispatchId,
+      state: "finished",
+      reclaimStatus: "reclaimed",
+    });
+
+    // Queue an unflushed L1 event and verify dispose() persists it before closing db.
+    hub.attentionGate.ingest({
+      sessionKey: FACTORY,
+      factoryId: FACTORY,
+      source: "worker",
+      eventType: "task.completed",
+      summary: "Pending before dispose",
+      at: nowMs,
+    });
+    await hub.dispose();
+
+    const rowsAfterDispose = listInboxEvents(shared, { factoryId: FACTORY });
+    expect(rowsAfterDispose.some((row) => row.eventType === "task.completed")).toBe(true);
+  } finally {
+    db.close();
+  }
 });

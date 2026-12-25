@@ -41,23 +41,32 @@ import type {
   IngestAnswerInput,
   IngestStatusView,
   IngestStep,
+  KnowledgeEntryPageView,
   KnowledgeEntryView,
+  KnowledgeListPageOptions,
   MemoryRecordView,
   MemoryRecordsPageView,
   MindcoreRefusal,
   MindInfo,
   OpenClientOptions,
+  ProfileInput,
+  ProfileView,
   RecallContextInput,
   RecordsListInput,
   ReviewWriteRequest,
   ReviewWriteResult,
+  RunContributions,
   StartIngestRequest,
 } from "mindcore";
 import {
+  buildCaptureExtensions,
   DEFAULT_INGEST_MAX_OUTPUT_BYTES,
+  DEFAULT_RECALL_CONTEXT_MAX_BYTES,
   filterAndRankSuperseded,
   profileSubjectIdFor,
   resolveMindDirectory,
+  utf8ByteLength,
+  validateMindcoreExtensions,
   type MindcoreAbsorbRequest,
   type MindcoreAccessMode,
   type MindcoreAdoptRequest,
@@ -72,14 +81,19 @@ import {
   type MindcoreIngestStep,
   type MindcoreIssueGrantRequest,
   type MindcoreKnowledgeEntry,
+  type MindcoreKnowledgePage,
   type MindcoreListProfileRecordsOptions,
   type MindcoreMemoryRecord,
   type MindcoreMindInfo,
   type MindcoreOpenMode,
+  type MindcoreProfileInput,
+  type MindcoreProfileView,
   type MindcoreRecallContextRequest,
   type MindcoreResult,
+  type MindcoreReviewAction,
   type MindcoreReviewRequest,
   type MindcoreRoleReply,
+  type MindcoreRunContributions,
   type MindcoreScope,
   type MindcoreStartIngestRequest,
 } from "../../../packages/hub/src/mindcore-port.ts";
@@ -102,6 +116,8 @@ export interface MindcoreNativeHandle {
   ingestStep(runId: string): Promise<IngestStep>;
   ingestAnswer(input: IngestAnswerInput): Promise<IngestStep>;
   ingestStatus(runId: string): Promise<IngestStatusView>;
+  runContributions(runId: string): Promise<RunContributions>;
+  knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>;
   close(): void;
 }
 
@@ -112,6 +128,7 @@ export interface MindcoreNativeClient {
   createMind(options?: CreateMindOptions | null): Promise<MindInfo>;
   getMind(mindId: string): Promise<MindInfo>;
   listMinds(): Promise<MindInfo[]>;
+  saveProfile(mindId: string, input: ProfileInput): Promise<ProfileView>;
   openMind(mindId: string): Promise<MindcoreNativeHandle>;
   openMindAs(mindId: string, principalId: string): Promise<MindcoreNativeHandle>;
   close(): Promise<void>;
@@ -388,6 +405,56 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const VALID_REVIEW_ACTIONS: ReadonlySet<string> = new Set<MindcoreReviewAction>([
+  "promote",
+  "fragment",
+  "drop",
+]);
+
+function mapReviewDecision(
+  request: MindcoreReviewRequest,
+): MindcoreResult<Record<string, unknown>> {
+  const payloadObj = isPlainRecord(request.payload) ? request.payload : {};
+  if (payloadObj.decision !== undefined) {
+    if (
+      isPlainRecord(payloadObj.decision) &&
+      typeof payloadObj.decision.action === "string" &&
+      VALID_REVIEW_ACTIONS.has(payloadObj.decision.action)
+    ) {
+      return { ok: true, value: payloadObj.decision };
+    }
+    return fail(
+      "INVALID_INPUT",
+      "Mindcore review payload.decision must specify action promote, fragment, or drop.",
+    );
+  }
+  switch (request.decision) {
+    case "promote":
+    case "approve":
+    case "accept":
+      return { ok: true, value: { action: "promote" } };
+    case "fragment":
+      return { ok: true, value: { action: "fragment" } };
+    case "drop":
+    case "reject":
+    case "defer":
+      return { ok: true, value: { action: "drop" } };
+    default:
+      return fail(
+        "INVALID_INPUT",
+        "Mindcore review decision must map to promote, fragment, or drop.",
+      );
+  }
+}
+
+function measureMemoryRecordBytes(record: MindcoreMemoryRecord): number {
+  return utf8ByteLength(record.content);
+}
+
+function measureKnowledgeEntryBytes(entry: MindcoreKnowledgeEntry): number {
+  return utf8ByteLength(entry.title ?? entry.key ?? "") + utf8ByteLength(entry.content);
+}
+
 /**
  * Per-`mindId` async mutex queue so concurrent `review`, `absorb`, and `adopt`
  * calls converge serially with zero races.
@@ -481,17 +548,22 @@ export async function createMindcoreBridge(
         request: MindcoreRecallContextRequest,
       ): Promise<MindcoreResult<MindcoreContextPack>> {
         if (
-          !Number.isFinite(request.maxBytes) ||
-          request.maxBytes <= 0 ||
-          Math.floor(request.maxBytes) <= 0
+          request.maxBytes !== undefined &&
+          (!Number.isFinite(request.maxBytes) ||
+            request.maxBytes <= 0 ||
+            Math.floor(request.maxBytes) <= 0)
         ) {
           return fail("INVALID_INPUT", "Mindcore recallContext maxBytes must be a positive number.");
         }
-        const maxTokens = Math.floor(request.maxBytes);
+        const maxTokens =
+          request.maxBytes !== undefined
+            ? Math.floor(request.maxBytes)
+            : DEFAULT_RECALL_CONTEXT_MAX_BYTES;
+        const mode = request.selectionMode ?? "subject_all";
         const selection =
-          request.kinds !== undefined && request.kinds.length > 0
-            ? { kinds: [...request.kinds] }
-            : {};
+          mode === "selected_contexts" && request.contextIds && request.contextIds.length > 0
+            ? { mode, context_ids: [...request.contextIds] }
+            : { mode };
 
         try {
           const pack = await nativeHandle.recallContext({
@@ -507,21 +579,110 @@ export async function createMindcoreBridge(
             maxTokens,
           });
 
-          const records = filterAndRankSuperseded(
+          let records = filterAndRankSuperseded(
             pack.records.map(mapMemoryRecord),
             { includeSuperseded: request.includeSuperseded },
           );
-          const knowledge = filterAndRankSuperseded(
+          let knowledge = filterAndRankSuperseded(
             pack.knowledge.map(mapKnowledgeEntry),
             { includeSuperseded: request.includeSuperseded },
           );
+          let totalBytes = pack.tokensUsed;
+          let truncated: boolean | undefined;
+
+          // B5 (F3 knowledge starvation fix): verbose memory records can starve pack.knowledge to 0.
+          if (request.includeKnowledgeFallback !== false && pack.knowledge.length === 0) {
+            const page = await nativeHandle.knowledgeListPage({ limit: 64 });
+            const fallbackCandidates = filterAndRankSuperseded(
+              page.entries.map(mapKnowledgeEntry),
+              { includeSuperseded: request.includeSuperseded },
+            );
+
+            if (fallbackCandidates.length > 0) {
+              const recordBytes = records.map(measureMemoryRecordBytes);
+              const totalRecordBytes = recordBytes.reduce((sum, n) => sum + n, 0);
+              const usedByRecords = Math.max(pack.tokensUsed, totalRecordBytes);
+
+              const mergedKnowledge: MindcoreKnowledgeEntry[] = [];
+              let knowledgeBytes = 0;
+
+              // First try fitting fallback knowledge into remaining budget without trimming records.
+              const remaining = Math.max(0, maxTokens - usedByRecords);
+              for (const entry of fallbackCandidates) {
+                const entryBytes = measureKnowledgeEntryBytes(entry);
+                if (knowledgeBytes + entryBytes <= remaining) {
+                  mergedKnowledge.push(entry);
+                  knowledgeBytes += entryBytes;
+                }
+              }
+
+              if (mergedKnowledge.length > 0) {
+                knowledge = mergedKnowledge;
+                totalBytes = usedByRecords + knowledgeBytes;
+                if (mergedKnowledge.length < fallbackCandidates.length) truncated = true;
+              } else if (records.length > 0) {
+                // Memory records starved knowledge to 0: reserve up to half of maxTokens for active
+                // knowledge so recallContext returns both active knowledge and active memory within maxTokens.
+                const knowledgeShare = Math.floor(maxTokens / 2);
+                for (const entry of fallbackCandidates) {
+                  const entryBytes = measureKnowledgeEntryBytes(entry);
+                  if (knowledgeBytes + entryBytes <= knowledgeShare) {
+                    mergedKnowledge.push(entry);
+                    knowledgeBytes += entryBytes;
+                  }
+                }
+                if (mergedKnowledge.length === 0) {
+                  const firstFit = fallbackCandidates.find(
+                    (entry) => measureKnowledgeEntryBytes(entry) <= maxTokens,
+                  );
+                  if (firstFit !== undefined) {
+                    mergedKnowledge.push(firstFit);
+                    knowledgeBytes = measureKnowledgeEntryBytes(firstFit);
+                  }
+                }
+
+                const keptRecords: MindcoreMemoryRecord[] = [];
+                let keptRecordBytes = 0;
+                const recordBudget = Math.max(0, maxTokens - knowledgeBytes);
+                for (let i = 0; i < records.length; i += 1) {
+                  const rBytes = recordBytes[i] ?? 0;
+                  if (keptRecordBytes + rBytes <= recordBudget) {
+                    keptRecords.push(records[i]!);
+                    keptRecordBytes += rBytes;
+                  }
+                }
+
+                knowledge = mergedKnowledge;
+                records = keptRecords;
+                totalBytes = keptRecordBytes + knowledgeBytes;
+                if (
+                  mergedKnowledge.length < fallbackCandidates.length ||
+                  keptRecords.length < pack.records.length
+                ) {
+                  truncated = true;
+                }
+              } else {
+                for (const entry of fallbackCandidates) {
+                  const entryBytes = measureKnowledgeEntryBytes(entry);
+                  if (knowledgeBytes + entryBytes <= maxTokens) {
+                    mergedKnowledge.push(entry);
+                    knowledgeBytes += entryBytes;
+                  }
+                }
+                knowledge = mergedKnowledge;
+                totalBytes = knowledgeBytes;
+                if (mergedKnowledge.length < fallbackCandidates.length) truncated = true;
+              }
+            }
+          }
 
           return {
             ok: true,
             value: {
               records,
               knowledge,
-              totalBytes: pack.tokensUsed,
+              totalBytes,
+              ...(truncated !== undefined ? { truncated } : {}),
             },
           };
         } catch (error) {
@@ -552,13 +713,20 @@ export async function createMindcoreBridge(
       },
 
       async capture(request: MindcoreCaptureRequest): Promise<MindcoreResult<unknown>> {
+        const extResult =
+          request.sourceAnchor !== undefined
+            ? buildCaptureExtensions(request.sourceAnchor, request.extensions)
+            : validateMindcoreExtensions(request.extensions);
+        if (!extResult.ok) {
+          return extResult;
+        }
         try {
           const result = await nativeHandle.capture({
             idempotencyKey: request.idempotencyKey ?? nextKey("capture"),
             subject: request.subjectId ?? profileSubjectIdFor(mindId),
             text: request.content,
             ...(request.kind !== undefined ? { kindHint: request.kind } : {}),
-            ...(request.extensions !== undefined ? { extensions: request.extensions } : {}),
+            ...(extResult.value !== undefined ? { extensions: extResult.value } : {}),
           });
           return { ok: true, value: result };
         } catch (error) {
@@ -573,21 +741,15 @@ export async function createMindcoreBridge(
             typeof payloadObj.idempotencyKey === "string" && payloadObj.idempotencyKey.length > 0
               ? payloadObj.idempotencyKey
               : nextKey("review");
-          const decision =
-            payloadObj.decision !== undefined
-              ? payloadObj.decision
-              : {
-                  outcome: request.decision,
-                  ...(request.reason !== undefined ? { reason: request.reason } : {}),
-                  ...(request.supersedesId !== undefined
-                    ? { supersedesId: request.supersedesId }
-                    : {}),
-                };
+          const decisionResult = mapReviewDecision(request);
+          if (!decisionResult.ok) {
+            return decisionResult;
+          }
           try {
             const result = await nativeHandle.review({
               idempotencyKey,
               candidateId: request.candidateId,
-              decision,
+              decision: decisionResult.value,
             });
             return { ok: true, value: result };
           } catch (error) {
@@ -608,6 +770,14 @@ export async function createMindcoreBridge(
               ? payloadObj.subject
               : profileSubjectIdFor(mindId);
           const text = typeof payloadObj.text === "string" ? payloadObj.text : "";
+          const rawExtensions = request?.extensions ?? payloadObj.extensions;
+          const extResult =
+            request?.sourceAnchor !== undefined
+              ? buildCaptureExtensions(request.sourceAnchor, rawExtensions)
+              : validateMindcoreExtensions(rawExtensions);
+          if (!extResult.ok) {
+            return extResult;
+          }
           try {
             const result = await nativeHandle.absorb({
               idempotencyKey,
@@ -615,7 +785,7 @@ export async function createMindcoreBridge(
               text,
               ...(typeof payloadObj.context === "string" ? { context: payloadObj.context } : {}),
               ...(typeof payloadObj.kindHint === "string" ? { kindHint: payloadObj.kindHint } : {}),
-              ...(payloadObj.extensions !== undefined ? { extensions: payloadObj.extensions } : {}),
+              ...(extResult.value !== undefined ? { extensions: extResult.value } : {}),
             });
             return { ok: true, value: result };
           } catch (error) {
@@ -798,6 +968,55 @@ export async function createMindcoreBridge(
         }
       },
 
+      async runContributions(runId: string): Promise<MindcoreResult<MindcoreRunContributions>> {
+        if (typeof runId !== "string" || runId.trim().length === 0) {
+          return fail("INVALID_INPUT", "Mindcore runId must be non-empty.");
+        }
+        try {
+          const view = await nativeHandle.runContributions(runId);
+          return {
+            ok: true,
+            value: {
+              runId: view.runId,
+              memoryRecordIds: [...view.memoryRecordIds],
+              knowledgeEntryIds: [...view.knowledgeEntryIds],
+              cognitionAppendSeqs: [...view.cognitionAppendSeqs],
+              revisedCognitionAppendSeqs: [...view.revisedCognitionAppendSeqs],
+            },
+          };
+        } catch (error) {
+          return translateError(binding, error);
+        }
+      },
+
+      async knowledgeListPage(opts?: {
+        readonly limit?: number;
+        readonly cursor?: string | null;
+      }): Promise<MindcoreResult<MindcoreKnowledgePage>> {
+        const limit = opts?.limit ?? 64;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 512) {
+          return fail(
+            "INVALID_INPUT",
+            "Mindcore knowledgeListPage limit must be an integer between 1 and 512.",
+          );
+        }
+        try {
+          const page = await nativeHandle.knowledgeListPage({
+            limit,
+            ...(opts?.cursor !== undefined ? { cursor: opts.cursor } : {}),
+          });
+          return {
+            ok: true,
+            value: {
+              entries: filterAndRankSuperseded(page.entries.map(mapKnowledgeEntry)),
+              nextCursor: page.nextCursor ?? null,
+            },
+          };
+        } catch (error) {
+          return translateError(binding, error);
+        }
+      },
+
       async close(): Promise<MindcoreResult<void>> {
         try {
           nativeHandle.close();
@@ -855,6 +1074,37 @@ export async function createMindcoreBridge(
       try {
         const rows = await nativeClient.listMinds();
         return { ok: true, value: rows.map(mapMindInfo) };
+      } catch (error) {
+        return translateError(binding, error);
+      }
+    },
+
+    async saveProfile(
+      mindId: string,
+      input: MindcoreProfileInput,
+    ): Promise<MindcoreResult<MindcoreProfileView>> {
+      const trimmedName = typeof input.name === "string" ? input.name.trim() : "";
+      if (trimmedName.length === 0) {
+        return fail("INVALID_INPUT", "Mindcore profile name must be non-empty.");
+      }
+      try {
+        const view = await nativeClient.saveProfile(mindId, {
+          name: trimmedName,
+          tags: [...input.tags],
+          ...(input.description !== undefined ? { description: input.description } : {}),
+          aliases: [...input.aliases],
+        });
+        return {
+          ok: true,
+          value: {
+            name: view.name,
+            tags: [...view.tags],
+            ...(view.description !== undefined ? { description: view.description } : {}),
+            aliases: [...view.aliases],
+            profileDigest: view.profileDigest,
+            savedAt: view.savedAt,
+          },
+        };
       } catch (error) {
         return translateError(binding, error);
       }

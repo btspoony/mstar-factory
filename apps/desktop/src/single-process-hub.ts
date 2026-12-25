@@ -271,6 +271,24 @@ interface TrackedDispatch {
   readonly factoryId: string;
   readonly dispatchId: string;
   readonly worktreeHandle: string;
+  readonly workerAddress?: string;
+}
+
+function extractReclaimProof(value: WorkerKill): ReclaimProofLike {
+  const record = value as unknown as Record<string, unknown>;
+  const nested = record.reclaimProof ?? record.reclaim_proof;
+  if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+    return nested as ReclaimProofLike;
+  }
+  if (typeof record.treeExit === "string" || typeof record.tree_exit === "string") {
+    return {
+      ...(typeof record.class === "string" ? { class: record.class } : {}),
+      ...(record.treeExit !== undefined ? { treeExit: record.treeExit as string } : {}),
+      ...(record.tree_exit !== undefined ? { tree_exit: record.tree_exit as string } : {}),
+    };
+  }
+  // `factory-exec` WorkerKill only reports `{ killed, state }` without a tree-exit proof.
+  return { class: "Unverified", treeExit: "unverified" };
 }
 
 /** Every live mount holds itself here for the updater's active-work gate and the console lookup. */
@@ -304,6 +322,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       : options.factoryExec ?? createFactoryExec({ native: null });
   const mountedRepos = new Map<string, AttachedRepo>();
   const trackedDispatches = new Map<string, TrackedDispatch>();
+  const reclaimProofs = new Map<string, ReclaimProofLike>();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
   let port: ExternalBrainPort | null = null;
@@ -562,12 +581,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         report("scheduler drain failed", cause);
       }
       if (compactor !== null) {
+        const currentCompactor = compactor;
+        compactor = null;
         try {
-          await compactor.waitForIdle();
+          await currentCompactor.waitForIdle();
         } catch (cause) {
           report("handoff compactor drain failed", cause);
         }
-        compactor = null;
+      }
+      try {
+        attentionGate.flush(now());
+      } catch (cause) {
+        report("attention gate flush failed", cause);
       }
       for (const [factoryIdValue, mindHandle] of [...cachedFactoryMinds.entries()]) {
         cachedFactoryMinds.delete(factoryIdValue);
@@ -699,6 +724,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           factoryId: ctx.factoryId,
           dispatchId: ctx.dispatchId,
           worktreeHandle,
+          workerAddress: worker.value.address,
         });
         const snapshot: WorkerSnapshot = {
           address: worker.value.address,
@@ -981,6 +1007,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     listWorkers: async (request) => {
       const result = await factoryExec.listWorkers(request);
       if (!result.ok) return result;
+      let ingestedExit = false;
       for (const tracked of [...trackedDispatches.values()]) {
         if (tracked.factoryId !== request.factoryId) continue;
         const worker = result.value.workers.find(
@@ -1004,8 +1031,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           report("worker exit head verification failed", cause);
         }
         const workerState = worker?.state ?? "absent";
+        const addressKey = worker?.address ?? tracked.workerAddress;
+        const reclaimProof =
+          reclaimProofs.get(tracked.dispatchId) ??
+          (addressKey !== undefined ? reclaimProofs.get(addressKey) : undefined) ??
+          null;
+        reclaimProofs.delete(tracked.dispatchId);
+        if (addressKey !== undefined) reclaimProofs.delete(addressKey);
+        if (tracked.workerAddress !== undefined) reclaimProofs.delete(tracked.workerAddress);
         const reportBlock = formatWorkerReportBlock(
           `worker ${tracked.dispatchId} state=${workerState} head_check=${verification.ok ? "ok" : verification.code}`,
+          reclaimProof,
         );
         try {
           attentionGate.ingest({
@@ -1026,8 +1062,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             },
             at: now(),
           });
+          ingestedExit = true;
         } catch (cause) {
           report("worker exit attention gate ingest failed", cause);
+        }
+      }
+      if (ingestedExit) {
+        try {
+          attentionGate.flush(now());
+        } catch (cause) {
+          report("worker exit attention gate flush failed", cause);
         }
       }
       return result;
@@ -1040,7 +1084,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return { ok: true, value: formatWorkerReportBlock(result.value.text, reclaimProof) };
     },
     sendToWorker: (request) => factoryExec.sendToWorker(request),
-    killWorker: (request) => factoryExec.killWorker(request),
+    killWorker: async (request) => {
+      const result = await factoryExec.killWorker(request);
+      if (result.ok) {
+        const proof = extractReclaimProof(result.value);
+        reclaimProofs.set(request.address, proof);
+        if (request.expectedDispatchId.length > 0) {
+          reclaimProofs.set(request.expectedDispatchId, proof);
+        }
+      }
+      return result;
+    },
     dispatchIntent,
     listIntents: (factoryIdValue) => {
       const handle = db;

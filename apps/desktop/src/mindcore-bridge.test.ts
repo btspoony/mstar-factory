@@ -1,4 +1,19 @@
+import { exists, readdir, rmdir, unlink } from "fs/promises";
 import { expect, test } from "nsh/test";
+
+async function removeTree(target: string): Promise<void> {
+  if (!(await exists(target))) return;
+  const entries = await readdir(target, { withFileTypes: true });
+  for (const entry of entries) {
+    const child = `${target}/${entry.name}`;
+    if (entry.isDirectory()) {
+      await removeTree(child);
+    } else {
+      await unlink(child);
+    }
+  }
+  await rmdir(target);
+}
 import {
   createMindcoreBridge,
   type MindcoreBridgeIo,
@@ -12,6 +27,12 @@ interface FakeState {
   openCalls: unknown[];
   recordsListCalls: unknown[];
   recallContextCalls: unknown[];
+  knowledgeListPageCalls: unknown[];
+  captureCalls: unknown[];
+  reviewCalls: unknown[];
+  absorbCalls: unknown[];
+  saveProfileCalls: unknown[];
+  runContributionsCalls: unknown[];
   ingestAnswers: unknown[];
   reviewOrder: string[];
   accessMode: "read_write" | "read_only";
@@ -32,6 +53,12 @@ function makeFakeDeps(overrides?: {
     openCalls: [],
     recordsListCalls: [],
     recallContextCalls: [],
+    knowledgeListPageCalls: [],
+    captureCalls: [],
+    reviewCalls: [],
+    absorbCalls: [],
+    saveProfileCalls: [],
+    runContributionsCalls: [],
     ingestAnswers: [],
     reviewOrder: [],
     accessMode: "read_write",
@@ -139,7 +166,8 @@ function makeFakeDeps(overrides?: {
         ],
       };
     },
-    async capture() {
+    async capture(input) {
+      state.captureCalls.push(input);
       return {
         candidateIds: ["cand-1"],
         classified: 1,
@@ -159,6 +187,7 @@ function makeFakeDeps(overrides?: {
       };
     },
     async review(input) {
+      state.reviewCalls.push(input);
       state.reviewOrder.push(`start:${input.candidateId}`);
       await new Promise<void>((resolve) => setTimeout(resolve, input.candidateId === "c1" ? 15 : 1));
       state.reviewOrder.push(`end:${input.candidateId}`);
@@ -181,6 +210,7 @@ function makeFakeDeps(overrides?: {
       };
     },
     async absorb(input) {
+      state.absorbCalls.push(input);
       state.reviewOrder.push(`start:absorb:${input.idempotencyKey}`);
       state.reviewOrder.push(`end:absorb:${input.idempotencyKey}`);
       return {
@@ -317,6 +347,23 @@ function makeFakeDeps(overrides?: {
         settledDocuments: 1,
       };
     },
+    async runContributions(runId) {
+      state.runContributionsCalls.push(runId);
+      return {
+        runId,
+        memoryRecordIds: ["r-1"],
+        knowledgeEntryIds: ["k-1"],
+        cognitionAppendSeqs: [1],
+        revisedCognitionAppendSeqs: [],
+      };
+    },
+    async knowledgeListPage(options) {
+      state.knowledgeListPageCalls.push(options);
+      return {
+        entries: [],
+        nextCursor: null,
+      };
+    },
     close() {},
     ...overrides?.handleOverrides,
   };
@@ -350,6 +397,17 @@ function makeFakeDeps(overrides?: {
       };
     },
     listMinds: async () => [],
+    saveProfile: async (mindId, input) => {
+      state.saveProfileCalls.push({ mindId, input });
+      return {
+        name: input.name.trim(),
+        tags: [...input.tags],
+        ...(input.description !== undefined ? { description: input.description } : {}),
+        aliases: [...input.aliases],
+        profileDigest: "abc123",
+        savedAt: "2026-12-25T00:00:00Z",
+      };
+    },
     openMind: async () => fakeHandle,
     openMindAs: async () => fakeHandle,
     close: async () => {},
@@ -654,4 +712,276 @@ test("maps MindcoreClient.parseRefusal to closed error codes without leaking raw
 
   const missing = await opened.value.getMind("missing");
   expect(missing).toEqual({ ok: true, value: null });
+});
+
+test("sends selection.mode, review action enum, nested extensions.mindcore, and exposes new port methods", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+
+  const saved = await opened.value.saveProfile("factory-alpha", {
+    name: "Alpha",
+    tags: ["kernel"],
+    aliases: ["alpha-mind"],
+  });
+  expect(saved.ok).toBe(true);
+  expect(state.saveProfileCalls).toEqual([
+    {
+      mindId: "factory-alpha",
+      input: { name: "Alpha", tags: ["kernel"], aliases: ["alpha-mind"] },
+    },
+  ]);
+
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  // B1: default selection.mode and default maxBytes (16_384).
+  const recalledDefault = await handle.value.recallContext({ query: "rule" });
+  expect(recalledDefault.ok).toBe(true);
+  expect(state.recallContextCalls[0]).toMatchObject({
+    maxTokens: 16_384,
+    recall: {
+      selection: { mode: "subject_all" },
+      maxBytes: 16_384,
+    },
+  });
+
+  const recalledSelected = await handle.value.recallContext({
+    query: "rule",
+    selectionMode: "selected_contexts",
+    contextIds: ["ctx-1", "ctx-2"],
+  });
+  expect(recalledSelected.ok).toBe(true);
+  expect(state.recallContextCalls[1]).toMatchObject({
+    recall: {
+      selection: { mode: "selected_contexts", context_ids: ["ctx-1", "ctx-2"] },
+    },
+  });
+
+  // B2: review maps caller decisions strictly to { action: "promote" | "fragment" | "drop" }.
+  await handle.value.review({ candidateId: "c1", decision: "accept", reason: "ignored" });
+  await handle.value.review({ candidateId: "c2", decision: "fragment" });
+  await handle.value.review({ candidateId: "c3", decision: "reject" });
+  await handle.value.review({ candidateId: "c4", decision: "defer" });
+  expect(state.reviewCalls.map((call) => (call as { decision: unknown }).decision)).toEqual([
+    { action: "promote" },
+    { action: "fragment" },
+    { action: "drop" },
+    { action: "drop" },
+  ]);
+
+  // B3: capture/absorb build nested extensions.mindcore and reject flat dotted keys.
+  const badCapture = await handle.value.capture({
+    content: "bad",
+    extensions: { "mindcore.source_id": "doc-1" },
+  });
+  expect(badCapture.ok).toBe(false);
+  if (!badCapture.ok) expect(badCapture.code).toBe("INVALID_INPUT");
+
+  const okCapture = await handle.value.capture({
+    content: "good",
+    sourceAnchor: { sourceId: "doc-1", start: 0, end: 4 },
+  });
+  expect(okCapture.ok).toBe(true);
+  expect((state.captureCalls[0] as { extensions: unknown }).extensions).toEqual({
+    mindcore: {
+      source_id: "doc-1",
+      quote_span: { start: 0, end: 4 },
+    },
+  });
+
+  const okAbsorb = await handle.value.absorb({
+    sourceAnchor: { sourceId: "doc-2", start: 2, end: 10 },
+    payload: { idempotencyKey: "abs-1", text: "note" },
+  });
+  expect(okAbsorb.ok).toBe(true);
+  expect((state.absorbCalls[0] as { extensions: unknown }).extensions).toEqual({
+    mindcore: {
+      source_id: "doc-2",
+      quote_span: { start: 2, end: 10 },
+    },
+  });
+
+  // B3: runContributions and knowledgeListPage.
+  const contrib = await handle.value.runContributions("run-1");
+  expect(contrib.ok && contrib.value.knowledgeEntryIds).toEqual(["k-1"]);
+  const badLimit = await handle.value.knowledgeListPage({ limit: 513 });
+  expect(badLimit.ok).toBe(false);
+  if (!badLimit.ok) expect(badLimit.code).toBe("INVALID_INPUT");
+  const page = await handle.value.knowledgeListPage({ limit: 32, cursor: "cur-1" });
+  expect(page.ok).toBe(true);
+  expect(state.knowledgeListPageCalls).toEqual([{ limit: 32, cursor: "cur-1" }]);
+});
+
+test("recallContext falls back to knowledgeListPage when memory starves knowledge to 0", async () => {
+  const verboseRecords = Array.from({ length: 4 }, (_, i) => ({
+    recordId: `mem-${i}`,
+    spaceId: "factory-alpha",
+    subjectId: "subj_factory-alpha",
+    kind: "fact",
+    revision: 1,
+    scope: {},
+    content: { text: "m".repeat(2_000) },
+    provenance: {},
+    tombstone: null,
+    createdAt: "2026-12-25T00:00:00Z",
+    updatedAt: "2026-12-25T00:00:00Z",
+    extensions: {},
+  }));
+
+  const { state, io, native } = makeFakeDeps({
+    handleOverrides: {
+      async recallContext(input) {
+        state.recallContextCalls.push(input);
+        return {
+          tokensUsed: 8_192,
+          records: verboseRecords,
+          knowledge: [],
+        };
+      },
+      async knowledgeListPage(options) {
+        state.knowledgeListPageCalls.push(options);
+        return {
+          entries: [
+            {
+              entryId: "k-old",
+              entryType: "note",
+              canonicalName: "old",
+              status: "superseded",
+              body: { text: "obsolete" },
+              modules: {},
+              extensions: {},
+            },
+            {
+              entryId: "k-c1",
+              entryType: "note",
+              canonicalName: "C1-exact",
+              status: "active",
+              body: { text: "Exact literal C1 rule" },
+              modules: {},
+              extensions: {},
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const packed = await handle.value.recallContext({ query: "C1", maxBytes: 8_192 });
+  expect(packed.ok).toBe(true);
+  if (!packed.ok) return;
+
+  expect(state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
+  expect(packed.value.knowledge.map((k) => k.entryId)).toEqual(["k-c1"]);
+  expect(packed.value.records.length).toBeGreaterThan(0);
+  expect(packed.value.totalBytes ?? 0).toBeGreaterThan(0);
+  expect(packed.value.totalBytes ?? 0).toBeLessThanOrEqual(8_192);
+});
+
+test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = `${process.dataDir}/hub/mind/.wire-contract-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  let clientClosed = false;
+  try {
+    const opened = await createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "wire-test",
+      principalId: "hub-admin",
+      mode: "read_write",
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    try {
+      const created = await opened.value.createMind({
+        mindId: "wire-mind",
+        label: "Wire Contract Mind",
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const profile = await opened.value.saveProfile("wire-mind", {
+        name: "Wire Contract Mind",
+        tags: ["wire-test"],
+        description: "Live wire-contract verification",
+        aliases: ["wire"],
+      });
+      expect(profile.ok).toBe(true);
+      if (!profile.ok) return;
+
+      const handleRes = await opened.value.openMind("wire-mind");
+      expect(handleRes.ok).toBe(true);
+      if (!handleRes.ok) return;
+
+      const captureRes = await handleRes.value.capture({
+        idempotencyKey: "wire-cap-1",
+        content: "Live wire contract literal C1-TOKEN-99",
+        sourceAnchor: { sourceId: "src-wire-1", start: 0, end: 18 },
+      });
+      expect(captureRes.ok).toBe(true);
+      if (!captureRes.ok) return;
+
+      const candidateIds = (captureRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+      if (candidateIds.length > 0) {
+        const reviewRes = await handleRes.value.review({
+          candidateId: candidateIds[0]!,
+          decision: "promote",
+          payload: { idempotencyKey: "wire-rev-1" },
+        });
+        expect(reviewRes.ok).toBe(true);
+      }
+
+      const recordsRes = await handleRes.value.listProfileRecords({ limit: 20 });
+      expect(recordsRes.ok).toBe(true);
+
+      const recalled = await handleRes.value.recallContext({
+        query: "C1-TOKEN-99",
+        selectionMode: "subject_all",
+      });
+      expect(recalled.ok).toBe(true);
+
+      const page = await handleRes.value.knowledgeListPage({ limit: 16 });
+      expect(page.ok).toBe(true);
+
+      const handleClose = await handleRes.value.close();
+      expect(handleClose.ok).toBe(true);
+    } finally {
+      const closed = await opened.value.close();
+      clientClosed = closed.ok;
+      expect(closed.ok).toBe(true);
+    }
+    expect(clientClosed).toBe(true);
+  } finally {
+    await removeTree(testRoot);
+  }
 });

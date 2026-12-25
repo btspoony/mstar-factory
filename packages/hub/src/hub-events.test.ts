@@ -543,6 +543,20 @@ describe("zero-LLM attention gate", () => {
       summary: "Deploy confirmation needed",
     });
 
+    // QC W-1: hub.inbox must NOT fire during ingest() before flush().
+    expect(inboxEvents).toHaveLength(0);
+
+    // Rejected L2 card in no-DB mode must NOT enter l2Interrupts or emit hub.outbox.
+    gate.ingest({
+      sessionKey: "s-1",
+      factoryId: "f-1",
+      cardId: "card-nodb-rejected",
+      source: "worker",
+      eventType: "decision.required",
+      summary: "Rejected preselection",
+      options: [{ id: "a", label: "A", preselected: true } as unknown as OutboxOption],
+    });
+
     expect(gate.readyToFlush(nowMs + 1_000)).toBe(false);
     expect(gate.readyToFlush(nowMs + 2_000)).toBe(true);
 
@@ -581,10 +595,10 @@ describe("zero-LLM attention gate", () => {
     expect(afterCooldown.disposition).toBe("queued");
 
     expect(gate.stats()).toMatchObject({
-      received: 8,
+      received: 9,
       l0: 3,
       l1: 4,
-      l2: 1,
+      l2: 2,
       modelCalls: 0,
     });
   });
@@ -649,7 +663,8 @@ describe("zero-LLM attention gate", () => {
 
       const flushed = gate.flush(nowMs + 1_000);
       expect(flushed.l1Feed).toHaveLength(1);
-      expect(flushed.l2Interrupts).toHaveLength(2);
+      // Rejected card must NOT enter l2Interrupts or emit hub.outbox.
+      expect(flushed.l2Interrupts.map((item) => item.cardId)).toEqual(["card-persist-1"]);
 
       const inboxRows = listInboxEvents(db);
       expect(inboxRows).toHaveLength(3);
