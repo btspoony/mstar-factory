@@ -1,0 +1,702 @@
+import { Canvas, Scroll, Text, View, signal, type PanEvent } from "nsh";
+import { Button } from "nsh/base";
+import theme from "../../theme.json";
+import type { DynamicSurfaceContext } from "../console-state-ports";
+import {
+  clampZoom,
+  type CanvasNodeItem,
+  type CanvasNodeStatus,
+  type FactoryClusterItem,
+  type PetBubbleState,
+} from "../console-state-v3";
+import { DynamicSurfaceSlot } from "./DynamicSurfaceSlot";
+
+export interface CanvasStagePetSentinel {
+  readonly bubble: PetBubbleState;
+  readonly onOpen: () => void;
+}
+
+export interface CanvasStageProps {
+  readonly clusters: readonly FactoryClusterItem[];
+  readonly selectedNodeId: string | null;
+  readonly selectedMindFactoryId?: string | null;
+  readonly zoom: number;
+  readonly panX: number;
+  readonly panY: number;
+  readonly onZoomChange: (zoom: number) => void;
+  readonly onPanChange: (panX: number, panY: number) => void;
+  readonly onResetView: () => void;
+  readonly onSelectNode: (nodeId: string, mode: "brief" | "mind") => void;
+  readonly onCreateFactory?: () => void;
+  readonly dynamicSurfaceContext?: DynamicSurfaceContext;
+  readonly petSentinel?: CanvasStagePetSentinel;
+  readonly narrow?: boolean;
+}
+
+const PAN_LIMIT = 960;
+const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
+const TOOL_BUTTON = `min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${FOCUS_RING}`;
+
+const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
+  running: "●",
+  attention: "▲",
+  blocked: "■",
+  done: "✓",
+};
+
+const STATUS_DOT_BG: Readonly<Record<CanvasNodeStatus, string>> = {
+  running: "bg-accent",
+  attention: "bg-warn",
+  blocked: "bg-danger",
+  done: "bg-positive",
+};
+
+const STATUS_CARD_BORDER: Readonly<Record<CanvasNodeStatus, string>> = {
+  running: "border-edge",
+  attention: "border-warn",
+  blocked: "border-danger",
+  done: "border-positive",
+};
+
+const STATUS_PILL_TONE: Readonly<Record<CanvasNodeStatus, string>> = {
+  running: "border-accent bg-bubble text-accent",
+  attention: "border-warn bg-surface text-warn",
+  blocked: "border-danger bg-surface text-danger",
+  done: "border-positive bg-surface text-positive",
+};
+
+const STATUS_NOTE_TONE: Readonly<Record<CanvasNodeStatus, string>> = {
+  running: "border-edge bg-surface text-ink-dim",
+  attention: "border-warn bg-surface text-warn",
+  blocked: "border-danger bg-surface text-danger",
+  done: "border-positive bg-surface text-positive",
+};
+
+const STATUS_NOTE_TEXT: Readonly<Record<CanvasNodeStatus, string>> = {
+  running: "text-ink-dim",
+  attention: "text-warn",
+  blocked: "text-danger",
+  done: "text-positive",
+};
+
+const DARK_TOKENS = theme.cssVars.dark;
+
+function canvasStatusColor(status: CanvasNodeStatus): string {
+  switch (status) {
+    case "running":
+      return DARK_TOKENS.accent;
+    case "attention":
+      return DARK_TOKENS.warn;
+    case "blocked":
+      return DARK_TOKENS.danger;
+    case "done":
+      return DARK_TOKENS.positive;
+  }
+}
+
+function clampPan(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(Math.min(PAN_LIMIT, Math.max(-PAN_LIMIT, value)));
+}
+
+function shortHarness(harness: string): string {
+  const idx = harness.indexOf(" ");
+  return idx > 0 ? harness.slice(0, idx) : harness;
+}
+
+function MindToLaneConnectors(props: {
+  readonly laneCount: number;
+  readonly stacked: boolean;
+}) {
+  return props.laneCount <= 0 ? null : (
+    <Canvas
+      accessibilityElementsHidden
+      class="h-7 w-full shrink-0"
+      draw={(cx, size) => {
+        const width = size.width;
+        const height = size.height;
+        if (width <= 0 || height <= 0) return;
+
+        const accent = DARK_TOKENS.accent;
+        cx.save();
+        cx.strokeStyle = accent;
+        cx.fillStyle = accent;
+        cx.lineWidth = 1.8;
+
+        const count = props.laneCount;
+        const cols = props.stacked ? 1 : Math.min(2, count);
+
+        for (let idx = 0; idx < count; idx++) {
+          const anchorFrac = count === 1 ? 0.5 : 0.28 + 0.44 * (idx % 2);
+          const colIdx = cols === 1 ? 0 : idx % cols;
+          const targetFrac = cols === 1 ? 0.5 : (colIdx + 0.5) / cols;
+
+          const sx = width * anchorFrac;
+          const sy = 2;
+          const ex = width * targetFrac;
+          const ey = height - 2;
+          const cy1 = sy + (ey - sy) * 0.45;
+          const cy2 = ey - (ey - sy) * 0.45;
+
+          cx.beginPath();
+          cx.moveTo(sx, sy);
+          cx.bezierCurveTo(sx, cy1, ex, cy2, ex, ey);
+          cx.stroke();
+
+          cx.beginPath();
+          cx.arc(sx, sy, 3, 0, Math.PI * 2);
+          cx.fill();
+
+          cx.beginPath();
+          cx.arc(ex, ey, 2.8, 0, Math.PI * 2);
+          cx.fill();
+        }
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function LaneToWorkerConnectors(props: {
+  readonly workers: readonly CanvasNodeItem[];
+}) {
+  return props.workers.length <= 0 ? null : (
+    <Canvas
+      accessibilityElementsHidden
+      class="h-6 w-full shrink-0"
+      draw={(cx, size) => {
+        const width = size.width;
+        const height = size.height;
+        if (width <= 0 || height <= 0) return;
+
+        const count = props.workers.length;
+        const sx = width / 2;
+        const sy = 2;
+        const ey = height - 2;
+        const cy1 = sy + (ey - sy) * 0.5;
+        const cy2 = ey - (ey - sy) * 0.5;
+
+        cx.save();
+        cx.lineWidth = 1.6;
+
+        for (let i = 0; i < count; i++) {
+          const worker = props.workers[i];
+          const color = canvasStatusColor(worker.status);
+          const ex = width * ((i + 0.5) / count);
+
+          cx.strokeStyle = color;
+          cx.fillStyle = color;
+          cx.setLineDash(worker.hetero ? [4, 3] : []);
+
+          cx.beginPath();
+          cx.moveTo(sx, sy);
+          cx.bezierCurveTo(sx, cy1, ex, cy2, ex, ey);
+          cx.stroke();
+
+          cx.setLineDash([]);
+          cx.beginPath();
+          cx.arc(ex, ey, 2.5, 0, Math.PI * 2);
+          cx.fill();
+        }
+        cx.restore();
+      }}
+    />
+  );
+}
+
+function StatusPill(props: {
+  readonly status: CanvasNodeStatus;
+  readonly label: string;
+}) {
+  return (
+    <View
+      class={`flex-row items-center gap-1 rounded-(--radius-full) border px-2 py-0.5 ${STATUS_PILL_TONE[props.status]}`}
+    >
+      <Text accessibilityElementsHidden class="text-(length:--text-label)">
+        {STATUS_SYMBOL[props.status]}
+      </Text>
+      <Text class="text-(length:--text-label) font-semibold">{props.label}</Text>
+    </View>
+  );
+}
+
+function LegendItem(props: {
+  readonly symbol: string;
+  readonly label: string;
+  readonly toneClass: string;
+}) {
+  return (
+    <View class="flex-row items-center gap-1">
+      <Text accessibilityElementsHidden class={`text-(length:--text-label) ${props.toneClass}`}>
+        {props.symbol}
+      </Text>
+      <Text class="text-(length:--text-label) text-ink-faint">{props.label}</Text>
+    </View>
+  );
+}
+
+function WorkerCard(props: {
+  readonly worker: CanvasNodeItem;
+  readonly selected: boolean;
+  readonly onSelect: () => void;
+}) {
+  const borderClass = () =>
+    props.selected
+      ? "border-accent bg-bubble"
+      : props.worker.hetero
+        ? "border-accent bg-surface-raised"
+        : `${STATUS_CARD_BORDER[props.worker.status]} bg-surface-raised`;
+
+  return (
+    <Button
+      testID={`node-${props.worker.id}`}
+      accessibilityLabel={`${props.worker.title} ${props.worker.roleLabel} ${props.worker.statusText}`}
+      onPress={props.onSelect}
+      class={`min-h-9 min-w-0 flex-1 rounded-(--radius-sm) border px-2.5 py-2 ${borderClass()} ${FOCUS_RING}`}
+      style={{
+        minWidth: 120,
+        ...(props.worker.hetero ? { borderStyle: "dashed" as const } : {}),
+      }}
+    >
+      <View class="w-full gap-1">
+        <View class="flex-row items-center justify-between gap-1">
+          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+            <View
+              class={`h-2 w-2 shrink-0 rounded-(--radius-full) ${STATUS_DOT_BG[props.worker.status]}`}
+            />
+            <Text class="text-(length:--text-label) font-semibold text-ink">
+              {props.worker.title}
+            </Text>
+          </View>
+          <Text class="text-(length:--text-label) text-ink-faint">
+            {props.worker.addr}
+          </Text>
+        </View>
+        <View class="flex-row flex-wrap items-center gap-1">
+          <Text class="text-(length:--text-label) text-ink-faint">
+            {props.worker.roleLabel}
+          </Text>
+          <Text class="text-(length:--text-label) text-ink-faint">·</Text>
+          <Text class="text-(length:--text-label) text-ink-faint">
+            {shortHarness(props.worker.harness)}
+          </Text>
+        </View>
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          <StatusPill status={props.worker.status} label={props.worker.statusText} />
+          {props.worker.hetero ? (
+            <View class="rounded-(--radius-full) border border-accent bg-bubble px-1.5 py-0.5">
+              <Text class="text-(length:--text-label) font-semibold text-accent">跨引擎</Text>
+            </View>
+          ) : null}
+          <Text class="text-(length:--text-label) text-ink-faint">
+            {`已运行 ${props.worker.elapsed}`}
+          </Text>
+        </View>
+      </View>
+    </Button>
+  );
+}
+
+function FactoryClusterCard(props: {
+  readonly cluster: FactoryClusterItem;
+  readonly selectedNodeId: string | null;
+  readonly selectedMindFactoryId: string | null | undefined;
+  readonly narrow: boolean;
+  readonly multiCluster: boolean;
+  readonly onSelectNode: (nodeId: string, mode: "brief" | "mind") => void;
+}) {
+  const pendingCandidates = () =>
+    props.cluster.mind.candidates.filter((item) => item.status === "pending").length;
+  const isMindSelected = () =>
+    props.selectedMindFactoryId === props.cluster.id ||
+    props.selectedNodeId === props.cluster.mind.id;
+  const stackedLanes = () => props.narrow || props.cluster.lanes.length <= 1;
+
+  return (
+    <View
+      testID={`factory-cluster-${props.cluster.id}`}
+      class={`rounded-(--radius-lg) border p-4 ${
+        props.cluster.featured ? "border-accent bg-surface" : "border-edge bg-surface"
+      }`}
+      style={
+        props.multiCluster && !props.narrow
+          ? {
+              flexGrow: props.cluster.featured ? 2 : 1,
+              flexBasis: props.cluster.featured ? 520 : 320,
+              minWidth: 280,
+            }
+          : { width: "100%" }
+      }
+    >
+      <View class="mb-3 flex-row flex-wrap items-center justify-between gap-2">
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text class="text-(length:--text-heading) font-semibold text-ink">
+            {props.cluster.name}
+          </Text>
+          <View class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
+            <Text class="text-(length:--text-label) text-ink-faint">
+              {props.cluster.repoLabel}
+            </Text>
+          </View>
+          <StatusPill status={props.cluster.status} label={props.cluster.statusText} />
+        </View>
+        <Text class="text-(length:--text-label) text-ink-faint">
+          {`${props.cluster.lanes.length} 条并发 orche · 共享 1 个 Factory Mind`}
+        </Text>
+      </View>
+
+      <Button
+        testID={`node-mind-${props.cluster.id}`}
+        accessibilityLabel={`${props.cluster.mind.label}，${pendingCandidates()} 条待归并候选`}
+        onPress={() => props.onSelectNode(props.cluster.mind.id, "mind")}
+        class={`min-h-9 w-full rounded-(--radius-md) border px-3.5 py-3 ${
+          isMindSelected()
+            ? "border-accent bg-bubble"
+            : "border-accent bg-surface-raised"
+        } ${FOCUS_RING}`}
+      >
+        <View class="w-full gap-1.5">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row items-center gap-2">
+              <Text accessibilityElementsHidden class="text-(length:--text-label) text-accent">
+                ◉
+              </Text>
+              <Text class="text-(length:--text-copy) font-semibold text-accent">
+                {props.cluster.mind.label}
+              </Text>
+            </View>
+            <View class="flex-row flex-wrap items-center gap-1.5">
+              <View
+                class={`rounded-(--radius-full) border px-2 py-0.5 ${
+                  pendingCandidates() > 0
+                    ? "border-warn bg-surface"
+                    : "border-positive bg-surface"
+                }`}
+              >
+                <Text
+                  class={`text-(length:--text-label) font-semibold ${
+                    pendingCandidates() > 0 ? "text-warn" : "text-positive"
+                  }`}
+                >
+                  {`${pendingCandidates()} 条待归并候选 (capture)`}
+                </Text>
+              </View>
+              <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+                <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                  {`Knowledge rev ${props.cluster.mind.rev}`}
+                </Text>
+              </View>
+              <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+                <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                  {`Cognition ${props.cluster.mind.cognitionCount} 条生效判断`}
+                </Text>
+              </View>
+            </View>
+          </View>
+          <Text class="text-(length:--text-label) text-ink-faint">
+            多进程直享：mindcore-nshm（Hub 直连）+ 并发 orche 经 mindcore-mcp/cli（recall·read·capture）· 零 Unix Socket / 零 daemon
+          </Text>
+        </View>
+      </Button>
+
+      <MindToLaneConnectors laneCount={props.cluster.lanes.length} stacked={stackedLanes()} />
+
+      {props.cluster.lanes.length === 0 ? (
+        <View class="mt-2 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2">
+          <Text class="text-(length:--text-label) text-ink-faint">
+            当前工厂暂无活跃并发 orche 产线。
+          </Text>
+        </View>
+      ) : (
+        <View class={stackedLanes() ? "flex-col gap-3" : "flex-row flex-wrap gap-3"}>
+          {props.cluster.lanes.map((lane) => (
+            <View
+              class="min-w-0"
+              style={
+                stackedLanes()
+                  ? { width: "100%" }
+                  : { flexGrow: 1, flexBasis: 240, minWidth: 220 }
+              }
+            >
+              <Button
+                testID={`node-${lane.orche.id}`}
+                accessibilityLabel={`${lane.orche.title} ${lane.orche.statusText} ${lane.orche.elapsed}`}
+                onPress={() => props.onSelectNode(lane.orche.id, "brief")}
+                class={`min-h-9 w-full rounded-(--radius-md) border px-3 py-2.5 ${
+                  props.selectedNodeId === lane.orche.id
+                    ? "border-accent bg-bubble"
+                    : `${STATUS_CARD_BORDER[lane.orche.status]} bg-surface-raised`
+                } ${FOCUS_RING}`}
+              >
+                <View class="w-full gap-1.5">
+                  <View class="flex-row flex-wrap items-center justify-between gap-2">
+                    <View class="min-w-0 flex-row items-center gap-1.5">
+                      <View
+                        class={`h-2 w-2 shrink-0 rounded-(--radius-full) ${STATUS_DOT_BG[lane.orche.status]}`}
+                      />
+                      <Text class="text-(length:--text-copy) font-semibold text-ink">
+                        {lane.orche.title}
+                      </Text>
+                      <Text class="text-(length:--text-label) text-ink-faint">
+                        {`(${lane.orche.addr})`}
+                      </Text>
+                    </View>
+                    <StatusPill
+                      status={lane.orche.status}
+                      label={`${lane.orche.statusText} · ${lane.orche.elapsed}`}
+                    />
+                  </View>
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <View class="rounded-(--radius-sm) border border-edge bg-surface px-1.5 py-0.5">
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        {lane.orche.worktree}
+                      </Text>
+                    </View>
+                    <Text class="text-(length:--text-label) text-ink-faint">
+                      {lane.orche.harness}
+                    </Text>
+                  </View>
+                  {lane.orche.brief.length > 0 ? (
+                    <View
+                      class={`rounded-(--radius-sm) border px-2 py-1 ${STATUS_NOTE_TONE[lane.orche.status]}`}
+                    >
+                      <Text
+                        class={`text-(length:--text-label) ${STATUS_NOTE_TEXT[lane.orche.status]}`}
+                      >
+                        {lane.orche.brief}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </Button>
+
+              {lane.workers.length > 0 ? (
+                <View class="w-full">
+                  <LaneToWorkerConnectors workers={lane.workers} />
+                  <View class="flex-row flex-wrap gap-2">
+                    {lane.workers.map((worker) => (
+                      <WorkerCard
+                        worker={worker}
+                        selected={props.selectedNodeId === worker.id}
+                        onSelect={() => props.onSelectNode(worker.id, "brief")}
+                      />
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          ))}
+        </View>
+      )}
+    </View>
+  );
+}
+
+/**
+ * Main interactive topology canvas aligned with `hub-canvas-p2.html@p2`.
+ * Uses static native `<Canvas>` bezier connectors colored strictly from `theme.json`,
+ * supports zoom/pan/reset, and degrades cleanly to a stacked single column on narrow widths.
+ */
+export function CanvasStage(props: CanvasStageProps) {
+  const panStart = signal<{ readonly x: number; readonly y: number } | null>(null);
+  const safeZoom = () => clampZoom(props.zoom);
+  const safePanX = () => clampPan(props.panX);
+  const safePanY = () => clampPan(props.panY);
+  const isNarrow = () => props.narrow === true;
+  const orderedClusters = () => [
+    ...props.clusters.filter((cluster) => cluster.featured),
+    ...props.clusters.filter((cluster) => !cluster.featured),
+  ];
+
+  const handlePanStart = () => {
+    panStart.set({ x: safePanX(), y: safePanY() });
+  };
+
+  const handlePanEnd = (event: PanEvent) => {
+    const start = panStart();
+    panStart.set(null);
+    if (event.cancelled || start === null) return;
+    if (Math.abs(event.translation.x) < 2 && Math.abs(event.translation.y) < 2) return;
+    props.onPanChange(
+      clampPan(start.x + event.translation.x),
+      clampPan(start.y + event.translation.y),
+    );
+  };
+
+  const bubbleBorderClass = () => {
+    const tone = props.petSentinel?.bubble.bubbleTone;
+    if (tone === "blocked") return "border-danger";
+    if (tone === "urgent") return "border-warn";
+    return "border-edge-strong";
+  };
+
+  const badgeBgClass = () => {
+    const tone = props.petSentinel?.bubble.badgeTone;
+    if (tone === "blocked") return "bg-danger";
+    if (tone === "attention") return "bg-warn";
+    return "bg-positive";
+  };
+
+  return (
+    <View testID="canvas-stage" class="relative min-h-0 flex-1 bg-surface font-sans">
+      <View
+        testID="canvas-toolbar"
+        class="flex-row flex-wrap items-center justify-between gap-2 border-b border-edge bg-surface-raised px-3.5 py-2"
+      >
+        <View class="flex-row items-center gap-1.5">
+          <Button
+            testID="canvas-zoom-out"
+            accessibilityLabel="缩小画布"
+            disabled={safeZoom() <= 0.5}
+            onPress={() => props.onZoomChange(clampZoom(safeZoom() - 0.1))}
+            class={TOOL_BUTTON}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-ink">−</Text>
+          </Button>
+          <View class="min-w-12 items-center justify-center px-1">
+            <Text
+              testID="canvas-zoom-readout"
+              class="text-(length:--text-label) font-semibold text-ink-dim"
+            >
+              {`${Math.round(safeZoom() * 100)}%`}
+            </Text>
+          </View>
+          <Button
+            testID="canvas-zoom-in"
+            accessibilityLabel="放大画布"
+            disabled={safeZoom() >= 1.5}
+            onPress={() => props.onZoomChange(clampZoom(safeZoom() + 0.1))}
+            class={TOOL_BUTTON}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-ink">+</Text>
+          </Button>
+          <Button
+            testID="canvas-reset-view"
+            accessibilityLabel="重置视图"
+            onPress={props.onResetView}
+            class={TOOL_BUTTON}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-ink-dim">重置视图</Text>
+          </Button>
+        </View>
+
+        <View class="flex-row flex-wrap items-center gap-3">
+          <LegendItem symbol="●" label="运行中" toneClass="text-accent" />
+          <LegendItem symbol="▲" label="待拍板 L2" toneClass="text-warn" />
+          <LegendItem symbol="■" label="阻塞" toneClass="text-danger" />
+          <LegendItem symbol="✓" label="已完成" toneClass="text-positive" />
+          <View class="flex-row items-center gap-1.5">
+            <View class="h-0.5 w-4 rounded-(--radius-full) bg-accent" />
+            <Text class="text-(length:--text-label) text-ink-faint">
+              同一 Factory Mind 共享连线
+            </Text>
+          </View>
+        </View>
+      </View>
+
+      <Scroll
+        testID="canvas-viewport"
+        class="min-h-0 flex-1 bg-surface"
+        onPanStart={handlePanStart}
+        onPanEnd={handlePanEnd}
+      >
+        <View
+          class="p-4 pb-24"
+          style={{
+            transform: [
+              { translateX: safePanX() },
+              { translateY: safePanY() },
+              { scale: safeZoom() },
+            ],
+            transformOrigin: "0 0",
+          }}
+        >
+          {orderedClusters().length === 0 ? (
+            <View
+              testID="canvas-empty"
+              class="items-center justify-center gap-3 rounded-(--radius-lg) border border-edge bg-surface-raised px-6 py-10"
+            >
+              <Text class="text-(length:--text-copy) text-ink-dim">
+                暂无工厂，创建一个工厂后即可在画布中查看产线与心智拓扑。
+              </Text>
+              {props.onCreateFactory ? (
+                <Button
+                  testID="canvas-create-factory"
+                  onPress={props.onCreateFactory}
+                  class={`min-h-9 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-4 py-2 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                    + 新建工厂
+                  </Text>
+                </Button>
+              ) : null}
+            </View>
+          ) : (
+            <View
+              class={
+                isNarrow() || orderedClusters().length === 1
+                  ? "flex-col gap-4"
+                  : "flex-row flex-wrap items-start gap-4"
+              }
+            >
+              {orderedClusters().map((cluster) => (
+                <FactoryClusterCard
+                  cluster={cluster}
+                  selectedNodeId={props.selectedNodeId}
+                  selectedMindFactoryId={props.selectedMindFactoryId}
+                  narrow={isNarrow()}
+                  multiCluster={orderedClusters().length > 1}
+                  onSelectNode={props.onSelectNode}
+                />
+              ))}
+            </View>
+          )}
+
+          <DynamicSurfaceSlot context={props.dynamicSurfaceContext} />
+        </View>
+      </Scroll>
+
+      {props.petSentinel ? (
+        <View class="absolute bottom-3 left-3">
+          <Button
+            testID="canvas-pet-bubble"
+            accessibilityLabel={props.petSentinel.bubble.bubbleText}
+            onPress={props.petSentinel.onOpen}
+            class={`min-h-9 flex-row items-center gap-2 rounded-(--radius-md) border bg-surface-raised px-3 py-2 ${bubbleBorderClass()} ${FOCUS_RING}`}
+            style={{ maxWidth: isNarrow() ? 240 : 320 }}
+          >
+            {props.petSentinel.bubble.badgeCount > 0 ? (
+              <View
+                class={`min-w-5 items-center justify-center rounded-(--radius-full) px-1.5 py-0.5 ${badgeBgClass()}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                  {String(props.petSentinel.bubble.badgeCount)}
+                </Text>
+              </View>
+            ) : null}
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-(length:--text-label) font-semibold text-ink">
+                {props.petSentinel.bubble.bubbleText}
+              </Text>
+              <Text class="text-(length:--text-label) text-ink-faint">
+                {props.petSentinel.bubble.bubbleMeta}
+              </Text>
+            </View>
+          </Button>
+        </View>
+      ) : null}
+
+      {isNarrow() ? null : (
+        <View
+          testID="canvas-hint"
+          style={{ pointerEvents: "none" }}
+          class="absolute bottom-3 right-3 rounded-(--radius-full) border border-edge bg-surface-raised px-3 py-1"
+        >
+          <Text class="text-(length:--text-label) text-ink-faint">
+            拖拽空白处平移 · 点击任意节点展开简报抽屉
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+}
