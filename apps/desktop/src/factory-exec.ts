@@ -43,7 +43,7 @@ export interface AttachedRepo {
   readonly headCommit: string;
 }
 
-export type RehydratedRepo =
+type RehydratedRepo =
   | (AttachedRepo & { readonly status: "active" })
   | { readonly repoHandle: string; readonly status: "stale" };
 
@@ -56,7 +56,7 @@ export interface RehydrateReposValue {
   readonly results: readonly RehydratedRepo[];
 }
 
-export interface WorktreeIdentity {
+interface WorktreeIdentity {
   readonly dev: number;
   readonly ino: number;
   readonly birthtimeMs: number;
@@ -106,7 +106,7 @@ export interface RemovedWorktree {
   readonly removed: boolean;
 }
 
-export interface DetachedRepo {
+interface DetachedRepo {
   readonly detached: boolean;
 }
 
@@ -116,7 +116,7 @@ export interface HcVersion {
   readonly capabilities: readonly string[];
 }
 
-export const WORKER_PROFILES = ["codex", "claude", "opencode", "dsh", "pi", "omp"] as const;
+const WORKER_PROFILES = ["codex", "claude", "opencode", "dsh", "pi", "omp"] as const;
 
 export type WorkerProfile = (typeof WORKER_PROFILES)[number];
 
@@ -124,7 +124,7 @@ export function isWorkerProfile(value: unknown): value is WorkerProfile {
   return typeof value === "string" && (WORKER_PROFILES as readonly string[]).includes(value);
 }
 
-export type WorkerSessionRole = "worker" | "gate" | "inspector";
+type WorkerSessionRole = "worker" | "gate" | "inspector";
 
 /** The six caller labels; Rust injects `owner_app = "mstar-factory"`. */
 export interface WorkerLabels {
@@ -233,7 +233,7 @@ interface NativeFactoryExecBinding {
   readonly FactoryExec?: FactoryExecNativeModule;
 }
 
-export interface FactoryExecOptions {
+interface FactoryExecOptions {
   /** Test seam: an explicit native module, or `null` to disable native calls. */
   readonly native?: FactoryExecNativeModule | null;
 }
