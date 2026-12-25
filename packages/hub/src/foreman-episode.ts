@@ -19,6 +19,7 @@ import {
 } from "@mstar-factory/node";
 import type {
   ExternalBrainFrame,
+  ExternalBrainModel,
   ExternalBrainModelPreference,
   ExternalBrainPort,
   ExternalBrainReclaimProof,
@@ -159,6 +160,10 @@ export interface ForemanEpisodeService {
   stop(): Promise<void>;
   /** Cancels that factory's in-flight resident turn; a no-op when the factory has no resident. */
   cancelTurn?(factoryId: FactoryId): Promise<void>;
+  /** Models advertised by that factory's open resident session, when it has one. */
+  advertisedModels?(factoryId: FactoryId): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
+  /** The model that factory's open resident session currently uses, when it has one. */
+  currentModel?(factoryId: FactoryId): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
 }
 
 /** A pending timer never keeps the Hub's process alive on its own. */
@@ -780,6 +785,20 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     const resident = residents.get(factoryId);
     if (resident === undefined) return;
     await resident.cancelTurn();
+  };
+  service.advertisedModels = async (factoryId) => {
+    const resident = residents.get(factoryId);
+    if (resident?.advertisedModels === undefined) {
+      return { ok: false, code: "UNSUPPORTED", message: "no open session advertises models for this factory" };
+    }
+    return resident.advertisedModels();
+  };
+  service.currentModel = async (factoryId) => {
+    const resident = residents.get(factoryId);
+    if (resident?.currentModel === undefined) {
+      return { ok: false, code: "UNSUPPORTED", message: "no open session reports its current model for this factory" };
+    }
+    return resident.currentModel();
   };
 
   return service;

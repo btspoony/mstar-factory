@@ -6,6 +6,8 @@ import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "../../../packag
 import { FOREMAN_ARCHIVE_SCHEMA, migrateForemanArchive } from "../../../packages/node/src/workspace/foreman-archive.ts";
 import type {
   ExternalBrainFrame,
+  ExternalBrainModel,
+  ExternalBrainModelCatalog,
   ExternalBrainOpenRequest,
   ExternalBrainPort,
   ExternalBrainRefusalCode,
@@ -103,15 +105,22 @@ function fakeBrain(options: {
   readonly reply?: string;
   readonly frames?: readonly ExternalBrainFrame[];
   readonly openFailure?: { readonly code: ExternalBrainRefusalCode; readonly message: string };
+  readonly catalog?: ExternalBrainModelCatalog;
+  readonly advertised?: readonly ExternalBrainModel[];
+  readonly current?: ExternalBrainModel | null;
 } = {}): FakeBrain & { readonly finishTurn: () => void } {
   let opened = 0;
   let attempts = 0;
   let started = 0;
   let finish: () => void = () => {};
   const openCalls: ExternalBrainOpenRequest[] = [];
+  const catalog = options.catalog;
+  const advertised = options.advertised;
+  const current = options.current;
   const port: ExternalBrainPort = {
     discover: async () => ({ ok: true, value: [TARGET] }),
     probe: async () => ({ ok: true, value: undefined }),
+    ...(catalog === undefined ? {} : { listModels: async () => ({ ok: true, value: catalog }) }),
     async openSession(request: ExternalBrainOpenRequest): Promise<ExternalBrainResult<ExternalBrainSession>> {
       attempts += 1;
       openCalls.push(request);
@@ -149,6 +158,8 @@ function fakeBrain(options: {
         async close() {
           return { pgid: null, treeState: "gone" };
         },
+        ...(advertised === undefined ? {} : { advertisedModels: async () => ({ ok: true, value: advertised }) }),
+        ...(current === undefined ? {} : { currentModel: async () => ({ ok: true, value: current }) }),
       };
       return { ok: true, value: session };
     },
@@ -197,6 +208,9 @@ test("a null database leaves the hub inert and keeps the injected reasoner", asy
   expect(await hub.sendMessage(FACTORY, "hello")).toEqual({ status: "refused", reason: "unavailable" });
   await hub.cancelTurn(FACTORY);
   await hub.prepareFactory(FACTORY);
+  expect(await hub.listModels()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  expect(await hub.advertisedModels(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  expect(await hub.currentModel(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
   expect(await reasoner.reason({ kind: "pure_reasoning", input: { prompt: "x" } })).toEqual({
     ok: true,
     value: "pure_reasoning",
@@ -620,6 +634,73 @@ test("sessionRequest cwd and model reach the brain openSession call", async () =
   expect(requested).toEqual([FACTORY]);
   expect(brain.openCalls()[0]).toEqual({ target: TARGET, ...request });
   await hub.dispose();
+});
+
+test("listModels delegates to the port and reports UNSUPPORTED without it", async () => {
+  const { db } = memoryDb();
+  const catalog: ExternalBrainModelCatalog = {
+    providers: [
+      {
+        id: "anthropic",
+        kind: "real",
+        isDefault: true,
+        models: [{ modelId: "claude-x", isDefault: true, capabilities: ["text"], reasoningEfforts: ["high"] }],
+      },
+    ],
+    defaultProvider: "anthropic",
+    defaultModel: "claude-x",
+    customizable: true,
+    source: "fixture",
+  };
+  const brain = fakeBrain({ catalog });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await mounted(hub);
+  expect(await hub.listModels()).toEqual({ ok: true, value: catalog });
+  await hub.dispose();
+
+  const plain = createSingleProcessHub({
+    openDb: async () => memoryDb().db,
+    brain: fakeBrain().port,
+    target: TARGET,
+  });
+  await mounted(plain);
+  expect(await plain.listModels()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  await plain.dispose();
+});
+
+test("advertisedModels and currentModel delegate through the open session and refuse without one", async () => {
+  const model: ExternalBrainModel = {
+    modelId: "claude-x",
+    isDefault: true,
+    capabilities: ["text"],
+    reasoningEfforts: ["high"],
+  };
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "ok", advertised: [model], current: model });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await mounted(hub);
+
+  expect(await hub.advertisedModels(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  expect(await hub.currentModel(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+
+  expect((await hub.sendMessage(FACTORY, "hi")).status).toBe("admitted");
+  await conversationWith(hub, FACTORY, 2);
+  expect(await hub.advertisedModels(FACTORY)).toEqual({ ok: true, value: [model] });
+  expect(await hub.currentModel(FACTORY)).toEqual({ ok: true, value: model });
+  await hub.dispose();
+
+  const { db: plainDb } = memoryDb();
+  const plain = createSingleProcessHub({
+    openDb: async () => plainDb,
+    brain: fakeBrain({ reply: "ok" }).port,
+    target: TARGET,
+  });
+  await mounted(plain);
+  expect((await plain.sendMessage(FACTORY, "hi")).status).toBe("admitted");
+  await conversationWith(plain, FACTORY, 2);
+  expect(await plain.advertisedModels(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  expect(await plain.currentModel(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  await plain.dispose();
 });
 
 test("factory operations create directories, persist and project the conversation", async () => {

@@ -21,6 +21,7 @@ import {
 } from "@mstar-factory/node";
 import type {
   ExternalBrainFrame,
+  ExternalBrainModel,
   ExternalBrainModelPreference,
   ExternalBrainPort,
   ExternalBrainReclaimProof,
@@ -120,6 +121,10 @@ export interface ResidentEpisode {
   drain(): Promise<void>;
   /** Cancels the turn in flight and waits for its aborted outcome; a no-op when no turn is in flight. */
   cancelTurn(): Promise<void>;
+  /** Models advertised by the open session, for session-scoped catalogs. */
+  advertisedModels?(): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
+  /** The model the open session currently uses, when the runtime reports one. */
+  currentModel?(): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
   /** Registers the observer the service runs after every reclaim completes; the last registration wins. */
   onReclaimed(handler: (gone: boolean) => void): void;
 }
@@ -832,6 +837,20 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       turnAbort?.abort();
       episode?.session?.cancel();
       await active.done;
+    },
+    async advertisedModels(): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>> {
+      const session = episode?.session ?? null;
+      if (session?.advertisedModels === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "the open session does not advertise models" };
+      }
+      return session.advertisedModels();
+    },
+    async currentModel(): Promise<ExternalBrainResult<ExternalBrainModel | null>> {
+      const session = episode?.session ?? null;
+      if (session?.currentModel === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "the open session does not report its current model" };
+      }
+      return session.currentModel();
     },
     async drain(): Promise<void> {
       stopping = true;

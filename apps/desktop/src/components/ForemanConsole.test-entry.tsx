@@ -119,6 +119,9 @@ function createFakeHub(): SingleProcessHub {
       );
       return true;
     },
+    listModels: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture hub does not list models" }),
+    advertisedModels: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture hub has no session models" }),
+    currentModel: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture hub has no current model" }),
   };
 }
 

@@ -14,8 +14,12 @@ const CLAUDE: AgentsHubRuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "c
 const CODEX: AgentsHubRuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "codex" };
 const PI: AgentsHubRuntimeView = { handle: `rt_${"c".repeat(32)}`, entry: "pi" };
 
-function adaptation(entry: string, supportedProfiles: readonly string[] = ["agentic"]) {
-  return { entry, supportedProfiles };
+function adaptation(
+  entry: string,
+  supportedProfiles: readonly string[] = ["agentic"],
+  catalogTier?: "catalog" | "default_only" | "session_advertised" | "unavailable",
+) {
+  return { entry, supportedProfiles, ...(catalogTier === undefined ? {} : { catalogTier }) };
 }
 
 function discovery(overrides: Partial<AgentsHubDiscoveryView> = {}): AgentsHubDiscoveryView {
@@ -812,6 +816,31 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
     selectedEngine: "Claude Code",
     selectedEngineId: "claude",
   });
+});
+
+test("selectedCatalogTier follows the selected engine's adaptation and defaults to unavailable", async () => {
+  const fake = fakeClient({
+    discover: async () =>
+      discovery({
+        runtimes: [CLAUDE, CODEX, PI],
+        adaptations: [
+          adaptation("claude", ["agentic"], "catalog"),
+          adaptation("codex"),
+          adaptation("pi", ["agentic"], "session_advertised"),
+        ],
+      }),
+  });
+  const journey = createAgentsHubEngine({ client: fake.client }).create();
+  expect(journey.state().selectedCatalogTier).toBeNull();
+  journey.start();
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("catalog");
+  choose(journey, "codex");
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("unavailable");
+  choose(journey, "pi");
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("session_advertised");
 });
 
 test("closing the default client during open closes the hung-open hub once open settles", async () => {

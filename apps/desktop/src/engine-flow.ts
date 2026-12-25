@@ -93,6 +93,13 @@ export interface FactoryJourneyViewModel {
   readonly selectedEngine: string | null;
   /** The selected engine's stable entry id; optional so frozen probe view-models still type-check. */
   readonly selectedEngineId?: string | null;
+  /** The selected engine's model catalog tier; null before selection and optional for frozen probes. */
+  readonly selectedCatalogTier?:
+    | "catalog"
+    | "default_only"
+    | "session_advertised"
+    | "unavailable"
+    | null;
   /** True only after a scan found no installed engine. */
   readonly empty: boolean;
   /** The first blocker's actionable steps; null once nothing blocks setup. */

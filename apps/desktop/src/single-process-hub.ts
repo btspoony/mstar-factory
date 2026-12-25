@@ -11,8 +11,11 @@ import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
 import { createBus, type Bus } from "../../../packages/hub/src/bus.ts";
 import type {
   ExternalBrainFrame,
+  ExternalBrainModel,
+  ExternalBrainModelCatalog,
   ExternalBrainModelPreference,
   ExternalBrainPort,
+  ExternalBrainResult,
   ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import {
@@ -83,6 +86,9 @@ export interface SingleProcessHub {
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
+  listModels(): Promise<ExternalBrainResult<ExternalBrainModelCatalog>>;
+  advertisedModels(factoryId: FactoryId): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
+  currentModel(factoryId: FactoryId): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
 }
 
 interface BuiltHub {
@@ -354,6 +360,30 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     acknowledgeAlarm: (alarmId) => {
       const handle = db;
       return handle === null ? false : acknowledgeForemanAlarm(handle, alarmId, now());
+    },
+    listModels: async () => {
+      await ready;
+      const brainPort = port;
+      if (brainPort?.listModels === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "the brain port does not list models" };
+      }
+      return brainPort.listModels(target);
+    },
+    advertisedModels: async (factoryId) => {
+      await ready;
+      const advertise = episodes?.advertisedModels;
+      if (advertise === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "no episode service advertises models" };
+      }
+      return advertise.call(episodes, factoryId);
+    },
+    currentModel: async (factoryId) => {
+      await ready;
+      const current = episodes?.currentModel;
+      if (current === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "no episode service reports a current model" };
+      }
+      return current.call(episodes, factoryId);
     },
   };
 

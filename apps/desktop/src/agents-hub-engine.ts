@@ -5,6 +5,7 @@
  */
 import { AgentsHub } from "agents-hub";
 import type { RuntimeView } from "agents-hub";
+import type { ExternalBrainCatalogTier } from "../../../packages/hub/src/external-brain-port.ts";
 import { AGENT_CATALOG, POPULAR_AGENTS, agentName } from "./agents-hub-catalog";
 import type {
   EngineChoiceState,
@@ -34,6 +35,7 @@ export interface AgentsHubDiscoveryView {
   readonly adaptations: readonly {
     readonly entry: string;
     readonly supportedProfiles: readonly string[];
+    readonly catalogTier?: ExternalBrainCatalogTier;
   }[];
 }
 
@@ -73,6 +75,7 @@ type EngineState = EngineChoiceState;
 interface DiscoveredEngine {
   readonly entry: string;
   readonly runtime: AgentsHubRuntimeView | null;
+  readonly catalogTier: ExternalBrainCatalogTier;
   state: EngineState;
 }
 
@@ -206,22 +209,33 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
       .filter((adaptation) => adaptation.supportedProfiles.includes("agentic"))
       .map((adaptation) => adaptation.entry),
   );
+  const tiers = new Map<string, ExternalBrainCatalogTier>();
+  for (const adaptation of discovery.adaptations) {
+    if (adaptation.supportedProfiles.includes("agentic") && !tiers.has(adaptation.entry)) {
+      tiers.set(adaptation.entry, adaptation.catalogTier ?? "unavailable");
+    }
+  }
   const engines: DiscoveredEngine[] = [];
   const seen = new Set<string>();
   for (const runtime of discovery.runtimes) {
     if (!agentic.has(runtime.entry) || seen.has(runtime.entry)) continue;
     seen.add(runtime.entry);
-    engines.push({ entry: runtime.entry, runtime, state: "pending" });
+    engines.push({
+      entry: runtime.entry,
+      runtime,
+      catalogTier: tiers.get(runtime.entry) ?? "unavailable",
+      state: "pending",
+    });
   }
   for (const entry of discovery.untrusted) {
     if (seen.has(entry)) continue;
     seen.add(entry);
-    engines.push({ entry, runtime: null, state: "untrusted" });
+    engines.push({ entry, runtime: null, catalogTier: tiers.get(entry) ?? "unavailable", state: "untrusted" });
   }
   for (const entry of discovery.probeFailed) {
     if (seen.has(entry)) continue;
     seen.add(entry);
-    engines.push({ entry, runtime: null, state: "probe_failed" });
+    engines.push({ entry, runtime: null, catalogTier: tiers.get(entry) ?? "unavailable", state: "probe_failed" });
   }
   return engines;
 }
@@ -525,6 +539,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           catalog: CATALOG,
           selectedEngine: selected === null ? null : agentName(selected.entry),
           selectedEngineId: selected === null ? null : selected.entry,
+          selectedCatalogTier: selected === null ? null : selected.catalogTier,
           empty: phase === "empty",
           guide,
           finished,

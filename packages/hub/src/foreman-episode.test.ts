@@ -898,4 +898,48 @@ describe("resident facade", () => {
     expect(rows(db).map((row) => row.text)).toContain(OUTCOME_ROTATED["deferral-expired"]);
     expect(forWake(db).find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_SEALED);
   });
+
+  it("advertisedModels and currentModel delegate to the open resident and refuse without one", async () => {
+    const db = await open(await newDir());
+    const model = {
+      modelId: "claude-x",
+      isDefault: true,
+      capabilities: ["text"],
+      reasoningEfforts: ["high"],
+    };
+    const session: ExternalBrainSession = {
+      turn: async () => ({ ok: true, value: undefined }),
+      cancel: () => {},
+      close: async () => ({ pgid: 61, treeState: "gone" }),
+      advertisedModels: async () => ({ ok: true, value: [model] }),
+      currentModel: async () => ({ ok: true, value: model }),
+    };
+    const brain = fakeBrain({ open: () => ({ ok: true, value: session }) });
+    const { service } = rig(db, brain);
+
+    expect(await service.advertisedModels!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await service.currentModel!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await service.advertisedModels!(factoryId("no-such-factory"))).toMatchObject({
+      ok: false,
+      code: "UNSUPPORTED",
+    });
+
+    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idleResident(service);
+
+    expect(await service.advertisedModels!(FACTORY)).toEqual({ ok: true, value: [model] });
+    expect(await service.currentModel!(FACTORY)).toEqual({ ok: true, value: model });
+  });
+
+  it("advertisedModels and currentModel refuse when the open session lacks the methods", async () => {
+    const db = await open(await newDir());
+    const brain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
+    const { service } = rig(db, brain);
+
+    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idleResident(service);
+
+    expect(await service.advertisedModels!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await service.currentModel!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  });
 });

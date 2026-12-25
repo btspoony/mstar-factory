@@ -56,6 +56,8 @@
     "src/foreman-presentation.test.ts",
     "src/console-state.ts",
     "src/console-state.test.ts",
+    "src/model-catalog.ts",
+    "src/model-catalog.test.ts",
     "src/components/ForemanConsole.tsx",
     "src/components/ForemanConsole.test.tsx",
     "src/components/ForemanConsole.test-entry.tsx",

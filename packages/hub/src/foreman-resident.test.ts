@@ -659,6 +659,45 @@ describe("resident episode", () => {
 
     expect(alarmCalls).toEqual([{ reason: "resident unavailable", factoryId: FACTORY }]);
   });
+
+  it("exposes advertisedModels and currentModel from the open session", async () => {
+    const db = await newDb();
+    const model = {
+      modelId: "claude-x",
+      isDefault: true,
+      capabilities: ["text"],
+      reasoningEfforts: ["high"],
+    };
+    const session: ExternalBrainSession = {
+      turn: async () => ({ ok: true, value: undefined }),
+      cancel: () => {},
+      close: async () => ({ pgid: 41, treeState: "gone" }),
+      advertisedModels: async () => ({ ok: true, value: [model] }),
+      currentModel: async () => ({ ok: true, value: model }),
+    };
+    const { episode } = resident(db, { open: () => ({ ok: true, value: session }) });
+
+    expect(await episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(await episode.advertisedModels!()).toEqual({ ok: true, value: [model] });
+    expect(await episode.currentModel!()).toEqual({ ok: true, value: model });
+  });
+
+  it("returns UNSUPPORTED for advertisedModels and currentModel when the session lacks them", async () => {
+    const db = await newDb();
+    const { episode } = resident(db, { turn: replyWith([{ kind: "text", text: "ok" }]) });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(episode.isOpen()).toBe(true);
+    expect(await episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+  });
 });
 
 describe("resident restart accounting", () => {
