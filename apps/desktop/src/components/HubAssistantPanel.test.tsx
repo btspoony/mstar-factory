@@ -80,7 +80,7 @@ test("zero-LLM gate pill starts collapsed and expands on press", async () => {
   await app.waitUntil(() => !app.shows("id:zero-llm-gate-log"), { timeout: 10000 });
 });
 
-test("L2DecisionCard enforces zero preselection and records choice to owner-decisions.md", async () => {
+test("L2DecisionCard enforces zero preselection and distinguishes disconnected vs synced confirmation copy", async () => {
   const app = await ready();
   expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
   expect(app.accessibility("id:l2-option-card-ci-merge")).toMatchObject({
@@ -103,8 +103,16 @@ test("L2DecisionCard enforces zero preselection and records choice to owner-deci
   await app.press("id:l2-confirm-card-ci");
   await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
   expect(app.texts()).toContain("✓ 已记录拍板");
-  expect(app.texts().join("\n")).toContain("owner-decisions.md");
+  expect(app.texts().join("\n")).toContain("本次选择已记录在当前会话；MStar View 同步桥接尚未接入。");
+  expect(app.texts().join("\n")).not.toContain("已记录至 owner-decisions.md");
   expect(app.texts().join("\n")).toContain("批准合并");
+
+  // Card confirmed with synced: true shows the owner-decisions.md + MStar View sync note.
+  await app.press("id:l2-option-card-perm-allow");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-card-perm"), { timeout: 10000 });
+  await app.press("id:l2-confirm-card-perm");
+  await app.waitUntil(() => app.shows("id:l2-record-card-perm"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("已记录至 owner-decisions.md，与浏览器 MStar View 同步。");
 
   // Jump button triggers onJumpNode
   await app.press("id:l2-jump-card-ci");

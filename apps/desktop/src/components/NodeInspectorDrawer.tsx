@@ -15,6 +15,7 @@ export interface NodeInspectorDrawerProps {
   readonly mind: MindcoreNodeSnapshot | null;
   readonly l2Card: L2DecisionCardItem | null;
   readonly actionNotice?: string | null;
+  readonly escapeDisabled?: boolean;
   readonly onChangeMode: (mode: "brief" | "mind") => void;
   readonly onClose: () => void;
   readonly onOpenMStarView: (node: CanvasNodeItem) => void;
@@ -116,7 +117,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   };
 
   effect(() => {
-    if (!isVisible()) return;
+    if (!isVisible() || props.escapeDisabled) return;
     return keymap.bind("escape", () => props.onClose());
   });
 
@@ -330,7 +331,11 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 mind.liveConnected ? "text-positive" : "text-warn"
               }`}
             >
-              {mind.liveConnected ? "● 已连接实时句柄" : "○ 待连接"}
+              {mind.liveConnected
+                ? mind.rev === 0 && mind.cognitionCount === 0 && mind.candidates.length === 0
+                  ? "已检测到句柄 · 快照同步待接入"
+                  : "● 已连接实时句柄"
+                : "○ 待连接"}
             </Text>
           </View>
         </View>

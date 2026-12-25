@@ -52,9 +52,16 @@ export interface WorkTemplateSnapshot {
   readonly dirtyCount: number;
 }
 
+/**
+ * Result of a V3 UI port action.
+ * `ok: true` strictly indicates the requested action succeeded in its current layer.
+ * `connected: false` / `persisted: false` explicitly distinguish in-memory session
+ * staging from live V2 backend persistence.
+ */
 export interface PortActionResult {
   readonly ok: boolean;
   readonly connected: boolean;
+  readonly persisted?: boolean;
   readonly message: string;
 }
 
@@ -224,6 +231,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       return {
         ok: true,
         connected: false,
+        persisted: false,
         message: "已暂存到当前会话内存，后端模板桥接尚未接入。",
       };
     },
@@ -235,6 +243,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       return {
         ok: false,
         connected: false,
+        persisted: false,
         message: `MStar View 后端桥接尚未接入，暂无法在浏览器打开「${target}」。`,
       };
     },
@@ -242,6 +251,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       return {
         ok: false,
         connected: false,
+        persisted: false,
         message: "MStar View 决策回写桥接尚未接入，本次选择仅保留在当前会话。",
       };
     },
@@ -252,6 +262,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       return {
         ok: false,
         connected: false,
+        persisted: false,
         message: `Herdr 终端接管桥接尚未接入，暂无法直接切换至 ${request.address}。`,
       };
     },
@@ -265,6 +276,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         return {
           ok: false,
           connected: liveConnected,
+          persisted: false,
           message: "未找到该工厂的项目心智快照，无法处理候选。",
           snapshot: null,
         };
@@ -274,6 +286,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         return {
           ok: false,
           connected: liveConnected,
+          persisted: false,
           message: "未找到指定候选记录，请刷新后重试。",
           snapshot: cloneMindSnapshot(current, liveConnected),
         };
@@ -282,6 +295,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         return {
           ok: false,
           connected: liveConnected,
+          persisted: false,
           message: "该候选已完成处理，无需重复操作。",
           snapshot: cloneMindSnapshot(current, liveConnected),
         };
@@ -303,6 +317,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       return {
         ok: true,
         connected: liveConnected,
+        persisted: false,
         message: `已将候选${actionLabel}${suffix}`,
         snapshot: cloneMindSnapshot(nextSnapshot, liveConnected),
       };
@@ -314,6 +329,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         return {
           ok: false,
           connected: liveConnected,
+          persisted: false,
           message: "未找到该工厂的项目心智快照，无法执行批量归并。",
           snapshot: null,
         };
@@ -323,6 +339,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         return {
           ok: true,
           connected: liveConnected,
+          persisted: false,
           message: "当前没有待归并候选。",
           snapshot: cloneMindSnapshot(current, liveConnected),
         };
@@ -342,6 +359,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       return {
         ok: true,
         connected: liveConnected,
+        persisted: false,
         message: `已串行归并 ${pendingCount} 条候选${suffix}`,
         snapshot: cloneMindSnapshot(nextSnapshot, liveConnected),
       };

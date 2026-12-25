@@ -72,6 +72,8 @@ type BoundsShape = {
 const consoleWindow = signal<WindowRef | null>(null);
 const petWindow = signal<WindowRef | null>(null);
 let petPlaced = false;
+let renameSeq = 0;
+let assistantWriteChain: Promise<void> = Promise.resolve();
 
 const windowPolicy = createOnboardingWindow({ hide: () => consoleWindow()?.hide() });
 const activation = createAppActivation({ onEdge: (active) => engineFlow()?.setFocused(active) });
@@ -127,8 +129,18 @@ function openConsoleFromPet() {
 function renameAssistant(nextName: string) {
   const normalized = normalizeAssistantName(nextName);
   if (normalized === null) return;
+  renameSeq += 1;
   assistantName.set(normalized);
-  void writeAssistantName(process.dataDir, normalized);
+  assistantWriteChain = assistantWriteChain
+    .then(async () => {
+      const ok = await writeAssistantName(process.dataDir, normalized);
+      if (!ok) {
+        console.warn("Failed to persist assistant name; keeping in-memory value.");
+      }
+    })
+    .catch(() => {
+      console.warn("Failed to persist assistant name; keeping in-memory value.");
+    });
 }
 
 /** Toggles the pet without focusing it: showing an overlay only shows it. */
@@ -162,7 +174,7 @@ function Shell() {
     let flowInstance: EngineFlow | null = null;
     let unsubscribeFlow: (() => void) | null = null;
     void readAssistantName(process.dataDir).then((savedName) => {
-      if (disposed) return;
+      if (disposed || renameSeq > 0) return;
       assistantName.set(savedName);
     });
     void readPreferences(process.dataDir).then((saved) => {

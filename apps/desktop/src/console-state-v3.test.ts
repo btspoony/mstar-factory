@@ -134,12 +134,14 @@ test("default V2 UI ports report honest disconnected feedback and manage in-memo
   const saved = await ports.templates.save({ ...loaded, dirtyCount: 2 });
   expect(saved.ok).toBe(true);
   expect(saved.connected).toBe(false);
+  expect(saved.persisted).toBe(false);
   expect(saved.message).toContain("尚未接入");
   expect((await ports.templates.load()).dirtyCount).toBe(0);
 
   const openResult = await ports.mstarView.open({ factoryId: "f1", nodeId: "n1", label: "主线" });
   expect(openResult.ok).toBe(false);
   expect(openResult.connected).toBe(false);
+  expect(openResult.persisted).toBe(false);
 
   const decideResult = await ports.mstarView.recordDecision({
     factoryId: "f1",
@@ -149,15 +151,18 @@ test("default V2 UI ports report honest disconnected feedback and manage in-memo
   });
   expect(decideResult.ok).toBe(false);
   expect(decideResult.connected).toBe(false);
+  expect(decideResult.persisted).toBe(false);
 
   const focusResult = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
   expect(focusResult.ok).toBe(false);
   expect(focusResult.connected).toBe(false);
+  expect(focusResult.persisted).toBe(false);
   expect(focusResult.message).toContain("t3a1");
 
   const promoted = await ports.mindcore.review("f1", "cand-1", "promote");
   expect(promoted.ok).toBe(true);
   expect(promoted.connected).toBe(false);
+  expect(promoted.persisted).toBe(false);
   expect(promoted.snapshot?.rev).toBe(19);
   expect(promoted.snapshot?.candidates.find((c) => c.id === "cand-1")?.status).toBe("promoted");
 
@@ -166,6 +171,7 @@ test("default V2 UI ports report honest disconnected feedback and manage in-memo
 
   const absorbed = await ports.mindcore.absorbAll("f1");
   expect(absorbed.ok).toBe(true);
+  expect(absorbed.persisted).toBe(false);
   expect(absorbed.snapshot?.rev).toBe(20);
   expect(absorbed.snapshot?.candidates.every((c) => c.status === "promoted")).toBe(true);
 });
@@ -296,14 +302,17 @@ test("projectFactoryClusters maps real workers and alarms honestly with zero fak
   expect(empty?.mind.liveConnected).toBe(false);
 });
 
-test("projectL2Cards enforces zero preselection and explicit confirmation state", () => {
+test("projectL2Cards excludes global alarms, retains resolved session cards with honest sync fields, and enforces zero preselection", () => {
   const alarms = [
+    alarm("a-global", null, "全局重启恢复未完成", "2026-12-25T13:00:00.000Z"),
     alarm("a-open", "f1", "CI 缓存键需要确认", "2026-12-25T10:00:00.000Z"),
     alarm("a-blocked", "f2", "触发越界目录写入阻塞", "2026-12-25T11:00:00.000Z"),
     alarm("a-acked", "f1", "已确认告警", "2026-12-25T12:00:00.000Z", "2026-12-25T12:01:00.000Z"),
+    alarm("a-acked-resolved", "f1", "本会话已拍板告警", "2026-12-25T12:30:00.000Z", "2026-12-25T12:31:00.000Z"),
   ];
   const initial = projectL2Cards(alarms);
   expect(initial).toHaveLength(2);
+  expect(initial.some((card) => card.id === "a-global")).toBe(false);
   expect(initial[0]?.id).toBe("a-blocked");
   expect(initial[0]?.tone).toBe("blocked");
   expect(initial[0]?.selectedOptionId).toBeNull();
@@ -316,12 +325,36 @@ test("projectL2Cards enforces zero preselection and explicit confirmation state"
   const chosen = projectL2Cards(
     alarms,
     { "a-open": "acknowledge" },
-    { "a-blocked": { optionId: "hold-takeover", resolvedAt: "11:05" } },
+    {
+      "a-blocked": { optionId: "hold-takeover", resolvedAt: "11:05", synced: true, syncNote: "已同步" },
+      "a-acked-resolved": {
+        optionId: "acknowledge",
+        resolvedAt: "12:31",
+        synced: false,
+        syncNote: "仅保留在当前会话",
+      },
+    },
   );
-  expect(chosen[0]?.resolvedOptionId).toBe("hold-takeover");
-  expect(chosen[0]?.resolvedAt).toBe("11:05");
-  expect(chosen[1]?.selectedOptionId).toBe("acknowledge");
-  expect(chosen[1]?.resolvedOptionId).toBeNull();
+  expect(chosen.some((card) => card.id === "a-global")).toBe(false);
+  expect(chosen.some((card) => card.id === "a-acked")).toBe(false);
+
+  const sessionResolved = chosen.find((card) => card.id === "a-acked-resolved");
+  expect(sessionResolved?.resolvedOptionId).toBe("acknowledge");
+  expect(sessionResolved?.resolvedAt).toBe("12:31");
+  expect(sessionResolved?.synced).toBe(false);
+  expect(sessionResolved?.syncNote).toBe("仅保留在当前会话");
+
+  const syncedCard = chosen.find((card) => card.id === "a-blocked");
+  expect(syncedCard?.resolvedOptionId).toBe("hold-takeover");
+  expect(syncedCard?.resolvedAt).toBe("11:05");
+  expect(syncedCard?.synced).toBe(true);
+  expect(syncedCard?.syncNote).toBe("已同步");
+
+  const openCard = chosen.find((card) => card.id === "a-open");
+  expect(openCard?.selectedOptionId).toBe("acknowledge");
+  expect(openCard?.resolvedOptionId).toBeNull();
+  expect(openCard?.synced).toBe(false);
+  expect(openCard?.syncNote).toBeNull();
 });
 
 test("projectContextSegments uses real handoffHeader when present and reports honestly when absent", () => {

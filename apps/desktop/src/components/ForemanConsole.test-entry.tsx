@@ -1,4 +1,4 @@
-import { mount, signal } from "nsh";
+import { View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
@@ -85,6 +85,9 @@ function createFakeHub(): SingleProcessHub {
       };
     },
     sendMessage: async (factoryId, text) => {
+      if (text.includes("模拟拒绝")) {
+        return { status: "busy" };
+      }
       const humanSequence = pushEntry(factoryId, "human", text);
       if (text.includes("告警")) {
         const global = text.includes("全局");
@@ -336,6 +339,7 @@ const engineAlert = signal<string | null>(
 );
 const modelSelection = signal<ExternalBrainModelPreference | null>(null);
 const assistantName = signal(DEFAULT_ASSISTANT_NAME);
+const measuredHeights = signal<readonly number[]>([]);
 const login = signal<LoginState>("off");
 const updaterState = signal<UpdaterState>({
   status: "idle",
@@ -358,51 +362,61 @@ mount(() => (
     defaultSize={{ width: 1360, height: 860 }}
     minSize={{ width: 720, height: 560 }}
   >
-    <ForemanConsole
-      hub={liveHub()}
-      ports={createDefaultV3Ports({
-        hub: liveHub(),
-        initialTemplates: createDefaultWorkTemplateSnapshot(),
-        initialMinds,
-      })}
-      assistantName={assistantName()}
-      onRenameAssistant={(next) => assistantName.set(next)}
-      engineName={consoleEngineName()}
-      modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
-      settingsOpen={settingsOpen}
-      onToggleSettings={() => settingsOpen.set(!settingsOpen())}
-      catalogTier="catalog"
-      modelSelection={modelSelection()}
-      onSelectModel={(pref) => modelSelection.set(pref)}
-      login={login}
-      onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
-      updater={{
-        updater: updaterState,
-        onCheckUpdate: () => {},
-        onDownloadUpdate: () => {},
-        onRestartToUpdate: () => {},
-        onSettleUpdate: () => {},
-        onWithdrawUpdate: () => {},
-      }}
-      onChangeEngine={() => {}}
-      engineAlert={engineAlert()}
-      engineSwitcherOpen={switcherOpen}
-      onOpenEngineSwitcher={() => switcherOpen.set(true)}
-      onCancelEngineSwitcher={() => switcherOpen.set(false)}
-      onApplyEngine={(entry) => {
-        consoleEngineName.set(agentName(entry));
-        modelSelection.set(null);
-        switcherOpen.set(false);
-        const names = (liveHub()?.listFactories() ?? []).map((factory) => factory.name);
-        liveHub.set(null);
-        setTimeout(() => {
-          const next = createFakeHub();
-          void Promise.all(names.map((name) => next.createFactory(name))).then(() => {
-            liveHub.set(next);
-          });
-        }, 50);
-      }}
-      engineSwitcherClient={switcherClient}
-    />
+    <View class="relative h-full w-full">
+      <ForemanConsole
+        hub={liveHub()}
+        ports={createDefaultV3Ports({
+          hub: liveHub(),
+          initialTemplates: createDefaultWorkTemplateSnapshot(),
+          initialMinds,
+        })}
+        assistantName={assistantName()}
+        onRenameAssistant={(next) => assistantName.set(next)}
+        engineName={consoleEngineName()}
+        modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
+        settingsOpen={settingsOpen}
+        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+        catalogTier="catalog"
+        modelSelection={modelSelection()}
+        onSelectModel={(pref) => modelSelection.set(pref)}
+        login={login}
+        onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
+        updater={{
+          updater: updaterState,
+          onCheckUpdate: () => {},
+          onDownloadUpdate: () => {},
+          onRestartToUpdate: () => {},
+          onSettleUpdate: () => {},
+          onWithdrawUpdate: () => {},
+        }}
+        onChangeEngine={() => {}}
+        onMeasureContent={(height) => measuredHeights.set([...measuredHeights(), height])}
+        engineAlert={engineAlert()}
+        engineSwitcherOpen={switcherOpen}
+        onOpenEngineSwitcher={() => switcherOpen.set(true)}
+        onCancelEngineSwitcher={() => switcherOpen.set(false)}
+        onApplyEngine={(entry) => {
+          consoleEngineName.set(agentName(entry));
+          modelSelection.set(null);
+          switcherOpen.set(false);
+          const names = (liveHub()?.listFactories() ?? []).map((factory) => factory.name);
+          liveHub.set(null);
+          setTimeout(() => {
+            const next = createFakeHub();
+            void Promise.all(names.map((name) => next.createFactory(name))).then(() => {
+              liveHub.set(next);
+            });
+          }, 50);
+        }}
+        engineSwitcherClient={switcherClient}
+      />
+      {measuredHeights().includes(560) ? (
+        <View
+          testID="measure-560-seen"
+          style={{ pointerEvents: "none" }}
+          class="absolute right-0 bottom-0 h-1 w-1"
+        />
+      ) : null}
+    </View>
   </Window>
 ));

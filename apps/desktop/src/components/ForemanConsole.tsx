@@ -152,6 +152,11 @@ function appendGateEvent(
   return next.length > MAX_GATE_EVENTS ? next.slice(next.length - MAX_GATE_EVENTS) : next;
 }
 
+function safeClockTime(iso: string): string {
+  const parsed = Date.parse(iso);
+  return formatClockTime(Number.isNaN(parsed) ? Date.now() : parsed);
+}
+
 export function ForemanConsole(props: ForemanConsoleProps) {
   const factories = signal<readonly Factory[]>([]);
   const conversations = signal<Readonly<Record<string, ConversationSnapshot>>>({});
@@ -218,6 +223,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       initialTemplates: createDefaultWorkTemplateSnapshot(),
     }),
   );
+
+  let disposed = false;
+  const isDisposed = () => disposed;
+  effect(() => () => {
+    disposed = true;
+  });
 
   let modelLoadSeq = 0;
   let localMsgSeq = 0;
@@ -497,10 +508,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   });
 
-  effect(() => {
-    if (!props.settingsOpen()) props.onMeasureContent?.(560);
-  });
-
   const selected = () => {
     const state = foreman();
     return factoryById(state, state.selectedFactoryId);
@@ -564,7 +571,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (entry.role === "foreman") {
           items.push({
             id: `${factoryId}-${entry.sequence}`,
-            at: formatClockTime(Date.parse(entry.occurredAt) || Date.now()),
+            at: safeClockTime(entry.occurredAt),
             sender: factoryName,
             title: `${factoryName} 汇报`,
             text: entry.text,
@@ -574,7 +581,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         } else if (entry.role === "turn-failed") {
           items.push({
             id: `${factoryId}-${entry.sequence}`,
-            at: formatClockTime(Date.parse(entry.occurredAt) || Date.now()),
+            at: safeClockTime(entry.occurredAt),
             sender: factoryName,
             title: `${factoryName} 回复未完成`,
             text: "本轮回复未完成，可继续留言或检查告警。",
@@ -606,7 +613,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (entry.role === "human") {
           items.push({
             id: `${factoryId}-u-${entry.sequence}`,
-            at: formatClockTime(Date.parse(entry.occurredAt) || Date.now()),
+            at: safeClockTime(entry.occurredAt),
             text: entry.text,
             factoryId,
             sender: "user",
@@ -705,8 +712,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const hub = props.hub;
     if (hub === null) return;
     hub.acknowledgeAlarm(alarmId);
-    if (props.hub !== hub) return;
-    await loadSnapshot(hub, () => false);
+    if (disposed || props.hub !== hub) return;
+    await loadSnapshot(hub, isDisposed);
   };
 
   const openModelDrawer = (): void => {
@@ -838,6 +845,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const chosen = l2Selections()[cardId] ?? null;
     if (hub === null || card === undefined || chosen === null) return;
 
+    let synced = false;
+    let syncNote: string | null = null;
     if (card.factoryId !== "global") {
       try {
         const recorded = await activePorts().mstarView.recordDecision({
@@ -846,25 +855,40 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           decisionId: card.id,
           optionId: chosen,
         });
+        if (disposed || props.hub !== hub) return;
+        synced = recorded.connected;
+        syncNote = recorded.message || null;
         if (recorded.message) inspectorActionNotice.set(recorded.message);
       } catch {
+        if (disposed || props.hub !== hub) return;
         // Keep alarm acknowledgement flowing even if optional V2 port throws.
       }
     }
 
     const ok = await hub.acknowledgeAlarm(card.id);
-    if (props.hub !== hub) return;
+    if (disposed || props.hub !== hub) return;
     if (ok) {
       l2Resolved.set({
         ...l2Resolved(),
-        [card.id]: { optionId: chosen, resolvedAt: formatClockTime(Date.now()) },
+        [card.id]: {
+          optionId: chosen,
+          resolvedAt: formatClockTime(Date.now()),
+          synced,
+          syncNote,
+        },
       });
       if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
-      composerStatus.set("已确认处理，提醒角标已同步清除");
+      if (!synced || !inspectorOpen()) {
+        composerStatus.set(
+          syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
+        );
+      } else {
+        composerStatus.set("已确认处理，提醒角标已同步清除");
+      }
     } else {
       composerStatus.set("暂时无法确认，请稍后重试");
     }
-    await loadSnapshot(hub, () => false);
+    await loadSnapshot(hub, isDisposed);
   };
 
   const sendHubMessage = async (): Promise<void> => {
@@ -896,7 +920,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       return;
     }
 
-    hubDraft.set("");
     untracked(() => {
       const nextWorking = new Set(workingIds());
       nextWorking.add(targetFactoryId);
@@ -920,11 +943,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
     try {
       const admission = await hub.sendMessage(targetFactoryId as FactoryId, text);
-      if (props.hub !== hub) {
-        clearWorking();
+      if (disposed || props.hub !== hub) {
+        if (!disposed) clearWorking();
         return;
       }
       if (admission.status === "admitted" || admission.status === "duplicate") {
+        hubDraft.set("");
         composerStatus.set("已写入持久化 hub_inbox");
       } else {
         clearWorking();
@@ -932,8 +956,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           refusalText(admission.status === "busy" ? "busy" : admission.reason),
         );
       }
-      await loadSnapshot(hub, () => false);
+      await loadSnapshot(hub, isDisposed);
     } catch {
+      if (disposed) return;
       clearWorking();
       if (props.hub !== hub) return;
       composerStatus.set("发送未完成，请稍后重试");
@@ -955,7 +980,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       return;
     }
     const created = await hub.createFactory(name);
-    if (props.hub !== hub) return;
+    if (disposed || props.hub !== hub) return;
     if (created === null) {
       createFailed.set(true);
       return;
@@ -968,8 +993,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         at: formatClockTime(Date.now()),
       }),
     );
-    await loadSnapshot(hub, () => false);
-    if (props.hub !== hub) return;
+    await loadSnapshot(hub, isDisposed);
+    if (disposed || props.hub !== hub) return;
     foreman.set(selectFactory(foreman(), created.id));
     newName.set("");
     creating.set(false);
@@ -1008,11 +1033,21 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const saveTemplates = async (): Promise<void> => {
+    const hub = props.hub;
     const current = templateSnapshot();
     const res = await activePorts().templates.save(current);
+    if (disposed || props.hub !== hub) return;
     templateSaveNotice.set(res.message);
     if (res.ok) {
-      templateSnapshot.set({ ...current, dirtyCount: 0 });
+      const latest = templateSnapshot();
+      if (latest === current) {
+        templateSnapshot.set({ ...current, dirtyCount: 0 });
+      } else {
+        templateSnapshot.set({
+          ...latest,
+          dirtyCount: Math.max(0, latest.dirtyCount - current.dirtyCount),
+        });
+      }
     }
   };
 
@@ -1042,7 +1077,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     candidateId: string,
     action: "promote" | "drop",
   ): Promise<void> => {
+    const hub = props.hub;
     const res = await activePorts().mindcore.review(factoryId, candidateId, action);
+    if (disposed || props.hub !== hub) return;
     inspectorActionNotice.set(res.message);
     if (res.snapshot !== null) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
@@ -1050,7 +1087,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const handleAbsorbAll = async (factoryId: string): Promise<void> => {
+    const hub = props.hub;
     const res = await activePorts().mindcore.absorbAll(factoryId);
+    if (disposed || props.hub !== hub) return;
     inspectorActionNotice.set(res.message);
     if (res.snapshot !== null) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
@@ -1099,7 +1138,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       );
     }
     return (
-      <View class="relative min-h-0 flex-1">
+      <View class="relative min-h-0 flex-1 flex-row">
         <CanvasStage
           clusters={clusters()}
           selectedNodeId={selectedNodeId()}
@@ -1126,26 +1165,37 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           }}
           narrow={isNarrow()}
         />
-        <NodeInspectorDrawer
-          open={inspectorOpen()}
-          mode={inspectorMode()}
-          node={inspectedNode()}
-          mind={inspectedMind()}
-          l2Card={inspectedL2Card()}
-          actionNotice={inspectorActionNotice()}
-          onChangeMode={(mode) => inspectorMode.set(mode)}
-          onClose={() => inspectorOpen.set(false)}
-          onOpenMStarView={(node) => void handleOpenMStarView(node)}
-          onTakeoverHerdr={(node) =>
-            void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
-          }
-          onSelectL2Option={selectL2Option}
-          onConfirmL2={(cardId) => void confirmL2(cardId)}
-          onReviewCandidate={(factoryId, candidateId, action) =>
-            void handleReviewCandidate(factoryId, candidateId, action)
-          }
-          onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
-        />
+        {inspectorOpen() && (inspectedNode() !== null || inspectedMind() !== null) ? (
+          <View
+            class={
+              isNarrow()
+                ? "absolute left-0 right-0 top-0 bottom-0 items-end bg-surface"
+                : "h-full w-[400px] shrink-0"
+            }
+          >
+            <NodeInspectorDrawer
+              open={inspectorOpen()}
+              mode={inspectorMode()}
+              node={inspectedNode()}
+              mind={inspectedMind()}
+              l2Card={inspectedL2Card()}
+              actionNotice={inspectorActionNotice()}
+              escapeDisabled={contextModalOpen()}
+              onChangeMode={(mode) => inspectorMode.set(mode)}
+              onClose={() => inspectorOpen.set(false)}
+              onOpenMStarView={(node) => void handleOpenMStarView(node)}
+              onTakeoverHerdr={(node) =>
+                void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
+              }
+              onSelectL2Option={selectL2Option}
+              onConfirmL2={(cardId) => void confirmL2(cardId)}
+              onReviewCandidate={(factoryId, candidateId, action) =>
+                void handleReviewCandidate(factoryId, candidateId, action)
+              }
+              onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
+            />
+          </View>
+        ) : null}
       </View>
     );
   };
@@ -1241,7 +1291,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 </Text>
               </View>
 
-              <View class="flex-row flex-wrap items-center gap-1">
+              <View
+                role="tablist"
+                accessibilityLabel="主视图切换"
+                class="flex-row flex-wrap items-center gap-1"
+              >
                 {NAV_TABS.map((tab) => {
                   const isActive = () => activeView() === tab.id && !(isNarrow() && hubOpen());
                   return (

@@ -31,6 +31,7 @@ export interface CanvasStageProps {
   readonly dynamicSurfaceContext?: DynamicSurfaceContext;
   readonly petSentinel?: CanvasStagePetSentinel;
   readonly narrow?: boolean;
+  readonly appearance?: "dark" | "light";
 }
 
 const PAN_LIMIT = 960;
@@ -79,18 +80,23 @@ const STATUS_NOTE_TEXT: Readonly<Record<CanvasNodeStatus, string>> = {
   done: "text-positive",
 };
 
-const DARK_TOKENS = theme.cssVars.dark;
+type AppearanceMode = "dark" | "light";
+type ThemePalette = typeof theme.cssVars.dark;
 
-function canvasStatusColor(status: CanvasNodeStatus): string {
+function paletteFor(appearance: AppearanceMode | undefined): ThemePalette {
+  return theme.cssVars[appearance ?? "dark"];
+}
+
+function canvasStatusColor(status: CanvasNodeStatus, palette: ThemePalette): string {
   switch (status) {
     case "running":
-      return DARK_TOKENS.accent;
+      return palette.accent;
     case "attention":
-      return DARK_TOKENS.warn;
+      return palette.warn;
     case "blocked":
-      return DARK_TOKENS.danger;
+      return palette.danger;
     case "done":
-      return DARK_TOKENS.positive;
+      return palette.positive;
   }
 }
 
@@ -107,6 +113,7 @@ function shortHarness(harness: string): string {
 function MindToLaneConnectors(props: {
   readonly laneCount: number;
   readonly stacked: boolean;
+  readonly appearance?: AppearanceMode;
 }) {
   return props.laneCount <= 0 ? null : (
     <Canvas
@@ -117,7 +124,7 @@ function MindToLaneConnectors(props: {
         const height = size.height;
         if (width <= 0 || height <= 0) return;
 
-        const accent = DARK_TOKENS.accent;
+        const accent = paletteFor(props.appearance).accent;
         cx.save();
         cx.strokeStyle = accent;
         cx.fillStyle = accent;
@@ -159,6 +166,7 @@ function MindToLaneConnectors(props: {
 
 function LaneToWorkerConnectors(props: {
   readonly workers: readonly CanvasNodeItem[];
+  readonly appearance?: AppearanceMode;
 }) {
   return props.workers.length <= 0 ? null : (
     <Canvas
@@ -169,6 +177,7 @@ function LaneToWorkerConnectors(props: {
         const height = size.height;
         if (width <= 0 || height <= 0) return;
 
+        const palette = paletteFor(props.appearance);
         const count = props.workers.length;
         const sx = width / 2;
         const sy = 2;
@@ -181,7 +190,7 @@ function LaneToWorkerConnectors(props: {
 
         for (let i = 0; i < count; i++) {
           const worker = props.workers[i];
-          const color = canvasStatusColor(worker.status);
+          const color = canvasStatusColor(worker.status, palette);
           const ex = width * ((i + 0.5) / count);
 
           cx.strokeStyle = color;
@@ -303,6 +312,7 @@ function FactoryClusterCard(props: {
   readonly selectedMindFactoryId: string | null | undefined;
   readonly narrow: boolean;
   readonly multiCluster: boolean;
+  readonly appearance?: AppearanceMode;
   readonly onSelectNode: (nodeId: string, mode: "brief" | "mind") => void;
 }) {
   const pendingCandidates = () =>
@@ -399,7 +409,11 @@ function FactoryClusterCard(props: {
         </View>
       </Button>
 
-      <MindToLaneConnectors laneCount={props.cluster.lanes.length} stacked={stackedLanes()} />
+      <MindToLaneConnectors
+        laneCount={props.cluster.lanes.length}
+        stacked={stackedLanes()}
+        appearance={props.appearance}
+      />
 
       {props.cluster.lanes.length === 0 ? (
         <View class="mt-2 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2">
@@ -472,7 +486,10 @@ function FactoryClusterCard(props: {
 
               {lane.workers.length > 0 ? (
                 <View class="w-full">
-                  <LaneToWorkerConnectors workers={lane.workers} />
+                  <LaneToWorkerConnectors
+                    workers={lane.workers}
+                    appearance={props.appearance}
+                  />
                   <View class="flex-row flex-wrap gap-2">
                     {lane.workers.map((worker) => (
                       <WorkerCard
@@ -597,8 +614,8 @@ export function CanvasStage(props: CanvasStageProps) {
       <Scroll
         testID="canvas-viewport"
         class="min-h-0 flex-1 bg-surface"
-        onPanStart={handlePanStart}
-        onPanEnd={handlePanEnd}
+        onPanStart={isNarrow() ? undefined : handlePanStart}
+        onPanEnd={isNarrow() ? undefined : handlePanEnd}
       >
         <View
           class="p-4 pb-24"
@@ -646,6 +663,7 @@ export function CanvasStage(props: CanvasStageProps) {
                   selectedMindFactoryId={props.selectedMindFactoryId}
                   narrow={isNarrow()}
                   multiCluster={orderedClusters().length > 1}
+                  appearance={props.appearance}
                   onSelectNode={props.onSelectNode}
                 />
               ))}

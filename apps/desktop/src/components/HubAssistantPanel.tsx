@@ -105,7 +105,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                   if (renameError() !== null) renameError.set(null);
                 }}
                 onSubmit={submitRename}
-                class="min-h-8 min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-label) text-ink focus-within:border-accent"
+                class="min-h-8 min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-label) text-ink focus-within:ring-2 focus-within:ring-focus"
               />
               <Button
                 testID="assistant-rename-save"
@@ -336,7 +336,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
           </View>
         ) : null}
 
-        <View class="gap-2 rounded-(--radius-md) border border-edge-strong bg-surface p-2 focus-within:border-accent">
+        <View class="gap-2 rounded-(--radius-md) border border-edge-strong bg-surface p-2 focus-within:ring-2 focus-within:ring-focus">
           <Input
             testID="hub-composer-input"
             accessibilityLabel={`对${props.assistantName}下达意图`}

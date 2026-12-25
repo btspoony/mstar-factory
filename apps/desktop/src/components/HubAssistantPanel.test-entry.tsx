@@ -197,6 +197,7 @@ mount(() => (
                     ...card,
                     resolvedOptionId: card.selectedOptionId,
                     resolvedAt: "14:25",
+                    synced: cardId === "card-perm",
                   }
                 : card,
             ),

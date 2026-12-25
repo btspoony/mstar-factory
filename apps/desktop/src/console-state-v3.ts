@@ -304,6 +304,8 @@ export interface L2DecisionCardItem {
   readonly selectedOptionId: string | null;
   readonly resolvedOptionId: string | null;
   readonly resolvedAt: string | null;
+  readonly synced?: boolean;
+  readonly syncNote?: string | null;
 }
 
 export interface ContextSegmentSummary {
@@ -584,12 +586,18 @@ function isBlockedAlarmReason(reason: string): boolean {
 export interface L2ResolvedRecord {
   readonly optionId: string;
   readonly resolvedAt: string;
+  readonly synced?: boolean;
+  readonly syncNote?: string | null;
 }
 
 /**
- * Projects open alarms into 5-field L2 decision cards.
- * Strictly enforces ZERO preselection: `selectedOptionId` stays `null` until
- * explicitly chosen by the user.
+ * Projects factory alarms into 5-field L2 decision cards.
+ * - Global alarms (`factoryId === null`) are excluded so they render exclusively
+ *   in the top `global-alarm` banner with no duplicate card.
+ * - Alarms resolved in the current session remain visible with their confirmation
+ *   banner and honest sync status.
+ * - Strictly enforces ZERO preselection: `selectedOptionId` stays `null` until
+ *   explicitly chosen by the user.
  */
 export function projectL2Cards(
   alarms: readonly ForemanAlarm[],
@@ -598,13 +606,15 @@ export function projectL2Cards(
   factoriesById: Readonly<Record<string, Factory>> = {},
 ): readonly L2DecisionCardItem[] {
   return alarms
-    .filter((alarm) => alarm.acknowledgedAt === null)
+    .filter(
+      (alarm) =>
+        alarm.factoryId !== null &&
+        (alarm.acknowledgedAt === null || resolved[alarm.alarmId] !== undefined),
+    )
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
     .map((alarm) => {
-      const factoryId = alarm.factoryId ?? "global";
-      const factoryName = alarm.factoryId !== null
-        ? (factoriesById[alarm.factoryId]?.name ?? alarm.factoryId)
-        : "全局工厂";
+      const factoryId = alarm.factoryId!;
+      const factoryName = factoriesById[factoryId]?.name ?? factoryId;
       const blocked = isBlockedAlarmReason(alarm.reason);
       const tone: "attention" | "blocked" = blocked ? "blocked" : "attention";
       const options: readonly L2DecisionOption[] = [
@@ -648,6 +658,8 @@ export function projectL2Cards(
         selectedOptionId,
         resolvedOptionId,
         resolvedAt: resolvedOptionId !== null ? (resolvedEntry?.resolvedAt ?? null) : null,
+        synced: resolvedOptionId !== null ? resolvedEntry?.synced === true : false,
+        syncNote: resolvedOptionId !== null ? (resolvedEntry?.syncNote ?? null) : null,
       };
     });
 }

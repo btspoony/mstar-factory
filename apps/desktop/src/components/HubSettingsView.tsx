@@ -103,7 +103,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
                 if (savedNotice() !== null) savedNotice.set(null);
               }}
               onSubmit={submitRename}
-              class="min-h-8 w-40 rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 text-(length:--text-label) text-ink focus-within:border-accent"
+              class="min-h-8 w-40 rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 text-(length:--text-label) text-ink focus-within:ring-2 focus-within:ring-focus"
             />
             <Button
               testID="settings-name-save"

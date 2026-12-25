@@ -48,6 +48,8 @@ test("Layout 3a wide renders Canvas and collapsible Hub Assistant side by side w
   const root = app.layout("id:foreman-console");
   expect(root?.width).toBe(1360);
   expect(root?.height).toBe(860);
+  // C1: console must never collapse 1360x860 to 1360x560 via onMeasureContent(560).
+  expect(app.shows("id:measure-560-seen")).toBe(false);
   expect(app.shows("id:narrow-banner")).toBe(false);
   expect(app.shows("id:canvas-stage")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(true);
@@ -193,12 +195,34 @@ test("alarm creates L2 card with ZERO preselection and confirming clears badge a
   await app.waitUntil(() => app.enabled("id:l2-confirm-alarm-1"), { timeout: 10000 });
   await app.press("id:l2-confirm-alarm-1");
 
-  await app.waitUntil(() => !app.shows("id:l2-card-alarm-1"), { timeout: 10000 });
+  // W1 + W2: resolved L2 card stays visible in session timeline with honest disconnected notice.
+  await app.waitUntil(() => app.shows("id:l2-record-alarm-1"), { timeout: 10000 });
+  const recordText = app.texts().join("\n");
+  expect(recordText).toContain("✓ 已记录拍板");
+  expect(recordText).toContain("MStar View 决策回写桥接尚未接入");
+  expect(recordText).not.toContain("已记录至 owner-decisions.md");
   expect(app.texts().some((text) => text.includes("无待拍板"))).toBe(true);
   expectCleanCopy(app.texts());
 });
 
-test("node brief drawer opens from Canvas node, switches to Mind tab, and surfaces V2 port honest notice", async () => {
+test("refused composer send preserves draft text instead of discarding it", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "草稿保留工厂");
+
+  await app.paste("id:hub-composer-input", { text: "模拟拒绝保留这段草稿" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+
+  await app.waitUntil(
+    () => app.texts().includes("工厂正在处理上一条消息，请稍后再试"),
+    { timeout: 10000 },
+  );
+  // W3: draft stays intact so the Send button remains enabled and the text is not lost.
+  expect(app.enabled("id:hub-composer-send")).toBe(true);
+  expect(app.value("id:hub-composer-input")).toBe("模拟拒绝保留这段草稿");
+});
+
+test("node brief drawer docks right of Canvas in 1360x860, Escape closes modal before drawer, and Mind tab opens cleanly", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "抽屉工厂");
   await app.waitUntil(() => app.shows("id:node-factory-1:wk-1"), { timeout: 10000 });
@@ -207,6 +231,22 @@ test("node brief drawer opens from Canvas node, switches to Mind tab, and surfac
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expect(app.texts()).toContain("节点简报");
   expect(app.texts()).toContain("console-worker");
+
+  // C2: drawer must dock horizontally to the right of CanvasStage, not stack below it.
+  const canvasBox = app.layout("id:canvas-stage");
+  const drawerBox = app.layout("id:node-inspector-drawer");
+  expect(canvasBox).not.toBeNull();
+  expect(drawerBox).not.toBeNull();
+  expect(drawerBox!.x).toBeGreaterThanOrEqual(canvasBox!.x + canvasBox!.width - 2);
+  expect(Math.abs(drawerBox!.y - canvasBox!.y)).toBeLessThanOrEqual(2);
+  expect(drawerBox!.width).toBeGreaterThanOrEqual(350);
+
+  // W9: Escape closes only the topmost ContextHandoffModal while keeping the drawer open.
+  await app.press("id:assistant-context-pill");
+  await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:context-handoff-modal"), { timeout: 10000 });
+  expect(app.shows("id:node-inspector-drawer")).toBe(true);
 
   // Trigger Herdr takeover V2 port honest notice.
   await app.press("id:brief-takeover-herdr");
@@ -274,5 +314,7 @@ test("a global alarm with no factory renders a row and its confirm button clears
 
   await app.press("id:global-alarm-ack");
   await app.waitUntil(() => !app.shows("id:global-alarm"), { timeout: 10000 });
+  // W2: global alarms must never duplicate as L2 cards in HubAssistantPanel.
+  expect(app.shows("id:l2-card-alarm-1")).toBe(false);
   expectCleanCopy(app.texts());
 });

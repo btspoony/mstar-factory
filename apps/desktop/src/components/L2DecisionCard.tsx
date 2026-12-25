@@ -6,11 +6,14 @@ export interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
   readonly compact?: boolean;
   readonly highlighted?: boolean;
+  readonly synced?: boolean;
+  readonly syncNote?: string | null;
   readonly onSelectOption: (cardId: string, optionId: string) => void;
   readonly onConfirm: (cardId: string) => void;
   readonly onJumpNode?: (nodeId: string) => void;
 }
 
+const DEFAULT_DISCONNECTED_SYNC_NOTE = "本次选择已记录在当前会话；MStar View 同步桥接尚未接入。";
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
 
 function SpecRow(props: { readonly label: string; readonly value: string }) {
@@ -34,6 +37,12 @@ function SpecRow(props: { readonly label: string; readonly value: string }) {
 export function L2DecisionCard(props: L2DecisionCardProps) {
   const isResolved = () => props.card.resolvedOptionId !== null;
   const isBlocked = () => props.card.tone === "blocked";
+  const isSynced = () => (props.synced ?? props.card.synced) === true;
+  const resolvedSyncText = () => {
+    if (isSynced()) return "已记录至 owner-decisions.md，与浏览器 MStar View 同步。";
+    const note = props.syncNote ?? props.card.syncNote;
+    return note != null && note.trim().length > 0 ? note : DEFAULT_DISCONNECTED_SYNC_NOTE;
+  };
   const pickedLabel = () => {
     const id = props.card.resolvedOptionId;
     if (id === null) return "";
@@ -97,7 +106,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
             {`决策记录（${props.card.resolvedAt ?? "已记录"}）：已选「${pickedLabel()}」`}
           </Text>
           <Text class="text-(length:--text-label) text-ink-dim">
-            已记录至 owner-decisions.md，与浏览器 MStar View 同步。
+            {resolvedSyncText()}
           </Text>
         </View>
       ) : (

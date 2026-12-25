@@ -955,6 +955,7 @@ export function createProbeStore() {
                 ...card,
                 resolvedOptionId: card.selectedOptionId,
                 resolvedAt: "18:12",
+                synced: true,
               }
             : card,
         ),
