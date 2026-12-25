@@ -8,6 +8,7 @@ import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import type { Bus, WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import type { PetActivity } from "./components/PetDock";
+import type { WorkerProfile } from "./factory-exec";
 import {
   attentionFactories,
   createForemanState,
@@ -33,6 +34,22 @@ export interface PetAggregate {
   readonly mode: "idle" | "working" | "needs-attention";
   readonly label: string;
   readonly count: number;
+}
+
+/** The closed driving-engine whitelist mapped to the worker driver it may launch. */
+const ENGINE_WORKER_PROFILES: Readonly<Record<string, WorkerProfile>> = {
+  omp: "omp",
+  codex: "codex",
+  claude: "claude",
+  dsh: "dsh",
+  pi: "pi",
+  opencode: "opencode",
+};
+
+/** Maps a driving engine id to its worker driver, or null when the engine is not whitelisted. */
+export function workerProfileForEngine(engineId: string | null | undefined): WorkerProfile | null {
+  if (typeof engineId !== "string" || !Object.hasOwn(ENGINE_WORKER_PROFILES, engineId)) return null;
+  return ENGINE_WORKER_PROFILES[engineId] ?? null;
 }
 
 /** Local `HH:MM` clock text for timestamps recorded by the console. */

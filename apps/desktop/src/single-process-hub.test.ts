@@ -1749,6 +1749,155 @@ test("a turn-driven dispatch with an unknown engine alarms WORKER_PROFILE_UNSUPP
   await hub.dispose();
 });
 
+test("a turn-driven dispatch whose task starts with - is refused INVALID_INPUT and alarms", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec({
+    runWorker: async (request) =>
+      request.task.trim().startsWith("-")
+        ? { ok: false, code: "INVALID_INPUT" }
+        : {
+            ok: true,
+            value: {
+              address: "t7",
+              name: request.name ?? "mf-worker",
+              profile: request.workerProfile,
+              state: "live",
+              labels: { ...request.labels, owner_app: "mstar-factory" },
+            },
+          },
+  });
+  const brain = fakeBrain({ reply: dispatchText("main", "-rf / --danger") });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  const workers: WorkerSnapshot[] = [];
+  const alarms: ForemanAlarm[] = [];
+  hub.bus.on("foreman.worker", (event) => workers.push(event.worker));
+  hub.bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+
+  expect((await hub.sendMessage(id, "run this")).status).toBe("admitted");
+  await waitFor(() => hub.listAlarms().length === 1);
+
+  expect(fake.calls.map((call) => call.method)).toEqual([
+    "attachRepo",
+    "createWorktree",
+    "worktreeHead",
+    "runWorker",
+    "removeWorktree",
+  ]);
+  const workerRequest = fake.calls.find((call) => call.method === "runWorker")?.args[0] as RunWorkerRequest;
+  expect(workerRequest.task).toBe("-rf / --danger");
+  expect(workers).toEqual([]);
+  expect(hub.listIntents(id)).toMatchObject([
+    {
+      intentId: `${id}/main/1:dispatch`,
+      action: "dispatch",
+      status: "failed",
+      receipt: { ok: false, code: "INVALID_INPUT" },
+    },
+  ]);
+  expect(hub.listAlarms()).toMatchObject([{ factoryId: id, reason: "INVALID_INPUT" }]);
+  expect(alarms).toEqual(hub.listAlarms());
+  await hub.dispose();
+});
+
+test("a turn-driven intent for another cell alarms INTENT_CELL_MISMATCH without worktree, worker or row", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const brain = fakeBrain({ reply: dispatchText("other-cell", "Wrong cell") });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  const workers: WorkerSnapshot[] = [];
+  const alarms: ForemanAlarm[] = [];
+  hub.bus.on("foreman.worker", (event) => workers.push(event.worker));
+  hub.bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+
+  expect((await hub.sendMessage(id, "dispatch elsewhere")).status).toBe("admitted");
+  await waitFor(() => hub.listAlarms().length === 1);
+
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
+  expect(workers).toEqual([]);
+  expect(hub.listIntents(id)).toEqual([]);
+  const row = db.connection
+    .prepare("SELECT COUNT(*) AS n FROM foreman_intents")
+    .get() as unknown as { readonly n?: number } | undefined;
+  expect(row?.n).toBe(0);
+  expect(hub.listAlarms()).toMatchObject([{ factoryId: id, reason: "INTENT_CELL_MISMATCH" }]);
+  expect(alarms).toEqual(hub.listAlarms());
+  await hub.dispose();
+});
+
+test("two turn-driven dispatches increment attempt_no and dispatch id per factory", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const brain = fakeBrain({ reply: dispatchText("main", "Do the work") });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  const workers: WorkerSnapshot[] = [];
+  let turns = 0;
+  hub.bus.on("foreman.turn", () => {
+    turns += 1;
+  });
+  hub.bus.on("foreman.worker", (event) => workers.push(event.worker));
+
+  expect((await hub.sendMessage(id, "first")).status).toBe("admitted");
+  await waitFor(
+    () => turns === 1 && workers.length === 1 && hub.listIntents(id)[0]?.status === "applied",
+  );
+  expect((await hub.sendMessage(id, "second")).status).toBe("admitted");
+  await waitFor(
+    () =>
+      turns === 2 &&
+      workers.length === 2 &&
+      hub.listIntents(id).filter((row) => row.status === "applied").length === 2,
+  );
+
+  const runRequests = fake.calls
+    .filter((call) => call.method === "runWorker")
+    .map((call) => call.args[0] as RunWorkerRequest);
+  expect(runRequests.map((request) => request.labels.attempt_no)).toEqual(["1", "2"]);
+  expect(runRequests.map((request) => request.labels.dispatch_id)).toEqual([
+    `${id}/main/1`,
+    `${id}/main/2`,
+  ]);
+  const intents = [...hub.listIntents(id)].sort((a, b) => a.dispatchId.localeCompare(b.dispatchId));
+  expect(intents.map((row) => [row.intentId, row.status])).toEqual([
+    [`${id}/main/1:dispatch`, "applied"],
+    [`${id}/main/2:dispatch`, "applied"],
+  ]);
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
 test("a failed runWorker removes the fresh worktree so the cell is retryable", async () => {
   const { db } = memoryDb();
   let failRun = true;

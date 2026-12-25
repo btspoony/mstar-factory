@@ -9,8 +9,8 @@ import { ForemanConsole } from "./src/components/ForemanConsole";
 import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
-import { watchPetActivity } from "./src/console-state";
-import { createFactoryExec, type WorkerProfile } from "./src/factory-exec";
+import { watchPetActivity, workerProfileForEngine } from "./src/console-state";
+import { createFactoryExec } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
@@ -52,16 +52,6 @@ function engineLabel(): string {
   return id !== null ? agentName(id) : (journey()?.selectedEngine ?? "驱动引擎");
 }
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
-
-/** The closed driving-engine whitelist mapped to the worker driver it may launch. */
-const ENGINE_WORKER_PROFILES: Readonly<Record<string, WorkerProfile>> = {
-  omp: "omp",
-  codex: "codex",
-  claude: "claude",
-  dsh: "dsh",
-  pi: "pi",
-  opencode: "opencode",
-};
 
 const PET_SIZE = 64;
 const PET_MARGIN = 16;
@@ -224,9 +214,8 @@ function Shell() {
       },
       factoryExec: createFactoryExec(),
       intentContext: (_factoryId, ids) => {
-        const engineId = appliedEngineId();
-        if (engineId === null || !Object.hasOwn(ENGINE_WORKER_PROFILES, engineId)) return null;
-        return { ...ids, workerProfile: ENGINE_WORKER_PROFILES[engineId]! };
+        const workerProfile = workerProfileForEngine(appliedEngineId());
+        return workerProfile === null ? null : { ...ids, workerProfile };
       },
     });
     let cancelled = false;

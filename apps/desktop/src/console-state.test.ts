@@ -11,6 +11,7 @@ import {
   petActivityFor,
   petAggregate,
   workerActivityFor,
+  workerProfileForEngine,
 } from "./console-state";
 
 const factory = (id: string, name: string, runState: Factory["runState"] = "running"): Factory => ({
@@ -193,6 +194,21 @@ test("workerActivityFor counts active workers and petActivityFor prefers attenti
     label: "待我处理 · 2",
     count: 2,
   });
+});
+
+test("workerProfileForEngine maps the closed whitelist and returns null for unknown or missing engines", () => {
+  expect(workerProfileForEngine("omp")).toBe("omp");
+  expect(workerProfileForEngine("codex")).toBe("codex");
+  expect(workerProfileForEngine("claude")).toBe("claude");
+  expect(workerProfileForEngine("dsh")).toBe("dsh");
+  expect(workerProfileForEngine("pi")).toBe("pi");
+  expect(workerProfileForEngine("opencode")).toBe("opencode");
+  expect(workerProfileForEngine("unknown")).toBeNull();
+  expect(workerProfileForEngine("")).toBeNull();
+  expect(workerProfileForEngine("__proto__")).toBeNull();
+  expect(workerProfileForEngine("toString")).toBeNull();
+  expect(workerProfileForEngine(null)).toBeNull();
+  expect(workerProfileForEngine(undefined)).toBeNull();
 });
 
 test("factoryRefusalText maps codes to calm Chinese messages without raw code or path leakage", () => {
