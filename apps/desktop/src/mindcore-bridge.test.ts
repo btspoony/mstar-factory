@@ -767,14 +767,29 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
     },
   });
 
-  // B2: review maps caller decisions strictly to { action: "promote" | "fragment" | "drop" }.
+  // B2: review maps caller decisions strictly to { action: "promote" | "drop" }
+  // and requires explicit non-empty fragments for "fragment" (memo-003).
   await handle.value.review({ candidateId: "c1", decision: "accept", reason: "ignored" });
-  await handle.value.review({ candidateId: "c2", decision: "fragment" });
+  const bareFragment = await handle.value.review({ candidateId: "c2", decision: "fragment" });
+  expect(bareFragment.ok).toBe(false);
+  if (!bareFragment.ok) expect(bareFragment.code).toBe("INVALID_INPUT");
+  const emptyFragment = await handle.value.review({
+    candidateId: "c2",
+    decision: "fragment",
+    payload: { decision: { action: "fragment", fragments: [] } },
+  });
+  expect(emptyFragment.ok).toBe(false);
+  if (!emptyFragment.ok) expect(emptyFragment.code).toBe("INVALID_INPUT");
+  await handle.value.review({
+    candidateId: "c2",
+    decision: "fragment",
+    payload: { decision: { action: "fragment", fragments: [{ text: "part 1" }] } },
+  });
   await handle.value.review({ candidateId: "c3", decision: "reject" });
   await handle.value.review({ candidateId: "c4", decision: "defer" });
   expect(state.reviewCalls.map((call) => (call as { decision: unknown }).decision)).toEqual([
     { action: "promote" },
-    { action: "fragment" },
+    { action: "fragment", fragments: [{ text: "part 1" }] },
     { action: "drop" },
     { action: "drop" },
   ]);

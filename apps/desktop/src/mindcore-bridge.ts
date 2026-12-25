@@ -421,6 +421,16 @@ function mapReviewDecision(
       typeof payloadObj.decision.action === "string" &&
       VALID_REVIEW_ACTIONS.has(payloadObj.decision.action)
     ) {
+      if (
+        payloadObj.decision.action === "fragment" &&
+        (!Array.isArray(payloadObj.decision.fragments) ||
+          payloadObj.decision.fragments.length === 0)
+      ) {
+        return fail(
+          "INVALID_INPUT",
+          "Mindcore fragment review decision requires a non-empty fragments array.",
+        );
+      }
       return { ok: true, value: payloadObj.decision };
     }
     return fail(
@@ -434,7 +444,10 @@ function mapReviewDecision(
     case "accept":
       return { ok: true, value: { action: "promote" } };
     case "fragment":
-      return { ok: true, value: { action: "fragment" } };
+      return fail(
+        "INVALID_INPUT",
+        "Mindcore fragment review decision requires payload.decision with a non-empty fragments array.",
+      );
     case "drop":
     case "reject":
     case "defer":

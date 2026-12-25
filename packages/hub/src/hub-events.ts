@@ -1021,6 +1021,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           ...(item.options !== undefined ? { options: item.options } : {}),
           now: flushedAt,
         };
+        if (validateOutboxInput(cardInput) !== null) continue;
         if (activeDb !== null) {
           persistInbox(item);
           const appended = appendOutboxCard(activeDb, cardInput);
@@ -1034,7 +1035,6 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
             status: "pending",
           });
         } else {
-          if (validateOutboxInput(cardInput) !== null) continue;
           persistInbox(item);
           l2Interrupts.push(item);
           outboxSeq += 1;

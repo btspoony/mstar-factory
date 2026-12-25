@@ -667,7 +667,8 @@ describe("zero-LLM attention gate", () => {
       expect(flushed.l2Interrupts.map((item) => item.cardId)).toEqual(["card-persist-1"]);
 
       const inboxRows = listInboxEvents(db);
-      expect(inboxRows).toHaveLength(3);
+      expect(inboxRows).toHaveLength(2);
+      expect(inboxRows.find((r) => r.eventType === "decision.required")).toBeUndefined();
       expect(inboxRows.find((r) => r.eventType === "task.completed")).toMatchObject({
         tier: "L1",
         factoryId: "f-1",
