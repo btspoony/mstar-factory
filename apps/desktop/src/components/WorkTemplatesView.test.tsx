@@ -1,0 +1,214 @@
+import { expect, open, test } from "nsh/test";
+
+const ENTRY = "./WorkTemplatesView.test-entry.tsx";
+const DESKTOP = { platform: "macos", width: 920, height: 760 } as const;
+
+const CANONICAL_LEAF_ROLES = [
+  "architect",
+  "prototyper",
+  "verifier",
+  "code-reviewer",
+  "fullstack-dev",
+  "fullstack-dev-2",
+  "frontend-dev",
+  "qc-specialist",
+  "qc-specialist-2",
+  "ops-engineer",
+  "writing-specialist",
+  "research",
+] as const;
+
+const FORBIDDEN_COPY = [
+  "Agents Hub",
+  "大脑",
+  "Foreman 脑",
+  "designme.dev",
+  "hc --keep",
+  "/skill:",
+  "/morning-star-harness:",
+] as const;
+
+function expectCleanCopy(texts: readonly string[]) {
+  const joined = texts.join("\n");
+  for (const banned of FORBIDDEN_COPY) {
+    expect(joined.toLowerCase()).not.toContain(banned.toLowerCase());
+  }
+  expect(joined).not.toMatch(/#[0-9a-fA-F]{6}\b/);
+  expect(joined).not.toContain("--no-daemon");
+}
+
+async function ready() {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:work-templates-view"), {
+    timeout: 15000,
+  });
+  return app;
+}
+
+test("renders exactly 4 top-level role cards, policy banner, routing card, and clean copy", async () => {
+  const app = await ready();
+  expect(app.shows("id:role-card-foreman")).toBe(true);
+  expect(app.shows("id:role-card-pm")).toBe(true);
+  expect(app.shows("id:role-card-mgr")).toBe(true);
+  expect(app.shows("id:role-card-drt")).toBe(true);
+  expect(app.shows("id:templates-auto-policy")).toBe(true);
+  expect(app.shows("id:templates-routing-card")).toBe(true);
+
+  const texts = app.texts();
+  expect(texts).toContain("工作安排模板");
+  expect(texts).toContain("与默认推荐一致");
+  expect(texts).toContain(
+    "会话保持、中断恢复与无守护模式等底层策略由 Factory 按最佳实践自动管理，无需手动设置。",
+  );
+  expect(texts).toContain("小修");
+  expect(texts).toContain("→ 专家");
+  expect(texts).toContain("标准功能");
+  expect(texts).toContain("调研与审计");
+  expectCleanCopy(texts);
+});
+
+test("12 canonical leaf roles accordion starts collapsed and expands with override controls", async () => {
+  const app = await ready();
+
+  expect(app.shows("id:advanced-roles-list")).toBe(false);
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({
+    expanded: false,
+  });
+  expect(app.texts().join("\n")).toContain(
+    "高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 0 项）",
+  );
+
+  await app.press("id:toggle-advanced-roles");
+  await app.waitUntil(() => app.shows("id:advanced-roles-list"), {
+    timeout: 10000,
+  });
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({
+    expanded: true,
+  });
+
+  for (const role of CANONICAL_LEAF_ROLES) {
+    expect(app.shows(`id:leaf-role-${role}`)).toBe(true);
+  }
+
+  // Disabled while in plugin mode
+  expect(app.enabled("id:leaf-role-architect-engine-codex")).toBe(false);
+
+  // Switch architect to override mode -> engine/model controls enable
+  await app.press("id:leaf-mode-architect-override");
+  await app.waitUntil(
+    () => app.enabled("id:leaf-role-architect-engine-codex"),
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).toContain("当前已覆写 1 项");
+  expect(app.texts()).toContain("leaf:architect:override::");
+
+  await app.press("id:leaf-role-architect-engine-codex");
+  await app.waitUntil(
+    () => app.texts().includes("leaf:architect::Codex:gpt-5-codex"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:leaf-role-architect-model-codex-mini");
+  await app.waitUntil(
+    () => app.texts().includes("leaf:architect:::codex-mini"),
+    { timeout: 10000 },
+  );
+});
+
+test("role card engine/model changes and save button invoke callbacks", async () => {
+  const app = await ready();
+
+  await app.press("id:role-card-pm-engine-codex");
+  await app.waitUntil(
+    () => app.texts().includes("role:pm:Codex:gpt-5-codex"),
+    { timeout: 10000 },
+  );
+  expect(app.texts()).toContain("已调整 1 项");
+
+  await app.press("id:role-card-pm-model-codex-mini");
+  await app.waitUntil(
+    () => app.texts().includes("role:pm::codex-mini"),
+    { timeout: 10000 },
+  );
+  expect(app.texts()).toContain("已调整 2 项");
+
+  await app.press("id:templates-save-btn");
+  await app.waitUntil(() => app.texts().includes("saved:1"), {
+    timeout: 10000,
+  });
+  expect(app.shows("id:templates-save-notice")).toBe(true);
+  expect(app.texts()).toContain("与默认推荐一致");
+});
+
+test("imported templates read-only preview starts collapsed and shows empty/populated files", async () => {
+  const app = await ready();
+
+  expect(app.shows("id:imported-templates-preview")).toBe(false);
+  expect(app.accessibility("id:toggle-imported-templates")).toMatchObject({
+    expanded: false,
+  });
+
+  await app.press("id:toggle-imported-templates");
+  await app.waitUntil(() => app.shows("id:imported-templates-preview"), {
+    timeout: 10000,
+  });
+  expect(app.texts()).toContain("当前未发现本地模板文件");
+
+  await app.press("id:probe-set-imported");
+  await app.waitUntil(
+    () => app.texts().includes("• mstar-orche.md -> Foreman 默认模板"),
+    { timeout: 10000 },
+  );
+  expect(app.texts()).toContain("• cross-qc-codex.md -> 安全审查交叉复核");
+});
+
+test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore status, and invokes actions", async () => {
+  const app = await ready();
+
+  await app.press("id:tab-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), {
+    timeout: 10000,
+  });
+
+  expect(app.shows("id:settings-persona-card")).toBe(true);
+  expect(app.shows("id:settings-engine-card")).toBe(true);
+  expect(app.shows("id:settings-mindcore-card")).toBe(true);
+  expect(app.shows("id:settings-window-card")).toBe(true);
+  expect(app.texts()).toContain("等待连接实时 Mindcore");
+  expect(app.texts()).toContain("两窗口上限：主窗口 + 64×64 桌宠 overlay");
+  expectCleanCopy(app.texts());
+
+  // Empty name validation
+  await app.clear("id:settings-name-input");
+  await app.paste("id:settings-name-input", { text: "   " });
+  await app.press("id:settings-name-save");
+  await app.waitUntil(() => app.shows("id:settings-name-error"), {
+    timeout: 10000,
+  });
+  expect(app.texts()).toContain("名字不能为空");
+  expect(app.texts()).toContain("renamed:none");
+
+  // Valid name save
+  await app.clear("id:settings-name-input");
+  await app.paste("id:settings-name-input", { text: "星河" });
+  await app.press("id:settings-name-save");
+  await app.waitUntil(() => app.texts().includes("renamed:星河"), {
+    timeout: 10000,
+  });
+  expect(app.shows("id:settings-name-saved")).toBe(true);
+
+  // Mindcore live status flip
+  await app.press("id:probe-toggle-mindcore");
+  await app.waitUntil(() => app.texts().includes("实时连接已就绪"), {
+    timeout: 10000,
+  });
+
+  // Action buttons
+  await app.press("id:settings-change-engine");
+  await app.press("id:settings-open-model");
+  await app.press("id:settings-open-full");
+  await app.waitUntil(
+    () => app.texts().includes("engine:1|model:1|full:1"),
+    { timeout: 10000 },
+  );
+});

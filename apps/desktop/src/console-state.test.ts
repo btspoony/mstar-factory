@@ -8,6 +8,7 @@ import {
   factoryRefusalText,
   formatClockTime,
   frameActivity,
+  isTerminalWorkerState,
   petActivityFor,
   petAggregate,
   workerActivityFor,
@@ -179,11 +180,24 @@ test("petAggregate and petActivityFor cover needs-attention, working and idle", 
   expect(petActivityFor(0, false)).toEqual({ mode: "idle", label: "待命", count: 0 });
 });
 
+test("isTerminalWorkerState matches the canonical 3-state terminal set case-insensitively", () => {
+  expect(isTerminalWorkerState("finished")).toBe(true);
+  expect(isTerminalWorkerState("exited")).toBe(true);
+  expect(isTerminalWorkerState("closed")).toBe(true);
+  expect(isTerminalWorkerState("FINISHED")).toBe(true);
+  expect(isTerminalWorkerState("Exited")).toBe(true);
+  expect(isTerminalWorkerState("done")).toBe(false);
+  expect(isTerminalWorkerState("working")).toBe(false);
+  expect(isTerminalWorkerState("idle")).toBe(false);
+});
+
 test("workerActivityFor counts active workers and petActivityFor prefers attention then workers", () => {
   const workers = [
     { address: "w1", state: "working", labels: {} },
     { address: "w2", state: "idle", labels: {} },
     { address: "w3", state: "finished", labels: {} },
+    { address: "w4", state: "EXITED", labels: {} },
+    { address: "w5", state: "closed", labels: {} },
   ];
   expect(workerActivityFor(workers)).toEqual({ active: 2 });
   expect(workerActivityFor(workers.slice(2))).toEqual({ active: 0 });

@@ -4,7 +4,7 @@ import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { WorkerSnapshot } from "../../../../packages/hub/src/bus.ts";
 import type { WorktreeInfo } from "../factory-exec";
 import type { SingleProcessHub } from "../single-process-hub";
-import { factoryRefusalText } from "../console-state";
+import { factoryRefusalText, isTerminalWorkerState } from "../console-state";
 
 interface WorkerPanelProps {
   readonly hub: SingleProcessHub | null;
@@ -202,10 +202,7 @@ export function WorkerPanel(props: WorkerPanelProps) {
     if (!killed.ok) {
       // An already-finished worker may refuse kill (WORKER_NOT_FOUND); its worktree can still be reclaimed.
       const workerNotLive =
-        killed.code === "WORKER_NOT_FOUND" ||
-        worker.state === "finished" ||
-        worker.state === "exited" ||
-        worker.state === "closed";
+        killed.code === "WORKER_NOT_FOUND" || isTerminalWorkerState(worker.state);
       if (!workerNotLive) {
         setRowError(worker.address, killed.code);
         return;

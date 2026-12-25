@@ -10,6 +10,12 @@ import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
 import { watchPetActivity, workerProfileForEngine } from "./src/console-state";
+import {
+  DEFAULT_ASSISTANT_NAME,
+  normalizeAssistantName,
+  readAssistantName,
+  writeAssistantName,
+} from "./src/console-state-v3";
 import { createFactoryExec } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
@@ -46,6 +52,8 @@ const switcherOpen = signal(false);
 const monitorNonce = signal(0);
 const consoleReady = computed(() => startupView(savedPrefs()) === "console");
 const liveHub = signal<SingleProcessHub | null>(null);
+const assistantName = signal(DEFAULT_ASSISTANT_NAME);
+const petJumpSeq = signal(0);
 
 function engineLabel(): string {
   const id = appliedEngineId();
@@ -64,6 +72,8 @@ type BoundsShape = {
 const consoleWindow = signal<WindowRef | null>(null);
 const petWindow = signal<WindowRef | null>(null);
 let petPlaced = false;
+let renameSeq = 0;
+let assistantWriteChain: Promise<void> = Promise.resolve();
 
 const windowPolicy = createOnboardingWindow({ hide: () => consoleWindow()?.hide() });
 const activation = createAppActivation({ onEdge: (active) => engineFlow()?.setFocused(active) });
@@ -108,6 +118,31 @@ function openConsole() {
   consoleWindow()?.focus();
 }
 
+/** Raises the console from the 64x64 Pet overlay and asks ForemanConsole to
+ * expand the Hub Assistant and highlight the first pending L2 decision card. */
+function openConsoleFromPet() {
+  openConsole();
+  petJumpSeq.set(petJumpSeq() + 1);
+}
+
+/** Persists a normalized persona rename across both HubAssistantPanel and PetDock. */
+function renameAssistant(nextName: string) {
+  const normalized = normalizeAssistantName(nextName);
+  if (normalized === null) return;
+  renameSeq += 1;
+  assistantName.set(normalized);
+  assistantWriteChain = assistantWriteChain
+    .then(async () => {
+      const ok = await writeAssistantName(process.dataDir, normalized);
+      if (!ok) {
+        console.warn("Failed to persist assistant name; keeping in-memory value.");
+      }
+    })
+    .catch(() => {
+      console.warn("Failed to persist assistant name; keeping in-memory value.");
+    });
+}
+
 /** Toggles the pet without focusing it: showing an overlay only shows it. */
 function togglePet() {
   const win = petWindow();
@@ -138,6 +173,10 @@ function Shell() {
     let disposed = false;
     let flowInstance: EngineFlow | null = null;
     let unsubscribeFlow: (() => void) | null = null;
+    void readAssistantName(process.dataDir).then((savedName) => {
+      if (disposed || renameSeq > 0) return;
+      assistantName.set(savedName);
+    });
     void readPreferences(process.dataDir).then((saved) => {
       if (disposed) return;
       prefs.set(saved);
@@ -270,7 +309,7 @@ mount(() => (
     <Window
       id={CONSOLE}
       title={TITLE}
-      defaultSize={{ width: 720, height: 560 }}
+      defaultSize={{ width: 1360, height: 860 }}
       minSize={{ width: 720, height: 560 }}
       closeOnPress={false}
       ref={(node) => {
@@ -283,6 +322,7 @@ mount(() => (
         {startupView(savedPrefs()) === "console" ? (
           <ForemanConsole
             hub={liveHub()}
+            dataDir={process.dataDir}
             login={login.state}
             updater={{
               updater: appUpdater().state,
@@ -324,6 +364,9 @@ mount(() => (
             }}
             onChangeEngine={() => switcherOpen.set(true)}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
+            assistantName={assistantName()}
+            onRenameAssistant={renameAssistant}
+            petJumpSeq={petJumpSeq}
           />
         ) : startupView(savedPrefs()) === "onboarding" && engineFlow() !== null ? (
           <OnboardingView
@@ -342,7 +385,11 @@ mount(() => (
         petWindow.set(node);
       }}
     >
-      <PetDock onOpenConsole={openConsole} activity={petActivity()} />
+      <PetDock
+        onOpenConsole={openConsoleFromPet}
+        assistantName={assistantName()}
+        activity={{ ...petActivity(), assistantName: assistantName() }}
+      />
     </Window>
   </>
 ));

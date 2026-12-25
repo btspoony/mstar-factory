@@ -137,11 +137,14 @@ export function buildForemanState(input: {
   return createForemanState(mapped);
 }
 
+/** Terminal worker states aligned with `single-process-hub.ts`. */
+export function isTerminalWorkerState(state: string): boolean {
+  const normalized = state.toLowerCase();
+  return normalized === "finished" || normalized === "exited" || normalized === "closed";
+}
+
 export function workerActivityFor(workers: readonly WorkerSnapshot[]): { active: number } {
-  const active = workers.filter(
-    (worker) =>
-      worker.state !== "finished" && worker.state !== "exited" && worker.state !== "closed",
-  ).length;
+  const active = workers.filter((worker) => !isTerminalWorkerState(worker.state)).length;
   return { active };
 }
 

@@ -1,13 +1,11 @@
-import { mount, signal } from "nsh";
+import { View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../../packages/hub/src/foreman-conversation.ts";
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
-import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
-import type { CellId } from "../../../../packages/node/src/domain/ids.ts";
+import type { CellId, FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
-import type { ForemanConsoleProps } from "./ForemanConsole";
 import { ForemanConsole } from "./ForemanConsole";
 import type { SingleProcessHub } from "../single-process-hub";
 import type { AttachedRepo } from "../factory-exec";
@@ -17,6 +15,8 @@ import { describeModelPreference } from "../model-catalog";
 import { agentName } from "../agents-hub-catalog";
 import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { engineAlertFor } from "../app-startup";
+import { createDefaultV3Ports, type MindcoreNodeSnapshot } from "../console-state-ports";
+import { DEFAULT_ASSISTANT_NAME, createDefaultWorkTemplateSnapshot } from "../console-state-v3";
 
 function createFakeHub(): SingleProcessHub {
   const bus = createBus();
@@ -85,6 +85,9 @@ function createFakeHub(): SingleProcessHub {
       };
     },
     sendMessage: async (factoryId, text) => {
+      if (text.includes("模拟拒绝")) {
+        return { status: "busy" };
+      }
       const humanSequence = pushEntry(factoryId, "human", text);
       if (text.includes("告警")) {
         const global = text.includes("全局");
@@ -123,6 +126,11 @@ function createFakeHub(): SingleProcessHub {
       return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
     },
     cancelTurn: async (factoryId) => {
+      const entries = conversations.get(factoryId) ?? [];
+      const lastHuman = [...entries].reverse().find((entry) => entry.role === "human");
+      if (lastHuman?.text.includes("取消失败")) {
+        throw new Error("simulated cancel failure");
+      }
       if (!working.delete(factoryId)) return;
       pushEntry(factoryId, "turn-failed", "");
       bus.emit({
@@ -255,14 +263,49 @@ function createFakeHub(): SingleProcessHub {
                     session_role: "worker",
                     attempt_no: "1",
                     owner_app: "mstar-factory",
+                    role: "pm",
+                    harness: "Claude Code",
+                    model: "claude-sonnet-4",
+                    worktree: "feat/console-test",
+                    summary: "执行联调任务中",
                   },
                 },
               ]
             : [],
       },
     }),
+    handoffHeader: (factoryId) => ({
+      sessionKey: `factory:${factoryId}`,
+      revision: 3,
+      headerText: "当前聚焦 Track V3 集成验证。",
+      bytes: 128,
+      sourceSequence: 12,
+      updatedAt: "2026-12-26T00:00:00.000Z",
+    }),
   };
 }
+
+const initialMinds: Readonly<Record<string, MindcoreNodeSnapshot>> = {
+  "factory-1": {
+    id: "mind:factory-1",
+    factoryId: "factory-1",
+    label: "Mindcore · factory:factory-1",
+    rev: 2,
+    cognitionCount: 1,
+    cognitionNotes: ["已锁定 Layout 3a 与 64×64 桌宠上限"],
+    candidates: [
+      {
+        id: "cand-1",
+        principal: "worker:wk-1",
+        source: "hc:wk-1",
+        kind: "decision",
+        text: "保留窄屏单主区折叠横幅",
+        status: "pending",
+      },
+    ],
+    liveConnected: false,
+  },
+};
 
 const switcherClient: AgentsHubEngineClient = {
   discover: async () => ({
@@ -300,6 +343,8 @@ const engineAlert = signal<string | null>(
   }),
 );
 const modelSelection = signal<ExternalBrainModelPreference | null>(null);
+const assistantName = signal(DEFAULT_ASSISTANT_NAME);
+const measuredHeights = signal<readonly number[]>([]);
 const login = signal<LoginState>("off");
 const updaterState = signal<UpdaterState>({
   status: "idle",
@@ -316,45 +361,67 @@ const updaterState = signal<UpdaterState>({
 });
 
 mount(() => (
-  <Window id="console" title="ForemanConsole test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
-    <ForemanConsole
-      hub={liveHub()}
-      engineName={consoleEngineName()}
-      modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
-      settingsOpen={settingsOpen}
-      onToggleSettings={() => settingsOpen.set(!settingsOpen())}
-      catalogTier="catalog"
-      modelSelection={modelSelection()}
-      onSelectModel={(pref) => modelSelection.set(pref)}
-      login={login}
-      onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
-      updater={{
-        updater: updaterState,
-        onCheckUpdate: () => {},
-        onDownloadUpdate: () => {},
-        onRestartToUpdate: () => {},
-        onSettleUpdate: () => {},
-        onWithdrawUpdate: () => {},
-      }}
-      onChangeEngine={() => {}}
-      engineAlert={engineAlert()}
-      engineSwitcherOpen={switcherOpen}
-      onOpenEngineSwitcher={() => switcherOpen.set(true)}
-      onCancelEngineSwitcher={() => switcherOpen.set(false)}
-      onApplyEngine={(entry) => {
-        consoleEngineName.set(agentName(entry));
-        modelSelection.set(null);
-        switcherOpen.set(false);
-        const names = (liveHub()?.listFactories() ?? []).map((factory) => factory.name);
-        liveHub.set(null);
-        setTimeout(() => {
-          const next = createFakeHub();
-          void Promise.all(names.map((name) => next.createFactory(name))).then(() => {
-            liveHub.set(next);
-          });
-        }, 50);
-      }}
-      engineSwitcherClient={switcherClient}
-    />
+  <Window
+    id="console"
+    title="ForemanConsole test"
+    defaultSize={{ width: 1360, height: 860 }}
+    minSize={{ width: 720, height: 560 }}
+  >
+    <View class="relative h-full w-full">
+      <ForemanConsole
+        hub={liveHub()}
+        ports={createDefaultV3Ports({
+          hub: liveHub(),
+          initialTemplates: createDefaultWorkTemplateSnapshot(),
+          initialMinds,
+        })}
+        assistantName={assistantName()}
+        onRenameAssistant={(next) => assistantName.set(next)}
+        engineName={consoleEngineName()}
+        modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
+        settingsOpen={settingsOpen}
+        onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+        catalogTier="catalog"
+        modelSelection={modelSelection()}
+        onSelectModel={(pref) => modelSelection.set(pref)}
+        login={login}
+        onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
+        updater={{
+          updater: updaterState,
+          onCheckUpdate: () => {},
+          onDownloadUpdate: () => {},
+          onRestartToUpdate: () => {},
+          onSettleUpdate: () => {},
+          onWithdrawUpdate: () => {},
+        }}
+        onChangeEngine={() => {}}
+        onMeasureContent={(height) => measuredHeights.set([...measuredHeights(), height])}
+        engineAlert={engineAlert()}
+        engineSwitcherOpen={switcherOpen}
+        onOpenEngineSwitcher={() => switcherOpen.set(true)}
+        onCancelEngineSwitcher={() => switcherOpen.set(false)}
+        onApplyEngine={(entry) => {
+          consoleEngineName.set(agentName(entry));
+          modelSelection.set(null);
+          switcherOpen.set(false);
+          const names = (liveHub()?.listFactories() ?? []).map((factory) => factory.name);
+          liveHub.set(null);
+          setTimeout(() => {
+            const next = createFakeHub();
+            void Promise.all(names.map((name) => next.createFactory(name))).then(() => {
+              liveHub.set(next);
+            });
+          }, 50);
+        }}
+        engineSwitcherClient={switcherClient}
+      />
+      {measuredHeights().includes(560) ? (
+        <View
+          testID="measure-560-seen"
+          style={{ pointerEvents: "none" }}
+          class="absolute right-0 bottom-0 h-1 w-1"
+        />
+      ) : null}
+    </View>
   </Window>
 ));
