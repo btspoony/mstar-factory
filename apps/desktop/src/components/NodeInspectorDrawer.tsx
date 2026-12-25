@@ -8,7 +8,7 @@ import type {
 } from "../console-state-v3";
 import { L2DecisionCard } from "./L2DecisionCard";
 
-export interface NodeInspectorDrawerProps {
+interface NodeInspectorDrawerProps {
   readonly open: boolean;
   readonly mode: "brief" | "mind";
   readonly node: CanvasNodeItem | null;
