@@ -18,6 +18,8 @@ import {
   type WakeClaim,
 } from "@mstar-factory/node";
 import type {
+  ExternalBrainFrame,
+  ExternalBrainModelPreference,
   ExternalBrainPort,
   ExternalBrainReclaimProof,
   ExternalBrainResult,
@@ -101,6 +103,11 @@ export interface ForemanEpisodeEvent {
   readonly reason?: WakeRefusal | EpisodeReason;
 }
 
+export interface ForemanFrameEvent {
+  readonly factoryId: FactoryId;
+  readonly frame: ExternalBrainFrame;
+}
+
 export interface ForemanEpisodeDeps {
   /** The Hub's lease db: every P18 operation takes it first and opens nothing. */
   readonly db: LeaseDb;
@@ -112,7 +119,14 @@ export interface ForemanEpisodeDeps {
   readonly now?: () => number;
   readonly emit?: (event: ForemanEpisodeEvent) => void;
   /** The alarm observer the residents and restart recovery report through. */
-  readonly onAlarm?: (reason: string) => void;
+  readonly onAlarm?: (reason: string, factoryId?: FactoryId) => void;
+  /** Receives every streamed frame of every wake turn and resident turn. */
+  readonly onFrame?: (event: ForemanFrameEvent) => void;
+  /** The cwd and model each new session opens with; nothing is fabricated when absent. */
+  readonly sessionRequest?: (factoryId: FactoryId) => {
+    readonly cwd?: string;
+    readonly model?: ExternalBrainModelPreference;
+  };
   /**
    * Resolves the trusted factory context before any claim. A refusal is pre-admission: no claim,
    * transition, Archive row, session open, or prompt follows.
@@ -143,6 +157,8 @@ export interface ForemanEpisodeService {
     | Promise<{ readonly inFlight: boolean; readonly humanSequence: number | null }>;
   /** Refuses every queued wake before process start, drains every resident and aborts the active wake turn. */
   stop(): Promise<void>;
+  /** Cancels that factory's in-flight resident turn; a no-op when the factory has no resident. */
+  cancelTurn?(factoryId: FactoryId): Promise<void>;
 }
 
 /** A pending timer never keeps the Hub's process alive on its own. */
@@ -185,7 +201,7 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, port, target, now = Date.now, emit, onAlarm, contextFor } = deps;
+  const { db, port, target, now = Date.now, emit, onAlarm, onFrame, sessionRequest, contextFor } = deps;
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
   const setTimer =
     deps.setTimer ??
@@ -207,11 +223,20 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   let latched = false;
   let recovery: Promise<void> | null = null;
 
-  const alarm = (reason: string): void => {
+  const alarm = (reason: string, factoryId?: FactoryId): void => {
     try {
-      onAlarm?.(reason);
+      onAlarm?.(reason, factoryId);
     } catch {
       // An observer never changes an episode's outcome.
+    }
+  };
+
+  /** A frame subscriber observes the stream; its failure must never change the episode's outcome. */
+  const forwardFrame = (factoryId: FactoryId, frame: ExternalBrainFrame): void => {
+    try {
+      onFrame?.({ factoryId, frame });
+    } catch (error) {
+      reportFailure("foreman frame subscriber threw", error);
     }
   };
 
@@ -235,7 +260,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       port,
       target,
       now,
-      ...(onAlarm === undefined ? {} : { onAlarm }),
+      onAlarm: alarm,
+      ...(onFrame === undefined ? {} : { onFrame: (frame: ExternalBrainFrame) => forwardFrame(factoryId, frame) }),
+      ...(sessionRequest === undefined ? {} : { sessionRequest: () => sessionRequest(factoryId) }),
       assert: () => !latched,
     });
     // The resident's other seals are the safe boundary a deferred wake waits for; an unproven
@@ -375,7 +402,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     const usages: ExternalBrainUsage[] = [];
     let opened: ExternalBrainResult<ExternalBrainSession>;
     try {
-      opened = await port.openSession({ target });
+      opened = await port.openSession({ target, ...(sessionRequest?.(factoryId) ?? {}) });
     } catch (cause) {
       opened = {
         ok: false,
@@ -386,7 +413,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     if (!opened.ok) {
       active = undefined;
       const hostAuth = opened.code === "HOST_AUTH_UNAVAILABLE";
-      alarm(`wake open failed: ${opened.code}: ${redact(opened.message)}`);
+      alarm(`wake open failed: ${opened.code}: ${redact(opened.message)}`, factoryId);
       // No process ever started: the wake is refused with the port's classified code.
       return refuse(item, hostAuth ? "HOST_AUTH_UNAVAILABLE" : "unavailable");
     }
@@ -405,7 +432,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       result = await session.turn(
         measure.firstInput,
         (frame) => {
-          // All five frame kinds are observed; only assistant text becomes the stored reply.
+          forwardFrame(factoryId, frame);
+          // All five frame kinds are forwarded; only assistant text becomes the stored reply.
           if (frame.kind === "text") texts.push(frame.text);
           if (frame.usage !== undefined) usages.push(frame.usage);
         },
@@ -463,10 +491,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       });
     }
     const hostAuth = !result.ok && result.code === "HOST_AUTH_UNAVAILABLE";
-    if (!result.ok) alarm(`wake turn failed: ${result.code}: ${redact(result.message)}`);
+    if (!result.ok) alarm(`wake turn failed: ${result.code}: ${redact(result.message)}`, factoryId);
     if (!gone) {
       latched = true;
-      alarm(`wake reclaim unproven: ${state}`);
+      alarm(`wake reclaim unproven: ${state}`, factoryId);
     }
     appendArchiveEntry(db, {
       factoryId,
@@ -747,6 +775,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   service.conversationState = async (factoryId) => {
     await ensureRecovered();
     return residents.get(factoryId)?.state() ?? { inFlight: false, humanSequence: null };
+  };
+  service.cancelTurn = async (factoryId) => {
+    const resident = residents.get(factoryId);
+    if (resident === undefined) return;
+    await resident.cancelTurn();
   };
 
   return service;

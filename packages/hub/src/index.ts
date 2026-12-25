@@ -1,9 +1,14 @@
 export { redact } from "./foreman-redact.js";
 export {
   EXTERNAL_BRAIN_REFUSAL_CODES,
+  type ExternalBrainCatalogTier,
   type ExternalBrainFrame,
+  type ExternalBrainModel,
+  type ExternalBrainModelCatalog,
+  type ExternalBrainModelPreference,
   type ExternalBrainOpenRequest,
   type ExternalBrainPort,
+  type ExternalBrainProvider,
   type ExternalBrainReclaimProof,
   type ExternalBrainRefusalCode,
   type ExternalBrainResult,
@@ -11,6 +16,7 @@ export {
   type ExternalBrainTarget,
   type ExternalBrainUsage,
 } from "./external-brain-port.js";
+export type { ForemanFrameEvent } from "./foreman-episode.js";
 export {
   projectTimeline,
   type TimelineProjection,

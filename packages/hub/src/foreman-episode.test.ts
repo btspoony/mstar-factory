@@ -11,6 +11,7 @@ import {
   openEpisode,
   openLeaseDb,
   recordEpisodeProcess,
+  type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
@@ -30,11 +31,13 @@ import {
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
+  OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
   WAKE_REFUSALS,
   createForemanEpisodeService,
   type ForemanEpisodeDeps,
   type ForemanEpisodeEvent,
+  type ForemanFrameEvent,
   type ForemanEpisodeService,
   type WakeInput,
 } from "./foreman-episode.ts";
@@ -152,21 +155,29 @@ interface Rig {
   readonly service: ForemanEpisodeService;
   readonly events: ForemanEpisodeEvent[];
   readonly alarms: string[];
+  readonly alarmCalls: { readonly reason: string; readonly factoryId?: FactoryId }[];
+  readonly frames: ForemanFrameEvent[];
 }
 
 function rig(db: LeaseDb, brain: FakeBrain, extra: Partial<ForemanEpisodeDeps> = {}): Rig {
   const events: ForemanEpisodeEvent[] = [];
   const alarms: string[] = [];
+  const alarmCalls: { readonly reason: string; readonly factoryId?: FactoryId }[] = [];
+  const frames: ForemanFrameEvent[] = [];
   const service = createForemanEpisodeService({
     db,
     port: brain.port,
     target: TARGET,
     now: () => NOW,
     emit: (event) => events.push(event),
-    onAlarm: (reason) => alarms.push(reason),
+    onAlarm: (reason, factoryId) => {
+      alarms.push(reason);
+      alarmCalls.push({ reason, ...(factoryId === undefined ? {} : { factoryId }) });
+    },
+    onFrame: (event) => frames.push(event),
     ...extra,
   });
-  return { service, events, alarms };
+  return { service, events, alarms, alarmCalls, frames };
 }
 
 function input(cell = "cell-1"): WakeInput {
@@ -701,6 +712,109 @@ describe("foreman episode service", () => {
     expect(await turn).toEqual({ status: "refused", reason: "hub-stopping" });
     await stopping;
     expect(brain.openCalls).toHaveLength(0);
+  });
+
+  it("forwards cwd and model to openSession for wake and resident turns, fabricating nothing when absent", async () => {
+    const db = await open(await newDir());
+    const request = { cwd: "/work/factory-1/workspace", model: { provider: "anthropic", modelId: "claude-x" } };
+    const brain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
+    const { service } = rig(db, brain, { sessionRequest: () => request });
+
+    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+    });
+    await idleResident(service);
+
+    expect(brain.openCalls).toEqual([
+      { target: TARGET, cwd: request.cwd, model: request.model },
+      { target: TARGET, cwd: request.cwd, model: request.model },
+    ]);
+
+    const plainBrain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
+    const { service: plain } = rig(await open(await newDir()), plainBrain);
+    expect(await plain.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    expect(plainBrain.openCalls).toEqual([{ target: TARGET }]);
+    expect("cwd" in (plainBrain.openCalls[0] ?? {})).toBe(false);
+    expect("model" in (plainBrain.openCalls[0] ?? {})).toBe(false);
+  });
+
+  it("forwards all five frame kinds from wake and resident turns with the factory id", async () => {
+    const db = await open(await newDir());
+    const frames: ExternalBrainFrame[] = [
+      { kind: "thought", text: "plan" },
+      { kind: "text", text: "hi" },
+      { kind: "tool_call", callId: "call-1", name: "read", input: { path: "a" } },
+      { kind: "tool_call_update", callId: "call-1", status: "completed", output: "done" },
+      { kind: "status", status: "failed" },
+    ];
+    const brain = fakeBrain({ turn: repliesWith(frames) });
+    const { service, frames: seen, alarms } = rig(db, brain);
+
+    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+    });
+    await idleResident(service);
+
+    const expected = frames.map((frame) => ({ factoryId: FACTORY, frame }));
+    expect(seen).toEqual([...expected, ...expected]);
+    expect(forWake(db, "cell-1").find((row) => row.kind === "reply")?.text).toBe("hi");
+    expect(alarms).toEqual([]);
+  });
+
+  it("treats a status failed frame as an activity row only, never an alarm or failed outcome", async () => {
+    const db = await open(await newDir());
+    const brain = fakeBrain({ turn: repliesWith([{ kind: "status", status: "failed" }]) });
+    const { service, alarms } = rig(db, brain);
+
+    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    expect(forWake(db, "cell-1").find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_SEALED);
+    expect(alarms).toEqual([]);
+  });
+
+  it("cancelTurn cancels that factory's in-flight resident turn and is a no-op without a resident", async () => {
+    const db = await open(await newDir());
+    const brain = fakeBrain({
+      turn: (_prompt, _onFrame, signal) =>
+        new Promise<ExternalBrainResult<void>>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
+            { once: true },
+          );
+        }),
+    });
+    const { service, alarms } = rig(db, brain);
+
+    await service.cancelTurn!(factoryId("no-such-factory"));
+    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+    });
+    while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await service.cancelTurn!(FACTORY);
+
+    expect(brain.sessions[0]?.signals[0]?.aborted).toBe(true);
+    expect(brain.sessions[0]?.cancelled).toBeGreaterThanOrEqual(1);
+    expect(brain.sessions[0]?.closed).toBe(1);
+    expect(rows(db).filter((row) => row.kind === "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(await service.conversationState!(FACTORY)).toEqual({ inFlight: false, humanSequence: 1 });
+    expect(alarms).toEqual([]);
+  });
+
+  it("reports alarms with the factory id when a wake turn fails", async () => {
+    const db = await open(await newDir());
+    const brain = fakeBrain({ turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "provider error" }) });
+    const { service, alarmCalls } = rig(db, brain);
+
+    expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "turn-failed" });
+
+    expect(alarmCalls).toHaveLength(1);
+    expect(alarmCalls[0]?.factoryId).toBe(FACTORY);
+    expect(alarmCalls[0]?.reason).toContain("PROVIDER_FAILED");
   });
 });
 

@@ -2,10 +2,14 @@ import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type {
   AdaptationView,
+  CatalogTier,
   ContractView,
   DiscoveryView,
   FrameView,
+  ModelCatalogView,
+  ModelView,
   ProbeView,
+  ProviderView,
   ReclaimProofView,
   RefusalCode,
   RuntimeView,
@@ -35,6 +39,7 @@ const TARGET = { id: ENTRY, executable: ENTRY } as const;
 function adaptation(
   entry: string,
   supportedProfiles: readonly SessionProfileView[],
+  catalogTier: CatalogTier = "unavailable",
 ): AdaptationView {
   return {
     entry,
@@ -43,7 +48,44 @@ function adaptation(
     supportedProfiles: [...supportedProfiles],
     profileBindings: [],
     catalogAvailable: false,
-    catalogTier: "unavailable",
+    catalogTier,
+  };
+}
+
+function modelView(overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    modelId: "claude-x",
+    isDefault: true,
+    capabilities: ["tools", "vision"],
+    inputModalities: ["text"],
+    reasoningEfforts: ["low", "high"],
+    serviceTiers: [],
+    ...overrides,
+  };
+}
+
+function providerView(overrides: Partial<ProviderView> = {}): ProviderView {
+  return {
+    id: "anthropic",
+    models: [modelView()],
+    kind: "real",
+    displayName: "Anthropic",
+    isDefault: true,
+    canEdit: false,
+    ...overrides,
+  };
+}
+
+function catalogView(overrides: Partial<ModelCatalogView> = {}): ModelCatalogView {
+  return {
+    providers: [providerView()],
+    source: "cli_recipe",
+    customizable: false,
+    harnessId: ENTRY,
+    defaultProvider: "anthropic",
+    defaultModel: "claude-x",
+    droppedCount: 0,
+    ...overrides,
   };
 }
 
@@ -118,6 +160,10 @@ interface FakeSessionOptions {
   readonly waitForCancel?: boolean;
   readonly cancelError?: unknown;
   readonly neverSettles?: boolean;
+  readonly models?: readonly ModelView[];
+  readonly current?: ModelView | null;
+  readonly modelsError?: unknown;
+  readonly currentError?: unknown;
 }
 
 interface FakeSession {
@@ -156,6 +202,14 @@ function fakeSession(options: FakeSessionOptions = {}): FakeSession {
       if (options.closeError !== undefined) throw options.closeError;
       return options.proof ?? proof();
     },
+    async advertisedModels() {
+      if (options.modelsError !== undefined) throw options.modelsError;
+      return [...(options.models ?? [])];
+    },
+    async currentModel() {
+      if (options.currentError !== undefined) throw options.currentError;
+      return options.current ?? null;
+    },
   };
   return {
     session,
@@ -172,6 +226,7 @@ interface FakeHubOptions {
     runtime: RuntimeView,
     contract: ContractView,
   ) => Promise<AgentsHubBrainSession>;
+  readonly listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
 }
 
 interface FakeHub {
@@ -180,6 +235,7 @@ interface FakeHub {
     readonly discover: () => number;
     readonly probeFor: { runtime: RuntimeView; profile: SessionProfileView }[];
     readonly openSession: { runtime: RuntimeView; contract: ContractView }[];
+    readonly listModels: RuntimeView[];
   };
 }
 
@@ -187,6 +243,7 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
   let discoverCount = 0;
   const probeCalls: { runtime: RuntimeView; profile: SessionProfileView }[] = [];
   const openCalls: { runtime: RuntimeView; contract: ContractView }[] = [];
+  const listCalls: RuntimeView[] = [];
   const hub: AgentsHubBrainHub = {
     async discover() {
       discoverCount += 1;
@@ -202,6 +259,11 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
       if (options.openSession) return await options.openSession(runtime, contract);
       return fakeSession().session;
     },
+    async listModels(runtime) {
+      listCalls.push(runtime);
+      if (options.listModels) return await options.listModels(runtime);
+      return catalogView();
+    },
   };
   return {
     hub,
@@ -209,6 +271,7 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
       discover: () => discoverCount,
       probeFor: probeCalls,
       openSession: openCalls,
+      listModels: listCalls,
     },
   };
 }
@@ -305,13 +368,40 @@ test("discover filters to agentic runtimes and returns opaque targets", async ()
   const port = createAgentsHubBrainPort(fake.hub);
   const found = await port.discover();
   expect(fake.calls.discover()).toBe(1);
-  expect(found).toEqual({ ok: true, value: [{ id: ENTRY, executable: ENTRY }] });
+  expect(found).toEqual({
+    ok: true,
+    value: [{ id: ENTRY, executable: ENTRY, catalogTier: "unavailable" }],
+  });
   if (!found.ok) return;
   const serialized = JSON.stringify(found.value);
   expect(serialized).not.toContain("rt_");
   expect(serialized).not.toContain(HANDLE);
   expect(serialized).not.toContain(duplicate);
   expect(serialized).not.toContain("/");
+});
+
+test("discover carries each adaptation row's catalogTier", async () => {
+  const fake = fakeHub({
+    discovery: async () =>
+      discovery({
+        runtimes: [
+          { handle: HANDLE, entry: ENTRY },
+          { handle: OTHER_HANDLE, entry: OTHER_ENTRY },
+        ],
+        adaptations: [
+          adaptation(ENTRY, ["agentic"], "catalog"),
+          adaptation(OTHER_ENTRY, ["agentic"], "session_advertised"),
+        ],
+      }),
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  expect(await port.discover()).toEqual({
+    ok: true,
+    value: [
+      { id: ENTRY, executable: ENTRY, catalogTier: "catalog" },
+      { id: OTHER_ENTRY, executable: OTHER_ENTRY, catalogTier: "session_advertised" },
+    ],
+  });
 });
 
 test("discover maps refusals and non-refusals to constant probe failures", async () => {
@@ -390,7 +480,7 @@ test("openSession forwards the agentic contract and wraps the session", async ()
   expect(fake.calls.openSession[0].contract).toEqual({ profile: "agentic" });
   expect(Object.keys(fake.calls.openSession[0].contract)).toEqual(["profile"]);
 
-  const modelled = await port.openSession({ target: TARGET, model: "mock-model" });
+  const modelled = await port.openSession({ target: TARGET, model: { modelId: "mock-model" } });
   expect(modelled.ok).toBe(true);
   expect(fake.calls.openSession[1].contract).toEqual({
     profile: "agentic",
@@ -400,6 +490,51 @@ test("openSession forwards the agentic contract and wraps the session", async ()
   const unknown = await port.openSession({ target: { id: "missing", executable: "missing" } });
   expectRefusal(unknown, "UNSUPPORTED");
   expect(fake.calls.openSession.length).toBe(2);
+});
+
+test("openSession forwards cwd and provider/modelId and prepares the cwd before opening", async () => {
+  const created = fakeSession();
+  const order: string[] = [];
+  const createdDirs: { readonly path: string; readonly options: { readonly recursive: boolean } }[] = [];
+  const fake = fakeHub({
+    openSession: async () => {
+      order.push("open");
+      return created.session;
+    },
+  });
+  const port = createAgentsHubBrainPort(fake.hub, {
+    mkdir: async (path, options) => {
+      order.push(`mkdir:${path}`);
+      createdDirs.push({ path, options });
+    },
+  });
+  expect((await port.discover()).ok).toBe(true);
+  const cwd = "/data/factories/factory-1/workspace";
+
+  const opened = await port.openSession({
+    target: TARGET,
+    cwd,
+    model: { provider: "anthropic", modelId: "claude-x" },
+  });
+
+  expect(opened.ok).toBe(true);
+  expect(order).toEqual([`mkdir:${cwd}`, "open"]);
+  expect(createdDirs).toEqual([{ path: cwd, options: { recursive: true } }]);
+  expect(fake.calls.openSession[0]?.contract).toEqual({
+    profile: "agentic",
+    cwd,
+    model: { modelId: "claude-x", provider: "anthropic" },
+  });
+
+  const failed = fakeHub({ openSession: async () => created.session });
+  const refusing = createAgentsHubBrainPort(failed.hub, {
+    mkdir: async () => {
+      throw new Error("/private/workspace denied");
+    },
+  });
+  expect((await refusing.discover()).ok).toBe(true);
+  expectRefusal(await refusing.openSession({ target: TARGET, cwd }), "PROVIDER_FAILED");
+  expect(failed.calls.openSession).toHaveLength(0);
 });
 
 test("openSession maps every refusal code as a provider failure", async () => {
@@ -417,6 +552,172 @@ test("openSession maps every refusal code as a provider failure", async () => {
     thrown = { code, message: "/Users/example/private pid 424242" };
     expectRefusal(await port.openSession({ target: TARGET }), PROVIDER_MAPPING[code]);
   }
+});
+
+test("listModels maps providers and models while keeping catalog semantics", async () => {
+  const fake = fakeHub({
+    listModels: async () =>
+      catalogView({
+        providers: [
+          providerView({
+            models: [modelView({ displayName: "Claude X", contextWindow: 200000, reasoningEfforts: ["high"] })],
+          }),
+          providerView({
+            id: "managed",
+            kind: "host_managed",
+            displayName: null,
+            isDefault: false,
+            models: [
+              modelView({
+                modelId: "managed-1",
+                displayName: null,
+                contextWindow: null,
+                isDefault: false,
+                capabilities: [],
+                reasoningEfforts: [],
+              }),
+            ],
+          }),
+        ],
+        customizable: true,
+        source: "opencode_models",
+      }),
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  expect((await port.discover()).ok).toBe(true);
+
+  expect(await port.listModels!(TARGET)).toEqual({
+    ok: true,
+    value: {
+      providers: [
+        {
+          id: "anthropic",
+          kind: "real",
+          displayName: "Anthropic",
+          isDefault: true,
+          models: [
+            {
+              modelId: "claude-x",
+              displayName: "Claude X",
+              isDefault: true,
+              contextWindow: 200000,
+              capabilities: ["tools", "vision"],
+              reasoningEfforts: ["high"],
+            },
+          ],
+        },
+        {
+          id: "managed",
+          kind: "host_managed",
+          isDefault: false,
+          models: [{ modelId: "managed-1", isDefault: false, capabilities: [], reasoningEfforts: [] }],
+        },
+      ],
+      defaultProvider: "anthropic",
+      defaultModel: "claude-x",
+      customizable: true,
+      source: "opencode_models",
+    },
+  });
+  expect(fake.calls.listModels).toEqual([{ handle: HANDLE, entry: ENTRY }]);
+
+  expectRefusal(await port.listModels!({ id: "missing", executable: "missing" }), "UNSUPPORTED");
+});
+
+test("listModels maps every refusal code as a probe failure", async () => {
+  let thrown: unknown;
+  const fake = fakeHub({
+    listModels: async () => {
+      throw thrown;
+    },
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  expect((await port.discover()).ok).toBe(true);
+
+  for (const code of AgentsHub.refusalCodes()) {
+    thrown = { code, message: "/Users/example/private pid 424242" };
+    expectRefusal(await port.listModels!(TARGET), PROBE_MAPPING[code]);
+  }
+
+  thrown = new Error("/Users/example/private pid 424242");
+  expectRefusal(await port.listModels!(TARGET), "PROBE_FAILED");
+});
+
+test("advertisedModels and currentModel map ModelView entries for an open session", async () => {
+  const created = fakeSession({
+    models: [
+      modelView({ displayName: "Claude X", contextWindow: 200000, reasoningEfforts: ["high"] }),
+      modelView({ modelId: "claude-y", displayName: null, contextWindow: null, isDefault: false }),
+    ],
+    current: modelView({
+      modelId: "claude-y",
+      displayName: null,
+      contextWindow: null,
+      isDefault: false,
+      capabilities: [],
+      reasoningEfforts: [],
+    }),
+  });
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  expect(await opened.value.advertisedModels!()).toEqual({
+    ok: true,
+    value: [
+      {
+        modelId: "claude-x",
+        displayName: "Claude X",
+        isDefault: true,
+        contextWindow: 200000,
+        capabilities: ["tools", "vision"],
+        reasoningEfforts: ["high"],
+      },
+      {
+        modelId: "claude-y",
+        isDefault: false,
+        capabilities: ["tools", "vision"],
+        reasoningEfforts: ["low", "high"],
+      },
+    ],
+  });
+  expect(await opened.value.currentModel!()).toEqual({
+    ok: true,
+    value: { modelId: "claude-y", isDefault: false, capabilities: [], reasoningEfforts: [] },
+  });
+});
+
+test("currentModel maps null and session reads map refusals as probe failures", async () => {
+  const none = fakeSession({ current: null });
+  const empty = await discovered({ openSession: async () => none.session });
+  const emptyOpened = await empty.port.openSession({ target: TARGET });
+  if (!emptyOpened.ok) throw new Error("session did not open");
+  expect(await emptyOpened.value.currentModel!()).toEqual({ ok: true, value: null });
+
+  const broken = fakeSession({
+    modelsError: { code: "INTERNAL", message: "/private/path pid 4242" },
+    currentError: { code: "HANDLE_CLOSED", message: "/private/path pid 4242" },
+  });
+  const failed = await discovered({ openSession: async () => broken.session });
+  const failedOpened = await failed.port.openSession({ target: TARGET });
+  if (!failedOpened.ok) throw new Error("session did not open");
+  expectRefusal(await failedOpened.value.advertisedModels!(), "PROBE_FAILED");
+  expectRefusal(await failedOpened.value.currentModel!(), "PROBE_FAILED");
+});
+
+test("a status failed frame maps to a status frame without escalating the turn", async () => {
+  const frames: FrameView[] = [{ kind: "status", seq: 1, message: "failed" }];
+  const created = fakeSession({ frames, outcome: { stop: { reason: "end_turn" } } });
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const seen: ExternalBrainFrame[] = [];
+  expect(await opened.value.turn("hello", (frame) => seen.push(frame))).toEqual({ ok: true, value: undefined });
+  expect(seen).toEqual([
+    { kind: "status", status: "failed" },
+    { kind: "status", status: "end_turn" },
+  ]);
 });
 
 test("turn maps all five frame kinds and appends a status with usage", async () => {
