@@ -82,3 +82,12 @@ The MIT grant requires the copyright notice and permission notice to accompany c
 - A build that ships adapted code without that attribution is a release blocker.
 
 This obligation is recorded in the [Factory Soft design language record](../.agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md). Accessibility and theming behavior derived from the upstream docs carries no separate licence obligation beyond the MIT text above.
+
+## v0.3 DesignMe consultation rule
+
+Component design for Factory Soft and v0.3 Attention Hub surfaces may consult `https://designme.dev/` within the existing Factory Soft and `design-system/THIRD-PARTY-NOTICES.md` boundaries recorded in the [v0.3 Attention Hub ADR](../.agents/adr/proposed/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+
+- **Factory-owned implementation only.** Use Factory-owned implementation tokens, markup, and markers only; never install DesignMe packages, site scripts, or runtime code.
+- **No non-MIT assets.** Never copy non-MIT assets listed above — brand marks, country flags, photographs, AI-generated headshots, interface fonts, site icons, sounds, templates, wall imagery, or thumbnails.
+- **Repository-records-only attribution for product UI copy.** This DesignMe design-reference note belongs strictly in repository records (ADRs and `design-system/` documentation). Product UI copy must not mention `designme.dev` or display "inspired by" or "designed with DesignMe" provenance notes.
+- **Legal MIT distribution obligation unchanged.** This UI copy restriction is separate from the legal MIT licence text obligation above: whenever adapted DesignMe MIT source is shipped, the packaged application's third-party notices entry point and `nsh/bundle.nshc` must still carry the complete DesignMe MIT notice and `Copyright (c) 2026 DesignMe` line (checked by CI step `bundle.notice` in `.github/workflows/macos.yml`).
