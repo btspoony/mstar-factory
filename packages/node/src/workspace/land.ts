@@ -115,7 +115,7 @@ async function unwind(inverses: Inverse[]): Promise<string | undefined> {
  * is the explicit operator function `cleanWorktreeResidue`, which nothing hands to a failure
  * result — a failure can never be a handle on a later cell's checkout.
  */
-export interface FailedLanding {
+interface FailedLanding {
   readonly error: DomainError;
   readonly cell: Cell;
   /** Reverses only steps whose ownership still matches. Refuses under debris; never deletes. */
@@ -123,7 +123,7 @@ export interface FailedLanding {
 }
 
 /** A landing result; `failedLanding` accompanies a failure whose cleanup could not finish. */
-export type LandResult =
+type LandResult =
   | { readonly ok: true; readonly value: CellHandle }
   | { readonly ok: false; readonly error: DomainError; readonly failedLanding: FailedLanding };
 export async function landCell(
