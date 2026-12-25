@@ -29,3 +29,5 @@ export type {
   ConversationRole,
   ConversationSnapshot,
 } from "./foreman-conversation.js";
+
+export * from "./foreman-intent.js";
