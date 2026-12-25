@@ -56,9 +56,14 @@ export type ShotMode =
 
 export type NormalizedReclaimTreeExit = "gone" | "alive" | "unverified";
 
+export interface ReclaimTreeExitLike {
+  readonly state?: string;
+}
+
 export interface ReclaimProofLike {
   readonly class?: string;
-  readonly treeExit?: string;
+  readonly treeExit?: string | ReclaimTreeExitLike | null;
+  readonly tree_exit?: string | ReclaimTreeExitLike | null;
 }
 
 export const WORKER_OUTPUT_OPEN = "<<<MSTAR_WORKER_OUTPUT>>>";
@@ -217,9 +222,12 @@ export function normalizeReclaimTreeExit(
   proofOrTreeExit: ReclaimProofLike | string | null | undefined,
 ): NormalizedReclaimTreeExit {
   const treeExit =
-    typeof proofOrTreeExit === "string" ? proofOrTreeExit : proofOrTreeExit?.treeExit;
-  if (treeExit === "gone" || treeExit === "zombies_only") return "gone";
-  if (treeExit === "alive") return "alive";
+    typeof proofOrTreeExit === "string"
+      ? proofOrTreeExit
+      : (proofOrTreeExit?.treeExit ?? proofOrTreeExit?.tree_exit);
+  const state = typeof treeExit === "object" && treeExit !== null ? treeExit.state : treeExit;
+  if (state === "gone" || state === "zombies_only") return "gone";
+  if (state === "alive") return "alive";
   return "unverified";
 }
 

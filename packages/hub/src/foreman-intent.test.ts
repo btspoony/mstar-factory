@@ -316,6 +316,13 @@ describe("ReclaimProof", () => {
       [{ class: "Alive", treeExit: "gone" }, false],
       [{ class: "Timeout", treeExit: "gone" }, false],
       [{ class: "Reclaimed", treeExit: "unknown" }, false],
+      [{ class: "Reclaimed", treeExit: { state: "zombies_only" } }, true],
+      [{ class: "Reclaimed", tree_exit: { state: "gone" } }, true],
+      [{ class: "Reclaimed", tree_exit: "zombies_only" }, true],
+      [{ class: "Reclaimed", treeExit: { state: "alive" } }, false],
+      [{ class: "Reclaimed", treeExit: { state: "unverified" } }, false],
+      [{ class: "Reclaimed", treeExit: {} }, false],
+      [{ class: "Reclaimed", treeExit: null }, false],
       [null, false],
       [undefined, false],
     ];
@@ -334,6 +341,10 @@ describe("ReclaimProof", () => {
     expect(normalizeReclaimTreeExit(undefined)).toBe("unverified");
     expect(normalizeReclaimTreeExit({ class: "Reclaimed", treeExit: "zombies_only" })).toBe("gone");
     expect(normalizeReclaimTreeExit({ treeExit: "alive" })).toBe("alive");
+    expect(normalizeReclaimTreeExit({ treeExit: { state: "zombies_only" } })).toBe("gone");
+    expect(normalizeReclaimTreeExit({ tree_exit: { state: "gone" } })).toBe("gone");
+    expect(normalizeReclaimTreeExit({ treeExit: { state: "alive" } })).toBe("alive");
+    expect(normalizeReclaimTreeExit({ treeExit: {} })).toBe("unverified");
   });
 });
 
