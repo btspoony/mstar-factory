@@ -329,9 +329,8 @@ export interface DrainWatchEventsRequest {
 
 export interface WatchEventEntry {
   readonly path: string;
-  readonly name?: string;
+  readonly fileName?: string;
   readonly kind: string;
-  readonly count?: number;
 }
 
 export interface DrainWatchEventsResult {

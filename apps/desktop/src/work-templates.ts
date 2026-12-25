@@ -433,7 +433,8 @@ export function buildMultiOrcheLaunchSpecs(input: MultiOrcheLaunchInput): MultiO
       ...(instance.parentAddress !== undefined ? { parentAddress: instance.parentAddress } : {}),
       keep: policy.keep,
       ...(useTemplate || policy.extraArgs.length === 0 ? {} : { extraArgs: policy.extraArgs }),
-      mindcoreEnv: envResult.env,
+      // `hc run <template>` cannot be wrapped with `env K=V`; omit mindcoreEnv on template runs.
+      ...(useTemplate ? {} : { mindcoreEnv: envResult.env }),
     });
   }
 

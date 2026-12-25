@@ -284,6 +284,46 @@ pub(crate) fn view_decisions(request_json: &str) -> Outcome {
     Ok(json!({ "data": data }))
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://127.0.0.1") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(port) = rest.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn extract_serve_info(line: &str) -> Option<(String, Option<String>)> {
     let value = serde_json::from_str::<Value>(line.trim()).ok()?;
     let obj = value.as_object()?;
@@ -298,12 +338,14 @@ fn extract_serve_info(line: &str) -> Option<(String, Option<String>)> {
     if raw_origin.is_empty() {
         return None;
     }
-    let (base, query) = match raw_origin.split_once('?') {
+    // Strip any URL fragment before splitting query parameters.
+    let without_fragment = raw_origin.split('#').next().unwrap_or(raw_origin);
+    let (base, query) = match without_fragment.split_once('?') {
         Some((b, q)) => (b, Some(q)),
-        None => (raw_origin, None),
+        None => (without_fragment, None),
     };
-    let origin = base.split('#').next().unwrap_or(base).trim_end_matches('/');
-    if origin.is_empty() {
+    let origin = base.trim_end_matches('/');
+    if !is_loopback_origin(origin) {
         return None;
     }
     let token = source
@@ -314,7 +356,7 @@ fn extract_serve_info(line: &str) -> Option<(String, Option<String>)> {
             query?.split('&').find_map(|pair| {
                 let (k, v) = pair.split_once('=')?;
                 if k == "token" && !v.is_empty() {
-                    Some(v.to_string())
+                    Some(percent_decode(v))
                 } else {
                     None
                 }
@@ -497,6 +539,14 @@ pub(crate) fn stop_all() -> usize {
     count
 }
 
+fn revision_string(object: &Map<String, Value>) -> Result<String, Code> {
+    match object.get("revision") {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Number(n)) if n.is_u64() || n.is_i64() => Ok(n.to_string()),
+        _ => Err(Code::InvalidInput),
+    }
+}
+
 /// Validates the hard human-confirmation guard for `mstar view decide`.
 pub(crate) fn validate_decide_guard(object: &Map<String, Value>) -> Result<(), Code> {
     if object.get("humanConfirmed") != Some(&Value::Bool(true)) {
@@ -509,15 +559,23 @@ pub(crate) fn validate_decide_guard(object: &Map<String, Value>) -> Result<(), C
     if !is_safe_cli_arg(bundle)
         || bundle.contains('*')
         || bundle.contains('?')
+        || bundle.contains('[')
+        || bundle.contains(']')
+        || bundle.contains('\\')
         || bundle.contains("..")
+        || bundle.chars().any(char::is_whitespace)
     {
         return Err(Code::InvalidInput);
     }
-    for required in ["key", "revision", "action"] {
+    for required in ["key", "action"] {
         let value = field_str(object, required)?;
         if !is_safe_cli_arg(value) {
             return Err(Code::InvalidInput);
         }
+    }
+    let revision = revision_string(object)?;
+    if !is_safe_cli_arg(&revision) {
+        return Err(Code::InvalidInput);
     }
     Ok(())
 }
@@ -528,7 +586,7 @@ pub(crate) fn view_decide(request_json: &str) -> Outcome {
     validate_decide_guard(&object)?;
     let bundle = field_str(&object, "bundle")?;
     let key = field_str(&object, "key")?;
-    let revision = field_str(&object, "revision")?;
+    let revision = revision_string(&object)?;
     let action = field_str(&object, "action")?;
     let option = optional_str(&object, "option")?;
     if let Some(o) = option {

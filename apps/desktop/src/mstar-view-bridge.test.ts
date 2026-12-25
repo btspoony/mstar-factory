@@ -89,7 +89,7 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
       ok: true,
       value: {
         watchId: "w_mstar",
-        events: [{ path: ".mstar/notes/a.md", name: "a.md", kind: "modify" }],
+        events: [{ path: ".mstar/notes/a.md", fileName: "a.md", kind: "modify" }],
         dropped: 0,
       },
     }),

@@ -409,6 +409,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     const res = await options.factoryExec.mstarViewDecide({
       ...targetArgs,
       ...request,
+      revision: String(request.revision),
     });
     if (!res.ok) {
       return {

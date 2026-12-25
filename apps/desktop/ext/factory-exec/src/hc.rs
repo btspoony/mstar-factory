@@ -645,15 +645,13 @@ pub(crate) fn build_session_result(
         .and_then(Value::as_str)
         .unwrap_or(name);
     let (is_template_run, first_message_sent) = if is_template {
-        match response
+        let sent = response
             .get("first_message")
             .and_then(Value::as_object)
             .and_then(|fm| fm.get("sent"))
             .and_then(Value::as_bool)
-        {
-            Some(flag) => (true, Value::Bool(flag)),
-            None => (false, Value::Null),
-        }
+            .map_or(Value::Null, Value::Bool);
+        (true, sent)
     } else {
         (false, Value::Null)
     };

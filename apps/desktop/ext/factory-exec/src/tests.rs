@@ -1870,7 +1870,7 @@ fn run_session_contract_for_interactive_and_template_modes() {
     let mut tpl_missing_resp = raw_resp.clone();
     tpl_missing_resp.remove("first_message");
     let tpl_missing = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &tpl_missing_resp).unwrap();
-    assert_eq!(tpl_missing["isTemplateRun"], false);
+    assert_eq!(tpl_missing["isTemplateRun"], true);
     assert!(tpl_missing["firstMessageSent"].is_null());
 
     // Cell role with repoHandle only (no worktreeHandle) must be rejected.

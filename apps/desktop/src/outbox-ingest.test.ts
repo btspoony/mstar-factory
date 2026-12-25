@@ -155,7 +155,7 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
       ok: true,
       value: {
         watchId: "w_out",
-        events: [{ path: "/outbox/good.json", name: "good.json", kind: "create" }],
+        events: [{ path: "/outbox/good.json", fileName: "good.json", kind: "create" }],
         dropped: 0,
       },
     }),
