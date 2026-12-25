@@ -7,7 +7,7 @@ import {
   type L2DecisionCardItem,
 } from "../console-state-v3";
 
-export interface ListFallbackViewProps {
+interface ListFallbackViewProps {
   readonly clusters: readonly FactoryClusterItem[];
   readonly pendingL2Cards: readonly L2DecisionCardItem[];
   readonly narrow?: boolean;
