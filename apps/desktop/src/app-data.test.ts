@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { appDataPaths, requireAppDataPaths } from "./app-data";
+import { appDataPaths, factoryPaths, requireAppDataPaths } from "./app-data";
 
 const ROOT = "/Users/example/Library/Application Support/dev.42ch.mstar-factory";
 
@@ -11,7 +11,36 @@ test("every app-owned path is one subpath of the host data directory", () => {
     logs: `${ROOT}/logs`,
     artifacts: `${ROOT}/artifacts`,
     updates: `${ROOT}/updates`,
+    factories: `${ROOT}/factories`,
+    preferences: `${ROOT}/preferences.json`,
   });
+});
+
+test("factory paths stay under the factories root for a single valid id segment", () => {
+  const root = `${ROOT}/factories/factory-01_a.b`;
+  expect(factoryPaths(ROOT, "factory-01_a.b")).toEqual({
+    root,
+    workspace: `${root}/workspace`,
+    mind: `${root}/mind`,
+  });
+  expect(factoryPaths(`${ROOT}/`, "F1")).toEqual({
+    root: `${ROOT}/factories/F1`,
+    workspace: `${ROOT}/factories/F1/workspace`,
+    mind: `${ROOT}/factories/F1/mind`,
+  });
+});
+
+test("factory paths refuse traversal, separators, empty and overlong ids", () => {
+  for (const id of ["", "..", ".", "../escape", "a/b", "a\\b", "-lead", ".hidden", "a".repeat(65)]) {
+    expect(factoryPaths(ROOT, id)).toBeNull();
+  }
+  expect(factoryPaths(ROOT, "a".repeat(64))?.root).toBe(`${ROOT}/factories/${"a".repeat(64)}`);
+});
+
+test("factory paths resolve nothing without a usable host directory", () => {
+  expect(factoryPaths(null, "factory-01")).toBeNull();
+  expect(factoryPaths("", "factory-01")).toBeNull();
+  expect(factoryPaths("relative", "factory-01")).toBeNull();
 });
 
 test("a trailing separator names the same paths", () => {

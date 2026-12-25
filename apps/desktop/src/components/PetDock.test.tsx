@@ -37,3 +37,37 @@ test("offers no appearance control, factory, connection or activity claim", asyn
   expect(app.texts()).not.toContain("外观");
   expect(app.texts().join("\n")).not.toMatch(/factory|connect|online|offline|sync|badge|progress|hub/i);
 });
+
+const ENTRY = "./PetDock.test-entry.tsx";
+const PET_SIZE = { platform: "macos", width: 64, height: 64 } as const;
+
+test("idle PetDock shows no badge and a press still opens the console", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  expect(app.count("id:pet-badge")).toBe(0);
+  expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
+
+  await app.press("id:pet-worker");
+  await app.waitUntil(() => app.texts().includes("opens:1"), { timeout: 10000 });
+});
+
+test("working PetDock renders no count badge", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  await app.press("id:pet-activity-working");
+  await app.wait(100);
+  expect(app.count("id:pet-badge")).toBe(0);
+  expect(app.shows("id:pet-worker")).toBe(true);
+});
+
+test("needs-attention PetDock renders pet-badge with the count and clears it on idle", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  await app.press("id:pet-activity-needs-attention");
+  await app.waitUntil(() => app.shows("id:pet-badge"), { timeout: 10000 });
+  expect(app.texts()).toContain("3");
+
+  await app.press("id:pet-activity-idle");
+  await app.waitUntil(() => app.count("id:pet-badge") === 0, { timeout: 10000 });
+  expect(app.shows("id:pet-badge")).toBe(false);
+});

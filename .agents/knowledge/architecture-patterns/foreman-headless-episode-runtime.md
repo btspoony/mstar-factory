@@ -150,6 +150,12 @@ void Promise.resolve()
 return landedCellResponse(landed); // landing outcome depends only on Factory's own committed state
 ```
 
+### Desktop SingleProcessHub: lazy runtime discovery and working-state admission
+
+- `apps/desktop/src/agents-hub-brain.ts` is mounted by `SingleProcessHub` without a prior `discover()` call, so the runtime cache can be empty when a factory session starts. `probe`, `openSession`, and `listModels` therefore call `refreshRuntimes()` lazily (concurrent callers share one in-flight refresh); without it `openSession` fails with `UNSUPPORTED` and a live turn never starts.
+- `apps/desktop/src/components/ForemanConsole.tsx` marks a message id working before `await hub.sendMessage(...)` resolves, because an immediate `foreman.turn` event can arrive first. Refused/expired paths clear the working mark; an admitted turn is never added twice.
+- The r3 startup state machine renders `ForemanConsole` directly when `readPreferences()` returns saved preferences (Onboarding only when `null`), keeps the console on a missing or failing saved engine with an engine alert, and switches engines inside Settings rather than clearing preferences to re-enter Onboarding.
+
 ## Limits
 
 - The replayed input for an isolated event wake stops at the wake's own opening `event` row (`throughSequence`), so earlier reply/outcome history does not silently widen a bounded replay. Composing earlier history into a wake replay is a separate Working Set decision and must not loosen these bounds implicitly.

@@ -1,10 +1,19 @@
 import type { Cell, Factory } from "@mstar-factory/node";
+import type { ExternalBrainFrame } from "./external-brain-port.ts";
+import type { ForemanAlarm } from "./foreman-alarms.ts";
 import type { ForemanEpisodeEvent } from "./foreman-episode.ts";
 
 type BusEvent =
   | { readonly type: "factory.created"; readonly factory: Factory }
   | { readonly type: "cell.created"; readonly cell: Cell }
-  | { readonly type: "foreman.episode"; readonly event: ForemanEpisodeEvent };
+  | { readonly type: "foreman.episode"; readonly event: ForemanEpisodeEvent }
+  | { readonly type: "foreman.frame"; readonly factoryId: string; readonly frame: ExternalBrainFrame }
+  | { readonly type: "foreman.alarm"; readonly alarm: ForemanAlarm }
+  | {
+      readonly type: "foreman.turn";
+      readonly factoryId: string;
+      readonly status: "completed" | "failed" | "cancelled";
+    };
 
 type BusEventType = BusEvent["type"];
 

@@ -11,11 +11,13 @@ import {
   openEpisode,
   openLeaseDb,
   recordEpisodeProcess,
+  type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import type {
   ExternalBrainFrame,
+  ExternalBrainModelPreference,
   ExternalBrainOpenRequest,
   ExternalBrainPort,
   ExternalBrainReclaimProof,
@@ -144,13 +146,24 @@ interface Rig {
   readonly episode: ResidentEpisode;
   readonly brain: FakeBrain;
   readonly alarms: string[];
+  readonly alarmCalls: { readonly reason: string; readonly factoryId?: FactoryId }[];
+  readonly settled: ("completed" | "failed" | "cancelled")[];
 }
 
 function resident(
   db: LeaseDb,
-  options: BrainOptions & { readonly assert?: () => boolean } = {},
+  options: BrainOptions & {
+    readonly assert?: () => boolean;
+    readonly onFrame?: (frame: ExternalBrainFrame) => void;
+    readonly sessionRequest?: () => {
+      readonly cwd?: string;
+      readonly model?: ExternalBrainModelPreference;
+    };
+  } = {},
 ): Rig {
   const alarms: string[] = [];
+  const alarmCalls: { readonly reason: string; readonly factoryId?: FactoryId }[] = [];
+  const settled: ("completed" | "failed" | "cancelled")[] = [];
   const brain = fakeBrain(options);
   const episode = createResidentEpisode({
     db,
@@ -158,10 +171,16 @@ function resident(
     port: brain.port,
     target: TARGET,
     now: () => CLOCK,
-    onAlarm: (reason) => alarms.push(reason),
+    onAlarm: (reason, factoryId) => {
+      alarms.push(reason);
+      alarmCalls.push({ reason, ...(factoryId === undefined ? {} : { factoryId }) });
+    },
+    onTurnSettled: (status) => settled.push(status),
     ...(options.assert === undefined ? {} : { assert: options.assert }),
+    ...(options.onFrame === undefined ? {} : { onFrame: options.onFrame }),
+    ...(options.sessionRequest === undefined ? {} : { sessionRequest: options.sessionRequest }),
   });
-  return { episode, brain, alarms };
+  return { episode, brain, alarms, alarmCalls, settled };
 }
 
 /** Polls the turn boundary: `submit` resolves at the claim, the prompt runs on. */
@@ -544,6 +563,172 @@ describe("resident episode", () => {
     expect(brain.sessions[0]?.cancelled).toBeGreaterThanOrEqual(1);
     expect(brain.sessions[0]?.closed).toBe(1);
     expect(episode.isOpen()).toBe(false);
+  });
+
+  it("forwards cwd and model to openSession verbatim and fabricates nothing when absent", async () => {
+    const db = await newDb();
+    const request = { cwd: "/work/factory-1/workspace", model: { provider: "anthropic", modelId: "claude-x" } };
+    const { episode, brain } = resident(db, { sessionRequest: () => request });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(brain.openCalls).toEqual([{ target: TARGET, cwd: request.cwd, model: request.model }]);
+
+    const plain = resident(await newDb());
+    await plain.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(plain.episode);
+    expect(plain.brain.openCalls).toEqual([{ target: TARGET }]);
+    expect("cwd" in (plain.brain.openCalls[0] ?? {})).toBe(false);
+    expect("model" in (plain.brain.openCalls[0] ?? {})).toBe(false);
+  });
+
+  it("forwards all five frame kinds to onFrame while storing only text as the reply", async () => {
+    const db = await newDb();
+    const frames: ExternalBrainFrame[] = [
+      { kind: "thought", text: "planning" },
+      { kind: "text", text: "hello " },
+      { kind: "tool_call", callId: "call-1", name: "read", input: { path: "a" } },
+      { kind: "tool_call_update", callId: "call-1", status: "completed", output: "done" },
+      { kind: "status", status: "failed" },
+      { kind: "text", text: "world" },
+    ];
+    const forwarded: ExternalBrainFrame[] = [];
+    const { episode, alarms } = resident(db, {
+      turn: replyWith(frames),
+      onFrame: (frame) => forwarded.push(frame),
+    });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(forwarded).toEqual(frames);
+    expect(rows(db, "reply").map((row) => row.text)).toEqual(["hello world"]);
+    expect(rows(db, "outcome")).toEqual([]);
+    expect(alarms).toEqual([]);
+    expect(episode.isOpen()).toBe(true);
+  });
+
+  it("treats a status failed frame as an activity row only, never an alarm or failed outcome", async () => {
+    const db = await newDb();
+    const { episode, alarms } = resident(db, {
+      turn: replyWith([{ kind: "status", status: "failed" }]),
+    });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({ status: "admitted" });
+    await idle(episode);
+
+    expect(rows(db, "outcome")).toEqual([]);
+    expect(rows(db, "reply").map((row) => row.text)).toEqual([""]);
+    expect(alarms).toEqual([]);
+    expect(episode.isOpen()).toBe(true);
+  });
+
+  it("cancelTurn aborts the active turn, writes the aborted outcome and reclaims; idle cancel is a no-op", async () => {
+    const db = await newDb();
+    const { episode, brain } = resident(db, {
+      turn: (_prompt, _onFrame, signal) =>
+        new Promise<ExternalBrainResult<void>>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
+            { once: true },
+          );
+        }),
+    });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await episode.cancelTurn();
+
+    expect(brain.sessions[0]?.signals[0]?.aborted).toBe(true);
+    expect(brain.sessions[0]?.cancelled).toBeGreaterThanOrEqual(1);
+    expect(brain.sessions[0]?.closed).toBe(1);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episode.isOpen()).toBe(false);
+
+    await episode.cancelTurn();
+    expect(brain.openCalls).toHaveLength(1);
+  });
+
+  it("reports alarms with the factory id", async () => {
+    const db = await newDb();
+    const { episode, alarmCalls } = resident(db, { assert: () => false });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+
+    expect(alarmCalls).toEqual([{ reason: "resident unavailable", factoryId: FACTORY }]);
+  });
+
+  it("reports each settled human turn once as completed, cancelled or failed", async () => {
+    const success = resident(await newDb(), { turn: replyWith([{ kind: "text", text: "ok" }]) });
+    await success.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(success.episode);
+    expect(success.settled).toEqual(["completed"]);
+
+    const cancelled = resident(await newDb(), {
+      turn: (_prompt, _onFrame, signal) =>
+        new Promise<ExternalBrainResult<void>>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
+            { once: true },
+          );
+        }),
+    });
+    await cancelled.episode.submit({ turnId: "turn-1", text: "stop" });
+    while (cancelled.brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await cancelled.episode.cancelTurn();
+    expect(cancelled.settled).toEqual(["cancelled"]);
+
+    const failed = resident(await newDb(), {
+      turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "provider error" }),
+    });
+    await failed.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(failed.episode);
+    expect(failed.settled).toEqual(["failed"]);
+  });
+
+  it("exposes advertisedModels and currentModel from the open session", async () => {
+    const db = await newDb();
+    const model = {
+      modelId: "claude-x",
+      isDefault: true,
+      capabilities: ["text"],
+      reasoningEfforts: ["high"],
+    };
+    const session: ExternalBrainSession = {
+      turn: async () => ({ ok: true, value: undefined }),
+      cancel: () => {},
+      close: async () => ({ pgid: 41, treeState: "gone" }),
+      advertisedModels: async () => ({ ok: true, value: [model] }),
+      currentModel: async () => ({ ok: true, value: model }),
+    };
+    const { episode } = resident(db, { open: () => ({ ok: true, value: session }) });
+
+    expect(await episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(await episode.advertisedModels!()).toEqual({ ok: true, value: [model] });
+    expect(await episode.currentModel!()).toEqual({ ok: true, value: model });
+  });
+
+  it("returns UNSUPPORTED for advertisedModels and currentModel when the session lacks them", async () => {
+    const db = await newDb();
+    const { episode } = resident(db, { turn: replyWith([{ kind: "text", text: "ok" }]) });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(episode.isOpen()).toBe(true);
+    expect(await episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
   });
 });
 

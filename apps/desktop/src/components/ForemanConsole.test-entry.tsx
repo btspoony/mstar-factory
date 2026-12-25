@@ -1,0 +1,313 @@
+import { mount, signal } from "nsh";
+import { Window } from "nsh/desktop";
+import { createBus } from "../../../../packages/hub/src/bus.ts";
+import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
+import type { ConversationSnapshot } from "../../../../packages/hub/src/foreman-conversation.ts";
+import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
+import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
+import type { CellId } from "../../../../packages/node/src/domain/ids.ts";
+import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
+import type { ForemanConsoleProps } from "./ForemanConsole";
+import { ForemanConsole } from "./ForemanConsole";
+import type { SingleProcessHub } from "../single-process-hub";
+import type { LoginState } from "../login";
+import type { UpdaterState } from "../updater";
+import { describeModelPreference } from "../model-catalog";
+import { agentName } from "../agents-hub-catalog";
+import type { AgentsHubEngineClient } from "../agents-hub-engine";
+import { engineAlertFor } from "../app-startup";
+
+function createFakeHub(): SingleProcessHub {
+  const bus = createBus();
+  const factories: Factory[] = [];
+  const conversations = new Map<string, ConversationSnapshot["entries"][number][]>();
+  let alarms: ForemanAlarm[] = [];
+  const working = new Set<string>();
+  let factoryCounter = 0;
+  let alarmCounter = 0;
+  let turnCounter = 0;
+  let entrySeq = 0;
+
+  const emitFrame = (
+    factoryId: string,
+    frame:
+      | { kind: "text"; text: string }
+      | { kind: "thought"; text: string }
+      | { kind: "tool_call"; callId: string; name: string }
+      | { kind: "status"; status: string },
+  ) => bus.emit({ type: "foreman.frame", factoryId, frame });
+
+  const pushEntry = (factoryId: string, role: "human" | "foreman" | "turn-failed", text: string) => {
+    entrySeq += 1;
+    const list = conversations.get(factoryId) ?? [];
+    conversations.set(factoryId, [
+      ...list,
+      { sequence: entrySeq, occurredAt: new Date().toISOString(), role, text },
+    ]);
+    return entrySeq;
+  };
+
+  return {
+    bus,
+    store: null as unknown as SingleProcessHub["store"],
+    episodes: null,
+    reasoner: null,
+    activeWork: () => working.size,
+    whenReady: async () => {},
+    turnActive: () => working.size > 0,
+    drain: async () => {},
+    resume: async () => {},
+    dispose: async () => {},
+    listFactories: () => [...factories],
+    createFactory: async (name) => {
+      const trimmed = name.trim();
+      if (trimmed === "" || trimmed.length > 80 || trimmed === "保存失败") return null;
+      factoryCounter += 1;
+      const created: Factory = {
+        id: `factory-${factoryCounter}` as FactoryId,
+        name: trimmed,
+        charterPath: null,
+        runState: "running",
+      };
+      factories.push(created);
+      return created;
+    },
+    prepareFactory: async () => {},
+    readConversation: async (factoryId) => {
+      const factory = factories.find((item) => item.id === factoryId);
+      if (!factory) return null;
+      return {
+        factoryName: factory.name,
+        entries: conversations.get(factoryId) ?? [],
+        turn: { inFlight: working.has(factoryId), humanSequence: null },
+      };
+    },
+    sendMessage: async (factoryId, text) => {
+      const humanSequence = pushEntry(factoryId, "human", text);
+      if (text.includes("告警")) {
+        const global = text.includes("全局");
+        const at = new Date().toISOString();
+        const alarm: ForemanAlarm = {
+          alarmId: `alarm-${++alarmCounter}`,
+          factoryId: global ? null : factoryId,
+          reason: global ? "重启恢复未完成，需要确认状态" : "模型请求超时，需要确认已恢复",
+          createdAt: at,
+          acknowledgedAt: null,
+        };
+        alarms = [alarm, ...alarms];
+        bus.emit({ type: "foreman.alarm", alarm });
+        return { status: "refused", reason: "latched" };
+      }
+      if (text.includes("立即失败")) {
+        pushEntry(factoryId, "turn-failed", "");
+        bus.emit({ type: "foreman.turn", factoryId, status: "failed" });
+        return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
+      }
+      working.add(factoryId);
+      emitFrame(factoryId, { kind: "thought", text: "先核对目录结构" });
+      emitFrame(factoryId, { kind: "tool_call", callId: "call-1", name: "list_files" });
+      emitFrame(factoryId, { kind: "status", status: "failed" });
+      if (text.includes("自然完成")) {
+        emitFrame(factoryId, { kind: "text", text: "正在整理变更，" });
+        setTimeout(() => {
+          working.delete(factoryId);
+          pushEntry(factoryId, "foreman", "已整理完成，可以继续留言。");
+          bus.emit({ type: "foreman.turn", factoryId, status: "completed" });
+        }, 120);
+      } else {
+        emitFrame(factoryId, { kind: "text", text: "正在整理变更，" });
+        emitFrame(factoryId, { kind: "text", text: "稍等片刻。" });
+      }
+      return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
+    },
+    cancelTurn: async (factoryId) => {
+      if (!working.delete(factoryId)) return;
+      pushEntry(factoryId, "turn-failed", "");
+      bus.emit({
+        type: "foreman.episode",
+        event: {
+          factoryId: factoryId as FactoryId,
+          cellId: "cell-1" as CellId,
+          status: "aborted",
+        },
+      });
+    },
+    listAlarms: () => alarms,
+    acknowledgeAlarm: (alarmId) => {
+      const target = alarms.find((alarm) => alarm.alarmId === alarmId && alarm.acknowledgedAt === null);
+      if (!target) return false;
+      alarms = alarms.map((alarm) =>
+        alarm.alarmId === alarmId ? { ...alarm, acknowledgedAt: new Date().toISOString() } : alarm,
+      );
+      return true;
+    },
+    listModels: async () => ({
+      ok: true as const,
+      value: {
+        providers: [
+          {
+            id: "openai",
+            kind: "real" as const,
+            displayName: "OpenAI",
+            isDefault: true,
+            models: [
+              {
+                modelId: "gpt-5.2",
+                displayName: "GPT-5.2",
+                isDefault: true,
+                contextWindow: 200000,
+                capabilities: ["文本"],
+                reasoningEfforts: ["low", "high"],
+              },
+              {
+                modelId: "gpt-5.2-mini",
+                displayName: "GPT-5.2 Mini",
+                isDefault: false,
+                contextWindow: 128000,
+                capabilities: ["文本"],
+                reasoningEfforts: [],
+              },
+            ],
+          },
+          {
+            id: "claude-host",
+            kind: "host_managed" as const,
+            displayName: "Claude 宿主账号",
+            isDefault: false,
+            models: [
+              {
+                modelId: "sonnet-managed",
+                displayName: "Sonnet 托管",
+                isDefault: false,
+                contextWindow: 200000,
+                capabilities: ["文本"],
+                reasoningEfforts: [],
+              },
+            ],
+          },
+        ],
+        defaultProvider: "openai",
+        defaultModel: "gpt-5.2",
+        customizable: true,
+        source: "fixture",
+      },
+    }),
+    advertisedModels: async () => ({
+      ok: true as const,
+      value: [
+        {
+          modelId: "session-model-a",
+          displayName: "Session Model A",
+          isDefault: true,
+          capabilities: ["文本"],
+          reasoningEfforts: [],
+        },
+      ],
+    }),
+    currentModel: async () => ({
+      ok: true as const,
+      value: {
+        modelId: "session-model-a",
+        displayName: "Session Model A",
+        isDefault: true,
+        capabilities: ["文本"],
+        reasoningEfforts: [],
+      },
+    }),
+  };
+}
+
+const switcherClient: AgentsHubEngineClient = {
+  discover: async () => ({
+    runtimes: [
+      { handle: "rt-claude", entry: "claude" },
+      { handle: "rt-codex", entry: "codex" },
+      { handle: "rt-dsh", entry: "dsh" },
+    ],
+    notInstalled: [],
+    untrusted: [],
+    probeFailed: [],
+    adaptations: [
+      { entry: "claude", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
+      { entry: "codex", supportedProfiles: ["agentic"], catalogTier: "default_only" },
+      { entry: "dsh", supportedProfiles: ["agentic"], catalogTier: "default_only" },
+    ],
+  }),
+  probeFor: async (runtime) => {
+    if (runtime.entry === "codex") throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
+    return {};
+  },
+  close: async () => {},
+};
+
+const liveHub = signal<SingleProcessHub | null>(createFakeHub());
+const settingsOpen = signal(false);
+const consoleEngineName = signal("Claude Code");
+const switcherOpen = signal(false);
+const engineAlert = signal<string | null>(
+  engineAlertFor("claude", {
+    entry: "claude",
+    available: false,
+    catalogTier: "unavailable",
+    reason: "missing",
+  }),
+);
+const modelSelection = signal<ExternalBrainModelPreference | null>(null);
+const login = signal<LoginState>("off");
+const updaterState = signal<UpdaterState>({
+  status: "idle",
+  lock: null,
+  updateVersion: null,
+  received: null,
+  total: null,
+  code: null,
+  reason: null,
+  rollback: null,
+  recovery: null,
+  recoveryCode: null,
+  recoveryReason: null,
+});
+
+mount(() => (
+  <Window id="console" title="ForemanConsole test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
+    <ForemanConsole
+      hub={liveHub()}
+      engineName={consoleEngineName()}
+      modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
+      settingsOpen={settingsOpen}
+      onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+      catalogTier="catalog"
+      modelSelection={modelSelection()}
+      onSelectModel={(pref) => modelSelection.set(pref)}
+      login={login}
+      onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
+      updater={{
+        updater: updaterState,
+        onCheckUpdate: () => {},
+        onDownloadUpdate: () => {},
+        onRestartToUpdate: () => {},
+        onSettleUpdate: () => {},
+        onWithdrawUpdate: () => {},
+      }}
+      onChangeEngine={() => {}}
+      engineAlert={engineAlert()}
+      engineSwitcherOpen={switcherOpen}
+      onOpenEngineSwitcher={() => switcherOpen.set(true)}
+      onCancelEngineSwitcher={() => switcherOpen.set(false)}
+      onApplyEngine={(entry) => {
+        consoleEngineName.set(agentName(entry));
+        modelSelection.set(null);
+        switcherOpen.set(false);
+        const names = (liveHub()?.listFactories() ?? []).map((factory) => factory.name);
+        liveHub.set(null);
+        setTimeout(() => {
+          const next = createFakeHub();
+          void Promise.all(names.map((name) => next.createFactory(name))).then(() => {
+            liveHub.set(next);
+          });
+        }, 50);
+      }}
+      engineSwitcherClient={switcherClient}
+    />
+  </Window>
+));

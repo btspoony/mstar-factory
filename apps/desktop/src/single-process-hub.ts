@@ -3,21 +3,40 @@
  * single-writer SQLite handle, and the Foreman episode service driven through the
  * injected external brain port. No standalone process, control files or loopback probe.
  */
+import { mkdir } from "fs/promises";
 import { AgentsHub } from "agents-hub";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
+import type { Factory } from "../../../packages/node/src/domain/factory.ts";
+import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
 import { createBus, type Bus } from "../../../packages/hub/src/bus.ts";
 import type {
+  ExternalBrainFrame,
+  ExternalBrainModel,
+  ExternalBrainModelCatalog,
+  ExternalBrainModelPreference,
   ExternalBrainPort,
+  ExternalBrainResult,
   ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
+import {
+  acknowledgeForemanAlarm,
+  ensureForemanAlarmSchema,
+  listForemanAlarms,
+  recordForemanAlarm,
+  type ForemanAlarm,
+} from "../../../packages/hub/src/foreman-alarms.ts";
+import { projectConversation, type ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import {
   createForemanEpisodeService,
   type ForemanEpisodeEvent,
   type ForemanEpisodeService,
 } from "../../../packages/hub/src/foreman-episode.ts";
 import { redact } from "../../../packages/hub/src/foreman-redact.ts";
+import type { TurnAdmission } from "../../../packages/hub/src/foreman-resident.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort } from "./agents-hub-brain";
+import { factoryPaths, type FactoryPaths } from "./app-data";
+import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
 import { openHubStore } from "./store-nsh";
 
 interface MindcoreReasoningRequest {
@@ -35,13 +54,19 @@ export interface MindcoreReasoner {
   reason(request: MindcoreReasoningRequest): Promise<MindcoreReasoningResult>;
 }
 
-interface SingleProcessHubOptions {
+export interface SingleProcessHubOptions {
   readonly openDb?: () => Promise<LeaseDb | null>;
   readonly brain?: ExternalBrainPort | null;
   readonly closeBrain?: () => Promise<void>;
-  readonly target?: ExternalBrainTarget;
+  readonly target: ExternalBrainTarget;
   readonly reasoner?: MindcoreReasoner | null;
   readonly now?: () => number;
+  readonly sessionRequest?: (factoryId: FactoryId) => {
+    readonly cwd?: string;
+    readonly model?: ExternalBrainModelPreference;
+  };
+  readonly pathsFor?: (factoryId: FactoryId) => FactoryPaths | null;
+  readonly mkdir?: (path: string, options: { readonly recursive: boolean }) => Promise<void>;
 }
 
 export interface SingleProcessHub {
@@ -50,26 +75,49 @@ export interface SingleProcessHub {
   readonly episodes: ForemanEpisodeService | null;
   readonly reasoner: MindcoreReasoner | null;
   activeWork(): number;
+  /** Resolves when the mount attempt settles, whether it succeeded or failed. */
+  whenReady(): Promise<void>;
+  /** True while any factory's resident has a human turn in flight. */
+  turnActive(): boolean;
   drain(): Promise<void>;
   resume(): Promise<void>;
   dispose(): Promise<void>;
+  listFactories(): Factory[];
+  createFactory(name: string): Promise<Factory | null>;
+  prepareFactory(factoryId: FactoryId): Promise<void>;
+  readConversation(factoryId: FactoryId): Promise<ConversationSnapshot | null>;
+  sendMessage(factoryId: FactoryId, text: string): Promise<TurnAdmission>;
+  cancelTurn(factoryId: FactoryId): Promise<void>;
+  listAlarms(): readonly ForemanAlarm[];
+  acknowledgeAlarm(alarmId: string): boolean;
+  listModels(): Promise<ExternalBrainResult<ExternalBrainModelCatalog>>;
+  advertisedModels(factoryId: FactoryId): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
+  currentModel(factoryId: FactoryId): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
 }
-
-const DEFAULT_TARGET: ExternalBrainTarget = { id: "agents-hub", executable: "agents-hub" };
 
 interface BuiltHub {
   readonly hub: SingleProcessHub;
   readonly ready: Promise<void>;
 }
 
-/** The process-wide runtime a mount holds for the updater's active-work gate. */
-let heldRuntime: SingleProcessHub | null = null;
+/** Every live mount holds itself here for the updater's active-work gate and the console lookup. */
+const heldRuntime = new Set<SingleProcessHub>();
 
-function build(options: SingleProcessHubOptions): BuiltHub {
+/** Module-local suffix so two messages sent in the same millisecond get distinct turn ids. */
+let turnCounter = 0;
+
+function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
+  const target = options.target;
+  if (target === undefined) throw new Error("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
   const openDb = options.openDb ?? openHubStore;
   const now = options.now ?? Date.now;
   const reasoner = options.reasoner ?? null;
-  const target = options.target ?? DEFAULT_TARGET;
+  const pathsFor = options.pathsFor ?? ((factoryId: FactoryId) => factoryPaths(process.dataDir, factoryId));
+  const makeDir =
+    options.mkdir ??
+    (async (path: string, mkdirOptions: { readonly recursive: boolean }): Promise<void> => {
+      await mkdir(path, mkdirOptions);
+    });
   const bus = createBus();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
@@ -93,10 +141,43 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     }
   };
 
-  // shortcut: escalateToHuman needs a factory notepad owner (sync fs), which this host has no
-  // boundary for; alarms stay on the redacted console until a pure-domain notepad owner exists.
-  const onAlarm = (reason: string): void => {
-    console.error(redact(`hub: foreman alarm: ${reason}`));
+  const onAlarm = (reason: string, factoryId?: FactoryId): void => {
+    const handle = db;
+    if (handle !== null) {
+      try {
+        const alarm = recordForemanAlarm(handle, {
+          factoryId: factoryId ?? null,
+          reason: redact(reason),
+          now: now(),
+        });
+        bus.emit({ type: "foreman.alarm", alarm });
+      } catch (cause) {
+        report("foreman alarm record failed", cause);
+      }
+    }
+    report("foreman alarm", reason);
+  };
+
+  const episodeService = (handle: LeaseDb, brainPort: ExternalBrainPort): ForemanEpisodeService =>
+    createForemanEpisodeService({
+      db: handle,
+      port: brainPort,
+      target,
+      now,
+      emit,
+      onAlarm,
+      onFrame: (event) => bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame }),
+      onTurnSettled: (event) =>
+        bus.emit({ type: "foreman.turn", factoryId: event.factoryId, status: event.status }),
+      ...(options.sessionRequest === undefined ? {} : { sessionRequest: options.sessionRequest }),
+    });
+
+  const prepareFactory = async (factoryId: FactoryId): Promise<void> => {
+    const paths = pathsFor(factoryId);
+    if (paths === null) return;
+    await makeDir(paths.root, { recursive: true });
+    await makeDir(paths.workspace, { recursive: true });
+    await makeDir(paths.mind, { recursive: true });
   };
 
   const stopEpisodes = async (): Promise<void> => {
@@ -116,7 +197,7 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     try {
       opened = await openDb();
     } catch (cause) {
-      console.error("SINGLE_PROCESS_HUB_OPEN_FAILED: the Hub store could not be opened", cause);
+      report("SINGLE_PROCESS_HUB_OPEN_FAILED: the Hub store could not be opened", cause);
       return;
     }
     if (opened === null) return;
@@ -135,7 +216,7 @@ function build(options: SingleProcessHubOptions): BuiltHub {
         brainPort = createAgentsHubBrainPort(native);
         closer = () => native.close();
       } catch (cause) {
-        console.error("SINGLE_PROCESS_HUB_BRAIN_FAILED: the brain could not be opened", cause);
+        report("SINGLE_PROCESS_HUB_BRAIN_FAILED: the brain could not be opened", cause);
         opened.close();
         return;
       }
@@ -155,17 +236,11 @@ function build(options: SingleProcessHubOptions): BuiltHub {
       db = opened;
       port = brainPort;
       store = createStore(opened);
+      ensureForemanAlarmSchema(opened);
       closeBrain = closer;
-      episodes = createForemanEpisodeService({
-        db: opened,
-        port: brainPort,
-        target,
-        now,
-        emit,
-        onAlarm,
-      });
+      episodes = episodeService(opened, brainPort);
     } catch (cause) {
-      console.error("SINGLE_PROCESS_HUB_MOUNT_FAILED: the Hub runtime could not be mounted", cause);
+      report("SINGLE_PROCESS_HUB_MOUNT_FAILED: the Hub runtime could not be mounted", cause);
       db = null;
       port = null;
       store = createStore();
@@ -193,14 +268,7 @@ function build(options: SingleProcessHubOptions): BuiltHub {
     const brainPort = port;
     if (episodes === null || handle === null || brainPort === null) return;
     try {
-      episodes = createForemanEpisodeService({
-        db: handle,
-        port: brainPort,
-        target,
-        now,
-        emit,
-        onAlarm,
-      });
+      episodes = episodeService(handle, brainPort);
       drained = false;
     } catch (cause) {
       report("episode resume failed", cause);
@@ -250,19 +318,93 @@ function build(options: SingleProcessHubOptions): BuiltHub {
       return reasoner;
     },
     activeWork: () => episodes?.inFlight() ?? 0,
+    whenReady: () => ready,
+    turnActive: () => episodes?.turnActive() ?? false,
     drain,
     resume,
     dispose,
+    listFactories: () => store.listFactories(),
+    createFactory: async (name) => {
+      await ready;
+      if (db === null) return null;
+      const trimmed = name.trim();
+      if (trimmed.length === 0 || trimmed.length > 80) return null;
+      const created = createFactoryDomain({ name: trimmed });
+      if (!created.ok) return null;
+      try {
+        await prepareFactory(created.value.id);
+        store.putFactory(created.value);
+        return created.value;
+      } catch (cause) {
+        report("factory creation failed", cause);
+        return null;
+      }
+    },
+    prepareFactory,
+    readConversation: async (factoryId) => {
+      const handle = db;
+      if (handle === null) return null;
+      const factory = store.getFactory(factoryId);
+      if (factory === undefined) return null;
+      const turn = (await episodes?.conversationState?.(factoryId)) ?? { inFlight: false, humanSequence: null };
+      const projection = projectConversation(listArchiveEntries(handle, factoryId));
+      if (!projection.ok) return null;
+      return { factoryName: redact(factory.name), entries: projection.entries, turn };
+    },
+    sendMessage: async (factoryId, text) => {
+      const trimmed = text.trim();
+      if (trimmed.length === 0) return { status: "refused", reason: "unmeasurable" };
+      const turn = episodes?.turn;
+      if (turn === undefined) return { status: "refused", reason: "unavailable" };
+      turnCounter += 1;
+      const turnId = `${factoryId}:${Date.now()}:${turnCounter}`;
+      return turn({ factoryId, turnId, text: trimmed });
+    },
+    cancelTurn: async (factoryId) => {
+      await episodes?.cancelTurn?.(factoryId);
+    },
+    listAlarms: () => {
+      const handle = db;
+      return handle === null ? [] : listForemanAlarms(handle);
+    },
+    acknowledgeAlarm: (alarmId) => {
+      const handle = db;
+      return handle === null ? false : acknowledgeForemanAlarm(handle, alarmId, now());
+    },
+    listModels: async () => {
+      await ready;
+      const brainPort = port;
+      if (brainPort?.listModels === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "the brain port does not list models" };
+      }
+      return brainPort.listModels(target);
+    },
+    advertisedModels: async (factoryId) => {
+      await ready;
+      const advertise = episodes?.advertisedModels;
+      if (advertise === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "no episode service advertises models" };
+      }
+      return advertise.call(episodes, factoryId);
+    },
+    currentModel: async (factoryId) => {
+      await ready;
+      const current = episodes?.currentModel;
+      if (current === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "no episode service reports a current model" };
+      }
+      return current.call(episodes, factoryId);
+    },
   };
 
   return { hub, ready };
 }
 
-export function createSingleProcessHub(options: SingleProcessHubOptions = {}): SingleProcessHub {
+export function createSingleProcessHub(options: Partial<SingleProcessHubOptions> = {}): SingleProcessHub {
   return build(options).hub;
 }
 
-export function holdSingleProcessHub(options: SingleProcessHubOptions = {}): () => void {
+export function holdSingleProcessHub(options: Partial<SingleProcessHubOptions> = {}): () => void {
   const { hub, ready } = build(options);
   let released = false;
   void ready.then(() => {
@@ -270,31 +412,35 @@ export function holdSingleProcessHub(options: SingleProcessHubOptions = {}): () 
       void hub.dispose();
       return;
     }
-    heldRuntime = hub;
+    heldRuntime.add(hub);
   });
   return () => {
     if (released) return;
     released = true;
-    if (heldRuntime === hub) heldRuntime = null;
+    heldRuntime.delete(hub);
     void hub.dispose();
   };
 }
 
-/** The runtime a mount currently holds, or null when none is mounted. */
+/** The most recently held live runtime, or null when none is mounted. */
 export function currentSingleProcessHub(): SingleProcessHub | null {
-  return heldRuntime;
+  let current: SingleProcessHub | null = null;
+  for (const hub of heldRuntime) current = hub;
+  return current;
 }
 
 export function hubActivity(): { activeWork(): number; drain(): Promise<void>; resume(): Promise<void> } {
   return {
-    activeWork: () => heldRuntime?.activeWork() ?? 0,
+    activeWork: () => {
+      let total = 0;
+      for (const hub of heldRuntime) total += hub.activeWork();
+      return total;
+    },
     drain: async () => {
-      const runtime = heldRuntime;
-      if (runtime !== null) await runtime.drain();
+      for (const hub of [...heldRuntime]) await hub.drain();
     },
     resume: async () => {
-      const runtime = heldRuntime;
-      if (runtime !== null) await runtime.resume();
+      for (const hub of [...heldRuntime]) await hub.resume();
     },
   };
 }

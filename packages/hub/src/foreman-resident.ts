@@ -20,6 +20,9 @@ import {
   type LeaseDb,
 } from "@mstar-factory/node";
 import type {
+  ExternalBrainFrame,
+  ExternalBrainModel,
+  ExternalBrainModelPreference,
   ExternalBrainPort,
   ExternalBrainReclaimProof,
   ExternalBrainResult,
@@ -97,8 +100,14 @@ interface ResidentDeps {
   readonly assert?: () => boolean;
   /** Timestamp seam; production is `Date.now`. */
   readonly now?: () => number;
-  /** Receives each alarm reason once. */
-  readonly onAlarm?: (reason: string) => void;
+  /** Receives each alarm reason once, with the factory it belongs to. */
+  readonly onAlarm?: (reason: string, factoryId?: FactoryId) => void;
+  /** Receives every streamed frame of every turn; an observer failure never changes the outcome. */
+  readonly onFrame?: (frame: ExternalBrainFrame) => void;
+  /** Receives the settled status of each human turn exactly once, after the turn ends. */
+  readonly onTurnSettled?: (status: "completed" | "failed" | "cancelled") => void;
+  /** The cwd and model each new session opens with; nothing is fabricated when absent. */
+  readonly sessionRequest?: () => { readonly cwd?: string; readonly model?: ExternalBrainModelPreference };
 }
 
 export interface ResidentEpisode {
@@ -112,6 +121,12 @@ export interface ResidentEpisode {
   seal(reason: SealReason): Promise<void>;
   /** Aborts a turn in flight and seals with `drain`; resolves like `seal`. */
   drain(): Promise<void>;
+  /** Cancels the turn in flight and waits for its aborted outcome; a no-op when no turn is in flight. */
+  cancelTurn(): Promise<void>;
+  /** Models advertised by the open session, for session-scoped catalogs. */
+  advertisedModels?(): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
+  /** The model the open session currently uses, when the runtime reports one. */
+  currentModel?(): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
   /** Registers the observer the service runs after every reclaim completes; the last registration wins. */
   onReclaimed(handler: (gone: boolean) => void): void;
 }
@@ -155,10 +170,13 @@ function unrefTimer(timer: unknown): void {
 }
 
 /** Runs an observer without letting it change the episode's outcome. */
-function safeAlarm(onAlarm?: (reason: string) => void): (reason: string) => void {
+function safeAlarm(
+  onAlarm?: (reason: string, factoryId?: FactoryId) => void,
+  factoryId?: FactoryId,
+): (reason: string) => void {
   return (reason) => {
     try {
-      onAlarm?.(reason);
+      onAlarm?.(reason, factoryId);
     } catch {
       // An observer never changes the episode's outcome.
     }
@@ -196,10 +214,10 @@ export async function settleOrphanedEpisodes(
   factoryId: FactoryId,
   port: ExternalBrainPort,
   now: () => number = Date.now,
-  onAlarm?: (reason: string) => void,
+  onAlarm?: (reason: string, factoryId?: FactoryId) => void,
 ): Promise<boolean> {
   const at = new Date(now()).toISOString();
-  const alarm = safeAlarm(onAlarm);
+  const alarm = safeAlarm(onAlarm, factoryId);
   let unproven = false;
   for (const orphan of listOpenEpisodes(db, factoryId)) {
     const entries = listEpisodeEntries(db, factoryId, orphan.episodeId);
@@ -286,7 +304,7 @@ export function createRestartRecovery(
   db: LeaseDb,
   port: ExternalBrainPort,
   now: () => number = Date.now,
-  onAlarm?: (reason: string) => void,
+  onAlarm?: (reason: string, factoryId?: FactoryId) => void,
 ): () => Promise<boolean> {
   const alarm = safeAlarm(onAlarm);
   let recovered: Promise<boolean> | null = null;
@@ -312,7 +330,18 @@ export function createRestartRecovery(
 
 /** Builds the holder and settles restart accounting once, before the first `submit`. */
 export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
-  const { db, factoryId, port, target, assert = () => true, now = Date.now, onAlarm } = deps;
+  const {
+    db,
+    factoryId,
+    port,
+    target,
+    assert = () => true,
+    now = Date.now,
+    onAlarm,
+    onFrame,
+    onTurnSettled,
+    sessionRequest,
+  } = deps;
 
   let episode: ResidentState | null = null;
   let latched = false;
@@ -334,7 +363,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
   const timestamp = (): string => new Date(now()).toISOString();
 
-  const alarm = safeAlarm(onAlarm);
+  const alarm = safeAlarm(onAlarm, factoryId);
 
   /** A caught failure's message crosses the redaction boundary before it reaches the alarm. */
   const alarmFailure = (label: string, cause: unknown): void => {
@@ -345,7 +374,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   // Once a reclaim is unproven no later turn opens a second session behind it.
   const recovery = (async () => {
     try {
-      if (await settleOrphanedEpisodes(db, factoryId, port, now, safeAlarm(onAlarm))) latched = true;
+      if (await settleOrphanedEpisodes(db, factoryId, port, now, onAlarm)) latched = true;
     } catch (cause) {
       alarmFailure("resident restart recovery failed", cause);
       latched = true;
@@ -464,11 +493,16 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     idleTimer = timer;
   };
 
-  const endTurn = (settle: TurnHandle): void => {
+  const endTurn = (settle: TurnHandle, status: "completed" | "failed" | "cancelled"): void => {
     inFlight = false;
     turnAbort = null;
     if (turn === settle) turn = null;
     settle.settle();
+    try {
+      onTurnSettled?.(status);
+    } catch {
+      // An observer never changes the episode's outcome.
+    }
   };
 
   const recordUsage = (turnId: string, episodeId: string, usages: readonly ExternalBrainUsage[]): void => {
@@ -494,6 +528,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     at: string,
     partialText: string,
     outcomeText: string = OUTCOME_TURN_ABORTED,
+    status: "failed" | "cancelled" = "failed",
   ): Promise<void> => {
     // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
     // outcome are written in one transaction, so recovery can never see an orphan reply row and
@@ -512,7 +547,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       // A close that threw proved nothing; the reclaim ladder still reports it.
       proof = "unverified";
     }
-    endTurn(handle);
+    endTurn(handle, status);
     await ensureReclaim(reason, proof);
   };
 
@@ -536,7 +571,12 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       outcome = await session.turn(
         first ? composeFirstInput({ baseline: state.baseline, turn: text }) : text,
         (frame) => {
-          // All five frame kinds are observed; only assistant text becomes the stored reply.
+          try {
+            onFrame?.(frame);
+          } catch {
+            // An observer never changes the episode's outcome.
+          }
+          // All five frame kinds are forwarded; only assistant text becomes the stored reply.
           if (frame.kind === "text") texts.push(frame.text);
           if (frame.usage !== undefined) usages.push(frame.usage);
         },
@@ -563,7 +603,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       state.lastAdmittedAt = now();
       const after = measure(state.tail, state.admitted, "");
       if (after.ok) state.projectedBytes = after.bytes;
-      endTurn(handle);
+      endTurn(handle, "completed");
       armIdle();
       return;
     }
@@ -582,6 +622,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       timestamp(),
       texts.join(""),
       hostAuth ? OUTCOME_UNSUCCESSFUL : OUTCOME_TURN_ABORTED,
+      outcome.code === "CANCELLED" ? "cancelled" : "failed",
     );
   };
 
@@ -703,7 +744,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         if (live === null) {
           let opened: ExternalBrainResult<ExternalBrainSession>;
           try {
-            opened = await port.openSession({ target });
+            opened = await port.openSession({ target, ...(sessionRequest?.() ?? {}) });
           } catch (cause) {
             opened = {
               ok: false,
@@ -737,7 +778,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
                 text: OUTCOME_TURN_ABORTED,
               });
             }
-            endTurn(turnHandle);
+            endTurn(turnHandle, "failed");
             // No process started: the reclaim proof is the absent tree itself.
             await ensureReclaim(pendingSeal ?? "turn-failed", null);
             return;
@@ -761,7 +802,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
             occurredAt: timestamp(),
             text: OUTCOME_TURN_ABORTED,
           });
-          endTurn(turnHandle);
+          endTurn(turnHandle, "failed");
         }
         alarmFailure("resident turn failed", cause);
         void ensureReclaim(pendingSeal ?? "turn-failed").catch((settlement) =>
@@ -808,6 +849,27 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     seal,
     onReclaimed(handler: (gone: boolean) => void): void {
       reclaimed = handler;
+    },
+    async cancelTurn(): Promise<void> {
+      const active = turn;
+      if (!inFlight || active === null) return;
+      turnAbort?.abort();
+      episode?.session?.cancel();
+      await active.done;
+    },
+    async advertisedModels(): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>> {
+      const session = episode?.session ?? null;
+      if (session?.advertisedModels === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "the open session does not advertise models" };
+      }
+      return session.advertisedModels();
+    },
+    async currentModel(): Promise<ExternalBrainResult<ExternalBrainModel | null>> {
+      const session = episode?.session ?? null;
+      if (session?.currentModel === undefined) {
+        return { ok: false, code: "UNSUPPORTED", message: "the open session does not report its current model" };
+      }
+      return session.currentModel();
     },
     async drain(): Promise<void> {
       stopping = true;

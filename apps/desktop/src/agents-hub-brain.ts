@@ -3,11 +3,15 @@
  * Host commands, paths, PIDs and credentials stay inside the module; this file
  * only translates opaque views into the `ExternalBrainPort` contract.
  */
+import { mkdir } from "fs/promises";
 import { AgentsHub } from "agents-hub";
 import type {
   ContractView,
   DiscoveryView,
   FrameView,
+  ModelCatalogView,
+  ModelView,
+  ProviderView,
   ReclaimProofView,
   RefusalCode,
   RuntimeView,
@@ -15,8 +19,11 @@ import type {
 } from "agents-hub";
 import type {
   ExternalBrainFrame,
+  ExternalBrainModel,
+  ExternalBrainModelCatalog,
   ExternalBrainOpenRequest,
   ExternalBrainPort,
+  ExternalBrainProvider,
   ExternalBrainReclaimProof,
   ExternalBrainRefusalCode,
   ExternalBrainResult,
@@ -26,11 +33,23 @@ import type {
 } from "../../../packages/hub/src/external-brain-port.ts";
 
 /** The session surface this adapter needs from an `agents-hub` session. */
-export type AgentsHubBrainSession = Pick<Session, "turn" | "cancel" | "close">;
+export type AgentsHubBrainSession = Pick<
+  Session,
+  "turn" | "cancel" | "close" | "advertisedModels" | "currentModel"
+>;
 
 /** The hub surface this adapter needs from an `agents-hub` boundary. */
-export type AgentsHubBrainHub = Pick<AgentsHub, "discover" | "probeFor"> & {
+export type AgentsHubBrainHub = Pick<AgentsHub, "discover" | "probeFor" | "listModels"> & {
   openSession(runtime: RuntimeView, contract: ContractView): Promise<AgentsHubBrainSession>;
+};
+
+/** The filesystem call a session open needs to prepare its working directory. */
+export interface AgentsHubBrainIo {
+  mkdir(path: string, options: { readonly recursive: boolean }): Promise<void>;
+}
+
+const NSH_IO: AgentsHubBrainIo = {
+  mkdir: (path, options) => mkdir(path, options),
 };
 
 type RefusalMode = "probe" | "turn";
@@ -86,6 +105,37 @@ function mapFrame(frame: FrameView): ExternalBrainFrame {
     case "status":
       return { kind: "status", status: frame.message };
   }
+}
+
+function mapModel(model: ModelView): ExternalBrainModel {
+  return {
+    modelId: model.modelId,
+    ...(model.displayName != null ? { displayName: model.displayName } : {}),
+    isDefault: model.isDefault,
+    ...(model.contextWindow != null ? { contextWindow: model.contextWindow } : {}),
+    capabilities: [...model.capabilities],
+    reasoningEfforts: [...model.reasoningEfforts],
+  };
+}
+
+function mapProvider(provider: ProviderView): ExternalBrainProvider {
+  return {
+    id: provider.id,
+    kind: provider.kind,
+    ...(provider.displayName != null ? { displayName: provider.displayName } : {}),
+    isDefault: provider.isDefault,
+    models: provider.models.map(mapModel),
+  };
+}
+
+function mapCatalog(catalog: ModelCatalogView): ExternalBrainModelCatalog {
+  return {
+    providers: catalog.providers.map(mapProvider),
+    ...(catalog.defaultProvider != null ? { defaultProvider: catalog.defaultProvider } : {}),
+    ...(catalog.defaultModel != null ? { defaultModel: catalog.defaultModel } : {}),
+    customizable: catalog.customizable,
+    source: catalog.source,
+  };
 }
 
 function mapUsage(inputTokens: number, outputTokens: number): ExternalBrainUsage {
@@ -172,12 +222,29 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
         return { pgid: null, treeState: "unverified" };
       }
     },
+    async advertisedModels() {
+      try {
+        return { ok: true, value: (await session.advertisedModels()).map(mapModel) };
+      } catch (error) {
+        return refusal(error, "probe");
+      }
+    },
+    async currentModel() {
+      try {
+        const model = await session.currentModel();
+        return { ok: true, value: model === null ? null : mapModel(model) };
+      } catch (error) {
+        return refusal(error, "probe");
+      }
+    },
   };
 }
 
 /** Builds the `ExternalBrainPort` adapter over an opened or injected `agents-hub` hub. */
-export function createAgentsHubBrainPort(hub: AgentsHubBrainHub): ExternalBrainPort {
+export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBrainIo = NSH_IO): ExternalBrainPort {
   const runtimes = new Map<string, RuntimeView>();
+  let targets: ExternalBrainTarget[] = [];
+  let refreshing: Promise<void> | null = null;
 
   const runtimeFor = (target: ExternalBrainTarget): RuntimeView | null =>
     runtimes.get(target.id) ?? null;
@@ -188,34 +255,72 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub): ExternalBrainP
     message: MESSAGES.UNSUPPORTED,
   });
 
+  const refreshRuntimes = async (): Promise<void> => {
+    if (refreshing) {
+      await refreshing;
+      return;
+    }
+    const run = (async () => {
+      const view: DiscoveryView = await hub.discover();
+      const catalogTiers = new Map<string, ExternalBrainTarget["catalogTier"]>();
+      for (const row of view.adaptations) {
+        if (row.supportedProfiles.includes("agentic") && !catalogTiers.has(row.entry)) {
+          catalogTiers.set(row.entry, row.catalogTier);
+        }
+      }
+      const nextTargets: ExternalBrainTarget[] = [];
+      const nextRuntimes = new Map<string, RuntimeView>();
+      const seen = new Set<string>();
+      for (const runtime of view.runtimes) {
+        if (!catalogTiers.has(runtime.entry) || seen.has(runtime.entry)) continue;
+        seen.add(runtime.entry);
+        nextRuntimes.set(runtime.entry, runtime);
+        nextTargets.push({
+          id: runtime.entry,
+          executable: runtime.entry,
+          catalogTier: catalogTiers.get(runtime.entry) ?? "unavailable",
+        });
+      }
+      runtimes.clear();
+      for (const [entry, runtime] of nextRuntimes) runtimes.set(entry, runtime);
+      targets = nextTargets;
+    })();
+    refreshing = run;
+    try {
+      await run;
+    } finally {
+      refreshing = null;
+    }
+  };
+
+  const runtimeOrRefresh = async (
+    target: ExternalBrainTarget,
+    mode: RefusalMode,
+  ): Promise<RuntimeView | ExternalBrainResult<never>> => {
+    let runtime = runtimeFor(target);
+    if (runtime) return runtime;
+    try {
+      await refreshRuntimes();
+    } catch (error) {
+      return refusal(error, mode);
+    }
+    runtime = runtimeFor(target);
+    return runtime ?? missing();
+  };
+
   return {
     async discover() {
-      let view: DiscoveryView;
       try {
-        view = await hub.discover();
+        await refreshRuntimes();
       } catch (error) {
         return refusal(error, "probe");
-      }
-      const agenticEntries = new Set(
-        view.adaptations
-          .filter((row) => row.supportedProfiles.includes("agentic"))
-          .map((row) => row.entry),
-      );
-      const targets: ExternalBrainTarget[] = [];
-      const seen = new Set<string>();
-      runtimes.clear();
-      for (const runtime of view.runtimes) {
-        if (!agenticEntries.has(runtime.entry) || seen.has(runtime.entry)) continue;
-        seen.add(runtime.entry);
-        runtimes.set(runtime.entry, runtime);
-        targets.push({ id: runtime.entry, executable: runtime.entry });
       }
       return { ok: true, value: targets };
     },
 
     async probe(target) {
-      const runtime = runtimeFor(target);
-      if (!runtime) return missing();
+      const runtime = await runtimeOrRefresh(target, "probe");
+      if ("ok" in runtime) return runtime;
       try {
         await hub.probeFor(runtime, "agentic");
         return { ok: true, value: undefined };
@@ -225,16 +330,35 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub): ExternalBrainP
     },
 
     async openSession(request: ExternalBrainOpenRequest) {
-      const runtime = runtimeFor(request.target);
-      if (!runtime) return missing();
+      const runtime = await runtimeOrRefresh(request.target, "turn");
+      if ("ok" in runtime) return runtime;
       const contract: ContractView = {
         profile: "agentic",
-        ...(request.model ? { model: { modelId: request.model } } : {}),
+        ...(request.cwd ? { cwd: request.cwd } : {}),
+        ...(request.model
+          ? {
+              model: {
+                modelId: request.model.modelId,
+                ...(request.model.provider ? { provider: request.model.provider } : {}),
+              },
+            }
+          : {}),
       };
       try {
+        if (request.cwd) await io.mkdir(request.cwd, { recursive: true });
         return { ok: true, value: adaptSession(await hub.openSession(runtime, contract)) };
       } catch (error) {
         return refusal(error, "turn");
+      }
+    },
+
+    async listModels(target) {
+      const runtime = await runtimeOrRefresh(target, "probe");
+      if ("ok" in runtime) return runtime;
+      try {
+        return { ok: true, value: mapCatalog(await hub.listModels(runtime)) };
+      } catch (error) {
+        return refusal(error, "probe");
       }
     },
   };

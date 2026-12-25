@@ -23,10 +23,48 @@ export type ExternalBrainResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly code: ExternalBrainRefusalCode; readonly message: string };
 
+/** How a runtime can list its models, as reported by the host adaptation. */
+export type ExternalBrainCatalogTier = "catalog" | "default_only" | "session_advertised" | "unavailable";
+
 /** One discovered external brain executable. */
 export interface ExternalBrainTarget {
   readonly id: string;
   readonly executable: string;
+  readonly catalogTier?: ExternalBrainCatalogTier;
+}
+
+/** The model a caller asks the host to select when a session opens. */
+export interface ExternalBrainModelPreference {
+  readonly provider?: string;
+  readonly modelId: string;
+}
+
+/** One model a runtime advertises, cataloged or session-scoped. */
+export interface ExternalBrainModel {
+  readonly modelId: string;
+  readonly displayName?: string;
+  readonly isDefault: boolean;
+  readonly contextWindow?: number;
+  readonly capabilities: readonly string[];
+  readonly reasoningEfforts: readonly string[];
+}
+
+/** One provider and its models in a runtime's model catalog. */
+export interface ExternalBrainProvider {
+  readonly id: string;
+  readonly kind: "real" | "host_managed";
+  readonly displayName?: string;
+  readonly isDefault: boolean;
+  readonly models: readonly ExternalBrainModel[];
+}
+
+/** The model catalog a runtime reports without sending a prompt. */
+export interface ExternalBrainModelCatalog {
+  readonly providers: readonly ExternalBrainProvider[];
+  readonly defaultProvider?: string;
+  readonly defaultModel?: string;
+  readonly customizable: boolean;
+  readonly source: string;
 }
 
 /** Token counts of one usage report; a count the wire did not carry stays `null`. */
@@ -70,7 +108,8 @@ export interface ExternalBrainReclaimProof {
 
 export interface ExternalBrainOpenRequest {
   readonly target: ExternalBrainTarget;
-  readonly model?: string;
+  readonly model?: ExternalBrainModelPreference;
+  readonly cwd?: string;
 }
 
 export interface ExternalBrainSession {
@@ -85,6 +124,10 @@ export interface ExternalBrainSession {
   cancel(): void;
   /** Closes the session and returns the process group's reclaim proof. */
   close(): Promise<ExternalBrainReclaimProof>;
+  /** Models advertised by an open session, for session-scoped catalogs. */
+  advertisedModels?(): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
+  /** The model an open session currently uses, when the runtime reports one. */
+  currentModel?(): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
 }
 
 export interface ExternalBrainPort {
@@ -93,4 +136,6 @@ export interface ExternalBrainPort {
   openSession(request: ExternalBrainOpenRequest): Promise<ExternalBrainResult<ExternalBrainSession>>;
   /** Reclaims a process group left behind by a previous Hub and proves its final state. */
   reclaim?(pgid: number): Promise<ExternalBrainResult<ExternalBrainReclaimProof>>;
+  /** Lists the models a runtime reports without sending a prompt. */
+  listModels?(target: ExternalBrainTarget): Promise<ExternalBrainResult<ExternalBrainModelCatalog>>;
 }

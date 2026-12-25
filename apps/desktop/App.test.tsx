@@ -1,4 +1,10 @@
 import { expect, open, test } from "nsh/test";
+import { engineAlertFor, startupView } from "./src/app-startup";
+import {
+  readPreferences,
+  writePreferences,
+  type PreferencesIo,
+} from "./src/preferences";
 
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
 // and on `nsh test App.test.tsx --target macos`. The stand-ins and steps that
@@ -28,6 +34,55 @@ function expectCleanCopy(texts: readonly string[]) {
 const started = (app: { texts(): string[] }) =>
   app.texts().some((text) => (SETUP_TITLES as readonly string[]).includes(text));
 
+test("changing the driving engine clears the stored model preference", async () => {
+  const root = "/Users/example/Library/Application Support/dev.42ch.mstar-factory";
+  const files = new Map<string, string>();
+  const io: PreferencesIo = {
+    async mkdir() {},
+    async readFile(path) {
+      const value = files.get(path);
+      if (value === undefined) throw new Error("ENOENT");
+      return value;
+    },
+    async writeFile(path, data) {
+      files.set(path, data);
+    },
+    async rename(from, to) {
+      const value = files.get(from);
+      if (value === undefined) throw new Error("ENOENT");
+      files.delete(from);
+      files.set(to, value);
+    },
+    async unlink(path) {
+      files.delete(path);
+    },
+  };
+  const stored = {
+    selectedEngineId: "claude",
+    model: { provider: "openai", modelId: "gpt-5.2" },
+  };
+  expect(await writePreferences(root, stored, io)).toBe(true);
+  expect(await readPreferences(root, io)).toEqual(stored);
+
+  expect(await writePreferences(root, { selectedEngineId: "codex" }, io)).toBe(true);
+  expect(await readPreferences(root, io)).toEqual({ selectedEngineId: "codex" });
+});
+
+test("r3 startup state machine only routes null preferences to onboarding and names unavailable engines", () => {
+  expect(startupView(undefined)).toBe("loading");
+  expect(startupView(null)).toBe("onboarding");
+  expect(startupView({ selectedEngineId: "claude" })).toBe("console");
+  const alert = engineAlertFor("claude", {
+    entry: "claude",
+    available: false,
+    catalogTier: "unavailable",
+    reason: "auth_unavailable",
+  });
+  expect(alert).toContain("Claude Code");
+  expect(alert).toContain("更换驱动引擎");
+  expectCleanCopy([alert ?? ""]);
+});
+
 test("the console opens on the guided setup and starts its own check", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => started(app), { timeout: 15000 });
@@ -49,6 +104,10 @@ test("the console opens on the guided setup and starts its own check", async () 
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:updates")).toBe(false);
   expect(app.shows("id:hub-settings")).toBe(false);
+  expect(app.shows("id:foreman-console")).toBe(false);
+  expect(app.shows("id:model-capsule")).toBe(false);
+  expect(app.shows("id:engine-switcher")).toBe(false);
+  expect(app.shows("id:engine-alert")).toBe(false);
 });
 
 test("Variant A probe shows curated six plus the 26 list, auto-probes the first engine, recovers inline and switches", async () => {
@@ -445,6 +504,7 @@ test("the Pet entry raises the console without opening settings", async () => {
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:hub-settings")).toBe(false);
+  expect(app.shows("id:foreman-console")).toBe(false);
   expect(app.window("pet").state()).toMatchObject({ focused: false });
 });
 

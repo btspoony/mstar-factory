@@ -99,6 +99,45 @@ describe("bus", () => {
     expect(seen).toEqual(["factory.created"]);
   });
 
+  it("delivers foreman frames and alarms to typed and any subscribers", () => {
+    const bus = createBus();
+    const frames: { readonly factoryId: string; readonly frame: unknown }[] = [];
+    const alarms: unknown[] = [];
+    const seen: string[] = [];
+    bus.on("foreman.frame", (event) => frames.push({ factoryId: event.factoryId, frame: event.frame }));
+    bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+    bus.onAny((event) => seen.push(event.type));
+
+    const frame = { kind: "status", status: "failed" } as const;
+    const alarm = {
+      alarmId: "alarm-1",
+      factoryId: "factory-1",
+      reason: "needs a human",
+      createdAt: "2026-12-06T00:00:00.000Z",
+      acknowledgedAt: null,
+    };
+    bus.emit({ type: "foreman.frame", factoryId: "factory-1", frame });
+    bus.emit({ type: "foreman.alarm", alarm });
+
+    expect(frames).toEqual([{ factoryId: "factory-1", frame }]);
+    expect(alarms).toEqual([alarm]);
+    expect(seen).toEqual(["foreman.frame", "foreman.alarm"]);
+  });
+
+  it("delivers foreman turn settlements to typed subscribers", () => {
+    const bus = createBus();
+    const turns: { readonly factoryId: string; readonly status: string }[] = [];
+    bus.on("foreman.turn", (event) => turns.push({ factoryId: event.factoryId, status: event.status }));
+
+    bus.emit({ type: "foreman.turn", factoryId: "factory-1", status: "completed" });
+    bus.emit({ type: "foreman.turn", factoryId: "factory-1", status: "cancelled" });
+
+    expect(turns).toEqual([
+      { factoryId: "factory-1", status: "completed" },
+      { factoryId: "factory-1", status: "cancelled" },
+    ]);
+  });
+
   it("keeps a queued event reachable after a subscriber throws", () => {
     const bus = createBus();
     const first = aFactory();
