@@ -537,6 +537,98 @@ test("openSession forwards cwd and provider/modelId and prepares the cwd before 
   expect(failed.calls.openSession).toHaveLength(0);
 });
 
+test("probe, openSession and listModels lazily discover agentic runtimes once", async () => {
+  const entry = "omp";
+  const handle = `rt_${"c".repeat(32)}`;
+  const created = fakeSession();
+  const fake = fakeHub({
+    discovery: async () =>
+      discovery({
+        runtimes: [{ handle, entry }],
+        adaptations: [adaptation(entry, ["agentic"], "catalog")],
+      }),
+    openSession: async () => created.session,
+  });
+  const port = createAgentsHubBrainPort(fake.hub, {
+    mkdir: async () => {},
+  });
+  const target = { id: entry, executable: entry };
+  expect(fake.calls.discover()).toBe(0);
+
+  expect(await port.probe(target)).toEqual({ ok: true, value: undefined });
+  expect(fake.calls.discover()).toBe(1);
+  expect(fake.calls.probeFor[0]?.runtime).toEqual({ handle, entry });
+  expect(fake.calls.probeFor[0]?.profile).toBe("agentic");
+
+  const cwd = "/data/factories/factory-1/workspace";
+  const opened = await port.openSession({
+    target,
+    cwd,
+    model: { provider: "anthropic", modelId: "claude-x" },
+  });
+  expect(opened.ok).toBe(true);
+  expect(fake.calls.discover()).toBe(1);
+  expect(fake.calls.openSession[0]?.runtime).toEqual({ handle, entry });
+  expect(fake.calls.openSession[0]?.contract).toEqual({
+    profile: "agentic",
+    cwd,
+    model: { modelId: "claude-x", provider: "anthropic" },
+  });
+
+  const models = await port.listModels!(target);
+  expect(models.ok).toBe(true);
+  expect(fake.calls.discover()).toBe(1);
+  expect(fake.calls.listModels[0]).toEqual({ handle, entry });
+});
+
+test("concurrent lazy lookups share a single discovery refresh", async () => {
+  const entry = "omp";
+  const handle = `rt_${"d".repeat(32)}`;
+  const fake = fakeHub({
+    discovery: async () =>
+      discovery({
+        runtimes: [{ handle, entry }],
+        adaptations: [adaptation(entry, ["agentic"])],
+      }),
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  const target = { id: entry, executable: entry };
+  const results = await Promise.all([
+    port.probe(target),
+    port.listModels!(target),
+    port.probe(target),
+  ]);
+  expect(results.every((result) => result.ok)).toBe(true);
+  expect(fake.calls.discover()).toBe(1);
+});
+
+test("lazy lookup returns UNSUPPORTED for an unknown target after refreshing", async () => {
+  const fake = fakeHub();
+  const port = createAgentsHubBrainPort(fake.hub);
+  expectRefusal(await port.probe({ id: "missing", executable: "missing" }), "UNSUPPORTED");
+  expect(fake.calls.discover()).toBe(1);
+  expectRefusal(await port.listModels!({ id: "missing", executable: "missing" }), "UNSUPPORTED");
+  expect(fake.calls.discover()).toBe(2);
+  expect(fake.calls.probeFor).toHaveLength(0);
+  expect(fake.calls.listModels).toHaveLength(0);
+});
+
+test("lazy discovery failures map to probe and turn refusals", async () => {
+  const leak = "/Users/example/.secret/harness pid 4242";
+  const target = { id: "omp", executable: "omp" };
+  const makePort = () =>
+    createAgentsHubBrainPort(
+      fakeHub({
+        discovery: async () => {
+          throw new Error(leak);
+        },
+      }).hub,
+    );
+  expectRefusal(await makePort().probe(target), "PROBE_FAILED");
+  expectRefusal(await makePort().listModels!(target), "PROBE_FAILED");
+  expectRefusal(await makePort().openSession({ target }), "PROVIDER_FAILED");
+});
+
 test("openSession maps every refusal code as a provider failure", async () => {
   let thrown: unknown;
   const fake = fakeHub({

@@ -243,6 +243,8 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
 /** Builds the `ExternalBrainPort` adapter over an opened or injected `agents-hub` hub. */
 export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBrainIo = NSH_IO): ExternalBrainPort {
   const runtimes = new Map<string, RuntimeView>();
+  let targets: ExternalBrainTarget[] = [];
+  let refreshing: Promise<void> | null = null;
 
   const runtimeFor = (target: ExternalBrainTarget): RuntimeView | null =>
     runtimes.get(target.id) ?? null;
@@ -253,39 +255,72 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
     message: MESSAGES.UNSUPPORTED,
   });
 
-  return {
-    async discover() {
-      let view: DiscoveryView;
-      try {
-        view = await hub.discover();
-      } catch (error) {
-        return refusal(error, "probe");
-      }
+  const refreshRuntimes = async (): Promise<void> => {
+    if (refreshing) {
+      await refreshing;
+      return;
+    }
+    const run = (async () => {
+      const view: DiscoveryView = await hub.discover();
       const catalogTiers = new Map<string, ExternalBrainTarget["catalogTier"]>();
       for (const row of view.adaptations) {
         if (row.supportedProfiles.includes("agentic") && !catalogTiers.has(row.entry)) {
           catalogTiers.set(row.entry, row.catalogTier);
         }
       }
-      const targets: ExternalBrainTarget[] = [];
+      const nextTargets: ExternalBrainTarget[] = [];
+      const nextRuntimes = new Map<string, RuntimeView>();
       const seen = new Set<string>();
-      runtimes.clear();
       for (const runtime of view.runtimes) {
         if (!catalogTiers.has(runtime.entry) || seen.has(runtime.entry)) continue;
         seen.add(runtime.entry);
-        runtimes.set(runtime.entry, runtime);
-        targets.push({
+        nextRuntimes.set(runtime.entry, runtime);
+        nextTargets.push({
           id: runtime.entry,
           executable: runtime.entry,
           catalogTier: catalogTiers.get(runtime.entry) ?? "unavailable",
         });
       }
+      runtimes.clear();
+      for (const [entry, runtime] of nextRuntimes) runtimes.set(entry, runtime);
+      targets = nextTargets;
+    })();
+    refreshing = run;
+    try {
+      await run;
+    } finally {
+      refreshing = null;
+    }
+  };
+
+  const runtimeOrRefresh = async (
+    target: ExternalBrainTarget,
+    mode: RefusalMode,
+  ): Promise<RuntimeView | ExternalBrainResult<never>> => {
+    let runtime = runtimeFor(target);
+    if (runtime) return runtime;
+    try {
+      await refreshRuntimes();
+    } catch (error) {
+      return refusal(error, mode);
+    }
+    runtime = runtimeFor(target);
+    return runtime ?? missing();
+  };
+
+  return {
+    async discover() {
+      try {
+        await refreshRuntimes();
+      } catch (error) {
+        return refusal(error, "probe");
+      }
       return { ok: true, value: targets };
     },
 
     async probe(target) {
-      const runtime = runtimeFor(target);
-      if (!runtime) return missing();
+      const runtime = await runtimeOrRefresh(target, "probe");
+      if ("ok" in runtime) return runtime;
       try {
         await hub.probeFor(runtime, "agentic");
         return { ok: true, value: undefined };
@@ -295,8 +330,8 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
     },
 
     async openSession(request: ExternalBrainOpenRequest) {
-      const runtime = runtimeFor(request.target);
-      if (!runtime) return missing();
+      const runtime = await runtimeOrRefresh(request.target, "turn");
+      if ("ok" in runtime) return runtime;
       const contract: ContractView = {
         profile: "agentic",
         ...(request.cwd ? { cwd: request.cwd } : {}),
@@ -318,8 +353,8 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
     },
 
     async listModels(target) {
-      const runtime = runtimeFor(target);
-      if (!runtime) return missing();
+      const runtime = await runtimeOrRefresh(target, "probe");
+      if ("ok" in runtime) return runtime;
       try {
         return { ok: true, value: mapCatalog(await hub.listModels(runtime)) };
       } catch (error) {
