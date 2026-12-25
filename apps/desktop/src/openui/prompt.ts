@@ -5,9 +5,9 @@
 
 export const OPENUI_THINKING_BASELINE = "low" as const;
 
-export type OpenUIThinkingLevel = "off" | "low" | "medium" | "high";
+type OpenUIThinkingLevel = "off" | "low" | "medium" | "high";
 
-export interface ResolvedOpenUIThinking {
+interface ResolvedOpenUIThinking {
   readonly level: "off" | "low";
   readonly clamped: boolean;
   readonly warning?: string;
@@ -123,7 +123,7 @@ Only these 12 components exist (positional args match order):
 - NEVER invent completion percentages, ETAs, or cost estimates; cite Live-Ref queryRef for factual runtime state.
 - NEVER use legacy hub brand names, raw CLI takeover flags, or internal slash command prefixes.`;
 
-export interface OpenUISmokeScenario {
+interface OpenUISmokeScenario {
   readonly id: "S1" | "S2" | "S3" | "S4" | "S5" | "S6";
   readonly title: string;
   readonly prompt: string;
