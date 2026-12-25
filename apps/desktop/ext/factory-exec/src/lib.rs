@@ -483,12 +483,12 @@ pub(crate) fn stat_identity(path: &Path) -> Option<Identity> {
     #[cfg(not(target_os = "macos"))]
     {
         use std::os::unix::fs::MetadataExt;
+        // Linux has no birth time here, and ctime changes whenever worktree contents change,
+        // so (dev, ino) alone is the stable directory identity.
         Some(Identity {
             dev: metadata.dev(),
             ino: metadata.ino(),
-            birthtime_ms: (metadata.ctime() as u64)
-                .saturating_mul(1000)
-                .saturating_add((metadata.ctime_nsec() as u64) / 1_000_000),
+            birthtime_ms: 0,
         })
     }
 }

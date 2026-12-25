@@ -975,6 +975,11 @@ fn create_after_remove_reattaches_existing_branch() {
     let branch_head = git_ok_text(&["rev-parse", "HEAD"], &anchor)
         .trim()
         .to_string();
+    assert_eq!(
+        stat_identity(&anchor).unwrap().to_json(),
+        identity,
+        "worktree identity must survive content changes"
+    );
 
     let removed = value_of(worktree::remove(
         &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
