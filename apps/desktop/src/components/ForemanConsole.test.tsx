@@ -207,6 +207,90 @@ test("createFactory returning null surfaces factory-error copy instead of failin
   expect(app.count("id:factory-row-factory-1")).toBe(0);
 });
 
+test("confirming an alarm clears stale composer refusal and accepts a follow-up send", async () => {
+  const app = await ready();
+  await createFactoryViaUi(app, "告警解锁工厂");
+
+  await app.paste("id:composer-input", { text: "请处理这条告警" });
+  await app.press("id:composer-send");
+  await app.waitUntil(
+    () =>
+      app.shows("id:decision-prompt") &&
+      app.shows("id:composer-refusal") &&
+      app.layout("id:decision-option-acknowledge")?.clipped === false,
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).toContain("发送被拒绝:");
+  expect(app.texts().join("\n")).toContain("会话已锁定，请先处理告警");
+
+  await app.press("id:decision-option-acknowledge");
+  await app.waitUntil(() => app.enabled("id:decision-confirm"), { timeout: 10000 });
+  await app.press("id:decision-confirm");
+  await app.waitUntil(
+    () => app.count("id:decision-prompt") === 0 && !app.shows("id:composer-refusal"),
+    { timeout: 10000 },
+  );
+  expect(app.enabled("id:composer-input")).toBe(true);
+
+  await app.clear("id:composer-input");
+  await app.paste("id:composer-input", { text: "请自然完成后续回复" });
+  await app.press("id:composer-send");
+  await app.waitUntil(() => app.texts().includes("已整理完成，可以继续留言。"), { timeout: 10000 });
+  expect(app.shows("id:composer-refusal")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
+test("engine alert opens settings and settings-change-engine opens the in-settings switcher; back preserves engine", async () => {
+  const app = await ready();
+  expect(app.shows("id:engine-alert")).toBe(true);
+  expect(app.texts()).toContain(
+    "已保存的驱动引擎「Claude Code」当前不可用，请在设置中更换驱动引擎或重新登录。",
+  );
+  expectCleanCopy(app.texts());
+
+  await app.press("id:engine-alert-settings");
+  await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 10000 });
+  expect(app.shows("id:settings-view")).toBe(true);
+
+  await app.press("id:settings-change-engine");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-dsh"), { timeout: 10000 });
+  expect(app.shows("id:engine-switcher")).toBe(true);
+  expect(app.shows("id:onboarding")).toBe(false);
+  expectCleanCopy(app.texts());
+
+  await app.press("id:engine-switcher-back");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  expect(app.shows("id:settings-view")).toBe(true);
+  expect(app.shows("id:onboarding")).toBe(false);
+  expect(app.layout("id:settings-engine-name") !== null).toBe(true);
+  expect(app.texts()).toContain("Claude Code");
+  expectCleanCopy(app.texts());
+});
+
+test("in-settings switcher applies a ready engine through onApplyEngine and stays in settings", async () => {
+  const app = await ready();
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 10000 });
+  await app.press("id:settings-change-engine");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-dsh"), { timeout: 10000 });
+
+  await app.press("id:engine-switcher-row-dsh");
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪" &&
+      app.enabled("id:engine-switcher-apply"),
+    { timeout: 10000 },
+  );
+  await app.press("id:engine-switcher-apply");
+  await app.waitUntil(
+    () => !app.shows("id:engine-switcher") && app.shows("id:settings-view"),
+    { timeout: 10000 },
+  );
+  expect(app.texts()).toContain("DeepSeek Harness · 默认模型");
+  expect(app.shows("id:onboarding")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
 test("a global alarm with no factory renders a row and its confirm button clears it", async () => {
   const app = await ready();
   await createFactoryViaUi(app, "全局告警工厂");

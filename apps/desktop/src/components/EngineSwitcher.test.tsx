@@ -1,0 +1,107 @@
+import { expect, open, test } from "nsh/test";
+
+const ENTRY = "./EngineSwitcher.test-entry.tsx";
+const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
+const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
+
+function expectCleanCopy(texts: readonly string[]) {
+  const joined = texts.join("\n");
+  for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+}
+
+function stateText(texts: readonly string[]): string {
+  return texts.find((text) => text.startsWith("applied:")) ?? "";
+}
+
+async function ready() {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 15000 });
+  return app;
+}
+
+test("scan lists agentic runtimes with official names and status copy, excluding non-agentic entries", async () => {
+  const app = await ready();
+  expect(app.shows("id:engine-switcher")).toBe(true);
+  expect(app.shows("id:engine-switcher-row-claude")).toBe(true);
+  expect(app.shows("id:engine-switcher-row-codex")).toBe(true);
+  expect(app.shows("id:engine-switcher-row-dsh")).toBe(true);
+  expect(app.shows("id:engine-switcher-row-gemini")).toBe(false);
+  expect(app.shows("id:engine-switcher-row-kimi")).toBe(true);
+  expect(app.accessibility("id:engine-switcher-row-kimi")?.label).toBe("Kimi Code：未通过信任");
+  await app.waitUntil(
+    () => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪",
+    { timeout: 10000 },
+  );
+  expect(app.texts()).toContain("‹ 返回");
+  expectCleanCopy(app.texts());
+});
+
+test("selecting probes, apply enables only when ready and calls onApply", async () => {
+  const app = await ready();
+  await app.press("id:engine-switcher-row-codex");
+  await app.waitUntil(
+    () => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录",
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
+  expect(stateText(app.texts())).toContain("probed:codex");
+  expect(app.enabled("id:engine-switcher-apply")).toBe(false);
+  await expect(app.press("id:engine-switcher-apply")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_DISABLED",
+  });
+  expect(stateText(app.texts())).toContain("applied:none");
+
+  await app.press("id:engine-switcher-row-dsh");
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪" &&
+      app.accessibility("id:engine-switcher-row-dsh")?.selected === true,
+    { timeout: 10000 },
+  );
+  expect(stateText(app.texts())).toContain("probed:dsh");
+  expect(app.enabled("id:engine-switcher-apply")).toBe(true);
+  await app.press("id:engine-switcher-apply");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  expect(stateText(app.texts())).toContain("applied:dsh");
+  expectCleanCopy(app.texts());
+});
+
+test("back cancels without applying, preserves selection and closes the client; rescan rescans", async () => {
+  const app = await ready();
+  await app.waitUntil(() => stateText(app.texts()).includes("discovers:1"), { timeout: 10000 });
+  await app.press("id:engine-switcher-rescan");
+  await app.waitUntil(() => stateText(app.texts()).includes("discovers:2"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 10000 });
+
+  await app.press("id:engine-switcher-back");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  const afterCancel = stateText(app.texts());
+  expect(afterCancel).toContain("cancels:1");
+  expect(afterCancel).toContain("applied:none");
+  expect(afterCancel).not.toContain("closes:0");
+
+  await app.press("id:fixture-reopen");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("empty and error states stay calm and rescan recovers", async () => {
+  const app = await ready();
+  await app.press("id:fixture-empty");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  await app.press("id:fixture-reopen");
+  await app.waitUntil(() => app.shows("id:engine-switcher-empty"), { timeout: 10000 });
+  expect(app.shows("id:engine-switcher-rescan")).toBe(true);
+  expect(app.enabled("id:engine-switcher-apply")).toBe(false);
+
+  await app.press("id:fixture-error");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  await app.press("id:fixture-reopen");
+  await app.waitUntil(() => app.shows("id:engine-switcher-error"), { timeout: 10000 });
+  expect(app.shows("id:engine-switcher-rescan")).toBe(true);
+
+  await app.press("id:fixture-normal");
+  await app.press("id:fixture-reopen");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});

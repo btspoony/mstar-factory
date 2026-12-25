@@ -13,6 +13,9 @@ import type { SingleProcessHub } from "../single-process-hub";
 import type { LoginState } from "../login";
 import type { UpdaterState } from "../updater";
 import { describeModelPreference } from "../model-catalog";
+import { agentName } from "../agents-hub-catalog";
+import type { AgentsHubEngineClient } from "../agents-hub-engine";
+import { engineAlertFor } from "../app-startup";
 
 function createFakeHub(): SingleProcessHub {
   const bus = createBus();
@@ -214,8 +217,41 @@ function createFakeHub(): SingleProcessHub {
   };
 }
 
+const switcherClient: AgentsHubEngineClient = {
+  discover: async () => ({
+    runtimes: [
+      { handle: "rt-claude", entry: "claude" },
+      { handle: "rt-codex", entry: "codex" },
+      { handle: "rt-dsh", entry: "dsh" },
+    ],
+    notInstalled: [],
+    untrusted: [],
+    probeFailed: [],
+    adaptations: [
+      { entry: "claude", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
+      { entry: "codex", supportedProfiles: ["agentic"], catalogTier: "default_only" },
+      { entry: "dsh", supportedProfiles: ["agentic"], catalogTier: "default_only" },
+    ],
+  }),
+  probeFor: async (runtime) => {
+    if (runtime.entry === "codex") throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
+    return {};
+  },
+  close: async () => {},
+};
+
 const hub = createFakeHub();
 const settingsOpen = signal(false);
+const consoleEngineName = signal("Claude Code");
+const switcherOpen = signal(false);
+const engineAlert = signal<string | null>(
+  engineAlertFor("claude", {
+    entry: "claude",
+    available: false,
+    catalogTier: "unavailable",
+    reason: "missing",
+  }),
+);
 const modelSelection = signal<ExternalBrainModelPreference | null>(null);
 const login = signal<LoginState>("off");
 const updaterState = signal<UpdaterState>({
@@ -236,8 +272,8 @@ mount(() => (
   <Window id="console" title="ForemanConsole test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
     <ForemanConsole
       hub={hub}
-      engineName="Claude Code"
-      modelSummary={describeModelPreference(modelSelection(), "Claude Code")}
+      engineName={consoleEngineName()}
+      modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
       settingsOpen={settingsOpen}
       onToggleSettings={() => settingsOpen.set(!settingsOpen())}
       catalogTier="catalog"
@@ -254,6 +290,16 @@ mount(() => (
         onWithdrawUpdate: () => {},
       }}
       onChangeEngine={() => {}}
+      engineAlert={engineAlert()}
+      engineSwitcherOpen={switcherOpen}
+      onOpenEngineSwitcher={() => switcherOpen.set(true)}
+      onCancelEngineSwitcher={() => switcherOpen.set(false)}
+      onApplyEngine={(entry) => {
+        consoleEngineName.set(agentName(entry));
+        modelSelection.set(null);
+        switcherOpen.set(false);
+      }}
+      engineSwitcherClient={switcherClient}
     />
   </Window>
 ));

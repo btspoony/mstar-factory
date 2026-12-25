@@ -67,6 +67,8 @@ jobs:
           nsh test src/model-catalog.test.ts
           nsh test src/components/ForemanConsole.test.tsx
           nsh test src/components/ModelDrawer.test.tsx
+          nsh test src/app-startup.test.ts
+          nsh test src/components/EngineSwitcher.test.tsx
           nsh test src/foreman-console.integration.test.ts
       - name: Native store tests
         run: cargo test --manifest-path apps/desktop/ext/mstar-store/Cargo.toml

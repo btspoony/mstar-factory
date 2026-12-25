@@ -39,6 +39,9 @@ import {
   frameActivity,
   type ConsoleActivityRow,
 } from "../console-state";
+import type { AgentsHubEngineClient } from "../agents-hub-engine";
+import { AGENT_CATALOG } from "../agents-hub-catalog";
+import { EngineSwitcher } from "./EngineSwitcher";
 import { FactoryScene } from "./FactoryScene";
 import { ModelDrawer } from "./ModelDrawer";
 import { ReadinessHull } from "./ReadinessHull";
@@ -72,6 +75,12 @@ export interface ForemanConsoleProps {
   readonly updater: HubUpdaterProps;
   readonly onChangeEngine: () => void;
   readonly onMeasureContent?: (height: number) => void;
+  readonly engineAlert?: string | null;
+  readonly engineSwitcherOpen?: Accessor<boolean>;
+  readonly onOpenEngineSwitcher?: () => void;
+  readonly onCancelEngineSwitcher?: () => void;
+  readonly onApplyEngine?: (entry: string) => void;
+  readonly engineSwitcherClient?: AgentsHubEngineClient;
 }
 
 function refusalText(code: string): string {
@@ -480,6 +489,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         reason: ok ? undefined : "暂时无法确认，请稍后重试",
       }).state,
     );
+    if (ok) {
+      foreman.set(
+        updateMessageDraft(foreman(), command.factoryId, sessionOf(foreman(), command.factoryId).messageDraft),
+      );
+    }
     await loadSnapshot(hub, () => false);
   };
 
@@ -511,6 +525,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       testID="foreman-console"
       class="relative h-full w-full flex-col bg-surface font-sans text-(length:--text-copy) text-ink"
     >
+      {props.engineAlert != null ? (
+        <View
+          testID="engine-alert"
+          class="flex-row items-center gap-2 border-b border-edge bg-surface-raised px-3 py-2"
+        >
+          <Text class="min-w-0 flex-1 text-(length:--text-label) text-warn">{props.engineAlert}</Text>
+          <Button
+            testID="engine-alert-settings"
+            accessibilityLabel="打开设置处理驱动引擎"
+            onPress={props.onToggleSettings}
+            class="min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
+          >
+            <Text class="text-(length:--text-label) font-semibold text-ink">打开设置</Text>
+          </Button>
+        </View>
+      ) : null}
       {props.hub === null || !hubReady() ? (
         <View testID="hub-connecting" class="flex-1 items-center justify-center bg-surface px-6">
           {hubFailed() ? (
@@ -530,6 +560,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onToggleSettings={props.onToggleSettings}
           engineName={props.engineName}
           onChangeEngine={props.onChangeEngine}
+          onOpenEngineSwitcher={props.onOpenEngineSwitcher ?? props.onChangeEngine}
           onMeasureContent={props.onMeasureContent}
           modelSummary={props.modelSummary}
           onOpenModel={openModelDrawer}
@@ -769,6 +800,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         selected={props.modelSelection}
         onSelect={props.onSelectModel}
         onClose={closeModelDrawer}
+      />
+      <EngineSwitcher
+        open={props.engineSwitcherOpen?.() ?? false}
+        currentEngineId={AGENT_CATALOG.find((item) => item.name === props.engineName)?.entry ?? null}
+        onCancel={props.onCancelEngineSwitcher ?? (() => {})}
+        onApply={props.onApplyEngine ?? (() => {})}
+        client={props.engineSwitcherClient}
       />
     </View>
   );

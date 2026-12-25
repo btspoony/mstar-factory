@@ -1,17 +1,19 @@
 import { View, computed, effect, mount, signal } from "nsh";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
-import { createAgentsHubEngine } from "./src/agents-hub-engine";
+import { createAgentsHubClient, createAgentsHubEngine } from "./src/agents-hub-engine";
+import { agentName } from "./src/agents-hub-catalog";
 import { factoryPaths } from "./src/app-data";
+import { engineAlertFor, monitorSavedEngine, startupView } from "./src/app-startup";
 import { ForemanConsole } from "./src/components/ForemanConsole";
-import { describeModelPreference } from "./src/model-catalog";
+import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
 import { petActivityFor } from "./src/console-state";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
-import { clearPreferences, readPreferences, writePreferences, type StoredPreferences } from "./src/preferences";
+import { readPreferences, writePreferences, type StoredPreferences } from "./src/preferences";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import {
   currentSingleProcessHub,
@@ -31,13 +33,23 @@ const petShortcut = createShortcutRegistration();
 
 const settingsOpen = signal(false);
 
-// Production ships one engine adapter, created after stored preferences are read.
+// First-run onboarding owns an engine flow; saved preferences enter the console directly.
 const engineFlow = signal<EngineFlow | null>(null);
 const journey = signal<EngineViewModel | null>(null);
+const savedPrefs = signal<StoredPreferences | null | undefined>(undefined);
 const prefs = signal<StoredPreferences | null>(null);
-const setupFinished = computed(() => journey()?.finished ?? false);
-const selectedEngineId = computed(() => journey()?.selectedEngineId ?? null);
+const appliedEngineId = signal<string | null>(null);
+const appliedCatalogTier = signal<CatalogTier>("unavailable");
+const engineAlert = signal<string | null>(null);
+const switcherOpen = signal(false);
+const monitorNonce = signal(0);
+const consoleReady = computed(() => startupView(savedPrefs()) === "console");
 const liveHub = signal<SingleProcessHub | null>(null);
+
+function engineLabel(): string {
+  const id = appliedEngineId();
+  return id !== null ? agentName(id) : (journey()?.selectedEngine ?? "驱动引擎");
+}
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
 
 const PET_SIZE = 64;
@@ -128,18 +140,21 @@ function Shell() {
     void readPreferences(process.dataDir).then((saved) => {
       if (disposed) return;
       prefs.set(saved);
+      savedPrefs.set(saved);
+      if (saved !== null) {
+        appliedEngineId.set(saved.selectedEngineId || null);
+        return;
+      }
       const flow = createEngineFlow({
         engines: [
           createAgentsHubEngine({
-            restoreEntry: saved?.selectedEngineId ?? null,
+            restoreEntry: null,
             onSetupComplete: (entry) => {
-              const model = prefs()?.model;
-              const next: StoredPreferences = {
-                selectedEngineId: entry,
-                ...(model ? { model } : {}),
-              };
+              const next: StoredPreferences = { selectedEngineId: entry };
               void writePreferences(process.dataDir, next);
               prefs.set(next);
+              savedPrefs.set(next);
+              appliedEngineId.set(entry);
             },
           }),
         ],
@@ -159,16 +174,38 @@ function Shell() {
       windowPolicy.dispose();
     };
   });
-  // Hold the in-process Hub only while setup is finished for a concrete engine id.
+  // Background monitor resolves the applied engine's tier and availability without blocking the console.
   effect(() => {
-    const finished = setupFinished();
-    const engineId = selectedEngineId();
-    if (!finished || engineId === null) return;
+    if (!consoleReady()) return;
+    const engineId = appliedEngineId();
+    monitorNonce();
+    if (engineId === null) return;
+    let stale = false;
+    const client = createAgentsHubClient();
+    void (async () => {
+      try {
+        const result = await monitorSavedEngine(engineId, client);
+        if (stale) return;
+        appliedCatalogTier.set(result.catalogTier);
+        engineAlert.set(engineAlertFor(engineId, result));
+      } finally {
+        await client.close?.();
+      }
+    })();
+    return () => {
+      stale = true;
+    };
+  });
+  // Hold the in-process Hub whenever the console shows a concrete applied engine.
+  effect(() => {
+    if (!consoleReady()) return;
+    const engineId = appliedEngineId();
+    if (engineId === null) return;
     const releaseHub = holdSingleProcessHub({
       target: { id: engineId, executable: engineId },
       sessionRequest: (factoryId) => {
         const paths = factoryPaths(process.dataDir, factoryId);
-        const model = prefs()?.model;
+        const model = (prefs() ?? savedPrefs())?.model;
         return {
           ...(paths ? { cwd: paths.workspace } : {}),
           ...(model ? { model } : {}),
@@ -230,7 +267,7 @@ function Shell() {
   // The tray offers updates only after setup: before it, no update or Settings path exists.
   effect(() => {
     const menu: MenuItem[] = [{ label: "打开控制台", onSelect: openConsole }];
-    if (setupFinished()) menu.push({ label: "检查更新", onSelect: () => void appUpdater().check() });
+    if (consoleReady()) menu.push({ label: "检查更新", onSelect: () => void appUpdater().check() });
     menu.push({ type: "separator" }, { label: "退出", onSelect: () => Application.quit() });
     Tray.set({ tooltip: TITLE, icon: statusIcon, menu });
   });
@@ -258,10 +295,10 @@ mount(() => (
         consoleWindow.set(node);
         windowPolicy.attach(node);
       }}
-      onClosePress={() => windowPolicy.close(setupFinished())}
+      onClosePress={() => windowPolicy.close(consoleReady())}
     >
       <View class="flex-1 flex-col bg-surface font-sans">
-        {setupFinished() ? (
+        {startupView(savedPrefs()) === "console" ? (
           <ForemanConsole
             hub={liveHub()}
             login={login.state}
@@ -276,28 +313,37 @@ mount(() => (
             onToggleLogin={login.toggle}
             settingsOpen={settingsOpen}
             onToggleSettings={() => settingsOpen.set(!settingsOpen())}
-            engineName={journey()?.selectedEngine ?? "驱动引擎"}
-            catalogTier={journey()?.selectedCatalogTier ?? "unavailable"}
+            engineName={engineLabel()}
+            catalogTier={appliedCatalogTier()}
             modelSelection={prefs()?.model ?? null}
             onSelectModel={(pref) => {
-              const engine = journey()?.selectedEngineId ?? prefs()?.selectedEngineId ?? "";
+              const engine = appliedEngineId() ?? prefs()?.selectedEngineId ?? "";
               const next: StoredPreferences = {
                 selectedEngineId: engine,
                 ...(pref ? { model: pref } : {}),
               };
               void writePreferences(process.dataDir, next);
               prefs.set(next);
+              savedPrefs.set(next);
             }}
-            modelSummary={describeModelPreference(prefs()?.model, journey()?.selectedEngine ?? "驱动引擎")}
-            onChangeEngine={() => {
-              settingsOpen.set(false);
-              void clearPreferences(process.dataDir);
-              prefs.set(null);
-              engineFlow()?.restart();
+            modelSummary={describeModelPreference(prefs()?.model, engineLabel())}
+            engineAlert={engineAlert()}
+            engineSwitcherOpen={switcherOpen}
+            onOpenEngineSwitcher={() => switcherOpen.set(true)}
+            onCancelEngineSwitcher={() => switcherOpen.set(false)}
+            onApplyEngine={(entry) => {
+              const next: StoredPreferences = { selectedEngineId: entry };
+              void writePreferences(process.dataDir, next);
+              prefs.set(next);
+              savedPrefs.set(next);
+              appliedEngineId.set(entry);
+              switcherOpen.set(false);
+              monitorNonce.set(monitorNonce() + 1);
             }}
+            onChangeEngine={() => switcherOpen.set(true)}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
           />
-        ) : engineFlow() !== null ? (
+        ) : startupView(savedPrefs()) === "onboarding" && engineFlow() !== null ? (
           <OnboardingView
             flow={engineFlow()!}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}

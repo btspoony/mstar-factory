@@ -20,8 +20,10 @@ interface ReadinessHullProps {
   readonly onToggleSettings: () => void;
   /** The selected driving engine's official product name. */
   readonly engineName?: string;
-  /** Returns to onboarding selection to change the driving engine. */
+  /** Changes the driving engine from the Hub surface. */
   readonly onChangeEngine?: () => void;
+  /** Opens the in-settings engine selector when supplied; falls back to onChangeEngine. */
+  readonly onOpenEngineSwitcher?: () => void;
   /** The laid-out height of the surface, so the window can follow it. */
   readonly onMeasureContent?: (height: number) => void;
   /** Current model preference summary for the settings entry. */
@@ -36,27 +38,31 @@ const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
  * settings, status, update or close control leaking into setup. */
 export function ReadinessHull(props: ReadinessHullProps) {
   const engineName = props.engineName ?? "驱动引擎";
-  const engineCard = (prefix: "hub" | "settings") => (
-    <View
-      testID={`${prefix}-engine`}
-      class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
-    >
-      <Text class="text-(length:--text-label) text-ink-dim">当前驱动引擎</Text>
-      <Text testID={`${prefix}-engine-name`} class="text-(length:--text-copy) font-semibold text-ink">
-        {engineName}
-      </Text>
-      {props.onChangeEngine ? (
-        <Button
-          testID={`${prefix}-change-engine`}
-          accessibilityLabel="更换驱动引擎"
-          onPress={props.onChangeEngine}
-          class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 ${focusRing}`}
-        >
-          <Text class="text-(length:--text-copy) text-ink">更换驱动引擎</Text>
-        </Button>
-      ) : null}
-    </View>
-  );
+  const engineCard = (prefix: "hub" | "settings") => {
+    const onChangeEngine =
+      prefix === "settings" ? (props.onOpenEngineSwitcher ?? props.onChangeEngine) : props.onChangeEngine;
+    return (
+      <View
+        testID={`${prefix}-engine`}
+        class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
+      >
+        <Text class="text-(length:--text-label) text-ink-dim">当前驱动引擎</Text>
+        <Text testID={`${prefix}-engine-name`} class="text-(length:--text-copy) font-semibold text-ink">
+          {engineName}
+        </Text>
+        {onChangeEngine ? (
+          <Button
+            testID={`${prefix}-change-engine`}
+            accessibilityLabel="更换驱动引擎"
+            onPress={onChangeEngine}
+            class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 ${focusRing}`}
+          >
+            <Text class="text-(length:--text-copy) text-ink">更换驱动引擎</Text>
+          </Button>
+        ) : null}
+      </View>
+    );
+  };
 
   const hub = (
     <View testID="hub" class="gap-4">

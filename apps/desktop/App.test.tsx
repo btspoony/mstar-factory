@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { engineAlertFor, startupView } from "./src/app-startup";
 import {
   clearPreferences,
   readPreferences,
@@ -68,6 +69,21 @@ test("changing the driving engine clears the stored model preference", async () 
   expect(await readPreferences(root, io)).toBeNull();
 });
 
+test("r3 startup state machine only routes null preferences to onboarding and names unavailable engines", () => {
+  expect(startupView(undefined)).toBe("loading");
+  expect(startupView(null)).toBe("onboarding");
+  expect(startupView({ selectedEngineId: "claude" })).toBe("console");
+  const alert = engineAlertFor("claude", {
+    entry: "claude",
+    available: false,
+    catalogTier: "unavailable",
+    reason: "auth_unavailable",
+  });
+  expect(alert).toContain("Claude Code");
+  expect(alert).toContain("更换驱动引擎");
+  expectCleanCopy([alert ?? ""]);
+});
+
 test("the console opens on the guided setup and starts its own check", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => started(app), { timeout: 15000 });
@@ -91,6 +107,8 @@ test("the console opens on the guided setup and starts its own check", async () 
   expect(app.shows("id:hub-settings")).toBe(false);
   expect(app.shows("id:foreman-console")).toBe(false);
   expect(app.shows("id:model-capsule")).toBe(false);
+  expect(app.shows("id:engine-switcher")).toBe(false);
+  expect(app.shows("id:engine-alert")).toBe(false);
 });
 
 test("Variant A probe shows curated six plus the 26 list, auto-probes the first engine, recovers inline and switches", async () => {
