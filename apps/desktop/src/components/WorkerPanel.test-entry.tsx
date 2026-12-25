@@ -10,6 +10,9 @@ import { WorkerPanel } from "./WorkerPanel";
 
 const FACTORY_ID = "factory-1" as FactoryId;
 const lastKill = signal("");
+const calls = signal<readonly string[]>([]);
+const lastAlarm = signal("");
+const headMoved = signal(false);
 
 function labelsFor(cellId: string, orderId: string) {
   return {
@@ -24,6 +27,11 @@ function labelsFor(cellId: string, orderId: string) {
 }
 
 function createWorkerHub(): SingleProcessHub {
+  const bus = createBus();
+  const record = (entry: string): void => {
+    calls.set([...calls(), entry]);
+  };
+  bus.on("foreman.alarm", (event) => lastAlarm.set(event.alarm.reason));
   const workers: WorkerSnapshot[] = [
     {
       address: "t101",
@@ -50,7 +58,7 @@ function createWorkerHub(): SingleProcessHub {
   });
 
   return {
-    bus: createBus(),
+    bus,
     store: null as unknown as SingleProcessHub["store"],
     episodes: null,
     reasoner: null,
@@ -102,7 +110,23 @@ function createWorkerHub(): SingleProcessHub {
       if (request.repoHandle !== "repo_main") return { ok: false, code: "WORKTREE_NOT_OWNED" };
       return { ok: true, value: worktreeFor(request.cellId) };
     },
+    verifyWorkerHead: async (worktreeHandle, dispatchId) => {
+      record(`verify:${worktreeHandle}:${dispatchId}`);
+      if (!headMoved()) return { ok: true };
+      bus.emit({
+        type: "foreman.alarm",
+        alarm: {
+          alarmId: "alarm-base-head",
+          factoryId: FACTORY_ID,
+          reason: "BASE_HEAD_CHANGED",
+          createdAt: "2026-12-25T00:00:00.000Z",
+          acknowledgedAt: null,
+        },
+      });
+      return { ok: false, code: "BASE_HEAD_CHANGED" };
+    },
     killWorker: async (request) => {
+      record(`kill:${request.address}`);
       lastKill.set(
         `${request.address}|${request.expectedFactoryId}|${request.expectedCellId}|${request.expectedDispatchId}`,
       );
@@ -116,6 +140,7 @@ function createWorkerHub(): SingleProcessHub {
     },
     removeWorktree: async (request) => {
       const cellId = request.worktreeHandle === "wt_aaaaaaaaaaaaaaaa" ? "cell-a" : "cell-b";
+      record(`remove:${cellId}`);
       if (
         request.expectIdentity.ino !== (cellId === "cell-a" ? 11 : 22) ||
         request.expectIdentity.birthtimeMs !== 1700000000000
@@ -126,8 +151,7 @@ function createWorkerHub(): SingleProcessHub {
       if (cellId === "cell-b" && reclaimAttempts[cellId] === 1) {
         return { ok: false, code: "WORKTREE_NOT_OWNED" };
       }
-      const index = workers.findIndex((w) => w.labels.cell_id === cellId);
-      if (index >= 0) workers.splice(index, 1);
+      // Removing a worktree never removes a worker: only killWorker ends a live terminal.
       return { ok: true, value: { removed: true } };
     },
   };
@@ -148,12 +172,17 @@ mount(() => (
         <Text class="text-(length:--text-copy) text-ink">重开</Text>
       </Button>
       <Text testID="worker-last-kill">{lastKill()}</Text>
+      <Text testID="worker-last-alarm">{lastAlarm()}</Text>
+      <Text testID="worker-calls">{calls().join(",")}</Text>
       <WorkerPanel
         hub={hub}
         factoryId={FACTORY_ID}
         open={open()}
         onClose={() => open.set(false)}
       />
+      <Button testID="worker-move-head" onPress={() => headMoved.set(true)}>
+        <Text class="text-(length:--text-copy) text-ink">移动基点</Text>
+      </Button>
     </View>
   </Window>
 ));

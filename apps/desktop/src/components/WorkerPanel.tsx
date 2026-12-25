@@ -119,12 +119,18 @@ export function WorkerPanel(props: WorkerPanelProps) {
     }
     const resolved = await resolveWorktree(hub, factoryId, worker.labels.cell_id);
     if (props.hub !== hub) return;
-    const handle = resolved.ok
-      ? resolved.value.worktreeHandle
-      : (worker.labels.worktree_handle ?? "");
-    if (handle === "") {
-      setRowError(worker.address, resolved.ok ? "WORKTREE_NOT_OWNED" : resolved.code);
+    if (!resolved.ok) {
+      setRowError(worker.address, resolved.code);
       return;
+    }
+    const handle = resolved.value.worktreeHandle;
+    if (hub.verifyWorkerHead !== undefined) {
+      const verified = await hub.verifyWorkerHead(handle, worker.labels.dispatch_id);
+      if (props.hub !== hub) return;
+      if (!verified.ok) {
+        setRowError(worker.address, verified.code);
+        return;
+      }
     }
     const status = await hub.worktreeStatus(handle);
     if (props.hub !== hub) return;
@@ -166,7 +172,7 @@ export function WorkerPanel(props: WorkerPanelProps) {
   const reclaim = async (worker: WorkerSnapshot): Promise<void> => {
     const hub = props.hub;
     const factoryId = props.factoryId ?? worker.labels.factory_id;
-    if (hub?.removeWorktree === undefined || factoryId === null) {
+    if (hub?.removeWorktree === undefined || hub.killWorker === undefined || factoryId === null) {
       setRowError(worker.address, "IO_FAILED");
       return;
     }
@@ -176,8 +182,29 @@ export function WorkerPanel(props: WorkerPanelProps) {
       setRowError(worker.address, resolved.code);
       return;
     }
+    const handle = resolved.value.worktreeHandle;
+    if (hub.verifyWorkerHead !== undefined) {
+      const verified = await hub.verifyWorkerHead(handle, worker.labels.dispatch_id);
+      if (props.hub !== hub) return;
+      if (!verified.ok) {
+        setRowError(worker.address, verified.code);
+        return;
+      }
+    }
+    // A live worker is killed before its worktree is removed, so reclaim never leaves an orphan.
+    const killed = await hub.killWorker({
+      address: worker.address,
+      expectedFactoryId: worker.labels.factory_id,
+      expectedCellId: worker.labels.cell_id,
+      expectedDispatchId: worker.labels.dispatch_id,
+    });
+    if (props.hub !== hub) return;
+    if (!killed.ok) {
+      setRowError(worker.address, killed.code);
+      return;
+    }
     const removed = await hub.removeWorktree({
-      worktreeHandle: resolved.value.worktreeHandle,
+      worktreeHandle: handle,
       expectIdentity: resolved.value.identity,
     });
     if (props.hub !== hub) return;

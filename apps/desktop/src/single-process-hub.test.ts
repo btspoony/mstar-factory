@@ -33,6 +33,7 @@ import type {
   CreateWorktreeRequest,
   FactoryExecPort,
   RunWorkerRequest,
+  WorkerProfile,
   WorktreeInfo,
 } from "./factory-exec";
 
@@ -63,8 +64,12 @@ function worktreeFor(request: CreateWorktreeRequest): WorktreeInfo {
   };
 }
 
+function intentText(action: "dispatch" | "reply" | "stop" | "none", cell: string, task: string): string {
+  return `\`\`\`mstar-intent\n${JSON.stringify({ v: 1, action, cell_id: cell, task })}\n\`\`\``;
+}
+
 function dispatchText(cell: string, task: string): string {
-  return `\`\`\`mstar-intent\n${JSON.stringify({ v: 1, action: "dispatch", cell_id: cell, task })}\n\`\`\``;
+  return intentText("dispatch", cell, task);
 }
 
 type FactoryExecOverrides = {
@@ -203,6 +208,7 @@ interface FakeBrain {
   readonly opened: () => number;
   readonly turnStarted: () => number;
   readonly openCalls: () => readonly ExternalBrainOpenRequest[];
+  readonly prompts: () => readonly string[];
   readonly finishTurn: () => void;
 }
 
@@ -222,6 +228,7 @@ function fakeBrain(options: {
   let started = 0;
   let finish: () => void = () => {};
   const openCalls: ExternalBrainOpenRequest[] = [];
+  const prompts: string[] = [];
   const catalog = options.catalog;
   const advertised = options.advertised;
   const current = options.current;
@@ -241,8 +248,9 @@ function fakeBrain(options: {
       opened += 1;
       const session: ExternalBrainSession = {
         pgid: null,
-        async turn(_prompt, onFrame, signal): Promise<ExternalBrainResult<void>> {
+        async turn(prompt, onFrame, signal): Promise<ExternalBrainResult<void>> {
           started += 1;
+          prompts.push(prompt);
           if (options.reply !== undefined) onFrame({ kind: "text", text: options.reply });
           for (const frame of options.frames ?? []) onFrame(frame);
           if (options.pendingTurn === true) {
@@ -277,6 +285,7 @@ function fakeBrain(options: {
     opened: () => opened,
     turnStarted: () => started,
     openCalls: () => openCalls,
+    prompts: () => prompts,
     finishTurn: () => finish(),
   };
 }
@@ -1133,11 +1142,11 @@ test("dispatchIntent records the intent pending before worktree and worker effec
 
   const outcome = await hub.dispatchIntent(
     FACTORY,
-    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1" },
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     dispatchText("c1", "Add a badge"),
   );
 
-  expect(outcome).toEqual({ ok: true, intentId, workerAddress: "t7" });
+  expect(outcome).toEqual({ ok: true, intentId, dispatched: true, workerAddress: "t7" });
   expect(observed).toEqual([
     { step: "createWorktree", status: "pending" },
     { step: "runWorker", status: "pending", baseHead: BASE_HEAD },
@@ -1225,7 +1234,7 @@ test("dispatchIntent uses a context worktree request and worker profile when pro
     dispatchText("c1", "Do the task"),
   );
 
-  expect(outcome).toEqual({ ok: true, intentId: "o1/c1/2:dispatch", workerAddress: "t7" });
+  expect(outcome).toEqual({ ok: true, intentId: "o1/c1/2:dispatch", dispatched: true, workerAddress: "t7" });
   expect(fake.calls.find((call) => call.method === "createWorktree")?.args[0]).toEqual({
     repoHandle: "repo_ctx",
     factoryId: FACTORY,
@@ -1260,7 +1269,7 @@ test("a refused dispatch records a failed intent, one alarm row and one foreman.
 
   const outcome = await hub.dispatchIntent(
     FACTORY,
-    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1" },
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     dispatchText("c1", "Fail"),
   );
 
@@ -1280,6 +1289,7 @@ test("a refused dispatch records a failed intent, one alarm row and one foreman.
     "createWorktree",
     "worktreeHead",
     "runWorker",
+    "removeWorktree",
   ]);
   const baseRow = db.connection
     .prepare("SELECT base_head FROM foreman_dispatch_base_head WHERE dispatch_id = ?")
@@ -1304,7 +1314,7 @@ test("a createWorktree refusal records failed and skips runWorker", async () => 
 
   const outcome = await hub.dispatchIntent(
     FACTORY,
-    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1" },
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     dispatchText("c1", "Refuse"),
   );
 
@@ -1335,7 +1345,7 @@ test("INTENT_CELL_MISMATCH refuses before any worktree, worker, intent row or al
 
   const outcome = await hub.dispatchIntent(
     FACTORY,
-    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1" },
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     dispatchText("c2", "Wrong cell"),
   );
 
@@ -1365,7 +1375,7 @@ test("an unparseable intent returns its parse code without rows, alarms or effec
 
   const outcome = await hub.dispatchIntent(
     FACTORY,
-    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1" },
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     "no intent block here",
   );
 
@@ -1395,10 +1405,10 @@ test("verifyWorkerHead alarms once when the worktree HEAD moves after the record
 
   const outcome = await hub.dispatchIntent(
     FACTORY,
-    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1" },
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     dispatchText("c1", "Stay on base"),
   );
-  expect(outcome.ok).toBe(true);
+  expect(outcome).toMatchObject({ ok: true, dispatched: true });
   expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "o1/c1/1")).toEqual({ ok: true });
   expect(hub.listAlarms()).toEqual([]);
 
@@ -1410,5 +1420,360 @@ test("verifyWorkerHead alarms once when the worktree HEAD moves after the record
   expect(hub.listAlarms()).toHaveLength(1);
   expect(hub.listAlarms()[0]).toMatchObject({ factoryId: FACTORY, reason: "BASE_HEAD_CHANGED" });
   expect(alarms).toEqual(hub.listAlarms());
+  await hub.dispose();
+});
+
+test("a settled Foreman reply with one mstar-intent dispatch block creates the worktree, worker and foreman.worker event", async () => {
+  const { db } = memoryDb();
+  let head = BASE_HEAD;
+  const fake = fakeFactoryExec({
+    worktreeHead: async () => ({ ok: true, value: { head } }),
+  });
+  const brain = fakeBrain({ reply: `Sure.\n${dispatchText("main", "Add a badge")}` });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  const workers: WorkerSnapshot[] = [];
+  hub.bus.on("foreman.worker", (event) => workers.push(event.worker));
+  let turns = 0;
+  hub.bus.on("foreman.turn", () => {
+    turns += 1;
+  });
+
+  expect((await hub.sendMessage(id, "please dispatch")).status).toBe("admitted");
+  await waitFor(() => turns === 1 && workers.length === 1);
+
+  expect(brain.prompts()[0]).toContain("mstar-intent");
+  const intents = hub.listIntents(id);
+  expect(intents).toHaveLength(1);
+  expect(intents[0]).toMatchObject({
+    intentId: `${id}/main/1:dispatch`,
+    action: "dispatch",
+    cellId: "main",
+    status: "applied",
+    receipt: { ok: true, workerAddress: "t7" },
+  });
+  expect(fake.calls.map((call) => call.method)).toEqual([
+    "attachRepo",
+    "createWorktree",
+    "worktreeHead",
+    "runWorker",
+  ]);
+  expect(workers[0]).toMatchObject({ address: "t7", state: "live" });
+  expect(hub.listAlarms()).toEqual([]);
+
+  // The A-13 check reads the base head recorded for the turn-driven dispatch id.
+  head = MOVED_HEAD;
+  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, `${id}/main/1`)).toEqual({
+    ok: false,
+    code: "BASE_HEAD_CHANGED",
+  });
+  expect(hub.listAlarms()).toHaveLength(1);
+  expect(hub.listAlarms()[0]).toMatchObject({ factoryId: id, reason: "BASE_HEAD_CHANGED" });
+  await hub.dispose();
+});
+
+test("a settled Foreman reply without an intent block creates no worktree, worker or alarm", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const brain = fakeBrain({ reply: "just chatting, no block here" });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  const workers: WorkerSnapshot[] = [];
+  let turns = 0;
+  hub.bus.on("foreman.turn", () => {
+    turns += 1;
+  });
+  hub.bus.on("foreman.worker", (event) => workers.push(event.worker));
+
+  expect((await hub.sendMessage(id, "hello")).status).toBe("admitted");
+  await waitFor(() => turns === 1);
+  await settle();
+  expect(brain.prompts()[0]).toContain("mstar-intent");
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
+  expect(workers).toEqual([]);
+  expect(hub.listIntents(id)).toEqual([]);
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("a settled Foreman reply with a reply action records the intent without a worker", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const brain = fakeBrain({ reply: intentText("reply", "main", "All done") });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  let turns = 0;
+  hub.bus.on("foreman.turn", () => {
+    turns += 1;
+  });
+
+  expect((await hub.sendMessage(id, "status?")).status).toBe("admitted");
+  await waitFor(() => turns === 1);
+  await settle();
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
+  expect(hub.listIntents(id)).toMatchObject([
+    { intentId: `${id}/main/1:reply`, action: "reply", status: "applied", receipt: { ok: true } },
+  ]);
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("dispatchIntent records reply, stop and none as applied intents without worktree or worker effects", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const events: string[] = [];
+  hub.bus.onAny((event) => events.push(event.type));
+  const actions = ["reply", "stop", "none"] as const;
+  for (const [index, action] of actions.entries()) {
+    const attemptNo = index + 1;
+    const outcome = await hub.dispatchIntent(
+      FACTORY,
+      {
+        factoryId: FACTORY,
+        orderId: "o1",
+        cellId: "c1",
+        attemptNo,
+        dispatchId: `o1/c1/${attemptNo}`,
+        workerProfile: "omp",
+      },
+      intentText(action, "c1", "no worker"),
+    );
+    expect(outcome).toEqual({
+      ok: true,
+      intentId: `o1/c1/${attemptNo}:${action}`,
+      dispatched: false,
+      action,
+    });
+  }
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
+  expect(events).toEqual([]);
+  expect(hub.listIntents(FACTORY).map((row) => [row.action, row.status, row.receipt])).toEqual([
+    ["none", "applied", { ok: true }],
+    ["stop", "applied", { ok: true }],
+    ["reply", "applied", { ok: true }],
+  ]);
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("an unsupported worker profile refuses WORKER_PROFILE_UNSUPPORTED before any worktree", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    {
+      factoryId: FACTORY,
+      orderId: "o1",
+      cellId: "c1",
+      attemptNo: 1,
+      dispatchId: "o1/c1/1",
+      workerProfile: "bogus" as WorkerProfile,
+    },
+    dispatchText("c1", "Wrong driver"),
+  );
+
+  expect(outcome).toEqual({
+    ok: false,
+    code: "WORKER_PROFILE_UNSUPPORTED",
+    intentId: "o1/c1/1:dispatch",
+  });
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
+  expect(hub.listAlarms().map((alarm) => alarm.reason)).toEqual(["WORKER_PROFILE_UNSUPPORTED"]);
+  await hub.dispose();
+});
+
+test("a turn-driven dispatch with an unknown engine alarms WORKER_PROFILE_UNSUPPORTED and creates nothing", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const brain = fakeBrain({ reply: dispatchText("main", "Add a badge") });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: () => null,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  let turns = 0;
+  hub.bus.on("foreman.turn", () => {
+    turns += 1;
+  });
+
+  expect((await hub.sendMessage(id, "dispatch please")).status).toBe("admitted");
+  await waitFor(() => turns === 1);
+  await settle();
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
+  expect(hub.listIntents(id)).toEqual([]);
+  expect(hub.listAlarms().map((alarm) => alarm.reason)).toEqual(["WORKER_PROFILE_UNSUPPORTED"]);
+  await hub.dispose();
+});
+
+test("a failed runWorker removes the fresh worktree so the cell is retryable", async () => {
+  const { db } = memoryDb();
+  let failRun = true;
+  const fake = fakeFactoryExec({
+    runWorker: async (request) =>
+      failRun
+        ? { ok: false, code: "HC_UNAVAILABLE" }
+        : {
+            ok: true,
+            value: {
+              address: "t7",
+              name: request.name ?? "mf-worker",
+              profile: request.workerProfile,
+              state: "live",
+              labels: { ...request.labels, owner_app: "mstar-factory" },
+            },
+          },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+
+  const first = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Fail once"),
+  );
+  expect(first).toEqual({ ok: false, code: "HC_UNAVAILABLE", intentId: "o1/c1/1:dispatch" });
+  expect(fake.calls.map((call) => call.method)).toEqual([
+    "attachRepo",
+    "createWorktree",
+    "worktreeHead",
+    "runWorker",
+    "removeWorktree",
+  ]);
+  expect(fake.calls.find((call) => call.method === "removeWorktree")?.args[0]).toEqual({
+    worktreeHandle: WORKTREE_HANDLE,
+    expectIdentity: { dev: 1, ino: 2, birthtimeMs: 3 },
+  });
+
+  failRun = false;
+  const second = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 2, dispatchId: "o1/c1/2", workerProfile: "omp" },
+    dispatchText("c1", "Retry"),
+  );
+  expect(second).toEqual({
+    ok: true,
+    intentId: "o1/c1/2:dispatch",
+    dispatched: true,
+    workerAddress: "t7",
+  });
+  await hub.dispose();
+});
+
+test("a worktreeHead refusal after createWorktree also removes the fresh worktree", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec({
+    worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "No head"),
+  );
+  expect(outcome).toEqual({ ok: false, code: "IO_FAILED", intentId: "o1/c1/1:dispatch" });
+  expect(fake.calls.map((call) => call.method)).toEqual([
+    "attachRepo",
+    "createWorktree",
+    "worktreeHead",
+    "removeWorktree",
+  ]);
+  await hub.dispose();
+});
+
+test("dispatch without repoHandle refuses INVALID_INPUT when several repositories are mounted", async () => {
+  const { db } = memoryDb();
+  const repoB: AttachedRepo = {
+    ...ATTACHED_REPO,
+    repoHandle: "repo_fedcba9876543210",
+    displayName: "other-repo",
+  };
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => ({ ok: true, value: path === "/fixture/b" ? repoB : ATTACHED_REPO }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/a");
+  await hub.attachRepo("/fixture/b");
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Ambiguous repo"),
+  );
+  expect(outcome).toEqual({ ok: false, code: "INVALID_INPUT", intentId: "o1/c1/1:dispatch" });
+  expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo", "attachRepo"]);
   await hub.dispose();
 });

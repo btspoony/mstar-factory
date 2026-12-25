@@ -116,7 +116,13 @@ export interface HcVersion {
   readonly capabilities: readonly string[];
 }
 
-export type WorkerProfile = "codex" | "claude" | "opencode" | "dsh" | "pi" | "omp";
+export const WORKER_PROFILES = ["codex", "claude", "opencode", "dsh", "pi", "omp"] as const;
+
+export type WorkerProfile = (typeof WORKER_PROFILES)[number];
+
+export function isWorkerProfile(value: unknown): value is WorkerProfile {
+  return typeof value === "string" && (WORKER_PROFILES as readonly string[]).includes(value);
+}
 
 export type WorkerSessionRole = "worker" | "gate" | "inspector";
 

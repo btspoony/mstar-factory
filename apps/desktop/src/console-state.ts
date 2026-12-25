@@ -6,7 +6,8 @@ import type { Factory } from "../../../packages/node/src/domain/factory.ts";
 import type { ExternalBrainFrame } from "../../../packages/hub/src/external-brain-port.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
-import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
+import type { Bus, WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
+import type { PetActivity } from "./components/PetDock";
 import {
   attentionFactories,
   createForemanState,
@@ -147,6 +148,100 @@ export function petActivityFor(
   }
   if (working || activeWorkers > 0) return { mode: "working", label: "运行中", count: 0 };
   return { mode: "idle", label: "待命", count: 0 };
+}
+
+/** The slice of the Hub the Pet aggregate watches. */
+export interface PetActivityHub {
+  readonly bus: Pick<Bus, "onAny">;
+  listAlarms(): readonly ForemanAlarm[];
+  turnActive(): boolean;
+  listFactories(): readonly Factory[];
+  listWorkers?(request: { readonly factoryId: string }): Promise<
+    | { readonly ok: true; readonly value: { readonly workers: readonly WorkerSnapshot[] } }
+    | { readonly ok: false }
+  >;
+}
+
+const PET_REFRESH_MS = 1500;
+const PET_IDLE_REFRESH_MS = 15_000;
+
+/**
+ * Keeps the Pet aggregate current without fanning out `listWorkers` per streamed frame:
+ * refresh on mount, on worker/alarm/turn events, and on the interval only while workers are
+ * active (at most every 15 s when idle), skipping a refresh while one is in flight.
+ */
+export function watchPetActivity(
+  hub: PetActivityHub,
+  publishActivity: (activity: PetActivity) => void,
+): () => void {
+  let activeWorkers = 0;
+  let lastPublished: PetActivity | null = null;
+  let refreshing = false;
+  let stopped = false;
+  let lastRefreshAt = Date.now();
+
+  const publish = (): void => {
+    const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
+    const next: PetActivity = {
+      ...petActivityFor(openAlarms, hub.turnActive(), activeWorkers),
+      activeWorkers,
+    };
+    if (
+      lastPublished !== null &&
+      lastPublished.mode === next.mode &&
+      lastPublished.count === next.count &&
+      lastPublished.label === next.label &&
+      lastPublished.activeWorkers === next.activeWorkers
+    ) {
+      return;
+    }
+    lastPublished = next;
+    publishActivity(next);
+  };
+
+  const refresh = async (): Promise<void> => {
+    if (stopped || refreshing) return;
+    const listWorkers = hub.listWorkers;
+    if (listWorkers === undefined) {
+      publish();
+      return;
+    }
+    refreshing = true;
+    lastRefreshAt = Date.now();
+    try {
+      const results = await Promise.all(
+        hub.listFactories().map((factory) => listWorkers({ factoryId: factory.id })),
+      );
+      if (stopped) return;
+      activeWorkers = results.reduce(
+        (sum, result) => (result.ok ? sum + workerActivityFor(result.value.workers).active : sum),
+        0,
+      );
+    } finally {
+      refreshing = false;
+    }
+    if (!stopped) publish();
+  };
+
+  publish();
+  void refresh();
+  const off = hub.bus.onAny((event) => {
+    if (event.type === "foreman.worker" || event.type === "foreman.alarm" || event.type === "foreman.turn") {
+      publish();
+      void refresh();
+      return;
+    }
+    if (event.type === "foreman.frame" || event.type === "foreman.episode") publish();
+  });
+  const timer = setInterval(() => {
+    if (activeWorkers > 0) void refresh();
+    else if (Date.now() - lastRefreshAt >= PET_IDLE_REFRESH_MS) void refresh();
+  }, PET_REFRESH_MS);
+  return () => {
+    stopped = true;
+    off();
+    clearInterval(timer);
+  };
 }
 
 /** Calm Chinese copy for a factory-exec refusal code; never echoes paths, stderr or raw codes. */

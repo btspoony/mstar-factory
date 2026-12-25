@@ -285,9 +285,15 @@ test(
         cellId: "c1",
         attemptNo: 1,
         dispatchId: "o1/c1/1",
+        workerProfile: "omp",
       } as const;
       const outcome = await hub.dispatchIntent(FACTORY, context, dispatchText("c1", "Add a badge"));
-      expect(outcome).toEqual({ ok: true, intentId: "o1/c1/1:dispatch", workerAddress: WORKER_ADDRESS });
+      expect(outcome).toEqual({
+        ok: true,
+        intentId: "o1/c1/1:dispatch",
+        dispatched: true,
+        workerAddress: WORKER_ADDRESS,
+      });
 
       expect(fake.state.observed).toEqual([
         { step: "createWorktree", status: "pending" },
@@ -366,7 +372,14 @@ test(
       fake.state.failNextRunWorker = true;
       const failed = await hub.dispatchIntent(
         FACTORY,
-        { factoryId: FACTORY, orderId: "o1", cellId: "c2", attemptNo: 1, dispatchId: "o1/c2/1" },
+        {
+          factoryId: FACTORY,
+          orderId: "o1",
+          cellId: "c2",
+          attemptNo: 1,
+          dispatchId: "o1/c2/1",
+          workerProfile: "omp",
+        },
         dispatchText("c2", "Fail"),
       );
       expect(failed).toEqual({ ok: false, code: "HC_UNAVAILABLE", intentId: "o1/c2/1:dispatch" });

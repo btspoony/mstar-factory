@@ -38,7 +38,8 @@ test("lists workers and shows read output and worktree status/diff without hidin
   await app.press("id:worker-refresh");
   await app.wait(100);
   expect(app.shows("id:worker-row-t101")).toBe(true);
-  expect(app.shows("id:worker-row-t102")).toBe(true);
+  // The refused reclaim still killed t102 first, so the refresh lists only the live worker.
+  expect(app.shows("id:worker-row-t102")).toBe(false);
 
   for (const word of FORBIDDEN_COPY) expect(app.texts().join("\n")).not.toContain(word);
   await app.press("id:worker-panel-close");
@@ -63,4 +64,52 @@ test("kill and reclaim refresh the list and surface the empty state once workers
   await app.press("id:worker-reclaim-t102");
   await app.waitUntil(() => app.shows("id:worker-empty"), { timeout: 10000 });
   expect(app.texts()).toContain("当前没有活跃 Worker");
+});
+
+test("reclaim kills a live worker before removing the worktree and leaves no orphan when remove is refused", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:worker-row-t102"), { timeout: 15000 });
+  await app.press("id:worker-reclaim-t102");
+  await app.waitUntil(() => app.shows("id:worker-error-t102"), { timeout: 10000 });
+  const calls = app.texts().find((text) => text.startsWith("verify:")) ?? "";
+  expect(calls).toContain("verify:wt_bbbbbbbbbbbbbbbb:order-2/cell-b/1");
+  expect(calls.indexOf("kill:t102")).toBeGreaterThan(-1);
+  expect(calls.indexOf("remove:cell-b")).toBeGreaterThan(calls.indexOf("kill:t102"));
+
+  // The kill already ended the live terminal even though the worktree removal was refused.
+  await app.press("id:worker-refresh");
+  await app.waitUntil(() => !app.shows("id:worker-row-t102"), { timeout: 10000 });
+  expect(app.shows("id:worker-row-t101")).toBe(true);
+});
+
+test("a refused kill keeps the row and never removes its worktree", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:worker-row-t101"), { timeout: 15000 });
+  await app.press("id:worker-reclaim-t101");
+  await app.waitUntil(() => app.shows("id:worker-error-t101"), { timeout: 10000 });
+  expect(app.shows("id:worker-row-t101")).toBe(true);
+  const calls = app.texts().find((text) => text.startsWith("verify:")) ?? "";
+  expect(calls).toContain("kill:t101");
+  expect(calls).not.toContain("remove:cell-a");
+  await app.press("id:worker-refresh");
+  await app.wait(100);
+  expect(app.shows("id:worker-row-t101")).toBe(true);
+});
+
+test("a changed HEAD raises BASE_HEAD_CHANGED on status and reclaim while keeping the row", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:worker-row-t101"), { timeout: 15000 });
+  await app.press("id:worker-move-head");
+  await app.press("id:worker-status-t101");
+  await app.waitUntil(() => app.shows("id:worker-error-t101"), { timeout: 10000 });
+  expect(app.texts()).toContain("分支基点已变化，请先确认差异");
+  expect(app.texts()).toContain("BASE_HEAD_CHANGED");
+  expect(app.shows("id:worker-row-t101")).toBe(true);
+
+  await app.press("id:worker-reclaim-t101");
+  await app.wait(100);
+  const calls = app.texts().find((text) => text.startsWith("verify:")) ?? "";
+  expect(calls).not.toContain("kill:t101");
+  expect(calls).not.toContain("remove:cell-a");
+  expect(app.shows("id:worker-row-t101")).toBe(true);
 });

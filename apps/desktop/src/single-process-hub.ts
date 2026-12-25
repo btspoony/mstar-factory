@@ -26,13 +26,19 @@ import {
   type ForemanAlarm,
 } from "../../../packages/hub/src/foreman-alarms.ts";
 import {
+  admitIntent,
+  applyIntentReceipt,
   enforceBaseHeadDelta,
   ensureIntentSchema as ensureIntentTables,
+  intentIdFor,
   listIntents as listIntentRows,
+  parseMstarIntent,
   readBaseHead,
   recordBaseHead,
+  recordIntent,
   runIntentOutbox,
   type ForemanIntent,
+  type IntentAction,
   type IntentContext,
   type IntentOutboxResult,
   type IntentReceipt,
@@ -53,6 +59,7 @@ import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-
 import { openHubStore } from "./store-nsh";
 import {
   createFactoryExec,
+  isWorkerProfile,
   type AttachedRepo,
   type CreateWorktreeRequest,
   type DiffSummary,
@@ -105,13 +112,24 @@ export interface IntentDispatchContext extends IntentContext {
   readonly repoHandle?: string;
   readonly baseRef?: string;
   readonly charterText?: string;
-  readonly workerProfile?: WorkerProfile;
+  readonly workerProfile: WorkerProfile;
   readonly workerName?: string;
   readonly worktreeRequest?: IntentWorktreeRequest;
 }
 
 export type IntentDispatchOutcome =
-  | { readonly ok: true; readonly intentId: string; readonly workerAddress: string }
+  | {
+      readonly ok: true;
+      readonly intentId: string;
+      readonly dispatched: true;
+      readonly workerAddress: string;
+    }
+  | {
+      readonly ok: true;
+      readonly intentId: string;
+      readonly dispatched: false;
+      readonly action: IntentAction;
+    }
   | { readonly ok: false; readonly code: string; readonly intentId?: string };
 
 export type WorkerHeadVerification =
@@ -132,6 +150,10 @@ export interface SingleProcessHubOptions {
   readonly pathsFor?: (factoryId: FactoryId) => FactoryPaths | null;
   readonly mkdir?: (path: string, options: { readonly recursive: boolean }) => Promise<void>;
   readonly factoryExec?: FactoryExecPort | null;
+  /** Supplies the engine-derived dispatch context for a settled Foreman turn; the Hub owns the ids. */
+  readonly intentContext?: (factoryId: FactoryId, ids: IntentContext) => IntentDispatchContext | null;
+  /** Local cell id for turn-driven intents; defaults to "main". */
+  readonly intentCellId?: string;
 }
 
 export interface SingleProcessHub {
@@ -258,6 +280,30 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     report("foreman alarm", reason);
   };
 
+  /** Deterministic local ids for the next turn-driven intent of a factory/cell. */
+  const nextIntentContext = (factoryIdValue: FactoryId): IntentContext => {
+    const handle = db;
+    const cellId = options.intentCellId ?? "main";
+    let attempt = 0;
+    if (handle !== null) {
+      for (const row of listIntentRows(handle, factoryIdValue)) {
+        if (row.cellId !== cellId) continue;
+        const suffix = row.dispatchId.slice(row.dispatchId.lastIndexOf("/") + 1);
+        const parsedAttempt = Number(suffix);
+        if (Number.isInteger(parsedAttempt) && parsedAttempt > attempt) attempt = parsedAttempt;
+      }
+    }
+    const orderId = factoryIdValue;
+    const attemptNo = attempt + 1;
+    return {
+      factoryId: factoryIdValue,
+      orderId,
+      cellId,
+      attemptNo,
+      dispatchId: `${orderId}/${cellId}/${attemptNo}`,
+    };
+  };
+
   const episodeService = (handle: LeaseDb, brainPort: ExternalBrainPort): ForemanEpisodeService =>
     createForemanEpisodeService({
       db: handle,
@@ -267,8 +313,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       emit,
       onAlarm,
       onFrame: (event) => bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame }),
-      onTurnSettled: (event) =>
-        bus.emit({ type: "foreman.turn", factoryId: event.factoryId, status: event.status }),
+      onTurnSettled: (event) => {
+        bus.emit({ type: "foreman.turn", factoryId: event.factoryId, status: event.status });
+        if (event.status === "completed" && event.reply !== undefined && event.reply.length > 0) {
+          void handleTurnReply(event.factoryId, event.reply);
+        }
+      },
       ...(options.sessionRequest === undefined ? {} : { sessionRequest: options.sessionRequest }),
     });
 
@@ -421,10 +471,32 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return { ok: false, code };
     };
     const dispatch = async (intent: ForemanIntent, ctx: IntentContext): Promise<IntentReceipt> => {
+      // Only a dispatch intent reaches the worktree/worker port; other actions are recorded only.
+      if (intent.action !== "dispatch") return { ok: true };
+      let created: WorktreeInfo | null = null;
+      // A failure before a worker starts removes the fresh worktree so the cell stays retryable.
+      const cleanup = async (): Promise<void> => {
+        if (created === null) return;
+        const worktree = created;
+        created = null;
+        try {
+          await factoryExec.removeWorktree({
+            worktreeHandle: worktree.worktreeHandle,
+            expectIdentity: worktree.identity,
+          });
+        } catch {
+          // The original refusal is reported; a cleanup refusal leaves the worktree for 回收.
+        }
+      };
       try {
+        if (!isWorkerProfile(context.workerProfile)) return fail("WORKER_PROFILE_UNSUPPORTED");
         const requested = context.worktreeRequest;
-        const repoHandle =
-          context.repoHandle ?? requested?.repoHandle ?? mountedRepos.values().next().value?.repoHandle;
+        let repoHandle = context.repoHandle ?? requested?.repoHandle;
+        if (repoHandle === undefined) {
+          // Guessing among several mounted repositories could target the wrong one.
+          if (mountedRepos.size > 1) return fail("INVALID_INPUT");
+          repoHandle = mountedRepos.values().next().value?.repoHandle;
+        }
         if (repoHandle === undefined) return fail("REPO_NOT_ATTACHED");
         const baseRef = context.baseRef ?? requested?.baseRef;
         const charterText = context.charterText ?? requested?.charterText;
@@ -436,8 +508,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           ...(charterText !== undefined ? { charterText } : {}),
         });
         if (!worktree.ok) return fail(worktree.code);
-        const head = await factoryExec.worktreeHead(worktree.value.worktreeHandle);
-        if (!head.ok) return fail(head.code);
+        created = worktree.value;
+        const head = await factoryExec.worktreeHead(created.worktreeHandle);
+        if (!head.ok) {
+          await cleanup();
+          return fail(head.code);
+        }
         recordBaseHead(handle, {
           factoryId: ctx.factoryId,
           cellId: ctx.cellId,
@@ -454,13 +530,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           attempt_no: String(ctx.attemptNo),
         };
         const worker = await factoryExec.runWorker({
-          worktreeHandle: worktree.value.worktreeHandle,
-          workerProfile: context.workerProfile ?? "omp",
+          worktreeHandle: created.worktreeHandle,
+          workerProfile: context.workerProfile,
           task: intent.task,
           labels,
           ...(context.workerName !== undefined ? { name: context.workerName } : {}),
         });
-        if (!worker.ok) return fail(worker.code);
+        if (!worker.ok) {
+          await cleanup();
+          return fail(worker.code);
+        }
+        // A worker owns the worktree from here; reclaim removes it, not this failure path.
+        created = null;
         const snapshot: WorkerSnapshot = {
           address: worker.value.address,
           ...(worker.value.name.length > 0 ? { name: worker.value.name } : {}),
@@ -470,6 +551,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         bus.emit({ type: "foreman.worker", factoryId: ctx.factoryId, worker: snapshot });
         return { ok: true, workerAddress: worker.value.address };
       } catch {
+        await cleanup();
         return fail("IO_FAILED");
       }
     };
@@ -480,18 +562,65 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return { ok: false, code: "IO_FAILED" };
     }
     if (!result.ok) {
-      if (dispatchFailure !== null) onAlarm(dispatchFailure, factoryIdValue);
+      const code = dispatchFailure ?? result.code;
+      if (dispatchFailure !== null || !result.code.startsWith("INTENT_")) {
+        onAlarm(code, factoryIdValue);
+      }
       return {
         ok: false,
         code: result.code,
         ...(result.intentId !== undefined ? { intentId: result.intentId } : {}),
       };
     }
+    if (result.intent.action !== "dispatch") {
+      return {
+        ok: true,
+        intentId: result.intentId,
+        dispatched: false,
+        action: result.intent.action,
+      };
+    }
     return {
       ok: true,
       intentId: result.intentId,
+      dispatched: true,
       workerAddress: result.receipt.workerAddress ?? "",
     };
+  };
+
+  /** A settled Foreman reply enters the intent loop; refusals become closed-code alarms only. */
+  const handleTurnReply = async (factoryIdValue: FactoryId, reply: string): Promise<void> => {
+    try {
+      const parsed = parseMstarIntent(reply);
+      if (!parsed.ok) {
+        // A plain conversational reply carries no intent; malformed blocks are protocol refusals.
+        if (parsed.code !== "INTENT_MISSING") onAlarm(parsed.code, factoryIdValue);
+        return;
+      }
+      const handle = db;
+      if (handle === null) return;
+      const ids = nextIntentContext(factoryIdValue);
+      const admitted = admitIntent(parsed.intent, ids);
+      if (!admitted.ok) {
+        onAlarm(admitted.code, factoryIdValue);
+        return;
+      }
+      if (parsed.intent.action !== "dispatch") {
+        const intentId = intentIdFor(ids, parsed.intent.action);
+        recordIntent(handle, { context: ids, intent: parsed.intent, intentId, now: now() });
+        applyIntentReceipt(handle, intentId, { ok: true, now: now() });
+        return;
+      }
+      const context = options.intentContext?.(factoryIdValue, ids) ?? null;
+      if (context === null) {
+        onAlarm("WORKER_PROFILE_UNSUPPORTED", factoryIdValue);
+        return;
+      }
+      await dispatchIntent(factoryIdValue, context, reply);
+    } catch (cause) {
+      report("foreman turn intent failed", cause);
+      onAlarm("IO_FAILED", factoryIdValue);
+    }
   };
 
   const verifyWorkerHead = async (

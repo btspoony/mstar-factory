@@ -11,6 +11,18 @@ export const INTENT_ACTIONS = ["dispatch", "reply", "stop", "none"] as const;
 
 export type IntentAction = (typeof INTENT_ACTIONS)[number];
 
+/**
+ * The engine-neutral Foreman turn preamble: the smallest text that tells a model to answer
+ * with one fenced `mstar-intent` block. It names no engine, host or path.
+ */
+export const INTENT_PROTOCOL_INSTRUCTION = [
+  "mstar-intent/v1 protocol: every reply must contain exactly one fenced block whose info string is mstar-intent and whose body is one JSON object with exactly these four keys:",
+  '{"v":1,"action":"dispatch","cell_id":"main","task":"<non-empty task or reply>"}',
+  "v is 1; action is one of dispatch, reply, stop, none; cell_id and task are non-empty strings.",
+  'Use action "dispatch" only to start a worker on cell_id; use "reply", "stop" or "none" otherwise.',
+  "No other mstar-intent block, extra key or info string is allowed.",
+].join("\n");
+
 export interface ForemanIntent {
   readonly v: 1;
   readonly action: IntentAction;

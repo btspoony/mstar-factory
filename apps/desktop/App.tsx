@@ -9,8 +9,8 @@ import { ForemanConsole } from "./src/components/ForemanConsole";
 import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
-import { petActivityFor, workerActivityFor } from "./src/console-state";
-import { createFactoryExec } from "./src/factory-exec";
+import { watchPetActivity } from "./src/console-state";
+import { createFactoryExec, type WorkerProfile } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
@@ -52,6 +52,16 @@ function engineLabel(): string {
   return id !== null ? agentName(id) : (journey()?.selectedEngine ?? "驱动引擎");
 }
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
+
+/** The closed driving-engine whitelist mapped to the worker driver it may launch. */
+const ENGINE_WORKER_PROFILES: Readonly<Record<string, WorkerProfile>> = {
+  omp: "omp",
+  codex: "codex",
+  claude: "claude",
+  dsh: "dsh",
+  pi: "pi",
+  opencode: "opencode",
+};
 
 const PET_SIZE = 64;
 const PET_MARGIN = 16;
@@ -213,6 +223,11 @@ function Shell() {
         };
       },
       factoryExec: createFactoryExec(),
+      intentContext: (_factoryId, ids) => {
+        const engineId = appliedEngineId();
+        if (engineId === null || !Object.hasOwn(ENGINE_WORKER_PROFILES, engineId)) return null;
+        return { ...ids, workerProfile: ENGINE_WORKER_PROFILES[engineId]! };
+      },
     });
     let cancelled = false;
     let attempts = 0;
@@ -240,59 +255,7 @@ function Shell() {
       petActivity.set({ mode: "idle", label: "待命", count: 0 });
       return;
     }
-    let activeWorkers = 0;
-    let seq = 0;
-    const publish = () => {
-      const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
-      const next: PetActivity = {
-        ...petActivityFor(openAlarms, hub.turnActive(), activeWorkers),
-        activeWorkers,
-      };
-      const prev = petActivity();
-      if (
-        prev.mode !== next.mode ||
-        prev.count !== next.count ||
-        prev.label !== next.label ||
-        prev.activeWorkers !== next.activeWorkers
-      ) {
-        petActivity.set(next);
-      }
-    };
-    const refresh = async () => {
-      const request = ++seq;
-      const listWorkers = hub.listWorkers;
-      if (listWorkers !== undefined) {
-        const results = await Promise.all(
-          hub.listFactories().map((factory) => listWorkers({ factoryId: factory.id })),
-        );
-        if (request !== seq) return;
-        activeWorkers = results.reduce(
-          (sum, result) => (result.ok ? sum + workerActivityFor(result.value.workers).active : sum),
-          0,
-        );
-      }
-      publish();
-    };
-    publish();
-    void refresh();
-    const off = hub.bus.onAny((event) => {
-      if (
-        event.type === "foreman.worker" ||
-        event.type === "foreman.frame" ||
-        event.type === "foreman.alarm" ||
-        event.type === "foreman.episode" ||
-        event.type === "foreman.turn"
-      ) {
-        publish();
-        void refresh();
-      }
-    });
-    const timer = setInterval(() => void refresh(), 1500);
-    return () => {
-      seq += 1;
-      off();
-      clearInterval(timer);
-    };
+    return watchPetActivity(hub, (next) => petActivity.set(next));
   });
   // The tray offers updates only after setup: before it, no update or Settings path exists.
   effect(() => {

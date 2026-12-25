@@ -26,6 +26,7 @@ import type {
   ExternalBrainTarget,
 } from "./external-brain-port.ts";
 import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL } from "./foreman-episode.ts";
+import { INTENT_PROTOCOL_INSTRUCTION } from "./foreman-intent.ts";
 import {
   EPISODE_BOUNDS,
   TURN_REFUSALS,
@@ -275,7 +276,9 @@ describe("resident episode", () => {
     await idle(episode);
 
     const baseline = composeEpisodeBaseline({ standing: FOREMAN_STANDING, tail: [] });
-    expect(brain.sessions[0]?.prompts[0]).toBe(`${baseline}\n[baseline end]\nhello`);
+    expect(brain.sessions[0]?.prompts[0]).toBe(
+      `${INTENT_PROTOCOL_INSTRUCTION}\n\n${baseline}\n[baseline end]\nhello`,
+    );
     expect(rows(db, "reply").map((row) => row.text)).toEqual(["hello world"]);
     expect(rows(db, "human").map((row) => row.text)).toEqual(["hello"]);
     expect(episode.isOpen()).toBe(true);
