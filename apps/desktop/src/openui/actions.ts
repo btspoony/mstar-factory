@@ -100,30 +100,65 @@ const FORBIDDEN_URL_NAMES = new Set([
   "href",
 ]);
 
-const DECISION_OPTION_KEYS: ReadonlySet<string> = new Set([
-  ...DECISION_CARD_PRESELECTION_FIELD_SET,
-  "optionId",
-  "option_id",
-  "choice",
-  "choiceId",
-  "choice_id",
+const UNSAFE_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
 ]);
 
-const DANGEROUS_URL_PATTERN = /(?:https?:\/\/|javascript:|vbscript:|data:text\/html)/i;
+const DECISION_OPTION_KEYS_LOWER: ReadonlySet<string> = new Set([
+  ...[...DECISION_CARD_PRESELECTION_FIELD_SET].map((k) => k.toLowerCase()),
+  "optionid",
+  "option_id",
+  "choice",
+  "choiceid",
+  "choice_id",
+  "selectedoptionid",
+  "defaultoption",
+  "defaultoptionid",
+  "preselected",
+  "selected",
+]);
+
+const DANGEROUS_URL_PATTERN = /(?:^\/\/|(?:https?|javascript|vbscript|data|file|ftp|wss?):)/i;
 const HTML_OR_SCRIPT_PATTERN = /(?:<\s*script\b|<\/?[a-z][a-z0-9-]*\b[^>]*>|\beval\s*\(|\bnew\s+Function\b)/i;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function sanitizeValue(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeValue(item, depth + 1));
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      if (UNSAFE_KEYS.has(key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      out[key] = sanitizeValue(value[key], depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeParams(input: unknown): Record<string, unknown> {
+  if (!isPlainRecord(input)) return {};
+  return sanitizeValue(input, 0) as Record<string, unknown>;
+}
+
 function containsDangerousUrlOrInjection(
   value: unknown,
   depth = 0,
 ): "url" | "injection" | null {
-  if (depth > 8 || value === null || value === undefined) return null;
+  if (depth > 8) return "injection";
+  if (value === null || value === undefined) return null;
   if (typeof value === "string") {
-    if (DANGEROUS_URL_PATTERN.test(value)) return "url";
-    if (HTML_OR_SCRIPT_PATTERN.test(value)) return "injection";
+    const trimmed = value.trim();
+    if (DANGEROUS_URL_PATTERN.test(trimmed)) return "url";
+    if (HTML_OR_SCRIPT_PATTERN.test(trimmed)) return "injection";
     return null;
   }
   if (Array.isArray(value)) {
@@ -134,9 +169,11 @@ function containsDangerousUrlOrInjection(
     return null;
   }
   if (isPlainRecord(value)) {
-    for (const [k, v] of Object.entries(value)) {
+    for (const k of Object.keys(value)) {
+      if (UNSAFE_KEYS.has(k)) continue;
+      if (!Object.prototype.hasOwnProperty.call(value, k)) continue;
       if (HTML_OR_SCRIPT_PATTERN.test(k)) return "injection";
-      const hit = containsDangerousUrlOrInjection(v, depth + 1);
+      const hit = containsDangerousUrlOrInjection(value[k], depth + 1);
       if (hit !== null) return hit;
     }
   }
@@ -144,7 +181,8 @@ function containsDangerousUrlOrInjection(
 }
 
 function containsHardcodedDecisionOption(value: unknown, depth = 0): string | null {
-  if (depth > 6 || value === null || value === undefined) return null;
+  if (depth > 6) return "<max_depth_exceeded>";
+  if (value === null || value === undefined) return null;
   if (Array.isArray(value)) {
     for (const item of value) {
       const hit = containsHardcodedDecisionOption(item, depth + 1);
@@ -153,8 +191,16 @@ function containsHardcodedDecisionOption(value: unknown, depth = 0): string | nu
     return null;
   }
   if (isPlainRecord(value)) {
-    for (const [key, val] of Object.entries(value)) {
-      if (DECISION_OPTION_KEYS.has(key) && val !== undefined && val !== null && val !== "") {
+    for (const key of Object.keys(value)) {
+      if (UNSAFE_KEYS.has(key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      const val = value[key];
+      if (
+        DECISION_OPTION_KEYS_LOWER.has(key.toLowerCase()) &&
+        val !== undefined &&
+        val !== null &&
+        val !== ""
+      ) {
         return key;
       }
       const nested = containsHardcodedDecisionOption(val, depth + 1);
@@ -239,7 +285,7 @@ export function validateOpenUIAction(
     };
   }
 
-  if (DANGEROUS_URL_PATTERN.test(rawAction)) {
+  if (DANGEROUS_URL_PATTERN.test(rawAction.trim())) {
     return {
       ok: false,
       code: "ACTION_URL_FORBIDDEN",
@@ -279,9 +325,7 @@ export function validateOpenUIAction(
     };
   }
 
-  const params: Record<string, unknown> = isPlainRecord(input.params)
-    ? { ...input.params }
-    : {};
+  const params: Record<string, unknown> = sanitizeParams(input.params);
   if (inlineMessage !== undefined && params.message === undefined) {
     params.message = inlineMessage;
   }

@@ -17,6 +17,8 @@ export interface DynamicSurfaceSlotViewProps
   readonly surfaces?: readonly OpenUISurfaceItem[];
   readonly liveSource?: LiveRefDataSource;
   readonly narrow?: boolean;
+  readonly decisionSelections?: Readonly<Record<string, string | null>>;
+  readonly onSelectDecisionOption?: (key: string, optionId: string) => void;
   readonly onAction?: OpenUIActionHandler;
   readonly onPinToggle?: (surfaceId: string, nextPinned: boolean) => void;
   readonly onDismiss?: (surfaceId: string) => void;
@@ -53,6 +55,8 @@ export function DynamicSurfaceSlot(props: DynamicSurfaceSlotViewProps) {
           liveSource={props.liveSource ?? EMPTY_LIVE_SOURCE}
           narrow={props.narrow}
           assistantName={props.context?.assistantName}
+          decisionSelections={props.decisionSelections}
+          onSelectDecisionOption={props.onSelectDecisionOption}
           onAction={props.onAction ?? NOOP_ACTION}
           onPinToggle={props.onPinToggle}
           onDismiss={props.onDismiss}

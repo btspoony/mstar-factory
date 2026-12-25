@@ -498,3 +498,160 @@ test("prompt thinking guard enforces F4 baseline and exposes 6 smoke scenarios",
   expect(OPENUI_SYSTEM_PREFIX.includes("root = CanvasBoard(")).toBe(true);
   expect(hasForbiddenUiText(OPENUI_SYSTEM_PREFIX)).toBe(false);
 });
+
+test("SEC-02: ActionBar decide_l2 rejects case-insensitive option keys and deep nesting fails closed", () => {
+  for (const key of ["OptionId", "CHOICE", "SelectedOptionId", "Preselected", "DefaultOptionId"]) {
+    const res = validateOpenUIAction(
+      { label: "shortcut", action: "decide_l2", params: { cardId: "l2-1", [key]: "hold" } },
+      "ActionBar",
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("ACTION_DECIDE_L2_PRESELECTION_FORBIDDEN");
+    }
+  }
+
+  // Deep nesting > 6 must fail closed (rejected instead of silently returning ok).
+  let deepAt7: Record<string, unknown> = { cardId: "l2-1" };
+  for (let i = 0; i < 7; i++) {
+    deepAt7 = { nested: deepAt7 };
+  }
+  const deepRes7 = validateOpenUIAction(
+    { label: "deep", action: "decide_l2", params: deepAt7 },
+    "ActionBar",
+  );
+  expect(deepRes7.ok).toBe(false);
+  if (!deepRes7.ok) {
+    expect(deepRes7.code).toBe("ACTION_DECIDE_L2_PRESELECTION_FORBIDDEN");
+  }
+
+  let deepAt9: Record<string, unknown> = { cardId: "l2-1" };
+  for (let i = 0; i < 9; i++) {
+    deepAt9 = { nested: deepAt9 };
+  }
+  const deepRes9 = validateOpenUIAction(
+    { label: "deep9", action: "decide_l2", params: deepAt9 },
+    "ActionBar",
+  );
+  expect(deepRes9.ok).toBe(false);
+  if (!deepRes9.ok) {
+    expect(deepRes9.code).toBe("ACTION_INJECTION_FORBIDDEN");
+  }
+
+  // Parameterless ActionBar decide_l2 stays navigationOnly: true.
+  const navOnly = validateOpenUIAction(
+    { label: "前往拍板", action: "decide_l2", params: { cardId: "l2-1" } },
+    "ActionBar",
+  );
+  expect(navOnly.ok).toBe(true);
+  if (navOnly.ok && navOnly.value.action === "decide_l2") {
+    expect(navOnly.value.navigationOnly).toBe(true);
+  }
+});
+
+test("SEC-03: blocks dangerous URL schemes and invalid ArtifactLink paths/ids", () => {
+  for (const badUrl of [
+    "data:text/plain;base64,SGVsbG8=",
+    "file:///etc/passwd",
+    "ftp://example.com/a",
+    "ws://localhost:8080/ws",
+    "wss://evil.example/ws",
+    "  //evil.com/phish",
+    "vbscript:msgbox(1)",
+  ]) {
+    const res = validateOpenUIAction(
+      { action: "open_mstar_view", params: { path: badUrl } },
+      "ActionBar",
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("ACTION_URL_FORBIDDEN");
+    }
+  }
+
+  for (const badLink of [
+    `ArtifactLink("bad-dotdot", "mstar_view", "f-alpha", "n1", "docs/../secret.md")`,
+    `ArtifactLink("bad-abs", "mstar_view", "f-alpha", "n1", "/etc/passwd")`,
+    `ArtifactLink("bad-query", "mstar_view", "f-alpha", "n1", "docs/a.md?x=1")`,
+    `ArtifactLink("bad-hash", "mstar_view", "f-alpha", "n1", "docs/a.md#top")`,
+    `ArtifactLink("bad-proto", "mstar_view", "f-alpha", "n1", "//evil.com/x")`,
+    `ArtifactLink("bad-data", "mstar_view", "f-alpha", "n1", "data:text/plain,hi")`,
+    `ArtifactLink("bad-fid", "mstar_view", "../f-alpha", "n1", "docs/a.md")`,
+    `ArtifactLink("bad-nid", "mstar_view", "f-alpha", "n1?x=1", "docs/a.md")`,
+    `ArtifactLink("bad-pid", "mstar_view", "f-alpha", "n1", "docs/a.md", "p1#frag")`,
+  ]) {
+    const parsed = parseOpenUIReply({
+      text: `root = CanvasBoard("Links", [${badLink}])`,
+      source: "assistant",
+    });
+    expect(parsed.kind).toBe("board");
+    if (parsed.kind === "board") {
+      expect((parsed.root.props.children as unknown[]).length).toBe(0);
+      expect(parsed.warnings.some((w) => w.code === "ARTIFACT_LINK_REJECTED")).toBe(true);
+    }
+  }
+});
+
+test("SEC-04: strips __proto__, constructor, and prototype without polluting Object.prototype", () => {
+  const nastyParams = JSON.parse(
+    '{"factoryId":"f-alpha","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"evil":2}}',
+  ) as Record<string, unknown>;
+  const actionRes = validateOpenUIAction(
+    { label: "safe", action: "open_mstar_view", params: nastyParams },
+    "ActionBar",
+  );
+  expect(actionRes.ok).toBe(true);
+  if (actionRes.ok) {
+    expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, "__proto__")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, "constructor")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, "prototype")).toBe(false);
+    expect(actionRes.value.params.factoryId).toBe("f-alpha");
+  }
+  expect(({} as Record<string, unknown>).polluted).toBe(undefined);
+
+  const dsl = `root = CanvasBoard("Proto", [
+    Callout("hello", "info"),
+    ActionBar([{
+      label: "open",
+      action: "open_mstar_view",
+      params: { factoryId: "f-alpha", "__proto__": { polluted: true }, "constructor": { bad: 1 }, "prototype": { evil: 2 } }
+    }])
+  ])`;
+  const parsed = parseOpenUIReply({ text: dsl, source: "assistant" });
+  expect(parsed.kind).toBe("board");
+  if (parsed.kind === "board") {
+    const bar = (parsed.root.props.children as { props: { actions: { params: Record<string, unknown> }[] } }[])[1];
+    expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, "__proto__")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, "constructor")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, "prototype")).toBe(false);
+  }
+  expect(({} as Record<string, unknown>).polluted).toBe(undefined);
+});
+
+test("W4: Query(\"factory.live\", { factoryId: \"f1\" }) preserves factoryId scope through AST unwrap", () => {
+  const topLevelDsl = [
+    `q = Query("factory.live", { factoryId: "f1" })`,
+    `root = CanvasBoard("Scoped", [FactoryLiveCard("f1", null, "F1", "note", q)])`,
+  ].join("\n");
+  const parsed = parseOpenUIReply({ text: topLevelDsl, source: "assistant" });
+  expect(parsed.kind).toBe("board");
+  if (parsed.kind === "board") {
+    const card = (parsed.root.props.children as { props: { queryRef?: string } }[])[0];
+    expect(card.props.queryRef).toContain("factoryId");
+    expect(card.props.queryRef).toContain("f1");
+    expect(parsed.liveRefs.length).toBe(1);
+    expect(parsed.liveRefs[0].name).toBe("factory.live");
+    expect(parsed.liveRefs[0].factoryId).toBe("f1");
+  }
+
+  const stringExprDsl = `root = CanvasBoard("ScopedStr", [
+    FactoryLiveCard("f1", null, "F1", "note", "Query(\\"factory.live\\", { factoryId: \\"f1\\" })")
+  ])`;
+  const parsedStr = parseOpenUIReply({ text: stringExprDsl, source: "assistant" });
+  expect(parsedStr.kind).toBe("board");
+  if (parsedStr.kind === "board") {
+    expect(parsedStr.liveRefs.length).toBe(1);
+    expect(parsedStr.liveRefs[0].name).toBe("factory.live");
+    expect(parsedStr.liveRefs[0].factoryId).toBe("f1");
+  }
+});

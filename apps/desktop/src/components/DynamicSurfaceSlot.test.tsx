@@ -98,10 +98,14 @@ test("DecisionCard enforces zero preselection and switches to resolved state on 
     { timeout: 10000 },
   );
 
-  // Live resolution flips card to green confirmation record automatically.
+  // Live resolution via allL2Cards flips card to green confirmation record
+  // while pendingL2Cards stays empty (inbox.pending metric drops to 0).
   await app.press("id:resolve-live-l2");
   await app.waitUntil(() => app.shows("id:openui-decision-resolved-card-l2-1"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("已选「确认接入」");
+  const resolvedBody = app.texts().join("\n");
+  expect(resolvedBody).toContain("已选「确认接入」");
+  expect(resolvedBody).toContain("待拍板 L2");
+  expect(app.texts()).toContain("0");
 });
 
 test("Safe actions and header pin/dismiss buttons dispatch exact payloads", async () => {

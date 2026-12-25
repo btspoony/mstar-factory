@@ -38,17 +38,21 @@ import {
   createDefaultWorkTemplateSnapshot,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
-  parseAssistantTransientSurface,
   projectContextSegments,
   projectFactoryClusters,
   projectL2Cards,
   type CanvasNodeItem,
   type FactoryClusterItem,
   type GateEventSource,
+  type HydratedCanvasSurface,
   type L2ResolvedRecord,
 } from "../console-state-v3";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
+import {
+  parseOpenUIReply,
+  type OpenUIParseOutcome,
+} from "../openui/parser";
 import type {
   OpenUIActionMeta,
   OpenUISurfaceItem,
@@ -185,6 +189,41 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const highlightedL2Id = signal<string | null>(null);
   const pinnedSurfaces = signal<readonly OpenUISurfaceItem[]>([]);
   const dismissedSurfaceIds = signal<readonly string[]>([]);
+  const openuiDecisionSelections = signal<Readonly<Record<string, string | null>>>({});
+
+  const OPENUI_PARSE_CACHE_MAX = 100;
+  const openuiParseCache = new Map<string, OpenUIParseOutcome>();
+  const parseAssistantTransientCached = (input: {
+    readonly text: string;
+    readonly surfaceId: string;
+    readonly streaming: boolean;
+  }): HydratedCanvasSurface | null => {
+    if (typeof input.text !== "string" || input.text.trim().length === 0) return null;
+    const cacheKey = `${input.surfaceId}\0assistant\0${input.text}\0${input.streaming}`;
+    let parsed = openuiParseCache.get(cacheKey);
+    if (parsed === undefined) {
+      parsed = parseOpenUIReply({
+        text: input.text,
+        source: "assistant",
+        surfaceId: input.surfaceId,
+        streaming: input.streaming,
+      });
+      if (openuiParseCache.size >= OPENUI_PARSE_CACHE_MAX) {
+        const oldestKey = openuiParseCache.keys().next().value;
+        if (oldestKey !== undefined) openuiParseCache.delete(oldestKey);
+      }
+      openuiParseCache.set(cacheKey, parsed);
+    }
+    if (parsed.kind !== "board" && parsed.kind !== "fallback") {
+      return null;
+    }
+    return {
+      surfaceId: input.surfaceId,
+      outcome: parsed,
+      pinned: false,
+      streaming: input.streaming,
+    };
+  };
 
   const localAssistantName = signal(DEFAULT_ASSISTANT_NAME);
   const activeView = signal<ConsoleViewId>("canvas");
@@ -622,7 +661,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       for (const entry of snapshot.entries) {
         if (entry.role === "foreman") {
           const surfaceId = `assistant-${factoryId}-${entry.sequence}`;
-          const parsedSurface = parseAssistantTransientSurface({
+          const parsedSurface = parseAssistantTransientCached({
             text: entry.text,
             surfaceId,
             streaming: false,
@@ -659,7 +698,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       const draft = streamingText()[factoryId];
       if (draft) {
         const streamSurfaceId = `stream-${factoryId}`;
-        const parsedStream = parseAssistantTransientSurface({
+        const parsedStream = parseAssistantTransientCached({
           text: draft,
           surfaceId: streamSurfaceId,
           streaming: true,
@@ -760,6 +799,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const liveSource = (): LiveRefDataSource => ({
     clusters: clusters(),
     pendingL2Cards: pendingL2Cards(),
+    allL2Cards: l2Cards(),
     gateEvents: gateEvents(),
     selectedFactoryId: selected()?.factoryId ?? null,
     selectedNodeId: selectedNodeId(),
@@ -768,6 +808,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const dynamicSurfaces = (): readonly OpenUISurfaceItem[] => {
     const pinned = pinnedSurfaces();
     const pinnedIdSet = new Set(pinned.map((item) => item.surfaceId));
+    const pinnedDslSet = new Set(pinned.map((item) => item.outcome.dsl.trim()));
     const dismissedSet = new Set(dismissedSurfaceIds());
     const transient: OpenUISurfaceItem[] = [];
     const streamingFactories = new Set<string>();
@@ -777,14 +818,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     for (const [factoryId, draft] of Object.entries(streamingText())) {
       if (!draft) continue;
       const surfaceId = `stream-${factoryId}`;
-      const parsed = parseAssistantTransientSurface({
+      const parsed = parseAssistantTransientCached({
         text: draft,
         surfaceId,
         streaming: true,
       });
       if (parsed === null) continue;
       streamingFactories.add(factoryId);
-      if (!pinnedIdSet.has(surfaceId) && !dismissedSet.has(surfaceId)) {
+      const dslTrimmed = parsed.outcome.dsl.trim();
+      if (
+        !pinnedIdSet.has(surfaceId) &&
+        !pinnedDslSet.has(dslTrimmed) &&
+        !dismissedSet.has(surfaceId)
+      ) {
         transient.push(parsed);
       }
     }
@@ -795,13 +841,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         const entry = snapshot.entries[i];
         if (entry.role !== "foreman") continue;
         const surfaceId = `assistant-${factoryId}-${entry.sequence}`;
-        const parsed = parseAssistantTransientSurface({
+        const parsed = parseAssistantTransientCached({
           text: entry.text,
           surfaceId,
           streaming: false,
         });
         if (parsed === null) continue;
-        if (!pinnedIdSet.has(surfaceId) && !dismissedSet.has(surfaceId)) {
+        const dslTrimmed = parsed.outcome.dsl.trim();
+        if (
+          !pinnedIdSet.has(surfaceId) &&
+          !pinnedDslSet.has(dslTrimmed) &&
+          !dismissedSet.has(surfaceId)
+        ) {
           transient.push(parsed);
         }
         break;
@@ -1385,6 +1436,20 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const hub = props.hub;
     switch (action.action) {
       case "decide_l2": {
+        if (action.navigationOnly === true) {
+          if (meta.originComponent !== "ActionBar") {
+            const msg = "已拒绝未确认或非 DecisionCard 发起的 L2 决策动作。";
+            composerStatus.set(msg);
+            inspectorActionNotice.set(msg);
+            return;
+          }
+          const targetCardId =
+            typeof action.params.cardId === "string" && action.params.cardId.length > 0
+              ? action.params.cardId
+              : undefined;
+          jumpToL2(targetCardId);
+          return;
+        }
         if (
           meta.originComponent !== "DecisionCard" ||
           meta.humanConfirmed !== true ||
@@ -1407,39 +1472,45 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           cardId !== undefined
             ? l2Cards().find((item) => item.id === cardId)
             : undefined;
-        const bundle =
-          meta.decisionBundle ??
-          matchingCard?.bundle ??
-          (typeof action.params.bundle === "string"
-            ? action.params.bundle
-            : undefined);
-        const factoryId =
-          matchingCard?.factoryId ??
-          (typeof action.params.factoryId === "string"
-            ? action.params.factoryId
-            : selected()?.factoryId ?? "");
-        const nodeId =
-          matchingCard?.nodeId ??
-          (typeof action.params.nodeId === "string"
-            ? action.params.nodeId
-            : factoryId);
+        if (matchingCard === undefined) {
+          const msg = "未找到对应的实时 L2 待拍板卡片，已拒绝执行决策。";
+          composerStatus.set(msg);
+          inspectorActionNotice.set(msg);
+          return;
+        }
+        if (matchingCard.factoryId === "global") {
+          const msg = "全局告警请通过顶部告警条或 L2 卡片确认。";
+          composerStatus.set(msg);
+          inspectorActionNotice.set(msg);
+          return;
+        }
+        if (!matchingCard.options.some((opt) => opt.id === chosenOptionId)) {
+          const msg = "所选决策选项不在权威 L2 卡片选项列表中，已拒绝执行。";
+          composerStatus.set(msg);
+          inspectorActionNotice.set(msg);
+          return;
+        }
+        if (hub === null) {
+          composerStatus.set("当前未连接驱动引擎，无法记录 L2 拍板。");
+          return;
+        }
 
         void (async () => {
           let synced = false;
           let syncNote: string | null = null;
           try {
             const recorded = await activePorts().mstarView.recordDecision({
-              factoryId,
-              nodeId,
-              decisionId: cardId ?? "openui-decision",
+              factoryId: matchingCard.factoryId,
+              nodeId: matchingCard.nodeId,
+              decisionId: matchingCard.id,
               optionId: chosenOptionId,
               humanConfirmed: true,
               source: "owner_click",
-              ...(bundle !== undefined ? { bundle } : {}),
-              ...(matchingCard?.decisionKey !== undefined
+              ...(matchingCard.bundle !== undefined ? { bundle: matchingCard.bundle } : {}),
+              ...(matchingCard.decisionKey !== undefined
                 ? { key: matchingCard.decisionKey }
                 : {}),
-              ...(matchingCard?.revision !== undefined
+              ...(matchingCard.revision !== undefined
                 ? { revision: matchingCard.revision }
                 : {}),
               action: chosenOptionId,
@@ -1452,25 +1523,24 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             if (disposed || props.hub !== hub) return;
           }
 
-          if (matchingCard !== undefined && hub !== null) {
-            const ok = await hub.acknowledgeAlarm(matchingCard.id);
-            if (disposed || props.hub !== hub) return;
-            if (ok) {
-              l2Resolved.set({
-                ...l2Resolved(),
-                [matchingCard.id]: {
-                  optionId: chosenOptionId,
-                  resolvedAt: formatClockTime(Date.now()),
-                  synced,
-                  syncNote,
-                },
-              });
-              if (highlightedL2Id() === matchingCard.id) {
-                highlightedL2Id.set(null);
-              }
+          const ok = await hub.acknowledgeAlarm(matchingCard.id);
+          if (disposed || props.hub !== hub) return;
+          if (ok) {
+            l2Resolved.set({
+              ...l2Resolved(),
+              [matchingCard.id]: {
+                optionId: chosenOptionId,
+                resolvedAt: formatClockTime(Date.now()),
+                synced,
+                syncNote,
+              },
+            });
+            if (highlightedL2Id() === matchingCard.id) {
+              highlightedL2Id.set(null);
             }
-            await loadSnapshot(hub, isDisposed);
           }
+          await loadSnapshot(hub, isDisposed);
+          if (disposed || props.hub !== hub) return;
           composerStatus.set(
             syncNote ??
               (synced
@@ -1492,11 +1562,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             : factoryId;
         const matchedNode = findCanvasNodeById(nodeId, factoryId || undefined);
         if (matchedNode !== null) {
-          void handleOpenMStarView(matchedNode).then(() => {
-            if (inspectorActionNotice() !== null) {
-              composerStatus.set(inspectorActionNotice()!);
-            }
-          });
+          void handleOpenMStarView(matchedNode)
+            .then(() => {
+              if (disposed || props.hub !== hub) return;
+              if (inspectorActionNotice() !== null) {
+                composerStatus.set(inspectorActionNotice()!);
+              }
+            })
+            .catch(() => {
+              if (disposed || props.hub !== hub) return;
+              composerStatus.set("打开 MStar View 失败，请稍后重试。");
+            });
           return;
         }
         void activePorts()
@@ -1520,6 +1596,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             if (disposed || props.hub !== hub) return;
             inspectorActionNotice.set(res.message);
             composerStatus.set(res.message);
+          })
+          .catch(() => {
+            if (disposed || props.hub !== hub) return;
+            composerStatus.set("打开 MStar View 失败，请稍后重试。");
           });
         return;
       }
@@ -1538,11 +1618,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           typeof action.params.address === "string" && action.params.address.trim().length > 0
             ? action.params.address.trim()
             : matchedNode?.addr ?? nodeId;
-        void handleTakeoverHerdr(address, factoryId, nodeId).then(() => {
-          if (inspectorActionNotice() !== null) {
-            composerStatus.set(inspectorActionNotice()!);
-          }
-        });
+        void handleTakeoverHerdr(address, factoryId, nodeId)
+          .then(() => {
+            if (disposed || props.hub !== hub) return;
+            if (inspectorActionNotice() !== null) {
+              composerStatus.set(inspectorActionNotice()!);
+            }
+          })
+          .catch(() => {
+            if (disposed || props.hub !== hub) return;
+            composerStatus.set("聚焦 Herdr 失败，请稍后重试。");
+          });
         return;
       }
 
@@ -1650,6 +1736,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           dynamicSurfaceContext={dynamicSurfaceContext()}
           dynamicSurfaces={dynamicSurfaces()}
           liveSource={liveSource()}
+          openuiDecisionSelections={openuiDecisionSelections()}
+          onSelectOpenUIDecisionOption={(key, optionId) => {
+            openuiDecisionSelections.set({
+              ...openuiDecisionSelections(),
+              [key]: optionId,
+            });
+          }}
           onOpenUIAction={handleOpenUIAction}
           onPinSurface={handlePinSurface}
           onDismissSurface={handleDismissSurface}

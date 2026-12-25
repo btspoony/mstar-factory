@@ -37,6 +37,8 @@ export interface CanvasStageProps {
   readonly dynamicSurfaceContext?: DynamicSurfaceContext;
   readonly dynamicSurfaces?: readonly OpenUISurfaceItem[];
   readonly liveSource?: LiveRefDataSource;
+  readonly openuiDecisionSelections?: Readonly<Record<string, string | null>>;
+  readonly onSelectOpenUIDecisionOption?: (key: string, optionId: string) => void;
   readonly onOpenUIAction?: OpenUIActionHandler;
   readonly onPinSurface?: (surfaceId: string, nextPinned: boolean) => void;
   readonly onDismissSurface?: (surfaceId: string) => void;
@@ -711,6 +713,8 @@ export function CanvasStage(props: CanvasStageProps) {
             surfaces={props.dynamicSurfaces}
             liveSource={props.liveSource}
             narrow={isNarrow()}
+            decisionSelections={props.openuiDecisionSelections}
+            onSelectDecisionOption={props.onSelectOpenUIDecisionOption}
             onAction={props.onOpenUIAction}
             onPinToggle={props.onPinSurface}
             onDismiss={props.onDismissSurface}

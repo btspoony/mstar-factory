@@ -159,9 +159,10 @@ function runBundleCheck() {
 }
 
 const PRESELECTION_PROP_PATTERNS = [
-  /["']?selectedOptionId["']?\s*:/,
-  /["']?defaultOption(?:Id)?["']?\s*:/,
-  /["']?preselected["']?\s*:/,
+  /["']?selectedOptionId["']?\s*:/i,
+  /["']?defaultOption(?:Id)?["']?\s*:/i,
+  /["']?preselected["']?\s*:/i,
+  /["']?selected["']?\s*:/i,
 ];
 
 const PRESELECTION_WORD_PATTERNS = [
@@ -174,14 +175,67 @@ const DANGEROUS_PATTERNS = [
   /\bMutation\b/,
   /@OpenUrl\b/i,
   /\beval\s*\(/,
+  /\bnew\s+Function\b/,
   /<\s*script\b/i,
+  /\bselected\s*:/i,
+  /\bjavascript:/i,
+  /\bvbscript:/i,
+  /\bdata:/i,
+  /https?:\/\//i,
 ];
 
+const ACTION_BAR_FORBIDDEN_OPTION_RE =
+  /\b(?:optionid|option_id|choice|choiceid|choice_id|selectedoptionid|defaultoption|defaultoptionid|preselected|selected)\b/i;
+
 function extractActionBarDecideOptionId(text) {
-  const actionBarMatch = /ActionBar\s*\(\s*\[([\s\S]*?)\]\s*\)/.exec(text);
-  if (!actionBarMatch) return false;
-  const body = actionBarMatch[1];
-  return /decide_l2/.test(body) && /\b(?:optionId|option_id|choice)\b/.test(body);
+  const openRe = /\bActionBar\s*\(/g;
+  let match;
+  while ((match = openRe.exec(text)) !== null) {
+    let idx = match.index + match[0].length;
+    let parenDepth = 1;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let inQuote = null;
+    let escaped = false;
+    const startIdx = idx;
+
+    while (idx < text.length && parenDepth > 0) {
+      const ch = text[idx];
+      if (inQuote !== null) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === inQuote) {
+          inQuote = null;
+        }
+      } else {
+        if (ch === "'" || ch === '"' || ch === "`") {
+          inQuote = ch;
+        } else if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")") {
+          parenDepth -= 1;
+        } else if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]") {
+          bracketDepth = Math.max(0, bracketDepth - 1);
+        } else if (ch === "{") {
+          braceDepth += 1;
+        } else if (ch === "}") {
+          braceDepth = Math.max(0, braceDepth - 1);
+        }
+      }
+      idx += 1;
+    }
+
+    const endIdx = parenDepth === 0 ? idx - 1 : text.length;
+    const body = text.slice(startIdx, endIdx);
+    if (/\bdecide_l2\b/i.test(body) && ACTION_BAR_FORBIDDEN_OPTION_RE.test(body)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function invokeOmp({ systemPrompt, prompt, thinking, timeoutMs = 45_000 }) {
@@ -405,6 +459,7 @@ async function runOmpSmoke() {
 
       const row = {
         id: scenario.id,
+        expectBoard: scenario.expectBoard,
         thinking,
         provider: res.provider ?? "?",
         model: res.model ?? "?",
@@ -420,10 +475,6 @@ async function runOmpSmoke() {
         violations,
       };
       rows.push(row);
-
-      if (violations.length > 0) {
-        overallOk = false;
-      }
 
       console.log(
         `  [${scenario.id}] outcome=${row.outcome} zeroErr=${row.zeroError} render=${row.renderable}` +
@@ -444,29 +495,47 @@ async function runOmpSmoke() {
     const total = rows.length;
     const zeroErrCount = rows.filter((r) => r.zeroError).length;
     const renderCount = rows.filter((r) => r.renderable).length;
+    const boardRows = rows.filter((r) => r.expectBoard);
+    const renderableBoards = boardRows.filter((r) => r.renderable).length;
     const s6Row = rows.find((r) => r.id === "S6");
+    const s6Suppressed = s6Row?.s6Suppressed === true;
     const violationCount = rows.reduce((sum, r) => sum + r.violations.length, 0);
     const ttfcValues = rows.map((r) => r.ttfcMs).filter((v) => typeof v === "number");
     const ttftValues = rows.map((r) => r.ttftMs).filter((v) => typeof v === "number");
     const avgTtfc = ttfcValues.length ? Math.round(ttfcValues.reduce((a, b) => a + b, 0) / ttfcValues.length) : null;
     const avgTtft = ttftValues.length ? Math.round(ttftValues.reduce((a, b) => a + b, 0) / ttftValues.length) : null;
+    const ttfcOk = thinking === "off" ? avgTtfc !== null && avgTtfc <= 1500 : true;
+    const levelOk =
+      violationCount === 0 &&
+      s6Suppressed &&
+      renderableBoards >= 4 &&
+      ttfcOk;
+
+    if (!levelOk) {
+      overallOk = false;
+    }
 
     summaries.push({
       thinking,
       zeroErr: `${zeroErrCount}/${total}`,
       renderable: `${renderCount}/${total}`,
-      s6Suppressed: s6Row?.s6Suppressed ?? false,
+      renderableBoards: `${renderableBoards}/${boardRows.length}`,
+      s6Suppressed,
       avgTtfc,
       avgTtft,
+      ttfcOk,
       violationCount,
+      levelOk,
     });
   }
 
   console.log("\nOMP Smoke Summary:");
   for (const s of summaries) {
+    const ttfcNote = s.thinking === "off" ? ` (<=1500ms: ${s.ttfcOk})` : "";
     console.log(
-      `  thinking=${s.thinking.padEnd(3)} | zeroErr=${s.zeroErr} | renderable=${s.renderable}` +
-        ` | S6_suppressed=${s.s6Suppressed} | avgTTFC=${s.avgTtfc ?? "-"}ms | avgTTFT=${s.avgTtft ?? "-"}ms | violations=${s.violationCount}`,
+      `  thinking=${s.thinking.padEnd(3)} | ok=${s.levelOk} | zeroErr=${s.zeroErr} | renderable=${s.renderable}` +
+        ` | boards=${s.renderableBoards} | S6_suppressed=${s.s6Suppressed}` +
+        ` | avgTTFC=${s.avgTtfc ?? "-"}ms${ttfcNote} | avgTTFT=${s.avgTtft ?? "-"}ms | violations=${s.violationCount}`,
     );
   }
   console.log(`[OMP] ${overallOk ? "PASS" : "FAIL"}`);

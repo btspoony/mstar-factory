@@ -58,6 +58,8 @@ export interface OpenUISurfaceRendererProps {
   readonly liveSource: LiveRefDataSource;
   readonly narrow?: boolean;
   readonly assistantName?: string;
+  readonly decisionSelections?: Readonly<Record<string, string | null>>;
+  readonly onSelectDecisionOption?: (key: string, optionId: string) => void;
   readonly onAction: OpenUIActionHandler;
   readonly onPinToggle?: (surfaceId: string, nextPinned: boolean) => void;
   readonly onDismiss?: (surfaceId: string) => void;
@@ -97,12 +99,28 @@ function asChildNodes(value: unknown): readonly SanitizedOpenUINode[] {
 }
 
 export function OpenUISurfaceRenderer(props: OpenUISurfaceRendererProps) {
-  // Keeps in-progress human selections isolated per renderer instance so live
-  // snapshot updates never wipe an unconfirmed DecisionCard choice.
-  const decisionSelections = signal<Readonly<Record<string, string | null>>>({});
+  // Keeps in-progress human selections isolated per renderer instance when
+  // uncontrolled so live snapshot updates never wipe an unconfirmed choice.
+  const localDecisionSelections = signal<Readonly<Record<string, string | null>>>({});
 
-  function selectDecisionOption(cardKey: string, optionId: string): void {
-    decisionSelections.set({ ...decisionSelections(), [cardKey]: optionId });
+  function selectDecisionOption(surfaceId: string, cardKey: string, optionId: string): void {
+    const fullKey = `${surfaceId}:${cardKey}`;
+    if (props.onSelectDecisionOption) {
+      props.onSelectDecisionOption(fullKey, optionId);
+    } else {
+      localDecisionSelections.set({
+        ...localDecisionSelections(),
+        [fullKey]: optionId,
+      });
+    }
+  }
+
+  function currentDecisionSelection(surfaceId: string, cardKey: string): string | null {
+    const fullKey = `${surfaceId}:${cardKey}`;
+    if (props.onSelectDecisionOption) {
+      return props.decisionSelections?.[fullKey] ?? null;
+    }
+    return localDecisionSelections()[fullKey] ?? null;
   }
 
   function renderNode(
@@ -240,8 +258,10 @@ export function OpenUISurfaceRenderer(props: OpenUISurfaceRendererProps) {
             tone={tone}
             options={options}
             liveSource={props.liveSource}
-            selectedOptionId={decisionSelections()[cardKey] ?? null}
-            onSelectOption={selectDecisionOption}
+            selectedOptionId={currentDecisionSelection(boardMeta.surfaceId, cardKey)}
+            onSelectOption={(ck, optionId) =>
+              selectDecisionOption(boardMeta.surfaceId, ck, optionId)
+            }
             onConfirm={(payload) => {
               props.onAction(
                 {

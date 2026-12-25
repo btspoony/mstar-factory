@@ -118,34 +118,33 @@ function makeLiveSource(opts: {
     },
   ];
 
-  const pendingL2Cards: readonly L2DecisionCardItem[] = [
-    {
-      id: "card-l2-1",
-      factoryId: "mstar",
-      nodeId: "mstar:o1",
-      shortLabel: "发布看板预设",
-      tone: "attention",
-      badge: "L2 待拍板 · 需确认",
-      title: "mstar-factory：确认发布动态看板预设",
-      action: "将 12 个预设组件接入画布插槽",
-      target: "mstar-factory",
-      scope: "DynamicSurfaceSlot 渲染层",
-      risk: "仅影响受控白名单区域",
-      reversible: "可随时收起或取消钉住",
-      options: [
-        { id: "opt-approve", label: "确认接入", detail: "按当前白名单渲染" },
-        { id: "opt-hold", label: "暂缓接入", detail: "保持静态空槽" },
-      ],
-      selectedOptionId: null,
-      resolvedOptionId: opts.resolvedOptionId,
-      resolvedAt: opts.resolvedOptionId ? "19:35" : null,
-      bundle: "bundle-openui-1",
-    },
-  ];
+  const l2Card: L2DecisionCardItem = {
+    id: "card-l2-1",
+    factoryId: "mstar",
+    nodeId: "mstar:o1",
+    shortLabel: "发布看板预设",
+    tone: "attention",
+    badge: "L2 待拍板 · 需确认",
+    title: "mstar-factory：确认发布动态看板预设",
+    action: "将 12 个预设组件接入画布插槽",
+    target: "mstar-factory",
+    scope: "DynamicSurfaceSlot 渲染层",
+    risk: "仅影响受控白名单区域",
+    reversible: "可随时收起或取消钉住",
+    options: [
+      { id: "opt-approve", label: "确认接入", detail: "按当前白名单渲染" },
+      { id: "opt-hold", label: "暂缓接入", detail: "保持静态空槽" },
+    ],
+    selectedOptionId: null,
+    resolvedOptionId: opts.resolvedOptionId,
+    resolvedAt: opts.resolvedOptionId ? "19:35" : null,
+    bundle: "bundle-openui-1",
+  };
 
   return {
     clusters,
-    pendingL2Cards,
+    pendingL2Cards: opts.resolvedOptionId ? [] : [l2Card],
+    allL2Cards: [l2Card],
     gateEvents: [{ id: "g1", at: "19:30", text: "gate-ok", zeroToken: true }],
     selectedFactoryId: "mstar",
     selectedNodeId: "mstar:o1",

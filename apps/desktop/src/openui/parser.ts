@@ -105,11 +105,39 @@ export interface ParseOpenUIReplyInput {
 
 const FENCE_OPEN_RE = /(?:^|\n)[ \t]*```openui(?:-lang)?[ \t]*(?:\n|$)/i;
 const ROOT_CANVAS_RE = /(?:^|\n)[ \t]*root[ \t]*=[ \t]*CanvasBoard[ \t]*\(/;
-const DANGEROUS_ARTIFACT_URL_RE = /(?:https?:\/\/|javascript:|vbscript:|data:text\/html)/i;
+const DANGEROUS_ARTIFACT_URL_RE = /(?:^\/\/|(?:https?|javascript|vbscript|data|file|ftp|wss?):)/i;
 const HTML_TAG_RE = /<\s*\/?[a-z][a-z0-9-]*\b[^>]*>/i;
+const UNSAFE_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isUnsafeArtifactField(raw: unknown): boolean {
+  if (raw === undefined) return false;
+  if (typeof raw !== "string") return true;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return false;
+  if (DANGEROUS_ARTIFACT_URL_RE.test(trimmed)) return true;
+  if (HTML_TAG_RE.test(trimmed)) return true;
+  if (trimmed.startsWith("/") || trimmed.includes("//")) return true;
+  if (trimmed.includes("?") || trimmed.includes("#")) return true;
+  if (trimmed.includes("..")) return true;
+  return false;
+}
+
+function sanitizeObject(value: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    if (UNSAFE_KEYS.has(key)) continue;
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    out[key] = value[key];
+  }
+  return out;
 }
 
 /**
@@ -153,12 +181,33 @@ export function extractOpenUIDsl(text: string): string | null {
   return null;
 }
 
+function formatQueryCallExpr(
+  rawQueryName: string,
+  scopeSource: Record<string, unknown>,
+): string {
+  const scopeParts: string[] = [];
+  for (const scopeKey of ["factoryId", "laneId", "nodeId"] as const) {
+    const scopeVal = scopeSource[scopeKey];
+    if (typeof scopeVal === "string" && scopeVal.trim().length > 0) {
+      scopeParts.push(`${scopeKey}: ${JSON.stringify(scopeVal.trim())}`);
+    }
+  }
+  if (scopeParts.length > 0) {
+    return `Query("${rawQueryName}", { ${scopeParts.join(", ")} })`;
+  }
+  return `Query("${rawQueryName}")`;
+}
+
 /** Unwraps `@openuidev/lang-core` AST value nodes into plain JS values. */
-function unwrapAstValue(value: unknown, depth = 0): unknown {
+function unwrapAstValue(
+  value: unknown,
+  depth = 0,
+  queryMap?: ReadonlyMap<string, string>,
+): unknown {
   if (depth > 12 || value === null || value === undefined) return value;
   if (isElementNode(value)) return value;
   if (Array.isArray(value)) {
-    return value.map((item) => unwrapAstValue(item, depth + 1));
+    return value.map((item) => unwrapAstValue(item, depth + 1, queryMap));
   }
   if (!isPlainRecord(value)) return value;
 
@@ -174,40 +223,61 @@ function unwrapAstValue(value: unknown, depth = 0): unknown {
         return null;
       case "Arr":
         return Array.isArray(value.els)
-          ? value.els.map((el) => unwrapAstValue(el, depth + 1))
+          ? value.els.map((el) => unwrapAstValue(el, depth + 1, queryMap))
           : [];
       case "Obj": {
         const out: Record<string, unknown> = {};
         if (Array.isArray(value.entries)) {
           for (const entry of value.entries) {
-            if (Array.isArray(entry) && typeof entry[0] === "string") {
-              out[entry[0]] = unwrapAstValue(entry[1], depth + 1);
+            if (
+              Array.isArray(entry) &&
+              typeof entry[0] === "string" &&
+              !UNSAFE_KEYS.has(entry[0])
+            ) {
+              out[entry[0]] = unwrapAstValue(entry[1], depth + 1, queryMap);
             }
           }
         }
         return out;
       }
+      case "RuntimeRef": {
+        if (
+          value.refType === "query" &&
+          typeof value.n === "string" &&
+          queryMap !== undefined
+        ) {
+          const resolved = queryMap.get(value.n);
+          if (resolved !== undefined) return resolved;
+        }
+        return value;
+      }
       case "Comp": {
         const name = typeof value.name === "string" ? value.name : "";
         const params: Record<string, unknown> = {};
         if (isPlainRecord(value.mappedProps)) {
-          for (const [pk, pv] of Object.entries(value.mappedProps)) {
-            params[pk] = unwrapAstValue(pv, depth + 1);
+          for (const pk of Object.keys(value.mappedProps)) {
+            if (UNSAFE_KEYS.has(pk)) continue;
+            if (!Object.prototype.hasOwnProperty.call(value.mappedProps, pk)) continue;
+            params[pk] = unwrapAstValue(value.mappedProps[pk], depth + 1, queryMap);
           }
         }
         if (name === "Query") {
           const rawQueryName = Array.isArray(value.args) && value.args.length > 0
-            ? unwrapAstValue(value.args[0], depth + 1)
+            ? unwrapAstValue(value.args[0], depth + 1, queryMap)
             : params.name;
           if (typeof rawQueryName === "string") {
-            return `Query("${rawQueryName}")`;
+            const rawScope = Array.isArray(value.args) && value.args.length > 1
+              ? unwrapAstValue(value.args[1], depth + 1, queryMap)
+              : undefined;
+            const scopeSource = isPlainRecord(rawScope) ? rawScope : params;
+            return formatQueryCallExpr(rawQueryName, scopeSource);
           }
         }
         if (name === "ToAssistant") {
           const msg = typeof params.message === "string"
             ? params.message
             : Array.isArray(value.args) && value.args.length > 0
-              ? String(unwrapAstValue(value.args[0], depth + 1) ?? "")
+              ? String(unwrapAstValue(value.args[0], depth + 1, queryMap) ?? "")
               : "";
           return { action: "@ToAssistant", params: { message: msg } };
         }
@@ -222,8 +292,10 @@ function unwrapAstValue(value: unknown, depth = 0): unknown {
   }
 
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = unwrapAstValue(v, depth + 1);
+  for (const k of Object.keys(value)) {
+    if (UNSAFE_KEYS.has(k)) continue;
+    if (!Object.prototype.hasOwnProperty.call(value, k)) continue;
+    out[k] = unwrapAstValue(value[k], depth + 1, queryMap);
   }
   return out;
 }
@@ -259,8 +331,10 @@ function scanTextGuardrails(
     return;
   }
   if (isPlainRecord(value) && !isElementNode(value)) {
-    for (const val of Object.values(value)) {
-      scanTextGuardrails(val, component, warnings, depth + 1);
+    for (const key of Object.keys(value)) {
+      if (UNSAFE_KEYS.has(key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+      scanTextGuardrails(value[key], component, warnings, depth + 1);
     }
   }
 }
@@ -268,6 +342,7 @@ function scanTextGuardrails(
 interface SanitizeState {
   componentCount: number;
   readonly warnings: OpenUIWarning[];
+  readonly queryMap: ReadonlyMap<string, string>;
 }
 
 function sanitizeActionBarItems(
@@ -288,13 +363,13 @@ function sanitizeActionBarItems(
     }
     const rawActionField = unwrapped.action;
     let actionName = "";
-    let params = isPlainRecord(unwrapped.params) ? { ...unwrapped.params } : undefined;
+    let params = isPlainRecord(unwrapped.params) ? sanitizeObject(unwrapped.params) : undefined;
     if (typeof rawActionField === "string") {
       actionName = rawActionField;
     } else if (isPlainRecord(rawActionField) && typeof rawActionField.action === "string") {
       actionName = rawActionField.action;
       if (isPlainRecord(rawActionField.params)) {
-        params = { ...(params ?? {}), ...rawActionField.params };
+        params = sanitizeObject({ ...(params ?? {}), ...sanitizeObject(rawActionField.params) });
       }
     }
     const check = validateOpenUIAction(
@@ -361,7 +436,11 @@ function sanitizeElement(
   const typeName = el.typeName;
   const sanitizedProps: Record<string, unknown> = {};
 
-  for (const [key, rawVal] of Object.entries(el.props ?? {})) {
+  const rawProps = el.props ?? {};
+  for (const key of Object.keys(rawProps)) {
+    if (UNSAFE_KEYS.has(key)) continue;
+    if (!Object.prototype.hasOwnProperty.call(rawProps, key)) continue;
+    const rawVal = rawProps[key];
     if (typeName === "DecisionCard" && DECISION_CARD_PRESELECTION_FIELD_SET.has(key)) {
       state.warnings.push({
         code: "DECISION_CARD_PRESELECTION_STRIPPED",
@@ -388,7 +467,7 @@ function sanitizeElement(
       continue;
     }
 
-    const unwrapped = unwrapAstValue(rawVal);
+    const unwrapped = unwrapAstValue(rawVal, 0, state.queryMap);
 
     if (key === "queryRef" && typeof unwrapped === "string") {
       const parsedQuery = parseLiveRefQueryExpr(unwrapped);
@@ -407,7 +486,7 @@ function sanitizeElement(
     if (typeName === "MetricStrip" && key === "items" && Array.isArray(unwrapped)) {
       sanitizedProps.items = unwrapped.map((item) => {
         if (!isPlainRecord(item)) return item;
-        const nextItem = { ...item };
+        const nextItem = sanitizeObject(item);
         if (typeof nextItem.queryRef === "string") {
           const parsedQuery = parseLiveRefQueryExpr(nextItem.queryRef);
           if (!parsedQuery.ok) {
@@ -430,7 +509,10 @@ function sanitizeElement(
       sanitizedProps.options = unwrapped.map((opt) => {
         if (!isPlainRecord(opt)) return opt;
         const cleanedOpt: Record<string, unknown> = {};
-        for (const [ok, ov] of Object.entries(opt)) {
+        for (const ok of Object.keys(opt)) {
+          if (UNSAFE_KEYS.has(ok)) continue;
+          if (!Object.prototype.hasOwnProperty.call(opt, ok)) continue;
+          const ov = opt[ok];
           if (DECISION_CARD_PRESELECTION_FIELD_SET.has(ok)) {
             state.warnings.push({
               code: "DECISION_CARD_PRESELECTION_STRIPPED",
@@ -451,19 +533,20 @@ function sanitizeElement(
 
   if (typeName === "ArtifactLink") {
     const targetType = sanitizedProps.targetType;
-    const path = typeof sanitizedProps.path === "string" ? sanitizedProps.path : "";
-    const label = typeof sanitizedProps.label === "string" ? sanitizedProps.label : "";
+    const label = typeof sanitizedProps.label === "string" ? sanitizedProps.label.trim() : "";
     if (
       (targetType !== "mstar_view" && targetType !== "mind") ||
-      DANGEROUS_ARTIFACT_URL_RE.test(path) ||
       DANGEROUS_ARTIFACT_URL_RE.test(label) ||
-      HTML_TAG_RE.test(path) ||
-      HTML_TAG_RE.test(label)
+      HTML_TAG_RE.test(label) ||
+      isUnsafeArtifactField(sanitizedProps.path) ||
+      isUnsafeArtifactField(sanitizedProps.factoryId) ||
+      isUnsafeArtifactField(sanitizedProps.nodeId) ||
+      isUnsafeArtifactField(sanitizedProps.planId)
     ) {
       state.warnings.push({
         code: "ARTIFACT_LINK_REJECTED",
         component: "ArtifactLink",
-        message: "Dropped ArtifactLink with invalid targetType or unsafe URL/HTML.",
+        message: "Dropped ArtifactLink with invalid targetType or unsafe URL/path/HTML.",
       });
       return null;
     }
@@ -529,7 +612,16 @@ function finalizeParseResult(
     );
   }
 
-  const state: SanitizeState = { componentCount: 0, warnings };
+  const queryMap = new Map<string, string>();
+  for (const stmt of parseResult.queryStatements ?? []) {
+    const queryName = unwrapAstValue(stmt.toolAST, 0, queryMap);
+    if (typeof queryName !== "string" || queryName.trim().length === 0) continue;
+    const rawArgs = stmt.argsAST !== null ? unwrapAstValue(stmt.argsAST, 0, queryMap) : undefined;
+    const scopeSource = isPlainRecord(rawArgs) ? rawArgs : {};
+    queryMap.set(stmt.statementId, formatQueryCallExpr(queryName.trim(), scopeSource));
+  }
+
+  const state: SanitizeState = { componentCount: 0, warnings, queryMap };
   const sanitizedRoot = sanitizeElement(parseResult.root, 1, state);
   if (sanitizedRoot === null) {
     return buildFallback(surfaceId, dsl, "CanvasBoard root dropped by safety sanitizer", warnings);

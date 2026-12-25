@@ -530,7 +530,8 @@ export function DecisionCard(props: DecisionCardProps) {
   const effectiveCardId = () => props.cardId ?? props.cardKey;
   const matchingLiveCard = (): L2DecisionCardItem | null => {
     const targetId = effectiveCardId();
-    return props.liveSource.pendingL2Cards.find((card) => card.id === targetId) ?? null;
+    const pool = props.liveSource.allL2Cards ?? props.liveSource.pendingL2Cards;
+    return pool.find((card) => card.id === targetId) ?? null;
   };
   const isResolved = () => {
     const live = matchingLiveCard();

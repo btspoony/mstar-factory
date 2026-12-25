@@ -49,6 +49,7 @@ export type LiveRefParseResult =
 export interface LiveRefDataSource {
   readonly clusters: readonly FactoryClusterItem[];
   readonly pendingL2Cards: readonly L2DecisionCardItem[];
+  readonly allL2Cards?: readonly L2DecisionCardItem[];
   readonly gateEvents?: readonly HubGateEventLine[];
   readonly selectedFactoryId?: string | null;
   readonly selectedNodeId?: string | null;
