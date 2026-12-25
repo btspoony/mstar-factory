@@ -2,7 +2,7 @@
 
 Status: proposed — decided; the resume and fork capability of the three CLI hosts is unmeasured, and no relay enters a phase before this record is implemented
 Date: 2026-12-02
-Depends on: proposed/architecture/2026-12-02-work-order-dispatch-reliability.md, proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md (A-6)
+Depends on: proposed/architecture/2026-12-02-work-order-dispatch-reliability.md, rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md (A-6)
 
 ## Problem
 
@@ -86,4 +86,4 @@ The hand-off is the departing leader's account and is treated as input to the ne
 - A relay under a hung leader loses the hand-off. Accepted: the bound protects the worktree from two live leaders, and a cold new leader costs tokens, not correctness.
 - A fresh relay pays full price for its context. Borne by the repair round it is charged as.
 - `last_synced_turn` relies on the meaning of the `hc` `turn` counter, which A-9 already depends on; if a host does not surface it, the column keeps its last written value and a crash resume falls back to re-sending the last repair order, which is idempotent because that order's budget row already exists.
-- Phase 0 mounts nine tools, not ten; the schema-cost measurement in `proposed/architecture/2026-12-01-foreman-tool-carrier.md` is taken on that surface.
+- Phase 0 mounts nine tools, not ten; the schema-cost measurement in `rejected/architecture/2026-12-01-foreman-tool-carrier.md` is taken on that surface.

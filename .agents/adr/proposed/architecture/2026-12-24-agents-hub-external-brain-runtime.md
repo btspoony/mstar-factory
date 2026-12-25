@@ -2,7 +2,7 @@
 
 Status: proposed — Owner-locked cutover direction that replaces the managed dsh runtime, dsh version/composition pinning and dsh-specific sign-in/tool carriers, pending implementation and upstream NSHM API confirmation
 Date: 2026-12-24
-Supersedes: `archived/architecture/2026-12-03-managed-dsh-runtime-supervision.md`, `archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md`, `proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`, `proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`, `proposed/architecture/2026-12-01-foreman-tool-carrier.md`
+Supersedes: `archived/architecture/2026-12-03-managed-dsh-runtime-supervision.md`, `archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md`, `rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md`, `rejected/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`, `rejected/architecture/2026-12-01-foreman-tool-carrier.md`
 
 ## Problem
 
@@ -22,7 +22,7 @@ The system adopts Scheme A (single-process NSH Hub) and replaces the dsh-bound b
 2. **User-availability-first, zero-extra-friction Foreman boundary.**
    - Once the user selects an external Harness, Factory adds no setup friction: no Cordis patch, no stripping or disabling of the external Harness's built-in tools, and no injected custom host plugin (`factory-carrier-plugin` is not replaced by another plugin).
    - Safety comes from Factory's deterministic boundaries rather than from restricting the Harness's model-visible tool list:
-     - **Single-writer SQLite ledger:** orders, cells, the intent ledger, alarms and archives are written only by Factory through SQLite. An intent is persisted to the Factory ledger before any business effect is claimed from it — the intent-first invariant from `proposed/architecture/2026-12-01-foreman-tool-carrier.md` survives the retirement of its dsh tool carrier.
+     - **Single-writer SQLite ledger:** orders, cells, the intent ledger, alarms and archives are written only by Factory through SQLite. An intent is persisted to the Factory ledger before any business effect is claimed from it — the intent-first invariant from `rejected/architecture/2026-12-01-foreman-tool-carrier.md` survives the retirement of its dsh tool carrier.
      - **External deterministic merge gates:** merges and releases pass deterministic external checks, never model narration.
      - **HC worker terminal isolation:** workers run in isolated terminals supervised by `hc` (see decision 4).
      - **`agents-hub` zero-credential hosting and `ReclaimProof` reclamation:** session teardown must return `ReclaimProof` evidence (`tree_exit == Gone`) for the closed brain session's process tree.

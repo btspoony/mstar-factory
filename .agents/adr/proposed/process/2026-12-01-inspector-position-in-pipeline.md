@@ -16,7 +16,7 @@ Two constraints shape the fix. `SHIPPED` is deterministic state, so it may come 
 
 **inspector reviews the PR; the human merges.** The webhook fires inspector; the harness `reviewed-bot` criterion applies unchanged — check `mstar-inspector review` = `success` on the current head and no blocking finding. `merge_human_gate: "always"` is unchanged: only a human merges.
 
-**`SHIPPED` by patrol.** A deterministic patrol turn — no model reasoning, the deterministic channel of `proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md` — reads the PR through the GitHub API with a read-only credential held at park level. When the response says `merged: true`, the factory's state machine writes `SHIPPED` and `ship_evidence: { pr_url, merged_at, merged_by }` into the charter. The `auto_prune` clock starts only here.
+**`SHIPPED` by patrol.** A deterministic patrol turn — no model reasoning, the deterministic channel of `rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md` — reads the PR through the GitHub API with a read-only credential held at park level. When the response says `merged: true`, the factory's state machine writes `SHIPPED` and `ship_evidence: { pr_url, merged_at, merged_by }` into the charter. The `auto_prune` clock starts only here.
 
 **Hotline fallback.** When the patrol cannot read GitHub — no credential, or API failures past a bound — the human confirms the merge in the hotline and the foreman records `SHIPPED` with the PR URL already in the charter. A confirmation is a human message; the transcript is the evidence.
 

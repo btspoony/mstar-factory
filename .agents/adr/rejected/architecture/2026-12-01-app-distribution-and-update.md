@@ -3,7 +3,7 @@
 Status: rejected — Node is installed by the application into its data directory instead of travelling as a signed sidecar, and the whole-bundle updater is Native Shell's; the pinned dsh install, the `hc` policy and the version-lock model this record decided are carried forward by the record that replaces it
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
-Depends on: `rejected/architecture/2026-12-01-hub-node-runtime-distribution.md` (A-21), `rejected/architecture/2026-12-01-pet-shell-technology.md` (A-26), `implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md` (A-11), `proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md` (A-27), `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
+Depends on: `rejected/architecture/2026-12-01-hub-node-runtime-distribution.md` (A-21), `rejected/architecture/2026-12-01-pet-shell-technology.md` (A-26), `implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md` (A-11), `rejected/architecture/2026-12-01-onboarding-foreman-account-sign-in.md` (A-27), `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
 
 ## Problem
 
@@ -57,7 +57,7 @@ One premise this decision rests on was verified in source: herdr-app connects to
 
 - **herdr-app visibility of factory terminals.** Verified in source: herdr-app attaches to the default core. Not verified: that a terminal without a pane is shown in herdr-app's agent list without the factory calling `agent.focus` or writing a `herdr.space` label. Phase 0 must-test; if it is not shown, the takeover path already writes `herdr.space` (`proposed/architecture/2026-12-01-hc-session-isolation-model.md`) and that becomes the only route to a pane.
 - **The `hc` minimum-version assertion fails on a machine with an older core.** The app refuses to create terminals and raises `ESCALATE_ALARM`; the owner updates `hc`. Borne by the alarm naming the found and the required version.
-- **Onboarding needs the network** for the dsh install and for the sign-in (`proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`). Mitigated by the offline-package source for dsh; the sign-in needs the network by nature.
+- **Onboarding needs the network** for the dsh install and for the sign-in (`rejected/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`). Mitigated by the offline-package source for dsh; the sign-in needs the network by nature.
 - **A dsh re-install loses the owner's grant.** Mitigated by preserving `.credentials.yaml` explicitly; asserted by the acceptance criterion above.
 - **Node upgrades and dsh's engines window.** A Node bump outside `^24.22.3 || >=26.13.1` is refused by npm at install time; the bundled Node and the locked dsh move together in the app-version mapping, and CI installs the lock with the bundled Node before shipping.
 - **macOS signing and notarization.** A bundled Node sidecar must be signed with the same identity as the app or Gatekeeper rejects the first launch; the sidecar is signed in CI with the release identity.

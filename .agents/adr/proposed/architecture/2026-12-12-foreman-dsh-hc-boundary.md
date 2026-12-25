@@ -125,7 +125,7 @@ Migration obligations:
 
 ## References
 
-- `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` — the external brain runtime, zero-friction boundary, `factory-mcp` retirement and role locks (supersedes `proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`).
+- `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` — the external brain runtime, zero-friction boundary, `factory-mcp` retirement and role locks (supersedes `rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md`).
 - [The factory is positioned as a third layer](../../proposed/feature/2026-12-02-factory-positioning-layers.md) — neither harness nor only orchestrator.
 - `proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md` — the factory reads and writes no harness store; gate evidence is acceptance. Its P42/P43 process-plane reading is superseded here.
 - [HC session isolation model](../../proposed/architecture/2026-12-01-hc-session-isolation-model.md) — one shared core, labels at creation, reconciliation and report-only symmetric difference.
