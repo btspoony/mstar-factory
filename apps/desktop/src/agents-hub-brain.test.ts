@@ -43,6 +43,7 @@ function adaptation(
     supportedProfiles: [...supportedProfiles],
     profileBindings: [],
     catalogAvailable: false,
+    catalogTier: "unavailable",
   };
 }
 
