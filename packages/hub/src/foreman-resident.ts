@@ -349,7 +349,8 @@ export function createRestartRecovery(
         if (hasIntentTable) {
           reconcileStalePendingIntents(db, {
             maxAgeMs: 0,
-            now: cutoffMs,
+            cutoffMs,
+            now: now(),
           });
         }
         return unproven;

@@ -677,12 +677,15 @@ export const CRASH_RECOVERY_STALE_PENDING = "CRASH_RECOVERY_STALE_PENDING" as co
 
 export interface ReconcileStalePendingOptions {
   readonly maxAgeMs: number;
+  /** Optional explicit staleness cutoff (ms) overriding `now - maxAgeMs` while `now` stamps `updated_at`. */
+  readonly cutoffMs?: number;
   readonly now?: number;
 }
 
 /**
  * Startup-safe crash recovery sweep: transitions `pending` rows in `foreman_intents` strictly
- * older than `maxAgeMs` to `failed` with `{ ok: false, code: "CRASH_RECOVERY_STALE_PENDING" }`.
+ * older than the cutoff (`options.cutoffMs ?? now - maxAgeMs`) to `failed` with
+ * `{ ok: false, code: "CRASH_RECOVERY_STALE_PENDING" }`.
  * Uses an atomic `WHERE status = 'pending'` predicate per row so repeated calls are idempotent.
  */
 export function reconcileStalePendingIntents(
@@ -692,8 +695,11 @@ export function reconcileStalePendingIntents(
   if (!Number.isFinite(options.maxAgeMs) || options.maxAgeMs < 0) {
     throw new Error("maxAgeMs must be a non-negative finite number");
   }
+  if (options.cutoffMs !== undefined && !Number.isFinite(options.cutoffMs)) {
+    throw new Error("cutoffMs must be a finite number");
+  }
   const nowMs = options.now ?? Date.now();
-  const cutoffMs = nowMs - options.maxAgeMs;
+  const cutoffMs = options.cutoffMs ?? nowMs - options.maxAgeMs;
   const updatedAt = new Date(nowMs).toISOString();
   const receipt = JSON.stringify({
     ok: false,
