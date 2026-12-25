@@ -95,6 +95,11 @@ function createFakeHub(): SingleProcessHub {
         bus.emit({ type: "foreman.alarm", alarm });
         return { status: "refused", reason: "latched" };
       }
+      if (text.includes("立即失败")) {
+        pushEntry(factoryId, "turn-failed", "");
+        bus.emit({ type: "foreman.turn", factoryId, status: "failed" });
+        return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
+      }
       working.add(factoryId);
       emitFrame(factoryId, { kind: "thought", text: "先核对目录结构" });
       emitFrame(factoryId, { kind: "tool_call", callId: "call-1", name: "list_files" });

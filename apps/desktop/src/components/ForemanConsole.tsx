@@ -381,15 +381,33 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     foreman.set(captured.state);
     const command = captured.command;
     if (command === null || command.kind !== "message") return;
+    untracked(() => {
+      const nextWorking = new Set(workingIds());
+      nextWorking.add(command.factoryId);
+      workingIds.set(nextWorking);
+      const nextDrafts = { ...streamingText() };
+      delete nextDrafts[command.factoryId];
+      streamingText.set(nextDrafts);
+      rebuild(nextWorking);
+    });
+    const clearWorking = (): void => {
+      untracked(() => {
+        const nextWorking = new Set(workingIds());
+        nextWorking.delete(command.factoryId);
+        workingIds.set(nextWorking);
+        const nextDrafts = { ...streamingText() };
+        delete nextDrafts[command.factoryId];
+        streamingText.set(nextDrafts);
+        rebuild(nextWorking);
+      });
+    };
     try {
       const admission = await hub.sendMessage(command.factoryId as FactoryId, command.text);
-      if (props.hub !== hub) return;
+      if (props.hub !== hub) {
+        clearWorking();
+        return;
+      }
       if (admission.status === "admitted" || admission.status === "duplicate") {
-        if (admission.status === "admitted") {
-          const nextWorking = new Set(workingIds());
-          nextWorking.add(command.factoryId);
-          workingIds.set(nextWorking);
-        }
         foreman.set(
           applyMessageReceipt(foreman(), {
             factoryId: command.factoryId,
@@ -399,6 +417,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           }).state,
         );
       } else {
+        clearWorking();
         foreman.set(
           applyMessageReceipt(foreman(), {
             factoryId: command.factoryId,
@@ -411,6 +430,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       await loadSnapshot(hub, () => false);
     } catch {
+      clearWorking();
       if (props.hub !== hub) return;
       foreman.set(
         applyMessageReceipt(foreman(), {

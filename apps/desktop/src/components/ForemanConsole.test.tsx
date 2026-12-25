@@ -169,6 +169,33 @@ test("a natural turn completion unlocks the composer and keeps the roster row re
   expectCleanCopy(app.texts());
 });
 
+test("an immediately failing turn unlocks the composer and accepts a follow-up send", async () => {
+  const app = await ready();
+  await createFactoryViaUi(app, "立即失败工厂");
+  expect(app.count("id:factory-row-factory-1")).toBe(1);
+
+  await app.paste("id:composer-input", { text: "请立即失败这轮回复" });
+  await app.press("id:composer-send");
+  await app.waitUntil(
+    () => app.shows("id:conversation-failed-2") && app.texts().includes("回复未完成"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.enabled("id:composer-input") && !app.shows("id:composer-cancel"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:composer-pending")).toBe(false);
+  expect(app.shows("id:streaming-reply")).toBe(false);
+
+  await app.paste("id:composer-input", { text: "请自然完成后续回复" });
+  expect(app.enabled("id:composer-send")).toBe(true);
+  await app.press("id:composer-send");
+  await app.waitUntil(() => app.shows("id:conversation-foreman-4"), { timeout: 10000 });
+  expect(app.texts()).toContain("已整理完成，可以继续留言。");
+  expect(app.shows("id:composer-cancel")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
 test("createFactory returning null surfaces factory-error copy instead of failing silently", async () => {
   const app = await ready();
   await app.press("id:new-factory");
