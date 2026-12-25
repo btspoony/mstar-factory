@@ -1,7 +1,18 @@
 # ADR: Arbitration carrier for slots and port slices
 
-Status: proposed — the carrier is built and the application opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not built, so the scheduling rule is decided but not standing; the pid/epoch recovery on Hub restart and the standalone mode it also lists as unbuilt rest on the node process model that `rejected/architecture/2026-12-01-node-lifecycle-without-hub.md` decided and `proposed/architecture/2026-12-08-single-process-factory-runtime.md` replaces, so both are dropped rather than built.
+Status: proposed — updated for v0.3 Attention Hub (`OD-002`): **aligned with event-driven session scheduling and zero-LLM `hub_inbox` batching (removing blind polling assumptions)**. The underlying `leases` table carrier in `mstar-store` / `hub-state.sqlite` lineage remains in place; the legacy node-process-model items (`pid`/epoch cross-process recovery and standalone mode) remain dropped under `proposed/architecture/2026-12-08-single-process-factory-runtime.md`.
 Date: 2026-12-01
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — event-driven `hub_inbox` batching and session-scheduler-first execution
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+
+- **Session-scheduler-first and batching semantics.** Work admission and concurrency follow event-driven `hub_inbox` batching, cooldown windows, and the session scheduler rather than blind timer polling. Queueing and slot waits are surfaced honestly through observed events (zero fake progress percentages or ETA).
+- **No blind polling loops.** Lease checks, active-cell updates, and blocked/waiting transitions react to `hc events --json`, atomic `workspace/outbox/` drops, and explicit in-process `mstar-store` transactions — not continuous polling.
+- **No local daemon or TCP/socket arbiter.** Port/slice rules apply only where an explicit external preview server runs; the Hub itself exposes zero local TCP/HTTP/Unix-socket control listeners.
+
+The historical 2026-12-01 lease carrier record below is preserved verbatim.
 
 ## Problem
 

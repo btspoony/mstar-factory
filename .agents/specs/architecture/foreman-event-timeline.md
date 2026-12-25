@@ -6,6 +6,7 @@ One factory-owned Foreman path: wake admission, Archive and Identity state, Work
 
 The governing decision records are:
 
+- [ADR: v0.3 Attention Hub, unified assistant persona, 4-card work templates, and cross-platform multi-process Mindcore](../../adr/proposed/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md)
 - [ADR: One continuous foreman timeline per factory, executed in cache-stable bounded episodes](../../adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md)
 - [ADR: Use agents-hub as the external brain runtime inside single-process NSH](../../adr/proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md)
 

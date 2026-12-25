@@ -1,9 +1,19 @@
 # ADR: One continuous foreman timeline per factory, executed in cache-stable bounded episodes
 
-Status: proposed — direction awaiting user approval; the single-process NSH cutover landed with PR #108/#109/#112: the pure-domain Archive/Identity/Working Set and bounded episode service (`packages/hub/src/foreman-episode.ts`, `foreman-resident.ts`) run over `ExternalBrainPort` on in-process `agents-hub` Foreman sessions, mounted by `apps/desktop/src/single-process-hub.ts` over `mstar-store`, and the read-only timeline projection exists. Write-ahead offloading, cache-hit share, full admitted-history composition and production timeline UI wiring remain unbuilt or unmeasured.
+Status: proposed — direction updated for v0.3 Attention Hub (`OD-002`): the **primary continuous timeline moves up to the single resident Hub chief assistant** over persistent `hub_inbox`/`hub_outbox`; **16 KiB raw tail truncation is replaced by `0.6E` background asynchronous handoff header compaction**; and **event preemption is replaced by zero-LLM Inbox batching / cooldown / deduplication**. The underlying single-process NSH Archive/Identity/Working Set and episode modules (`packages/hub/src/foreman-episode.ts`, `foreman-resident.ts`) remain landed (PR #108/#109/#112).
 Date: 2026-12-03
 Depends on: `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`
-Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Owner-locked target for the external brain runtime
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — elevates primary timeline to Hub chief assistant, introduces `0.6E` async handoff header compaction, and replaces event preemption with zero-LLM Inbox batching; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Owner-locked target for the external Harness runtime
+
+## v0.3 Direction Update (2026-12-25)
+
+Three changes revise this record for v0.3 Attention Hub ([2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md)):
+
+1. **Primary timeline moves up to the Hub chief assistant.** Instead of per-Factory siloed chat timelines competing for owner attention, the owner reads one primary resident assistant timeline across all Factories (paired with the Layout 3a Canvas). Per-Factory Archive records remain append-only in `mstar-store` for audit, replay, and node briefings.
+2. **`0.6E` asynchronous handoff header compaction replaces 16 KiB raw tail truncation.** At 60% of the episode budget (`0.6E`), a background asynchronous compaction pass builds a structured handoff header carrying active decisions, constraints, and blockers without blocking the active turn. Durable constraints also persist in Mindcore and structured Archive/Identity state. Spike F3 measures 15-turn cross-rotation recall against the 16 KiB raw truncation baseline (target >= 90%, >= 70% drop in forgetting).
+3. **Inbox batching replaces event preemption.** Inbound events from `hc events --json` and `workspace/outbox/` enter persistent `hub_inbox` and pass through the zero-LLM gate (batching, cooldown, deduplication, direct Canvas push). Routine L0 events never preempt or open a model session; L1 updates coalesce into the assistant feed; only L2 decisions/blockers interrupt the owner (<= 450 chars, zero preselection).
+
+The historical v0.2 episode design and cutover notes below are preserved verbatim for context.
 
 ## Cutover status
 
