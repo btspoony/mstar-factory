@@ -1,14 +1,20 @@
 import { expect, test } from "nsh/test";
+import { AgentsHub } from "agents-hub";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
-import { cellId, factoryId } from "../../../packages/node/src/domain/ids.ts";
+import { cellId, factoryId, type FactoryId } from "../../../packages/node/src/domain/ids.ts";
 import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "../../../packages/node/src/workspace/factory-registry.ts";
 import { FOREMAN_ARCHIVE_SCHEMA, migrateForemanArchive } from "../../../packages/node/src/workspace/foreman-archive.ts";
 import type {
+  ExternalBrainFrame,
   ExternalBrainOpenRequest,
   ExternalBrainPort,
+  ExternalBrainRefusalCode,
   ExternalBrainResult,
   ExternalBrainSession,
 } from "../../../packages/hub/src/external-brain-port.ts";
+import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
+import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
+import { factoryPaths } from "./app-data";
 import { appendArchiveEntry, escalateToHuman, readFactories } from "./nsh-node-domain";
 import {
   createSingleProcessHub,
@@ -26,6 +32,25 @@ const TARGET = { id: "fixture-brain", executable: "/opt/fixture-brain" } as cons
 
 async function settle(): Promise<void> {
   for (let step = 0; step < 100; step += 1) await Promise.resolve();
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let step = 0; step < 500 && !predicate(); step += 1) await Promise.resolve();
+  expect(predicate()).toBe(true);
+}
+
+async function conversationWith(
+  hub: SingleProcessHub,
+  factoryIdValue: FactoryId,
+  count: number,
+): Promise<ConversationSnapshot | null> {
+  let snapshot: ConversationSnapshot | null = null;
+  for (let step = 0; step < 500; step += 1) {
+    snapshot = await hub.readConversation(factoryIdValue);
+    if (snapshot !== null && snapshot.entries.length >= count) return snapshot;
+    await Promise.resolve();
+  }
+  return snapshot;
 }
 
 function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
@@ -67,35 +92,56 @@ interface FakeBrain {
   readonly port: ExternalBrainPort;
   readonly opened: () => number;
   readonly turnStarted: () => number;
+  readonly openCalls: () => readonly ExternalBrainOpenRequest[];
+  readonly finishTurn: () => void;
 }
 
 function fakeBrain(options: {
   readonly failFirstOpen?: boolean;
   readonly pendingTurn?: boolean;
+  readonly cancellable?: boolean;
   readonly reply?: string;
+  readonly frames?: readonly ExternalBrainFrame[];
+  readonly openFailure?: { readonly code: ExternalBrainRefusalCode; readonly message: string };
 } = {}): FakeBrain & { readonly finishTurn: () => void } {
   let opened = 0;
   let attempts = 0;
   let started = 0;
   let finish: () => void = () => {};
+  const openCalls: ExternalBrainOpenRequest[] = [];
   const port: ExternalBrainPort = {
     discover: async () => ({ ok: true, value: [TARGET] }),
     probe: async () => ({ ok: true, value: undefined }),
-    async openSession(_request: ExternalBrainOpenRequest): Promise<ExternalBrainResult<ExternalBrainSession>> {
+    async openSession(request: ExternalBrainOpenRequest): Promise<ExternalBrainResult<ExternalBrainSession>> {
       attempts += 1;
+      openCalls.push(request);
       if (options.failFirstOpen === true && attempts === 1) {
         throw new Error("fixture open failure");
+      }
+      if (options.openFailure !== undefined) {
+        return { ok: false, code: options.openFailure.code, message: options.openFailure.message };
       }
       opened += 1;
       const session: ExternalBrainSession = {
         pgid: null,
-        async turn(_prompt, onFrame): Promise<ExternalBrainResult<void>> {
+        async turn(_prompt, onFrame, signal): Promise<ExternalBrainResult<void>> {
           started += 1;
           if (options.reply !== undefined) onFrame({ kind: "text", text: options.reply });
+          for (const frame of options.frames ?? []) onFrame(frame);
           if (options.pendingTurn === true) {
             const gate = deferred<void>();
             finish = () => gate.resolve();
-            await gate.promise;
+            if (options.cancellable === true) {
+              const aborted = new Promise<void>((resolve) => {
+                if (signal?.aborted === true) resolve();
+                else signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              await Promise.race([gate.promise, aborted]);
+              if (signal?.aborted === true) return { ok: false, code: "CANCELLED", message: "turn aborted" };
+              await gate.promise;
+            } else {
+              await gate.promise;
+            }
           }
           return { ok: true, value: undefined };
         },
@@ -107,7 +153,13 @@ function fakeBrain(options: {
       return { ok: true, value: session };
     },
   };
-  return { port, opened: () => opened, turnStarted: () => started, finishTurn: () => finish() };
+  return {
+    port,
+    opened: () => opened,
+    turnStarted: () => started,
+    openCalls: () => openCalls,
+    finishTurn: () => finish(),
+  };
 }
 
 test("the pure-domain node alias barrel loads under the headless runner", () => {
@@ -116,13 +168,18 @@ test("the pure-domain node alias barrel loads under the headless runner", () => 
   expect(typeof escalateToHuman).toBe("function");
 });
 
+test("mounting without an explicit target is refused", () => {
+  expect(() => createSingleProcessHub({ openDb: async () => null })).toThrow("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
+  expect(() => holdSingleProcessHub({ openDb: async () => null })).toThrow("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
+});
+
 test("a null database leaves the hub inert and keeps the injected reasoner", async () => {
   const reasoner: MindcoreReasoner = {
     async reason(request) {
       return { ok: true, value: request.kind };
     },
   };
-  const hub = createSingleProcessHub({ openDb: async () => null, reasoner });
+  const hub = createSingleProcessHub({ openDb: async () => null, reasoner, target: TARGET });
   await hub.resume();
   await hub.drain();
   await hub.resume();
@@ -132,7 +189,14 @@ test("a null database leaves the hub inert and keeps the injected reasoner", asy
   expect(hub.episodes).toBeNull();
   expect(hub.activeWork()).toBe(0);
   expect(hub.store.listFactories()).toEqual([]);
+  expect(hub.listFactories()).toEqual([]);
   expect(hub.reasoner).toBe(reasoner);
+  expect(hub.listAlarms()).toEqual([]);
+  expect(hub.acknowledgeAlarm("alarm-missing")).toBe(false);
+  expect(await hub.readConversation(FACTORY)).toBeNull();
+  expect(await hub.sendMessage(FACTORY, "hello")).toEqual({ status: "refused", reason: "unavailable" });
+  await hub.cancelTurn(FACTORY);
+  await hub.prepareFactory(FACTORY);
   expect(await reasoner.reason({ kind: "pure_reasoning", input: { prompt: "x" } })).toEqual({
     ok: true,
     value: "pure_reasoning",
@@ -141,7 +205,7 @@ test("a null database leaves the hub inert and keeps the injected reasoner", asy
     ok: true,
     value: "structured_shot",
   });
-  expect(createSingleProcessHub({ openDb: async () => null }).reasoner).toBeNull();
+  expect(createSingleProcessHub({ openDb: async () => null, target: TARGET }).reasoner).toBeNull();
 });
 
 test("a database mounts store, bus and episode service over the injected brain", async () => {
@@ -236,7 +300,8 @@ test("a failing factory task and a throwing bus subscriber stay isolated", async
     ]);
     expect(bad).toEqual({ status: "refused", reason: "unavailable" });
     expect(good).toEqual({ status: "sealed" });
-    expect(delivered).toEqual(["foreman.episode", "foreman.episode"]);
+    expect(delivered.filter((type) => type === "foreman.episode")).toEqual(["foreman.episode", "foreman.episode"]);
+    expect(delivered).toContain("foreman.alarm");
     expect(errors.length).toBeGreaterThan(0);
   } finally {
     console.error = original;
@@ -297,6 +362,42 @@ test("currentSingleProcessHub exposes the held runtime until teardown", async ()
   await hubActivity().resume();
 });
 
+test("overlapping holders aggregate activity and the latest live holder is current", async () => {
+  expect(currentSingleProcessHub()).toBeNull();
+  const first = memoryDb();
+  const brainA = fakeBrain({ pendingTurn: true, cancellable: true });
+  const releaseA = holdSingleProcessHub({ openDb: async () => first.db, brain: brainA.port, target: TARGET });
+  await settle();
+  const hubA = currentSingleProcessHub();
+  expect(hubA).not.toBeNull();
+  expect((await hubA!.sendMessage(FACTORY, "first")).status).toBe("admitted");
+  await waitFor(() => brainA.turnStarted() === 1);
+  expect(hubActivity().activeWork()).toBe(1);
+
+  const second = memoryDb();
+  const brainB = fakeBrain({ pendingTurn: true, cancellable: true });
+  const releaseB = holdSingleProcessHub({ openDb: async () => second.db, brain: brainB.port, target: TARGET });
+  await settle();
+  const hubB = currentSingleProcessHub();
+  expect(hubB).not.toBeNull();
+  expect(hubB).not.toBe(hubA);
+  expect((await hubB!.sendMessage(FACTORY, "second")).status).toBe("admitted");
+  await waitFor(() => brainB.turnStarted() === 1);
+  expect(hubActivity().activeWork()).toBe(2);
+
+  releaseB();
+  await settle();
+  expect(currentSingleProcessHub()).toBe(hubA);
+  expect(hubActivity().activeWork()).toBe(1);
+
+  await hubActivity().drain();
+  expect(await hubA!.sendMessage(FACTORY, "after drain")).toEqual({ status: "refused", reason: "hub-stopping" });
+  releaseA();
+  await settle();
+  expect(currentSingleProcessHub()).toBeNull();
+  expect(hubActivity().activeWork()).toBe(0);
+});
+
 test("the holder disposes a mounted runtime on teardown and closes a late handle at once", async () => {
   const first = memoryDb();
   const firstBrain = fakeBrain();
@@ -329,23 +430,301 @@ test("the holder disposes a mounted runtime on teardown and closes a late handle
   expect(late.closes()).toBe(1);
 });
 
-test("a rejected open is reported with its original error and hubActivity stays inert", async () => {
-  const cause = new Error("store open refused");
+test("a rejected open is reported redacted and hubActivity stays inert", async () => {
+  const secret = `sk-${"R".repeat(24)}`;
+  const cause = new Error(`store open refused ${secret}`);
   const original = console.error;
   const errors: unknown[][] = [];
   console.error = (...args: unknown[]) => {
     errors.push(args);
   };
   try {
-    const release = holdSingleProcessHub({ openDb: () => Promise.reject(cause) });
+    const release = holdSingleProcessHub({ openDb: () => Promise.reject(cause), target: TARGET });
     await settle();
     release();
     await settle();
-    expect(errors.some((args) => args.includes(cause))).toBe(true);
+    const output = errors.map((args) => args.map((arg) => String(arg)).join(" ")).join("\n");
+    expect(output).toContain("store open refused");
+    expect(output).toContain("[redacted]");
+    expect(output).not.toContain(secret);
   } finally {
     console.error = original;
   }
   expect(hubActivity().activeWork()).toBe(0);
   await hubActivity().drain();
   await hubActivity().resume();
+});
+
+test("failed store, brain and mount logs redact secret-shaped causes", async () => {
+  const secret = `sk-${"L".repeat(24)}`;
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const releaseOpen = holdSingleProcessHub({
+      openDb: () => Promise.reject(new Error(`store open refused ${secret}`)),
+      target: TARGET,
+    });
+    await settle();
+    releaseOpen();
+    await settle();
+
+    const brainDb = memoryDb();
+    const originalOpen = AgentsHub.open;
+    AgentsHub.open = async () => {
+      throw new Error(`brain open refused ${secret}`);
+    };
+    try {
+      const releaseBrain = holdSingleProcessHub({ openDb: async () => brainDb.db, target: TARGET });
+      await settle();
+      releaseBrain();
+      await settle();
+    } finally {
+      AgentsHub.open = originalOpen;
+    }
+
+    const mountDb: LeaseDb = {
+      path: ":memory:",
+      connection: {
+        exec: () => {},
+        prepare: () => {
+          throw new Error(`mount refused ${secret}`);
+        },
+        get isTransaction() {
+          return false;
+        },
+        close: () => {},
+      },
+      close: () => {},
+    };
+    const releaseMount = holdSingleProcessHub({
+      openDb: async () => mountDb,
+      brain: fakeBrain().port,
+      target: TARGET,
+    });
+    await settle();
+    releaseMount();
+    await settle();
+  } finally {
+    console.error = original;
+  }
+  const output = logged.join("\n");
+  expect(output).toContain("SINGLE_PROCESS_HUB_OPEN_FAILED");
+  expect(output).toContain("SINGLE_PROCESS_HUB_BRAIN_FAILED");
+  expect(output).toContain("SINGLE_PROCESS_HUB_MOUNT_FAILED");
+  expect(output).toContain("[redacted]");
+  expect(output).not.toContain(secret);
+});
+
+test("streamed episode frames reach the bus and a failed status stays info-only", async () => {
+  const { db } = memoryDb();
+  const frames: readonly ExternalBrainFrame[] = [
+    { kind: "text", text: "answer" },
+    { kind: "thought", text: "thinking" },
+    { kind: "tool_call", callId: "call-1", name: "read" },
+    { kind: "tool_call_update", callId: "call-1", status: "completed" },
+    { kind: "status", status: "failed" },
+  ];
+  const brain = fakeBrain({ frames });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await mounted(hub);
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const factoryIdValue = created!.id;
+  const seen: { readonly factoryId: string; readonly frame: ExternalBrainFrame }[] = [];
+  hub.bus.on("foreman.frame", (event) => seen.push({ factoryId: event.factoryId, frame: event.frame }));
+  const alarmIds: string[] = [];
+  hub.bus.on("foreman.alarm", (event) => alarmIds.push(event.alarm.alarmId));
+
+  expect((await hub.sendMessage(factoryIdValue, "hi")).status).toBe("admitted");
+  await waitFor(() => seen.length === frames.length);
+  expect(seen).toEqual(frames.map((frame) => ({ factoryId: factoryIdValue, frame })));
+  expect(alarmIds).toEqual([]);
+  expect(hub.listAlarms()).toEqual([]);
+  const snapshot = await conversationWith(hub, factoryIdValue, 2);
+  expect(snapshot?.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+  expect(snapshot?.entries[1]?.text).toBe("answer");
+  expect(snapshot?.turn.inFlight).toBe(false);
+  await hub.dispose();
+});
+
+test("episode alarms persist, reach the bus and acknowledge once with redacted reasons", async () => {
+  const { db } = memoryDb();
+  const secret = `sk-${"S".repeat(24)}`;
+  const brain = fakeBrain({
+    openFailure: { code: "HOST_AUTH_UNAVAILABLE", message: `credential refused ${secret}` },
+  });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await mounted(hub);
+  const alarms: ForemanAlarm[] = [];
+  hub.bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    expect((await hub.sendMessage(FACTORY, "hello")).status).toBe("admitted");
+    await waitFor(() => hub.listAlarms().length > 0);
+  } finally {
+    console.error = original;
+  }
+
+  const listed = hub.listAlarms();
+  expect(listed).toHaveLength(1);
+  const alarm = listed[0]!;
+  expect(alarm.factoryId).toBe(FACTORY);
+  expect(alarm.reason).toContain("resident open failed");
+  expect(alarm.reason).toContain("[redacted]");
+  expect(alarm.reason).not.toContain(secret);
+  expect(alarm.acknowledgedAt).toBeNull();
+  expect(alarms).toEqual([alarm]);
+  const rows = db.connection
+    .prepare("SELECT reason FROM foreman_alarms")
+    .all() as unknown as { readonly reason: string }[];
+  expect(rows).toEqual([{ reason: alarm.reason }]);
+  expect(logged.some((line) => line.includes("foreman alarm"))).toBe(true);
+  expect(logged.some((line) => line.includes("[redacted]"))).toBe(true);
+  expect(logged.some((line) => line.includes(secret))).toBe(false);
+
+  expect(hub.acknowledgeAlarm(alarm.alarmId)).toBe(true);
+  expect(hub.acknowledgeAlarm(alarm.alarmId)).toBe(false);
+  const after = hub.listAlarms();
+  expect(after[0]?.acknowledgedAt).not.toBeNull();
+  expect(after.filter((item) => item.acknowledgedAt === null)).toEqual([]);
+  await hub.dispose();
+});
+
+test("sessionRequest cwd and model reach the brain openSession call", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain();
+  const request = {
+    cwd: "/data/factories/factory-1/workspace",
+    model: { provider: "anthropic", modelId: "claude-x" },
+  };
+  const requested: FactoryId[] = [];
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    sessionRequest: (id) => {
+      requested.push(id);
+      return request;
+    },
+  });
+  await mounted(hub);
+  expect((await hub.sendMessage(FACTORY, "hi")).status).toBe("admitted");
+  await waitFor(() => brain.openCalls().length === 1);
+  expect(requested).toEqual([FACTORY]);
+  expect(brain.openCalls()[0]).toEqual({ target: TARGET, ...request });
+  await hub.dispose();
+});
+
+test("factory operations create directories, persist and project the conversation", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "hello back" });
+  const made: { readonly path: string; readonly options: { readonly recursive: boolean } }[] = [];
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    pathsFor: (id) => (id === "null-path" ? null : factoryPaths("/data", id)),
+    mkdir: async (path, options) => {
+      made.push({ path, options });
+    },
+  });
+  await mounted(hub);
+
+  expect(await hub.createFactory("   ")).toBeNull();
+  expect(await hub.createFactory("a".repeat(81))).toBeNull();
+  expect(made).toEqual([]);
+  expect(hub.listFactories()).toEqual([]);
+
+  const created = await hub.createFactory("  Fixture  ");
+  expect(created).not.toBeNull();
+  expect(created?.name).toBe("Fixture");
+  expect(created?.runState).toBe("running");
+  const id = created!.id;
+  expect(made).toEqual([
+    { path: `/data/factories/${id}`, options: { recursive: true } },
+    { path: `/data/factories/${id}/workspace`, options: { recursive: true } },
+    { path: `/data/factories/${id}/mind`, options: { recursive: true } },
+  ]);
+  expect(hub.listFactories()).toEqual([created]);
+  expect(readFactories(db)).toEqual([created]);
+  expect(await hub.readConversation(id)).toEqual({
+    factoryName: "Fixture",
+    entries: [],
+    turn: { inFlight: false, humanSequence: null },
+  });
+
+  made.length = 0;
+  await hub.prepareFactory(factoryId("factory-2"));
+  expect(made.map((item) => item.path)).toEqual([
+    "/data/factories/factory-2",
+    "/data/factories/factory-2/workspace",
+    "/data/factories/factory-2/mind",
+  ]);
+  expect(made.every((item) => item.options.recursive)).toBe(true);
+  made.length = 0;
+  await hub.prepareFactory(factoryId("null-path"));
+  expect(made).toEqual([]);
+
+  expect(await hub.sendMessage(id, "   ")).toEqual({ status: "refused", reason: "unmeasurable" });
+  const admitted = await hub.sendMessage(id, "  hi there  ");
+  expect(admitted.status).toBe("admitted");
+  const snapshot = await conversationWith(hub, id, 2);
+  expect(snapshot?.factoryName).toBe("Fixture");
+  expect(snapshot?.entries.map((entry) => ({ role: entry.role, text: entry.text }))).toEqual([
+    { role: "human", text: "hi there" },
+    { role: "foreman", text: "hello back" },
+  ]);
+  expect(snapshot?.turn.inFlight).toBe(false);
+  expect(typeof snapshot?.turn.humanSequence).toBe("number");
+  expect(await hub.readConversation(factoryId("missing"))).toBeNull();
+
+  const secretNamed = await hub.createFactory(`sk-${"N".repeat(24)}`);
+  expect(secretNamed).not.toBeNull();
+  expect((await hub.readConversation(secretNamed!.id))?.factoryName).toBe("[redacted]");
+
+  appendArchiveEntry(db, {
+    factoryId: id,
+    wakeId: "wake-malformed",
+    attempt: 1,
+    kind: "reply",
+    occurredAt: "not-an-instant",
+    text: "x",
+  });
+  expect(await hub.readConversation(id)).toBeNull();
+  await hub.dispose();
+});
+
+test("sendMessage refuses busy and duplicate turns and cancelTurn records an aborted outcome", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ pendingTurn: true, cancellable: true });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await mounted(hub);
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+
+  const admitted = await hub.sendMessage(id, "first");
+  expect(admitted.status).toBe("admitted");
+  if (admitted.status !== "admitted") throw new Error("expected admission");
+  await waitFor(() => brain.turnStarted() === 1);
+  expect(await hub.sendMessage(id, "second")).toEqual({ status: "busy" });
+  expect(await hub.episodes!.turn!({ factoryId: id, turnId: admitted.turnId, text: "first" })).toEqual({
+    status: "duplicate",
+    turnId: admitted.turnId,
+    humanSequence: admitted.humanSequence,
+  });
+
+  await hub.cancelTurn(id);
+  const snapshot = await conversationWith(hub, id, 2);
+  expect(snapshot?.entries.map((entry) => entry.role)).toEqual(["human", "turn-failed"]);
+  expect(snapshot?.entries[0]?.text).toBe("first");
+  expect(snapshot?.turn.inFlight).toBe(false);
+  await hub.dispose();
 });
