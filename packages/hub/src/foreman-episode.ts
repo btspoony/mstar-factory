@@ -144,6 +144,8 @@ export interface ForemanEpisodeDeps {
   readonly deferralBoundMs?: number;
   /** Optional compacted handoff header injected into fresh resident episode baselines. */
   readonly handoffHeader?: (factoryId: FactoryId) => string | null;
+  /** Optional process-start cutoff (ms) bounding startup `foreman_intents` recovery. */
+  readonly intentRecoveryCutoffMs?: number;
   /** Optional observer invoked asynchronously when a turn's projected working set reaches `0.6E`. */
   readonly onSoftWatermark?: (info: {
     readonly factoryId: FactoryId;
@@ -255,7 +257,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
   const residents = new Map<FactoryId, ResidentEpisode>();
   // Restart recovery runs once for the db before any launch; an unproven orphan latches.
-  const recover = createRestartRecovery(db, port, now, onAlarm);
+  const recover = createRestartRecovery(db, port, now, onAlarm, deps.intentRecoveryCutoffMs);
   let latched = false;
   let recovery: Promise<void> | null = null;
 

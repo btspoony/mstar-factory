@@ -302,6 +302,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   if (target === undefined) throw new Error("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
   const openDb = options.openDb ?? openHubStore;
   const now = options.now ?? Date.now;
+  const hubStartedAt = now();
   const reasoner = options.reasoner ?? null;
   const pathsFor = options.pathsFor ?? ((factoryId: FactoryId) => factoryPaths(process.dataDir, factoryId));
   const makeDir =
@@ -401,6 +402,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       port: brainPort,
       target,
       now,
+      intentRecoveryCutoffMs: hubStartedAt,
       emit,
       onAlarm,
       onFrame: (event) => bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame }),

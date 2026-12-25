@@ -327,8 +327,12 @@ export function createRestartRecovery(
   port: ExternalBrainPort,
   now: () => number = Date.now,
   onAlarm?: (reason: string, factoryId?: FactoryId) => void,
+  intentRecoveryCutoffMs?: number,
 ): () => Promise<boolean> {
   const alarm = safeAlarm(onAlarm);
+  // Capture the cutoff before any in-process intent can be recorded so a lazy first call
+  // (or a fresh episode service after `resume()`) never sweeps this process's pending rows.
+  const cutoffMs = intentRecoveryCutoffMs ?? now();
   let recovered: Promise<boolean> | null = null;
   return () => {
     if (recovered !== null) return recovered;
@@ -343,12 +347,9 @@ export function createRestartRecovery(
             .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'foreman_intents'")
             .get() !== undefined;
         if (hasIntentTable) {
-          // One-shot startup gate runs before any turn in this process launches, so every
-          // remaining pending intent belongs to the terminated previous process (matches
-          // `settleOrphanedEpisodes` above).
           reconcileStalePendingIntents(db, {
             maxAgeMs: 0,
-            now: now(),
+            now: cutoffMs,
           });
         }
         return unproven;
