@@ -1,10 +1,11 @@
 ---
 module: apps/desktop native NSH module boundary
 date: 2026-12-13
-last_updated: 2026-12-24
+last_updated: 2026-12-25
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
+carrier_status: runtime-probe carrier retired and deleted; native-boundary guidance current
 applies_when:
   - A native NSH extension resolves app-owned paths or spawns external processes from worker threads
   - A desktop capability probe must fail closed under a cold LaunchServices environment without widening TypeScript grants
@@ -21,19 +22,22 @@ tags:
 related_components:
   - apps/desktop/nsh.json
   - apps/desktop/package.json
-  - apps/desktop/src/host-proof.ts
-  - apps/desktop/src/host-proof-adapter.ts
-  - apps/desktop/src/brain-check.ts
   - apps/desktop/ext/mstar-store/src/lib.rs
+  - apps/desktop/ext/updater-native/src/lib.rs
+  - apps/desktop/src/agents-hub-engine.ts
+  - apps/desktop/src/agents-hub-brain.ts
+  - apps/desktop/src/single-process-hub.ts
 ---
 
 # NSH native module boundaries: thread-bound dataDir, single-join roots, and fail-closed observation
+
+**Status: active native-boundary guidance; the original `runtime-probe` carrier is Historical / Retired (deleted from the tree in the single-process NSH cutover, PR #108/#109/#112).**
 
 ## Context
 
 A cold macOS desktop application launched by LaunchServices (`PPID=1`) inherits only a minimal system `PATH` (`/usr/bin:/bin:/usr/sbin:/sbin`). In the Native Shell (NSH) architecture, TypeScript holds no `process` or `network` grants in `apps/desktop/nsh.json`, and the application stays one Mach-O binary bundling no Node, dsh, or `hc`.
 
-This lesson was originally learned in the retired `apps/desktop/ext/runtime-probe` Rust extension, which used to spawn a managed Node runtime and probe pinned dsh composition rows, `$DSH_HOME` patch overrides, and a dsh sign-in bridge. That native `runtime-probe` module and the self-managed Node/dsh runtime are retired as active components by the `agents-hub` external brain cutover: external Harness discovery and brain sessions now run through `agents-hub-nshm` linked inside the single-process NSH shell. What survives from `runtime-probe` is not its dsh composition checking, but the native-boundary discipline below — how an NSH native module captures engine context, resolves app-owned directories, bounds child I/O, and refuses to turn observation failures into false positives. The same rules apply to any remaining or future native module (such as native store helpers) and to the thin TypeScript adapter over `agents-hub`.
+This lesson was originally learned in the retired and deleted `apps/desktop/ext/runtime-probe` Rust extension, which used to spawn a managed Node runtime and probe pinned dsh composition rows, `$DSH_HOME` patch overrides, and a dsh sign-in bridge. That native `runtime-probe` module and the self-managed Node/dsh runtime are Historical / Retired as active components after the `agents-hub` external brain cutover (PR #108/#109/#112): external Harness discovery and brain sessions now run through `agents-hub-nshm` linked inside the single-process NSH shell, the pure-domain Hub core is mounted in-process by `apps/desktop/src/single-process-hub.ts`, and `mstar-store` is the sole application SQLite writer. Current linked native modules are `mstar-store` (the SQLite binding) and `updater-native` (the whole-app update coordinator with the `hubActivity()` active-work gate); `agents-hub-nshm` is the linked external brain runtime. What survives from `runtime-probe` is not its dsh composition checking, but the native-boundary discipline below — how an NSH native module captures engine context, resolves app-owned directories, bounds child I/O, and refuses to turn observation failures into false positives. The same rules apply to any remaining or future native module (such as `mstar-store` and `updater-native`) and to the thin TypeScript adapter over `agents-hub`.
 
 ## Guidance
 

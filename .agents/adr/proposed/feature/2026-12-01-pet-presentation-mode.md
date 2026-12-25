@@ -1,8 +1,14 @@
 # ADR: The pet is one aggregated dock from Phase 0; standalone edge-docked pets are a later client preference
 
-Status: proposed — awaiting implementation; the Phase 0 dock window is not built, so it is built for the application the shell record decides rather than rebuilt from the shell being replaced, and Phase 1 still adds factories without rebuilding the window
+Status: proposed — awaiting implementation; the `PetDock.tsx` worker shell and the `overlay` pet window in `apps/desktop/App.tsx` have landed with the single-process NSH cutover (PR #108/#109/#112), while the multi-factory badge switcher and live factory-state binding remain pending. The pet is built for the application the shell record decides rather than rebuilt from the shell being replaced, and Phase 1 still adds factories without rebuilding the window.
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md (the pet is an overlay window of the application, which renders native views and carries no system webview)
+
+## Cutover status
+
+**Landed with PR #108/#109/#112:** the single-process NSH application mounts one `overlay` pet window in `apps/desktop/App.tsx` (`kind="overlay"`, `pointerEvents="box-none"`, 64 × 64) containing the `PetDock.tsx` worker shell: a press opens the existing console and a drag moves the window without focusing the console; the pet window is toggled by the global shortcut; `apps/desktop/src/components/PetDock.test.tsx` exercises the shell through `apps/desktop/probes/pet-overlay/App.tsx`; `apps/desktop/nsh.json` grants the `overlay` window kind with `normal` and `aboveDock` levels (`max: 2`), and `macos.activationPolicy: "regular"` shows the Dock icon. The pure-domain Hub core and in-process bus are mounted by `apps/desktop/src/single-process-hub.ts` over `mstar-store`; `agents-hub-nshm` is linked in-process.
+
+**Still pending:** the multi-factory badge switcher, live factory-state binding of the pet to the in-process Hub bus (`packages/hub/src/bus.ts`), measured pet resident size and ten-minute hidden-window residency proof, and full VoiceOver/hotkey native acceptance. The pet currently shows only the worker shell and claims no factory, connection, activity or badge state.
 
 ## Problem
 
@@ -14,7 +20,7 @@ Without a decision Phase 0 builds a window that Phase 1 has to rebuild: a standa
 
 ## Proposal
 
-Phase 0's single window is the aggregated dock skeleton: one floating, always-on-top window that shows one factory and already carries the badge switcher. Adding a second factory adds a badge to the dock, not a window; the switcher selects which factory the dock shows.
+The delivered pet window is the shell of Phase 0's aggregated dock: one floating, always-on-top `overlay` window with the `PetDock.tsx` worker (`apps/desktop/App.tsx`). It currently renders only the worker; the badge switcher, multi-factory selection and live factory-state binding are not yet built. The target remains that adding a second factory adds a badge to the dock, not a window, and the switcher selects which factory the dock shows.
 
 `pet_window_mode` leaves `factory.toml`; no per-factory file carries a window-mode key. A layout with several pets independently docked to screen edges is a later client-local preference — stored on the desktop, per user — added when a user asks for it, and not part of any factory's configuration.
 
@@ -25,10 +31,11 @@ Phase 0's single window is the aggregated dock skeleton: one floating, always-on
 
 ## Acceptance criteria
 
-- A single factory renders in the dock; adding a second factory adds a badge without a window-management change.
+- The `PetDock.tsx` worker shell renders in the `overlay` pet window and a press opens the console while a drag moves the window (landed with PR #108/#109/#112).
+- Pending: a single factory renders in the dock and adding a second factory adds a badge without a window-management change.
 - No per-factory file carries a window-mode key; the `factory.toml` schema refuses `pet_window_mode`.
-- Dock RSS is measured in the Phase 0 shell spike and recorded.
-- The dock's factory state comes from the Hub's event bus (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`), never from screen text or an agent's relay.
+- The pet window's resident size is measured and recorded.
+- Pending: the dock's factory state comes from the in-process Hub bus (`packages/hub/src/bus.ts` mounted by `apps/desktop/src/single-process-hub.ts`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`), never from screen text or an agent's relay.
 - Discipline: the dock is the only pet window. Nothing in the shell enforces that; it is carried by the window-creation code having exactly one pet window constructor.
 
 ## Risks

@@ -1,9 +1,15 @@
 # ADR: Work-order dispatch reliability — the intent log as transactional outbox, dispatch attempts fenced by id
 
-Status: proposed — decided; the generic factory-owned `notepad.sqlite` intent primitive is delivered, but the dispatch outbox is not: `dispatch_attempt`, the atomic attempt-plus-intents mint and replay remain unbuilt, and the fencing half remains Phase 1 with Fresh-Context Relay; the resource-level fencing it cites is reduced to single-writer ownership by `proposed/architecture/2026-12-08-single-process-factory-runtime.md`, while the task-level `dispatch_id` fence this record decides is unaffected.
+Status: proposed — decided; the generic factory-owned `notepad.sqlite` intent primitive (`packages/node/src/workspace/intent-log.ts`) has landed, and the single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer in-process, `agents-hub-nshm` linked in-process, pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`). The dispatch outbox is not built: `dispatch_attempt`, the atomic attempt-plus-intents mint and replay remain unbuilt, and the fencing half remains Phase 1 with Fresh-Context Relay; the resource-level fencing it cites is reduced to single-writer ownership by `proposed/architecture/2026-12-08-single-process-factory-runtime.md`, while the task-level `dispatch_id` fence this record decides is unaffected.
 Date: 2026-12-02
 Depends on: rejected/architecture/2026-12-01-foreman-tool-carrier.md (A-7), proposed/architecture/2026-12-01-hc-session-isolation-model.md (A-8), proposed/architecture/2026-12-01-factory-sleep-semantics.md (A-18)
 Constrains: proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md (A-13), proposed/process/2026-12-01-inspector-position-in-pipeline.md (A-17), proposed/architecture/2026-12-02-cell-session-continuity.md
+
+## Cutover status
+
+**Landed with PR #108/#109/#112:** the single-process NSH runtime with `mstar-store` as sole application SQLite writer, `agents-hub-nshm` in-process, and the pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`; the generic factory-owned `factory_intent_log` primitive (`packages/node/src/workspace/intent-log.ts`: idempotent `recordIntent`, deterministic pending listing and terminal transitions in `notepad.sqlite`) has landed. `notepad.sqlite` remains a separate factory-owned database per factory root, opened through the Node-free store contract (`mstar-store` in NSH, `node:sqlite` only in the standalone developer CLI/tests), not the application's `hub-state.sqlite` store.
+
+**Still pending:** `dispatch_attempt`, the atomic `cell_provision_and_dispatch` transaction and replay loop (Phase 0 outbox), the `(dispatch_id, intent_type)` idempotency keys, and the Phase 1 `dispatch_id` fence; the version-gated `hc` write surface (`terminal.run`/`send`/`kill`) remains pending.
 
 ## Problem
 
@@ -19,7 +25,7 @@ Deterministic state comes only from a protocol message or a process exit code: w
 
 ## Proposal
 
-**Foundation delivered; dispatch outbox deferred.** The implementation provides `factory_intent_log` persistence, idempotent `recordIntent`, deterministic pending listing and terminal transitions in the factory-owned `notepad.sqlite` (`packages/node/src/workspace/intent-log.ts:45-85,110-179,222-227`). It defines no `dispatch_attempt`, no `cell_provision_and_dispatch` transaction and no replay loop; the outbox and fence below remain proposed work.
+**Foundation delivered; dispatch outbox deferred.** The implementation provides `factory_intent_log` persistence, idempotent `recordIntent`, deterministic pending listing and terminal transitions in the factory-owned `notepad.sqlite` (`packages/node/src/workspace/intent-log.ts:45-85,110-179,222-227`); the generic `intent-log.ts` has landed. `mstar-store` is the sole application SQLite writer in the single-process NSH runtime (PR #108/#109/#112), while `notepad.sqlite` stays a factory-owned database opened through the Node-free store contract. The implementation defines no `dispatch_attempt`, no `cell_provision_and_dispatch` transaction and no replay loop; the outbox and fence below remain proposed work.
 
 **The intent log is the transactional outbox for cell dispatch.** `cell_provision_and_dispatch` commits, in one `notepad.sqlite` transaction, the state change the dispatch causes — the order's `OrderLifecycleStatus`, the new `cell_lineage` entry with `outcome: "active"`, the `active_cells` entry — and the dispatch itself: the `dispatch_attempt` row with its `dispatch_id`, and the two intent rows that attempt owns, one `create_worktree` and one `spawn_hc_session`, both `pending`, each with its own `idempotency_key`. Side effects run only after that commit. A background replay loop, part of the reflex arc the PRD already runs without a model, scans for `pending` dispatch intents and executes them, and runs once at every factory start before the reconciliation pass of A-18's wake level L2.
 

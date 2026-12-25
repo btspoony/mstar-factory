@@ -1,10 +1,11 @@
 ---
 module: Foreman brain session lease and deferral queue
 date: 2026-12-06
-last_updated: 2026-12-24
+last_updated: 2026-12-25
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
+status: current; pre-cutover dsh/ChildLease carrier Historical / Retired
 applies_when:
   - a deferred event must preempt a reusable resident brain episode
   - multiple factories or work sources share one FIFO brain-session lease
@@ -20,17 +21,23 @@ tags:
   - reclaim
   - deadline
 related_components:
+  - packages/hub/src/foreman-resident.ts
+  - packages/hub/src/foreman-episode.ts
   - packages/node/src/workspace/foreman-archive.ts
   - packages/node/src/workspace/factory-registry.ts
+  - apps/desktop/src/single-process-hub.ts
+  - apps/desktop/src/agents-hub-brain.ts
   - apps/desktop/src/store-nsh.ts
-  - apps/desktop/package.json
+  - apps/desktop/ext/mstar-store/src/lib.rs
 ---
 
 # Keep deferred-wake preemption claim-scoped until the claim settles
 
+**Status: current claim-scoped rule; the original dsh/`ChildLease` carrier is Historical / Retired (deleted).** The rule now lives in the pure-domain resident/episode service (`packages/hub/src/foreman-resident.ts`, `foreman-episode.ts`) mounted in-process by `apps/desktop/src/single-process-hub.ts` over `ExternalBrainPort` (`apps/desktop/src/agents-hub-brain.ts`) on `agents-hub-nshm` sessions, with `mstar-store` as the sole application SQLite writer (landed with PR #108/#109/#112). The retired `packages/hub/src/foreman-child-lease.ts` (`ChildLease`) and standalone Node/dsh Hub are deleted and must not be reintroduced.
+
 ## Context
 
-The Foreman service lets event wakes wait behind an open resident brain session. The wait is bounded: when the oldest deferred wake reaches its deferral bound, it must preempt the resident at a safe turn boundary. Human turns have priority only before that bound. Resident episodes and event wakes share a FIFO session-lease discipline, so queue order and lease order are related but not identical. (Originally captured when the resident episode was a dsh SDK session and the shared lease was `ChildLease` in `packages/hub/src/foreman-child-lease.ts`; those Node/dsh modules are legacy pre-cutover code being retired as the brain moves to `agents-hub` sessions in single-process NSH. The claim-scoped preemption rule is independent of the session carrier.)
+The Foreman service lets event wakes wait behind an open resident brain session. The wait is bounded: when the oldest deferred wake reaches its deferral bound, it must preempt the resident at a safe turn boundary. Human turns have priority only before that bound. Resident episodes and event wakes share a FIFO session-lease discipline, so queue order and lease order are related but not identical. (Historical note: originally captured when the resident episode was a dsh SDK session and the shared lease was `ChildLease` in the deleted `packages/hub/src/foreman-child-lease.ts`; those retired Node/dsh modules were deleted by the single-process NSH cutover, PR #108/#109/#112. The claim-scoped preemption rule is independent of the session carrier and now runs on in-process `agents-hub` sessions over `mstar-store`.)
 
 A factory-wide expiry flag is not sufficient. A factory can have an older wake already in the global headless drain and a younger wake deferred behind its resident. If the younger wake expires while the older wake is waiting for the resident's lease, the older wake's acquisition can clear the younger wake's preemption. The replacement human episode then keeps the lease after its first turn, while the younger wake has neither a timer nor a marker. The same loss occurs when admission cleanup clears the marker at the first replacement session close before the marked wake has acquired or been refused.
 
