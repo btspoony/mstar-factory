@@ -1,5 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -12,13 +14,17 @@ import { beforeAll, describe, expect, it } from "vitest";
  * release is verified with, and the unchanged TSX capabilities.
  *
  * The release workflow re-signs, notarizes and staples this bundle and builds its own archive
- * from the stapled copy, so this is not the published artifact. The signed manifest, its patch
- * and signature stay in `tests/release/update-manifest.test.ts`.
+ * from the stapled copy, so this is not the published artifact. The signed manifest's signature
+ * and patch checks stay in `tests/release/update-manifest.test.ts`; this file additionally proves
+ * the packaged archive is keyed as `macos-<arch>` in a manifest built with a throwaway key.
  */
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const DESKTOP = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
 const OUT = join(DESKTOP, ".nsh/out");
 const APP = join(OUT, "Morning Star Factory.app");
 const RESOURCES = join(APP, "Contents/Resources/nsh");
+/** The updater's platform key for this host: `nsh` maps `arm64` to `aarch64`, `x64` to `x86_64`. */
+const ARCH = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
 /** The first run builds the release host around this app (minutes); a later one reuses it. */
 const PACKAGE_TIMEOUT_MS = 600_000;
 /** It runs asynchronously: a synchronous child blocks the worker until Vitest gives up on it. */
@@ -39,6 +45,10 @@ interface DesktopManifest {
   readonly version: string;
   readonly build: number;
   readonly updater: { readonly github: string; readonly publicKey: string };
+}
+
+interface UpdateManifest {
+  readonly platforms: Record<string, { readonly sha256: string; readonly size: number }>;
 }
 
 function files(dir: string): string[] {
@@ -121,9 +131,61 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
 
     // The local archive `nsh package` writes carries the same identity in its name (the release
     // workflow rebuilds its own from the stapled app; nothing here proves that artifact).
-    const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
-    expect(existsSync(join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${arch}.tar.gz`))).toBe(true);
+    expect(existsSync(join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${ARCH}.tar.gz`))).toBe(true);
   });
+
+  it(`generates a signed manifest keyed by macos-${ARCH} from the packaged archive`, async () => {
+    const manifest = JSON.parse(readFileSync(join(DESKTOP, "nsh.json"), "utf8")) as DesktopManifest;
+    const archive = join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${ARCH}.tar.gz`);
+    expect(existsSync(archive)).toBe(true);
+
+    const temp = mkdtempSync(join(tmpdir(), "mstar-updater-"));
+    try {
+      // A test-only key: never the release key, which this suite must not need.
+      await execFileAsync("nsh", ["keygen", join(temp, "test")]);
+      // nsh update-manifest requires --key to match the entry's updater.publicKey, so the
+      // throwaway key is paired with a temp copy of the desktop entry.
+      const entry = join(temp, "entry");
+      mkdirSync(entry);
+      copyFileSync(join(DESKTOP, "App.tsx"), join(entry, "App.tsx"));
+      const publicKey = readFileSync(join(temp, "test.pub"), "utf8").trim();
+      writeFileSync(
+        join(entry, "nsh.json"),
+        JSON.stringify({ ...manifest, updater: { ...manifest.updater, publicKey } }, null, 2),
+      );
+      const notes = join(temp, "notes.md");
+      writeFileSync(notes, `- Test notes for ${manifest.version}\n`);
+      const out = join(temp, "out");
+      await execFileAsync(
+        "nsh",
+        [
+          "update-manifest",
+          archive,
+          "--entry",
+          entry,
+          "--notes",
+          notes,
+          "--base-url",
+          `https://github.com/btspoony/mstar-factory/releases/download/v${manifest.version}`,
+          "--key",
+          join(temp, "test.secret"),
+          "-o",
+          out,
+        ],
+        { cwd: ROOT },
+      );
+
+      const generated = JSON.parse(readFileSync(join(out, "latest.json"), "utf8")) as UpdateManifest;
+      // Only the archive's platform key exists; a `uname -m` name would break updater lookup.
+      expect(Object.keys(generated.platforms)).toEqual([`macos-${ARCH}`]);
+      const platform = generated.platforms[`macos-${ARCH}`];
+      if (!platform) throw new Error(`latest.json has no macos-${ARCH} platform`);
+      expect(platform.sha256).toBe(createHash("sha256").update(readFileSync(archive)).digest("hex"));
+      expect(platform.size).toBe(statSync(archive).size);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   it("keeps the TSX capabilities", () => {
     expect(JSON.parse(readFileSync(join(RESOURCES, "capabilities.json"), "utf8"))).toEqual({

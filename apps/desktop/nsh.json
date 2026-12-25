@@ -21,7 +21,7 @@
       "path": "ext/mstar-store"
     },
     "agents-hub-nshm": {
-      "version": "0.2.1",
+      "version": "0.3.0",
       "features": [
         "all-drivers"
       ]

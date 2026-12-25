@@ -112,6 +112,15 @@ async function reachReady(control: UpdaterControl) {
   await control.download();
 }
 
+/** `Promise.withResolvers`, which the app's ES2023 target library lacks. */
+function withResolvers<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 test("check up to date rests at idle; a found update moves available then ready with progress", async () => {
   const current = fakeUpdater();
   const control = createUpdater({ updater: current, native: fakeNative().native });
@@ -322,8 +331,8 @@ test("a failed beginInstall or install resumes the drained Hub", async () => {
 });
 
 test("check during the native withdrawal is a no-op and cannot discard its result", async () => {
-  const cancelGate = Promise.withResolvers<string>();
-  const cancelStarted = Promise.withResolvers<void>();
+  const cancelGate = withResolvers<string>();
+  const cancelStarted = withResolvers<void>();
   const { native } = fakeNative({
     cancelUpdate: () => {
       cancelStarted.resolve();
@@ -397,8 +406,8 @@ test("a refused preparation surfaces the named code and never installs", async (
 });
 
 test("check during a restart is a no-op and the attempt is still withdrawn on install failure", async () => {
-  const gate = Promise.withResolvers<string>();
-  const prepareStarted = Promise.withResolvers<void>();
+  const gate = withResolvers<string>();
+  const prepareStarted = withResolvers<void>();
   const order: string[] = [];
   const { native } = fakeNative(
     {
@@ -612,7 +621,7 @@ test("a mount read failure still settles, and settlement is retryable", async ()
 });
 
 test("a settlement error is not suppressed by an overlapping update check", async () => {
-  const settleGate = Promise.withResolvers<string>();
+  const settleGate = withResolvers<string>();
   const { native } = fakeNative({
     completeUpdate: () => settleGate.promise,
   });
@@ -714,12 +723,12 @@ test("a pending attempt outside this bundle's identity offers no withdrawal", as
     });
     const control = createUpdater({ updater: fakeUpdater(), native });
     await control.onAppMount();
-    expect(control.state().status, code).toBe("error");
-    expect(control.state().code, code).toBe(code);
+    expect(control.state().status).toBe("error");
+    expect(control.state().code).toBe(code);
     // Only the recorded previous bundle of this path may be withdrawn.
-    expect(control.state().recovery, code).toBe("settle");
+    expect(control.state().recovery).toBe("settle");
     await control.withdraw();
-    expect(calls.filter((call) => call.method === "cancelUpdate"), code).toHaveLength(0);
+    expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(0);
   }
 });
 
@@ -763,8 +772,8 @@ test("a same-bundle withdrawal clears the settled pending report", async () => {
 });
 
 test("a repeated settle activation runs one native settlement", async () => {
-  const called = Promise.withResolvers<undefined>();
-  const gate = Promise.withResolvers<string>();
+  const called = withResolvers<undefined>();
+  const gate = withResolvers<string>();
   const { native, calls } = fakeNative({
     completeUpdate: () => {
       called.resolve(undefined);
@@ -787,7 +796,7 @@ test("a repeated settle activation runs one native settlement", async () => {
 });
 
 test("a repeated withdraw activation runs one native withdrawal", async () => {
-  const gate = Promise.withResolvers<string>();
+  const gate = withResolvers<string>();
   const { native, calls } = fakeNative({
     updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
     completeUpdate: () =>

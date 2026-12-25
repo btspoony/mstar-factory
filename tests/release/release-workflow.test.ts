@@ -12,9 +12,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
-const WORKFLOW = fileURLToPath(new URL("../../.github/workflows/release.yml", import.meta.url));
+const WORKFLOWS = fileURLToPath(new URL("../../.github/workflows/", import.meta.url));
+const WORKFLOW = join(WORKFLOWS, "release.yml");
 const LINES = readFileSync(WORKFLOW, "utf8").split("\n");
 const STEP = /^      - (?:name|uses): /;
+
+/** Every `node-version:` value a workflow sets up, so the workflows can be held to one Node. */
+function nodeVersions(file: string): string[] {
+  return [...readFileSync(join(WORKFLOWS, file), "utf8").matchAll(/^\s*node-version:\s*(\S+)\s*$/gm)]
+    .map((match) => match[1] ?? "");
+}
 
 function stepStart(name: string): number {
   return LINES.findIndex((line) => line === `      - name: ${name}`);
@@ -292,7 +299,7 @@ interface PublishCase {
 }
 
 it("publishes only a stubbed, complete, draft release and refuses a published one", () => {
-  const assets = "app-0.2.1-macos-arm64.tar.gz\nlatest.json\nlatest.json.sig\napp-0.2.1-macos-arm64.from-0.2.0.patch";
+  const assets = "app-0.2.1-macos-aarch64.tar.gz\nlatest.json\nlatest.json.sig\napp-0.2.1-macos-aarch64.from-0.2.0.patch";
   const cases: PublishCase[] = [
     { name: "creates a draft, uploads and verifies, then publishes", state: "absent", exit: 0 },
     { name: "retries a draft in place", state: "draft", draft: "true", exit: 0 },
@@ -330,7 +337,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
     try {
       const dir = join(f.root, "release-assets");
       mkdirSync(dir);
-      for (const name of ["app-0.2.1-macos-arm64.tar.gz", "latest.json", "latest.json.sig", "app-0.2.1-macos-arm64.from-0.2.0.patch"]) {
+      for (const name of ["app-0.2.1-macos-aarch64.tar.gz", "latest.json", "latest.json.sig", "app-0.2.1-macos-aarch64.from-0.2.0.patch"]) {
         writeFileSync(join(dir, name), "asset");
       }
       writeFileSync(join(f.root, "release-notes.md"), "- notes\n");
@@ -348,7 +355,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
       const result = f.run(runOf("Publish the release assets"), {
         TAG: "v0.2.1",
         VERSION: "0.2.1",
-        ARCHIVE: "app-0.2.1-macos-arm64.tar.gz",
+        ARCHIVE: "app-0.2.1-macos-aarch64.tar.gz",
         GH_LOG: log,
         GH_STATE: testCase.state,
         GH_DRAFT: testCase.draft ?? "",
@@ -480,10 +487,17 @@ it("fetches the LFS icon and proves the branded Dock icon on the release path", 
   expect(run).toContain('test -f "$APP/Contents/Resources/AppIcon.icns"');
 });
 
-it("keeps the signing stages in order and pins Node and NSH", () => {
+it("keeps the signing stages in order and pins NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');
-  expect(text).toContain("node-version: 24.23.0");
+  // Release runs on the same Node as PR CI; a lone bump in one workflow must fail here.
+  const releaseNode = nodeVersions("release.yml");
+  const ciNode = nodeVersions("ci.yml");
+  const macosNode = nodeVersions("macos.yml");
+  expect(releaseNode.length).toBeGreaterThan(0);
+  expect(ciNode.length).toBeGreaterThan(0);
+  expect(macosNode.length).toBeGreaterThan(0);
+  expect(new Set([...releaseNode, ...ciNode, ...macosNode]).size).toBe(1);
   expect(text).toContain("version: v0.10.1");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
@@ -497,6 +511,7 @@ it("keeps the signing stages in order and pins Node and NSH", () => {
   const order = [
     "Import the Developer ID certificate",
     "Package, sign, notarize, staple and assess the app",
+    "Check packaged bundle compliance",
     "Archive the stapled app",
     "Generate the signed manifest and the differential patch",
     "Verify the signed manifest with the release public key",
@@ -506,3 +521,276 @@ it("keeps the signing stages in order and pins Node and NSH", () => {
   expect(order.every((index) => index >= 0)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });
+
+const APP = "apps/desktop/.nsh/out/Morning Star Factory.app";
+
+function bundleFixture(capabilities: Record<string, unknown> = {
+  application: true,
+  windows: { kinds: ["normal", "overlay"], overlay: true },
+  process: { execute: [], exit: false, env: [] },
+  fs: { read: ["${dataDir}"], write: ["${dataDir}"] },
+  network: { hosts: [], http: [] },
+}): Fixture {
+  const f = fixture();
+  const app = join(f.root, APP);
+  const resources = join(app, "Contents/Resources/nsh");
+  mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
+  mkdirSync(resources, { recursive: true });
+  writeFileSync(
+    join(app, "Contents/Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>CFBundleIdentifier</key><string>dev.42ch.mstar-factory</string>
+</dict>
+</plist>
+`,
+  );
+  // One thin Mach-O header is all the compliance check reads from the app executable.
+  writeFileSync(join(app, "Contents/MacOS/Morning Star Factory"), Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 0]));
+  writeFileSync(join(resources, "bundle.nshc"), "// Copyright (c) 2026 DesignMe\n");
+  writeFileSync(join(resources, "capabilities.json"), JSON.stringify(capabilities));
+  return f;
+}
+
+it("checks the packaged bundle compliance after packaging and before archiving", () => {
+  const packageStep = stepStart("Package, sign, notarize, staple and assess the app");
+  const complianceStep = stepStart("Check packaged bundle compliance");
+  const archiveStep = stepStart("Archive the stapled app");
+  expect(complianceStep).toBeGreaterThan(packageStep);
+  expect(complianceStep).toBeLessThan(archiveStep);
+  const run = runOf("Check packaged bundle compliance");
+
+  const compliant = bundleFixture();
+  try {
+    const result = compliant.run(run);
+    expect(result.status, result.stderr).toBe(0);
+  } finally {
+    rmSync(compliant.root, { recursive: true, force: true });
+  }
+
+  const widened = bundleFixture({
+    application: true,
+    windows: { kinds: ["normal", "overlay"], overlay: true },
+    process: { execute: [], exit: false, env: [] },
+    fs: { read: ["${dataDir}", "/etc"], write: ["${dataDir}"] },
+    network: { hosts: [], http: [] },
+  });
+  try {
+    const result = widened.run(run);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("FAIL capabilities.fs");
+  } finally {
+    rmSync(widened.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+/** `uname -m` is stubbed per machine; the archive step must map it to the updater's key. */
+const ARCHIVE_MACHINES = [
+  { machine: "arm64", arch: "aarch64" },
+  { machine: "x86_64", arch: "x86_64" },
+] as const;
+
+function archiveFixture(machine: string): Fixture {
+  const f = fixture();
+  mkdirSync(join(f.root, APP), { recursive: true });
+  writeFileSync(
+    join(f.root, "apps/desktop/nsh.json"),
+    JSON.stringify({ name: "Morning Star Factory", version: "0.2.1" }),
+  );
+  f.stub("uname", `#!/bin/sh\nprintf '%s\\n' '${machine}'\n`);
+  return f;
+}
+
+function exportedEnv(root: string): Record<string, string> {
+  return Object.fromEntries(
+    envFile(root).trim().split("\n").filter((line) => line.includes("="))
+      .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+  );
+}
+
+it("archives the stapled app under the updater's macos-<arch> key and exports the platform", () => {
+  const script = runOf("Archive the stapled app");
+  for (const { machine, arch } of ARCHIVE_MACHINES) {
+    const f = archiveFixture(machine);
+    try {
+      const result = f.run(script, { VERSION: "0.2.1" });
+      expect(result.status, result.stderr).toBe(0);
+      expect(exportedEnv(f.root)).toMatchObject({
+        ARCHIVE: `Morning-Star-Factory-0.2.1-macos-${arch}.tar.gz`,
+        PLATFORM: `macos-${arch}`,
+      });
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 60_000);
+
+/** `gh` for the patch base: `release view` serves the advertised `GH_ASSETS` list (or fails with
+ * `GH_VIEW_ERROR`), and `release download` writes an archive only when `--pattern` matches an
+ * advertised asset, exiting non-zero like the real CLI when none matches. */
+const GH_DOWNLOAD_STUB = `#!/bin/sh
+printf '%s\\n' "$*" >> "$GH_LOG"
+if [ "$1 $2" = "release view" ]; then
+  if [ -n "\${GH_VIEW_ERROR:-}" ]; then
+    printf '%s\\n' "$GH_VIEW_ERROR" >&2
+    exit 1
+  fi
+  for asset in $GH_ASSETS; do printf '%s\\n' "$asset"; done
+  exit 0
+fi
+if [ "$1 $2" = "release download" ]; then
+  shift 2
+  dir=""
+  pattern=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --pattern) pattern="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  for asset in $GH_ASSETS; do
+    # shellcheck disable=SC2053
+    case "$asset" in
+      $pattern) mkdir -p "$dir"; : > "$dir/$asset"; exit 0 ;;
+    esac
+  done
+  echo "no release assets match $pattern" >&2
+  exit 1
+fi
+exit 0
+`;
+
+interface DownloadCase {
+  name: string;
+  machine: string;
+  assets: string;
+  selected: string;
+  previous: string;
+}
+
+it("selects the previous release archive from the asset list and normalizes the legacy arm64 name", () => {
+  const archive = runOf("Archive the stapled app");
+  const manifest = runOf("Generate the signed manifest and the differential patch");
+  const cases: DownloadCase[] = [
+    {
+      name: "aarch64 archive",
+      machine: "arm64",
+      assets: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz latest.json",
+      selected: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz",
+      previous: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz",
+    },
+    {
+      name: "x86_64 archive",
+      machine: "x86_64",
+      assets: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz latest.json",
+      selected: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz",
+      previous: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz",
+    },
+    {
+      name: "legacy arm64 archive",
+      machine: "arm64",
+      assets: "Morning-Star-Factory-0.1.0-macos-arm64.tar.gz latest.json",
+      selected: "Morning-Star-Factory-0.1.0-macos-arm64.tar.gz",
+      previous: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz",
+    },
+  ];
+  for (const { name, machine, assets, selected, previous } of cases) {
+    const f = archiveFixture(machine);
+    try {
+      f.stub("gh", GH_DOWNLOAD_STUB);
+      f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
+      f.stub(
+        "nsh",
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> "$NSH_LOG"\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`,
+      );
+      const archived = f.run(archive, { VERSION: "0.2.1" });
+      expect(archived.status, archived.stderr).toBe(0);
+      const result = f.run(manifest, {
+        ...exportedEnv(f.root),
+        PREV_TAG: "v0.1.0",
+        TAG: "v0.2.0",
+        GITHUB_REPOSITORY: "btspoony/mstar-factory",
+        MSTAR_UPDATE_SECRET: "test-secret",
+        GH_LOG: join(f.root, "gh.log"),
+        GH_ASSETS: assets,
+        NSH_LOG: join(f.root, "nsh.log"),
+      });
+      expect(result.status, `${name}: ${result.stderr}`).toBe(0);
+      const calls = readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n");
+      expect(calls, name).toEqual([
+        "release view v0.1.0 --json assets --jq .assets[].name",
+        `release download v0.1.0 --pattern ${selected} --dir previous`,
+      ]);
+      expect(readFileSync(join(f.root, "nsh.log"), "utf8"), name).toContain(
+        `--previous previous/${previous}`,
+      );
+      expect(existsSync(join(f.root, "previous", selected)), name).toBe(selected === previous);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 60_000);
+
+it("fails the manifest step when no previous release archive matches any pattern", () => {
+  const archive = runOf("Archive the stapled app");
+  const manifest = runOf("Generate the signed manifest and the differential patch");
+  const f = archiveFixture("arm64");
+  try {
+    f.stub("gh", GH_DOWNLOAD_STUB);
+    f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
+    f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
+    const archived = f.run(archive, { VERSION: "0.2.1" });
+    expect(archived.status, archived.stderr).toBe(0);
+    const result = f.run(manifest, {
+      ...exportedEnv(f.root),
+      PREV_TAG: "v0.1.0",
+      TAG: "v0.2.0",
+      GITHUB_REPOSITORY: "btspoony/mstar-factory",
+      MSTAR_UPDATE_SECRET: "test-secret",
+      GH_LOG: join(f.root, "gh.log"),
+      GH_ASSETS: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz latest.json",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("::error::");
+    expect(result.stderr).toContain("v0.1.0");
+    expect(result.stderr).toContain("*-macos-aarch64.tar.gz");
+    expect(result.stderr).toContain("*-macos-arm64.tar.gz");
+    expect(readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n")).toHaveLength(1);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+it("reports the captured gh error when the previous release assets cannot be listed", () => {
+  const archive = runOf("Archive the stapled app");
+  const manifest = runOf("Generate the signed manifest and the differential patch");
+  const f = archiveFixture("arm64");
+  try {
+    f.stub("gh", GH_DOWNLOAD_STUB);
+    f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
+    f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
+    const archived = f.run(archive, { VERSION: "0.2.1" });
+    expect(archived.status, archived.stderr).toBe(0);
+    const result = f.run(manifest, {
+      ...exportedEnv(f.root),
+      PREV_TAG: "v0.1.0",
+      TAG: "v0.2.0",
+      GITHUB_REPOSITORY: "btspoony/mstar-factory",
+      MSTAR_UPDATE_SECRET: "test-secret",
+      GH_LOG: join(f.root, "gh.log"),
+      GH_ASSETS: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz latest.json",
+      GH_VIEW_ERROR: "HTTP 503: Service Unavailable",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("::error::");
+    expect(result.stderr).toContain("HTTP 503: Service Unavailable");
+    expect(result.stderr).not.toContain("No previous release archive");
+    expect(readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n")).toHaveLength(1);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}, 60_000);
