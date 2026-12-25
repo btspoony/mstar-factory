@@ -73,7 +73,7 @@ Component design for Factory Soft and v0.3 Attention Hub surfaces may consult `h
 
 - Use Factory-owned implementation tokens and markers only, and never copy non-MIT assets (brand marks, flags, photos, headshots, fonts, icons, sounds, templates, wall imagery, or thumbnails).
 - Keep this DesignMe design-reference note strictly in repository records (ADRs and `design-system/` documentation). **Product UI copy must not mention `designme.dev` or display "inspired by" or "designed with DesignMe" provenance notes.**
-- This rule does not alter the separate legal MIT licence text obligation for shipped code: whenever adapted MIT source is bundled, the packaged app's third-party notices entry point and `nsh/bundle.nshc` must keep the full DesignMe MIT text and `Copyright (c) 2026 DesignMe` line (checked by CI `bundle.notice` in `.github/workflows/macos.yml`).
+- This rule does not alter the separate legal MIT licence text obligation for shipped code: whenever adapted MIT source is bundled, the packaged app's third-party notices entry point and `nsh/bundle.nshc` must keep the full DesignMe MIT text and `Copyright (c) 2026 DesignMe` line. (CI step `bundle.notice` in `.github/workflows/macos.yml` and `.github/workflows/release.yml` checks only for the `Copyright (c) 2026 DesignMe` line, not the full MIT grant text.)
 
 ## Reviewing a change
 
