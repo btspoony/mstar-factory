@@ -51,7 +51,7 @@ The conversation slice is plain text. Live result cards, attachments, voice, scr
 | Console hull | `apps/desktop/App.tsx`, `apps/desktop/src/components/ReadinessHull.tsx` (post-setup Hub landing and Settings; no live conversation view yet) |
 | Design language and runtime theme | `DESIGN.md`, `DESIGN.dark.md`, `apps/desktop/theme.json` |
 | Design contract gate | `apps/desktop/src/design-contract.ts`, `apps/desktop/src/design-contract.test.mjs`, root `design:check` script and `.github/workflows/ci.yml` |
-| Related specs and ADRs | [foreman-event-timeline.md](foreman-event-timeline.md), [foreman-dsh-hc-boundary.md](foreman-dsh-hc-boundary.md), [external brain ADR](../../adr/proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md), [continuous timeline ADR](../../adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md) |
+| Related specs and ADRs | [foreman-event-timeline.md](foreman-event-timeline.md), [foreman-dsh-hc-boundary.md](foreman-dsh-hc-boundary.md), [v0.3 master ADR](../../adr/proposed/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [external brain ADR](../../adr/proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md), [continuous timeline ADR](../../adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md) |
 
 ## Change obligations
 

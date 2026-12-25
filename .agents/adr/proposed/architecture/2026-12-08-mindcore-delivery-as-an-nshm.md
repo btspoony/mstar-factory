@@ -1,11 +1,22 @@
 # ADR: Factory access to Mindcore: Mindcore delivers an nshm, and the factory consumes no other form
 
-Status: proposed — the delivery form is decided and specified below; the factory carries exactly one Mindcore adapter module and delegates `Reasoner` model calls to `agents-hub` inside the NSHM runtime, and nothing in this record is built.
+Status: proposed — updated for v0.3 Attention Hub (`OD-002`): the NSH desktop main process consumes Mindcore in-process via `mindcore-nshm` (planned for Track V1 under the 5-point FS boundary record in the v0.3 master ADR), while concurrent `hc` `orche`/`pm` terminals connect via upstream pure-Rust `mindcore-mcp` (stdio) or `mindcore-cli`. Nothing in this record is built in `mstar-factory` at `05e97d98`.
 Date: 2026-12-08
 Depends on: `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`
 Supersedes: `rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md`
 Change request: https://github.com/42ch-dev/mindcore/issues/87 — its final form is the contract in this record
-Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — owns external Harness sessions and Mindcore `pure_reasoning` / `structured_shot` reasoning calls inside the same NSH runtime
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore access and 5-point FS boundary record; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — owns external Harness sessions and Mindcore `pure_reasoning` / `structured_shot` reasoning calls inside the same NSH runtime
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), the delivery contract splits cleanly by caller while keeping zero Unix sockets, zero daemons, and zero local TCP/HTTP ports across macOS, Linux, and Windows:
+
+- **NSH desktop main process:** consumes Mindcore exclusively via in-process `mindcore-nshm` linking (`Hub Mind`: `${dataDir}/hub/mind/`; `Factory Mind`: `${dataDir}/factories/<id>/mind/`). It owns administrator actions and serial convergence (`principal` grants/revocations, `review`, `absorb`, `ingestStep`, and cross-Mind `adopt`). Track V1 integration is governed by the 5-point `.agents/AGENTS.md` filesystem boundary record in the v0.3 master ADR.
+- **External `hc` `orche` / `pm` terminals:** consume Mindcore directly via upstream pure-Rust **`mindcore-mcp`** (stdio) for MCP-capable Harnesses or **`mindcore-cli`** for non-MCP Harnesses (both owned upstream by `mindcore` `t1tr`, `pm-b-multiprocess`), scoped to least-privilege `recall` + `knowledge_read` + `capture`. Factory does not build a replacement MCP server, CLI, socket bridge, or daemon.
+- **Shipped baseline at `05e97d98`:** `apps/desktop/nsh.json` lists four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`). `mindcore-nshm`, `ingestStep`, and `adoptionRoute` are not yet present in `apps/` or `packages/`.
+- **Teardown proof contract:** `agents-hub-nshm` session close reports `ReclaimProofView`, mapped in `apps/desktop/src/agents-hub-brain.ts` to `ExternalBrainReclaimProof` (`pgid: number | null`, `treeState: "gone" | "alive" | "unverified" | null` in `packages/hub/src/external-brain-port.ts`), where both `"gone"` and `"zombies_only"` map to `"gone"`.
+
+The original 2026-12-08 decision text below is preserved for lineage.
 
 ## Problem
 
@@ -52,7 +63,7 @@ So the question is not which binding to publish. It is what shape Mindcore takes
 
 - `deliberate`, with `set_providers(reasoner, policy, lens)` taking trait objects from the host's Rust code. A trait object does not cross into the script runtime, so the interface calls `deliberate` and reads the result; it never supplies a provider.
 - **The provider traits are async, deadline-bounded and cancellable.** Factory's `Reasoner` reaches a model through `agents-hub` inside the NSHM runtime — Mindcore reasoning calls (`pure_reasoning` and `structured_shot`) and, where a reasoning flow needs an external Harness session, `agents-hub` multi-driver session turns — so it is slow, it can fail, and it can be cancelled. `deliberate` takes a deadline and propagates cancellation into the `agents-hub` call (turn `cancel` and session `close`), never into a bespoke dsh process bridge.
-- **Zero credential custody and `ReclaimProof` on teardown.** `agents-hub` hosts external Harness credentials without exposing them to Factory or Mindcore; Mindcore's store and nshm never read provider keys. Any `agents-hub` session opened on behalf of `Reasoner` is closed with `ReclaimProof` (`tree_exit == Gone`) on completion, deadline, cancellation or drop.
+- **Zero credential custody and `ExternalBrainReclaimProof` on teardown.** `agents-hub` hosts external Harness credentials without exposing them to Factory or Mindcore; Mindcore's store and nshm never read provider keys. Any `agents-hub` session opened on behalf of `Reasoner` is closed with `ExternalBrainReclaimProof` (`treeState === "gone"`, mapped from `ReclaimProofView` where `"gone"` and `"zombies_only"` normalize to `"gone"`) on completion, deadline, cancellation or drop.
 
 *Durability*
 
@@ -82,7 +93,7 @@ So the question is not which binding to publish. It is what shape Mindcore takes
 - The application opens its own `authority.sqlite3` through the nshm, creates its Mind (`mind_id = "factory:<factory_id>"`), and persists, recalls and settles through it.
 - `deliberate` runs with a `Reasoner` the application's Rust code supplies, under a deadline, and a cancelled deliberation cancels its `agents-hub` work and leaves no half-written record; a `DomainLens` and a `PolicyHook` are injectable; a cell-principal grant is issued; a Knowledge document is written through the validated gate.
 - `Reasoner` routes model generation through `agents-hub` (`pure_reasoning` / `structured_shot` or `agents-hub` external Harness sessions) and never spawns a direct dsh child process; tests at the Rust seam use a fake `agents-hub` transport (the TypeScript adapter AC separately covers `hub.registerAcpAgent()` pointed at a trusted local stdio ACP mock script).
-- Every `agents-hub` session opened for deliberation is closed with `ReclaimProof` `tree_exit == Gone` on success, timeout and cancellation, and the crate writes nothing outside the store root, opens no socket and reads no credential file.
+- Every `agents-hub` session opened for deliberation is closed with `ExternalBrainReclaimProof` `treeState === "gone"` (mapped from `ReclaimProofView` in `apps/desktop/src/agents-hub-brain.ts`) on success, timeout and cancellation, and the crate writes nothing outside the store root, opens no socket and reads no credential file.
 - A write replayed under the same idempotency key creates one record, and the write's returned provenance reconciles with the factory's intent log.
 - A revision bump migrates an existing store forward with its memory intact; a store written by a newer version is refused by name.
 - Every read is bounded; the interface reaches the read surface and `deliberate` through the nshm's specifier with declarations generated from its Rust types, and no provider is supplied from the interface.

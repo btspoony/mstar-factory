@@ -1,8 +1,19 @@
 # ADR: The factory is agnostic to the mstar-harness working mode
 
-Status: proposed — awaiting Phase 0 confirmation that harness skills and commands load under a headless host, and awaiting mstar-harness guidance on concurrent lead-route cells sharing one `store.db`
+Status: proposed — updated for v0.3 Attention Hub (`OD-002`): **establishes `Foreman = mstar-harness orche` while strictly preserving the hard rule that the Factory desktop never directly reads or writes `.mstar/store.db`**. Note that [`2026-12-11-advisory-scorers-and-benchmarks.md`](../../archived/architecture/2026-12-11-advisory-scorers-and-benchmarks.md) was archived on 2026-12-25 because it conflicted with that prohibition.
 Date: 2026-12-01
 Change request: https://github.com/btspoony/mstar-harness/issues/897
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — establishes `Foreman = mstar-harness orche`, 4-card Work Arrangement Templates, and upstream `t2kj` collaboration requests; [Advisory scorers and benchmarks (archived)](../../archived/architecture/2026-12-11-advisory-scorers-and-benchmarks.md) — archived conflict
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+
+- **`Foreman = mstar-harness orche`.** For interactive production lines configured through the 4-card Work Arrangement Template, the Foreman runs inside an `hc` terminal with the MStar Harness plugin as `orche`, coordinating `pm` (R&D), `mgr` (Management), and `drt` (Specialist) using plugin-default orchestration.
+- **Hard boundary preserved: Factory desktop never reads or writes `.mstar/store.db`.** All harness lifecycle reads/writes happen solely inside the `hc` Harness session using its own plugin/CLI tools. Factory observes structured outputs via `hc events --json`, atomic `workspace/outbox/` drops, and the agreed upstream `mstar-harness` (`t2kj`) contracts (compact node summaries, shared append-only `owner-decisions.md` via `mstar view decide`, and single-instance `mstar view serve` deep-linking).
+- **Conflict archived.** [`2026-12-11-advisory-scorers-and-benchmarks.md`](../../archived/architecture/2026-12-11-advisory-scorers-and-benchmarks.md) proposed writing evaluation run records into `.mstar/store.db` and was archived before implementation on 2026-12-25 to keep this boundary unambiguous.
+
+The original 2026-12-01 record below is preserved for decision history.
 
 ## Problem
 
