@@ -23,14 +23,14 @@ export interface ConsoleActivityRow {
   readonly kind: "text" | "thought" | "tool_call" | "tool_call_update" | "status" | "info";
 }
 
-export interface ConsoleSnapshot {
+interface ConsoleSnapshot {
   readonly foreman: ForemanState;
   readonly activity: Readonly<Record<string, readonly ConsoleActivityRow[]>>;
   readonly alarms: readonly ForemanAlarm[];
   readonly activityOpen: Readonly<Record<string, boolean>>;
 }
 
-export interface PetAggregate {
+interface PetAggregate {
   readonly mode: "idle" | "working" | "needs-attention";
   readonly label: string;
   readonly count: number;
@@ -168,7 +168,7 @@ export function petActivityFor(
 }
 
 /** The slice of the Hub the Pet aggregate watches. */
-export interface PetActivityHub {
+interface PetActivityHub {
   readonly bus: Pick<Bus, "onAny">;
   listAlarms(): readonly ForemanAlarm[];
   turnActive(): boolean;
