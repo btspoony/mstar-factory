@@ -227,16 +227,6 @@ fn read_head(anchor: &Path) -> Result<String, Code> {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const O_NOFOLLOW: i32 = 0o400000;
-
 /// Writes the charter only inside the canonical anchor, after re-checking the A-15 ignore rule.
 /// Every `.mstar`/`runtime` component must be a real directory and `charter.md` a regular file
 /// opened without following a final symlink.
@@ -286,7 +276,7 @@ pub(crate) fn write_charter(anchor: &Path, text: &str) -> Result<(), Code> {
         .write(true)
         .create(true)
         .truncate(true)
-        .custom_flags(O_NOFOLLOW);
+        .custom_flags(crate::O_NOFOLLOW);
     let mut file = match options.open(&charter_path) {
         Ok(file) => file,
         Err(_) => {

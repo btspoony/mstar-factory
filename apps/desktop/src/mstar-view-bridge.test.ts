@@ -1,0 +1,206 @@
+import { expect, test } from "nsh/test";
+import type { FactoryExecPort } from "./factory-exec";
+import {
+  buildMstarViewDeeplink,
+  createMstarViewBridge,
+  isValidExactBundle,
+} from "./mstar-view-bridge";
+
+function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
+  return {
+    attachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
+    rehydrateRepos: async () => ({ ok: false, code: "IO_FAILED" }),
+    verifyRepo: async () => ({ ok: false, code: "IO_FAILED" }),
+    detachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
+    createWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
+    openWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
+    worktreeStatus: async () => ({ ok: false, code: "IO_FAILED" }),
+    diffSummary: async () => ({ ok: false, code: "IO_FAILED" }),
+    worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
+    removeWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
+    probeHcVersion: async () => ({ ok: false, code: "IO_FAILED" }),
+    runWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    sendToWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    listWorkers: async () => ({ ok: false, code: "IO_FAILED" }),
+    readWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    killWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    ...overrides,
+  };
+}
+
+test("buildMstarViewDeeplink enforces loopback origin, safe path, and token encoding", () => {
+  expect(
+    buildMstarViewDeeplink("http://127.0.0.1:43210", "/bundles/b1", "tok+a/b", "notes/plan.md"),
+  ).toBe("http://127.0.0.1:43210/bundles/b1?token=tok%2Ba%2Fb&file=notes%2Fplan.md");
+
+  expect(() => buildMstarViewDeeplink("http://example.com:43210", "/a", "tok")).toThrow("INVALID_ORIGIN");
+  expect(() => buildMstarViewDeeplink("http://127.0.0.1:43210", "/../secret", "tok")).toThrow(
+    "INVALID_DEEPLINK_PATH",
+  );
+  expect(() => buildMstarViewDeeplink("http://127.0.0.1:43210", "/a?x=1", "tok")).toThrow(
+    "INVALID_DEEPLINK_PATH",
+  );
+  expect(() => buildMstarViewDeeplink("http://127.0.0.1:43210", "/a", "")).toThrow("INVALID_TOKEN");
+  expect(() => buildMstarViewDeeplink("http://127.0.0.1:43210", "/a", "tok bad")).toThrow("INVALID_TOKEN");
+  expect(() => buildMstarViewDeeplink("http://127.0.0.1:43210", "/a", "tok", "../escape")).toThrow(
+    "INVALID_FILE",
+  );
+});
+
+test("isValidExactBundle rejects empty, whitespace, traversal, and wildcard patterns", () => {
+  expect(isValidExactBundle("plan-70-r1")).toBe(true);
+  expect(isValidExactBundle("")).toBe(false);
+  expect(isValidExactBundle(" plan-70")).toBe(false);
+  expect(isValidExactBundle("plan-*")).toBe(false);
+  expect(isValidExactBundle("plan-?")).toBe(false);
+  expect(isValidExactBundle("plan/../x")).toBe(false);
+  expect(isValidExactBundle("plan\\x")).toBe(false);
+});
+
+test("bridge lazy-starts single view serve instance with lang=zh, falls back from snapshot, and cleans up", async () => {
+  let startCount = 0;
+  let stopCount = 0;
+  let watchStopped = "";
+  const startArgs: unknown[] = [];
+
+  const exec = fakeExec({
+    mstarViewServeStart: async (req) => {
+      startCount += 1;
+      startArgs.push(req);
+      return {
+        ok: true,
+        value: {
+          serverKey: "srv_1",
+          origin: "http://127.0.0.1:45555",
+          token: "tok_secret",
+          reused: false,
+        },
+      };
+    },
+    mstarViewServeStop: async () => {
+      stopCount += 1;
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+    startMstarWatch: async () => ({
+      ok: true,
+      value: { watchId: "w_mstar", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
+    }),
+    drainWatchEvents: async () => ({
+      ok: true,
+      value: {
+        watchId: "w_mstar",
+        events: [{ path: ".mstar/notes/a.md", name: "a.md", kind: "modify" }],
+        dropped: 0,
+      },
+    }),
+    stopWatch: async (req) => {
+      watchStopped = req?.watchId ?? "";
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: { supported: false, fallbackRequired: true, reason: "snapshot_unavailable" },
+    }),
+    mstarViewList: async () => ({ ok: true, value: { data: [{ id: "iter-1" }] } }),
+    mstarViewDecisions: async () => ({ ok: true, value: { data: [{ key: "d-1" }] } }),
+  });
+
+  const bridge = createMstarViewBridge({
+    factoryExec: exec,
+    repoHandle: "repo_1",
+    now: () => 5_000,
+  });
+
+  // Never starts on bridge creation.
+  expect(startCount).toBe(0);
+
+  const open1 = await bridge.openNode({ deeplinkPath: "/bundles/b1" });
+  const open2 = await bridge.openNode({ deeplinkPath: "/bundles/b2", file: "spec.md" });
+  expect(startCount).toBe(1);
+  expect(startArgs[0]).toEqual({ repoHandle: "repo_1", lang: "zh" });
+  expect(open1).toEqual({
+    ok: true,
+    serverKey: "srv_1",
+    origin: "http://127.0.0.1:45555",
+    url: "http://127.0.0.1:45555/bundles/b1?token=tok_secret",
+    reused: false,
+  });
+  expect(open2).toMatchObject({
+    ok: true,
+    reused: true,
+    url: "http://127.0.0.1:45555/bundles/b2?token=tok_secret&file=spec.md",
+  });
+
+  // Graceful fallback when snapshot is unavailable (until I-001580 lands).
+  expect((await bridge.attachWatch()).ok).toBe(true);
+  const drained = await bridge.drainWatch();
+  expect(drained).toEqual({ changedPaths: [".mstar/notes/a.md"], refreshed: true });
+  expect(bridge.lastSnapshot()).toEqual({
+    source: "fallback",
+    refreshedAt: 5_000,
+    execution: [{ id: "iter-1" }],
+    review: [{ key: "d-1" }],
+    raw: { list: [{ id: "iter-1" }], decisions: [{ key: "d-1" }] },
+  });
+
+  await bridge.dispose();
+  expect(watchStopped).toBe("w_mstar");
+  expect(stopCount).toBe(1);
+});
+
+test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards before reaching native", async () => {
+  let nativeCalls = 0;
+  const exec = fakeExec({
+    mstarViewDecide: async () => {
+      nativeCalls += 1;
+      return { ok: true, value: { data: { ok: true } } };
+    },
+  });
+  const bridge = createMstarViewBridge({ factoryExec: exec, repoHandle: "repo_1" });
+
+  expect(
+    await bridge.decide({
+      bundle: "b-1",
+      key: "k-1",
+      revision: 1,
+      action: "approve",
+      humanConfirmed: false,
+      source: "owner_click",
+    }),
+  ).toMatchObject({ ok: false, code: "AI_DECIDE_FORBIDDEN" });
+
+  expect(
+    await bridge.decide({
+      bundle: "b-1",
+      key: "k-1",
+      revision: 1,
+      action: "approve",
+      humanConfirmed: true,
+      source: "ai_foreman",
+    }),
+  ).toMatchObject({ ok: false, code: "AI_DECIDE_FORBIDDEN" });
+
+  expect(
+    await bridge.decide({
+      bundle: "b-*",
+      key: "k-1",
+      revision: 1,
+      action: "approve",
+      humanConfirmed: true,
+      source: "owner_click",
+    }),
+  ).toMatchObject({ ok: false, code: "INVALID_BUNDLE" });
+
+  expect(nativeCalls).toBe(0);
+
+  const ok = await bridge.decide({
+    bundle: "b-1",
+    key: "k-1",
+    revision: 1,
+    action: "approve",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect(ok).toEqual({ ok: true, data: { ok: true } });
+  expect(nativeCalls).toBe(1);
+});

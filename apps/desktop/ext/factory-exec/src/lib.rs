@@ -21,14 +21,27 @@ use nsh_core::prelude::*;
 use serde_json::{Map, Value, json};
 
 mod error;
+mod events;
 mod hc;
+mod mstar_cli;
 mod repo;
+mod watch;
 mod worktree;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use error::{Code, Outcome};
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const O_NOFOLLOW: i32 = 0o400000;
 
 /// Output bounds: `worktree_status` 256 KiB, `diff_summary`/`read_worker`/`send_to_worker` 64 KiB.
 pub(crate) const LIMIT_STATUS: usize = 256 * 1024;
@@ -130,6 +143,96 @@ impl FactoryExec {
     /// state: "finished" }`.
     pub async fn kill_worker(request_json: String) -> String {
         off(move || hc::kill(&request_json)).await
+    }
+
+    /// Starts one interactive or template `hc` session (defaults `keep: true`).
+    pub async fn run_session(request_json: String) -> String {
+        off(move || hc::run_session(&request_json)).await
+    }
+
+    /// Inspects one worker after verifying its `factory_id` label.
+    pub async fn get_worker(request_json: String) -> String {
+        off(move || hc::get_worker(&request_json)).await
+    }
+
+    /// Removes a finished worker after verifying factory, cell and dispatch labels.
+    pub async fn rm_worker(request_json: String) -> String {
+        off(move || hc::rm_worker(&request_json)).await
+    }
+
+    /// Starts a bounded `hc events --json` subscription scoped to `owner_app=mstar-factory`.
+    pub async fn start_hc_events(request_json: String) -> String {
+        off(move || events::start_hc_events(&request_json)).await
+    }
+
+    /// Drains buffered JSON events from an `hc events` subscription.
+    pub async fn drain_hc_events(request_json: String) -> String {
+        off(move || events::drain_hc_events(&request_json)).await
+    }
+
+    /// Stops an `hc events` subscription (or all when omitted) and reaps its child.
+    pub async fn stop_hc_events(request_json: String) -> String {
+        off(move || events::stop_hc_events(&request_json)).await
+    }
+
+    /// Starts a non-recursive outbox directory watcher filtering dotfiles and `*.tmp`.
+    pub async fn start_outbox_watch(request_json: String) -> String {
+        off(move || watch::start_outbox_watch(&request_json)).await
+    }
+
+    /// Starts a recursive watcher on existing `<harness>/{notes,evidence}` directories.
+    pub async fn start_mstar_watch(request_json: String) -> String {
+        off(move || watch::start_mstar_watch(&request_json)).await
+    }
+
+    /// Drains coalesced filesystem events from a watcher queue.
+    pub async fn drain_watch_events(request_json: String) -> String {
+        off(move || watch::drain_watch_events(&request_json)).await
+    }
+
+    /// Stops a filesystem watcher (or all when omitted).
+    pub async fn stop_watch(request_json: String) -> String {
+        off(move || watch::stop_watch(&request_json)).await
+    }
+
+    /// Reads bounded regular `*.json` files from an outbox directory.
+    pub async fn scan_outbox(request_json: String) -> String {
+        off(move || watch::scan_outbox(&request_json)).await
+    }
+
+    /// Removes acknowledged regular `*.json` files from an outbox directory.
+    pub async fn ack_outbox(request_json: String) -> String {
+        off(move || watch::ack_outbox(&request_json)).await
+    }
+
+    /// Runs `mstar status snapshot` without `--json`; reports unsupported gracefully.
+    pub async fn mstar_status_snapshot(request_json: String) -> String {
+        off(move || mstar_cli::status_snapshot(&request_json)).await
+    }
+
+    /// Runs `mstar view list`.
+    pub async fn mstar_view_list(request_json: String) -> String {
+        off(move || mstar_cli::view_list(&request_json)).await
+    }
+
+    /// Runs `mstar view decisions`.
+    pub async fn mstar_view_decisions(request_json: String) -> String {
+        off(move || mstar_cli::view_decisions(&request_json)).await
+    }
+
+    /// Lazily starts or reuses `mstar view serve` per canonical harness path.
+    pub async fn mstar_view_serve_start(request_json: String) -> String {
+        off(move || mstar_cli::view_serve_start(&request_json)).await
+    }
+
+    /// Stops one or all running `mstar view serve` instances.
+    pub async fn mstar_view_serve_stop(request_json: String) -> String {
+        off(move || mstar_cli::view_serve_stop(&request_json)).await
+    }
+
+    /// Records one owner decision via `mstar view decide` after verifying the human guard.
+    pub async fn mstar_view_decide(request_json: String) -> String {
+        off(move || mstar_cli::view_decide(&request_json)).await
     }
 }
 

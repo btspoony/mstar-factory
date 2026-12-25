@@ -1,0 +1,225 @@
+import { expect, test } from "nsh/test";
+import type { AttentionEventInput, AttentionGate } from "../../../packages/hub/src/hub-events.ts";
+import type { FactoryExecPort } from "./factory-exec";
+import {
+  createOutboxIngestor,
+  DEFAULT_OUTBOX_POLL_MS,
+  parseOutboxEnvelope,
+} from "./outbox-ingest";
+
+function fakeGate(throwOnEventId?: string) {
+  const ingested: AttentionEventInput[] = [];
+  const gate: AttentionGate = {
+    ingest(input) {
+      if (throwOnEventId && input.dedupeKey?.includes(throwOnEventId)) {
+        throw new Error("simulated gate crash");
+      }
+      ingested.push(input);
+      return {
+        tier: input.explicitTier ?? "L1",
+        disposition: "queued",
+        dedupeKey: input.dedupeKey ?? "d",
+        reason: "fake",
+      };
+    },
+    readyToFlush: () => false,
+    flush: () => ({
+      flushedAt: 0,
+      l0Projections: [],
+      l1Feed: [],
+      l2Interrupts: [],
+      suppressedCount: 0,
+    }),
+    pendingCount: () => 0,
+    stats: () => ({
+      received: ingested.length,
+      l0: 0,
+      l1: 0,
+      l2: 0,
+      suppressed: 0,
+      coalesced: 0,
+      modelCalls: 0,
+    }),
+  };
+  return { gate, ingested };
+}
+
+function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
+  return {
+    attachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
+    rehydrateRepos: async () => ({ ok: false, code: "IO_FAILED" }),
+    verifyRepo: async () => ({ ok: false, code: "IO_FAILED" }),
+    detachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
+    createWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
+    openWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
+    worktreeStatus: async () => ({ ok: false, code: "IO_FAILED" }),
+    diffSummary: async () => ({ ok: false, code: "IO_FAILED" }),
+    worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
+    removeWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
+    probeHcVersion: async () => ({ ok: false, code: "IO_FAILED" }),
+    runWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    sendToWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    listWorkers: async () => ({ ok: false, code: "IO_FAILED" }),
+    readWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    killWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    ...overrides,
+  };
+}
+
+test("parseOutboxEnvelope validates schema, defaults dedupeKey, and extracts nested prRef", () => {
+  const valid = parseOutboxEnvelope(
+    JSON.stringify({
+      eventId: "e1",
+      factoryId: "f1",
+      kind: "pr_update",
+      summary: "PR opened",
+      payload: { pr_ref: "org/repo#42" },
+    }),
+  );
+  expect(valid.ok).toBe(true);
+  if (valid.ok) {
+    expect(valid.value.prRef).toBe("org/repo#42");
+    expect(valid.value.dedupeKey).toBe("outbox:f1:e1");
+  }
+
+  expect(parseOutboxEnvelope("not json")).toMatchObject({ ok: false, code: "INVALID_JSON" });
+  expect(
+    parseOutboxEnvelope(JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "unknown", summary: "x" })),
+  ).toMatchObject({ ok: false, code: "INVALID_KIND" });
+  expect(
+    parseOutboxEnvelope(
+      JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "report", summary: "x", tier: "L9" }),
+    ),
+  ).toMatchObject({ ok: false, code: "INVALID_TIER" });
+  expect(
+    parseOutboxEnvelope(
+      JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "report", summary: "x", prRef: "bad\nref" }),
+    ),
+  ).toMatchObject({ ok: false, code: "INVALID_PR_REF" });
+});
+
+test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, and deduplicates", async () => {
+  expect(DEFAULT_OUTBOX_POLL_MS).toBeLessThan(5_000);
+  const { gate, ingested } = fakeGate("e-crash");
+  const ackedBatches: string[][] = [];
+  const quarantined: string[] = [];
+  const committed: string[] = [];
+  let stoppedWatch = "";
+  let cleared = 0;
+
+  let files = [
+    {
+      fileName: "good.json",
+      content: JSON.stringify({
+        eventId: "e1",
+        factoryId: "f1",
+        kind: "report",
+        summary: "Phase done",
+        prRef: "org/repo#7",
+      }),
+      bytes: 100,
+    },
+    {
+      fileName: "bad.json",
+      content: "{broken",
+      bytes: 7,
+    },
+    {
+      fileName: "callback-fail.json",
+      content: JSON.stringify({
+        eventId: "e-cb-fail",
+        factoryId: "f1",
+        kind: "milestone",
+        summary: "Retry me",
+      }),
+      bytes: 80,
+    },
+    {
+      fileName: "gate-crash.json",
+      content: JSON.stringify({
+        eventId: "e-crash",
+        factoryId: "f1",
+        kind: "blocked",
+        summary: "Gate throws",
+      }),
+      bytes: 80,
+    },
+  ];
+
+  const exec = fakeExec({
+    startOutboxWatch: async () => ({
+      ok: true,
+      value: { watchId: "w_out", kind: "outbox", factoryId: "f1" },
+    }),
+    drainWatchEvents: async () => ({
+      ok: true,
+      value: {
+        watchId: "w_out",
+        events: [{ path: "/outbox/good.json", name: "good.json", kind: "create" }],
+        dropped: 0,
+      },
+    }),
+    scanOutbox: async () => ({ ok: true, value: { files } }),
+    ackOutbox: async (req) => {
+      ackedBatches.push([...req.fileNames]);
+      return { ok: true, value: { acked: req.fileNames } };
+    },
+    stopWatch: async (req) => {
+      stoppedWatch = req?.watchId ?? "";
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+  });
+
+  const ingestor = createOutboxIngestor({
+    factoryExec: exec,
+    factoryId: "f1",
+    outboxDir: "/outbox",
+    pollIntervalMs: 9_999, // clamped below 5_000 ms
+    attentionGate: gate,
+    onEnvelope: async (envelope) => {
+      if (envelope.eventId === "e-cb-fail") return false;
+      committed.push(envelope.eventId);
+      return true;
+    },
+    onQuarantine: (rec) => quarantined.push(rec.fileName),
+    setIntervalFn: () => 456 as unknown as ReturnType<typeof setInterval>,
+    clearIntervalFn: () => {
+      cleared += 1;
+    },
+  });
+
+  const started = await ingestor.start();
+  expect(started.watchId).toBe("w_out");
+  expect(started.pollIntervalMs).toBeLessThan(5_000);
+
+  const summary1 = await ingestor.scanOnce();
+  expect(summary1).toEqual({
+    scanned: 4,
+    ingested: 1,
+    duplicates: 0,
+    quarantined: 1,
+    failed: 2,
+    acked: 1,
+  });
+  expect(ackedBatches).toEqual([["good.json"]]);
+  expect(quarantined).toEqual(["bad.json"]);
+  expect(ingested[0]?.deliverableRef).toBe("org/repo#7");
+
+  // Re-delivering good.json deduplicates cleanly and acks without re-ingesting.
+  files = [files[0]!];
+  const summary2 = await ingestor.scanOnce();
+  expect(summary2).toEqual({
+    scanned: 1,
+    ingested: 0,
+    duplicates: 1,
+    quarantined: 0,
+    failed: 0,
+    acked: 1,
+  });
+  expect(committed.filter((id) => id === "e1")).toHaveLength(1);
+
+  await ingestor.stop();
+  expect(ingestor.isRunning()).toBe(false);
+  expect(stoppedWatch).toBe("w_out");
+  expect(cleared).toBe(1);
+});
