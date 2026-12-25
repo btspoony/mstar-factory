@@ -119,3 +119,39 @@ test("ListFallbackView renders pending L2 jump, all factories/lanes/workers, and
   await app.press("id:list-mind-docs:o1");
   await app.waitUntil(() => app.texts().includes("list-inspect:mind:mind:docs"), { timeout: 10000 });
 });
+
+test("CanvasStage renders OpenUI dynamic surfaces in DynamicSurfaceSlot with 0-Token Live-Ref updates and pin/dismiss", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.press("id:mode-canvas-openui");
+  await app.waitUntil(() => app.shows("id:dynamic-surface-slot"), { timeout: 15000 });
+
+  expect(app.shows("id:openui-board-surf-canvas-1")).toBe(true);
+  expect(app.shows("id:factory-cluster-mstar")).toBe(true);
+  const initialBody = app.texts().join("\n");
+  expect(initialBody).toContain("画布集成看板");
+  expect(initialBody).toContain("rev 7");
+  expect(initialBody).toContain("Live-Ref · 0 Token");
+  for (const banned of FORBIDDEN_COPY) {
+    expect(initialBody).not.toContain(banned);
+  }
+
+  // 0-Token Live-Ref refresh updates Mindcore rev inside the projected board.
+  await app.press("id:bump-mind-rev");
+  await app.waitUntil(() => app.texts().join("\n").includes("rev 14"), { timeout: 10000 });
+
+  // Safe action and header pin/dismiss callbacks route cleanly through CanvasStage.
+  await app.press("id:openui-action-inspect_mind-0");
+  await app.waitUntil(() => app.texts().includes("openui:ActionBar:inspect_mind"), {
+    timeout: 10000,
+  });
+
+  await app.press("id:openui-pin-surf-canvas-1");
+  await app.waitUntil(() => app.texts().includes("pin:surf-canvas-1:true"), {
+    timeout: 10000,
+  });
+  expect(app.shows("id:openui-pinned-badge-surf-canvas-1")).toBe(true);
+
+  await app.press("id:openui-dismiss-surf-canvas-1");
+  await app.waitUntil(() => !app.shows("id:dynamic-surface-slot"), { timeout: 10000 });
+  expect(app.texts()).toContain("dismiss:surf-canvas-1");
+});

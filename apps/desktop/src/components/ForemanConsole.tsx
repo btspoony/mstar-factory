@@ -36,7 +36,9 @@ import {
   buildPetBubbleState,
   clampZoom,
   createDefaultWorkTemplateSnapshot,
+  hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
+  parseAssistantTransientSurface,
   projectContextSegments,
   projectFactoryClusters,
   projectL2Cards,
@@ -45,6 +47,12 @@ import {
   type GateEventSource,
   type L2ResolvedRecord,
 } from "../console-state-v3";
+import type { SafeOpenUIAction } from "../openui/actions";
+import type { LiveRefDataSource } from "../openui/live-ref";
+import type {
+  OpenUIActionMeta,
+  OpenUISurfaceItem,
+} from "../openui/OpenUISurfaceRenderer";
 import {
   createForemanState,
   factoryById,
@@ -175,6 +183,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const l2Selections = signal<Readonly<Record<string, string | null>>>({});
   const l2Resolved = signal<Readonly<Record<string, L2ResolvedRecord>>>({});
   const highlightedL2Id = signal<string | null>(null);
+  const pinnedSurfaces = signal<readonly OpenUISurfaceItem[]>([]);
+  const dismissedSurfaceIds = signal<readonly string[]>([]);
 
   const localAssistantName = signal(DEFAULT_ASSISTANT_NAME);
   const activeView = signal<ConsoleViewId>("canvas");
@@ -303,12 +313,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }),
     );
     if (stale() || props.hub !== hub) return;
+    let nextPinned: readonly OpenUISurfaceItem[] = [];
+    if (typeof hub.listCanvasSurfaces === "function") {
+      try {
+        const records = hub.listCanvasSurfaces({ pinnedOnly: true });
+        nextPinned = hydratePinnedCanvasSurfaces(records);
+      } catch {
+        nextPinned = [];
+      }
+    }
     untracked(() => {
       factories.set(nextFactories);
       alarms.set(nextAlarms);
       conversations.set(nextConversations);
       workersByFactory.set(nextWorkers);
       repoLabelsByFactory.set(nextRepoLabels);
+      pinnedSurfaces.set(nextPinned);
       rebuild();
     });
   };
@@ -360,6 +380,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       workersByFactory.set({});
       repoLabelsByFactory.set({});
       mindsByFactory.set({});
+      pinnedSurfaces.set([]);
+      dismissedSurfaceIds.set([]);
       hubReady.set(false);
       hubFailed.set(false);
       inspectorActionNotice.set(null);
@@ -593,10 +615,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const l1Messages = (): readonly HubAssistantL1Item[] => {
     const items: HubAssistantL1Item[] = [];
     const byId = factoriesById();
+    const pinnedIdSet = new Set(pinnedSurfaces().map((item) => item.surfaceId));
+    const dismissedSet = new Set(dismissedSurfaceIds());
     for (const [factoryId, snapshot] of Object.entries(conversations())) {
       const factoryName = byId[factoryId]?.name ?? factoryId;
       for (const entry of snapshot.entries) {
         if (entry.role === "foreman") {
+          const surfaceId = `assistant-${factoryId}-${entry.sequence}`;
+          const parsedSurface = parseAssistantTransientSurface({
+            text: entry.text,
+            surfaceId,
+            streaming: false,
+          });
+          const isPinned = pinnedIdSet.has(surfaceId);
           items.push({
             id: `${factoryId}-${entry.sequence}`,
             at: safeClockTime(entry.occurredAt),
@@ -605,6 +636,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             text: entry.text,
             factoryId,
             targetNodeId: factoryId,
+            ...(parsedSurface !== null
+              ? {
+                  surfaceId,
+                  surfacePinned: isPinned,
+                  surfaceProjected: isPinned || !dismissedSet.has(surfaceId),
+                }
+              : {}),
           });
         } else if (entry.role === "turn-failed") {
           items.push({
@@ -620,6 +658,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       const draft = streamingText()[factoryId];
       if (draft) {
+        const streamSurfaceId = `stream-${factoryId}`;
+        const parsedStream = parseAssistantTransientSurface({
+          text: draft,
+          surfaceId: streamSurfaceId,
+          streaming: true,
+        });
+        const isPinned = pinnedIdSet.has(streamSurfaceId);
         items.push({
           id: `${factoryId}-streaming`,
           at: formatClockTime(Date.now()),
@@ -628,6 +673,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           text: draft,
           factoryId,
           targetNodeId: factoryId,
+          ...(parsedStream !== null
+            ? {
+                surfaceId: streamSurfaceId,
+                surfacePinned: isPinned,
+                surfaceProjected: isPinned || !dismissedSet.has(streamSurfaceId),
+              }
+            : {}),
         });
       }
     }
@@ -704,6 +756,60 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     selectedNodeId: selectedNodeId(),
     assistantName: assistantName(),
   });
+
+  const liveSource = (): LiveRefDataSource => ({
+    clusters: clusters(),
+    pendingL2Cards: pendingL2Cards(),
+    gateEvents: gateEvents(),
+    selectedFactoryId: selected()?.factoryId ?? null,
+    selectedNodeId: selectedNodeId(),
+  });
+
+  const dynamicSurfaces = (): readonly OpenUISurfaceItem[] => {
+    const pinned = pinnedSurfaces();
+    const pinnedIdSet = new Set(pinned.map((item) => item.surfaceId));
+    const dismissedSet = new Set(dismissedSurfaceIds());
+    const transient: OpenUISurfaceItem[] = [];
+    const streamingFactories = new Set<string>();
+
+    // Only Hub chief assistant (`小星`) streaming/settled replies may emit OpenUI boards.
+    // Factory `orche` worker outputs / `outbox` are never read here.
+    for (const [factoryId, draft] of Object.entries(streamingText())) {
+      if (!draft) continue;
+      const surfaceId = `stream-${factoryId}`;
+      const parsed = parseAssistantTransientSurface({
+        text: draft,
+        surfaceId,
+        streaming: true,
+      });
+      if (parsed === null) continue;
+      streamingFactories.add(factoryId);
+      if (!pinnedIdSet.has(surfaceId) && !dismissedSet.has(surfaceId)) {
+        transient.push(parsed);
+      }
+    }
+
+    for (const [factoryId, snapshot] of Object.entries(conversations())) {
+      if (streamingFactories.has(factoryId)) continue;
+      for (let i = snapshot.entries.length - 1; i >= 0; i--) {
+        const entry = snapshot.entries[i];
+        if (entry.role !== "foreman") continue;
+        const surfaceId = `assistant-${factoryId}-${entry.sequence}`;
+        const parsed = parseAssistantTransientSurface({
+          text: entry.text,
+          surfaceId,
+          streaming: false,
+        });
+        if (parsed === null) continue;
+        if (!pinnedIdSet.has(surfaceId) && !dismissedSet.has(surfaceId)) {
+          transient.push(parsed);
+        }
+        break;
+      }
+    }
+
+    return [...pinned, ...transient];
+  };
 
   const inspectedNode = (): CanvasNodeItem | null => {
     const targetId = selectedNodeId();
@@ -1169,6 +1275,315 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
   };
 
+  const refreshPinnedSurfaces = (hub: SingleProcessHub): void => {
+    if (typeof hub.listCanvasSurfaces !== "function") return;
+    try {
+      const records = hub.listCanvasSurfaces({ pinnedOnly: true });
+      pinnedSurfaces.set(hydratePinnedCanvasSurfaces(records));
+    } catch {
+      // Keep existing signal value on transient read error.
+    }
+  };
+
+  const handlePinSurface = (surfaceId: string, nextPinned: boolean): void => {
+    const hub = props.hub;
+    if (hub === null || typeof hub.pinCanvasSurface !== "function") {
+      composerStatus.set("持久化存储未挂载，暂无法固定画板。");
+      return;
+    }
+    if (nextPinned) {
+      const surface = dynamicSurfaces().find((item) => item.surfaceId === surfaceId);
+      if (surface === undefined) {
+        composerStatus.set("未找到待固定的动态画板。");
+        return;
+      }
+      const title =
+        surface.outcome.kind === "board" ? surface.outcome.title : "动态画板";
+      const res = hub.pinCanvasSurface({
+        surfaceId,
+        title,
+        dsl: surface.outcome.dsl,
+        pinned: true,
+        source: "assistant",
+        createdBy: assistantName(),
+      });
+      if (!res.ok) {
+        composerStatus.set(`固定画板失败：${res.message}`);
+        return;
+      }
+      dismissedSurfaceIds.set(
+        dismissedSurfaceIds().filter((id) => id !== surfaceId),
+      );
+      if (typeof hub.listCanvasSurfaces === "function") {
+        refreshPinnedSurfaces(hub);
+      } else {
+        const nextItem: OpenUISurfaceItem = { ...surface, pinned: true, streaming: false };
+        pinnedSurfaces.set([
+          nextItem,
+          ...pinnedSurfaces().filter((item) => item.surfaceId !== surfaceId),
+        ]);
+      }
+      composerStatus.set("已固定画板至本地持久化列表");
+      return;
+    }
+    if (typeof hub.setCanvasSurfacePinned === "function") {
+      const res = hub.setCanvasSurfacePinned(surfaceId, false);
+      if (!res.ok) {
+        composerStatus.set(`取消固定失败：${res.message}`);
+        return;
+      }
+      refreshPinnedSurfaces(hub);
+    } else {
+      pinnedSurfaces.set(
+        pinnedSurfaces().filter((item) => item.surfaceId !== surfaceId),
+      );
+    }
+    composerStatus.set("已取消固定画板");
+  };
+
+  const handleDismissSurface = (surfaceId: string): void => {
+    const prevDismissed = dismissedSurfaceIds();
+    if (!prevDismissed.includes(surfaceId)) {
+      dismissedSurfaceIds.set([...prevDismissed, surfaceId]);
+    }
+    const wasPinned = pinnedSurfaces().some((item) => item.surfaceId === surfaceId);
+    if (wasPinned) {
+      props.hub?.dismissCanvasSurface?.(surfaceId);
+      pinnedSurfaces.set(
+        pinnedSurfaces().filter((item) => item.surfaceId !== surfaceId),
+      );
+    }
+    composerStatus.set("已收起动态画板");
+  };
+
+  const handleJumpSurface = (_surfaceId: string): void => {
+    activeView.set("canvas");
+    if (isNarrow()) {
+      hubOpen.set(false);
+    }
+  };
+
+  const findCanvasNodeById = (
+    nodeId: string,
+    factoryId?: string,
+  ): CanvasNodeItem | null => {
+    for (const cluster of clusters()) {
+      if (factoryId !== undefined && cluster.id !== factoryId) continue;
+      for (const lane of cluster.lanes) {
+        if (lane.orche.id === nodeId) return lane.orche;
+        const found = lane.workers.find((worker) => worker.id === nodeId);
+        if (found !== undefined) return found;
+      }
+    }
+    return null;
+  };
+
+  const handleOpenUIAction = (
+    action: SafeOpenUIAction,
+    meta: OpenUIActionMeta,
+  ): void => {
+    const hub = props.hub;
+    switch (action.action) {
+      case "decide_l2": {
+        if (
+          meta.originComponent !== "DecisionCard" ||
+          meta.humanConfirmed !== true ||
+          meta.source !== "owner_click" ||
+          typeof meta.decisionOptionId !== "string" ||
+          meta.decisionOptionId.length === 0
+        ) {
+          const msg = "已拒绝未确认或非 DecisionCard 发起的 L2 决策动作。";
+          composerStatus.set(msg);
+          inspectorActionNotice.set(msg);
+          return;
+        }
+        const chosenOptionId = meta.decisionOptionId;
+        const cardId =
+          meta.decisionCardId ??
+          (typeof action.params.cardId === "string"
+            ? action.params.cardId
+            : undefined);
+        const matchingCard =
+          cardId !== undefined
+            ? l2Cards().find((item) => item.id === cardId)
+            : undefined;
+        const bundle =
+          meta.decisionBundle ??
+          matchingCard?.bundle ??
+          (typeof action.params.bundle === "string"
+            ? action.params.bundle
+            : undefined);
+        const factoryId =
+          matchingCard?.factoryId ??
+          (typeof action.params.factoryId === "string"
+            ? action.params.factoryId
+            : selected()?.factoryId ?? "");
+        const nodeId =
+          matchingCard?.nodeId ??
+          (typeof action.params.nodeId === "string"
+            ? action.params.nodeId
+            : factoryId);
+
+        void (async () => {
+          let synced = false;
+          let syncNote: string | null = null;
+          try {
+            const recorded = await activePorts().mstarView.recordDecision({
+              factoryId,
+              nodeId,
+              decisionId: cardId ?? "openui-decision",
+              optionId: chosenOptionId,
+              humanConfirmed: true,
+              source: "owner_click",
+              ...(bundle !== undefined ? { bundle } : {}),
+              ...(matchingCard?.decisionKey !== undefined
+                ? { key: matchingCard.decisionKey }
+                : {}),
+              ...(matchingCard?.revision !== undefined
+                ? { revision: matchingCard.revision }
+                : {}),
+              action: chosenOptionId,
+            });
+            if (disposed || props.hub !== hub) return;
+            synced = recorded.ok && recorded.connected && recorded.persisted === true;
+            syncNote = recorded.message || null;
+            if (recorded.message) inspectorActionNotice.set(recorded.message);
+          } catch {
+            if (disposed || props.hub !== hub) return;
+          }
+
+          if (matchingCard !== undefined && hub !== null) {
+            const ok = await hub.acknowledgeAlarm(matchingCard.id);
+            if (disposed || props.hub !== hub) return;
+            if (ok) {
+              l2Resolved.set({
+                ...l2Resolved(),
+                [matchingCard.id]: {
+                  optionId: chosenOptionId,
+                  resolvedAt: formatClockTime(Date.now()),
+                  synced,
+                  syncNote,
+                },
+              });
+              if (highlightedL2Id() === matchingCard.id) {
+                highlightedL2Id.set(null);
+              }
+            }
+            await loadSnapshot(hub, isDisposed);
+          }
+          composerStatus.set(
+            syncNote ??
+              (synced
+                ? "已同步回写至 MStar View 决策记录。"
+                : "已记录拍板选择；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。"),
+          );
+        })();
+        return;
+      }
+
+      case "open_mstar_view": {
+        const factoryId =
+          typeof action.params.factoryId === "string"
+            ? action.params.factoryId
+            : selected()?.factoryId ?? factories()[0]?.id ?? "";
+        const nodeId =
+          typeof action.params.nodeId === "string"
+            ? action.params.nodeId
+            : factoryId;
+        const matchedNode = findCanvasNodeById(nodeId, factoryId || undefined);
+        if (matchedNode !== null) {
+          void handleOpenMStarView(matchedNode).then(() => {
+            if (inspectorActionNotice() !== null) {
+              composerStatus.set(inspectorActionNotice()!);
+            }
+          });
+          return;
+        }
+        void activePorts()
+          .mstarView.open({
+            factoryId,
+            nodeId,
+            label:
+              typeof action.params.label === "string"
+                ? action.params.label
+                : undefined,
+            planId:
+              typeof action.params.planId === "string"
+                ? action.params.planId
+                : undefined,
+            deeplinkPath:
+              typeof action.params.path === "string"
+                ? action.params.path
+                : undefined,
+          })
+          .then((res) => {
+            if (disposed || props.hub !== hub) return;
+            inspectorActionNotice.set(res.message);
+            composerStatus.set(res.message);
+          });
+        return;
+      }
+
+      case "focus_herdr": {
+        const factoryId =
+          typeof action.params.factoryId === "string"
+            ? action.params.factoryId
+            : selected()?.factoryId ?? factories()[0]?.id ?? "";
+        const nodeId =
+          typeof action.params.nodeId === "string"
+            ? action.params.nodeId
+            : factoryId;
+        const matchedNode = findCanvasNodeById(nodeId, factoryId || undefined);
+        const address =
+          typeof action.params.address === "string" && action.params.address.trim().length > 0
+            ? action.params.address.trim()
+            : matchedNode?.addr ?? nodeId;
+        void handleTakeoverHerdr(address, factoryId, nodeId).then(() => {
+          if (inspectorActionNotice() !== null) {
+            composerStatus.set(inspectorActionNotice()!);
+          }
+        });
+        return;
+      }
+
+      case "inspect_mind": {
+        const factoryId =
+          typeof action.params.factoryId === "string"
+            ? action.params.factoryId
+            : selected()?.factoryId ?? factories()[0]?.id ?? null;
+        if (factoryId !== null) {
+          openInspector(factoryId, "mind");
+        } else {
+          composerStatus.set("当前暂无可检查的工厂心智节点。");
+        }
+        return;
+      }
+
+      case "pin_board": {
+        handlePinSurface(meta.surfaceId, true);
+        return;
+      }
+
+      case "dismiss_board": {
+        handleDismissSurface(meta.surfaceId);
+        return;
+      }
+
+      case "@ToAssistant": {
+        const promptText =
+          typeof action.params.message === "string"
+            ? action.params.message.trim()
+            : "";
+        if (promptText.length > 0) {
+          hubDraft.set(promptText);
+        }
+        hubOpen.set(true);
+        composerStatus.set("已填入助手输入框，确认后发送");
+        return;
+      }
+    }
+  };
+
   const renderPrimaryView = () => {
     const view = activeView();
     if (view === "templates") {
@@ -1233,6 +1648,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onSelectNode={openInspector}
           onCreateFactory={openCreateFactory}
           dynamicSurfaceContext={dynamicSurfaceContext()}
+          dynamicSurfaces={dynamicSurfaces()}
+          liveSource={liveSource()}
+          onOpenUIAction={handleOpenUIAction}
+          onPinSurface={handlePinSurface}
+          onDismissSurface={handleDismissSurface}
           petSentinel={{
             bubble: petBubble(),
             onOpen: () => jumpToL2(),
@@ -1582,6 +2002,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     onSelectL2Option={selectL2Option}
                     onConfirmL2={(cardId) => void confirmL2(cardId)}
                     onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
+                    onJumpSurface={handleJumpSurface}
                     onChangeDraft={(text) => hubDraft.set(text)}
                     onSend={() => void sendHubMessage()}
                     onCancel={activeCancelHandler()}
@@ -1617,6 +2038,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     onSelectL2Option={selectL2Option}
                     onConfirmL2={(cardId) => void confirmL2(cardId)}
                     onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
+                    onJumpSurface={handleJumpSurface}
                     onChangeDraft={(text) => hubDraft.set(text)}
                     onSend={() => void sendHubMessage()}
                     onCancel={activeCancelHandler()}
