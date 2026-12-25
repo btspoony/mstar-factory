@@ -446,7 +446,7 @@ test("mounts one production pet overlay that never takes focus", async () => {
   expect(pet?.contentBounds.size.width).toBe(64);
   expect(pet?.contentBounds.size.height).toBe(64);
   expect(app.texts()).not.toContain("Morning Star");
-  expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "打开控制台" });
+  expect(app.accessibility("id:pet-worker")).toMatchObject({ role: "button", label: "小星 · 点击打开控制台" });
 });
 
 test("the real App starts a bounded engine scan on its own and offers one stop action", async () => {
