@@ -176,6 +176,7 @@ export function createAgentsHubClient(
         adaptations: view.adaptations.map((adaptation) => ({
           entry: adaptation.entry,
           supportedProfiles: adaptation.supportedProfiles,
+          catalogTier: adaptation.catalogTier,
         })),
       };
     },

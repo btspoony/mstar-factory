@@ -843,6 +843,51 @@ test("selectedCatalogTier follows the selected engine's adaptation and defaults 
   expect(journey.state().selectedCatalogTier).toBe("session_advertised");
 });
 
+test("the default client forwards adaptation catalogTier into selectedCatalogTier", async () => {
+  const GEMINI: AgentsHubRuntimeView = { handle: `rt_${"d".repeat(32)}`, entry: "gemini" };
+  const hubAdaptation = (
+    entry: string,
+    catalogTier?: "catalog" | "default_only" | "session_advertised" | "unavailable",
+  ) => ({
+    ...adaptation(entry, ["agentic"], catalogTier),
+    status: "ready",
+    reason: "fixture",
+    profileBindings: [],
+    catalogAvailable: catalogTier !== undefined && catalogTier !== "unavailable",
+  });
+  const openHub = async () =>
+    ({
+      discover: async () => ({
+        runtimes: [CLAUDE, CODEX, PI, GEMINI],
+        notInstalled: [],
+        untrusted: [],
+        probeFailed: [],
+        adaptations: [
+          hubAdaptation("claude", "catalog"),
+          hubAdaptation("codex", "default_only"),
+          hubAdaptation("pi", "session_advertised"),
+          hubAdaptation("gemini"),
+        ],
+      }),
+      probeFor: async (_runtime: unknown, profile: string) => ({ profile }),
+      close: async () => {},
+    }) as unknown as AgentsHub;
+
+  const journey = createAgentsHubEngine({ client: createAgentsHubClient(openHub) }).create();
+  journey.start();
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("catalog");
+  choose(journey, "codex");
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("default_only");
+  choose(journey, "pi");
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("session_advertised");
+  choose(journey, "gemini");
+  await settle();
+  expect(journey.state().selectedCatalogTier).toBe("unavailable");
+});
+
 test("closing the default client during open closes the hung-open hub once open settles", async () => {
   let releaseOpen!: (hub: AgentsHub) => void;
   const pendingOpen = new Promise<AgentsHub>((resolve) => {
