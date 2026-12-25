@@ -120,5 +120,7 @@ never finished.
 - The workflow builds the runner's platform (`macos-aarch64` for Apple Silicon or `macos-x86_64`
   for Intel) and patches against the previous release's archive of that same platform.
 - On Apple Silicon, the previous-release archive lookup falls back to the legacy `macos-arm64`
-  asset name when no `macos-aarch64` archive is published, and fails the manifest step with an
-  explicit error when neither matches.
+  asset name when no `macos-aarch64` archive is published; the downloaded archive is renamed to
+  the `macos-aarch64` filename so `nsh update-manifest` still generates the delta. The manifest
+  step fails with an explicit error when the previous release's assets cannot be listed or none
+  of the patterns matches.

@@ -377,19 +377,42 @@ jobs:
             if [ "$PLATFORM" = "macos-aarch64" ]; then
               PATTERNS+=("*-macos-arm64.tar.gz")
             fi
+            ASSET_LIST="$RUNNER_TEMP/gh-assets.txt"
+            VIEW_ERR="$RUNNER_TEMP/gh-release-view.err"
+            if ! gh release view "$PREV_TAG" --json assets --jq '.assets[].name' > "$ASSET_LIST" 2> "$VIEW_ERR"; then
+              echo "::error::Failed to list assets of previous release $PREV_TAG: $(cat "$VIEW_ERR")" >&2
+              exit 1
+            fi
+            SELECTED=""
             for pattern in "${PATTERNS[@]}"; do
-              if gh release download "$PREV_TAG" --pattern "$pattern" --dir previous; then
-                break
-              fi
-              rm -f previous/*.tar.gz
+              while IFS= read -r asset; do
+                # shellcheck disable=SC2053
+                case "$asset" in
+                  $pattern) SELECTED="$asset"; break ;;
+                esac
+              done < "$ASSET_LIST"
+              if [ -n "$SELECTED" ]; then break; fi
             done
-            shopt -s nullglob
-            ARCHIVES=(previous/*.tar.gz)
-            if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+            if [ -z "$SELECTED" ]; then
               echo "::error::No previous release archive in $PREV_TAG matched any of: ${PATTERNS[*]}" >&2
               exit 1
             fi
-            for old in "${ARCHIVES[@]}"; do PREVIOUS+=(--previous "$old"); done
+            if ! gh release download "$PREV_TAG" --pattern "$SELECTED" --dir previous; then
+              echo "::error::Failed to download previous release asset $SELECTED from $PREV_TAG" >&2
+              exit 1
+            fi
+            PREVIOUS_PATH="previous/$SELECTED"
+            if [ "$PLATFORM" = "macos-aarch64" ]; then
+              case "$SELECTED" in
+                *-macos-arm64.tar.gz)
+                  # nsh reads the previous archive's platform from its filename; normalize the legacy name.
+                  RENAMED="${SELECTED%-macos-arm64.tar.gz}-macos-aarch64.tar.gz"
+                  mv "previous/$SELECTED" "previous/$RENAMED"
+                  PREVIOUS_PATH="previous/$RENAMED"
+                  ;;
+              esac
+            fi
+            PREVIOUS+=(--previous "$PREVIOUS_PATH")
           fi
           NOTES=release-notes.md
           if [ -n "${PREV_TAG:-}" ]; then
