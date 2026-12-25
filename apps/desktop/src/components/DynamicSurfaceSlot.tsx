@@ -10,7 +10,7 @@ import {
   type OpenUISurfaceItem,
 } from "../openui/OpenUISurfaceRenderer";
 
-export interface DynamicSurfaceSlotViewProps
+interface DynamicSurfaceSlotViewProps
   extends Omit<DynamicSurfaceSlotProps, "context"> {
   readonly context?: DynamicSurfaceContext;
   readonly render?: ((ctx: DynamicSurfaceContext) => unknown) | null;

@@ -2,7 +2,7 @@ import { Scroll, Text, View, effect, keymap } from "nsh";
 import { Button } from "nsh/base";
 import type { ContextSegmentSummary } from "../console-state-v3";
 
-export interface ContextHandoffModalProps {
+interface ContextHandoffModalProps {
   readonly open: boolean;
   readonly assistantName: string;
   readonly segments: readonly [
