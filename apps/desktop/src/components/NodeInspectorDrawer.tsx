@@ -193,11 +193,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           >
             {isBlocked() ? "当前阻塞" : "核心结论"}
           </Text>
-          <View class="max-h-[66px] overflow-hidden">
-            <Text class="text-(length:--text-copy) leading-[22px] text-ink">
-              {node.brief}
-            </Text>
-          </View>
+          <Text class="text-(length:--text-copy) leading-[22px] text-ink">
+            {node.brief}
+          </Text>
         </View>
 
         {/* 3. Inline L2 decision card */}
@@ -574,7 +572,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           ) : null}
 
           {/* Scrollable drawer body */}
-          <Scroll class="flex-1" contentClass="p-3">
+          <Scroll class="flex-1" contentClass="p-3 pb-6">
             {showMind() && props.mind !== null
               ? renderMindBody(props.mind)
               : props.node !== null

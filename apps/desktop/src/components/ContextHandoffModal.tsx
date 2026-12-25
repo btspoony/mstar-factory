@@ -41,15 +41,19 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
       {props.open ? (
         <View
           testID="context-handoff-backdrop"
-          class="absolute left-0 right-0 top-0 bottom-0 items-center justify-center bg-surface p-4"
+          class="absolute left-0 right-0 top-0 bottom-0 items-center justify-center p-4"
         >
+          <View
+            accessibilityElementsHidden
+            class="absolute left-0 right-0 top-0 bottom-0 bg-surface opacity-75"
+          />
           <View
             testID="context-handoff-modal"
             role="dialog"
             accessibilityLabel="4 段上下文装配与 0.6E 异步交接头"
-            class="max-h-full w-full max-w-[580px] flex-col overflow-hidden rounded-(--radius-lg) border border-edge-strong bg-surface-raised"
+            class="max-h-[86%] w-full max-w-[560px] flex-col overflow-hidden rounded-(--radius-lg) border border-edge-strong bg-surface-raised"
           >
-            <View class="flex-row items-start justify-between gap-3 border-b border-edge bg-surface px-4 py-3">
+            <View class="shrink-0 flex-row items-start justify-between gap-3 border-b border-edge bg-surface px-4 py-3">
               <View class="min-w-0 flex-1 gap-0.5">
                 <Text class="text-(length:--text-heading) font-semibold text-ink">
                   4 段上下文装配与 0.6E 异步交接头
@@ -68,7 +72,7 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
               </Button>
             </View>
 
-            <Scroll class="flex-1" contentClass="gap-2.5 p-4">
+            <Scroll class="w-full" contentClass="gap-3 p-4">
               {props.segments.map((segment) => {
                 const tone = badgeClasses(segment.badgeTone);
                 return (

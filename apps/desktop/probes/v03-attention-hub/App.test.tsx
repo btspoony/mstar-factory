@@ -40,6 +40,8 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   expect(texts).toContain("3 条待归并候选 (capture)");
   expect(texts).toContain("跨引擎");
   expect(texts).toContain("小星");
+  expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
+  expect(texts.join("\n")).not.toContain("(t5d8) (t5d8)");
   expect(texts).not.toContain("新建对话");
   assertNoForbiddenCopy(texts);
 });
@@ -67,6 +69,11 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   expect(app.shows("id:context-segment-2")).toBeTruthy();
   expect(app.shows("id:context-segment-3")).toBeTruthy();
   expect(app.shows("id:context-segment-4")).toBeTruthy();
+  for (const idx of [1, 2, 3, 4]) {
+    const box = app.layout(`id:context-segment-${idx}`);
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThan(30);
+  }
   await app.press("id:context-modal-close");
   await app.waitFor("id:context-handoff-modal", { state: "gone" });
 
@@ -173,11 +180,14 @@ test("s5 switches to narrow 720x560 fallback and list view preserves full parity
 
   await app.press("id:nav-tab-list");
   await app.waitUntil(() => app.shows("id:list-fallback-view"));
+  expect(app.count("id:list-fallback-header")).toBe(0);
   expect(app.shows("id:list-row-orche-1")).toBeTruthy();
   expect(app.shows("id:list-row-orche-2")).toBeTruthy();
   expect(app.shows("id:list-row-w-qc2")).toBeTruthy();
   expect(app.shows("id:list-row-orche-dw")).toBeTruthy();
   expect(app.shows("id:list-jump-l2-l2-ci-cache")).toBeTruthy();
+  expect(app.texts().join("\n")).not.toContain("(t4c2) (t4c2)");
+  expect(app.texts().join("\n")).not.toContain("(t5d8) (t5d8)");
 
   assertNoForbiddenCopy(app.texts());
 });

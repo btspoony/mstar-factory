@@ -96,6 +96,7 @@ function renderPrimaryView() {
       <ListFallbackView
         clusters={probe.clusters()}
         pendingL2Cards={pendingL2Cards()}
+        narrow={isNarrow()}
         onInspectNode={(nodeId, mode) => probe.openInspector(nodeId, mode)}
         onTakeover={(address, factoryId, nodeId) =>
           probe.takeoverHerdr(address, factoryId, nodeId)
@@ -145,6 +146,7 @@ function renderPrimaryView() {
           onOpen: () => probe.jumpToL2(),
         }}
         narrow={isNarrow()}
+        appearance="dark"
       />
       {probe.inspectorOpen() ? (
         <View

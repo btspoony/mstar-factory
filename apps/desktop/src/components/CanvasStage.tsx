@@ -4,6 +4,7 @@ import theme from "../../theme.json";
 import type { DynamicSurfaceContext } from "../console-state-ports";
 import {
   clampZoom,
+  formatNodeHeading,
   type CanvasNodeItem,
   type CanvasNodeStatus,
   type FactoryClusterItem,
@@ -268,20 +269,15 @@ function WorkerCard(props: {
       }}
     >
       <View class="w-full gap-1">
-        <View class="flex-row items-center justify-between gap-1">
-          <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-            <View
-              class={`h-2 w-2 shrink-0 rounded-(--radius-full) ${STATUS_DOT_BG[props.worker.status]}`}
-            />
-            <Text class="text-(length:--text-label) font-semibold text-ink">
-              {props.worker.title}
-            </Text>
-          </View>
-          <Text class="text-(length:--text-label) text-ink-faint">
-            {props.worker.addr}
+        <View class="flex-row items-center gap-1.5">
+          <View
+            class={`h-2 w-2 shrink-0 rounded-(--radius-full) ${STATUS_DOT_BG[props.worker.status]}`}
+          />
+          <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink">
+            {props.worker.title}
           </Text>
         </View>
-        <View class="flex-row flex-wrap items-center gap-1">
+        <View class="flex-row flex-wrap items-center gap-x-1 gap-y-0.5">
           <Text class="text-(length:--text-label) text-ink-faint">
             {props.worker.roleLabel}
           </Text>
@@ -289,6 +285,14 @@ function WorkerCard(props: {
           <Text class="text-(length:--text-label) text-ink-faint">
             {shortHarness(props.worker.harness)}
           </Text>
+          {props.worker.addr.trim().length > 0 ? (
+            <>
+              <Text class="text-(length:--text-label) text-ink-faint">·</Text>
+              <Text class="text-(length:--text-label) text-ink-faint">
+                {props.worker.addr}
+              </Text>
+            </>
+          ) : null}
         </View>
         <View class="flex-row flex-wrap items-center gap-1.5">
           <StatusPill status={props.worker.status} label={props.worker.statusText} />
@@ -365,42 +369,40 @@ function FactoryClusterCard(props: {
             : "border-accent bg-surface-raised"
         } ${FOCUS_RING}`}
       >
-        <View class="w-full gap-1.5">
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2">
-              <Text accessibilityElementsHidden class="text-(length:--text-label) text-accent">
-                ◉
-              </Text>
-              <Text class="text-(length:--text-copy) font-semibold text-accent">
-                {props.cluster.mind.label}
-              </Text>
-            </View>
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <View
-                class={`rounded-(--radius-full) border px-2 py-0.5 ${
-                  pendingCandidates() > 0
-                    ? "border-warn bg-surface"
-                    : "border-positive bg-surface"
+        <View class="w-full min-w-0 gap-1.5">
+          <View class="flex-row items-center gap-2">
+            <Text accessibilityElementsHidden class="shrink-0 text-(length:--text-label) text-accent">
+              ◉
+            </Text>
+            <Text class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-accent">
+              {props.cluster.mind.label}
+            </Text>
+          </View>
+          <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5">
+            <View
+              class={`rounded-(--radius-full) border px-2 py-0.5 ${
+                pendingCandidates() > 0
+                  ? "border-warn bg-surface"
+                  : "border-positive bg-surface"
+              }`}
+            >
+              <Text
+                class={`text-(length:--text-label) font-semibold ${
+                  pendingCandidates() > 0 ? "text-warn" : "text-positive"
                 }`}
               >
-                <Text
-                  class={`text-(length:--text-label) font-semibold ${
-                    pendingCandidates() > 0 ? "text-warn" : "text-positive"
-                  }`}
-                >
-                  {`${pendingCandidates()} 条待归并候选 (capture)`}
-                </Text>
-              </View>
-              <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
-                <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-                  {`Knowledge rev ${props.cluster.mind.rev}`}
-                </Text>
-              </View>
-              <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
-                <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-                  {`Cognition ${props.cluster.mind.cognitionCount} 条生效判断`}
-                </Text>
-              </View>
+                {`${pendingCandidates()} 条待归并候选 (capture)`}
+              </Text>
+            </View>
+            <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+              <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                {`Knowledge rev ${props.cluster.mind.rev}`}
+              </Text>
+            </View>
+            <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+              <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                {`Cognition ${props.cluster.mind.cognitionCount} 条生效判断`}
+              </Text>
             </View>
           </View>
           <Text class="text-(length:--text-label) text-ink-faint">
@@ -448,12 +450,15 @@ function FactoryClusterCard(props: {
                       <View
                         class={`h-2 w-2 shrink-0 rounded-(--radius-full) ${STATUS_DOT_BG[lane.orche.status]}`}
                       />
-                      <Text class="text-(length:--text-copy) font-semibold text-ink">
+                      <Text class="min-w-0 text-(length:--text-copy) font-semibold text-ink">
                         {lane.orche.title}
                       </Text>
-                      <Text class="text-(length:--text-label) text-ink-faint">
-                        {`(${lane.orche.addr})`}
-                      </Text>
+                      {formatNodeHeading(lane.orche.title, lane.orche.addr) !==
+                      lane.orche.title.trim() ? (
+                        <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
+                          {`(${lane.orche.addr.trim()})`}
+                        </Text>
+                      ) : null}
                     </View>
                     <StatusPill
                       status={lane.orche.status}
@@ -555,7 +560,7 @@ export function CanvasStage(props: CanvasStageProps) {
   };
 
   return (
-    <View testID="canvas-stage" class="relative min-h-0 flex-1 bg-surface font-sans">
+    <View testID="canvas-stage" class="min-h-0 flex-1 flex-col bg-surface font-sans">
       <View
         testID="canvas-toolbar"
         class="flex-row flex-wrap items-center justify-between gap-2 border-b border-edge bg-surface-raised px-3.5 py-2"
@@ -618,7 +623,7 @@ export function CanvasStage(props: CanvasStageProps) {
         onPanEnd={isNarrow() ? undefined : handlePanEnd}
       >
         <View
-          class="p-4 pb-24"
+          class="p-4 pb-6"
           style={{
             transform: [
               { translateX: safePanX() },
@@ -674,47 +679,53 @@ export function CanvasStage(props: CanvasStageProps) {
         </View>
       </Scroll>
 
-      {props.petSentinel ? (
-        <View class="absolute bottom-3 left-3">
-          <Button
-            testID="canvas-pet-bubble"
-            accessibilityLabel={props.petSentinel.bubble.bubbleText}
-            onPress={props.petSentinel.onOpen}
-            class={`min-h-9 flex-row items-center gap-2 rounded-(--radius-md) border bg-surface-raised px-3 py-2 ${bubbleBorderClass()} ${FOCUS_RING}`}
-            style={{ maxWidth: isNarrow() ? 240 : 320 }}
-          >
-            {props.petSentinel.bubble.badgeCount > 0 ? (
-              <View
-                class={`min-w-5 items-center justify-center rounded-(--radius-full) px-1.5 py-0.5 ${badgeBgClass()}`}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                  {String(props.petSentinel.bubble.badgeCount)}
+      {props.petSentinel || !isNarrow() ? (
+        <View
+          testID="canvas-footer-bar"
+          class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-edge bg-surface-raised px-3 py-2"
+        >
+          {props.petSentinel ? (
+            <Button
+              testID="canvas-pet-bubble"
+              accessibilityLabel={props.petSentinel.bubble.bubbleText}
+              onPress={props.petSentinel.onOpen}
+              class={`min-h-9 flex-row items-center gap-2 rounded-(--radius-md) border bg-surface px-3 py-1.5 ${bubbleBorderClass()} ${FOCUS_RING}`}
+              style={{ maxWidth: isNarrow() ? 320 : 420 }}
+            >
+              {props.petSentinel.bubble.badgeCount > 0 ? (
+                <View
+                  class={`min-w-5 items-center justify-center rounded-(--radius-full) px-1.5 py-0.5 ${badgeBgClass()}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                    {String(props.petSentinel.bubble.badgeCount)}
+                  </Text>
+                </View>
+              ) : null}
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class="text-(length:--text-label) font-semibold text-ink">
+                  {props.petSentinel.bubble.bubbleText}
+                </Text>
+                <Text class="text-(length:--text-label) text-ink-faint">
+                  {props.petSentinel.bubble.bubbleMeta}
                 </Text>
               </View>
-            ) : null}
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text class="text-(length:--text-label) font-semibold text-ink">
-                {props.petSentinel.bubble.bubbleText}
-              </Text>
+            </Button>
+          ) : (
+            <View />
+          )}
+
+          {isNarrow() ? null : (
+            <View
+              testID="canvas-hint"
+              class="shrink-0 rounded-(--radius-full) border border-edge bg-surface px-3 py-1"
+            >
               <Text class="text-(length:--text-label) text-ink-faint">
-                {props.petSentinel.bubble.bubbleMeta}
+                拖拽空白处平移 · 点击任意节点展开简报抽屉
               </Text>
             </View>
-          </Button>
+          )}
         </View>
       ) : null}
-
-      {isNarrow() ? null : (
-        <View
-          testID="canvas-hint"
-          style={{ pointerEvents: "none" }}
-          class="absolute bottom-3 right-3 rounded-(--radius-full) border border-edge bg-surface-raised px-3 py-1"
-        >
-          <Text class="text-(length:--text-label) text-ink-faint">
-            拖拽空白处平移 · 点击任意节点展开简报抽屉
-          </Text>
-        </View>
-      )}
     </View>
   );
 }

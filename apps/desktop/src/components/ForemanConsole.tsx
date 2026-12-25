@@ -856,7 +856,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           optionId: chosen,
         });
         if (disposed || props.hub !== hub) return;
-        synced = recorded.connected;
+        synced = recorded.ok && recorded.connected;
         syncNote = recorded.message || null;
         if (recorded.message) inspectorActionNotice.set(recorded.message);
       } catch {
@@ -930,6 +930,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       rebuild(nextWorking);
     });
     const clearWorking = (): void => {
+      if (props.hub !== hub) return;
       untracked(() => {
         const nextWorking = new Set(workingIds());
         nextWorking.delete(targetFactoryId);
@@ -944,7 +945,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     try {
       const admission = await hub.sendMessage(targetFactoryId as FactoryId, text);
       if (disposed || props.hub !== hub) {
-        if (!disposed) clearWorking();
         return;
       }
       if (admission.status === "admitted" || admission.status === "duplicate") {
@@ -1114,6 +1114,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         <ListFallbackView
           clusters={clusters()}
           pendingL2Cards={pendingL2Cards()}
+          narrow={isNarrow()}
           onInspectNode={openInspector}
           onTakeover={(address, factoryId, nodeId) =>
             void handleTakeoverHerdr(address, factoryId, nodeId)
@@ -1164,6 +1165,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             onOpen: () => jumpToL2(),
           }}
           narrow={isNarrow()}
+          appearance="dark"
         />
         {inspectorOpen() && (inspectedNode() !== null || inspectedMind() !== null) ? (
           <View

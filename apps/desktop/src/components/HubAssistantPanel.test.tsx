@@ -131,6 +131,11 @@ test("ContextHandoffModal renders all 4 segments when open and closes via button
   expect(app.shows("id:context-segment-2")).toBe(true);
   expect(app.shows("id:context-segment-3")).toBe(true);
   expect(app.shows("id:context-segment-4")).toBe(true);
+  for (const idx of [1, 2, 3, 4]) {
+    const box = app.layout(`id:context-segment-${idx}`);
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThan(30);
+  }
   expect(app.texts()).toContain("① 系统提示与工具（段内冻结）");
   expect(app.texts()).toContain("② 交接头（0.6E 后台异步更新）");
   expect(app.texts()).toContain("③ 最近轮次（换段完整保留）");

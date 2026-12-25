@@ -344,7 +344,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
             submitBehavior="submit"
             value={props.draft}
             readonly={Boolean(props.sending)}
-            placeholder={`直接对${props.assistantName}下达意图（写入 hub_inbox · 原文直传）…`}
+            placeholder={`对${props.assistantName}下达意图（原文直传）…`}
             class="min-h-[44px] w-full px-1 py-1 text-(length:--text-copy) text-ink"
             onChange={(event) => props.onChangeDraft(event.value)}
             onCompositionChange={(event) => composing.set(event.composing)}

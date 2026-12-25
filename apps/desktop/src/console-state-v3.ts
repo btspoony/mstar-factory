@@ -350,6 +350,16 @@ export function clampZoom(zoom: number): number {
   return Math.round(clamped * 10) / 10;
 }
 
+/** Appends ` (${addr})` only when `addr` is non-empty and not already present in `title`. */
+export function formatNodeHeading(title: string, addr: string): string {
+  const trimmedTitle = title.trim();
+  const trimmedAddr = addr.trim();
+  if (trimmedAddr.length === 0 || trimmedTitle.includes(trimmedAddr)) {
+    return trimmedTitle;
+  }
+  return `${trimmedTitle} (${trimmedAddr})`;
+}
+
 function workerNodeStatus(state: string): { status: CanvasNodeStatus; statusText: string } {
   const normalized = state.toLowerCase();
   if (normalized === "blocked" || normalized === "failed" || normalized === "error") {

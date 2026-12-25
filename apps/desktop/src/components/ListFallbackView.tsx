@@ -1,14 +1,16 @@
 import { Scroll, Text, View } from "nsh";
 import { Button } from "nsh/base";
-import type {
-  CanvasNodeStatus,
-  FactoryClusterItem,
-  L2DecisionCardItem,
+import {
+  formatNodeHeading,
+  type CanvasNodeStatus,
+  type FactoryClusterItem,
+  type L2DecisionCardItem,
 } from "../console-state-v3";
 
 export interface ListFallbackViewProps {
   readonly clusters: readonly FactoryClusterItem[];
   readonly pendingL2Cards: readonly L2DecisionCardItem[];
+  readonly narrow?: boolean;
   readonly onInspectNode: (nodeId: string, mode: "brief" | "mind") => void;
   readonly onTakeover: (address: string, factoryId: string, nodeId: string) => void;
   readonly onJumpL2: (cardId: string) => void;
@@ -16,6 +18,14 @@ export interface ListFallbackViewProps {
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 const ROW_BUTTON = `min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`;
+const NARROW_ROW_BUTTON = `min-h-8 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`;
+
+const COL_PROJECT = "min-w-0 flex-[1.2]";
+const COL_NODE = "min-w-0 flex-[1.5]";
+const COL_ENGINE = "min-w-0 flex-[1]";
+const COL_STATUS = "min-w-0 flex-[0.9]";
+const COL_ELAPSED = "min-w-0 flex-[0.7]";
+const COL_ACTIONS = "min-w-0 flex-[1.4]";
 
 const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
   running: "●",
@@ -53,6 +63,7 @@ function StatusChip(props: {
  * reachable without requiring spatial canvas interaction.
  */
 export function ListFallbackView(props: ListFallbackViewProps) {
+  const isNarrow = () => props.narrow === true;
   const openL2Cards = () =>
     props.pendingL2Cards.filter((card) => card.resolvedOptionId === null);
   const totalRows = () =>
@@ -68,7 +79,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
 
   return (
     <Scroll testID="list-fallback-view" class="min-h-0 flex-1 bg-surface font-sans">
-      <View class="gap-4 p-5 pb-20">
+      <View class="gap-4 p-4 pb-20">
         <View class="gap-1">
           <Text class="text-(length:--text-heading) font-semibold text-ink">
             清单兜底视图（与画布完全对等）
@@ -122,61 +133,107 @@ export function ListFallbackView(props: ListFallbackViewProps) {
 
         <View
           testID="list-fallback-table"
-          class="overflow-hidden rounded-(--radius-md) border border-edge bg-surface-raised"
+          class={
+            isNarrow()
+              ? "gap-2.5"
+              : "overflow-hidden rounded-(--radius-md) border border-edge bg-surface-raised"
+          }
         >
-          <View class="flex-row items-center gap-2 border-b border-edge bg-surface px-3 py-2">
-            <View style={{ flexGrow: 2, flexBasis: 140, minWidth: 100 }}>
-              <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                项目 / Mind
-              </Text>
+          {isNarrow() ? null : (
+            <View
+              testID="list-fallback-header"
+              class="flex-row items-center gap-2 border-b border-edge bg-surface px-3 py-2"
+            >
+              <View class={COL_PROJECT}>
+                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+                  项目 / Mind
+                </Text>
+              </View>
+              <View class={COL_NODE}>
+                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+                  节点 / worktree
+                </Text>
+              </View>
+              <View class={COL_ENGINE}>
+                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+                  驱动引擎
+                </Text>
+              </View>
+              <View class={COL_STATUS}>
+                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+                  状态
+                </Text>
+              </View>
+              <View class={COL_ELAPSED}>
+                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+                  已耗时
+                </Text>
+              </View>
+              <View class={COL_ACTIONS}>
+                <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+                  操作
+                </Text>
+              </View>
             </View>
-            <View style={{ flexGrow: 2, flexBasis: 150, minWidth: 110 }}>
-              <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                节点 / worktree
-              </Text>
-            </View>
-            <View style={{ flexGrow: 1, flexBasis: 100, minWidth: 80 }}>
-              <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                驱动引擎
-              </Text>
-            </View>
-            <View style={{ flexGrow: 1, flexBasis: 88, minWidth: 72 }}>
-              <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                状态
-              </Text>
-            </View>
-            <View style={{ flexGrow: 0.7, flexBasis: 68, minWidth: 56 }}>
-              <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                已耗时
-              </Text>
-            </View>
-            <View style={{ flexGrow: 2, flexBasis: 190, minWidth: 150 }}>
-              <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-                操作
-              </Text>
-            </View>
-          </View>
+          )}
 
           {props.clusters.length === 0 ? (
-            <View class="px-3 py-6">
+            <View
+              class={
+                isNarrow()
+                  ? "rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-6"
+                  : "px-3 py-6"
+              }
+            >
               <Text class="text-(length:--text-label) text-ink-faint">
                 暂无工厂或运行节点。
               </Text>
             </View>
           ) : (
-            <View>
+            <View class={isNarrow() ? "gap-2.5" : ""}>
               {props.clusters.map((cluster) => {
                 const pendingCand = cluster.mind.candidates.filter(
                   (item) => item.status === "pending",
                 ).length;
 
                 if (cluster.lanes.length === 0) {
-                  return (
+                  return isNarrow() ? (
                     <View
                       testID={`list-row-factory-${cluster.id}`}
-                      class="flex-row flex-wrap items-center gap-2 border-b border-edge px-3 py-2.5"
+                      class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
                     >
-                      <View style={{ flexGrow: 2, flexBasis: 140, minWidth: 100 }} class="gap-0.5">
+                      <View class="flex-row items-center justify-between gap-2">
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <Text class="text-(length:--text-label) font-semibold text-ink">
+                            {cluster.name}
+                          </Text>
+                          <Text class="text-(length:--text-label) text-ink-faint">
+                            {`Mind rev ${cluster.mind.rev} · ${pendingCand} 待归并`}
+                          </Text>
+                        </View>
+                        <StatusChip status={cluster.status} label={cluster.statusText} />
+                      </View>
+                      <Text class="text-(length:--text-label) text-ink-faint">
+                        暂无活跃节点
+                      </Text>
+                      <View class="flex-row items-center gap-1.5">
+                        <Button
+                          testID={`list-mind-factory-${cluster.id}`}
+                          onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
+                          class={NARROW_ROW_BUTTON}
+                        >
+                          <Text class="text-(length:--text-label) font-semibold text-accent">
+                            心智
+                          </Text>
+                        </Button>
+                      </View>
+                    </View>
+                  ) : (
+                    <View
+                      testID={`list-row-factory-${cluster.id}`}
+                      class="flex-row items-center gap-2 border-b border-edge px-3 py-2.5"
+                    >
+                      <View class={`${COL_PROJECT} gap-0.5`}>
                         <Text class="text-(length:--text-label) font-semibold text-ink">
                           {cluster.name}
                         </Text>
@@ -184,24 +241,21 @@ export function ListFallbackView(props: ListFallbackViewProps) {
                           {`Mind rev ${cluster.mind.rev} · ${pendingCand} 待归并`}
                         </Text>
                       </View>
-                      <View style={{ flexGrow: 2, flexBasis: 150, minWidth: 110 }}>
+                      <View class={COL_NODE}>
                         <Text class="text-(length:--text-label) text-ink-faint">
                           暂无活跃节点
                         </Text>
                       </View>
-                      <View style={{ flexGrow: 1, flexBasis: 100, minWidth: 80 }}>
+                      <View class={COL_ENGINE}>
                         <Text class="text-(length:--text-label) text-ink-faint">—</Text>
                       </View>
-                      <View style={{ flexGrow: 1, flexBasis: 88, minWidth: 72 }}>
+                      <View class={COL_STATUS}>
                         <StatusChip status={cluster.status} label={cluster.statusText} />
                       </View>
-                      <View style={{ flexGrow: 0.7, flexBasis: 68, minWidth: 56 }}>
+                      <View class={COL_ELAPSED}>
                         <Text class="text-(length:--text-label) text-ink-faint">—</Text>
                       </View>
-                      <View
-                        style={{ flexGrow: 2, flexBasis: 190, minWidth: 150 }}
-                        class="flex-row flex-wrap items-center gap-1.5"
-                      >
+                      <View class={`${COL_ACTIONS} flex-row flex-wrap items-center gap-1.5`}>
                         <Button
                           testID={`list-mind-factory-${cluster.id}`}
                           onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
@@ -217,130 +271,118 @@ export function ListFallbackView(props: ListFallbackViewProps) {
                 }
 
                 return cluster.lanes.map((lane) => (
-                  <View>
-                    <View
-                      testID={`list-row-${lane.orche.id}`}
-                      class="flex-row flex-wrap items-center gap-2 border-b border-edge px-3 py-2.5"
-                    >
-                      <View style={{ flexGrow: 2, flexBasis: 140, minWidth: 100 }} class="gap-0.5">
-                        <Text class="text-(length:--text-label) font-semibold text-ink">
-                          {cluster.name}
-                        </Text>
-                        <Text class="text-(length:--text-label) text-ink-faint">
-                          {`Mind rev ${cluster.mind.rev} · ${pendingCand} 待归并`}
-                        </Text>
-                      </View>
-                      <View style={{ flexGrow: 2, flexBasis: 150, minWidth: 110 }} class="gap-0.5">
-                        <Text class="text-(length:--text-label) font-semibold text-ink">
-                          {`${lane.orche.title} (${lane.orche.addr})`}
-                        </Text>
-                        <Text class="text-(length:--text-label) text-ink-faint">
-                          {`${lane.orche.roleLabel} · ${lane.orche.worktree}`}
-                        </Text>
-                      </View>
-                      <View style={{ flexGrow: 1, flexBasis: 100, minWidth: 80 }}>
-                        <Text class="text-(length:--text-label) text-ink-dim">
-                          {lane.orche.harness}
-                        </Text>
-                      </View>
-                      <View style={{ flexGrow: 1, flexBasis: 88, minWidth: 72 }}>
-                        <StatusChip status={lane.orche.status} label={lane.orche.statusText} />
-                      </View>
-                      <View style={{ flexGrow: 0.7, flexBasis: 68, minWidth: 56 }}>
-                        <Text class="text-(length:--text-label) text-ink-dim">
-                          {lane.orche.elapsed}
-                        </Text>
-                      </View>
+                  <View class={isNarrow() ? "gap-2" : ""}>
+                    {isNarrow() ? (
                       <View
-                        style={{ flexGrow: 2, flexBasis: 190, minWidth: 150 }}
-                        class="flex-row flex-wrap items-center gap-1.5"
+                        testID={`list-row-${lane.orche.id}`}
+                        class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
                       >
-                        <Button
-                          testID={`list-inspect-${lane.orche.id}`}
-                          onPress={() => props.onInspectNode(lane.orche.id, "brief")}
-                          class={ROW_BUTTON}
-                        >
-                          <Text class="text-(length:--text-label) text-ink-dim">简报</Text>
-                        </Button>
-                        <Button
-                          testID={`list-takeover-${lane.orche.id}`}
-                          onPress={() =>
-                            props.onTakeover(lane.orche.addr, cluster.id, lane.orche.id)
-                          }
-                          class={ROW_BUTTON}
-                        >
-                          <Text class="text-(length:--text-label) text-ink-dim">Herdr 接管</Text>
-                        </Button>
-                        <Button
-                          testID={`list-mind-${lane.orche.id}`}
-                          onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
-                          class={ROW_BUTTON}
-                        >
-                          <Text class="text-(length:--text-label) text-accent">心智</Text>
-                        </Button>
-                      </View>
-                    </View>
-
-                    {lane.workers.map((worker) => (
-                      <View
-                        testID={`list-row-${worker.id}`}
-                        class="flex-row flex-wrap items-center gap-2 border-b border-edge bg-surface px-3 py-2"
-                      >
-                        <View style={{ flexGrow: 2, flexBasis: 140, minWidth: 100 }} class="pl-3">
+                        <View class="flex-row items-start justify-between gap-2">
+                          <View class="min-w-0 flex-1 gap-0.5">
+                            <Text class="text-(length:--text-copy) font-semibold text-ink">
+                              {formatNodeHeading(lane.orche.title, lane.orche.addr)}
+                            </Text>
+                            <Text class="text-(length:--text-label) text-ink-faint">
+                              {`${cluster.name} · Mind rev ${cluster.mind.rev} · ${pendingCand} 待归并`}
+                            </Text>
+                          </View>
+                          <StatusChip
+                            status={lane.orche.status}
+                            label={lane.orche.statusText}
+                          />
+                        </View>
+                        <View class="flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <Text class="text-(length:--text-label) text-ink-dim">
+                            {`${lane.orche.roleLabel} · ${lane.orche.worktree}`}
+                          </Text>
+                          <Text class="text-(length:--text-label) text-ink-faint">·</Text>
+                          <Text class="text-(length:--text-label) text-ink-dim">
+                            {lane.orche.harness}
+                          </Text>
+                          <Text class="text-(length:--text-label) text-ink-faint">·</Text>
                           <Text class="text-(length:--text-label) text-ink-faint">
-                            {`└ ${worker.roleLabel}`}
+                            {`已耗时 ${lane.orche.elapsed}`}
                           </Text>
                         </View>
-                        <View style={{ flexGrow: 2, flexBasis: 150, minWidth: 110 }}>
-                          <Text class="text-(length:--text-label) text-ink-dim">
-                            {`${worker.title} (${worker.addr})`}
-                          </Text>
-                        </View>
-                        <View
-                          style={{ flexGrow: 1, flexBasis: 100, minWidth: 80 }}
-                          class="flex-row flex-wrap items-center gap-1"
-                        >
-                          <Text class="text-(length:--text-label) text-ink-dim">
-                            {worker.harness}
-                          </Text>
-                          {worker.hetero ? (
-                            <View class="rounded-(--radius-full) border border-accent bg-bubble px-1.5 py-0.5">
-                              <Text class="text-(length:--text-label) font-semibold text-accent">
-                                跨引擎
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <View style={{ flexGrow: 1, flexBasis: 88, minWidth: 72 }}>
-                          <StatusChip status={worker.status} label={worker.statusText} />
-                        </View>
-                        <View style={{ flexGrow: 0.7, flexBasis: 68, minWidth: 56 }}>
-                          <Text class="text-(length:--text-label) text-ink-dim">
-                            {worker.elapsed}
-                          </Text>
-                        </View>
-                        <View
-                          style={{ flexGrow: 2, flexBasis: 190, minWidth: 150 }}
-                          class="flex-row flex-wrap items-center gap-1.5"
-                        >
+                        <View class="flex-row items-center gap-1.5 pt-0.5">
                           <Button
-                            testID={`list-inspect-${worker.id}`}
-                            onPress={() => props.onInspectNode(worker.id, "brief")}
+                            testID={`list-inspect-${lane.orche.id}`}
+                            onPress={() => props.onInspectNode(lane.orche.id, "brief")}
+                            class={NARROW_ROW_BUTTON}
+                          >
+                            <Text class="text-(length:--text-label) text-ink-dim">简报</Text>
+                          </Button>
+                          <Button
+                            testID={`list-takeover-${lane.orche.id}`}
+                            onPress={() =>
+                              props.onTakeover(lane.orche.addr, cluster.id, lane.orche.id)
+                            }
+                            class={NARROW_ROW_BUTTON}
+                          >
+                            <Text class="text-(length:--text-label) text-ink-dim">Herdr 接管</Text>
+                          </Button>
+                          <Button
+                            testID={`list-mind-${lane.orche.id}`}
+                            onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
+                            class={NARROW_ROW_BUTTON}
+                          >
+                            <Text class="text-(length:--text-label) text-accent">心智</Text>
+                          </Button>
+                        </View>
+                      </View>
+                    ) : (
+                      <View
+                        testID={`list-row-${lane.orche.id}`}
+                        class="flex-row items-center gap-2 border-b border-edge px-3 py-2.5"
+                      >
+                        <View class={`${COL_PROJECT} gap-0.5`}>
+                          <Text class="text-(length:--text-label) font-semibold text-ink">
+                            {cluster.name}
+                          </Text>
+                          <Text class="text-(length:--text-label) text-ink-faint">
+                            {`Mind rev ${cluster.mind.rev} · ${pendingCand} 待归并`}
+                          </Text>
+                        </View>
+                        <View class={`${COL_NODE} gap-0.5`}>
+                          <Text class="text-(length:--text-label) font-semibold text-ink">
+                            {formatNodeHeading(lane.orche.title, lane.orche.addr)}
+                          </Text>
+                          <Text class="text-(length:--text-label) text-ink-faint">
+                            {`${lane.orche.roleLabel} · ${lane.orche.worktree}`}
+                          </Text>
+                        </View>
+                        <View class={COL_ENGINE}>
+                          <Text class="text-(length:--text-label) text-ink-dim">
+                            {lane.orche.harness}
+                          </Text>
+                        </View>
+                        <View class={COL_STATUS}>
+                          <StatusChip status={lane.orche.status} label={lane.orche.statusText} />
+                        </View>
+                        <View class={COL_ELAPSED}>
+                          <Text class="text-(length:--text-label) text-ink-dim">
+                            {lane.orche.elapsed}
+                          </Text>
+                        </View>
+                        <View class={`${COL_ACTIONS} flex-row flex-wrap items-center gap-1.5`}>
+                          <Button
+                            testID={`list-inspect-${lane.orche.id}`}
+                            onPress={() => props.onInspectNode(lane.orche.id, "brief")}
                             class={ROW_BUTTON}
                           >
                             <Text class="text-(length:--text-label) text-ink-dim">简报</Text>
                           </Button>
                           <Button
-                            testID={`list-takeover-${worker.id}`}
+                            testID={`list-takeover-${lane.orche.id}`}
                             onPress={() =>
-                              props.onTakeover(worker.addr, cluster.id, worker.id)
+                              props.onTakeover(lane.orche.addr, cluster.id, lane.orche.id)
                             }
                             class={ROW_BUTTON}
                           >
                             <Text class="text-(length:--text-label) text-ink-dim">Herdr 接管</Text>
                           </Button>
                           <Button
-                            testID={`list-mind-${worker.id}`}
+                            testID={`list-mind-${lane.orche.id}`}
                             onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
                             class={ROW_BUTTON}
                           >
@@ -348,7 +390,126 @@ export function ListFallbackView(props: ListFallbackViewProps) {
                           </Button>
                         </View>
                       </View>
-                    ))}
+                    )}
+
+                    {lane.workers.map((worker) =>
+                      isNarrow() ? (
+                        <View
+                          testID={`list-row-${worker.id}`}
+                          class="ml-3 gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+                        >
+                          <View class="flex-row items-start justify-between gap-2">
+                            <View class="min-w-0 flex-1 gap-0.5">
+                              <Text class="text-(length:--text-label) font-semibold text-ink">
+                                {`└ ${formatNodeHeading(worker.title, worker.addr)}`}
+                              </Text>
+                              <Text class="text-(length:--text-label) text-ink-faint">
+                                {`${worker.roleLabel} · ${worker.harness}`}
+                              </Text>
+                            </View>
+                            <StatusChip status={worker.status} label={worker.statusText} />
+                          </View>
+                          <View class="flex-row flex-wrap items-center gap-1.5">
+                            {worker.hetero ? (
+                              <View class="rounded-(--radius-full) border border-accent bg-bubble px-1.5 py-0.5">
+                                <Text class="text-(length:--text-label) font-semibold text-accent">
+                                  跨引擎
+                                </Text>
+                              </View>
+                            ) : null}
+                            <Text class="text-(length:--text-label) text-ink-faint">
+                              {`已耗时 ${worker.elapsed}`}
+                            </Text>
+                          </View>
+                          <View class="flex-row items-center gap-1.5 pt-0.5">
+                            <Button
+                              testID={`list-inspect-${worker.id}`}
+                              onPress={() => props.onInspectNode(worker.id, "brief")}
+                              class={NARROW_ROW_BUTTON}
+                            >
+                              <Text class="text-(length:--text-label) text-ink-dim">简报</Text>
+                            </Button>
+                            <Button
+                              testID={`list-takeover-${worker.id}`}
+                              onPress={() =>
+                                props.onTakeover(worker.addr, cluster.id, worker.id)
+                              }
+                              class={NARROW_ROW_BUTTON}
+                            >
+                              <Text class="text-(length:--text-label) text-ink-dim">Herdr 接管</Text>
+                            </Button>
+                            <Button
+                              testID={`list-mind-${worker.id}`}
+                              onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
+                              class={NARROW_ROW_BUTTON}
+                            >
+                              <Text class="text-(length:--text-label) text-accent">心智</Text>
+                            </Button>
+                          </View>
+                        </View>
+                      ) : (
+                        <View
+                          testID={`list-row-${worker.id}`}
+                          class="flex-row items-center gap-2 border-b border-edge bg-surface px-3 py-2"
+                        >
+                          <View class={`${COL_PROJECT} pl-3`}>
+                            <Text class="text-(length:--text-label) text-ink-faint">
+                              {`└ ${worker.roleLabel}`}
+                            </Text>
+                          </View>
+                          <View class={COL_NODE}>
+                            <Text class="text-(length:--text-label) text-ink-dim">
+                              {formatNodeHeading(worker.title, worker.addr)}
+                            </Text>
+                          </View>
+                          <View class={`${COL_ENGINE} flex-row flex-wrap items-center gap-1`}>
+                            <Text class="text-(length:--text-label) text-ink-dim">
+                              {worker.harness}
+                            </Text>
+                            {worker.hetero ? (
+                              <View class="rounded-(--radius-full) border border-accent bg-bubble px-1.5 py-0.5">
+                                <Text class="text-(length:--text-label) font-semibold text-accent">
+                                  跨引擎
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <View class={COL_STATUS}>
+                            <StatusChip status={worker.status} label={worker.statusText} />
+                          </View>
+                          <View class={COL_ELAPSED}>
+                            <Text class="text-(length:--text-label) text-ink-dim">
+                              {worker.elapsed}
+                            </Text>
+                          </View>
+                          <View class={`${COL_ACTIONS} flex-row flex-wrap items-center gap-1.5`}>
+                            <Button
+                              testID={`list-inspect-${worker.id}`}
+                              onPress={() => props.onInspectNode(worker.id, "brief")}
+                              class={ROW_BUTTON}
+                            >
+                              <Text class="text-(length:--text-label) text-ink-dim">简报</Text>
+                            </Button>
+                            <Button
+                              testID={`list-takeover-${worker.id}`}
+                              onPress={() =>
+                                props.onTakeover(worker.addr, cluster.id, worker.id)
+                              }
+                              class={ROW_BUTTON}
+                            >
+                              <Text class="text-(length:--text-label) text-ink-dim">Herdr 接管</Text>
+                            </Button>
+                            <Button
+                              testID={`list-mind-${worker.id}`}
+                              onPress={() => props.onInspectNode(cluster.mind.id, "mind")}
+                              class={ROW_BUTTON}
+                            >
+                              <Text class="text-(length:--text-label) text-accent">心智</Text>
+                            </Button>
+                          </View>
+                        </View>
+                      ),
+                    )}
                   </View>
                 ));
               })}
