@@ -8,5 +8,9 @@
     "typecheck": "nsh check",
     "test": "nsh test",
     "design:check": "node --test src/design-contract.test.mjs"
+  },
+  "dependencies": {
+    "@openuidev/lang-core": "1.4.2",
+    "zod": "4.6.7"
   }
 }

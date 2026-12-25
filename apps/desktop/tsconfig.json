@@ -110,6 +110,12 @@
     "src/components/NodeInspectorDrawer.tsx",
     "src/components/NodeInspectorDrawer.test.tsx",
     "src/components/NodeInspectorDrawer.test-entry.tsx",
+    "src/openui/library-schema.ts",
+    "src/openui/live-ref.ts",
+    "src/openui/actions.ts",
+    "src/openui/parser.ts",
+    "src/openui/prompt.ts",
+    "src/openui/openui.test.ts",
     "probes/**/*.tsx",
     "probes/factory-soft/fixtures.ts"
   ],

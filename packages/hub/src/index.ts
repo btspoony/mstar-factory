@@ -30,6 +30,7 @@ export type {
   ConversationSnapshot,
 } from "./foreman-conversation.js";
 
+export * from "./canvas-surfaces.js";
 export * from "./foreman-intent.js";
 export * from "./handoff-header.js";
 export * from "./hub-events.js";
