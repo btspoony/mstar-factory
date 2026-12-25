@@ -983,7 +983,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       if (admission.status === "admitted" || admission.status === "duplicate") {
         hubDraft.set("");
-        composerStatus.set("已写入持久化 hub_inbox");
+        composerStatus.set("已提交至 Foreman 会话");
       } else {
         clearWorking();
         composerStatus.set(
@@ -997,6 +997,29 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (props.hub !== hub) return;
       composerStatus.set("发送未完成，请稍后重试");
     }
+  };
+
+  const cancelTurn = async (factoryId: string): Promise<void> => {
+    const hub = props.hub;
+    if (hub === null) return;
+    await hub.cancelTurn(factoryId as FactoryId);
+    if (disposed || props.hub !== hub) return;
+    untracked(() => {
+      const nextWorking = new Set(workingIds());
+      nextWorking.delete(factoryId);
+      workingIds.set(nextWorking);
+      const nextDrafts = { ...streamingText() };
+      delete nextDrafts[factoryId];
+      streamingText.set(nextDrafts);
+      rebuild(nextWorking);
+    });
+    await loadSnapshot(hub, isDisposed);
+  };
+
+  const activeCancelHandler = (): (() => void) | undefined => {
+    const factoryId = selected()?.factoryId;
+    if (factoryId === undefined || !isAnyFactoryWorking()) return undefined;
+    return () => void cancelTurn(factoryId);
   };
 
   const openCreateFactory = (): void => {
@@ -1545,6 +1568,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
                     onChangeDraft={(text) => hubDraft.set(text)}
                     onSend={() => void sendHubMessage()}
+                    onCancel={activeCancelHandler()}
                     onQuickChip={(chip) => hubDraft.set(chip)}
                   />
                 </View>
@@ -1579,6 +1603,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
                     onChangeDraft={(text) => hubDraft.set(text)}
                     onSend={() => void sendHubMessage()}
+                    onCancel={activeCancelHandler()}
                     onQuickChip={(chip) => hubDraft.set(chip)}
                   />
                 </View>

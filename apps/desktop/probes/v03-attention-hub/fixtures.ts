@@ -8,13 +8,17 @@ import type {
   RoleCardId,
   WorkTemplateSnapshot,
 } from "../../src/console-state-ports";
-import type {
-  CanvasNodeItem,
-  ContextSegmentSummary,
-  FactoryClusterItem,
-  HubGateEventLine,
-  L2DecisionCardItem,
-  PetBubbleState,
+import {
+  clampZoom,
+  DEFAULT_ASSISTANT_NAME,
+  MAX_ASSISTANT_NAME_LENGTH,
+  normalizeAssistantName,
+  type CanvasNodeItem,
+  type ContextSegmentSummary,
+  type FactoryClusterItem,
+  type HubGateEventLine,
+  type L2DecisionCardItem,
+  type PetBubbleState,
 } from "../../src/console-state-v3";
 import type {
   HubAssistantL1Item,
@@ -22,13 +26,14 @@ import type {
 } from "../../src/components/HubAssistantPanel";
 
 // Deterministic pure fixture data for the v0.3 Attention Hub native visual probe.
-// Imports types ONLY from console-state-v3.ts so zero Node builtins are pulled in here.
+// Reuses runtime name/zoom helpers and types from console-state-v3.ts (nsh resolves
+// node:crypto via the local shim declared in ./nsh.json).
+
+export { DEFAULT_ASSISTANT_NAME, MAX_ASSISTANT_NAME_LENGTH };
 
 export type ScenarioId = "s1" | "s2" | "s3" | "s4" | "s5";
 export type ViewportMode = "wide" | "narrow";
 
-export const DEFAULT_ASSISTANT_NAME = "小星";
-export const MAX_ASSISTANT_NAME_LENGTH = 12;
 export const DEFAULT_ENGINE_LABEL = "OMP (oh-my-pi)";
 export const DEFAULT_CATALOG_TIER = "catalog";
 export const DEFAULT_MODEL_SUMMARY = "OMP · default-high";
@@ -68,20 +73,6 @@ export const FORBIDDEN_UI_COPY = [
   "hc --keep",
   "/skill:",
 ] as const;
-
-export function normalizeProbeAssistantName(raw: string): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  const clamped = trimmed.slice(0, MAX_ASSISTANT_NAME_LENGTH).trim();
-  return clamped.length === 0 ? null : clamped;
-}
-
-export function clampProbeZoom(zoom: number): number {
-  if (!Number.isFinite(zoom)) return 1;
-  const clamped = Math.min(1.5, Math.max(0.5, zoom));
-  return Math.round(clamped * 10) / 10;
-}
 
 function baseClusters(): readonly FactoryClusterItem[] {
   return [
@@ -645,7 +636,7 @@ export function buildProbeContextSegments(
   ContextSegmentSummary,
   ContextSegmentSummary,
 ] {
-  const name = normalizeProbeAssistantName(assistantName) ?? DEFAULT_ASSISTANT_NAME;
+  const name = normalizeAssistantName(assistantName) ?? DEFAULT_ASSISTANT_NAME;
   return [
     {
       index: 1,
@@ -687,7 +678,7 @@ export function buildProbePetBubble(
   l2Cards: readonly L2DecisionCardItem[],
   clusters: readonly FactoryClusterItem[],
 ): PetBubbleState {
-  const name = normalizeProbeAssistantName(assistantName) ?? DEFAULT_ASSISTANT_NAME;
+  const name = normalizeAssistantName(assistantName) ?? DEFAULT_ASSISTANT_NAME;
   const pending = l2Cards.filter((card) => card.resolvedOptionId === null);
   const runningCount = clusters.reduce(
     (sum, cluster) =>
@@ -923,7 +914,7 @@ export function createProbeStore() {
       hubOpen.set(!hubOpen());
     },
     renameAssistant(rawName: string) {
-      const normalized = normalizeProbeAssistantName(rawName);
+      const normalized = normalizeAssistantName(rawName);
       if (normalized === null) return;
       assistantName.set(normalized);
       l1Messages.set(
@@ -1128,7 +1119,7 @@ export function createProbeStore() {
       canvasPanY.set(0);
     },
     setZoom(next: number) {
-      canvasZoom.set(clampProbeZoom(next));
+      canvasZoom.set(clampZoom(next));
     },
     setPan(x: number, y: number) {
       canvasPanX.set(x);

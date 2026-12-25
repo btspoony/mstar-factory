@@ -379,7 +379,12 @@ function workerNodeStatus(state: string): { status: CanvasNodeStatus; statusText
 
 function isActiveWorkerState(state: string): boolean {
   const normalized = state.toLowerCase();
-  return normalized !== "finished" && normalized !== "exited" && normalized !== "closed";
+  return (
+    normalized !== "finished" &&
+    normalized !== "exited" &&
+    normalized !== "closed" &&
+    normalized !== "done"
+  );
 }
 
 function isOrcheWorker(worker: WorkerSnapshot): boolean {

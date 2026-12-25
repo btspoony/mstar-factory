@@ -627,10 +627,10 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           };
         }
         return {
-          ok: true,
+          ok: false,
           connected: true,
           persisted: false,
-          message: `已在 Herdr 确认会话 ${request.address}（${res.value.state}）`,
+          message: `Herdr 接管桥接尚未接入，仅确认会话 ${request.address} 存在（${res.value.state}）。`,
         };
       } catch {
         return {

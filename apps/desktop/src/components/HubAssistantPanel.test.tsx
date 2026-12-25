@@ -159,7 +159,7 @@ test("composer updates draft, sends messages, and capsules invoke callbacks", as
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
   await app.waitUntil(() => app.texts().includes("新增一项核查任务"), { timeout: 10000 });
-  expect(app.texts()).toContain("已连接持久化 hub_inbox");
+  expect(app.texts()).toContain("通过 Foreman 会话发送");
 
   await app.press("id:assistant-engine-capsule");
   await app.waitUntil(() => app.texts().includes("settings:1"), { timeout: 10000 });

@@ -274,6 +274,12 @@ test("projectFactoryClusters maps real workers and alarms honestly with zero fak
         state: "blocked",
         labels: { role: "qc-specialist-2", parent: "t3a1", harness: "Codex", model: "gpt-5-codex" },
       },
+      {
+        address: "t3a3",
+        name: "done-worker",
+        state: "done",
+        labels: { role: "fullstack-dev", parent: "t3a1", harness: "OMP (oh-my-pi)", model: "default-high" },
+      },
     ],
   };
   const conversations: Record<string, ConversationSnapshot> = {};
@@ -293,6 +299,7 @@ test("projectFactoryClusters maps real workers and alarms honestly with zero fak
   expect(main?.featured).toBe(true);
   expect(main?.status).toBe("blocked");
   expect(main?.activeWorkerCount).toBe(2);
+  expect(main?.lanes[0]?.workers[1]?.status).toBe("done");
   expect(main?.pendingL2Count).toBe(1);
   expect(main?.mind.liveConnected).toBe(true);
   expect(main?.lanes).toHaveLength(1);
@@ -671,11 +678,10 @@ test("HerdrUiPort checks live session state via hub.getWorker", async () => {
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
   const found = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
-  expect(found.ok).toBe(true);
+  expect(found.ok).toBe(false);
   expect(found.connected).toBe(true);
   expect(found.persisted).toBe(false);
-  expect(found.message).toContain("t3a1");
-  expect(found.message).toContain("working");
+  expect(found.message).toBe("Herdr 接管桥接尚未接入，仅确认会话 t3a1 存在（working）。");
   expect(seenFactoryIds).toEqual(["f1"]);
 
   const missing = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t999" });

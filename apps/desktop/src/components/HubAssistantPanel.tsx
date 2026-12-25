@@ -41,6 +41,7 @@ export interface HubAssistantPanelProps {
   readonly onJumpNode: (nodeId: string) => void;
   readonly onChangeDraft: (text: string) => void;
   readonly onSend: () => void;
+  readonly onCancel?: () => void;
   readonly onQuickChip?: (text: string) => void;
 }
 
@@ -355,19 +356,33 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
               testID="hub-composer-status"
               class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint"
             >
-              {props.composerStatus ?? "已连接持久化 hub_inbox"}
+              {props.composerStatus ?? "通过 Foreman 会话发送"}
             </Text>
-            <Button
-              testID="hub-composer-send"
-              accessibilityLabel="发送指令"
-              disabled={Boolean(props.sending) || props.draft.trim() === ""}
-              onPress={send}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                {props.sending ? "发送中…" : "发送"}
-              </Text>
-            </Button>
+            <View class="shrink-0 flex-row items-center gap-1.5">
+              {props.sending && props.onCancel !== undefined ? (
+                <Button
+                  testID="composer-cancel"
+                  accessibilityLabel="停止生成"
+                  onPress={() => props.onCancel?.()}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${focusRing}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    停止生成
+                  </Text>
+                </Button>
+              ) : null}
+              <Button
+                testID="hub-composer-send"
+                accessibilityLabel="发送指令"
+                disabled={Boolean(props.sending) || props.draft.trim() === ""}
+                onPress={send}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                  {props.sending ? "发送中…" : "发送"}
+                </Text>
+              </Button>
+            </View>
           </View>
         </View>
       </View>

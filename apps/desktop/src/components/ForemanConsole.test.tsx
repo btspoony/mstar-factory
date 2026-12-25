@@ -222,6 +222,31 @@ test("refused composer send preserves draft text instead of discarding it", asyn
   expect(app.value("id:hub-composer-input")).toBe("模拟拒绝保留这段草稿");
 });
 
+test("clicking composer-cancel during an in-flight turn calls cancelTurn and re-enables the composer", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "取消测试工厂");
+
+  await app.paste("id:hub-composer-input", { text: "保持运行测试取消" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+
+  await app.waitUntil(() => app.shows("id:composer-cancel"), { timeout: 10000 });
+  expect(app.texts()).toContain("已提交至 Foreman 会话");
+  expect(app.texts()).toContain("停止生成");
+  expect(app.enabled("id:hub-composer-send")).toBe(false);
+
+  await app.press("id:composer-cancel");
+  await app.waitUntil(() => !app.shows("id:composer-cancel"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("本轮回复未完成"),
+    { timeout: 10000 },
+  );
+
+  await app.paste("id:hub-composer-input", { text: "取消后继续发送" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
 test("node brief drawer docks right of Canvas in 1360x860, Escape closes modal before drawer, and Mind tab opens cleanly", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "抽屉工厂");
