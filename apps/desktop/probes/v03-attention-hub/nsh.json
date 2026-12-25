@@ -1,0 +1,30 @@
+{
+  "name": "Morning Star v0.3 Attention Hub Probe",
+  "id": "dev.42ch.mstar-factory.v03-attention-hub-probe",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": "../../theme.json",
+  "appearance": "dark",
+  "resolve": {
+    "alias": {
+      "node:crypto": "../../src/nsh-shims/node-crypto.ts"
+    }
+  },
+  "macos": {
+    "activationPolicy": "regular",
+    "infoPlist": {
+      "LSMinimumSystemVersion": "14.0"
+    }
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "kinds": ["normal"],
+      "levels": ["normal"],
+      "max": 1
+    }
+  }
+}
