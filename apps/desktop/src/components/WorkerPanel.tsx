@@ -54,7 +54,7 @@ export function WorkerPanel(props: WorkerPanelProps) {
       untracked(() => workers.set([]));
       return;
     }
-    const result = await hub.listWorkers({ factoryId });
+    const result = await hub.listWorkers({ factoryId, includeFinished: true });
     if (props.hub !== hub || props.factoryId !== factoryId) return;
     if (result.ok) {
       untracked(() => {
@@ -200,8 +200,16 @@ export function WorkerPanel(props: WorkerPanelProps) {
     });
     if (props.hub !== hub) return;
     if (!killed.ok) {
-      setRowError(worker.address, killed.code);
-      return;
+      // An already-finished worker may refuse kill (WORKER_NOT_FOUND); its worktree can still be reclaimed.
+      const workerNotLive =
+        killed.code === "WORKER_NOT_FOUND" ||
+        worker.state === "finished" ||
+        worker.state === "exited" ||
+        worker.state === "closed";
+      if (!workerNotLive) {
+        setRowError(worker.address, killed.code);
+        return;
+      }
     }
     const removed = await hub.removeWorktree({
       worktreeHandle: handle,

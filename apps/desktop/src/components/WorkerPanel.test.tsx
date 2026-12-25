@@ -46,7 +46,7 @@ test("lists workers and shows read output and worktree status/diff without hidin
   await app.waitUntil(() => !app.shows("id:worker-panel"), { timeout: 10000 });
 });
 
-test("kill and reclaim refresh the list and surface the empty state once workers are gone", async () => {
+test("kill and reclaim refresh the list and leave only finished workers once live workers are gone", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:worker-row-t101"), { timeout: 15000 });
   expect(app.shows("id:worker-empty")).toBe(false);
@@ -62,8 +62,44 @@ test("kill and reclaim refresh the list and surface the empty state once workers
   await app.waitUntil(() => app.shows("id:worker-error-t102"), { timeout: 10000 });
   expect(app.shows("id:worker-row-t102")).toBe(true);
   await app.press("id:worker-reclaim-t102");
-  await app.waitUntil(() => app.shows("id:worker-empty"), { timeout: 10000 });
-  expect(app.texts()).toContain("当前没有活跃 Worker");
+  await app.waitUntil(() => !app.shows("id:worker-row-t102"), { timeout: 10000 });
+  // The already-finished worker stays listed for status/reclaim once no live workers remain.
+  expect(app.shows("id:worker-row-t103")).toBe(true);
+  expect(app.shows("id:worker-empty")).toBe(false);
+});
+
+test("lists finished workers via includeFinished and keeps status and reclaim reachable", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:worker-row-t103"), { timeout: 15000 });
+  const listCalls = app.texts().find((text) => text.includes("includeFinished:")) ?? "";
+  expect(listCalls).toContain("includeFinished:true");
+  expect(app.shows("id:worker-row-t101")).toBe(true);
+  expect(app.texts()).toContain("finished");
+  expect(app.shows("id:worker-empty")).toBe(false);
+
+  await app.press("id:worker-read-t103");
+  await app.waitUntil(() => app.shows("id:worker-output-t103"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("output for t103");
+
+  await app.press("id:worker-status-t103");
+  await app.waitUntil(() => app.shows("id:worker-diff-t103"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("branch.status for wt_cccccccccccccccc");
+  expect(app.texts().join("\n")).toContain("diff stat for wt_cccccccccccccccc");
+
+  await app.press("id:worker-kill-t103");
+  await app.waitUntil(() => app.shows("id:worker-error-t103"), { timeout: 10000 });
+  expect(app.texts()).toContain("该 Worker 已不存在，请刷新列表");
+  expect(app.shows("id:worker-row-t103")).toBe(true);
+
+  await app.press("id:worker-reclaim-t103");
+  await app.waitUntil(
+    () => (app.texts().find((text) => text.includes("kill:t103")) ?? "").includes("remove:cell-c"),
+    { timeout: 10000 },
+  );
+  const calls = app.texts().find((text) => text.includes("kill:t103")) ?? "";
+  expect(calls).toContain("kill:t103");
+  expect(calls.indexOf("remove:cell-c")).toBeGreaterThan(calls.indexOf("kill:t103"));
+  expect(app.shows("id:worker-row-t103")).toBe(true);
 });
 
 test("reclaim kills a live worker before removing the worktree and leaves no orphan when remove is refused", async () => {

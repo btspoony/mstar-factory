@@ -1,4 +1,4 @@
-import { Text, View, mount, signal } from "nsh";
+import { Text, View, mount, signal, untracked } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type { WorkerSnapshot } from "../../../../packages/hub/src/bus.ts";
@@ -11,6 +11,7 @@ import { WorkerPanel } from "./WorkerPanel";
 const FACTORY_ID = "factory-1" as FactoryId;
 const lastKill = signal("");
 const calls = signal<readonly string[]>([]);
+const listCalls = signal<readonly string[]>([]);
 const lastAlarm = signal("");
 const headMoved = signal(false);
 
@@ -45,16 +46,31 @@ function createWorkerHub(): SingleProcessHub {
       state: "working",
       labels: labelsFor("cell-b", "order-2"),
     },
+    {
+      address: "t103",
+      name: "gamma-worker",
+      state: "finished",
+      labels: labelsFor("cell-c", "order-3"),
+    },
   ];
   const killAttempts: Record<string, number> = {};
   const reclaimAttempts: Record<string, number> = {};
   const worktreeFor = (cellId: string): WorktreeInfo => ({
-    worktreeHandle: cellId === "cell-a" ? "wt_aaaaaaaaaaaaaaaa" : "wt_bbbbbbbbbbbbbbbb",
+    worktreeHandle:
+      cellId === "cell-a"
+        ? "wt_aaaaaaaaaaaaaaaa"
+        : cellId === "cell-b"
+          ? "wt_bbbbbbbbbbbbbbbb"
+          : "wt_cccccccccccccccc",
     factoryId: FACTORY_ID,
     cellId,
     branch: `factory/${FACTORY_ID}/${cellId}`,
     baseHead: "abc123def456",
-    identity: { dev: 1, ino: cellId === "cell-a" ? 11 : 22, birthtimeMs: 1700000000000 },
+    identity: {
+      dev: 1,
+      ino: cellId === "cell-a" ? 11 : cellId === "cell-b" ? 22 : 33,
+      birthtimeMs: 1700000000000,
+    },
   });
 
   return {
@@ -88,12 +104,22 @@ function createWorkerHub(): SingleProcessHub {
         ignoresMstar: true,
       },
     ],
-    listWorkers: async (request) => ({
-      ok: true,
-      value: {
-        workers: request.factoryId === FACTORY_ID ? workers.map((w) => ({ ...w })) : [],
-      },
-    }),
+    listWorkers: async (request) => {
+      untracked(() =>
+        listCalls.set([...listCalls(), `includeFinished:${String(request.includeFinished === true)}`]),
+      );
+      return {
+        ok: true,
+        value: {
+          workers:
+            request.factoryId === FACTORY_ID
+              ? workers
+                  .filter((w) => request.includeFinished === true || w.state !== "finished")
+                  .map((w) => ({ ...w }))
+              : [],
+        },
+      };
+    },
     readWorker: async (request) => ({
       ok: true,
       value: { text: `output for ${request.address}\nline two of worker log` },
@@ -134,15 +160,24 @@ function createWorkerHub(): SingleProcessHub {
       if (request.address === "t101" && killAttempts[request.address] === 1) {
         return { ok: false, code: "LABEL_MISMATCH" };
       }
+      if (workers.find((w) => w.address === request.address)?.state === "finished") {
+        return { ok: false, code: "WORKER_NOT_FOUND" };
+      }
       const index = workers.findIndex((w) => w.address === request.address);
       if (index >= 0) workers.splice(index, 1);
       return { ok: true, value: { killed: true, state: "finished" } };
     },
     removeWorktree: async (request) => {
-      const cellId = request.worktreeHandle === "wt_aaaaaaaaaaaaaaaa" ? "cell-a" : "cell-b";
+      const cellId =
+        request.worktreeHandle === "wt_aaaaaaaaaaaaaaaa"
+          ? "cell-a"
+          : request.worktreeHandle === "wt_bbbbbbbbbbbbbbbb"
+            ? "cell-b"
+            : "cell-c";
       record(`remove:${cellId}`);
+      const expectedIno = cellId === "cell-a" ? 11 : cellId === "cell-b" ? 22 : 33;
       if (
-        request.expectIdentity.ino !== (cellId === "cell-a" ? 11 : 22) ||
+        request.expectIdentity.ino !== expectedIno ||
         request.expectIdentity.birthtimeMs !== 1700000000000
       ) {
         return { ok: false, code: "WORKTREE_NOT_OWNED" };
@@ -174,6 +209,7 @@ mount(() => (
       <Text testID="worker-last-kill">{lastKill()}</Text>
       <Text testID="worker-last-alarm">{lastAlarm()}</Text>
       <Text testID="worker-calls">{calls().join(",")}</Text>
+      <Text testID="worker-list-calls">{listCalls().join(",")}</Text>
       <WorkerPanel
         hub={hub}
         factoryId={FACTORY_ID}
