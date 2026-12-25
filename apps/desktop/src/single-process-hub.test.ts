@@ -1423,6 +1423,96 @@ test("verifyWorkerHead alarms once when the worktree HEAD moves after the record
   await hub.dispose();
 });
 
+test("listWorkers verifies a finished worker's base HEAD once and alarms BASE_HEAD_CHANGED", async () => {
+  const { db } = memoryDb();
+  let head = BASE_HEAD;
+  let workers: WorkerSnapshot[] = [];
+  const fake = fakeFactoryExec({
+    worktreeHead: async () => ({ ok: true, value: { head } }),
+    listWorkers: async () => ({ ok: true, value: { workers } }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const alarms: ForemanAlarm[] = [];
+  hub.bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+  const headCalls = (): number => fake.calls.filter((call) => call.method === "worktreeHead").length;
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Ship the fix"),
+  );
+  expect(outcome).toMatchObject({ ok: true, dispatched: true });
+  const worker: WorkerSnapshot = {
+    address: "t7",
+    name: "mf-worker",
+    state: "live",
+    labels: { factory_id: FACTORY, dispatch_id: "o1/c1/1", owner_app: "mstar-factory" },
+  };
+
+  workers = [worker];
+  expect(await hub.listWorkers({ factoryId: FACTORY })).toMatchObject({ ok: true });
+  expect(headCalls()).toBe(1);
+  expect(hub.listAlarms()).toEqual([]);
+
+  workers = [{ ...worker, state: "finished" }];
+  head = MOVED_HEAD;
+  const listed = await hub.listWorkers({ factoryId: FACTORY });
+  expect(listed).toMatchObject({ ok: true, value: { workers: [{ state: "finished" }] } });
+  expect(headCalls()).toBe(2);
+  expect(hub.listAlarms()).toHaveLength(1);
+  expect(hub.listAlarms()[0]).toMatchObject({ factoryId: FACTORY, reason: "BASE_HEAD_CHANGED" });
+  expect(alarms).toEqual(hub.listAlarms());
+
+  await hub.listWorkers({ factoryId: FACTORY });
+  expect(headCalls()).toBe(2);
+  expect(hub.listAlarms()).toHaveLength(1);
+  expect(alarms).toHaveLength(1);
+  await hub.dispose();
+});
+
+test("listWorkers verifies an absent worker's base HEAD without alarming when it is unchanged", async () => {
+  const { db } = memoryDb();
+  let workers: WorkerSnapshot[] = [];
+  const fake = fakeFactoryExec({
+    listWorkers: async () => ({ ok: true, value: { workers } }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const alarms: ForemanAlarm[] = [];
+  hub.bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+  const headCalls = (): number => fake.calls.filter((call) => call.method === "worktreeHead").length;
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Stay on base"),
+  );
+  expect(outcome).toMatchObject({ ok: true, dispatched: true });
+
+  workers = [];
+  expect(await hub.listWorkers({ factoryId: FACTORY })).toEqual({ ok: true, value: { workers: [] } });
+  expect(headCalls()).toBe(2);
+  expect(hub.listAlarms()).toEqual([]);
+  expect(alarms).toEqual([]);
+
+  await hub.listWorkers({ factoryId: FACTORY });
+  expect(headCalls()).toBe(2);
+  await hub.dispose();
+});
+
 test("a settled Foreman reply with one mstar-intent dispatch block creates the worktree, worker and foreman.worker event", async () => {
   const { db } = memoryDb();
   let head = BASE_HEAD;

@@ -217,6 +217,13 @@ interface BuiltHub {
   readonly ready: Promise<void>;
 }
 
+/** A started dispatch whose base HEAD is checked once when its worker leaves the live list. */
+interface TrackedDispatch {
+  readonly factoryId: string;
+  readonly dispatchId: string;
+  readonly worktreeHandle: string;
+}
+
 /** Every live mount holds itself here for the updater's active-work gate and the console lookup. */
 const heldRuntime = new Set<LiveSingleProcessHub>();
 
@@ -241,6 +248,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ? createFactoryExec()
       : options.factoryExec ?? createFactoryExec({ native: null });
   const mountedRepos = new Map<string, AttachedRepo>();
+  const trackedDispatches = new Map<string, TrackedDispatch>();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
   let db: LeaseDb | null = null;
@@ -541,7 +549,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           return fail(worker.code);
         }
         // A worker owns the worktree from here; reclaim removes it, not this failure path.
+        const worktreeHandle = created.worktreeHandle;
         created = null;
+        trackedDispatches.set(ctx.dispatchId, {
+          factoryId: ctx.factoryId,
+          dispatchId: ctx.dispatchId,
+          worktreeHandle,
+        });
         const snapshot: WorkerSnapshot = {
           address: worker.value.address,
           ...(worker.value.name.length > 0 ? { name: worker.value.name } : {}),
@@ -771,7 +785,33 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     worktreeHead: (handle) => factoryExec.worktreeHead(handle),
     removeWorktree: (request) => factoryExec.removeWorktree(request),
     probeHcVersion: () => factoryExec.probeHcVersion(),
-    listWorkers: (request) => factoryExec.listWorkers(request),
+    listWorkers: async (request) => {
+      const result = await factoryExec.listWorkers(request);
+      if (!result.ok) return result;
+      for (const tracked of [...trackedDispatches.values()]) {
+        if (tracked.factoryId !== request.factoryId) continue;
+        const worker = result.value.workers.find(
+          (item) => item.labels.dispatch_id === tracked.dispatchId,
+        );
+        // Same live-state definition as `workerActivityFor`: finished, exited and closed are gone.
+        if (
+          worker !== undefined &&
+          worker.state !== "finished" &&
+          worker.state !== "exited" &&
+          worker.state !== "closed"
+        ) {
+          continue;
+        }
+        // Stop tracking before awaiting so a concurrent list cannot verify the same dispatch twice.
+        trackedDispatches.delete(tracked.dispatchId);
+        try {
+          await verifyWorkerHead(tracked.worktreeHandle, tracked.dispatchId);
+        } catch (cause) {
+          report("worker exit head verification failed", cause);
+        }
+      }
+      return result;
+    },
     readWorker: (request) => factoryExec.readWorker(request),
     sendToWorker: (request) => factoryExec.sendToWorker(request),
     killWorker: (request) => factoryExec.killWorker(request),

@@ -19,6 +19,7 @@ export const INTENT_PROTOCOL_INSTRUCTION = [
   "mstar-intent/v1 protocol: every reply must contain exactly one fenced block whose info string is mstar-intent and whose body is one JSON object with exactly these four keys:",
   '{"v":1,"action":"dispatch","cell_id":"main","task":"<non-empty task or reply>"}',
   "v is 1; action is one of dispatch, reply, stop, none; cell_id and task are non-empty strings.",
+  "task must not contain NUL, must not start with - (ignoring leading whitespace), and is capped at 64 KiB.",
   'Use action "dispatch" only to start a worker on cell_id; use "reply", "stop" or "none" otherwise.',
   "No other mstar-intent block, extra key or info string is allowed.",
 ].join("\n");

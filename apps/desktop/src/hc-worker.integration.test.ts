@@ -361,6 +361,9 @@ test(
       ).toEqual({ ok: true, value: { killed: true, state: "finished" } });
       const afterKill = await hub.listWorkers({ factoryId: FACTORY });
       expect(afterKill.ok && afterKill.value.workers[0]?.state).toBe("finished");
+      // The departed worker triggers the exit-time A-13 check once.
+      expect(alarmEvents).toHaveLength(2);
+      expect(alarmEvents[1]).toMatchObject({ factoryId: FACTORY, reason: "BASE_HEAD_CHANGED" });
       const remaining = workerActivityFor(afterKill.ok ? afterKill.value.workers : []);
       expect(remaining).toEqual({ active: 0 });
       expect(petActivityFor(0, false, remaining.active)).toEqual({ mode: "idle", label: "待命", count: 0 });
@@ -387,8 +390,8 @@ test(
         status: "failed",
         receipt: { ok: false, code: "HC_UNAVAILABLE" },
       });
-      expect(alarmEvents).toHaveLength(2);
-      expect(alarmEvents[1]).toMatchObject({ factoryId: FACTORY, reason: "HC_UNAVAILABLE" });
+      expect(alarmEvents).toHaveLength(3);
+      expect(alarmEvents[2]).toMatchObject({ factoryId: FACTORY, reason: "HC_UNAVAILABLE" });
       expect(hub.listAlarms()).toEqual([...alarmEvents].reverse());
       expect(workerEvents).toHaveLength(1);
 
