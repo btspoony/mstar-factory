@@ -53,7 +53,7 @@ export type OpenUIActionHandler = (
   meta: OpenUIActionMeta,
 ) => void;
 
-export interface OpenUISurfaceRendererProps {
+interface OpenUISurfaceRendererProps {
   readonly surface: OpenUISurfaceItem;
   readonly liveSource: LiveRefDataSource;
   readonly narrow?: boolean;
