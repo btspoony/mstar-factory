@@ -1087,9 +1087,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     killWorker: async (request) => {
       const result = await factoryExec.killWorker(request);
       if (result.ok) {
-        const proof = extractReclaimProof(result.value);
-        reclaimProofs.set(request.address, proof);
-        if (request.expectedDispatchId.length > 0) {
+        const isTracked =
+          request.expectedDispatchId.length > 0 && trackedDispatches.has(request.expectedDispatchId);
+        if (isTracked) {
+          const proof = extractReclaimProof(result.value);
+          reclaimProofs.set(request.address, proof);
           reclaimProofs.set(request.expectedDispatchId, proof);
         }
       }

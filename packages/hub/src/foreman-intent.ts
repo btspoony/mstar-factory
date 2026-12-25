@@ -621,7 +621,7 @@ export function normalizeLegacyIntentRow(
   return {
     source: "factory_intent_log",
     intentId: row.intent_id,
-    factoryId: factoryId ?? null,
+    factoryId: factoryId ?? (parsed.kind === "canonical" ? parsed.factoryId : null),
     orderId: hasSegments ? parsed.orderId : null,
     cellId: row.cell_id ?? (hasSegments ? parsed.cellId : null),
     dispatchId: row.idempotency_key,

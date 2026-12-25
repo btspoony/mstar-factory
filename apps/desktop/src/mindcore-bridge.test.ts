@@ -918,6 +918,107 @@ test("recallContext falls back to knowledgeListPage when memory starves knowledg
   expect(packed.value.totalBytes ?? 0).toBeLessThanOrEqual(8_192);
 });
 
+test("recallContext filters records by request.kinds and computes fallback truncated against active count", async () => {
+  const { state, io, native } = makeFakeDeps({
+    handleOverrides: {
+      async recallContext(input) {
+        state.recallContextCalls.push(input);
+        return {
+          tokensUsed: 1_500,
+          records: [
+            {
+              recordId: "mem-keep",
+              spaceId: "factory-alpha",
+              subjectId: "subj_factory-alpha",
+              kind: "constraint",
+              revision: 1,
+              scope: {},
+              content: { text: "k".repeat(900) },
+              provenance: {},
+              tombstone: null,
+              createdAt: "2026-12-25T00:00:00Z",
+              updatedAt: "2026-12-25T00:00:00Z",
+              extensions: {},
+            },
+            {
+              recordId: "mem-drop-kind",
+              spaceId: "factory-alpha",
+              subjectId: "subj_factory-alpha",
+              kind: "note",
+              revision: 1,
+              scope: {},
+              content: { text: "n".repeat(900) },
+              provenance: {},
+              tombstone: null,
+              createdAt: "2026-12-25T00:00:00Z",
+              updatedAt: "2026-12-25T00:00:00Z",
+              extensions: {},
+            },
+            {
+              recordId: "mem-superseded",
+              spaceId: "factory-alpha",
+              subjectId: "subj_factory-alpha",
+              kind: "constraint",
+              revision: 1,
+              scope: {},
+              content: { text: "s".repeat(900) },
+              provenance: {},
+              tombstone: null,
+              createdAt: "2026-12-25T00:00:00Z",
+              updatedAt: "2026-12-25T00:00:00Z",
+              extensions: { status: "superseded" },
+            },
+          ],
+          knowledge: [],
+        };
+      },
+      async knowledgeListPage(options) {
+        state.knowledgeListPageCalls.push(options);
+        return {
+          entries: [
+            {
+              entryId: "k-1",
+              entryType: "note",
+              canonicalName: "k1",
+              status: "active",
+              body: { text: "x".repeat(600) },
+              modules: {},
+              extensions: {},
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const packed = await handle.value.recallContext({
+    query: "constraint",
+    kinds: ["constraint"],
+    maxBytes: 1_550,
+  });
+  expect(packed.ok).toBe(true);
+  if (!packed.ok) return;
+  expect(packed.value.records.map((r) => r.recordId)).toEqual(["mem-keep"]);
+  expect(packed.value.knowledge.map((k) => k.entryId)).toEqual(["k-1"]);
+  // Active record count after kind/superseded filtering is 1 and all 1 was kept; knowledge 1/1 kept.
+  expect(packed.value.truncated).toBeUndefined();
+});
+
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");

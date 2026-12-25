@@ -852,6 +852,24 @@ describe("dispatch_id and legacy intent reconciliation", () => {
       receipt: { ok: true },
     });
 
+    const committed4PartInferred = normalizeLegacyIntentRow({
+      intent_id: "leg-2c",
+      cell_id: null,
+      intent_type: "tool_call",
+      resource_ref: "tool:status",
+      idempotency_key: "f9/o9/c9/5",
+      state: "committed",
+      created_at: "2026-12-25T10:01:45.000Z",
+    });
+    expect(committed4PartInferred).toMatchObject({
+      source: "factory_intent_log",
+      factoryId: "f9",
+      orderId: "o9",
+      cellId: "c9",
+      dispatchId: "f9/o9/c9/5",
+      status: "applied",
+    });
+
     const committed4Part = normalizeLegacyIntentRow(
       {
         intent_id: "leg-2b",

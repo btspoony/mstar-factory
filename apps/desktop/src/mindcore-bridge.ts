@@ -596,6 +596,11 @@ export async function createMindcoreBridge(
             pack.records.map(mapMemoryRecord),
             { includeSuperseded: request.includeSuperseded },
           );
+          if (request.kinds !== undefined && request.kinds.length > 0) {
+            const allowedKinds = new Set(request.kinds);
+            records = records.filter((record) => record.kind !== undefined && allowedKinds.has(record.kind));
+          }
+          const activeRecordCount = records.length;
           let knowledge = filterAndRankSuperseded(
             pack.knowledge.map(mapKnowledgeEntry),
             { includeSuperseded: request.includeSuperseded },
@@ -670,7 +675,7 @@ export async function createMindcoreBridge(
                 totalBytes = keptRecordBytes + knowledgeBytes;
                 if (
                   mergedKnowledge.length < fallbackCandidates.length ||
-                  keptRecords.length < pack.records.length
+                  keptRecords.length < activeRecordCount
                 ) {
                   truncated = true;
                 }

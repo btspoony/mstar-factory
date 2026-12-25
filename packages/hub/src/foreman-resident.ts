@@ -343,8 +343,11 @@ export function createRestartRecovery(
             .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'foreman_intents'")
             .get() !== undefined;
         if (hasIntentTable) {
+          // One-shot startup gate runs before any turn in this process launches, so every
+          // remaining pending intent belongs to the terminated previous process (matches
+          // `settleOrphanedEpisodes` above).
           reconcileStalePendingIntents(db, {
-            maxAgeMs: EPISODE_BOUNDS.turnDeadlineMs,
+            maxAgeMs: 0,
             now: now(),
           });
         }
