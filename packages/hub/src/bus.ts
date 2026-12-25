@@ -3,12 +3,22 @@ import type { ExternalBrainFrame } from "./external-brain-port.ts";
 import type { ForemanAlarm } from "./foreman-alarms.ts";
 import type { ForemanEpisodeEvent } from "./foreman-episode.ts";
 
+/** One `hc` worker as the desktop boundary reports it. */
+export interface WorkerSnapshot {
+  readonly address: string;
+  readonly name?: string;
+  readonly state: string;
+  readonly turn?: number;
+  readonly labels: Readonly<Record<string, string>>;
+}
+
 type BusEvent =
   | { readonly type: "factory.created"; readonly factory: Factory }
   | { readonly type: "cell.created"; readonly cell: Cell }
   | { readonly type: "foreman.episode"; readonly event: ForemanEpisodeEvent }
   | { readonly type: "foreman.frame"; readonly factoryId: string; readonly frame: ExternalBrainFrame }
   | { readonly type: "foreman.alarm"; readonly alarm: ForemanAlarm }
+  | { readonly type: "foreman.worker"; readonly factoryId: string; readonly worker: WorkerSnapshot }
   | {
       readonly type: "foreman.turn";
       readonly factoryId: string;

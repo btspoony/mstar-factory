@@ -6,7 +6,7 @@ import {
   type Factory,
   type Result,
 } from "@mstar-factory/node";
-import { createBus } from "./bus.js";
+import { createBus, type WorkerSnapshot } from "./bus.js";
 import { createStore } from "./store.js";
 
 function unwrap<T>(result: Result<T>): T {
@@ -122,6 +122,26 @@ describe("bus", () => {
     expect(frames).toEqual([{ factoryId: "factory-1", frame }]);
     expect(alarms).toEqual([alarm]);
     expect(seen).toEqual(["foreman.frame", "foreman.alarm"]);
+  });
+
+  it("delivers foreman worker snapshots to typed and any subscribers", () => {
+    const bus = createBus();
+    const workers: { readonly factoryId: string; readonly worker: WorkerSnapshot }[] = [];
+    const seen: string[] = [];
+    bus.on("foreman.worker", (event) => workers.push({ factoryId: event.factoryId, worker: event.worker }));
+    bus.onAny((event) => seen.push(event.type));
+
+    const worker: WorkerSnapshot = {
+      address: "t7",
+      name: "mf-worker",
+      state: "live",
+      turn: 0,
+      labels: { factory_id: "factory-1", owner_app: "mstar-factory" },
+    };
+    bus.emit({ type: "foreman.worker", factoryId: "factory-1", worker });
+
+    expect(workers).toEqual([{ factoryId: "factory-1", worker }]);
+    expect(seen).toEqual(["foreman.worker"]);
   });
 
   it("delivers foreman turn settlements to typed subscribers", () => {

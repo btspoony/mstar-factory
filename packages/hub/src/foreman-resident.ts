@@ -46,6 +46,10 @@ import {
   OUTCOME_UNSUCCESSFUL,
   type SealReason,
 } from "./foreman-episode.ts";
+import {
+  INTENT_PROTOCOL_INSTRUCTION,
+  normalizeReclaimTreeExit,
+} from "./foreman-intent.ts";
 
 /** Seeds, each an inference until the implementing phase's measurement record says otherwise. */
 export const EPISODE_BOUNDS = {
@@ -105,7 +109,7 @@ interface ResidentDeps {
   /** Receives every streamed frame of every turn; an observer failure never changes the outcome. */
   readonly onFrame?: (frame: ExternalBrainFrame) => void;
   /** Receives the settled status of each human turn exactly once, after the turn ends. */
-  readonly onTurnSettled?: (status: "completed" | "failed" | "cancelled") => void;
+  readonly onTurnSettled?: (status: "completed" | "failed" | "cancelled", reply?: string) => void;
   /** The cwd and model each new session opens with; nothing is fabricated when absent. */
   readonly sessionRequest?: () => { readonly cwd?: string; readonly model?: ExternalBrainModelPreference };
 }
@@ -183,9 +187,9 @@ function safeAlarm(
   };
 }
 
-/** A reclaim proof proves a tree gone only when a close reported `gone` or no process started. */
+/** A reclaim proof proves a tree gone only when a close reported `gone`/`zombies_only` or no process started. */
 function provesGone(state: ExternalBrainReclaimProof["treeState"]): boolean {
-  return state === null || state === "gone";
+  return state === null || normalizeReclaimTreeExit(state) === "gone";
 }
 
 /** What a reclaim proves about an orphan's process group; `null` pgid never started a process. */
@@ -493,13 +497,17 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     idleTimer = timer;
   };
 
-  const endTurn = (settle: TurnHandle, status: "completed" | "failed" | "cancelled"): void => {
+  const endTurn = (
+    settle: TurnHandle,
+    status: "completed" | "failed" | "cancelled",
+    reply?: string,
+  ): void => {
     inFlight = false;
     turnAbort = null;
     if (turn === settle) turn = null;
     settle.settle();
     try {
-      onTurnSettled?.(status);
+      onTurnSettled?.(status, reply);
     } catch {
       // An observer never changes the episode's outcome.
     }
@@ -568,8 +576,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const usages: ExternalBrainUsage[] = [];
     let outcome: ExternalBrainResult<void>;
     try {
+      const prompt = first ? composeFirstInput({ baseline: state.baseline, turn: text }) : text;
       outcome = await session.turn(
-        first ? composeFirstInput({ baseline: state.baseline, turn: text }) : text,
+        `${INTENT_PROTOCOL_INSTRUCTION}\n\n${prompt}`,
         (frame) => {
           try {
             onFrame?.(frame);
@@ -603,7 +612,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       state.lastAdmittedAt = now();
       const after = measure(state.tail, state.admitted, "");
       if (after.ok) state.projectedBytes = after.bytes;
-      endTurn(handle, "completed");
+      endTurn(handle, "completed", reply.length > 0 ? reply : undefined);
       armIdle();
       return;
     }

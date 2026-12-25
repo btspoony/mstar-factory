@@ -25,6 +25,9 @@
       "features": [
         "all-drivers"
       ]
+    },
+    "factory-exec": {
+      "path": "ext/factory-exec"
     }
   },
   "updater": {

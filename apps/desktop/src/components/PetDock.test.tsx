@@ -60,6 +60,19 @@ test("working PetDock renders no count badge", async () => {
   expect(app.shows("id:pet-worker")).toBe(true);
 });
 
+test("PetDock with an active worker count stays 64 x 64, shows worker value and opens on press", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  await app.press("id:pet-activity-workers");
+  await app.waitUntil(() => app.accessibility("id:pet-worker")?.value === "2 个 Worker 运行中", {
+    timeout: 10000,
+  });
+  expect(app.layout("id:pet-worker")).toMatchObject({ width: 64, height: 64, clipped: false });
+  expect(app.count("id:pet-badge")).toBe(0);
+  await app.press("id:pet-worker");
+  await app.waitUntil(() => app.texts().includes("opens:1"), { timeout: 10000 });
+});
+
 test("needs-attention PetDock renders pet-badge with the count and clears it on idle", async () => {
   const app = await open(ENTRY, PET_SIZE);
   await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });

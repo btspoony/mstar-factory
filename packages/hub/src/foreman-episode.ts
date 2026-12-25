@@ -28,6 +28,7 @@ import type {
   ExternalBrainTarget,
   ExternalBrainUsage,
 } from "./external-brain-port.ts";
+import { normalizeReclaimTreeExit } from "./foreman-intent.ts";
 import { redact } from "./foreman-redact.ts";
 import { FOREMAN_STANDING, measureWorkingSet, neutralizeMarkers } from "./foreman-working-set.ts";
 import {
@@ -123,10 +124,11 @@ export interface ForemanEpisodeDeps {
   readonly onAlarm?: (reason: string, factoryId?: FactoryId) => void;
   /** Receives every streamed frame of every wake turn and resident turn. */
   readonly onFrame?: (event: ForemanFrameEvent) => void;
-  /** Receives each settled human turn with its factory and status. */
+  /** Receives each settled human turn with its factory, status and final reply text. */
   readonly onTurnSettled?: (event: {
     readonly factoryId: FactoryId;
     readonly status: "completed" | "failed" | "cancelled";
+    readonly reply?: string;
   }) => void;
   /** The cwd and model each new session opens with; nothing is fabricated when absent. */
   readonly sessionRequest?: (factoryId: FactoryId) => {
@@ -275,7 +277,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       now,
       onAlarm: alarm,
       ...(onFrame === undefined ? {} : { onFrame: (frame: ExternalBrainFrame) => forwardFrame(factoryId, frame) }),
-      onTurnSettled: (status) => onTurnSettled?.({ factoryId, status }),
+      onTurnSettled: (status, reply) =>
+        onTurnSettled?.({
+          factoryId,
+          status,
+          ...(reply === undefined ? {} : { reply }),
+        }),
       ...(sessionRequest === undefined ? {} : { sessionRequest: () => sessionRequest(factoryId) }),
       assert: () => !latched,
     });
@@ -475,7 +482,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         state = "unverified";
       }
     }
-    const gone = state === null || state === "gone";
+    const gone = state === null || normalizeReclaimTreeExit(state) === "gone";
     const at = timestamp();
     if (result.ok) {
       appendArchiveEntry(db, {

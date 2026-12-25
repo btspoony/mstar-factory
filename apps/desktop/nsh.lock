@@ -10,6 +10,12 @@
       "module": "agents-hub"
     },
     {
+      "name": "factory-exec",
+      "version": "0.1.0",
+      "path": "ext/factory-exec",
+      "module": "factory-exec"
+    },
+    {
       "name": "mstar-store",
       "version": "0.1.0",
       "path": "ext/mstar-store",

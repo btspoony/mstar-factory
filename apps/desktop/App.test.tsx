@@ -1,5 +1,9 @@
 import { expect, open, test } from "nsh/test";
+import { createBus } from "../../packages/hub/src/bus.ts";
+import type { Factory } from "../../packages/node/src/domain/factory.ts";
 import { engineAlertFor, startupView } from "./src/app-startup";
+import type { PetActivity } from "./src/components/PetDock";
+import { petActivityFor, watchPetActivity, workerActivityFor } from "./src/console-state";
 import {
   readPreferences,
   writePreferences,
@@ -66,6 +70,68 @@ test("changing the driving engine clears the stored model preference", async () 
 
   expect(await writePreferences(root, { selectedEngineId: "codex" }, io)).toBe(true);
   expect(await readPreferences(root, io)).toEqual({ selectedEngineId: "codex" });
+});
+
+test("pet worker aggregate drives working state and keeps open-alarm precedence", () => {
+  const active = workerActivityFor([
+    { address: "t1", state: "working", labels: { factory_id: "f1" } },
+    { address: "t2", state: "finished", labels: { factory_id: "f1" } },
+  ]);
+  expect(active).toEqual({ active: 1 });
+  const working = petActivityFor(0, false, active.active);
+  expect(working).toEqual({ mode: "working", label: "运行中", count: 0 });
+  expect(petActivityFor(1, false, active.active).mode).toBe("needs-attention");
+  expect(petActivityFor(0, false, workerActivityFor([]).active).mode).toBe("idle");
+});
+
+test("the App Pet aggregate reports 运行中 for a live worker, clears after foreman.worker and ignores foreman.frame", async () => {
+  const bus = createBus();
+  const factory = {
+    id: "factory-1",
+    name: "Alpha",
+    charterPath: null,
+    runState: "running",
+  } as unknown as Factory;
+  let liveWorkers = [
+    { address: "t1", state: "working", labels: { factory_id: "factory-1" } },
+  ];
+  let listCalls = 0;
+  const hub = {
+    bus,
+    listAlarms: () => [],
+    turnActive: () => false,
+    listFactories: () => [factory],
+    listWorkers: async () => {
+      listCalls += 1;
+      return { ok: true as const, value: { workers: liveWorkers } };
+    },
+  };
+  const seen: { activity: PetActivity | null } = { activity: null };
+  const stop = watchPetActivity(hub, (next) => {
+    seen.activity = next;
+  });
+  try {
+    for (let step = 0; step < 100 && seen.activity?.label !== "运行中"; step += 1) await Promise.resolve();
+    expect(seen.activity).toMatchObject({ mode: "working", label: "运行中", activeWorkers: 1 });
+    expect(listCalls).toBe(1);
+
+    const beforeFrame = listCalls;
+    bus.emit({ type: "foreman.frame", factoryId: "factory-1", frame: { kind: "text", text: "stream" } });
+    await Promise.resolve();
+    expect(listCalls).toBe(beforeFrame);
+
+    liveWorkers = [];
+    bus.emit({
+      type: "foreman.worker",
+      factoryId: "factory-1",
+      worker: { address: "t1", state: "finished", labels: { factory_id: "factory-1" } },
+    });
+    for (let step = 0; step < 100 && seen.activity?.label !== "待命"; step += 1) await Promise.resolve();
+    expect(seen.activity).toMatchObject({ mode: "idle", label: "待命", activeWorkers: 0 });
+    expect(listCalls).toBe(beforeFrame + 1);
+  } finally {
+    stop();
+  }
 });
 
 test("r3 startup state machine only routes null preferences to onboarding and names unavailable engines", () => {

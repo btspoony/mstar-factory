@@ -9,7 +9,8 @@ import { ForemanConsole } from "./src/components/ForemanConsole";
 import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
-import { petActivityFor } from "./src/console-state";
+import { watchPetActivity, workerProfileForEngine } from "./src/console-state";
+import { createFactoryExec } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
@@ -211,6 +212,11 @@ function Shell() {
           ...(model ? { model } : {}),
         };
       },
+      factoryExec: createFactoryExec(),
+      intentContext: (_factoryId, ids) => {
+        const workerProfile = workerProfileForEngine(appliedEngineId());
+        return workerProfile === null ? null : { ...ids, workerProfile };
+      },
     });
     let cancelled = false;
     let attempts = 0;
@@ -231,38 +237,14 @@ function Shell() {
       releaseHub();
     };
   });
-  // The Pet aggregate follows persisted open alarms and active Hub work.
+  // The Pet aggregate follows persisted open alarms, Hub turns and active workers.
   effect(() => {
     const hub = liveHub();
     if (hub === null) {
       petActivity.set({ mode: "idle", label: "待命", count: 0 });
       return;
     }
-    const refresh = () => {
-      const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
-      const next = petActivityFor(openAlarms, hub.turnActive());
-      const prev = petActivity();
-      if (prev.mode !== next.mode || prev.count !== next.count || prev.label !== next.label) {
-        petActivity.set(next);
-      }
-    };
-    refresh();
-    const off = hub.bus.onAny((event) => {
-      if (
-        event.type === "foreman.frame" ||
-        event.type === "foreman.alarm" ||
-        event.type === "foreman.episode" ||
-        event.type === "foreman.turn"
-      ) {
-        refresh();
-        queueMicrotask(refresh);
-      }
-    });
-    const timer = setInterval(refresh, 1500);
-    return () => {
-      off();
-      clearInterval(timer);
-    };
+    return watchPetActivity(hub, (next) => petActivity.set(next));
   });
   // The tray offers updates only after setup: before it, no update or Settings path exists.
   effect(() => {

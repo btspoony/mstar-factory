@@ -27,6 +27,8 @@ const sources = () => [
   { path: "src/components/SoftComposer.tsx", text: read("src/components/SoftComposer.tsx") },
   { path: "src/components/ModelDrawer.tsx", text: read("src/components/ModelDrawer.tsx") },
   { path: "src/components/EngineSwitcher.tsx", text: read("src/components/EngineSwitcher.tsx") },
+  { path: "src/components/RepoMountPanel.tsx", text: read("src/components/RepoMountPanel.tsx") },
+  { path: "src/components/WorkerPanel.tsx", text: read("src/components/WorkerPanel.tsx") },
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));

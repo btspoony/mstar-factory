@@ -323,6 +323,31 @@ test("switching the Hub through null to a new engine drops previous activity row
   expectCleanCopy(app.texts());
 });
 
+test("header buttons open the repo mount and worker overlays with the live hub and selected factory", async () => {
+  const app = await ready();
+  expect(app.shows("id:repo-mount-open")).toBe(true);
+  expect(app.shows("id:worker-panel-open")).toBe(true);
+
+  await app.press("id:repo-mount-open");
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
+  expect(app.layout("id:foreman-console")).toMatchObject({ width: 720, height: 560 });
+  await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  expect(app.texts()).toContain("已忽略 .mstar/");
+  await app.press("id:repo-panel-close");
+  await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
+
+  await createFactoryViaUi(app, "Worker 工厂");
+  await app.press("id:worker-panel-open");
+  await app.waitUntil(() => app.shows("id:worker-row-wk-1"), { timeout: 10000 });
+  expect(app.texts()).toContain("console-worker");
+  expect(app.texts()).toContain("working");
+  expectCleanCopy(app.texts());
+  await app.press("id:worker-panel-close");
+  await app.waitUntil(() => !app.shows("id:worker-panel"), { timeout: 10000 });
+});
+
 test("a global alarm with no factory renders a row and its confirm button clears it", async () => {
   const app = await ready();
   await createFactoryViaUi(app, "全局告警工厂");

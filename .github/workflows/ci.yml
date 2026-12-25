@@ -70,8 +70,14 @@ jobs:
           nsh test src/app-startup.test.ts
           nsh test src/components/EngineSwitcher.test.tsx
           nsh test src/foreman-console.integration.test.ts
+          nsh test src/factory-exec.test.ts
+          nsh test src/components/RepoMountPanel.test.tsx
+          nsh test src/components/WorkerPanel.test.tsx
+          nsh test src/hc-worker.integration.test.ts
       - name: Native store tests
         run: cargo test --manifest-path apps/desktop/ext/mstar-store/Cargo.toml
+      - name: Native factory boundary tests
+        run: cargo test --manifest-path apps/desktop/ext/factory-exec/Cargo.toml
       # The desktop package is skipped here: its headless files (including App.test.tsx) ran above.
       # The macOS AppKit host test (`nsh test App.test.tsx --target macos`), `updater-native` Rust
       # tests, and macOS `.app` packaging live in `.github/workflows/macos.yml`.
