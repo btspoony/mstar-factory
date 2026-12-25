@@ -322,6 +322,7 @@ mount(() => (
         {startupView(savedPrefs()) === "console" ? (
           <ForemanConsole
             hub={liveHub()}
+            dataDir={process.dataDir}
             login={login.state}
             updater={{
               updater: appUpdater().state,

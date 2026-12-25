@@ -104,6 +104,7 @@ export interface ForemanConsoleProps {
   readonly onApplyEngine?: (entry: string) => void;
   readonly engineSwitcherClient?: AgentsHubEngineClient;
   readonly ports?: V3UiPorts;
+  readonly dataDir?: string | null;
   readonly assistantName?: string;
   readonly onRenameAssistant?: (nextName: string) => void;
   readonly petJumpSeq?: Accessor<number>;
@@ -220,6 +221,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const defaultPorts = signal<V3UiPorts>(
     createDefaultV3Ports({
       hub: props.hub,
+      dataDir: props.dataDir ?? null,
       initialTemplates: createDefaultWorkTemplateSnapshot(),
     }),
   );
@@ -311,9 +313,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   };
 
-  // Rebuild default ports when hub changes and load template snapshot from active ports.
+  // Rebuild default ports when hub or dataDir changes and load template snapshot from active ports.
   effect(() => {
     const hub = props.hub;
+    const dataDir = props.dataDir ?? null;
     const supplied = props.ports;
     let portsInstance: V3UiPorts;
     if (supplied !== undefined) {
@@ -321,6 +324,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     } else {
       portsInstance = createDefaultV3Ports({
         hub,
+        dataDir,
         initialTemplates: createDefaultWorkTemplateSnapshot(),
       });
       untracked(() => defaultPorts.set(portsInstance));
@@ -329,7 +333,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     void portsInstance.templates
       .load()
       .then((loaded) => {
-        if (stale) return;
+        if (stale || props.hub !== hub) return;
         untracked(() => {
           templateSnapshot.set(
             loaded.roleCards.length > 0 ? loaded : createDefaultWorkTemplateSnapshot(),
@@ -338,7 +342,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         });
       })
       .catch(() => {
-        if (stale) return;
+        if (stale || props.hub !== hub) return;
         untracked(() => templateSnapshot.set(createDefaultWorkTemplateSnapshot()));
       });
     return () => {
@@ -560,7 +564,31 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       blockedCount: blockedClusterCount(),
     });
 
-  const gateEvents = () => buildGateEventLines(gateSources());
+  const gateEvents = () => {
+    const sources: GateEventSource[] = [...gateSources()];
+    const hub = props.hub;
+    if (hub != null) {
+      const hc = hub.hcEvents;
+      if (hc != null) {
+        const stats = hc.stats();
+        sources.push({
+          type: "v2.consumer",
+          name: "hcEvents",
+          status: `${hc.isRunning() ? "active" : "idle"} · events=${stats.totalEvents} filtered=${stats.titleNoiseFiltered} fwd=${stats.forwarded} modelCalls=${stats.modelCalls}`,
+        });
+      }
+      const outbox = hub.outboxIngestor;
+      if (outbox != null) {
+        const stats = outbox.stats();
+        sources.push({
+          type: "v2.consumer",
+          name: "outboxIngestor",
+          status: `${outbox.isRunning() ? "active" : "idle"} · scans=${stats.scans} ingested=${stats.ingested} dup=${stats.duplicates} quarantined=${stats.quarantined}`,
+        });
+      }
+    }
+    return buildGateEventLines(sources);
+  };
 
   const l1Messages = (): readonly HubAssistantL1Item[] => {
     const items: HubAssistantL1Item[] = [];
@@ -854,9 +882,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           nodeId: card.nodeId,
           decisionId: card.id,
           optionId: chosen,
+          humanConfirmed: true,
+          source: "owner_click",
+          ...(card.bundle !== undefined ? { bundle: card.bundle } : {}),
+          ...(card.decisionKey !== undefined ? { key: card.decisionKey } : {}),
+          ...(card.revision !== undefined ? { revision: card.revision } : {}),
+          action: chosen,
         });
         if (disposed || props.hub !== hub) return;
-        synced = recorded.ok && recorded.connected;
+        synced = recorded.ok && recorded.connected && recorded.persisted === true;
         syncNote = recorded.message || null;
         if (recorded.message) inspectorActionNotice.set(recorded.message);
       } catch {

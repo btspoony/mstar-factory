@@ -115,8 +115,12 @@ test("mind mode displays access summary, permission matrix, cognition notes, and
   const app = await ready();
 
   // Jump from brief exit button into mind mode
+  expect(app.shows("id:inspector-scroll-brief")).toBe(true);
+  expect(app.shows("id:inspector-scroll-mind")).toBe(false);
   await app.press("id:brief-jump-mind");
   await app.waitUntil(() => app.shows("id:mind-candidates"), { timeout: 10000 });
+  expect(app.shows("id:inspector-scroll-mind")).toBe(true);
+  expect(app.shows("id:inspector-scroll-brief")).toBe(false);
 
   const joined = app.texts().join("\n");
   expect(joined).toContain("Mindcore · factory:mstar-factory");

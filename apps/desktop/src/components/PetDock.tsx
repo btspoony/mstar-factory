@@ -88,7 +88,7 @@ export function PetDock(props: PetDockProps) {
         <View
           testID="pet-badge"
           style={{ pointerEvents: "none" }}
-          class="absolute right-0 top-0 min-w-4 items-center justify-center rounded-(--radius-full) bg-danger px-1"
+          class="absolute right-0 top-0 min-w-4 items-center justify-center rounded-(--radius-full) bg-warn px-1"
         >
           <Text class="text-(length:--text-label) font-semibold text-primary-ink">
             {String(props.activity!.count)}

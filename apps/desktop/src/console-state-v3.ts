@@ -99,7 +99,7 @@ const DEFAULT_LEAF_ROLES: readonly LeafRoleOverride[] = [
   { role: "qc-specialist-2", zh: "安全审查", mode: "plugin", harness: "Codex", model: "gpt-5-codex" },
   { role: "ops-engineer", zh: "运维", mode: "plugin", harness: "Codex", model: "gpt-5-codex" },
   { role: "writing-specialist", zh: "文档", mode: "plugin", harness: "Claude Code", model: "claude-sonnet-4" },
-  { role: "prompt-engineer", zh: "提示词", mode: "plugin", harness: "Claude Code", model: "claude-sonnet-4" },
+  { role: "research", zh: "调研", mode: "plugin", harness: "Claude Code", model: "claude-sonnet-4" },
 ];
 
 export function defaultRoleCards(): readonly RoleCardConfig[] {
@@ -306,6 +306,9 @@ export interface L2DecisionCardItem {
   readonly resolvedAt: string | null;
   readonly synced?: boolean;
   readonly syncNote?: string | null;
+  readonly bundle?: string;
+  readonly decisionKey?: string;
+  readonly revision?: string | number;
 }
 
 export interface ContextSegmentSummary {
@@ -598,6 +601,9 @@ export interface L2ResolvedRecord {
   readonly resolvedAt: string;
   readonly synced?: boolean;
   readonly syncNote?: string | null;
+  readonly bundle?: string;
+  readonly decisionKey?: string;
+  readonly revision?: string | number;
 }
 
 /**
@@ -803,7 +809,8 @@ export type GateEventSource =
   | { readonly type: "hub.inbox"; readonly eventId: string; readonly tier: "L0" | "L1" | "L2"; readonly status: string; readonly at?: string }
   | { readonly type: "hub.outbox"; readonly seq: number; readonly cardId: string; readonly tier: "L0" | "L1" | "L2"; readonly status: string; readonly at?: string }
   | { readonly type: "canvas.state"; readonly factoryId: string; readonly nodeKey: string; readonly state: string; readonly at?: string }
-  | { readonly type: "factory.created"; readonly factoryId: string; readonly name: string; readonly at?: string };
+  | { readonly type: "factory.created"; readonly factoryId: string; readonly name: string; readonly at?: string }
+  | { readonly type: "v2.consumer"; readonly name: "hcEvents" | "outboxIngestor"; readonly status: string; readonly at?: string };
 
 /** Formats real bus/worker/alarm events into zero-LLM gate log lines without fake token counts. */
 export function buildGateEventLines(
@@ -835,6 +842,9 @@ export function buildGateEventLines(
         break;
       case "factory.created":
         text = `factory ${event.name} (${event.factoryId}) created`;
+        break;
+      case "v2.consumer":
+        text = `${event.name} ${event.status}`;
         break;
     }
     return {

@@ -121,7 +121,7 @@ test("s3 shows 4 top-level role cards with 12 canonical leaf roles collapsed by 
     "qc-specialist-2",
     "ops-engineer",
     "writing-specialist",
-    "prompt-engineer",
+    "research",
   ]) {
     expect(app.shows(`id:leaf-role-${role}`)).toBeTruthy();
   }

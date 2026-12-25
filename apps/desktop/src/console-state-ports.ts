@@ -3,30 +3,33 @@
  * from Track V2 backend bridges (`work-templates`, `mstar-view-bridge`, interactive
  * `hc` takeover, and Mindcore candidate persistence).
  *
- * All default adapters wire cleanly to the V1 `SingleProcessHub` without fabricating
- * OS process launches, fake progress, or unverified backend outcomes.
+ * All default adapters wire cleanly to the merged Track V2 modules and
+ * `SingleProcessHub` outlets without fabricating OS process launches, fake progress,
+ * or unverified backend outcomes.
  */
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
 import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
+import { appDataPaths } from "./app-data";
+import type { WorkerProfile } from "./factory-exec";
+import { isValidExactBundle } from "./mstar-view-bridge";
 import type { SingleProcessHub } from "./single-process-hub";
+import {
+  CANONICAL_LEAF_ROLES,
+  toWorkTemplateUiDto,
+  validateTemplateEngines,
+  type CanonicalLeafRole,
+  type CoreRoleCardId,
+  type WorkTemplate,
+  type WorkTemplateUiDto,
+} from "./work-templates";
 
 export type ConsoleViewId = "canvas" | "templates" | "list" | "settings";
 
-export type RoleCardId = "foreman" | "pm" | "mgr" | "drt";
+export type RoleCardId = CoreRoleCardId;
 
-/** Exact 12 canonical mstar-harness leaf roles exposed under the collapsed expert accordion. */
-export type CanonicalLeafRoleId =
-  | "architect"
-  | "prototyper"
-  | "verifier"
-  | "code-reviewer"
-  | "fullstack-dev"
-  | "fullstack-dev-2"
-  | "frontend-dev"
-  | "qc-specialist"
-  | "qc-specialist-2"
-  | "ops-engineer"
-  | "writing-specialist"
-  | "prompt-engineer";
+/** Exact 12 canonical mstar-harness leaf roles aligned 1:1 with V2 `CANONICAL_LEAF_ROLES`. */
+export type CanonicalLeafRoleId = CanonicalLeafRole;
 
 export interface RoleCardConfig {
   readonly id: RoleCardId;
@@ -62,6 +65,7 @@ export interface PortActionResult {
   readonly ok: boolean;
   readonly connected: boolean;
   readonly persisted?: boolean;
+  readonly url?: string;
   readonly message: string;
 }
 
@@ -79,6 +83,8 @@ export interface MStarViewOpenRequest {
   readonly nodeId: string;
   readonly label?: string;
   readonly planId?: string;
+  readonly deeplinkPath?: string;
+  readonly file?: string;
 }
 
 export interface MStarViewDecideRequest {
@@ -86,6 +92,12 @@ export interface MStarViewDecideRequest {
   readonly nodeId: string;
   readonly decisionId: string;
   readonly optionId: string;
+  readonly bundle?: string;
+  readonly key?: string;
+  readonly revision?: string | number;
+  readonly action?: string;
+  readonly humanConfirmed?: boolean;
+  readonly source?: "owner_click";
 }
 
 export interface MStarViewUiPort {
@@ -156,8 +168,195 @@ export interface V3UiPorts {
   readonly mindcore: MindcoreCandidateUiPort;
 }
 
+/**
+ * Filesystem seam for `work-templates.json`, enabling atomic persistence in desktop
+ * runtime and deterministic in-memory verification under headless `nsh test`.
+ */
+export interface WorkTemplateStorageIo {
+  mkdir(path: string, options: { readonly recursive: boolean }): Promise<void>;
+  readFile(path: string, encoding: "utf8"): Promise<string>;
+  writeFile(path: string, data: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  unlink(path: string): Promise<void>;
+}
+
+const NSH_WORK_TEMPLATE_IO: WorkTemplateStorageIo = {
+  mkdir: (path, options) => mkdir(path, options),
+  readFile: (path, encoding) => readFile(path, encoding),
+  writeFile: (path, data) => writeFile(path, data),
+  rename: (from, to) => rename(from, to),
+  unlink: (path) => unlink(path),
+};
+
+const ENGINE_LABEL_TO_PROFILE: Readonly<Record<string, WorkerProfile>> = {
+  "omp (oh-my-pi)": "omp",
+  omp: "omp",
+  codex: "codex",
+  "claude code": "claude",
+  claude: "claude",
+  dsh: "dsh",
+  "deepseek harness": "dsh",
+  opencode: "opencode",
+  pi: "pi",
+};
+
+/** Maps a UI engine display label to its V2 `WorkerProfile`, or `null` if unknown. */
+export function engineLabelToProfile(label: string): WorkerProfile | null {
+  if (typeof label !== "string") return null;
+  return ENGINE_LABEL_TO_PROFILE[label.trim().toLowerCase()] ?? null;
+}
+
+/** Maps a V2 `WorkerProfile` to its user-facing UI engine label. */
+export function profileToEngineLabel(profile: WorkerProfile): string {
+  switch (profile) {
+    case "codex":
+      return "Codex";
+    case "claude":
+      return "Claude Code";
+    case "dsh":
+      return "DSH";
+    case "opencode":
+      return "OpenCode";
+    case "pi":
+      return "Pi";
+    case "omp":
+    default:
+      return "OMP (oh-my-pi)";
+  }
+}
+
+/** Projects a V3 UI `WorkTemplateSnapshot` into V2's canonical `WorkTemplate`. */
+export function toWorkTemplate(snapshot: WorkTemplateSnapshot): WorkTemplate {
+  const roleEngines: Partial<Record<CoreRoleCardId, WorkerProfile>> = {};
+  for (const card of snapshot.roleCards) {
+    roleEngines[card.id] =
+      engineLabelToProfile(card.harness) ?? (card.harness.trim() as WorkerProfile);
+  }
+  const defaultEngine: WorkerProfile =
+    roleEngines.foreman ?? roleEngines.pm ?? "omp";
+  const leafOverrides: Partial<Record<CanonicalLeafRole, WorkerProfile>> = {};
+  let overrideCount = 0;
+  for (const item of snapshot.leafRoles) {
+    if (item.mode === "override") {
+      overrideCount += 1;
+      leafOverrides[item.role] =
+        engineLabelToProfile(item.harness) ?? (item.harness.trim() as WorkerProfile);
+    }
+  }
+  return {
+    id: "default",
+    name: "默认工作安排",
+    defaultEngine,
+    roleEngines,
+    leafRoleMode: overrideCount > 0 ? "override" : "inherit-plugin",
+    ...(overrideCount > 0 ? { leafOverrides } : {}),
+  };
+}
+
+interface StoredWorkTemplateEnvelope {
+  readonly version: 1;
+  readonly dto: WorkTemplateUiDto;
+  readonly roleCards: readonly RoleCardConfig[];
+  readonly leafRoles: readonly LeafRoleOverride[];
+  readonly importedFiles: readonly string[];
+}
+
+function workTemplateFilePath(
+  dataDir: string | null | undefined,
+): { readonly dir: string; readonly file: string } | null {
+  if (dataDir == null) return null;
+  const paths = appDataPaths(dataDir);
+  if (paths === null) return null;
+  return { dir: paths.dataDir, file: `${paths.dataDir}/work-templates.json` };
+}
+
+function hydrateTemplateFromDisk(
+  raw: unknown,
+  fallback: WorkTemplateSnapshot,
+): WorkTemplateSnapshot | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Partial<StoredWorkTemplateEnvelope>;
+  const dto = record.dto;
+  if (
+    typeof dto !== "object" ||
+    dto === null ||
+    !Array.isArray(dto.cards) ||
+    !Array.isArray(dto.leafRoles)
+  ) {
+    return null;
+  }
+
+  const storedCardById = new Map<CoreRoleCardId, RoleCardConfig>();
+  if (Array.isArray(record.roleCards)) {
+    for (const card of record.roleCards) {
+      if (card != null && typeof card.id === "string") {
+        storedCardById.set(card.id, card);
+      }
+    }
+  }
+  const fallbackCardById = new Map<CoreRoleCardId, RoleCardConfig>(
+    fallback.roleCards.map((card) => [card.id, card]),
+  );
+
+  const roleCards: RoleCardConfig[] = [];
+  for (const dtoCard of dto.cards) {
+    const base = storedCardById.get(dtoCard.id) ?? fallbackCardById.get(dtoCard.id);
+    if (base !== undefined) {
+      roleCards.push({
+        ...base,
+        harness: profileToEngineLabel(dtoCard.engine),
+      });
+    }
+  }
+
+  const storedLeafByRole = new Map<CanonicalLeafRole, LeafRoleOverride>();
+  if (Array.isArray(record.leafRoles)) {
+    for (const leaf of record.leafRoles) {
+      if (leaf != null && typeof leaf.role === "string") {
+        storedLeafByRole.set(leaf.role, leaf);
+      }
+    }
+  }
+  const fallbackLeafByRole = new Map<CanonicalLeafRole, LeafRoleOverride>(
+    fallback.leafRoles.map((leaf) => [leaf.role, leaf]),
+  );
+
+  const dtoLeafByRole = new Map(dto.leafRoles.map((leaf) => [leaf.role, leaf]));
+  const leafRoles: LeafRoleOverride[] = [];
+  for (const role of CANONICAL_LEAF_ROLES) {
+    const base = storedLeafByRole.get(role) ?? fallbackLeafByRole.get(role);
+    const dtoLeaf = dtoLeafByRole.get(role);
+    if (base === undefined) continue;
+    if (dto.leafRoleMode === "override" && dtoLeaf?.engine != null) {
+      leafRoles.push({
+        ...base,
+        mode: "override",
+        harness: profileToEngineLabel(dtoLeaf.engine),
+      });
+    } else {
+      leafRoles.push({
+        ...base,
+        mode: "plugin",
+      });
+    }
+  }
+
+  const importedFiles = Array.isArray(record.importedFiles)
+    ? record.importedFiles.filter((item): item is string => typeof item === "string")
+    : [...fallback.importedFiles];
+
+  return {
+    roleCards: roleCards.length > 0 ? roleCards : fallback.roleCards.map((card) => ({ ...card })),
+    leafRoles: leafRoles.length > 0 ? leafRoles : fallback.leafRoles.map((leaf) => ({ ...leaf })),
+    importedFiles,
+    dirtyCount: 0,
+  };
+}
+
 export interface DefaultV3PortsOptions {
   readonly hub?: SingleProcessHub | null;
+  readonly dataDir?: string | null;
+  readonly templateIo?: WorkTemplateStorageIo;
   readonly initialTemplates?: WorkTemplateSnapshot;
   readonly initialMinds?: Readonly<Record<string, MindcoreNodeSnapshot>>;
 }
@@ -204,12 +403,14 @@ export function isFactoryMindConnected(
 }
 
 /**
- * Default V3 UI ports wired to an optional V1 `SingleProcessHub`.
- * Backend bridges owned by Track V2 return honest Chinese status feedback
- * without pretending an external browser or terminal process was launched.
+ * Default V3 UI ports wired to merged Track V2 modules and an optional V1
+ * `SingleProcessHub`. Returns honest Chinese status feedback whenever an
+ * optional bridge or persistence directory is absent.
  */
 export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiPorts {
   const hub = options.hub ?? null;
+  const templateLocation = workTemplateFilePath(options.dataDir);
+  const templateIo = options.templateIo ?? NSH_WORK_TEMPLATE_IO;
   let templateState = cloneTemplateSnapshot(options.initialTemplates ?? EMPTY_TEMPLATE_SNAPSHOT);
   const mindState = new Map<string, MindcoreNodeSnapshot>();
 
@@ -224,47 +425,221 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
 
   const templates: WorkTemplatesUiPort = {
     async load() {
+      if (templateLocation !== null) {
+        try {
+          const raw = await templateIo.readFile(templateLocation.file, "utf8");
+          const hydrated = hydrateTemplateFromDisk(JSON.parse(raw), templateState);
+          if (hydrated !== null) {
+            templateState = hydrated;
+          }
+        } catch {
+          // Missing or malformed file falls back cleanly to current snapshot.
+        }
+      }
       return cloneTemplateSnapshot(templateState);
     },
     async save(next) {
-      templateState = cloneTemplateSnapshot({ ...next, dirtyCount: 0 });
-      return {
-        ok: true,
-        connected: false,
-        persisted: false,
-        message: "已暂存到当前会话内存，后端模板桥接尚未接入。",
+      const template = toWorkTemplate(next);
+      const validation = validateTemplateEngines(template);
+      if (!validation.ok) {
+        const bad = [...new Set([...validation.missingFromCatalog, ...validation.unavailable])];
+        return {
+          ok: false,
+          connected: templateLocation !== null,
+          persisted: false,
+          message: `存在未识别或不可用的驱动引擎：${bad.join("、")}`,
+        };
+      }
+      const dto = toWorkTemplateUiDto(template);
+      const cleanSnapshot = cloneTemplateSnapshot({ ...next, dirtyCount: 0 });
+      templateState = cleanSnapshot;
+
+      if (templateLocation === null) {
+        return {
+          ok: true,
+          connected: false,
+          persisted: false,
+          message: "已暂存到当前会话内存（后端持久化目录未配置）。",
+        };
+      }
+
+      const payload: StoredWorkTemplateEnvelope = {
+        version: 1,
+        dto,
+        roleCards: cleanSnapshot.roleCards,
+        leafRoles: cleanSnapshot.leafRoles,
+        importedFiles: cleanSnapshot.importedFiles,
       };
+      const temporary = `${templateLocation.file}.${randomUUID()}.tmp`;
+      try {
+        await templateIo.mkdir(templateLocation.dir, { recursive: true });
+        await templateIo.writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`);
+        await templateIo.rename(temporary, templateLocation.file);
+        return {
+          ok: true,
+          connected: true,
+          persisted: true,
+          message: "工作安排模板已保存至本地配置。",
+        };
+      } catch {
+        try {
+          await templateIo.unlink(temporary);
+        } catch {
+          // Temp file may not exist when mkdir or writeFile failed.
+        }
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: "保存工作安排模板失败，当前修改仅暂存于会话内存。",
+        };
+      }
     },
   };
 
   const mstarView: MStarViewUiPort = {
     async open(request) {
       const target = request.label ?? request.nodeId;
-      return {
-        ok: false,
-        connected: false,
-        persisted: false,
-        message: `MStar View 后端桥接尚未接入，暂无法在浏览器打开「${target}」。`,
-      };
+      const bridge = hub?.mstarViewBridge ?? null;
+      if (bridge === null) {
+        return {
+          ok: false,
+          connected: false,
+          persisted: false,
+          message: `MStar View 后端桥接尚未接入，暂无法在浏览器打开「${target}」。`,
+        };
+      }
+      try {
+        const deeplinkPath =
+          request.deeplinkPath ??
+          `/p/${encodeURIComponent(request.factoryId)}/${encodeURIComponent(request.nodeId)}`;
+        const res = await bridge.openNode({
+          deeplinkPath,
+          ...(request.file !== undefined ? { file: request.file } : {}),
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `MStar View 打开「${target}」失败：${res.message}`,
+          };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: false,
+          url: res.url,
+          message: `已准备 MStar View 深链：${res.origin}`,
+        };
+      } catch {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: `MStar View 打开「${target}」时发生异常。`,
+        };
+      }
     },
-    async recordDecision() {
-      return {
-        ok: false,
-        connected: false,
-        persisted: false,
-        message: "MStar View 决策回写桥接尚未接入，本次选择仅保留在当前会话。",
-      };
+    async recordDecision(request) {
+      const bridge = hub?.mstarViewBridge ?? null;
+      if (bridge === null) {
+        return {
+          ok: false,
+          connected: false,
+          persisted: false,
+          message: "MStar View 决策回写桥接尚未接入，本次选择仅保留在当前会话。",
+        };
+      }
+      // HARD RED LINE: never invoke `bridge.decide` without explicit owner click + exact bundle.
+      if (request.humanConfirmed !== true || request.source !== "owner_click") {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: "仅允许人工点击确认后回写 MStar View 决策，本次未执行写入。",
+        };
+      }
+      if (request.bundle === undefined || !isValidExactBundle(request.bundle)) {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: "该告警暂无精确审阅包（bundleId），选择已记录在当前会话。",
+        };
+      }
+      try {
+        const res = await bridge.decide({
+          bundle: request.bundle,
+          key: request.key ?? request.decisionId,
+          revision: request.revision ?? "1",
+          action: request.action ?? request.optionId,
+          option: request.optionId,
+          humanConfirmed: true,
+          source: "owner_click",
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `MStar View 决策回写失败：${res.message}`,
+          };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: true,
+          message: "已同步回写至 MStar View 决策记录。",
+        };
+      } catch {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: "MStar View 决策回写发生异常，选择已保留在当前会话。",
+        };
+      }
     },
   };
 
   const herdr: HerdrUiPort = {
     async focus(request) {
-      return {
-        ok: false,
-        connected: false,
-        persisted: false,
-        message: `Herdr 终端接管桥接尚未接入，暂无法直接切换至 ${request.address}。`,
-      };
+      if (hub?.getWorker == null) {
+        return {
+          ok: false,
+          connected: false,
+          persisted: false,
+          message: `Herdr 终端接管桥接尚未接入，暂无法直接切换至 ${request.address}。`,
+        };
+      }
+      try {
+        const res = await hub.getWorker({
+          address: request.address,
+          expectedFactoryId: request.factoryId,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `Herdr 无法确认会话 ${request.address}：${res.code}`,
+          };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: false,
+          message: `已在 Herdr 确认会话 ${request.address}（${res.value.state}）`,
+        };
+      } catch {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: `Herdr 查询会话 ${request.address} 时发生异常。`,
+        };
+      }
     },
   };
 

@@ -571,14 +571,17 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             </View>
           ) : null}
 
-          {/* Scrollable drawer body */}
-          <Scroll class="flex-1" contentClass="p-3 pb-6">
-            {showMind() && props.mind !== null
-              ? renderMindBody(props.mind)
-              : props.node !== null
-                ? renderBriefBody(props.node)
-                : null}
-          </Scroll>
+          {/* Scrollable drawer body: separate conditional trees reset scroll to top on tab switch. */}
+          {showMind() && props.mind !== null ? (
+            <Scroll testID="inspector-scroll-mind" class="flex-1" contentClass="p-3 pb-6">
+              {renderMindBody(props.mind)}
+            </Scroll>
+          ) : null}
+          {!(showMind() && props.mind !== null) && props.node !== null ? (
+            <Scroll testID="inspector-scroll-brief" class="flex-1" contentClass="p-3 pb-6">
+              {renderBriefBody(props.node)}
+            </Scroll>
+          ) : null}
 
           {/* Drawer footer */}
           <View class="flex-row items-center gap-2 border-t border-edge bg-surface px-4 py-2.5">

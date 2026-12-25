@@ -515,7 +515,7 @@ function baseL2Cards(): readonly L2DecisionCardItem[] {
       shortLabel: "demo-web 权限待裁定",
       tone: "blocked",
       badge: "L2 待拍板 · 阻塞升级",
-      title: "demo-web：frontend-dev 触发越界目录写入确认",
+      title: "demo-web：frontend-dev 越界目录写入待裁定",
       action: "裁定是否允许读取/复制仓库外本地资源路径",
       target: "demo-web · wt/landing-polish（orche t5d8）",
       scope: "试图访问项目目录外的 ~/Assets/fonts/ 以替换演示页标题字体",
@@ -591,7 +591,7 @@ function baseLeafRoles(): readonly LeafRoleOverride[] {
     { role: "qc-specialist-2", zh: "安全审查", mode: "override", harness: "Codex", model: "gpt-5-codex" },
     { role: "ops-engineer", zh: "运维", mode: "plugin", harness: "Codex", model: "gpt-5-codex" },
     { role: "writing-specialist", zh: "文档", mode: "plugin", harness: "Claude Code", model: "claude-sonnet-4" },
-    { role: "prompt-engineer", zh: "提示词", mode: "plugin", harness: "Claude Code", model: "claude-sonnet-4" },
+    { role: "research", zh: "调研", mode: "plugin", harness: "Claude Code", model: "claude-sonnet-4" },
   ];
 }
 

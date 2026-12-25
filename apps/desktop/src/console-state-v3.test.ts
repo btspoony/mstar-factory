@@ -6,8 +6,13 @@ import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-con
 import type { HandoffHeaderRecord } from "../../../packages/hub/src/handoff-header.ts";
 import {
   createDefaultV3Ports,
+  engineLabelToProfile,
+  profileToEngineLabel,
+  toWorkTemplate,
   type MindcoreNodeSnapshot,
+  type WorkTemplateStorageIo,
 } from "./console-state-ports";
+import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
 import {
   DEFAULT_ASSISTANT_NAME,
   HARNESS_ENGINE_OPTIONS,
@@ -135,7 +140,7 @@ test("default V2 UI ports report honest disconnected feedback and manage in-memo
   expect(saved.ok).toBe(true);
   expect(saved.connected).toBe(false);
   expect(saved.persisted).toBe(false);
-  expect(saved.message).toContain("尚未接入");
+  expect(saved.message).toContain("未配置");
   expect((await ports.templates.load()).dirtyCount).toBe(0);
 
   const openResult = await ports.mstarView.open({ factoryId: "f1", nodeId: "n1", label: "主线" });
@@ -451,4 +456,255 @@ test("formatElapsed, clampZoom, buildGateEventLines, and findForbiddenUiCopy beh
     "Foreman 脑",
     "designme.dev",
   ]);
+});
+
+test("WorkTemplatesUiPort maps 1:1 to V2 CANONICAL_LEAF_ROLES, validates engines, and persists atomically", async () => {
+  expect(engineLabelToProfile("OMP (oh-my-pi)")).toBe("omp");
+  expect(engineLabelToProfile("Codex")).toBe("codex");
+  expect(engineLabelToProfile("Claude Code")).toBe("claude");
+  expect(engineLabelToProfile("DSH")).toBe("dsh");
+  expect(engineLabelToProfile("nonexistent-engine")).toBeNull();
+  expect(profileToEngineLabel("omp")).toBe("OMP (oh-my-pi)");
+  expect(profileToEngineLabel("codex")).toBe("Codex");
+  expect(profileToEngineLabel("claude")).toBe("Claude Code");
+  expect(profileToEngineLabel("dsh")).toBe("DSH");
+
+  const initial = createDefaultWorkTemplateSnapshot();
+  expect(initial.leafRoles.map((item) => item.role).sort()).toEqual([...CANONICAL_LEAF_ROLES].sort());
+  expect(initial.leafRoles.some((item) => item.role === "research" && item.zh === "调研")).toBe(true);
+
+  const inheritedTemplate = toWorkTemplate(initial);
+  expect(inheritedTemplate.leafRoleMode).toBe("inherit-plugin");
+  expect(validateTemplateEngines(inheritedTemplate).ok).toBe(true);
+
+  const overridden = {
+    ...initial,
+    roleCards: initial.roleCards.map((card) =>
+      card.id === "pm" ? { ...card, harness: "Codex" } : card,
+    ),
+    leafRoles: initial.leafRoles.map((leaf) =>
+      leaf.role === "research" ? { ...leaf, mode: "override" as const, harness: "DSH" } : leaf,
+    ),
+    dirtyCount: 2,
+  };
+  const overrideTemplate = toWorkTemplate(overridden);
+  expect(overrideTemplate.leafRoleMode).toBe("override");
+  expect(overrideTemplate.leafOverrides?.research).toBe("dsh");
+  expect(validateTemplateEngines(overrideTemplate).ok).toBe(true);
+
+  const memory = memoryIo();
+  const ports = createDefaultV3Ports({
+    dataDir: ROOT,
+    templateIo: memory.io as WorkTemplateStorageIo,
+    initialTemplates: initial,
+  });
+
+  // Invalid engine is rejected by V2 validateTemplateEngines without writing to disk.
+  const invalidSave = await ports.templates.save({
+    ...initial,
+    roleCards: initial.roleCards.map((card) =>
+      card.id === "pm" ? { ...card, harness: "bad-engine" } : card,
+    ),
+  });
+  expect(invalidSave.ok).toBe(false);
+  expect(invalidSave.persisted).toBe(false);
+  expect(memory.renames).toHaveLength(0);
+
+  // Valid template writes atomically via temp file + rename and round-trips through load().
+  const validSave = await ports.templates.save(overridden);
+  expect(validSave.ok).toBe(true);
+  expect(validSave.connected).toBe(true);
+  expect(validSave.persisted).toBe(true);
+  expect(memory.renames).toHaveLength(1);
+  expect(memory.renames[0]?.from.endsWith(".tmp")).toBe(true);
+  expect(memory.renames[0]?.to).toBe(`${ROOT}/work-templates.json`);
+
+  const reloadedPorts = createDefaultV3Ports({
+    dataDir: ROOT,
+    templateIo: memory.io as WorkTemplateStorageIo,
+    initialTemplates: initial,
+  });
+  const reloaded = await reloadedPorts.templates.load();
+  expect(reloaded.dirtyCount).toBe(0);
+  expect(reloaded.roleCards.find((card) => card.id === "pm")?.harness).toBe("Codex");
+  expect(reloaded.leafRoles.find((leaf) => leaf.role === "research")).toMatchObject({
+    mode: "override",
+    harness: "DSH",
+  });
+  expect(findForbiddenUiCopy(JSON.stringify(reloaded))).toEqual([]);
+});
+
+test("MStarViewUiPort enforces humanConfirmed + owner_click + exact bundle on mstarViewBridge", async () => {
+  const openCalls: { readonly deeplinkPath: string; readonly file?: string }[] = [];
+  const decideCalls: unknown[] = [];
+  const fakeHub = {
+    mstarViewBridge: {
+      async openNode(target: { readonly deeplinkPath: string; readonly file?: string }) {
+        openCalls.push(target);
+        return {
+          ok: true as const,
+          serverKey: "srv-1",
+          origin: "http://127.0.0.1:4321",
+          url: `http://127.0.0.1:4321${target.deeplinkPath}?token=tok`,
+          reused: false,
+        };
+      },
+      async decide(request: unknown) {
+        decideCalls.push(request);
+        return { ok: true as const, data: { recorded: true } };
+      },
+    },
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+
+  const opened = await ports.mstarView.open({
+    factoryId: "f1",
+    nodeId: "n1",
+    label: "主线",
+    file: "notes/plan.md",
+  });
+  expect(opened.ok).toBe(true);
+  expect(opened.connected).toBe(true);
+  expect(opened.persisted).toBe(false);
+  expect(opened.url).toBe("http://127.0.0.1:4321/p/f1/n1?token=tok");
+  expect(opened.message).toContain("http://127.0.0.1:4321");
+  expect(openCalls).toEqual([{ deeplinkPath: "/p/f1/n1", file: "notes/plan.md" }]);
+
+  // Refused when humanConfirmed is missing/false.
+  const noHuman = await ports.mstarView.recordDecision({
+    factoryId: "f1",
+    nodeId: "n1",
+    decisionId: "d1",
+    optionId: "opt1",
+    bundle: "bundle-exact-1",
+    humanConfirmed: false,
+    source: "owner_click",
+  });
+  expect(noHuman.ok).toBe(false);
+  expect(noHuman.persisted).toBe(false);
+  expect(decideCalls).toHaveLength(0);
+
+  // Refused when source is not owner_click.
+  const wrongSource = await ports.mstarView.recordDecision({
+    factoryId: "f1",
+    nodeId: "n1",
+    decisionId: "d1",
+    optionId: "opt1",
+    bundle: "bundle-exact-1",
+    humanConfirmed: true,
+    source: "agent_auto" as "owner_click",
+  });
+  expect(wrongSource.ok).toBe(false);
+  expect(wrongSource.persisted).toBe(false);
+  expect(decideCalls).toHaveLength(0);
+
+  // Refused when bundle is missing or contains a wildcard.
+  const wildcard = await ports.mstarView.recordDecision({
+    factoryId: "f1",
+    nodeId: "n1",
+    decisionId: "d1",
+    optionId: "opt1",
+    bundle: "bundle-*",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect(wildcard.ok).toBe(false);
+  expect(wildcard.persisted).toBe(false);
+  expect(decideCalls).toHaveLength(0);
+
+  const missingBundle = await ports.mstarView.recordDecision({
+    factoryId: "f1",
+    nodeId: "n1",
+    decisionId: "d1",
+    optionId: "opt1",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect(missingBundle.ok).toBe(false);
+  expect(missingBundle.persisted).toBe(false);
+  expect(missingBundle.message).toContain("bundleId");
+  expect(decideCalls).toHaveLength(0);
+
+  // Succeeds ONLY with humanConfirmed === true, source === "owner_click", and exact bundle.
+  const ok = await ports.mstarView.recordDecision({
+    factoryId: "f1",
+    nodeId: "n1",
+    decisionId: "d1",
+    optionId: "approve",
+    bundle: "bundle-exact-1",
+    key: "k1",
+    revision: 3,
+    action: "approve",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect(ok.ok).toBe(true);
+  expect(ok.connected).toBe(true);
+  expect(ok.persisted).toBe(true);
+  expect(decideCalls).toHaveLength(1);
+});
+
+test("HerdrUiPort checks live session state via hub.getWorker", async () => {
+  const seenFactoryIds: string[] = [];
+  const fakeHub = {
+    async getWorker(req: { readonly address: string; readonly expectedFactoryId: string }) {
+      seenFactoryIds.push(req.expectedFactoryId);
+      if (req.address === "t3a1") {
+        return {
+          ok: true as const,
+          value: {
+            address: "t3a1",
+            name: "orche-1",
+            state: "working",
+            status: null,
+            turn: 2,
+            argv: ["omp"],
+            shellFallback: false,
+            labels: {},
+          },
+        };
+      }
+      return { ok: false as const, code: "NOT_FOUND" as const };
+    },
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const found = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
+  expect(found.ok).toBe(true);
+  expect(found.connected).toBe(true);
+  expect(found.persisted).toBe(false);
+  expect(found.message).toContain("t3a1");
+  expect(found.message).toContain("working");
+  expect(seenFactoryIds).toEqual(["f1"]);
+
+  const missing = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t999" });
+  expect(missing.ok).toBe(false);
+  expect(missing.connected).toBe(true);
+  expect(missing.persisted).toBe(false);
+  expect(missing.message).toContain("NOT_FOUND");
+});
+
+test("buildGateEventLines formats live v2.consumer status lines cleanly", () => {
+  const lines = buildGateEventLines(
+    [
+      {
+        type: "v2.consumer",
+        name: "hcEvents",
+        status: "active · events=4 filtered=2 fwd=1 modelCalls=0",
+        at: "12:05",
+      },
+      {
+        type: "v2.consumer",
+        name: "outboxIngestor",
+        status: "idle · scans=3 ingested=1 dup=0 quarantined=0",
+        at: "12:06",
+      },
+    ],
+    0,
+  );
+  expect(lines).toHaveLength(2);
+  expect(lines[0]?.text).toContain("hcEvents active");
+  expect(lines[0]?.zeroToken).toBe(true);
+  expect(lines[1]?.text).toContain("outboxIngestor idle");
 });

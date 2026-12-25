@@ -15,7 +15,7 @@ const CANONICAL_LEAF_ROLES = [
   "qc-specialist-2",
   "ops-engineer",
   "writing-specialist",
-  "prompt-engineer",
+  "research",
 ] as const;
 
 const FORBIDDEN_COPY = [

@@ -189,24 +189,46 @@ function LaneToWorkerConnectors(props: {
         cx.save();
         cx.lineWidth = 1.6;
 
+        const drawDot = (ex: number, color: string) => {
+          cx.fillStyle = color;
+          cx.beginPath();
+          cx.arc(ex, ey, 2.5, 0, Math.PI * 2);
+          cx.fill();
+        };
+
+        // Pass 1: same-engine (!worker.hetero) workers MUST draw solid lines.
+        // Keep dash state untouched until all solid paths finish on macOS Canvas.
         for (let i = 0; i < count; i++) {
           const worker = props.workers[i];
+          if (worker.hetero) continue;
           const color = canvasStatusColor(worker.status, palette);
           const ex = width * ((i + 0.5) / count);
 
           cx.strokeStyle = color;
-          cx.fillStyle = color;
-          cx.setLineDash(worker.hetero ? [4, 3] : []);
-
           cx.beginPath();
           cx.moveTo(sx, sy);
           cx.bezierCurveTo(sx, cy1, ex, cy2, ex, ey);
           cx.stroke();
+          drawDot(ex, color);
+        }
 
-          cx.setLineDash([]);
+        // Pass 2: cross-engine (worker.hetero === true) workers use isolated dashed lines.
+        for (let i = 0; i < count; i++) {
+          const worker = props.workers[i];
+          if (!worker.hetero) continue;
+          const color = canvasStatusColor(worker.status, palette);
+          const ex = width * ((i + 0.5) / count);
+
+          cx.save();
+          cx.strokeStyle = color;
+          cx.setLineDash([4, 3]);
           cx.beginPath();
-          cx.arc(ex, ey, 2.5, 0, Math.PI * 2);
-          cx.fill();
+          cx.moveTo(sx, sy);
+          cx.bezierCurveTo(sx, cy1, ex, cy2, ex, ey);
+          cx.stroke();
+          cx.restore();
+
+          drawDot(ex, color);
         }
         cx.restore();
       }}
@@ -554,8 +576,7 @@ export function CanvasStage(props: CanvasStageProps) {
 
   const badgeBgClass = () => {
     const tone = props.petSentinel?.bubble.badgeTone;
-    if (tone === "blocked") return "bg-danger";
-    if (tone === "attention") return "bg-warn";
+    if (tone === "blocked" || tone === "attention") return "bg-warn";
     return "bg-positive";
   };
 
