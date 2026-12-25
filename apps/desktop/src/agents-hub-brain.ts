@@ -44,7 +44,7 @@ export type AgentsHubBrainHub = Pick<AgentsHub, "discover" | "probeFor" | "listM
 };
 
 /** The filesystem call a session open needs to prepare its working directory. */
-export interface AgentsHubBrainIo {
+interface AgentsHubBrainIo {
   mkdir(path: string, options: { readonly recursive: boolean }): Promise<void>;
 }
 

@@ -6,7 +6,7 @@ import type { WorktreeInfo } from "../factory-exec";
 import type { SingleProcessHub } from "../single-process-hub";
 import { factoryRefusalText } from "../console-state";
 
-export interface WorkerPanelProps {
+interface WorkerPanelProps {
   readonly hub: SingleProcessHub | null;
   readonly factoryId: FactoryId | null;
   readonly open: boolean;
