@@ -13,6 +13,7 @@ import {
   type WorkTemplateStorageIo,
 } from "./console-state-ports";
 import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
+import { isTerminalWorkerState } from "./console-state";
 import {
   DEFAULT_ASSISTANT_NAME,
   HARNESS_ENGINE_OPTIONS,
@@ -277,7 +278,7 @@ test("projectFactoryClusters maps real workers and alarms honestly with zero fak
       {
         address: "t3a3",
         name: "done-worker",
-        state: "done",
+        state: "finished",
         labels: { role: "fullstack-dev", parent: "t3a1", harness: "OMP (oh-my-pi)", model: "default-high" },
       },
     ],
@@ -312,6 +313,12 @@ test("projectFactoryClusters maps real workers and alarms honestly with zero fak
   expect(empty?.repoLabel).toBe("未挂载仓库");
   expect(empty?.status).toBe("done");
   expect(empty?.mind.liveConnected).toBe(false);
+
+  expect(isTerminalWorkerState("finished")).toBe(true);
+  expect(isTerminalWorkerState("exited")).toBe(true);
+  expect(isTerminalWorkerState("closed")).toBe(true);
+  expect(isTerminalWorkerState("done")).toBe(false);
+  expect(isTerminalWorkerState("working")).toBe(false);
 });
 
 test("projectL2Cards excludes global alarms, retains resolved session cards with honest sync fields, and enforces zero preselection", () => {

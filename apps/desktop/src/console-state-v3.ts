@@ -13,7 +13,7 @@ import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import type { HandoffHeaderRecord } from "../../../packages/hub/src/handoff-header.ts";
 import { appDataPaths } from "./app-data";
-import { formatClockTime } from "./console-state";
+import { formatClockTime, isTerminalWorkerState } from "./console-state";
 import type {
   LeafRoleOverride,
   MindcoreNodeSnapshot,
@@ -371,20 +371,14 @@ function workerNodeStatus(state: string): { status: CanvasNodeStatus; statusText
   if (normalized === "waiting" || normalized === "attention" || normalized === "paused") {
     return { status: "attention", statusText: "待确认" };
   }
-  if (normalized === "finished" || normalized === "exited" || normalized === "closed" || normalized === "done") {
+  if (isTerminalWorkerState(normalized)) {
     return { status: "done", statusText: "已结束" };
   }
   return { status: "running", statusText: "运行中" };
 }
 
 function isActiveWorkerState(state: string): boolean {
-  const normalized = state.toLowerCase();
-  return (
-    normalized !== "finished" &&
-    normalized !== "exited" &&
-    normalized !== "closed" &&
-    normalized !== "done"
-  );
+  return !isTerminalWorkerState(state);
 }
 
 function isOrcheWorker(worker: WorkerSnapshot): boolean {

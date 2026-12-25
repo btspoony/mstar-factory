@@ -126,6 +126,11 @@ function createFakeHub(): SingleProcessHub {
       return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
     },
     cancelTurn: async (factoryId) => {
+      const entries = conversations.get(factoryId) ?? [];
+      const lastHuman = [...entries].reverse().find((entry) => entry.role === "human");
+      if (lastHuman?.text.includes("取消失败")) {
+        throw new Error("simulated cancel failure");
+      }
       if (!working.delete(factoryId)) return;
       pushEntry(factoryId, "turn-failed", "");
       bus.emit({

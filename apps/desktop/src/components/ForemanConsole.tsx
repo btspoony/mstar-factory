@@ -999,11 +999,28 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
   };
 
+  const cancelling = new Map<string, SingleProcessHub>();
+
   const cancelTurn = async (factoryId: string): Promise<void> => {
     const hub = props.hub;
-    if (hub === null) return;
-    await hub.cancelTurn(factoryId as FactoryId);
+    if (hub === null || cancelling.get(factoryId) === hub) return;
+    cancelling.set(factoryId, hub);
+    try {
+      await hub.cancelTurn(factoryId as FactoryId);
+    } catch {
+      if (disposed || props.hub !== hub) return;
+      composerStatus.set("停止生成失败，请稍后重试");
+      return;
+    } finally {
+      if (cancelling.get(factoryId) === hub) cancelling.delete(factoryId);
+    }
     if (disposed || props.hub !== hub) return;
+    await loadSnapshot(hub, isDisposed);
+    if (disposed || props.hub !== hub) return;
+    if (conversations()[factoryId]?.turn.inFlight === true) {
+      composerStatus.set("停止请求已发送，等待当前轮次结束");
+      return;
+    }
     untracked(() => {
       const nextWorking = new Set(workingIds());
       nextWorking.delete(factoryId);
@@ -1013,7 +1030,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       streamingText.set(nextDrafts);
       rebuild(nextWorking);
     });
-    await loadSnapshot(hub, isDisposed);
   };
 
   const activeCancelHandler = (): (() => void) | undefined => {

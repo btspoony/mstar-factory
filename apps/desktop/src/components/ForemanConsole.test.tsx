@@ -247,6 +247,25 @@ test("clicking composer-cancel during an in-flight turn calls cancelTurn and re-
   expectCleanCopy(app.texts());
 });
 
+test("rejected cancelTurn surfaces failure notice and keeps stop button available", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "取消失败工厂");
+
+  await app.paste("id:hub-composer-input", { text: "模拟取消失败" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+
+  await app.waitUntil(() => app.shows("id:composer-cancel"), { timeout: 10000 });
+  await app.press("id:composer-cancel");
+  await app.waitUntil(
+    () => app.texts().includes("停止生成失败，请稍后重试"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:composer-cancel")).toBe(true);
+  expect(app.enabled("id:hub-composer-send")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
 test("node brief drawer docks right of Canvas in 1360x860, Escape closes modal before drawer, and Mind tab opens cleanly", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "抽屉工厂");
