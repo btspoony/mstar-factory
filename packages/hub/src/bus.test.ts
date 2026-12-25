@@ -124,6 +124,20 @@ describe("bus", () => {
     expect(seen).toEqual(["foreman.frame", "foreman.alarm"]);
   });
 
+  it("delivers foreman turn settlements to typed subscribers", () => {
+    const bus = createBus();
+    const turns: { readonly factoryId: string; readonly status: string }[] = [];
+    bus.on("foreman.turn", (event) => turns.push({ factoryId: event.factoryId, status: event.status }));
+
+    bus.emit({ type: "foreman.turn", factoryId: "factory-1", status: "completed" });
+    bus.emit({ type: "foreman.turn", factoryId: "factory-1", status: "cancelled" });
+
+    expect(turns).toEqual([
+      { factoryId: "factory-1", status: "completed" },
+      { factoryId: "factory-1", status: "cancelled" },
+    ]);
+  });
+
   it("keeps a queued event reachable after a subscriber throws", () => {
     const bus = createBus();
     const first = aFactory();

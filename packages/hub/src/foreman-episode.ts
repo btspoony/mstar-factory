@@ -123,6 +123,11 @@ export interface ForemanEpisodeDeps {
   readonly onAlarm?: (reason: string, factoryId?: FactoryId) => void;
   /** Receives every streamed frame of every wake turn and resident turn. */
   readonly onFrame?: (event: ForemanFrameEvent) => void;
+  /** Receives each settled human turn with its factory and status. */
+  readonly onTurnSettled?: (event: {
+    readonly factoryId: FactoryId;
+    readonly status: "completed" | "failed" | "cancelled";
+  }) => void;
   /** The cwd and model each new session opens with; nothing is fabricated when absent. */
   readonly sessionRequest?: (factoryId: FactoryId) => {
     readonly cwd?: string;
@@ -148,6 +153,8 @@ export interface ForemanEpisodeService {
    * desktop updater) reads one number instead of reconstructing it from cell state.
    */
   inFlight(): number;
+  /** True while any factory's resident has a human turn in flight. */
+  turnActive(): boolean;
   /** The human turn entry. */
   turn?(input: { readonly factoryId: FactoryId; readonly turnId: string; readonly text: string }): Promise<TurnAdmission>;
   /** The resident conversation's turn; waits for restart recovery on first use. */
@@ -206,7 +213,8 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, port, target, now = Date.now, emit, onAlarm, onFrame, sessionRequest, contextFor } = deps;
+  const { db, port, target, now = Date.now, emit, onAlarm, onFrame, onTurnSettled, sessionRequest, contextFor } =
+    deps;
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
   const setTimer =
     deps.setTimer ??
@@ -267,6 +275,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       now,
       onAlarm: alarm,
       ...(onFrame === undefined ? {} : { onFrame: (frame: ExternalBrainFrame) => forwardFrame(factoryId, frame) }),
+      onTurnSettled: (status) => onTurnSettled?.({ factoryId, status }),
       ...(sessionRequest === undefined ? {} : { sessionRequest: () => sessionRequest(factoryId) }),
       assert: () => !latched,
     });
@@ -708,6 +717,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       let openResidents = 0;
       for (const episode of residents.values()) if (episode.isOpen()) openResidents += 1;
       return queue.length + playing + deferredCount + admissions.size + openResidents;
+    },
+    turnActive(): boolean {
+      for (const episode of residents.values()) if (episode.state().inFlight) return true;
+      return false;
     },
     async stop(): Promise<void> {
       stopped = true;

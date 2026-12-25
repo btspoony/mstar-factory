@@ -147,6 +147,7 @@ interface Rig {
   readonly brain: FakeBrain;
   readonly alarms: string[];
   readonly alarmCalls: { readonly reason: string; readonly factoryId?: FactoryId }[];
+  readonly settled: ("completed" | "failed" | "cancelled")[];
 }
 
 function resident(
@@ -162,6 +163,7 @@ function resident(
 ): Rig {
   const alarms: string[] = [];
   const alarmCalls: { readonly reason: string; readonly factoryId?: FactoryId }[] = [];
+  const settled: ("completed" | "failed" | "cancelled")[] = [];
   const brain = fakeBrain(options);
   const episode = createResidentEpisode({
     db,
@@ -173,11 +175,12 @@ function resident(
       alarms.push(reason);
       alarmCalls.push({ reason, ...(factoryId === undefined ? {} : { factoryId }) });
     },
+    onTurnSettled: (status) => settled.push(status),
     ...(options.assert === undefined ? {} : { assert: options.assert }),
     ...(options.onFrame === undefined ? {} : { onFrame: options.onFrame }),
     ...(options.sessionRequest === undefined ? {} : { sessionRequest: options.sessionRequest }),
   });
-  return { episode, brain, alarms, alarmCalls };
+  return { episode, brain, alarms, alarmCalls, settled };
 }
 
 /** Polls the turn boundary: `submit` resolves at the claim, the prompt runs on. */
@@ -658,6 +661,35 @@ describe("resident episode", () => {
     await episode.submit({ turnId: "turn-1", text: "hello" });
 
     expect(alarmCalls).toEqual([{ reason: "resident unavailable", factoryId: FACTORY }]);
+  });
+
+  it("reports each settled human turn once as completed, cancelled or failed", async () => {
+    const success = resident(await newDb(), { turn: replyWith([{ kind: "text", text: "ok" }]) });
+    await success.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(success.episode);
+    expect(success.settled).toEqual(["completed"]);
+
+    const cancelled = resident(await newDb(), {
+      turn: (_prompt, _onFrame, signal) =>
+        new Promise<ExternalBrainResult<void>>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
+            { once: true },
+          );
+        }),
+    });
+    await cancelled.episode.submit({ turnId: "turn-1", text: "stop" });
+    while (cancelled.brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await cancelled.episode.cancelTurn();
+    expect(cancelled.settled).toEqual(["cancelled"]);
+
+    const failed = resident(await newDb(), {
+      turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "provider error" }),
+    });
+    await failed.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(failed.episode);
+    expect(failed.settled).toEqual(["failed"]);
   });
 
   it("exposes advertisedModels and currentModel from the open session", async () => {

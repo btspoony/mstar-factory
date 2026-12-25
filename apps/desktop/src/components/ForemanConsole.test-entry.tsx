@@ -50,6 +50,8 @@ function createFakeHub(): SingleProcessHub {
     episodes: null,
     reasoner: null,
     activeWork: () => working.size,
+    whenReady: async () => {},
+    turnActive: () => false,
     drain: async () => {},
     resume: async () => {},
     dispose: async () => {},

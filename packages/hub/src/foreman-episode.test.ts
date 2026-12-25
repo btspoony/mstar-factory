@@ -899,6 +899,44 @@ describe("resident facade", () => {
     expect(forWake(db).find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_SEALED);
   });
 
+  it("forwards settled human turns with the factory id and reports turnActive during a turn", async () => {
+    const db = await open(await newDir());
+    let finish!: () => void;
+    const brain = fakeBrain({
+      turn: () =>
+        new Promise<ExternalBrainResult<void>>((resolve) => {
+          finish = () => resolve({ ok: true, value: undefined });
+        }),
+    });
+    const settled: { readonly factoryId: FactoryId; readonly status: string }[] = [];
+    const { service } = rig(db, brain, { onTurnSettled: (event) => settled.push(event) });
+
+    expect(service.turnActive()).toBe(false);
+    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+    });
+    while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    expect(service.turnActive()).toBe(true);
+    finish();
+    await idleResident(service);
+
+    expect(service.turnActive()).toBe(false);
+    expect(settled).toEqual([{ factoryId: FACTORY, status: "completed" }]);
+
+    const failedBrain = fakeBrain({
+      turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "provider error" }),
+    });
+    const failedSettled: { readonly factoryId: FactoryId; readonly status: string }[] = [];
+    const { service: failed } = rig(await open(await newDir()), failedBrain, {
+      onTurnSettled: (event) => failedSettled.push(event),
+    });
+    await failed.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idleResident(failed);
+
+    expect(failed.turnActive()).toBe(false);
+    expect(failedSettled).toEqual([{ factoryId: FACTORY, status: "failed" }]);
+  });
+
   it("advertisedModels and currentModel delegate to the open resident and refuse without one", async () => {
     const db = await open(await newDir());
     const model = {

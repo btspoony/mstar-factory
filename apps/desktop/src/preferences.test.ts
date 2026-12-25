@@ -1,5 +1,11 @@
 import { expect, test } from "nsh/test";
-import { readPreferences, writePreferences, type PreferencesIo, type StoredPreferences } from "./preferences";
+import {
+  clearPreferences,
+  readPreferences,
+  writePreferences,
+  type PreferencesIo,
+  type StoredPreferences,
+} from "./preferences";
 
 const ROOT = "/Users/example/Library/Application Support/dev.42ch.mstar-factory";
 const PREFERENCES = `${ROOT}/preferences.json`;
@@ -112,4 +118,19 @@ test("write and rename failures return false without throwing and leave no temp 
   expect(await writePreferences(ROOT, { selectedEngineId: "claude" }, failingRename.io)).toBe(false);
   expect(failingRename.unlinked()).toBe(1);
   expect(failingRename.files.size).toBe(0);
+});
+
+test("clearPreferences clears the stored preference and is harmless without a file", async () => {
+  const memory = memoryIo();
+  expect(await clearPreferences(ROOT, memory.io)).toBe(true);
+  expect(await readPreferences(ROOT, memory.io)).toBeNull();
+
+  expect(await writePreferences(ROOT, { selectedEngineId: "claude" }, memory.io)).toBe(true);
+  expect(await clearPreferences(ROOT, memory.io)).toBe(true);
+  expect(await readPreferences(ROOT, memory.io)).toBeNull();
+
+  expect(await clearPreferences(null, memory.io)).toBe(false);
+  expect(await clearPreferences("relative", memory.io)).toBe(false);
+  const failing = memoryIo({ failWrite: true });
+  expect(await clearPreferences(ROOT, failing.io)).toBe(false);
 });

@@ -67,6 +67,8 @@ test("catalog tier splits real and host-managed providers and keeps the selectio
     realProviders: [realProvider],
     managedProviders: [managedProvider],
     selected,
+    loading: false,
+    error: null,
   });
   expect(modelDrawerState(input({ catalog: null }))).toEqual({
     kind: "catalog",
@@ -74,7 +76,23 @@ test("catalog tier splits real and host-managed providers and keeps the selectio
     realProviders: [],
     managedProviders: [],
     selected: null,
+    loading: false,
+    error: null,
   });
+});
+
+test("catalog tier carries loading and error flags for the drawer", () => {
+  expect(modelDrawerState(input({ catalog: null, loading: true }))).toMatchObject({
+    kind: "catalog",
+    loading: true,
+    error: null,
+  });
+  expect(modelDrawerState(input({ catalog: null, error: "PROBE_FAILED" }))).toMatchObject({
+    kind: "catalog",
+    loading: false,
+    error: "PROBE_FAILED",
+  });
+  expect(modelDrawerState(input({ catalog: null }))).toMatchObject({ loading: false, error: null });
 });
 
 test("default_only tier carries the catalog defaults and stays calm without a catalog", () => {

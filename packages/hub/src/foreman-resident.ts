@@ -104,6 +104,8 @@ interface ResidentDeps {
   readonly onAlarm?: (reason: string, factoryId?: FactoryId) => void;
   /** Receives every streamed frame of every turn; an observer failure never changes the outcome. */
   readonly onFrame?: (frame: ExternalBrainFrame) => void;
+  /** Receives the settled status of each human turn exactly once, after the turn ends. */
+  readonly onTurnSettled?: (status: "completed" | "failed" | "cancelled") => void;
   /** The cwd and model each new session opens with; nothing is fabricated when absent. */
   readonly sessionRequest?: () => { readonly cwd?: string; readonly model?: ExternalBrainModelPreference };
 }
@@ -328,8 +330,18 @@ export function createRestartRecovery(
 
 /** Builds the holder and settles restart accounting once, before the first `submit`. */
 export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
-  const { db, factoryId, port, target, assert = () => true, now = Date.now, onAlarm, onFrame, sessionRequest } =
-    deps;
+  const {
+    db,
+    factoryId,
+    port,
+    target,
+    assert = () => true,
+    now = Date.now,
+    onAlarm,
+    onFrame,
+    onTurnSettled,
+    sessionRequest,
+  } = deps;
 
   let episode: ResidentState | null = null;
   let latched = false;
@@ -481,11 +493,16 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     idleTimer = timer;
   };
 
-  const endTurn = (settle: TurnHandle): void => {
+  const endTurn = (settle: TurnHandle, status: "completed" | "failed" | "cancelled"): void => {
     inFlight = false;
     turnAbort = null;
     if (turn === settle) turn = null;
     settle.settle();
+    try {
+      onTurnSettled?.(status);
+    } catch {
+      // An observer never changes the episode's outcome.
+    }
   };
 
   const recordUsage = (turnId: string, episodeId: string, usages: readonly ExternalBrainUsage[]): void => {
@@ -511,6 +528,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     at: string,
     partialText: string,
     outcomeText: string = OUTCOME_TURN_ABORTED,
+    status: "failed" | "cancelled" = "failed",
   ): Promise<void> => {
     // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
     // outcome are written in one transaction, so recovery can never see an orphan reply row and
@@ -529,7 +547,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       // A close that threw proved nothing; the reclaim ladder still reports it.
       proof = "unverified";
     }
-    endTurn(handle);
+    endTurn(handle, status);
     await ensureReclaim(reason, proof);
   };
 
@@ -585,7 +603,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       state.lastAdmittedAt = now();
       const after = measure(state.tail, state.admitted, "");
       if (after.ok) state.projectedBytes = after.bytes;
-      endTurn(handle);
+      endTurn(handle, "completed");
       armIdle();
       return;
     }
@@ -604,6 +622,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       timestamp(),
       texts.join(""),
       hostAuth ? OUTCOME_UNSUCCESSFUL : OUTCOME_TURN_ABORTED,
+      outcome.code === "CANCELLED" ? "cancelled" : "failed",
     );
   };
 
@@ -759,7 +778,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
                 text: OUTCOME_TURN_ABORTED,
               });
             }
-            endTurn(turnHandle);
+            endTurn(turnHandle, "failed");
             // No process started: the reclaim proof is the absent tree itself.
             await ensureReclaim(pendingSeal ?? "turn-failed", null);
             return;
@@ -783,7 +802,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
             occurredAt: timestamp(),
             text: OUTCOME_TURN_ABORTED,
           });
-          endTurn(turnHandle);
+          endTurn(turnHandle, "failed");
         }
         alarmFailure("resident turn failed", cause);
         void ensureReclaim(pendingSeal ?? "turn-failed").catch((settlement) =>

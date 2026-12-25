@@ -19,6 +19,8 @@ export type ModelDrawerViewState =
       readonly realProviders: readonly ExternalBrainProvider[];
       readonly managedProviders: readonly ExternalBrainProvider[];
       readonly selected: ExternalBrainModelPreference | null;
+      readonly loading: boolean;
+      readonly error: string | null;
     }
   | {
       readonly kind: "default_only";
@@ -42,6 +44,8 @@ export interface ModelDrawerStateInput {
   readonly sessionOpen: boolean;
   readonly advertised: readonly ExternalBrainModel[];
   readonly current: ExternalBrainModel | null;
+  readonly loading?: boolean;
+  readonly error?: string | null;
 }
 
 /** Splits strictly by the reported tier; a missing catalog never downgrades the tier. */
@@ -54,6 +58,8 @@ export function modelDrawerState(input: ModelDrawerStateInput): ModelDrawerViewS
       realProviders: providers.filter((provider) => provider.kind === "real"),
       managedProviders: providers.filter((provider) => provider.kind === "host_managed"),
       selected: input.selected,
+      loading: input.loading ?? false,
+      error: input.error ?? null,
     };
   }
   if (input.tier === "default_only") {

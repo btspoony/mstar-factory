@@ -75,6 +75,10 @@ export interface SingleProcessHub {
   readonly episodes: ForemanEpisodeService | null;
   readonly reasoner: MindcoreReasoner | null;
   activeWork(): number;
+  /** Resolves when the mount attempt settles, whether it succeeded or failed. */
+  whenReady(): Promise<void>;
+  /** True while any factory's resident has a human turn in flight. */
+  turnActive(): boolean;
   drain(): Promise<void>;
   resume(): Promise<void>;
   dispose(): Promise<void>;
@@ -163,6 +167,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       emit,
       onAlarm,
       onFrame: (event) => bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame }),
+      onTurnSettled: (event) =>
+        bus.emit({ type: "foreman.turn", factoryId: event.factoryId, status: event.status }),
       ...(options.sessionRequest === undefined ? {} : { sessionRequest: options.sessionRequest }),
     });
 
@@ -312,11 +318,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return reasoner;
     },
     activeWork: () => episodes?.inFlight() ?? 0,
+    whenReady: () => ready,
+    turnActive: () => episodes?.turnActive() ?? false,
     drain,
     resume,
     dispose,
     listFactories: () => store.listFactories(),
     createFactory: async (name) => {
+      await ready;
+      if (db === null) return null;
       const trimmed = name.trim();
       if (trimmed.length === 0 || trimmed.length > 80) return null;
       const created = createFactoryDomain({ name: trimmed });

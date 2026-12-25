@@ -197,8 +197,11 @@ test("a null database leaves the hub inert and keeps the injected reasoner", asy
   await hub.dispose();
   await hub.dispose();
 
+  await hub.whenReady();
   expect(hub.episodes).toBeNull();
   expect(hub.activeWork()).toBe(0);
+  expect(hub.turnActive()).toBe(false);
+  expect(await hub.createFactory("Fixture")).toBeNull();
   expect(hub.store.listFactories()).toEqual([]);
   expect(hub.listFactories()).toEqual([]);
   expect(hub.reasoner).toBe(reasoner);
@@ -220,6 +223,63 @@ test("a null database leaves the hub inert and keeps the injected reasoner", asy
     value: "structured_shot",
   });
   expect(createSingleProcessHub({ openDb: async () => null, target: TARGET }).reasoner).toBeNull();
+});
+
+test("whenReady settles for both mounts and createFactory refuses an unmounted hub", async () => {
+  const inert = createSingleProcessHub({ openDb: async () => null, target: TARGET });
+  await inert.whenReady();
+  expect(await inert.createFactory("Fixture")).toBeNull();
+  expect(inert.listFactories()).toEqual([]);
+  await inert.dispose();
+
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const rejected = createSingleProcessHub({
+      openDb: () => Promise.reject(new Error("open refused")),
+      target: TARGET,
+    });
+    await rejected.whenReady();
+    expect(await rejected.createFactory("Fixture")).toBeNull();
+    expect(rejected.listFactories()).toEqual([]);
+    await rejected.dispose();
+  } finally {
+    console.error = original;
+  }
+
+  const { db } = memoryDb();
+  const mountedHub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+  });
+  await mountedHub.whenReady();
+  expect(await mountedHub.createFactory("Fixture")).not.toBeNull();
+  expect(mountedHub.listFactories()).toHaveLength(1);
+  await mountedHub.dispose();
+});
+
+test("a completed human turn emits foreman.turn and clears turnActive", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ pendingTurn: true });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await mounted(hub);
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  const settled: { readonly factoryId: string; readonly status: string }[] = [];
+  hub.bus.on("foreman.turn", (event) => settled.push({ factoryId: event.factoryId, status: event.status }));
+  expect(hub.turnActive()).toBe(false);
+
+  expect((await hub.sendMessage(id, "hello")).status).toBe("admitted");
+  await waitFor(() => brain.turnStarted() === 1);
+  expect(hub.turnActive()).toBe(true);
+  brain.finishTurn();
+  await waitFor(() => settled.length === 1);
+
+  expect(settled).toEqual([{ factoryId: id, status: "completed" }]);
+  expect(hub.turnActive()).toBe(false);
+  await hub.dispose();
 });
 
 test("a database mounts store, bus and episode service over the injected brain", async () => {
@@ -802,10 +862,14 @@ test("sendMessage refuses busy and duplicate turns and cancelTurn records an abo
     humanSequence: admitted.humanSequence,
   });
 
+  const settled: { readonly factoryId: string; readonly status: string }[] = [];
+  hub.bus.on("foreman.turn", (event) => settled.push({ factoryId: event.factoryId, status: event.status }));
   await hub.cancelTurn(id);
   const snapshot = await conversationWith(hub, id, 2);
   expect(snapshot?.entries.map((entry) => entry.role)).toEqual(["human", "turn-failed"]);
   expect(snapshot?.entries[0]?.text).toBe("first");
   expect(snapshot?.turn.inFlight).toBe(false);
+  expect(settled).toEqual([{ factoryId: id, status: "cancelled" }]);
+  expect(hub.turnActive()).toBe(false);
   await hub.dispose();
 });
