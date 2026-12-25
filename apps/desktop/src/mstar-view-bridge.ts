@@ -73,7 +73,7 @@ export function buildMstarViewDeeplink(
   return `${base}&file=${encodeURIComponent(file)}`;
 }
 
-export interface MstarStatusSnapshot {
+interface MstarStatusSnapshot {
   readonly source: "snapshot" | "fallback";
   readonly refreshedAt: number;
   readonly execution: unknown;
@@ -81,12 +81,12 @@ export interface MstarStatusSnapshot {
   readonly raw: unknown;
 }
 
-export interface MstarOpenNodeTarget {
+interface MstarOpenNodeTarget {
   readonly deeplinkPath: string;
   readonly file?: string;
 }
 
-export interface MstarOpenNodeResult {
+interface MstarOpenNodeResult {
   readonly ok: true;
   readonly serverKey: string;
   readonly origin: string;
@@ -94,7 +94,7 @@ export interface MstarOpenNodeResult {
   readonly reused: boolean;
 }
 
-export interface MstarViewDecideInput {
+interface MstarViewDecideInput {
   readonly bundle: string;
   readonly key: string;
   readonly revision: string | number;
@@ -106,7 +106,7 @@ export interface MstarViewDecideInput {
   readonly source: "owner_click" | (string & {});
 }
 
-export type MstarViewDecideResult =
+type MstarViewDecideResult =
   | { readonly ok: true; readonly data: unknown }
   | {
       readonly ok: false;
@@ -114,7 +114,7 @@ export type MstarViewDecideResult =
       readonly message: string;
     };
 
-export type MstarViewBridgeResult<T> =
+type MstarViewBridgeResult<T> =
   | T
   | { readonly ok: false; readonly code: FactoryExecCode | "INVALID_INPUT"; readonly message: string };
 
