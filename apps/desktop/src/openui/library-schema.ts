@@ -9,7 +9,6 @@
  * `anyOf: [{ $ref: "#/$defs/..." }]` — never bare `{ type: "object" }`.
  */
 import type { LibraryJSONSchema } from "@openuidev/lang-core";
-import { z } from "zod";
 
 export const MAX_BOARD_COMPONENTS = 48;
 export const MAX_BOARD_DEPTH = 6;
@@ -76,46 +75,6 @@ const TONE_ENUM = ["info", "warn", "danger", "positive"] as const;
 const CHECKLIST_STATUS_ENUM = ["pass", "warn", "blocked", "pending"] as const;
 const ARTIFACT_TARGET_ENUM = ["mstar_view", "mind"] as const;
 const ACTION_TONE_ENUM = ["primary", "secondary", "danger", "ghost"] as const;
-
-/** Zod v4 runtime schemas for high-risk prop validation. */
-export const OPENUI_ZOD_SCHEMAS = {
-  metricItem: z.object({
-    label: z.string(),
-    value: z.union([z.string(), z.number()]),
-    tone: z.enum(TONE_ENUM).optional(),
-    queryRef: z.string().optional(),
-  }),
-  decisionOption: z.object({
-    id: z.string().min(1),
-    label: z.string().min(1),
-    detail: z.string(),
-  }),
-  checklistItem: z.object({
-    label: z.string().min(1),
-    status: z.enum(CHECKLIST_STATUS_ENUM),
-    detail: z.string().optional(),
-  }),
-  timelineItem: z.object({
-    at: z.string(),
-    label: z.string().min(1),
-    detail: z.string().optional(),
-    tone: z.enum(TONE_ENUM).optional(),
-  }),
-  artifactLink: z.object({
-    label: z.string().min(1),
-    targetType: z.enum(ARTIFACT_TARGET_ENUM),
-    factoryId: z.string().optional(),
-    nodeId: z.string().optional(),
-    path: z.string().optional(),
-    planId: z.string().optional(),
-  }),
-  actionDescriptor: z.object({
-    label: z.string().min(1),
-    action: z.string().min(1),
-    tone: z.enum(ACTION_TONE_ENUM).optional(),
-    params: z.record(z.string(), z.unknown()).optional(),
-  }),
-} as const;
 
 const CHILD_COMPONENT_ANY_OF: Record<string, unknown>[] = OPENUI_CHILD_COMPONENT_NAMES.map(
   (name) => ({ $ref: `#/$defs/${name}` }),

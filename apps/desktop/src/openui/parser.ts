@@ -193,9 +193,9 @@ function formatQueryCallExpr(
     }
   }
   if (scopeParts.length > 0) {
-    return `Query("${rawQueryName}", { ${scopeParts.join(", ")} })`;
+    return `Query(${JSON.stringify(rawQueryName)}, { ${scopeParts.join(", ")} })`;
   }
-  return `Query("${rawQueryName}")`;
+  return `Query(${JSON.stringify(rawQueryName)})`;
 }
 
 /** Unwraps `@openuidev/lang-core` AST value nodes into plain JS values. */
