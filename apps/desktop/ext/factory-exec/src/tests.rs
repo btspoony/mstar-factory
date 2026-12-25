@@ -88,6 +88,9 @@ fn single_segment_regex_accepts_and_rejects() {
         ".lead",
         "_lead",
         "a b",
+        "a..b",
+        "x.lock",
+        "a.lock",
         "é",
         overlong.as_str(),
     ] {
@@ -269,6 +272,47 @@ fn run_args_is_a_multi_argument_argv_array() {
 }
 
 #[test]
+fn run_worker_rejects_dash_and_oversized_task() {
+    let request = |task: String| {
+        json!({
+            "worktreeHandle": "wt_0000000000000000",
+            "workerProfile": "omp",
+            "task": task,
+            "labels": valid_labels(),
+        })
+        .to_string()
+    };
+    let oversized = "a".repeat(64 * 1024 + 1);
+    for bad in [
+        "- Add a badge".to_string(),
+        "  - Add a badge".to_string(),
+        "\t-dash".to_string(),
+        oversized,
+    ] {
+        assert_eq!(
+            code_of(hc::run_worker(&request(bad.clone()))),
+            "INVALID_INPUT",
+            "task {:?}",
+            &bad[..bad.len().min(32)]
+        );
+    }
+    let max = "a".repeat(64 * 1024);
+    assert_eq!(code_of(hc::run_worker(&request(max))), "WORKTREE_NOT_OWNED");
+    assert_eq!(
+        code_of(hc::run_worker(&request("Add a badge".into()))),
+        "WORKTREE_NOT_OWNED"
+    );
+    assert_eq!(
+        hc::profile_argv("omp", "Add a badge").unwrap(),
+        vec!["omp".to_string(), "-p".to_string(), "Add a badge".to_string()]
+    );
+    let labels = hc::validated_labels(&valid_labels()).unwrap();
+    let argv = hc::profile_argv("omp", "Add a badge").unwrap();
+    let args = hc::run_args("/anchor/wt", "n1", &labels, false, None, &argv);
+    assert_eq!(args.last().unwrap(), "Add a badge");
+}
+
+#[test]
 fn semver_floor_and_version_parsing() {
     assert_eq!(hc::parse_version("hc 0.1.23\n").as_deref(), Some("0.1.23"));
     assert_eq!(hc::parse_version("hc v0.1.22").as_deref(), Some("0.1.22"));
@@ -380,6 +424,47 @@ fn output_bounds_and_line_clamping() {
     assert_eq!(LIMIT_STATUS, 256 * 1024);
     assert_eq!(LIMIT_DIFF, 64 * 1024);
     assert_eq!(LIMIT_READ, 64 * 1024);
+}
+
+#[test]
+fn run_capture_truncates_promptly_when_output_exceeds_bound() {
+    let yes = if Path::new("/usr/bin/yes").exists() {
+        "/usr/bin/yes"
+    } else {
+        "yes"
+    };
+    let limit = 1024;
+    let started = Instant::now();
+    assert_eq!(run_capture(Command::new(yes), limit).unwrap_err(), RunFailure::Truncated);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stdout truncation took {:?}",
+        started.elapsed()
+    );
+
+    let started = Instant::now();
+    assert_eq!(
+        run_capture_with_err(Command::new(yes), limit).unwrap_err(),
+        RunFailure::Truncated
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "concurrent truncation took {:?}",
+        started.elapsed()
+    );
+
+    let mut stderr_cmd = Command::new("/bin/sh");
+    stderr_cmd.args(["-c", &format!("exec {yes} 1>&2")]);
+    let started = Instant::now();
+    assert_eq!(
+        run_capture_with_err(stderr_cmd, limit).unwrap_err(),
+        RunFailure::Truncated
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stderr truncation took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -869,6 +954,156 @@ fn remove_worktree_refuses_mismatch_and_removes_cleanly() {
     );
     assert_eq!(code_of(unregistered), "WORKTREE_NOT_OWNED");
     assert!(anchor.is_dir());
+}
+
+#[test]
+fn create_after_remove_reattaches_existing_branch() {
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let request =
+        json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
+    let created = value_of(worktree::create(&request));
+    let handle = created["worktreeHandle"].as_str().unwrap().to_string();
+    let identity = created["identity"].clone();
+    let anchor = repo.anchor("f1", "c1");
+    std::fs::write(anchor.join("work.txt"), "kept on the branch\n").unwrap();
+    git_ok_text(&["add", "work.txt"], &anchor);
+    git_ok_text(&["commit", "-q", "-m", "attempt one"], &anchor);
+    let branch_head = git_ok_text(&["rev-parse", "HEAD"], &anchor)
+        .trim()
+        .to_string();
+
+    let removed = value_of(worktree::remove(
+        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
+    ));
+    assert_eq!(removed, json!({"removed": true}));
+    assert!(!anchor.exists());
+    assert!(git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo).contains("factory/f1/c1"));
+
+    let recreated = value_of(worktree::create(&request));
+    let new_handle = recreated["worktreeHandle"].as_str().unwrap().to_string();
+    assert_eq!(new_handle, handle);
+    assert_eq!(recreated["branch"], "factory/f1/c1");
+    assert_eq!(recreated["baseHead"], branch_head);
+    assert!(anchor.is_dir());
+    assert_eq!(value_of(worktree::head(&new_handle))["head"], branch_head);
+    let listed = git_ok_text(&["worktree", "list", "--porcelain"], &repo.repo);
+    assert!(listed.contains("branch refs/heads/factory/f1/c1"));
+    assert!(listed.contains("locked mstar-factory:f1/c1"));
+    assert!(listed.contains(&anchor.canonicalize().unwrap().display().to_string()));
+    let branches = git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo);
+    assert_eq!(
+        branches
+            .lines()
+            .filter(|line| line.contains("factory/f1/c1"))
+            .count(),
+        1
+    );
+    let open_request =
+        json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
+    let opened = value_of(worktree::open(&open_request));
+    assert_eq!(opened["identity"], recreated["identity"]);
+    assert_eq!(opened["baseHead"], branch_head);
+}
+
+#[test]
+fn charter_write_refuses_symlink_components() {
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let outside = TempDir::new("outside");
+    let target = outside.path.join("charter.md");
+    std::fs::write(&target, "original\n").unwrap();
+    let make_anchor = |cell: &str| -> PathBuf {
+        value_of(worktree::create(
+            &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": cell}).to_string(),
+        ));
+        repo.anchor("f1", cell)
+    };
+
+    let anchor = make_anchor("c1");
+    let runtime = anchor.join(".mstar/runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::os::unix::fs::symlink(&target, runtime.join("charter.md")).unwrap();
+    assert_eq!(
+        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
+        Code::PathOutsideAnchor
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+    let anchor = make_anchor("c2");
+    std::os::unix::fs::symlink(&outside.path, anchor.join(".mstar")).unwrap();
+    assert_eq!(
+        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
+        Code::PathOutsideAnchor
+    );
+    assert!(!outside.path.join("runtime").exists());
+
+    let anchor = make_anchor("c3");
+    std::fs::create_dir(anchor.join(".mstar")).unwrap();
+    std::os::unix::fs::symlink(&outside.path, anchor.join(".mstar/runtime")).unwrap();
+    assert_eq!(
+        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
+        Code::PathOutsideAnchor
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+    let anchor = make_anchor("c4");
+    std::fs::create_dir_all(anchor.join(".mstar/runtime/charter.md")).unwrap();
+    assert_eq!(
+        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
+        Code::PathOutsideAnchor
+    );
+    assert!(!outside.path.join("runtime").exists());
+    assert!(!outside.path.join(".mstar").exists());
+}
+
+#[test]
+fn run_worker_rejects_mismatched_labels_and_identity() {
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = value_of(worktree::create(
+        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
+    ));
+    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
+    let request = |labels: Value| {
+        json!({
+            "worktreeHandle": worktree_handle,
+            "workerProfile": "omp",
+            "task": "do it",
+            "labels": labels,
+        })
+        .to_string()
+    };
+    let mut wrong_factory = valid_labels();
+    wrong_factory["factory_id"] = json!("f2");
+    assert_eq!(code_of(hc::run_worker(&request(wrong_factory))), "LABEL_INVALID");
+    let mut wrong_cell = valid_labels();
+    wrong_cell["cell_id"] = json!("c2");
+    assert_eq!(code_of(hc::run_worker(&request(wrong_cell))), "LABEL_INVALID");
+
+    let mount = worktree::lookup(&worktree_handle).unwrap();
+    let anchor = repo.anchor("f1", "c1");
+    std::fs::remove_dir_all(&anchor).unwrap();
+    loop {
+        std::fs::create_dir_all(&anchor).unwrap();
+        if stat_identity(&anchor) != Some(mount.identity) {
+            break;
+        }
+        std::fs::remove_dir(&anchor).unwrap();
+    }
+    assert_eq!(
+        code_of(hc::run_worker(&request(valid_labels()))),
+        "WORKTREE_NOT_OWNED"
+    );
 }
 
 #[test]

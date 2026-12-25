@@ -12,7 +12,10 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 use nsh_core::prelude::*;
 use serde_json::{Map, Value, json};
@@ -172,6 +175,113 @@ pub(crate) enum RunFailure {
     Failed,
 }
 
+/// Shared overflow state of the concurrent pipe readers.
+struct StreamState {
+    truncated: AtomicBool,
+    failed: AtomicBool,
+}
+
+fn spawn_child(cmd: &mut Command) -> Result<Child, RunFailure> {
+    cmd.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            RunFailure::NotFound
+        } else {
+            RunFailure::Failed
+        }
+    })
+}
+
+/// Drains one pipe on a reader thread, keeping at most `limit` bytes and discarding the rest so
+/// the child never blocks on a full pipe; sets the shared overflow flags as soon as the bound is
+/// crossed.
+fn spawn_drain<R: Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+    state: Arc<StreamState>,
+    name: &str,
+) -> std::io::Result<JoinHandle<Vec<u8>>> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut total: usize = 0;
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        total = total.saturating_add(read);
+                        if kept.len() < limit {
+                            let take = (limit - kept.len()).min(read);
+                            kept.extend_from_slice(&buf[..take]);
+                        }
+                        if total > limit {
+                            state.truncated.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        state.failed.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+            kept
+        })
+}
+
+/// Waits for the child while watching the readers; an overflow kills and reaps the child before
+/// joining the readers, so a child blocked on a full pipe can never hang the call.
+fn wait_bounded(
+    mut child: Child,
+    state: &StreamState,
+    readers: Vec<JoinHandle<Vec<u8>>>,
+) -> Result<(bool, Vec<Vec<u8>>), RunFailure> {
+    let overflow = || {
+        state.truncated.load(Ordering::Acquire) || state.failed.load(Ordering::Acquire)
+    };
+    let status = loop {
+        if overflow() {
+            let _ = child.kill();
+            let _ = child.wait();
+            for reader in readers {
+                let _ = reader.join();
+            }
+            return Err(if state.truncated.load(Ordering::Acquire) {
+                RunFailure::Truncated
+            } else {
+                RunFailure::Failed
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                for reader in readers {
+                    let _ = reader.join();
+                }
+                return Err(RunFailure::Failed);
+            }
+        }
+    };
+    let mut outputs = Vec::with_capacity(readers.len());
+    for reader in readers {
+        match reader.join() {
+            Ok(bytes) => outputs.push(bytes),
+            Err(_) => return Err(RunFailure::Failed),
+        }
+    }
+    if state.truncated.load(Ordering::Acquire) {
+        return Err(RunFailure::Truncated);
+    }
+    if state.failed.load(Ordering::Acquire) {
+        return Err(RunFailure::Failed);
+    }
+    Ok((status.success(), outputs))
+}
+
 /// Runs `cmd` with no stdin or stderr, capturing at most `limit` bytes of stdout. Answers the
 /// exit success flag beside the captured bytes, so a JSON error printed on a non-zero exit stays
 /// readable; over the bound the child is killed and the call is `Truncated`.
@@ -179,36 +289,31 @@ pub(crate) fn run_capture(mut cmd: Command, limit: usize) -> Result<(bool, Vec<u
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            RunFailure::NotFound
-        } else {
-            RunFailure::Failed
-        }
-    })?;
-    let Some(mut stdout) = child.stdout.take() else {
+    let mut child = spawn_child(&mut cmd)?;
+    let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(RunFailure::Failed);
     };
-    let mut bytes = Vec::new();
-    let read = stdout
-        .by_ref()
-        .take(limit.saturating_add(1) as u64)
-        .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() > limit {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(if bytes.len() > limit {
-            RunFailure::Truncated
-        } else {
-            RunFailure::Failed
-        });
-    }
-    match child.wait() {
-        Ok(status) => Ok((status.success(), bytes)),
-        Err(_) => Err(RunFailure::Failed),
-    }
+    let state = Arc::new(StreamState {
+        truncated: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+    });
+    let reader = match spawn_drain(
+        stdout,
+        limit,
+        Arc::clone(&state),
+        "factory-exec-stdout",
+    ) {
+        Ok(reader) => reader,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RunFailure::Failed);
+        }
+    };
+    let (success, mut outputs) = wait_bounded(child, &state, vec![reader])?;
+    Ok((success, outputs.pop().unwrap_or_default()))
 }
 
 /// Like [`run_capture`] but keeps bounded stderr too. `hc` prints its JSON error object on
@@ -220,52 +325,45 @@ pub(crate) fn run_capture_with_err(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            RunFailure::NotFound
-        } else {
-            RunFailure::Failed
-        }
-    })?;
-    let Some(mut stdout) = child.stdout.take() else {
+    let mut child = spawn_child(&mut cmd)?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(RunFailure::Failed);
     };
-    let Some(mut stderr) = child.stderr.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(RunFailure::Failed);
-    };
-    let bound = limit.saturating_add(1) as u64;
-    let reader = std::thread::Builder::new()
-        .name("factory-exec-stderr".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.by_ref().take(bound).read_to_end(&mut bytes);
-            bytes
-        })
-        .map_err(|_| {
+    let state = Arc::new(StreamState {
+        truncated: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+    });
+    let stdout_reader = match spawn_drain(
+        stdout,
+        limit,
+        Arc::clone(&state),
+        "factory-exec-stdout",
+    ) {
+        Ok(reader) => reader,
+        Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            RunFailure::Failed
-        })?;
-    let mut bytes = Vec::new();
-    let read = stdout.by_ref().take(bound).read_to_end(&mut bytes);
-    let errors = reader.join().unwrap_or_default();
-    if read.is_err() || bytes.len() > limit || errors.len() > limit {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(if bytes.len() > limit || errors.len() > limit {
-            RunFailure::Truncated
-        } else {
-            RunFailure::Failed
-        });
-    }
-    match child.wait() {
-        Ok(status) => Ok((status.success(), bytes, errors)),
-        Err(_) => Err(RunFailure::Failed),
-    }
+            return Err(RunFailure::Failed);
+        }
+    };
+    let stderr_reader = match spawn_drain(stderr, limit, Arc::clone(&state), "factory-exec-stderr") {
+        Ok(reader) => reader,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            return Err(RunFailure::Failed);
+        }
+    };
+    let (success, outputs) = wait_bounded(child, &state, vec![stdout_reader, stderr_reader])?;
+    let mut outputs = outputs.into_iter();
+    Ok((
+        success,
+        outputs.next().unwrap_or_default(),
+        outputs.next().unwrap_or_default(),
+    ))
 }
 
 /// [`run_capture`] that treats a non-zero exit as `Failed`.
@@ -395,13 +493,17 @@ pub(crate) fn stat_identity(path: &Path) -> Option<Identity> {
     }
 }
 
-/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`: one path segment, never `..`, `/`, `\` or NUL.
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`: one path segment, never `..`, `/`, `\`, NUL or a
+/// Git-invalid `.lock` component.
 pub(crate) fn is_single_segment(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return false;
     }
     if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if value.contains("..") || value.ends_with(".lock") {
         return false;
     }
     bytes

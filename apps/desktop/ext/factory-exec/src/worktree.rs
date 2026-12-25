@@ -7,6 +7,8 @@
 //! repository-wide `git worktree prune`.
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -225,21 +227,76 @@ fn read_head(anchor: &Path) -> Result<String, Code> {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NOFOLLOW: i32 = 0o400000;
+
 /// Writes the charter only inside the canonical anchor, after re-checking the A-15 ignore rule.
-fn write_charter(anchor: &Path, text: &str) -> Result<(), Code> {
+/// Every `.mstar`/`runtime` component must be a real directory and `charter.md` a regular file
+/// opened without following a final symlink.
+pub(crate) fn write_charter(anchor: &Path, text: &str) -> Result<(), Code> {
+    let anchor_canon = anchor.canonicalize().map_err(|_| Code::PathOutsideAnchor)?;
+    let component_ok = |path: &Path| -> Result<bool, Code> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.is_dir() => Err(Code::PathOutsideAnchor),
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Code::IoFailed),
+        }
+    };
+    // Prove every existing component is a real directory before any write or mkdir.
+    let mut dir = anchor_canon.clone();
+    for component in [".mstar", "runtime"] {
+        dir.push(component);
+        if !component_ok(&dir)? {
+            break;
+        }
+    }
     match crate::git_ok(anchor, &["check-ignore", "-q", ".mstar/runtime/charter.md"]) {
         Ok(true) => {}
         Ok(false) => return Err(Code::GitignoreMissingMstar),
         Err(_) => return Err(Code::IoFailed),
     }
-    let anchor_canon = anchor.canonicalize().map_err(|_| Code::PathOutsideAnchor)?;
-    let dir = anchor.join(".mstar").join("runtime");
-    std::fs::create_dir_all(&dir).map_err(|_| Code::IoFailed)?;
-    let dir_canon = dir.canonicalize().map_err(|_| Code::PathOutsideAnchor)?;
-    if !dir_canon.starts_with(&anchor_canon) {
-        return Err(Code::PathOutsideAnchor);
+    let mut dir = anchor_canon;
+    for component in [".mstar", "runtime"] {
+        dir.push(component);
+        if !component_ok(&dir)? {
+            std::fs::create_dir(&dir).map_err(|_| Code::IoFailed)?;
+        }
+        let canon = dir.canonicalize().map_err(|_| Code::PathOutsideAnchor)?;
+        if canon != dir {
+            return Err(Code::PathOutsideAnchor);
+        }
     }
-    std::fs::write(dir_canon.join("charter.md"), text.as_bytes()).map_err(|_| Code::IoFailed)?;
+    let charter_path = dir.join("charter.md");
+    match std::fs::symlink_metadata(&charter_path) {
+        Ok(metadata) if !metadata.file_type().is_file() => return Err(Code::PathOutsideAnchor),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Code::IoFailed),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(O_NOFOLLOW);
+    let mut file = match options.open(&charter_path) {
+        Ok(file) => file,
+        Err(_) => {
+            return Err(match std::fs::symlink_metadata(&charter_path) {
+                Ok(metadata) if !metadata.file_type().is_file() => Code::PathOutsideAnchor,
+                _ => Code::IoFailed,
+            });
+        }
+    };
+    file.write_all(text.as_bytes()).map_err(|_| Code::IoFailed)?;
     Ok(())
 }
 
@@ -269,20 +326,47 @@ pub(crate) fn create(request_json: &str) -> Outcome {
     let branch = branch_for(factory_id, cell_id);
     let reason = lock_reason(factory_id, cell_id);
     let anchor_str = anchor.to_str().ok_or(Code::IoFailed)?;
-    let added = crate::git_ok(
+    // A reclaimed attempt keeps its branch, so a re-dispatch attaches the existing branch
+    // instead of failing on `-b`.
+    let branch_exists = crate::git_ok(
         &repo_path,
         &[
-            "worktree",
-            "add",
-            "--lock",
-            "--reason",
-            &reason,
-            "-b",
-            &branch,
-            anchor_str,
-            base,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
         ],
     )
+    .map_err(|_| Code::IoFailed)?;
+    let added = if branch_exists {
+        crate::git_ok(
+            &repo_path,
+            &[
+                "worktree",
+                "add",
+                "--lock",
+                "--reason",
+                &reason,
+                anchor_str,
+                &branch,
+            ],
+        )
+    } else {
+        crate::git_ok(
+            &repo_path,
+            &[
+                "worktree",
+                "add",
+                "--lock",
+                "--reason",
+                &reason,
+                "-b",
+                &branch,
+                anchor_str,
+                base,
+            ],
+        )
+    }
     .map_err(|_| Code::IoFailed)?;
     if !added {
         return Err(Code::IoFailed);

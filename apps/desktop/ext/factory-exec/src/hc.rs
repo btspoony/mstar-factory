@@ -47,6 +47,9 @@ const OWNER_APP: &str = "mstar-factory";
 /// Control responses (`get`, `ls`, `run`, `kill`) are small; 1 MiB is plenty.
 const HC_LIMIT: usize = 1024 * 1024;
 
+/// The largest model-authored task accepted for one worker argv element.
+const TASK_LIMIT: usize = 64 * 1024;
+
 /// The schema document is a few hundred KiB; 16 MiB leaves headroom.
 const SCHEMA_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -379,15 +382,32 @@ pub(crate) fn run_worker(request_json: &str) -> Outcome {
     let worktree_handle = crate::field_str(&object, "worktreeHandle")?;
     let profile = crate::field_str(&object, "workerProfile")?;
     let task = crate::field_str(&object, "task")?;
-    if task.is_empty() || task.contains('\0') {
+    if task.is_empty()
+        || task.len() > TASK_LIMIT
+        || task.contains('\0')
+        || task.trim().starts_with('-')
+    {
         return Err(Code::InvalidInput);
     }
     let labels_value = object.get("labels").ok_or(Code::LabelInvalid)?;
     let labels = validated_labels(labels_value)?;
     let argv = profile_argv(profile, task)?;
     let mount = worktree::lookup(worktree_handle).ok_or(Code::WorktreeNotOwned)?;
-    if crate::stat_identity(&mount.anchor).is_none() {
-        return Err(Code::WorktreeNotOwned);
+    let label_value = |key: &str| {
+        labels
+            .iter()
+            .find(|(label_key, _)| label_key == key)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+    };
+    if label_value("factory_id") != mount.factory_id.as_str()
+        || label_value("cell_id") != mount.cell_id.as_str()
+    {
+        return Err(Code::LabelInvalid);
+    }
+    match crate::stat_identity(&mount.anchor) {
+        Some(identity) if identity == mount.identity => {}
+        _ => return Err(Code::WorktreeNotOwned),
     }
     let name = match crate::optional_str(&object, "name")? {
         Some(name) => {
