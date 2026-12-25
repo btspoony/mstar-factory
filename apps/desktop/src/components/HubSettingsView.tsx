@@ -5,7 +5,7 @@ import {
   normalizeAssistantName,
 } from "../console-state-v3";
 
-export interface HubSettingsViewProps {
+interface HubSettingsViewProps {
   readonly assistantName: string;
   readonly engineName: string;
   readonly catalogTier: string;
