@@ -5,7 +5,7 @@ last_updated: 2026-12-25
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
-carrier_status: runtime-probe carrier retired and deleted; native-boundary guidance current
+status: runtime-probe carrier retired and deleted; native-boundary guidance current
 applies_when:
   - A native NSH extension resolves app-owned paths or spawns external processes from worker threads
   - A desktop capability probe must fail closed under a cold LaunchServices environment without widening TypeScript grants
@@ -21,7 +21,7 @@ tags:
   - fail-closed
 related_components:
   - apps/desktop/nsh.json
-  - apps/desktop/package.json
+  - apps/desktop/nsh.lock
   - apps/desktop/ext/mstar-store/src/lib.rs
   - apps/desktop/ext/updater-native/src/lib.rs
   - apps/desktop/src/agents-hub-engine.ts
@@ -56,7 +56,7 @@ This lesson was originally learned in the retired and deleted `apps/desktop/ext/
 
 5. **Rely on built-in pure-Rust `PathEnrichment` for cold-launch discovery; treat login shell as optional.**
    `agents-hub-nshm` `discover()` resolves through `discover_default()` → `Discovery::run()`, which calls pure-Rust `PathEnrichment::detect(&env.home, &env.env)` by default — independent of the LaunchServices `PATH`. It already covers `/opt/homebrew/{bin,sbin}`, `/usr/local/{bin,sbin}`, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.kimi-code/bin`, `~/.asdf/shims`, `~/.local/share/mise/shims`, `VOLTA_HOME/bin`, the fnm default alias, `NVM_DIR` node bin, pnpm, and `~/.yarn/bin`. Therefore `discover({ loginShell: true })` is not a hard prerequisite for Homebrew or nvm discovery. Even when invoked, upstream `Discovery::run_with_login_shell` runs against a temporary `StagingDir` HOME and does not execute the user's `~/.zshrc`.
-   Non-standard install roots (Nix profiles, `/etc/paths.d` entries) and multi-binding Harnesses whose `acp` binding is not auto-probed are extension cases: optional `extraDirs` / `loginShell` and `probeForBinding` / `inspectProfileBinding` can be layered in on the additive NSHM API line (upstream PR #76 states that line's NSHM changes are additive and non-breaking) once adopted and confirmed. Version literals stay in the owning manifests (`apps/desktop/package.json`, `apps/desktop/nsh.json`), never in prose or a hand-maintained Node/dsh release lock.
+   Non-standard install roots (Nix profiles, `/etc/paths.d` entries) and multi-binding Harnesses whose `acp` binding is not auto-probed are extension cases: optional `extraDirs` / `loginShell` and `probeForBinding` / `inspectProfileBinding` can be layered in on the additive NSHM API line (upstream PR #76 states that line's NSHM changes are additive and non-breaking) once adopted and confirmed. Version literals stay in the owning manifests (`apps/desktop/nsh.json`, `apps/desktop/nsh.lock`), never in prose or a hand-maintained Node/dsh release lock.
 
 6. **Report partial observations honestly without synthesizing a verified brain identity.**
    When discovery observes a bare CLI or partial toolchain fact (for example a Node binary on `PATH` without a usable Harness binding), report the observed fact with explicit provenance and a nullable handle — never mint a `runtimeId`-style identity or mark a brain `verified` from a single CLI check. And when a brain check fails, propagate native or driver refusal codes instead of re-deriving composition or directory rules in TypeScript mirror logic.

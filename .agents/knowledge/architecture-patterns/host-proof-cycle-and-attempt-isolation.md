@@ -5,7 +5,7 @@ last_updated: 2026-12-25
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
-carrier_status: pre-cutover HostProof carrier retired and deleted; cycle/attempt isolation lesson current in engine-flow
+status: pre-cutover HostProof carrier retired and deleted; cycle/attempt isolation lesson current in engine-flow
 applies_when:
   - A multi-stage desktop flow orchestrates independent async controllers over a shared verification cycle
   - Cancellation targets attempts by token across controllers sharing a native or adapter session boundary

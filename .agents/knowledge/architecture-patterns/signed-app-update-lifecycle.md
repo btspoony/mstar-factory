@@ -27,7 +27,7 @@ related_components:
   - apps/desktop/src/single-process-hub.ts
   - packages/hub/src/release-lock.json
   - apps/desktop/nsh.json
-  - apps/desktop/package.json
+  - apps/desktop/nsh.lock
   - .github/workflows/release.yml
 ---
 
@@ -51,10 +51,10 @@ publication order are left implicit.
    release tag, `apps/desktop/nsh.json` `version` and `packages/hub/src/release-lock.json`
    `appVersion` to agree, while `updater-native` embeds that same `release-lock.json` (now only
    `{ "appVersion": "0.1.0" }`) and `apps/desktop/src/updater.ts` surfaces it as the build's release
-   lock. The application manifests (`apps/desktop/package.json` and `apps/desktop/nsh.json`) and the
-   single-key app lock are the release version source; the former `node`/`dsh` fields in the lock are
-   retired and deleted with the standalone Node Hub. A package-only check cannot protect a tag
-   workflow that publishes independently.
+   lock. The desktop manifest (`apps/desktop/nsh.json`) and the single-key app lock
+   (`packages/hub/src/release-lock.json`), matched to the release tag, are the release version
+   source; the former `node`/`dsh` fields in the lock are retired and deleted with the standalone
+   Node Hub. A package-only check cannot protect a tag workflow that publishes independently.
 2. **Fail closed on the active state owner.** A missing control directory is not proof that no
    process is writing state. In the current single-process NSH runtime there is no separate Hub
    daemon and no `hub.port`/`hub.pid` control files (that pre-cutover heuristic is retired and

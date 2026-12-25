@@ -5,7 +5,7 @@ last_updated: 2026-12-25
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
-carrier_status: retired and deleted; historical HTTP-shutdown lesson only
+status: retired and deleted; historical HTTP-shutdown lesson only
 applies_when:
   - a local HTTP server owns work that outlives the request
   - shutdown must be both graceful and interruptible

@@ -10,9 +10,10 @@ control, pid or port files, and no loopback probing.
 
 - `src/bus.ts` — the in-process `Bus`: `factory.created`, `cell.created` and `foreman.episode`
   events; a failing subscriber is logged and delivery continues to the rest.
-- `src/store.ts` — the `Store` over the shared store contract: factories and cells are hydrated
-  once from the injected `LeaseDb` at construction, and `putFactory`/`putCell` write the store
-  before the in-memory map. Without a database the store is in-memory.
+- `src/store.ts` — the `Store` over the shared store contract: factories are hydrated once from
+  the injected `LeaseDb` at construction, and `putFactory` writes the database before the
+  in-memory map; cells live in memory only and `putCell` writes only the map. Without a database
+  the store is in-memory.
 - `src/external-brain-port.ts` — the Node-free `ExternalBrainPort` contract between the Foreman
   core and whatever process serves a model's turns.
 - `src/foreman-*.ts` — the Foreman domain: `foreman-episode.ts` (wake claims, bounded one-shot

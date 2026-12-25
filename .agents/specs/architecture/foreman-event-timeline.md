@@ -209,7 +209,7 @@ A record missing a required field, carrying a genuinely extra or unknown field, 
 
 ### Timeline read contract
 
-**Read entry point.** `projectTimeline` is the single read-only projection over Factory's Archive, exposed through the in-process Factory timeline read boundary; the former HTTP route transport is retired with the standalone Node Hub gateway. The read boundary passes the same caller authorization gate as other Factory read interfaces and writes nothing to Archive, Identity or episode state.
+**Read entry point.** `projectTimeline` is the single read-only projection over Factory's Archive. The pure projection function is landed; the production read boundary and its callers are not wired yet, and the former HTTP route transport is retired with the standalone Node Hub gateway. A read boundary over it must pass the same caller authorization gate as other Factory read interfaces and write nothing to Archive, Identity or episode state.
 
 | Condition | Controlled answer |
 |---|---|
@@ -289,7 +289,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | `agents-hub` brain session producer | linked `agents-hub-nshm` module in `apps/desktop` via the thin TypeScript adapter (`openSession`, `turn`, `cancel`, `close` → `ReclaimProof`) |
 | Marker framing and Working Set measurement | pure-domain layout/framing/working-set helpers in `packages/hub/src/foreman-working-set.ts` |
 | Reply redaction | pure-domain `redact` helper in `packages/hub/src/foreman-redact.ts` |
-| Timeline projection and Factory read boundary | `projectTimeline` in `packages/hub/src/foreman-timeline.ts` (re-exported from `packages/hub/src/index.ts`); the in-process Factory read boundary (the HTTP route transport is retired) |
+| Timeline projection | `projectTimeline` in `packages/hub/src/foreman-timeline.ts` (re-exported from `packages/hub/src/index.ts`); the pure projection is landed, while the production read boundary and its callers are not wired yet (the HTTP route transport is retired) |
 | Factory registry hydration | pure-domain store hydration in `packages/hub/src/store.ts` (`createStore`), hydrated from the shared `LeaseDb` |
 | Console hull and future timeline surface | `apps/desktop/App.tsx`, `apps/desktop/src/components/ReadinessHull.tsx` (current readiness hull; no timeline rendering yet) |
 | Related specs | [foreman-dsh-hc-boundary.md](foreman-dsh-hc-boundary.md), [foreman-conversation.md](foreman-conversation.md), [factory-alarm-and-escalation-result.md](factory-alarm-and-escalation-result.md) |
