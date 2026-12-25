@@ -17,12 +17,12 @@ import {
 } from "../console-state-v3";
 import { DynamicSurfaceSlot } from "./DynamicSurfaceSlot";
 
-export interface CanvasStagePetSentinel {
+interface CanvasStagePetSentinel {
   readonly bubble: PetBubbleState;
   readonly onOpen: () => void;
 }
 
-export interface CanvasStageProps {
+interface CanvasStageProps {
   readonly clusters: readonly FactoryClusterItem[];
   readonly selectedNodeId: string | null;
   readonly selectedMindFactoryId?: string | null;
