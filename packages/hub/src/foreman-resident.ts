@@ -48,7 +48,8 @@ import {
 } from "./foreman-episode.ts";
 import {
   INTENT_PROTOCOL_INSTRUCTION,
-  normalizeReclaimTreeExit,
+  isReclaimedProof,
+  reconcileStalePendingIntents,
 } from "./foreman-intent.ts";
 
 /** Seeds, each an inference until the implementing phase's measurement record says otherwise. */
@@ -189,7 +190,7 @@ function safeAlarm(
 
 /** A reclaim proof proves a tree gone only when a close reported `gone`/`zombies_only` or no process started. */
 function provesGone(state: ExternalBrainReclaimProof["treeState"]): boolean {
-  return state === null || normalizeReclaimTreeExit(state) === "gone";
+  return state === null || isReclaimedProof({ class: "Reclaimed", treeExit: state });
 }
 
 /** What a reclaim proves about an orphan's process group; `null` pgid never started a process. */
@@ -319,6 +320,16 @@ export function createRestartRecovery(
         let unproven = false;
         for (const factory of listRecordedFactories(db)) {
           if (await settleOrphanedEpisodes(db, factory, port, now, onAlarm)) unproven = true;
+        }
+        const hasIntentTable =
+          db.connection
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'foreman_intents'")
+            .get() !== undefined;
+        if (hasIntentTable) {
+          reconcileStalePendingIntents(db, {
+            maxAgeMs: EPISODE_BOUNDS.turnDeadlineMs,
+            now: now(),
+          });
         }
         return unproven;
       } catch (cause) {

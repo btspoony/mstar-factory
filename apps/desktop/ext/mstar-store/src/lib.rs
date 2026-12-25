@@ -5,7 +5,7 @@
 //! this crate owns no table, no migration, no transaction API, no statement cache and no
 //! cursor. It exists so the seven store consumers keep their synchronous
 //! `prepare(sql).get(...)` / `.all(...)` / `.run(...)` shape while the engine is the
-//! bundled SQLite that `rusqlite` 0.44.0 ships.
+//! bundled SQLite that `rusqlite` 0.43.0 ships.
 //!
 //! Every function is synchronous: a call holds the engine thread as `DatabaseSync` holds
 //! Node's event loop. A failure is a thrown `Error` carrying `code`, `errcode` and
@@ -398,7 +398,7 @@ fn js_error(error: rusqlite::Error) -> JsError {
 }
 
 fn sqlite_failure(failure: rusqlite::ffi::Error, message: String) -> JsError {
-    let errcode = failure.extended_code.get();
+    let errcode = failure.extended_code;
     let errstr = unsafe {
         CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(errcode))
             .to_string_lossy()

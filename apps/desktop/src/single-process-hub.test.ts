@@ -2016,3 +2016,152 @@ test("dispatch without repoHandle refuses INVALID_INPUT when several repositorie
   expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo", "attachRepo"]);
   await hub.dispose();
 });
+
+test("attachRepo persists to repo_mounts and a restarted hub rehydrates mounted repos on startup", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const firstFake = fakeFactoryExec();
+    const firstHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: firstFake.port,
+      now: () => 1_000,
+    });
+    await firstHub.whenReady();
+    const attached = await firstHub.attachRepo("/fixture/repo");
+    expect(attached.ok).toBe(true);
+    expect(firstHub.listMountedRepos()).toEqual([ATTACHED_REPO]);
+
+    const rows = shared.connection
+      .prepare("SELECT repo_handle, path, updated_at FROM repo_mounts")
+      .all() as unknown as {
+      readonly repo_handle: string;
+      readonly path: string;
+      readonly updated_at: string;
+    }[];
+    expect(rows).toEqual([
+      {
+        repo_handle: REPO_HANDLE,
+        path: "/fixture/repo",
+        updated_at: new Date(1_000).toISOString(),
+      },
+    ]);
+
+    const verified = await firstHub.verifyRepo(REPO_HANDLE);
+    expect(verified.ok).toBe(true);
+    await firstHub.dispose();
+
+    const secondFake = fakeFactoryExec({
+      rehydrateRepos: async () => ({
+        ok: true,
+        value: { results: [{ ...ATTACHED_REPO, status: "active" }] },
+      }),
+    });
+    const secondHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: secondFake.port,
+    });
+    await secondHub.whenReady();
+
+    expect(secondFake.calls).toEqual([
+      {
+        method: "rehydrateRepos",
+        args: [[{ repoHandle: REPO_HANDLE, path: "/fixture/repo" }]],
+      },
+    ]);
+    expect(secondHub.listMountedRepos()).toEqual([{ ...ATTACHED_REPO, status: "active" }]);
+    await secondHub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("detachRepo removes the mount from repo_mounts so restart does not rehydrate it", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const firstFake = fakeFactoryExec();
+    const firstHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: firstFake.port,
+    });
+    await firstHub.whenReady();
+    expect((await firstHub.attachRepo("/fixture/repo")).ok).toBe(true);
+    expect((await firstHub.detachRepo(REPO_HANDLE)).ok).toBe(true);
+    expect(firstHub.listMountedRepos()).toEqual([]);
+
+    const rows = shared.connection
+      .prepare("SELECT repo_handle FROM repo_mounts")
+      .all() as unknown as { readonly repo_handle: string }[];
+    expect(rows).toEqual([]);
+    await firstHub.dispose();
+
+    const secondFake = fakeFactoryExec();
+    const secondHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: secondFake.port,
+    });
+    await secondHub.whenReady();
+
+    expect(secondFake.calls).toEqual([]);
+    expect(secondHub.listMountedRepos()).toEqual([]);
+    await secondHub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("a rehydrateRepos failure on startup is logged redacted without failing whenReady", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  const secret = `sk-${"M".repeat(24)}`;
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const firstFake = fakeFactoryExec();
+    const firstHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: firstFake.port,
+    });
+    await firstHub.whenReady();
+    expect((await firstHub.attachRepo("/fixture/repo")).ok).toBe(true);
+    await firstHub.dispose();
+
+    const failingFake = fakeFactoryExec({
+      rehydrateRepos: async () => {
+        throw new Error(`rehydrate refused ${secret}`);
+      },
+    });
+    const secondHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: failingFake.port,
+    });
+    await secondHub.whenReady();
+
+    expect(secondHub.episodes).not.toBeNull();
+    expect(secondHub.listMountedRepos()).toEqual([]);
+    const output = logged.join("\n");
+    expect(output).toContain("repo mount rehydrate failed");
+    expect(output).toContain("[redacted]");
+    expect(output).not.toContain(secret);
+    await secondHub.dispose();
+  } finally {
+    console.error = original;
+    db.close();
+  }
+});

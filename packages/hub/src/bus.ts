@@ -23,6 +23,27 @@ type BusEvent =
       readonly type: "foreman.turn";
       readonly factoryId: string;
       readonly status: "completed" | "failed" | "cancelled";
+    }
+  | {
+      readonly type: "hub.inbox";
+      readonly eventId: string;
+      readonly sessionKey: string;
+      readonly tier: "L0" | "L1" | "L2";
+      readonly status: string;
+    }
+  | {
+      readonly type: "hub.outbox";
+      readonly seq: number;
+      readonly cardId: string;
+      readonly tier: "L0" | "L1" | "L2";
+      readonly status: string;
+    }
+  | {
+      readonly type: "canvas.state";
+      readonly factoryId: string;
+      readonly nodeKey: string;
+      readonly state: string;
+      readonly summary?: string;
     };
 
 type BusEventType = BusEvent["type"];

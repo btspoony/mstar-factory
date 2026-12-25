@@ -26,6 +26,12 @@ import {
   type ForemanAlarm,
 } from "../../../packages/hub/src/foreman-alarms.ts";
 import {
+  deleteRepoMount,
+  ensureRepoMountSchema,
+  listRepoMounts,
+  upsertRepoMount,
+} from "../../../packages/hub/src/repo-mounts.ts";
+import {
   admitIntent,
   applyIntentReceipt,
   enforceBaseHeadDelta,
@@ -396,6 +402,31 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       store = createStore(opened);
       ensureForemanAlarmSchema(opened);
       ensureIntentTables(opened);
+      ensureRepoMountSchema(opened);
+      const persistedMounts = listRepoMounts(opened);
+      if (persistedMounts.length > 0 && !disposed) {
+        try {
+          const rehydrated = await factoryExec.rehydrateRepos(
+            persistedMounts.map(({ repoHandle, path }) => ({ repoHandle, path })),
+          );
+          if (!disposed) {
+            if (!rehydrated.ok) {
+              report("repo mount rehydrate failed", rehydrated.code);
+            } else {
+              for (const entry of rehydrated.value.results) {
+                if (entry.status === "active") {
+                  mountedRepos.set(entry.repoHandle, entry);
+                } else {
+                  mountedRepos.delete(entry.repoHandle);
+                  report("repo mount stale", entry.repoHandle);
+                }
+              }
+            }
+          }
+        } catch (cause) {
+          report("repo mount rehydrate failed", cause);
+        }
+      }
       closeBrain = closer;
       episodes = episodeService(opened, brainPort);
     } catch (cause) {
@@ -754,27 +785,70 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     attachRepo: async (path) => {
       const result = await factoryExec.attachRepo(path);
-      if (result.ok) mountedRepos.set(result.value.repoHandle, result.value);
+      if (result.ok) {
+        mountedRepos.set(result.value.repoHandle, result.value);
+        const handle = db;
+        if (handle !== null) {
+          upsertRepoMount(handle, { repoHandle: result.value.repoHandle, path, now: now() });
+        }
+      }
       return result;
     },
     rehydrateRepos: async (entries) => {
       const result = await factoryExec.rehydrateRepos(entries);
       if (result.ok) {
+        const handle = db;
+        const pathByHandle = new Map<string, string>();
+        if (handle !== null) {
+          for (const row of listRepoMounts(handle)) {
+            pathByHandle.set(row.repoHandle, row.path);
+          }
+        }
+        for (const entry of entries) {
+          if (entry.path !== undefined) pathByHandle.set(entry.repoHandle, entry.path);
+        }
         for (const entry of result.value.results) {
-          if (entry.status === "active") mountedRepos.set(entry.repoHandle, entry);
-          else mountedRepos.delete(entry.repoHandle);
+          if (entry.status === "active") {
+            mountedRepos.set(entry.repoHandle, entry);
+            const path = pathByHandle.get(entry.repoHandle);
+            if (handle !== null && path !== undefined) {
+              upsertRepoMount(handle, { repoHandle: entry.repoHandle, path, now: now() });
+            }
+          } else {
+            mountedRepos.delete(entry.repoHandle);
+            if (handle !== null) deleteRepoMount(handle, entry.repoHandle);
+          }
         }
       }
       return result;
     },
     verifyRepo: async (handle) => {
       const result = await factoryExec.verifyRepo(handle);
-      if (result.ok) mountedRepos.set(result.value.repoHandle, result.value);
+      if (result.ok) {
+        mountedRepos.set(result.value.repoHandle, result.value);
+        const storeHandle = db;
+        if (storeHandle !== null) {
+          const existing = listRepoMounts(storeHandle).find(
+            (entry) => entry.repoHandle === result.value.repoHandle,
+          );
+          if (existing !== undefined) {
+            upsertRepoMount(storeHandle, {
+              repoHandle: result.value.repoHandle,
+              path: existing.path,
+              now: now(),
+            });
+          }
+        }
+      }
       return result;
     },
     detachRepo: async (handle) => {
       const result = await factoryExec.detachRepo(handle);
-      if (result.ok) mountedRepos.delete(handle);
+      if (result.ok) {
+        mountedRepos.delete(handle);
+        const storeHandle = db;
+        if (storeHandle !== null) deleteRepoMount(storeHandle, handle);
+      }
       return result;
     },
     listMountedRepos: () => [...mountedRepos.values()],

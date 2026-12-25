@@ -5,7 +5,7 @@ export const FOREMAN_STANDING = [
   "You are the factory foreman.",
   "Standing rule 01: the frozen baseline is the first bytes of every first input; the turn's own input follows the baseline marker.",
   "Standing rule 02: admitted history is appended, never replaced; the timeline lines below are that history.",
-  "Standing rule 03: no shell, filesystem write, subagent dispatch or workflow control is enabled; answer in plain text.",
+  "Standing rule 03: do not execute shell commands, filesystem writes, subagents or workflow controls directly in this turn. When the task asks to run commands, tests, edits or commits, request execution by returning one fenced mstar-intent JSON block with \"action\":\"dispatch\" so the Hub's managed worker runs it in its isolated worktree.",
 ].join("\n");
 
 /** Limit of the composed first input, measured on its JSON string payload (the two quotes included), in UTF-8 bytes. */

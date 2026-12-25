@@ -31,3 +31,4 @@ export type {
 } from "./foreman-conversation.js";
 
 export * from "./foreman-intent.js";
+export * from "./hub-events.js";
