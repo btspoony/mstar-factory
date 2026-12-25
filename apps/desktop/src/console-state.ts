@@ -6,6 +6,7 @@ import type { Factory } from "../../../packages/node/src/domain/factory.ts";
 import type { ExternalBrainFrame } from "../../../packages/hub/src/external-brain-port.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
+import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import {
   attentionFactories,
   createForemanState,
@@ -118,16 +119,74 @@ export function buildForemanState(input: {
   return createForemanState(mapped);
 }
 
-export function petAggregate(state: ForemanState, working: boolean): PetAggregate {
-  const count = attentionFactories(state).length;
-  if (count > 0) return { mode: "needs-attention", label: `待我处理 · ${count}`, count };
-  return petActivityFor(0, working);
+export function workerActivityFor(workers: readonly WorkerSnapshot[]): { active: number } {
+  const active = workers.filter(
+    (worker) =>
+      worker.state !== "finished" && worker.state !== "exited" && worker.state !== "closed",
+  ).length;
+  return { active };
 }
 
-export function petActivityFor(openAlarmCount: number, working: boolean): PetAggregate {
+export function petAggregate(
+  state: ForemanState,
+  working: boolean,
+  activeWorkers = 0,
+): PetAggregate {
+  const count = attentionFactories(state).length;
+  if (count > 0) return { mode: "needs-attention", label: `待我处理 · ${count}`, count };
+  return petActivityFor(0, working, activeWorkers);
+}
+
+export function petActivityFor(
+  openAlarmCount: number,
+  working: boolean,
+  activeWorkers = 0,
+): PetAggregate {
   if (openAlarmCount > 0) {
     return { mode: "needs-attention", label: `待我处理 · ${openAlarmCount}`, count: openAlarmCount };
   }
-  if (working) return { mode: "working", label: "运行中", count: 0 };
+  if (working || activeWorkers > 0) return { mode: "working", label: "运行中", count: 0 };
   return { mode: "idle", label: "待命", count: 0 };
+}
+
+/** Calm Chinese copy for a factory-exec refusal code; never echoes paths, stderr or raw codes. */
+export function factoryRefusalText(code: string): string {
+  switch (code) {
+    case "INVALID_INPUT":
+      return "输入内容无效，请检查后重试";
+    case "REPO_NOT_ATTACHED":
+      return "仓库尚未挂载，请先挂载仓库";
+    case "REPO_INVALID":
+      return "无法挂载：不是 Git 仓库根目录";
+    case "GITIGNORE_MISSING_MSTAR":
+      return "无法继续：请先在 .gitignore 中忽略 .mstar/";
+    case "PATH_OUTSIDE_ANCHOR":
+      return "路径不在允许的工作区内";
+    case "WORKTREE_NOT_OWNED":
+      return "该工作树不属于当前工厂，操作已取消";
+    case "WORKTREE_EXISTS":
+      return "该工作树已存在，请直接打开";
+    case "WORKTREE_REMOVE_FAILED":
+      return "暂时无法回收工作树，请稍后重试";
+    case "HC_NOT_INSTALLED":
+      return "未检测到 hc，请先安装后重试";
+    case "HC_VERSION_UNSUPPORTED":
+      return "当前 hc 版本过低，请升级后重试";
+    case "HC_UNAVAILABLE":
+      return "hc 服务暂不可用，请稍后重试";
+    case "LABEL_INVALID":
+      return "Worker 标签不符合规范，操作已取消";
+    case "LABEL_MISMATCH":
+      return "Worker 标签已变化，为保护现场未执行该操作";
+    case "WORKER_PROFILE_UNSUPPORTED":
+      return "不支持该 Worker 驱动配置";
+    case "WORKER_NOT_FOUND":
+      return "该 Worker 已不存在，请刷新列表";
+    case "OUTPUT_TRUNCATED":
+      return "输出超出长度限制，请缩小范围后重试";
+    case "BASE_HEAD_CHANGED":
+      return "分支基点已变化，请先确认差异";
+    default:
+      return "操作未完成，请稍后重试";
+  }
 }

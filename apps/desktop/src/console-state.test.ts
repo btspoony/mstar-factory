@@ -5,10 +5,12 @@ import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import {
   alarmDecision,
   buildForemanState,
+  factoryRefusalText,
   formatClockTime,
   frameActivity,
   petActivityFor,
   petAggregate,
+  workerActivityFor,
 } from "./console-state";
 
 const factory = (id: string, name: string, runState: Factory["runState"] = "running"): Factory => ({
@@ -174,4 +176,30 @@ test("petAggregate and petActivityFor cover needs-attention, working and idle", 
   expect(petActivityFor(3, true)).toEqual({ mode: "needs-attention", label: "待我处理 · 3", count: 3 });
   expect(petActivityFor(0, true)).toEqual({ mode: "working", label: "运行中", count: 0 });
   expect(petActivityFor(0, false)).toEqual({ mode: "idle", label: "待命", count: 0 });
+});
+
+test("workerActivityFor counts active workers and petActivityFor prefers attention then workers", () => {
+  const workers = [
+    { address: "w1", state: "working", labels: {} },
+    { address: "w2", state: "idle", labels: {} },
+    { address: "w3", state: "finished", labels: {} },
+  ];
+  expect(workerActivityFor(workers)).toEqual({ active: 2 });
+  expect(workerActivityFor(workers.slice(2))).toEqual({ active: 0 });
+  expect(petActivityFor(0, false, 2)).toEqual({ mode: "working", label: "运行中", count: 0 });
+  expect(petActivityFor(0, false, 0)).toEqual({ mode: "idle", label: "待命", count: 0 });
+  expect(petActivityFor(2, false, 5)).toEqual({
+    mode: "needs-attention",
+    label: "待我处理 · 2",
+    count: 2,
+  });
+});
+
+test("factoryRefusalText maps codes to calm Chinese messages without raw code or path leakage", () => {
+  expect(factoryRefusalText("REPO_INVALID")).toBe("无法挂载：不是 Git 仓库根目录");
+  expect(factoryRefusalText("LABEL_MISMATCH")).toContain("标签");
+  expect(factoryRefusalText("GITIGNORE_MISSING_MSTAR")).toContain(".mstar/");
+  const unknown = factoryRefusalText("/tmp/secret-path FAILED");
+  expect(unknown).toBe("操作未完成，请稍后重试");
+  expect(unknown).not.toContain("secret");
 });

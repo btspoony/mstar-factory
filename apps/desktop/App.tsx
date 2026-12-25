@@ -9,7 +9,8 @@ import { ForemanConsole } from "./src/components/ForemanConsole";
 import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
-import { petActivityFor } from "./src/console-state";
+import { petActivityFor, workerActivityFor } from "./src/console-state";
+import { createFactoryExec } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
@@ -211,6 +212,7 @@ function Shell() {
           ...(model ? { model } : {}),
         };
       },
+      factoryExec: createFactoryExec(),
     });
     let cancelled = false;
     let attempts = 0;
@@ -231,35 +233,63 @@ function Shell() {
       releaseHub();
     };
   });
-  // The Pet aggregate follows persisted open alarms and active Hub work.
+  // The Pet aggregate follows persisted open alarms, Hub turns and active workers.
   effect(() => {
     const hub = liveHub();
     if (hub === null) {
       petActivity.set({ mode: "idle", label: "待命", count: 0 });
       return;
     }
-    const refresh = () => {
+    let activeWorkers = 0;
+    let seq = 0;
+    const publish = () => {
       const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
-      const next = petActivityFor(openAlarms, hub.turnActive());
+      const next: PetActivity = {
+        ...petActivityFor(openAlarms, hub.turnActive(), activeWorkers),
+        activeWorkers,
+      };
       const prev = petActivity();
-      if (prev.mode !== next.mode || prev.count !== next.count || prev.label !== next.label) {
+      if (
+        prev.mode !== next.mode ||
+        prev.count !== next.count ||
+        prev.label !== next.label ||
+        prev.activeWorkers !== next.activeWorkers
+      ) {
         petActivity.set(next);
       }
     };
-    refresh();
+    const refresh = async () => {
+      const request = ++seq;
+      const listWorkers = hub.listWorkers;
+      if (listWorkers !== undefined) {
+        const results = await Promise.all(
+          hub.listFactories().map((factory) => listWorkers({ factoryId: factory.id })),
+        );
+        if (request !== seq) return;
+        activeWorkers = results.reduce(
+          (sum, result) => (result.ok ? sum + workerActivityFor(result.value.workers).active : sum),
+          0,
+        );
+      }
+      publish();
+    };
+    publish();
+    void refresh();
     const off = hub.bus.onAny((event) => {
       if (
+        event.type === "foreman.worker" ||
         event.type === "foreman.frame" ||
         event.type === "foreman.alarm" ||
         event.type === "foreman.episode" ||
         event.type === "foreman.turn"
       ) {
-        refresh();
-        queueMicrotask(refresh);
+        publish();
+        void refresh();
       }
     });
-    const timer = setInterval(refresh, 1500);
+    const timer = setInterval(() => void refresh(), 1500);
     return () => {
+      seq += 1;
       off();
       clearInterval(timer);
     };

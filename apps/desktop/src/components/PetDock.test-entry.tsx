@@ -6,6 +6,7 @@ import { PetDock, type PetActivity } from "./PetDock";
 const ACTIVITIES: Record<string, PetActivity> = {
   idle: { mode: "idle", label: "待命", count: 0 },
   working: { mode: "working", label: "运行中", count: 0 },
+  workers: { mode: "working", label: "运行中", count: 0, activeWorkers: 2 },
   "needs-attention": { mode: "needs-attention", label: "待我处理", count: 3 },
 };
 
@@ -48,6 +49,14 @@ mount(() => (
           class="h-4 w-5 items-center justify-center bg-bubble"
         >
           <Text class="text-(length:--text-label) text-ink">n</Text>
+        </Button>
+        <Button
+          testID="pet-activity-workers"
+          accessibilityLabel="切换 workers"
+          onPress={() => activity.set(ACTIVITIES.workers)}
+          class="h-4 w-5 items-center justify-center bg-bubble"
+        >
+          <Text class="text-(length:--text-label) text-ink">2</Text>
         </Button>
       </View>
     </View>

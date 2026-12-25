@@ -5,6 +5,7 @@ export interface PetActivity {
   readonly mode: "idle" | "working" | "needs-attention";
   readonly label: string;
   readonly count: number;
+  readonly activeWorkers?: number;
 }
 
 interface PetDockProps {
@@ -29,6 +30,11 @@ export function PetDock(props: PetDockProps) {
         desktop={{ windowDrag: true }}
         onPress={props.onOpenConsole}
         class="h-16 w-16"
+        accessibilityValue={
+          (props.activity?.activeWorkers ?? 0) > 0
+            ? { text: `${props.activity?.activeWorkers} 个 Worker 运行中` }
+            : undefined
+        }
         draw={(cx, size) => {
           const scale = Math.min(size.width, size.height) / 64;
           cx.save();
@@ -39,7 +45,7 @@ export function PetDock(props: PetDockProps) {
             cx,
             Math.round((64 - width) / 2) - WORKER_ART.left,
             Math.round((64 - height) / 2) - WORKER_ART.top,
-            props.activity?.mode === "working",
+            props.activity?.mode === "working" || (props.activity?.activeWorkers ?? 0) > 0,
           );
           cx.restore();
         }}

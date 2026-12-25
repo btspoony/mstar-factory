@@ -10,6 +10,7 @@ import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/
 import type { ForemanConsoleProps } from "./ForemanConsole";
 import { ForemanConsole } from "./ForemanConsole";
 import type { SingleProcessHub } from "../single-process-hub";
+import type { AttachedRepo } from "../factory-exec";
 import type { LoginState } from "../login";
 import type { UpdaterState } from "../updater";
 import { describeModelPreference } from "../model-catalog";
@@ -27,6 +28,7 @@ function createFakeHub(): SingleProcessHub {
   let alarmCounter = 0;
   let turnCounter = 0;
   let entrySeq = 0;
+  const mountedRepos: AttachedRepo[] = [];
 
   const emitFrame = (
     factoryId: string,
@@ -212,6 +214,51 @@ function createFakeHub(): SingleProcessHub {
         isDefault: true,
         capabilities: ["文本"],
         reasoningEfforts: [],
+      },
+    }),
+    attachRepo: async (path) => {
+      const repo: AttachedRepo = {
+        repoHandle: "repo_console",
+        displayName: path.split("/").pop() || "repo",
+        defaultBranch: "main",
+        headCommit: "cafebabe1234",
+        ignoresMstar: true,
+      };
+      if (!mountedRepos.some((item) => item.repoHandle === repo.repoHandle)) mountedRepos.push(repo);
+      return { ok: true, value: repo };
+    },
+    verifyRepo: async (handle) => {
+      const repo = mountedRepos.find((item) => item.repoHandle === handle);
+      return repo ? { ok: true, value: repo } : { ok: false, code: "REPO_NOT_ATTACHED" };
+    },
+    detachRepo: async (handle) => {
+      const index = mountedRepos.findIndex((item) => item.repoHandle === handle);
+      if (index >= 0) mountedRepos.splice(index, 1);
+      return { ok: true, value: { detached: true } };
+    },
+    listMountedRepos: () => [...mountedRepos],
+    listWorkers: async (request) => ({
+      ok: true,
+      value: {
+        workers:
+          request.factoryId === factories[0]?.id
+            ? [
+                {
+                  address: "wk-1",
+                  name: "console-worker",
+                  state: "working",
+                  labels: {
+                    factory_id: request.factoryId,
+                    order_id: "order-w",
+                    cell_id: "cell-w",
+                    dispatch_id: "order-w/cell-w/1",
+                    session_role: "worker",
+                    attempt_no: "1",
+                    owner_app: "mstar-factory",
+                  },
+                },
+              ]
+            : [],
       },
     }),
   };

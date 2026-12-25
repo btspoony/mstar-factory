@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { engineAlertFor, startupView } from "./src/app-startup";
+import { petActivityFor, workerActivityFor } from "./src/console-state";
 import {
   readPreferences,
   writePreferences,
@@ -66,6 +67,20 @@ test("changing the driving engine clears the stored model preference", async () 
 
   expect(await writePreferences(root, { selectedEngineId: "codex" }, io)).toBe(true);
   expect(await readPreferences(root, io)).toEqual({ selectedEngineId: "codex" });
+});
+
+test("pet worker aggregate drives working state and keeps open-alarm precedence", () => {
+  const active = workerActivityFor([
+    { address: "t1", state: "working", labels: { factory_id: "f1" } },
+    { address: "t2", state: "finished", labels: { factory_id: "f1" } },
+  ]);
+  expect(active).toEqual({ active: 1 });
+  const working = petActivityFor(0, false, active.active);
+  expect(working).toEqual({ mode: "working", label: "运行中", count: 0 });
+  const nextPet = { ...working, activeWorkers: active.active };
+  expect(nextPet.activeWorkers).toBe(1);
+  expect(petActivityFor(1, false, active.active).mode).toBe("needs-attention");
+  expect(petActivityFor(0, false, workerActivityFor([]).active).mode).toBe("idle");
 });
 
 test("r3 startup state machine only routes null preferences to onboarding and names unavailable engines", () => {

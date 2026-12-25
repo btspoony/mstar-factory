@@ -45,6 +45,8 @@ import { EngineSwitcher } from "./EngineSwitcher";
 import { FactoryScene } from "./FactoryScene";
 import { ModelDrawer } from "./ModelDrawer";
 import { ReadinessHull } from "./ReadinessHull";
+import { RepoMountPanel } from "./RepoMountPanel";
+import { WorkerPanel } from "./WorkerPanel";
 import { SoftActivity } from "./SoftActivity";
 import { SoftAttentionQueue } from "./SoftAttentionQueue";
 import { SoftComposer } from "./SoftComposer";
@@ -118,6 +120,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const hubReady = signal(false);
   const hubFailed = signal(false);
   const modelOpen = signal(false);
+  const repoOpen = signal(false);
+  const workerOpen = signal(false);
   const drawerView = signal<ModelDrawerViewState>(
     modelDrawerState({
       tier: props.catalogTier,
@@ -306,6 +310,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const openModelDrawer = (): void => {
     const request = ++modelLoadSeq;
+    repoOpen.set(false);
+    workerOpen.set(false);
     modelOpen.set(true);
     const hub = props.hub;
     const tier = props.catalogTier;
@@ -658,6 +664,30 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 />
               )}
               <Button
+                testID="repo-mount-open"
+                accessibilityLabel="打开仓库挂载面板"
+                onPress={() => {
+                  modelOpen.set(false);
+                  workerOpen.set(false);
+                  repoOpen.set(true);
+                }}
+                class="min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2 py-1 focus-visible:ring-2 focus-visible:ring-focus"
+              >
+                <Text class="text-(length:--text-label) text-ink">仓库</Text>
+              </Button>
+              <Button
+                testID="worker-panel-open"
+                accessibilityLabel="打开 Worker 面板"
+                onPress={() => {
+                  modelOpen.set(false);
+                  repoOpen.set(false);
+                  workerOpen.set(true);
+                }}
+                class="min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2 py-1 focus-visible:ring-2 focus-visible:ring-focus"
+              >
+                <Text class="text-(length:--text-label) text-ink">Worker</Text>
+              </Button>
+              <Button
                 testID="model-capsule"
                 onPress={openModelDrawer}
                 class="min-h-9 items-center justify-center rounded-(--radius-full) border border-edge bg-surface-raised px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
@@ -794,6 +824,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           </View>
         </View>
       )}
+      <RepoMountPanel
+        hub={props.hub}
+        open={repoOpen()}
+        onClose={() => repoOpen.set(false)}
+      />
+      <WorkerPanel
+        hub={props.hub}
+        factoryId={(selected()?.factoryId ?? null) as FactoryId | null}
+        open={workerOpen()}
+        onClose={() => workerOpen.set(false)}
+      />
       <ModelDrawer
         open={modelOpen()}
         engineName={props.engineName}
