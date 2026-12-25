@@ -142,6 +142,15 @@ export interface ForemanEpisodeDeps {
   readonly contextFor?: (factoryId: FactoryId) => Result<FactoryRuntimeContext>;
   /** How long a wake defers behind an open resident episode; defaults to the measured seed. */
   readonly deferralBoundMs?: number;
+  /** Optional compacted handoff header injected into fresh resident episode baselines. */
+  readonly handoffHeader?: (factoryId: FactoryId) => string | null;
+  /** Optional observer invoked asynchronously when a turn's projected working set reaches `0.6E`. */
+  readonly onSoftWatermark?: (info: {
+    readonly factoryId: FactoryId;
+    readonly projectedBytes: number;
+    readonly transcript: string;
+    readonly sourceSequence: number;
+  }) => void;
   /** Timer seams; production leaves both unset and uses `setTimeout`/`clearTimeout`. */
   readonly setTimer?: (callback: () => void, delayMs: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -215,8 +224,20 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, port, target, now = Date.now, emit, onAlarm, onFrame, onTurnSettled, sessionRequest, contextFor } =
-    deps;
+  const {
+    db,
+    port,
+    target,
+    now = Date.now,
+    emit,
+    onAlarm,
+    onFrame,
+    onTurnSettled,
+    sessionRequest,
+    contextFor,
+    handoffHeader,
+    onSoftWatermark,
+  } = deps;
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
   const setTimer =
     deps.setTimer ??
@@ -284,6 +305,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           ...(reply === undefined ? {} : { reply }),
         }),
       ...(sessionRequest === undefined ? {} : { sessionRequest: () => sessionRequest(factoryId) }),
+      ...(handoffHeader === undefined ? {} : { handoffHeader: () => handoffHeader(factoryId) }),
+      ...(onSoftWatermark === undefined ? {} : { onSoftWatermark }),
       assert: () => !latched,
     });
     // The resident's other seals are the safe boundary a deferred wake waits for; an unproven

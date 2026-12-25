@@ -588,6 +588,98 @@ describe("zero-LLM attention gate", () => {
       modelCalls: 0,
     });
   });
+
+  it("durably persists L1/L2 events to hub_inbox and L2 cards to hub_outbox when getDb resolves a store", () => {
+    const bus = createBus();
+    const outboxEvents: { seq: number; cardId: string; tier: string }[] = [];
+    bus.on("hub.outbox", (event) =>
+      outboxEvents.push({ seq: event.seq, cardId: event.cardId, tier: event.tier }),
+    );
+    let currentDb: LeaseDb | null = null;
+    let nowMs = 1_000;
+    const gate = createAttentionGate({
+      bus,
+      getDb: () => currentDb,
+      cooldownMs: 5_000,
+      batchWindowMs: 1_000,
+      now: () => nowMs,
+    });
+
+    // Before db is mounted, flush remains pure in-memory without throwing.
+    gate.ingest({
+      sessionKey: "s-pre",
+      factoryId: "f-pre",
+      source: "worker",
+      eventType: "task.completed",
+      summary: "Pre-mount event",
+    });
+    gate.flush(nowMs + 1_000);
+
+    const db = memoryDb();
+    try {
+      currentDb = db;
+      nowMs = 10_000;
+      const longSummary = "⚠️".repeat(L2_MAX_CHARS + 20);
+      gate.ingest({
+        sessionKey: "s-1",
+        factoryId: "f-1",
+        source: "worker",
+        eventType: "task.completed",
+        summary: "Tests green",
+        payload: { passed: 12 },
+      });
+      gate.ingest({
+        sessionKey: "s-1",
+        factoryId: "f-1",
+        cardId: "card-persist-1",
+        source: "worker",
+        eventType: "approval.required",
+        summary: longSummary,
+        deliverableRef: "pr-99",
+      });
+      gate.ingest({
+        sessionKey: "s-1",
+        factoryId: "f-1",
+        cardId: "card-rejected",
+        source: "worker",
+        eventType: "decision.required",
+        summary: "Should be rejected for preselection",
+        options: [{ id: "a", label: "A", preselected: true } as unknown as OutboxOption],
+      });
+
+      const flushed = gate.flush(nowMs + 1_000);
+      expect(flushed.l1Feed).toHaveLength(1);
+      expect(flushed.l2Interrupts).toHaveLength(2);
+
+      const inboxRows = listInboxEvents(db);
+      expect(inboxRows).toHaveLength(3);
+      expect(inboxRows.find((r) => r.eventType === "task.completed")).toMatchObject({
+        tier: "L1",
+        factoryId: "f-1",
+        sessionKey: "s-1",
+        status: "pending",
+      });
+      expect(JSON.parse(inboxRows.find((r) => r.eventType === "task.completed")!.payloadJson)).toEqual({
+        passed: 12,
+      });
+
+      const outboxRows = readOutboxFromCursor(db, 0);
+      expect(outboxRows).toHaveLength(1);
+      expect(outboxRows[0]).toMatchObject({
+        cardId: "card-persist-1",
+        factoryId: "f-1",
+        tier: "L2",
+        deliverableRef: "pr-99",
+        status: "pending",
+      });
+      expect(Array.from(outboxRows[0]!.body)).toHaveLength(L2_MAX_CHARS);
+      expect(outboxEvents).toEqual([
+        { seq: outboxRows[0]!.seq, cardId: "card-persist-1", tier: "L2" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("single per-session scheduler", () => {

@@ -639,6 +639,8 @@ export function acknowledgeOutboxCard(db: LeaseDb, cardId: string, now?: number)
 
 export interface AttentionGateOptions {
   readonly bus?: Bus;
+  readonly db?: LeaseDb;
+  readonly getDb?: () => LeaseDb | null;
   readonly cooldownMs?: number;
   readonly batchWindowMs?: number;
   readonly now?: () => number;
@@ -788,13 +790,20 @@ function classifyTier(input: AttentionEventInput): { readonly tier: EventTier; r
   return { tier: "L1", reason: "l1-default-feed" };
 }
 
+function truncateCodePoints(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  return chars.length <= maxChars ? text : chars.slice(0, maxChars).join("");
+}
+
 /**
  * Pure deterministic zero-LLM attention gate. Never invokes any model dependency;
  * classifies churn as L0 Canvas projections, coalesces duplicates inside cooldownMs,
- * and batches L1/L2 outputs for flush().
+ * and batches L1/L2 outputs for flush(). When `db`/`getDb` is provided, flush() also
+ * persists L1/L2 items to `hub_inbox` and L2 interrupt cards to `hub_outbox`.
  */
 export function createAttentionGate(options: AttentionGateOptions = {}): AttentionGate {
   const bus = options.bus;
+  const resolveDb = (): LeaseDb | null => options.getDb?.() ?? options.db ?? null;
   const cooldownMs = options.cooldownMs ?? 5_000;
   const batchWindowMs = options.batchWindowMs ?? 1_000;
   const clock = options.now ?? Date.now;
@@ -962,19 +971,65 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
       windowStartedAt = null;
       suppressedSinceFlush = 0;
 
+      const activeDb = resolveDb();
+      const persistInbox = (item: AttentionBatchItem): void => {
+        if (activeDb === null) return;
+        enqueueInboxEvent(activeDb, {
+          eventId: item.eventId,
+          dedupeKey: item.dedupeKey,
+          sessionKey: item.sessionKey,
+          factoryId: item.factoryId,
+          source: item.source,
+          eventType: item.eventType,
+          tier: item.tier,
+          payload: item.payload ?? {
+            summary: item.summary,
+            count: item.count,
+            firstAt: item.firstAt,
+            lastAt: item.lastAt,
+          },
+          now: flushedAt,
+        });
+      };
+
       for (const item of l1Feed) {
         lastEmittedAt.set(item.dedupeKey, flushedAt);
+        persistInbox(item);
       }
       for (const item of l2Interrupts) {
         lastEmittedAt.set(item.dedupeKey, flushedAt);
-        outboxSeq += 1;
-        bus?.emit({
-          type: "hub.outbox",
-          seq: outboxSeq,
-          cardId: item.cardId,
-          tier: "L2",
-          status: "pending",
-        });
+        persistInbox(item);
+        if (activeDb !== null) {
+          const conclusion = item.summary.trim().length > 0 ? item.summary : item.eventType;
+          const body = truncateCodePoints(conclusion, L2_MAX_CHARS);
+          const appended = appendOutboxCard(activeDb, {
+            cardId: item.cardId,
+            factoryId: item.factoryId,
+            tier: "L2",
+            conclusion,
+            deliverableRef: item.deliverableRef ?? null,
+            body,
+            ...(item.options !== undefined ? { options: item.options } : {}),
+            now: flushedAt,
+          });
+          if (!appended.ok) continue;
+          bus?.emit({
+            type: "hub.outbox",
+            seq: appended.card.seq,
+            cardId: appended.card.cardId,
+            tier: "L2",
+            status: "pending",
+          });
+        } else {
+          outboxSeq += 1;
+          bus?.emit({
+            type: "hub.outbox",
+            seq: outboxSeq,
+            cardId: item.cardId,
+            tier: "L2",
+            status: "pending",
+          });
+        }
       }
 
       return {

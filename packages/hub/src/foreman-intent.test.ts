@@ -26,6 +26,7 @@ import {
   pendingIntents,
   planIntentRepair,
   readBaseHead,
+  reconcileIntentViews,
   reconcileStalePendingIntents,
   recordBaseHead,
   recordIntent,
@@ -749,11 +750,24 @@ describe("INTENT_PROTOCOL_INSTRUCTION", () => {
 });
 
 describe("dispatch_id and legacy intent reconciliation", () => {
-  it("formats and parses canonical dispatch ids and accepts legacy keys safely", () => {
-    const id = formatDispatchId("f1", "o1", "c1", 2);
-    expect(id).toBe("o1/c1/2");
-    expect(parseDispatchId(id)).toEqual({
+  it("formats and parses 4-part canonical dispatch ids, legacy 3-part ids, and opaque keys safely", () => {
+    const id1 = formatDispatchId("f1", "o1", "c1", 2);
+    const id2 = formatDispatchId("f2", "o1", "c1", 2);
+    expect(id1).toBe("f1/o1/c1/2");
+    expect(id2).toBe("f2/o1/c1/2");
+    expect(id1).not.toBe(id2);
+
+    expect(parseDispatchId(id1)).toEqual({
       kind: "canonical",
+      factoryId: "f1",
+      orderId: "o1",
+      cellId: "c1",
+      attemptNo: "2",
+      dispatchId: "f1/o1/c1/2",
+    });
+
+    expect(parseDispatchId("o1/c1/2")).toEqual({
+      kind: "legacy-3part",
       orderId: "o1",
       cellId: "c1",
       attemptNo: "2",
@@ -761,9 +775,11 @@ describe("dispatch_id and legacy intent reconciliation", () => {
     });
 
     for (const [factoryId, orderId, cellId, attemptNo] of [
+      ["", "o1", "c1", 1],
       ["f1", "", "c1", 1],
       ["f1", "o1", "", 1],
       ["f1", "o1", "c1", ""],
+      ["f/1", "o1", "c1", 1],
       ["f1", "o/1", "c1", 1],
       ["f1", "o1", "c/1", 1],
       ["f1", "o1", "c1", "1/2"],
@@ -771,12 +787,24 @@ describe("dispatch_id and legacy intent reconciliation", () => {
       expect(() => formatDispatchId(factoryId, orderId, cellId, attemptNo)).toThrow();
     }
 
-    for (const legacy of ["key-1", "uuid-1234", "a/b", "a/b/c/d", "/c1/1", "o1//1", ""]) {
+    for (const legacy of [
+      "key-1",
+      "uuid-1234",
+      "a/b",
+      "a/b/c/d/e",
+      "/o1/c1/1",
+      "f1//c1/1",
+      "f1/o1//1",
+      "f1/o1/c1/",
+      "/c1/1",
+      "o1//1",
+      "",
+    ]) {
       expect(parseDispatchId(legacy)).toEqual({ kind: "legacy", raw: legacy });
     }
   });
 
-  it("normalizes legacy factory_intent_log rows without altering semantics", () => {
+  it("normalizes legacy factory_intent_log rows and preserves optional factoryId", () => {
     const pending = normalizeLegacyIntentRow({
       intent_id: "leg-1",
       cell_id: "cell-1",
@@ -802,22 +830,45 @@ describe("dispatch_id and legacy intent reconciliation", () => {
       updatedAt: "2026-12-25T10:00:00.000Z",
     });
 
-    const committed = normalizeLegacyIntentRow({
-      intent_id: "leg-2",
-      cell_id: null,
-      intent_type: "tool_call",
-      resource_ref: "tool:status",
-      idempotency_key: "o2/c2/3",
-      state: "committed",
-      created_at: "2026-12-25T10:01:00.000Z",
-    });
-    expect(committed).toMatchObject({
+    const committed3Part = normalizeLegacyIntentRow(
+      {
+        intent_id: "leg-2",
+        cell_id: null,
+        intent_type: "tool_call",
+        resource_ref: "tool:status",
+        idempotency_key: "o2/c2/3",
+        state: "committed",
+        created_at: "2026-12-25T10:01:00.000Z",
+      },
+      "f2",
+    );
+    expect(committed3Part).toMatchObject({
       source: "factory_intent_log",
+      factoryId: "f2",
       orderId: "o2",
       cellId: "c2",
       dispatchId: "o2/c2/3",
       status: "applied",
       receipt: { ok: true },
+    });
+
+    const committed4Part = normalizeLegacyIntentRow(
+      {
+        intent_id: "leg-2b",
+        cell_id: null,
+        intent_type: "tool_call",
+        resource_ref: "tool:diff",
+        idempotency_key: "f2/o2/c9/4",
+        state: "committed",
+        created_at: "2026-12-25T10:01:30.000Z",
+      },
+      "f2",
+    );
+    expect(committed4Part).toMatchObject({
+      factoryId: "f2",
+      orderId: "o2",
+      cellId: "c9",
+      dispatchId: "f2/o2/c9/4",
     });
 
     const rolledBack = normalizeLegacyIntentRow({
@@ -830,9 +881,58 @@ describe("dispatch_id and legacy intent reconciliation", () => {
       created_at: "2026-12-25T10:02:00.000Z",
     });
     expect(rolledBack).toMatchObject({
+      factoryId: null,
       status: "failed",
       receipt: { ok: false, code: "LEGACY_ROLLED_BACK" },
     });
+  });
+
+  it("reconciles foreman_intents and legacy factory_intent_log rows newest-first", () => {
+    const db = memoryDb();
+    try {
+      const recorded = recordIntent(db, {
+        context: {
+          factoryId: "f1",
+          orderId: "o1",
+          cellId: "c1",
+          attemptNo: 1,
+          dispatchId: formatDispatchId("f1", "o1", "c1", 1),
+        },
+        intent: DISPATCH_INTENT,
+        now: Date.parse("2026-12-25T10:05:00.000Z"),
+      });
+      const views = reconcileIntentViews(
+        [recorded],
+        [
+          {
+            intent_id: "leg-old",
+            cell_id: "c1",
+            intent_type: "create_worktree",
+            resource_ref: "worktree:/repos/one/c1",
+            idempotency_key: "o1/c1/0",
+            state: "committed",
+            created_at: "2026-12-25T10:00:00.000Z",
+          },
+          {
+            intent_id: "leg-new",
+            cell_id: null,
+            intent_type: "tool_call",
+            resource_ref: "tool:check",
+            idempotency_key: "f1/o1/c1/2",
+            state: "pending",
+            created_at: "2026-12-25T10:10:00.000Z",
+          },
+        ],
+        "f1",
+      );
+      expect(views.map((view) => [view.source, view.intentId, view.factoryId, view.cellId])).toEqual([
+        ["factory_intent_log", "leg-new", "f1", "c1"],
+        ["foreman_intents", recorded.intentId, "f1", "c1"],
+        ["factory_intent_log", "leg-old", "f1", "c1"],
+      ]);
+    } finally {
+      db.close();
+    }
   });
 });
 

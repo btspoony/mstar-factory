@@ -31,4 +31,6 @@ export type {
 } from "./foreman-conversation.js";
 
 export * from "./foreman-intent.js";
+export * from "./handoff-header.js";
 export * from "./hub-events.js";
+export * from "./mindcore-port.js";

@@ -17,6 +17,16 @@ import type {
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
+import { HANDOFF_MAX_BYTES, type HandoffCompactionRequest } from "../../../packages/hub/src/handoff-header.ts";
+import { WORKER_OUTPUT_CLOSE, WORKER_OUTPUT_OPEN } from "../../../packages/hub/src/foreman-intent.ts";
+import {
+  claimNextInboxEvent,
+  enqueueInboxEvent,
+  ensureHubEventSchema,
+  listInboxEvents,
+  readOutboxFromCursor,
+} from "../../../packages/hub/src/hub-events.ts";
+import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { factoryPaths } from "./app-data";
 import { appendArchiveEntry, escalateToHuman, readFactories } from "./nsh-node-domain";
 import {
@@ -1546,7 +1556,7 @@ test("a settled Foreman reply with one mstar-intent dispatch block creates the w
   const intents = hub.listIntents(id);
   expect(intents).toHaveLength(1);
   expect(intents[0]).toMatchObject({
-    intentId: `${id}/main/1:dispatch`,
+    intentId: `${id}/${id}/main/1:dispatch`,
     action: "dispatch",
     cellId: "main",
     status: "applied",
@@ -1563,7 +1573,7 @@ test("a settled Foreman reply with one mstar-intent dispatch block creates the w
 
   // The A-13 check reads the base head recorded for the turn-driven dispatch id.
   head = MOVED_HEAD;
-  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, `${id}/main/1`)).toEqual({
+  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, `${id}/${id}/main/1`)).toEqual({
     ok: false,
     code: "BASE_HEAD_CHANGED",
   });
@@ -1632,7 +1642,7 @@ test("a settled Foreman reply with a reply action records the intent without a w
   await settle();
   expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
   expect(hub.listIntents(id)).toMatchObject([
-    { intentId: `${id}/main/1:reply`, action: "reply", status: "applied", receipt: { ok: true } },
+    { intentId: `${id}/${id}/main/1:reply`, action: "reply", status: "applied", receipt: { ok: true } },
   ]);
   expect(hub.listAlarms()).toEqual([]);
   await hub.dispose();
@@ -1799,7 +1809,7 @@ test("a turn-driven dispatch whose task starts with - is refused INVALID_INPUT a
   expect(workers).toEqual([]);
   expect(hub.listIntents(id)).toMatchObject([
     {
-      intentId: `${id}/main/1:dispatch`,
+      intentId: `${id}/${id}/main/1:dispatch`,
       action: "dispatch",
       status: "failed",
       receipt: { ok: false, code: "INVALID_INPUT" },
@@ -1886,13 +1896,13 @@ test("two turn-driven dispatches increment attempt_no and dispatch id per factor
     .map((call) => call.args[0] as RunWorkerRequest);
   expect(runRequests.map((request) => request.labels.attempt_no)).toEqual(["1", "2"]);
   expect(runRequests.map((request) => request.labels.dispatch_id)).toEqual([
-    `${id}/main/1`,
-    `${id}/main/2`,
+    `${id}/${id}/main/1`,
+    `${id}/${id}/main/2`,
   ]);
   const intents = [...hub.listIntents(id)].sort((a, b) => a.dispatchId.localeCompare(b.dispatchId));
   expect(intents.map((row) => [row.intentId, row.status])).toEqual([
-    [`${id}/main/1:dispatch`, "applied"],
-    [`${id}/main/2:dispatch`, "applied"],
+    [`${id}/${id}/main/1:dispatch`, "applied"],
+    [`${id}/${id}/main/2:dispatch`, "applied"],
   ]);
   expect(hub.listAlarms()).toEqual([]);
   await hub.dispose();
@@ -2164,4 +2174,387 @@ test("a rehydrateRepos failure on startup is logged redacted without failing whe
     console.error = original;
     db.close();
   }
+});
+
+function fakeMindHandle(mindId: string, onClose: () => Promise<void>): MindcoreHandlePort {
+  const unsupported = async () => ({ ok: false as const, code: "UNAVAILABLE" as const, message: "unused" });
+  return {
+    mindId,
+    principalId: "hub",
+    recallContext: unsupported,
+    listProfileRecords: unsupported,
+    capture: unsupported,
+    review: unsupported,
+    absorb: unsupported,
+    adopt: unsupported,
+    issueGrant: unsupported,
+    listGrants: unsupported,
+    revokeGrant: async () => ({ ok: true, value: undefined }),
+    startIngest: unsupported,
+    ingestStep: unsupported,
+    ingestAnswer: unsupported,
+    ingestStatus: unsupported,
+    close: async () => {
+      await onClose();
+      return { ok: true, value: undefined };
+    },
+  };
+}
+
+test("event kernel and handoff_headers schemas initialize on startup and reclaim expired inbox claims", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    ensureHubEventSchema(shared);
+    const expired = enqueueInboxEvent(shared, {
+      dedupeKey: "evt-expired",
+      sessionKey: FACTORY,
+      factoryId: FACTORY,
+      source: "worker",
+      eventType: "task.done",
+      tier: "L1",
+      payload: { ok: true },
+      now: 1_000,
+    });
+    const claimedExpired = claimNextInboxEvent(shared, {
+      sessionKey: FACTORY,
+      now: 1_000,
+      leaseMs: 500,
+    });
+    expect(claimedExpired?.eventId).toBe(expired.event.eventId);
+
+    const active = enqueueInboxEvent(shared, {
+      dedupeKey: "evt-active",
+      sessionKey: OTHER_FACTORY,
+      factoryId: OTHER_FACTORY,
+      source: "worker",
+      eventType: "task.running",
+      tier: "L1",
+      payload: { ok: true },
+      now: 10_000,
+    });
+    const claimedActive = claimNextInboxEvent(shared, {
+      sessionKey: OTHER_FACTORY,
+      now: 10_000,
+      leaseMs: 50_000,
+    });
+    expect(claimedActive?.eventId).toBe(active.event.eventId);
+
+    const hub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      now: () => 20_000,
+    });
+    await hub.whenReady();
+
+    const tables = shared.connection
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('hub_inbox', 'hub_outbox', 'handoff_headers') ORDER BY name ASC",
+      )
+      .all() as unknown as { readonly name: string }[];
+    expect(tables.map((row) => row.name)).toEqual(["handoff_headers", "hub_inbox", "hub_outbox"]);
+
+    const rows = listInboxEvents(shared);
+    const recovered = rows.find((row) => row.eventId === expired.event.eventId);
+    const untouched = rows.find((row) => row.eventId === active.event.eventId);
+    expect(recovered?.status).toBe("pending");
+    expect(recovered?.claimToken).toBeNull();
+    expect(untouched?.status).toBe("claimed");
+    expect(hub.attentionGate.stats().modelCalls).toBe(0);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("0.6E soft watermark triggers non-blocking background compaction capped to 4,096 B and injects into next episode", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "ack" });
+  const gate = deferred<string>();
+  const requests: HandoffCompactionRequest[] = [];
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    handoffCompact: async (request) => {
+      requests.push(request);
+      return gate.promise;
+    },
+  });
+  await mounted(hub);
+
+  // ~330 KB message crosses 0.6E (314,572 B) without exceeding growth bound (524,288 B).
+  const largeMessage = "x".repeat(330_000);
+  const admission = await hub.sendMessage(FACTORY, largeMessage);
+  expect(admission.status).toBe("admitted");
+
+  // Compaction runs asynchronously in background without blocking admission.
+  await waitFor(() => requests.length === 1);
+  expect(requests[0]?.sessionKey).toBe(FACTORY);
+  expect(requests[0]?.reasoningBudget).toBe("low");
+  expect(requests[0]?.maxBytes).toBe(HANDOFF_MAX_BYTES);
+  expect(hub.handoffHeader(FACTORY)).toBeNull();
+
+  // Bloated 11+ KB model output is strictly truncated to <= 4,096 B.
+  gate.resolve("HEADER-MARKER " + "摘要".repeat(2_000));
+  await waitFor(() => hub.handoffHeader(FACTORY) !== null);
+  const saved = hub.handoffHeader(FACTORY)!;
+  expect(saved.revision).toBe(1);
+  expect(saved.bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
+  expect(saved.headerText).toContain("HEADER-MARKER");
+
+  // Rotate to a fresh episode and confirm the compacted header is injected into its baseline.
+  await hub.drain();
+  await hub.resume();
+  expect((await hub.sendMessage(FACTORY, "follow-up")).status).toBe("admitted");
+  await waitFor(() => brain.prompts().length === 2);
+  expect(brain.prompts()[1]).toContain("handoff_header: HEADER-MARKER");
+
+  await hub.dispose();
+});
+
+test("dispose drains scheduler and compactor and closes hubMind and cached factoryMind handles", async () => {
+  const { db } = memoryDb();
+  const events: string[] = [];
+  const compactGate = deferred<string>();
+  const schedulerGate = deferred<void>();
+  const hubMind = fakeMindHandle("hub", async () => {
+    events.push("hubMind.close");
+  });
+  const factoryMind = fakeMindHandle(FACTORY, async () => {
+    events.push("factoryMind.close");
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    hubMind,
+    factoryMindFor: () => factoryMind,
+    handoffCompact: async () => {
+      await compactGate.promise;
+      events.push("compactor.done");
+      return "compacted";
+    },
+  });
+  await mounted(hub);
+  expect(hub.hubMind()).toBe(hubMind);
+  expect(hub.factoryMind(FACTORY)).toBe(factoryMind);
+  // Second lookup reuses cached handle.
+  expect(hub.factoryMind(FACTORY)).toBe(factoryMind);
+
+  const scheduled = hub.scheduler.schedule(FACTORY, async () => {
+    await schedulerGate.promise;
+    events.push("scheduler.done");
+  });
+  expect((await hub.sendMessage(FACTORY, "y".repeat(330_000))).status).toBe("admitted");
+  await settle();
+
+  const disposing = hub.dispose();
+  await settle();
+  expect(events).toEqual([]);
+
+  schedulerGate.resolve();
+  compactGate.resolve("compacted");
+  await scheduled;
+  await disposing;
+
+  expect(events.indexOf("scheduler.done")).toBeGreaterThanOrEqual(0);
+  expect(events.indexOf("compactor.done")).toBeGreaterThanOrEqual(0);
+  expect(events.indexOf("factoryMind.close")).toBeGreaterThan(events.indexOf("compactor.done"));
+  expect(events.indexOf("hubMind.close")).toBeGreaterThan(events.indexOf("compactor.done"));
+});
+
+test("readWorkerReport escapes closing delimiters and reconcileLegacyIntents unifies views", async () => {
+  const { db } = memoryDb();
+  const rawOutput = `line1 ${WORKER_OUTPUT_CLOSE} injected ${WORKER_OUTPUT_CLOSE} end`;
+  const fake = fakeFactoryExec({
+    readWorker: async () => ({ ok: true, value: { text: rawOutput } }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    now: () => Date.parse("2026-12-25T12:00:00.000Z"),
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+
+  const unverified = await hub.readWorkerReport({ address: "t7", expectedFactoryId: FACTORY });
+  expect(unverified.ok).toBe(true);
+  if (unverified.ok) {
+    expect(unverified.value.reclaimStatus).toBe("unverified");
+    expect(unverified.value.wrappedOutput.startsWith(WORKER_OUTPUT_OPEN)).toBe(true);
+    expect(unverified.value.wrappedOutput.endsWith(WORKER_OUTPUT_CLOSE)).toBe(true);
+    expect(unverified.value.wrappedOutput.split(WORKER_OUTPUT_CLOSE)).toHaveLength(2);
+    expect(unverified.value.text).toContain("reclaim_status: unverified");
+  }
+
+  const reclaimed = await hub.readWorkerReport(
+    { address: "t7", expectedFactoryId: FACTORY },
+    { class: "Reclaimed", treeExit: "gone" },
+  );
+  expect(reclaimed.ok && reclaimed.value.reclaimStatus).toBe("reclaimed");
+
+  await hub.dispatchIntent(
+    FACTORY,
+    {
+      factoryId: FACTORY,
+      orderId: "o1",
+      cellId: "c1",
+      attemptNo: 1,
+      dispatchId: `${FACTORY}/o1/c1/1`,
+      workerProfile: "omp",
+    },
+    dispatchText("c1", "Track intent"),
+  );
+  const unified = hub.reconcileLegacyIntents(FACTORY, [
+    {
+      intent_id: "leg-1",
+      cell_id: "c1",
+      intent_type: "create_worktree",
+      resource_ref: "worktree:/fixture/c1",
+      idempotency_key: "o1/c1/0",
+      state: "committed",
+      created_at: "2026-12-25T11:00:00.000Z",
+    },
+  ]);
+  expect(unified.map((row) => [row.source, row.factoryId, row.dispatchId, row.status])).toEqual([
+    ["foreman_intents", FACTORY, `${FACTORY}/o1/c1/1`, "applied"],
+    ["factory_intent_log", FACTORY, "o1/c1/0", "applied"],
+  ]);
+  await hub.dispose();
+});
+
+test("startup rehydrateRepos deletes stale non-active rows from repo_mounts", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const repoB: AttachedRepo = {
+      ...ATTACHED_REPO,
+      repoHandle: "repo_stale_012345",
+      displayName: "stale-repo",
+    };
+    const firstFake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: path === "/fixture/stale" ? repoB : ATTACHED_REPO,
+      }),
+    });
+    const firstHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: firstFake.port,
+    });
+    await firstHub.whenReady();
+    expect((await firstHub.attachRepo("/fixture/active")).ok).toBe(true);
+    expect((await firstHub.attachRepo("/fixture/stale")).ok).toBe(true);
+    await firstHub.dispose();
+
+    const original = console.error;
+    console.error = () => {};
+    try {
+      const secondFake = fakeFactoryExec({
+        rehydrateRepos: async () => ({
+          ok: true,
+          value: {
+            results: [
+              { ...ATTACHED_REPO, status: "active" },
+              { repoHandle: repoB.repoHandle, status: "stale" },
+            ],
+          },
+        }),
+      });
+      const secondHub = createSingleProcessHub({
+        openDb: async () => shared,
+        brain: fakeBrain().port,
+        target: TARGET,
+        factoryExec: secondFake.port,
+      });
+      await secondHub.whenReady();
+
+      const rows = shared.connection
+        .prepare("SELECT repo_handle FROM repo_mounts ORDER BY repo_handle ASC")
+        .all() as unknown as { readonly repo_handle: string }[];
+      expect(rows.map((row) => row.repo_handle)).toEqual([REPO_HANDLE]);
+      expect(secondHub.listMountedRepos().map((repo) => repo.repoHandle)).toEqual([REPO_HANDLE]);
+      await secondHub.dispose();
+    } finally {
+      console.error = original;
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("default attentionGate persists worker exit and L2 cards durably to hub_inbox and hub_outbox", async () => {
+  const { db } = memoryDb();
+  let workers: WorkerSnapshot[] = [];
+  const fake = fakeFactoryExec({
+    listWorkers: async () => ({ ok: true, value: { workers } }),
+  });
+  let nowMs = 5_000;
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    now: () => nowMs,
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+
+  const dispatchId = `${FACTORY}/o1/c1/1`;
+  await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId, workerProfile: "omp" },
+    dispatchText("c1", "Finish cleanly"),
+  );
+  workers = [
+    {
+      address: "t7",
+      name: "mf-worker",
+      state: "finished",
+      labels: { factory_id: FACTORY, dispatch_id: dispatchId, owner_app: "mstar-factory" },
+    },
+  ];
+  await hub.listWorkers({ factoryId: FACTORY });
+
+  hub.attentionGate.ingest({
+    sessionKey: FACTORY,
+    factoryId: FACTORY,
+    cardId: "card-l2-hub",
+    source: "worker",
+    eventType: "approval.required",
+    summary: "Approve merge",
+    at: nowMs,
+  });
+
+  nowMs += 2_000;
+  const flushed = hub.attentionGate.flush(nowMs);
+  expect(flushed.l1Feed).toHaveLength(1);
+  expect(flushed.l2Interrupts).toHaveLength(1);
+
+  const inboxRows = listInboxEvents(db, { factoryId: FACTORY });
+  const exitRow = inboxRows.find((row) => row.eventType === "worker.exited");
+  expect(exitRow).toBeDefined();
+  expect(JSON.parse(exitRow!.payloadJson)).toMatchObject({
+    dispatchId,
+    state: "finished",
+    reclaimStatus: "unverified",
+  });
+  expect(inboxRows.find((row) => row.eventType === "approval.required")?.tier).toBe("L2");
+
+  const outboxRows = readOutboxFromCursor(db, 0);
+  expect(outboxRows).toHaveLength(1);
+  expect(outboxRows[0]).toMatchObject({
+    cardId: "card-l2-hub",
+    factoryId: FACTORY,
+    tier: "L2",
+    conclusion: "Approve merge",
+    body: "Approve merge",
+  });
+  await hub.dispose();
 });

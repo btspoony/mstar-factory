@@ -47,6 +47,11 @@ import {
   type SealReason,
 } from "./foreman-episode.ts";
 import {
+  HANDOFF_MAX_BYTES,
+  shouldTriggerHandoffCompaction,
+  truncateUtf8Bytes,
+} from "./handoff-header.ts";
+import {
   INTENT_PROTOCOL_INSTRUCTION,
   isReclaimedProof,
   reconcileStalePendingIntents,
@@ -113,6 +118,15 @@ interface ResidentDeps {
   readonly onTurnSettled?: (status: "completed" | "failed" | "cancelled", reply?: string) => void;
   /** The cwd and model each new session opens with; nothing is fabricated when absent. */
   readonly sessionRequest?: () => { readonly cwd?: string; readonly model?: ExternalBrainModelPreference };
+  /** Optional compacted handoff header injected into fresh episode baselines (neutralized, capped to `HANDOFF_MAX_BYTES`). */
+  readonly handoffHeader?: () => string | null;
+  /** Optional observer invoked asynchronously when a turn's projected working set reaches `0.6E`. */
+  readonly onSoftWatermark?: (info: {
+    readonly factoryId: FactoryId;
+    readonly projectedBytes: number;
+    readonly transcript: string;
+    readonly sourceSequence: number;
+  }) => void;
 }
 
 export interface ResidentEpisode {
@@ -356,6 +370,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     onFrame,
     onTurnSettled,
     sessionRequest,
+    handoffHeader,
+    onSoftWatermark,
   } = deps;
 
   let episode: ResidentState | null = null;
@@ -713,9 +729,27 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (episode === null) {
       const episodeId = `resident:${now()}:${++openCount}`;
       openEpisode(db, { factoryId, episodeId, snapshot: JSON.stringify({ standing: FOREMAN_STANDING }) });
+      let handoffBlock = "";
+      if (handoffHeader !== undefined) {
+        try {
+          const rawHeader = handoffHeader();
+          if (typeof rawHeader === "string" && rawHeader.trim().length > 0) {
+            const safeHeader = truncateUtf8Bytes(neutralizeMarkers(rawHeader.trim()), HANDOFF_MAX_BYTES);
+            if (safeHeader.length > 0) {
+              handoffBlock = `handoff_header: ${safeHeader}`;
+            }
+          }
+        } catch {
+          // A handoff header lookup failure never prevents opening an episode.
+        }
+      }
+      const baseline =
+        handoffBlock.length === 0
+          ? measurement.baseline
+          : `${measurement.baseline}${measurement.baseline.endsWith("\n") ? "" : "\n"}${handoffBlock}`;
       episode = {
         episodeId,
-        baseline: measurement.baseline,
+        baseline,
         tail,
         admitted: [],
         session: null,
@@ -740,6 +774,23 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     });
     if (claimed.outcome === "duplicate") {
       return { status: "duplicate", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
+    }
+
+    if (onSoftWatermark !== undefined && shouldTriggerHandoffCompaction(measurement.bytes)) {
+      const tailTranscript = current.tail.map((row) => `timeline ${row.sequence} ${row.kind}: ${row.text}`);
+      const info = {
+        factoryId,
+        projectedBytes: measurement.bytes,
+        transcript: [...tailTranscript, ...current.admitted, text].join("\n"),
+        sourceSequence: claimed.claim.humanSequence,
+      };
+      Promise.resolve().then(() => {
+        try {
+          onSoftWatermark(info);
+        } catch {
+          // A watermark observer never affects turn admission or outcomes.
+        }
+      });
     }
 
     const handle = deferred();

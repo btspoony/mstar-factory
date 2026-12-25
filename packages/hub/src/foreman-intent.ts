@@ -6,8 +6,9 @@
  * Intent log contract: `foreman_intents` is the authoritative single-writer Hub turn-intent log.
  * The per-factory `factory_intent_log` table in `@mstar-factory/node` (`notepad.sqlite`) is the
  * legacy notepad log preserved for backwards compatibility until callers migrate. Canonical
- * `dispatch_id` values use `${orderId}/${cellId}/${attemptNo}`; `factory_id` is stored in its
- * own column and legacy keys are accepted read-only via `parseDispatchId`/`normalizeLegacyIntentRow`.
+ * `dispatch_id` values use `${factoryId}/${orderId}/${cellId}/${attemptNo}` (4 canonical
+ * segments); legacy 3-part `${orderId}/${cellId}/${attemptNo}` and opaque keys are accepted
+ * read-only via `parseDispatchId`/`normalizeLegacyIntentRow`.
  */
 import type { LeaseDb } from "@mstar-factory/node";
 
@@ -476,6 +477,14 @@ export function intentIdFor(context: IntentContext, action: IntentAction): strin
 export type ParsedDispatchId =
   | {
       readonly kind: "canonical";
+      readonly factoryId: string;
+      readonly orderId: string;
+      readonly cellId: string;
+      readonly attemptNo: string;
+      readonly dispatchId: string;
+    }
+  | {
+      readonly kind: "legacy-3part";
       readonly orderId: string;
       readonly cellId: string;
       readonly attemptNo: string;
@@ -487,8 +496,8 @@ export type ParsedDispatchId =
     };
 
 /**
- * Formats the canonical `dispatch_id` as `${orderId}/${cellId}/${attemptNo}`.
- * `factoryId` is accepted for caller symmetry and stored separately in `foreman_intents.factory_id`.
+ * Formats the canonical 4-segment `dispatch_id` as `${factoryId}/${orderId}/${cellId}/${attemptNo}`
+ * so dispatch ids never collide across factories.
  */
 export function formatDispatchId(
   factoryId: string,
@@ -496,38 +505,65 @@ export function formatDispatchId(
   cellId: string,
   attemptNo: number | string,
 ): string {
-  void factoryId;
   const attempt = String(attemptNo);
   if (
+    factoryId.length === 0 ||
     orderId.length === 0 ||
     cellId.length === 0 ||
     attempt.length === 0 ||
+    factoryId.includes("/") ||
     orderId.includes("/") ||
     cellId.includes("/") ||
     attempt.includes("/")
   ) {
     throw new Error("dispatch_id segments must be non-empty and contain no '/'");
   }
-  return `${orderId}/${cellId}/${attempt}`;
+  return `${factoryId}/${orderId}/${cellId}/${attempt}`;
 }
 
 /**
- * Parses a canonical `${orderId}/${cellId}/${attemptNo}` dispatch id, or returns
- * `{ kind: "legacy", raw }` for legacy `factory_intent_log` keys without throwing.
+ * Parses a canonical 4-segment `${factoryId}/${orderId}/${cellId}/${attemptNo}` dispatch id,
+ * a legacy 3-segment `${orderId}/${cellId}/${attemptNo}` id, or returns `{ kind: "legacy", raw }`
+ * for opaque legacy `factory_intent_log` keys without throwing.
  */
 export function parseDispatchId(dispatchId: string): ParsedDispatchId {
   const parts = dispatchId.split("/");
-  const [orderId, cellId, attemptNo] = parts;
+  if (
+    parts.length === 4 &&
+    parts[0] !== undefined &&
+    parts[1] !== undefined &&
+    parts[2] !== undefined &&
+    parts[3] !== undefined &&
+    parts[0].length > 0 &&
+    parts[1].length > 0 &&
+    parts[2].length > 0 &&
+    parts[3].length > 0
+  ) {
+    return {
+      kind: "canonical",
+      factoryId: parts[0],
+      orderId: parts[1],
+      cellId: parts[2],
+      attemptNo: parts[3],
+      dispatchId,
+    };
+  }
   if (
     parts.length === 3 &&
-    orderId !== undefined &&
-    cellId !== undefined &&
-    attemptNo !== undefined &&
-    orderId.length > 0 &&
-    cellId.length > 0 &&
-    attemptNo.length > 0
+    parts[0] !== undefined &&
+    parts[1] !== undefined &&
+    parts[2] !== undefined &&
+    parts[0].length > 0 &&
+    parts[1].length > 0 &&
+    parts[2].length > 0
   ) {
-    return { kind: "canonical", orderId, cellId, attemptNo, dispatchId };
+    return {
+      kind: "legacy-3part",
+      orderId: parts[0],
+      cellId: parts[1],
+      attemptNo: parts[2],
+      dispatchId,
+    };
   }
   return { kind: "legacy", raw: dispatchId };
 }
@@ -561,7 +597,10 @@ export interface UnifiedIntentView {
 }
 
 /** Maps a legacy `factory_intent_log` row into the read-only unified intent view. */
-export function normalizeLegacyIntentRow(row: LegacyIntentLogRow): UnifiedIntentView {
+export function normalizeLegacyIntentRow(
+  row: LegacyIntentLogRow,
+  factoryId?: string,
+): UnifiedIntentView {
   const parsed = parseDispatchId(row.idempotency_key);
   let status: IntentStatus;
   let receipt: IntentReceipt | null;
@@ -578,12 +617,13 @@ export function normalizeLegacyIntentRow(row: LegacyIntentLogRow): UnifiedIntent
     status = "failed";
     receipt = { ok: false, code: "LEGACY_STATE_UNKNOWN" };
   }
+  const hasSegments = parsed.kind === "canonical" || parsed.kind === "legacy-3part";
   return {
     source: "factory_intent_log",
     intentId: row.intent_id,
-    factoryId: null,
-    orderId: parsed.kind === "canonical" ? parsed.orderId : null,
-    cellId: row.cell_id ?? (parsed.kind === "canonical" ? parsed.cellId : null),
+    factoryId: factoryId ?? null,
+    orderId: hasSegments ? parsed.orderId : null,
+    cellId: row.cell_id ?? (hasSegments ? parsed.cellId : null),
     dispatchId: row.idempotency_key,
     action: null,
     legacyIntentType: row.intent_type,
@@ -593,6 +633,44 @@ export function normalizeLegacyIntentRow(row: LegacyIntentLogRow): UnifiedIntent
     createdAt: row.created_at,
     updatedAt: row.created_at,
   };
+}
+
+function foremanRowToUnifiedView(row: RecordedIntent): UnifiedIntentView {
+  return {
+    source: "foreman_intents",
+    intentId: row.intentId,
+    factoryId: row.factoryId,
+    orderId: row.orderId,
+    cellId: row.cellId,
+    dispatchId: row.dispatchId,
+    action: row.action,
+    legacyIntentType: null,
+    task: row.task,
+    status: row.status,
+    receipt: row.receipt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/**
+ * Unifies authoritative `foreman_intents` rows and legacy `factory_intent_log` rows into a
+ * single read-only projection ordered newest-first (`createdAt` desc, then `intentId` desc).
+ */
+export function reconcileIntentViews(
+  foremanRows: readonly RecordedIntent[],
+  legacyRows: readonly LegacyIntentLogRow[],
+  factoryId?: string,
+): readonly UnifiedIntentView[] {
+  const unified: UnifiedIntentView[] = [
+    ...foremanRows.map(foremanRowToUnifiedView),
+    ...legacyRows.map((row) => normalizeLegacyIntentRow(row, factoryId)),
+  ];
+  return unified.sort((a, b) => {
+    const byTime = b.createdAt.localeCompare(a.createdAt);
+    if (byTime !== 0) return byTime;
+    return b.intentId.localeCompare(a.intentId);
+  });
 }
 
 export const CRASH_RECOVERY_STALE_PENDING = "CRASH_RECOVERY_STALE_PENDING" as const;
