@@ -1,25 +1,33 @@
 # @mstar-factory/hub
 
-The local Hub process: the HTTP and WebSocket server over one lease database, the Foreman
-episode service over an injected external brain port, and the app release-lock shim.
+The Node-free, in-process Hub domain core: the in-process event bus, the factory/cell store, the
+Foreman episode service over an injected external brain port, the conversation and timeline
+projections with their redaction helpers, plus the app release-lock shim. It runs inside the
+desktop shell's single process; there is no standalone process, no HTTP or WebSocket server, no
+control, pid or port files, and no loopback probing.
 
-## Commands
+## Modules
 
-```
-usage: hub factory create <name> [--charter <file>] [--state-dir <dir>] [--port <n>]
-       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--state-dir <dir>] [--port <n>]
-       hub status [--port <n>]
-       hub serve
-       hub --help
-```
+- `src/bus.ts` — the in-process `Bus`: `factory.created`, `cell.created` and `foreman.episode`
+  events; a failing subscriber is logged and delivery continues to the rest.
+- `src/store.ts` — the `Store` over the shared store contract: factories are hydrated once from
+  the injected `LeaseDb` at construction, and `putFactory` writes the database before the
+  in-memory map; cells live in memory only and `putCell` writes only the map. Without a database
+  the store is in-memory.
+- `src/external-brain-port.ts` — the Node-free `ExternalBrainPort` contract between the Foreman
+  core and whatever process serves a model's turns.
+- `src/foreman-*.ts` — the Foreman domain: `foreman-episode.ts` (wake claims, bounded one-shot
+  episodes, per-factory resident episodes, C1 deferral and restart recovery),
+  `foreman-resident.ts` (resident episode lifecycle and restart accounting),
+  `foreman-conversation.ts` and `foreman-timeline.ts` (pure Archive projections),
+  `foreman-projection.ts` (shared timestamp and outcome guards), `foreman-working-set.ts`
+  (baseline composition, marker neutralization and Working Set measurement) and
+  `foreman-redact.ts` (shape-based secret redaction).
+- `src/index.ts` — the package entry: re-exports `redact`, the `ExternalBrainPort` types and
+  `EXTERNAL_BRAIN_REFUSAL_CODES`, `projectTimeline` with its record and snapshot types, and the
+  conversation entry and snapshot types.
 
-- `hub serve` starts the listener on `MSTAR_HUB_PORT` (default `4270`, `0` for an OS-assigned
-  port) under the host-supplied state directory, or the CLI's own `--state-dir` when run
-  standalone.
-- `hub factory create` and `hub cell create` call a running Hub to register a factory or land a
-  cell; `hub status` reads the Hub's status.
-- `MSTAR_OPERATOR_ID`, when present and valid, is the startup audit identity used for alarm
-  acknowledgement; an invalid value refuses acknowledgement.
+The package depends only on `@mstar-factory/node`; tests live beside the modules (`*.test.ts`).
 
 ## External brain port
 
@@ -27,45 +35,38 @@ The Foreman episode service runs over `ExternalBrainPort` (`src/external-brain-p
 adapter owns the host, its auth and the process group, while the Hub owns episodes, claims and
 the Archive. The port contract is Node-free and carries discovery, probe, session open, streamed
 turn frames, usage, cancel, close reclaim proof, and an optional `reclaim(pgid)` for restart
-recovery of a process group a previous Hub launched.
+recovery of a process group a previous session launched. `ExternalBrainReclaimProof` reports
+`treeState` as `gone`, `alive`, `unverified` or `null` when no process was started.
 
-`serveMain`/`startListener` accept the port through `ListenerSeams.port`; absent keeps
-`/foreman/*` unavailable (`503 CONVERSATION_UNAVAILABLE`). `productionEpisodes` discovers one
-target over the port and builds the episode service; a test may replace construction through
-`ListenerSeams.createEpisodes`. Foreman episode events are published on the in-process HubBus as
-`{ type: "foreman.episode", event }` and reach `/ws/hub/summary` and that factory's
-`/ws/factories/:factoryId/stage` subscribers.
-
-`ExternalBrainPort`, `ExternalBrainSession`, `ExternalBrainReclaimProof` and the refusal-code
-list are re-exported from `src/index.ts`.
+`createForemanEpisodeService({ db, port, target, now, emit, onAlarm })` builds the service from
+the injected port and the shared `LeaseDb`. Foreman episode events are published on the
+in-process bus as `{ type: "foreman.episode", event }`.
 
 ## Release lock shim
 
-`src/release-lock.json` is the app-level version lock: the app version, the Node build and the
-`dsh` release, each an exact version, plus the Node range. The document's shape:
+`src/release-lock.json` is the app-level version lock and carries exactly the app version:
 
 ```json
-{ "appVersion": "<app>", "node": "<node build>", "dsh": "<dsh release>", "nodeRange": "^(>= alternatives)" }
+{ "appVersion": "0.1.0" }
 ```
 
-- `src/release-lock.ts` parses it once and exports the frozen `APP_RELEASE_LOCK`. A missing,
-  malformed, non-exact or unknown key fails closed as `RELEASE_LOCK_INVALID`.
+`src/release-lock.ts` reads it once and exports the frozen `APP_RELEASE_LOCK`. It validates only
+`appVersion` (an exact `x.y.z` version with an optional prerelease) and rejects unknown keys, so
+a missing, malformed, non-exact or extended entry fails closed as `RELEASE_LOCK_INVALID`.
 
-## State directory and control metadata
+## Mounting in the desktop shell
 
-One live Hub owns a state directory's control metadata through `hub.control.lock`, created
-exclusively with the serving pid and a random owner token (`0600`). A second live Hub refuses
-with `HUB_METADATA_BUSY`; a lock whose pid is gone is reclaimed only while the opened inode still
-matches.
+The desktop shell mounts this core in-process from `apps/desktop/src/single-process-hub.ts`:
 
-After the listener binds and the token is published, the Hub writes `hub.pid` and `hub.port`
-under the host-supplied state directory, staged and renamed with mode `0600` (port first, so a
-reader sees the previous file or the new one). A failed publication stops the start
-(`HUB_METADATA_UNWRITABLE`). `stop()` removes both files only while they still name this server,
-then removes the lock only while its token matches.
+- `createSingleProcessHub(options)` builds a runtime with `bus`, `store`, `episodes` and
+  `reasoner`, plus `activeWork()`, `drain()`, `resume()` and `dispose()`. It opens the store
+  through `openHubStore()` (`apps/desktop/src/store-nsh.ts`), where `mstar-store` is the single
+  SQLite writer, and drives episodes through `createAgentsHubBrainPort` over the linked
+  `agents-hub-nshm` module unless a port is injected.
+- `holdSingleProcessHub(options)` mounts the runtime for the app's lifetime and returns the
+  teardown that disposes it; `currentSingleProcessHub()` reads the held runtime.
+- `hubActivity()` exposes `activeWork()`, `drain()` and `resume()` for the updater's active-work
+  gate, forwarding to the held runtime when one is mounted.
 
-A state directory that is a symbolic link or not a real directory is refused with
-`HUB_STATE_DIR_UNSAFE` before `mkdir`/`chmod`, the lease, the bind or any control-file write. A
-state directory that cannot be created or written is refused with `HUB_STATE_DIR_UNWRITABLE`.
-The desktop app's native coordinator reads the pid/port pair to decide whether an update may
-restart the Hub.
+`App.tsx` holds the runtime for the duration of the mount and releases it on teardown. There is
+no separate Hub process, listener, control file or loopback probe in this path.

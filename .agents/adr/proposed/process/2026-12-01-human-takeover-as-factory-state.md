@@ -1,8 +1,14 @@
 # ADR: `TAKING_OVER` is a factory state, not an `hc` lock
 
-Status: proposed — decided; the per-cell state machine exists and carries takeover as a switch (`enterTakeover` on a `READY` cell, `leaveTakeover`, `TAKEOVER_GUARD` otherwise) with the no-turn rule held only as a `ForemanPort` discipline, but the PRD still describes `TAKING_OVER` as an `hc` "write lock", and the three `hc` courtesy primitives, the hand-back rescan and the intent log are not built
+Status: proposed — decided; the per-cell state machine exists and carries takeover as a switch (`enterTakeover` on a `READY` cell, `leaveTakeover`, `TAKEOVER_GUARD` otherwise) with the no-turn rule held only as a `ForemanPort` discipline. The generic factory-owned intent primitive (`packages/node/src/workspace/intent-log.ts`) has landed, and the single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` in-process, Rust crates `updater-native` and `mstar-store`); the PRD still describes `TAKING_OVER` as an `hc` "write lock", and the three `hc` courtesy primitives, the hand-back rescan and the takeover enter/leave intent-log entries remain pending.
 Date: 2026-12-01
 Depends on: none. Related: `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
+
+## Cutover status
+
+**Landed with PR #108/#109/#112:** the single-process NSH runtime with `mstar-store` as sole application SQLite writer, `agents-hub-nshm` linked in-process, `updater-native` and `mstar-store` as the application's Rust nshm crates, the pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`, and the generic `packages/node/src/workspace/intent-log.ts` intent primitive (factory-owned `notepad.sqlite`, separate from the application `hub-state.sqlite`). The per-cell takeover switch (`enterTakeover`/`leaveTakeover`/`TAKEOVER_GUARD`) exists.
+
+**Still pending:** the three `hc` courtesy primitives (`if:"idle"`, `draft_wait`, `blocked` handling), the hand-back rescan over `turn` and `status_ms`, the `TAKING_OVER` enter/leave intent-log entries, and the version-gated `hc` write surface (`terminal.send`/`terminal.list`) they depend on.
 
 ## Problem
 
@@ -19,7 +25,7 @@ Without a decision, Phase 0 spends its measurement budget hunting for an `hc` mu
   - `blocked` refusal — a refused send is consumed as a signal, never retried blindly.
 - Hand-back is a rescan, not an assumption: the first foreman turn after `TAKING_OVER` clears reads the terminal's current `turn` and `status_ms` counters, compares them with the values recorded at entry, and surfaces a changed `turn` as "the human ran something" so the foreman reasons over what actually happened.
 - A `finished` event arriving while the cell is `TAKING_OVER` (the human closed the pane) follows the normal cell recovery path; it is not a crash and not a gate failure.
-- The transition discipline is carried by the intent log: every enter and leave of `TAKING_OVER` is an intent-log entry, and "the foreman sent nothing during takeover" is proven from that log, not from the absence of visible output.
+- The transition discipline is carried by the intent log: the generic `packages/node/src/workspace/intent-log.ts` primitive has landed, and every enter and leave of `TAKING_OVER` will be an intent-log entry (those takeover entries remain pending); "the foreman sent nothing during takeover" is proven from that log, not from the absence of visible output.
 
 ## Alternatives considered
 

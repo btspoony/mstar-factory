@@ -1,8 +1,14 @@
 # ADR: Where mstar-inspector sits on the line
 
-Status: proposed — the push, PR and `SHIPPED` steps are decided; only the state machine edge is built, and it re-checks `evidence.source` only, accepting `ShipEvidence` `{ source: "github-api", prUrl, mergedAt, mergedBy }` or `{ source: "human-confirmation", prUrl, transcriptRef }`. Nothing re-reads the PR's merge state, nothing verifies a hotline transcript, and the acceptance criterion that refuses `SHIPPED` without a `merged: true` API result or an explicit human confirmation is therefore not enforced; the deterministic push and PR steps, the patrol and the hotline record are unbuilt, and inspector must be deployed and installed on each target repository before the gate is real.
+Status: proposed — the push, PR and `SHIPPED` steps are decided; only the state machine edge is built, and it re-checks `evidence.source` only, accepting `ShipEvidence` `{ source: "github-api", prUrl, mergedAt, mergedBy }` or `{ source: "human-confirmation", prUrl, transcriptRef }`. Nothing re-reads the PR's merge state, nothing verifies a hotline transcript, and the acceptance criterion that refuses `SHIPPED` without a `merged: true` API result or an explicit human confirmation is therefore not enforced; the deterministic push and PR steps, the patrol and the hotline record are unbuilt, and inspector must be deployed and installed on each target repository before the gate is real. The single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` in-process, Rust crates `updater-native` and `mstar-store`, generic `intent-log.ts` landed); the retired standalone Node Hub and `factory-mcp` carrier are deleted.
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md
+
+## Cutover status
+
+**Landed with PR #108/#109/#112:** the single-process NSH runtime with `mstar-store` as sole application SQLite writer, `agents-hub-nshm` linked in-process, `updater-native` and `mstar-store` as the application's Rust nshm crates, the pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`, and the generic `packages/node/src/workspace/intent-log.ts` intent primitive. The retired standalone Node Hub, its HTTP/WS gateway, DSH compatibility layer and `factory-mcp` stdio carrier are deleted.
+
+**Still pending:** the deterministic `push_branch` / `open_pr` steps, the `SHIPPED` patrol, the hotline fallback record, and enforcement that refuses `SHIPPED` without a `merged: true` GitHub API result or an explicit human confirmation. Those steps run through Factory's controlled in-process entry points over `mstar-store` (no standalone Hub process) when implemented; inspector deployment remains an operator prerequisite.
 
 ## Problem
 
@@ -12,11 +18,11 @@ Two constraints shape the fix. `SHIPPED` is deterministic state, so it may come 
 
 ## Proposal
 
-**Deterministic push and PR after `READY_TO_SHIP`.** Once the gate has passed and the deterministic commit step has run (`proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md`), the factory's own code — not the foreman model, not a cell — runs two steps: `push_branch` pushes the worktree branch to `origin`, and `open_pr` opens the pull request with the charter's summary as body. Both steps carry the factory process pid in the log.
+**Deterministic push and PR after `READY_TO_SHIP`.** Once the gate has passed and the deterministic commit step has run (`proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md`), the factory's own code — not the foreman model, not a cell — runs two steps: `push_branch` pushes the worktree branch to `origin`, and `open_pr` opens the pull request with the charter's summary as body. Both steps carry the factory process pid in the log and run in the single-process NSH runtime through Factory-controlled entry points, not through the retired standalone Node Hub.
 
 **inspector reviews the PR; the human merges.** The webhook fires inspector; the harness `reviewed-bot` criterion applies unchanged — check `mstar-inspector review` = `success` on the current head and no blocking finding. `merge_human_gate: "always"` is unchanged: only a human merges.
 
-**`SHIPPED` by patrol.** A deterministic patrol turn — no model reasoning, the deterministic channel of `proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md` — reads the PR through the GitHub API with a read-only credential held at park level. When the response says `merged: true`, the factory's state machine writes `SHIPPED` and `ship_evidence: { pr_url, merged_at, merged_by }` into the charter. The `auto_prune` clock starts only here.
+**`SHIPPED` by patrol.** A deterministic patrol turn — no model reasoning, the deterministic channel of `rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md` — reads the PR through the GitHub API with a read-only credential held at park level. When the response says `merged: true`, the factory's state machine writes `SHIPPED` and `ship_evidence: { pr_url, merged_at, merged_by }` into the charter. The `auto_prune` clock starts only here.
 
 **Hotline fallback.** When the patrol cannot read GitHub — no credential, or API failures past a bound — the human confirms the merge in the hotline and the foreman records `SHIPPED` with the PR URL already in the charter. A confirmation is a human message; the transcript is the evidence.
 

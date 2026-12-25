@@ -1,7 +1,13 @@
 # ADR: One factory, one tenant: the Mindcore physical boundary
 
-Status: proposed — awaiting implementation; the layout is fixed now so the Phase 0 factory directory already respects it and Phase 1 opens the store in place
+Status: proposed — awaiting implementation; the layout is fixed now so the Phase 0 factory directory already respects it and Phase 1 opens the store in place. The single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` in-process, pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`); Mindcore itself remains a port with a fake adapter (`packages/node/src/ports/mindcore.ts`), and Mindcore reasoning routing through `agents-hub` is pending.
 Date: 2026-12-01
+
+## Cutover status
+
+**Landed with PR #108/#109/#112:** single-process NSH runtime with `mstar-store` as the sole application SQLite writer, `agents-hub-nshm` linked in-process, and the pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`. The factory directory convention below remains a factory-side convention until Mindcore opens a tenant root through the binding.
+
+**Still pending:** Mindcore tenant store wiring in the daemon (`tenants.rs` is reached only from the write-entry side), Mindcore `Reasoner` reasoning through `agents-hub`, and the Phase 1 pre-test that confirms the store creates `knowledge.git` beside the file it opens. In the single-process NSH app, sleep no longer exits a process: a dormant factory is a runtime state, not an exited process.
 
 ## Problem
 
@@ -15,7 +21,7 @@ One factory is one tenant that contains one Mind. `tenant_id = factory_id`; the 
 
 The factory directory carries the tenant directory at `mind/tenants/<factory_id>/{authority.sqlite3, knowledge.git}`, together with the `-wal` and `-shm` siblings WAL leaves beside every open file (Mindcore ADR `2026-11-20-embedded-sqlite-storage.md:37`). The binding opens the one SQLite file by path (`MindcoreClient.open({ storePath })`, `native-binding.md:38-45`); the bare repository is created by the store's knowledge layer when the first document lands.
 
-**Export happens only after the factory is dormant and checkpointed.** Sleep is drain → checkpoint → exit (`proposed/architecture/2026-12-01-factory-sleep-semantics.md`). The binding has no `close` or `release`: the store pool closes when the client is collected and the process exits (`native-binding.md:252-253`). A factory process that has exited is therefore a quiescent store, and only then is the tenant directory copied. Runtime state — `hc` sessions and worktrees — is never part of an export.
+**Export happens only after the factory is dormant and checkpointed.** In the single-process NSH app, sleep is drain → close open `agents-hub` brain sessions with `ReclaimProof` → checkpoint → transition the factory's runtime state to `sleeping`; it does **not** exit the shared shell process (`proposed/architecture/2026-12-01-factory-sleep-semantics.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`). The binding has no `close` or `release`: the store pool closes when the client is collected (`native-binding.md:252-253`), so the export command must observe a checkpoint receipt from the in-process Hub rather than infer dormancy from process exit. Only a dormant factory whose runtime state is `sleeping`, with no active cells and no open `agents-hub` sessions, is quiescent for copying the tenant directory. Runtime state — `hc` sessions and worktrees — is never part of an export.
 
 **One writer per file.** `MindStore::open` does not detect a second store on the same file (Mindcore ADR `2026-11-20-embedded-sqlite-storage.md:22`, `:38`), and the binding keeps no process-wide registry (`native-binding.md:249-251`). The factory holds one client per tenant directory for the life of the process, and two factories never name the same file: the tenant layer refuses two tenant directories that resolve to one canonical path or one `(device, inode)` (`tenants.rs:11-26`).
 
@@ -31,12 +37,12 @@ The Mindcore revision the addon was built from is recorded in `factory.toml`, be
 
 - Copying a dormant factory's directory to another machine with the same addon revision opens the Mind without `VersionMissing` / `VersionMismatch`.
 - Two factories on one host never open the same `authority.sqlite3`; a second tenant directory that resolves to the first's canonical path or `(device, inode)` is refused by the store, not shared.
-- Export is refused while the factory process is alive: the export command reads the Hub's observed state and requires an exited process with a checkpoint receipt; it does not infer dormancy from the pet, the screen or an agent's relay.
+- Export is refused while the factory is not dormant: the export command reads the Hub's observed state in the single-process NSH runtime and requires runtime state `sleeping`, no active cells, no open `agents-hub` brain sessions and a checkpoint receipt; it does not infer dormancy from process exit, the pet, the screen or an agent's relay.
 - An export contains `mind/tenants/<factory_id>/authority.sqlite3`, `knowledge.git`, the Mindcore revision from `factory.toml`, and no `hc` session and no worktree.
-- Discipline: nothing in Mindcore or SQLite stops a copy under a live WAL writer. The "dormant before export" boundary is carried by the Hub's observed-state record and the export command's refusal — a factory discipline, not a guarantee.
+- Discipline: nothing in Mindcore or SQLite stops a copy under a live WAL writer. The "dormant before export" boundary is carried by the in-process Hub's observed-state record (`hubActivity()` / store state) and the export command's refusal — a factory discipline, not a guarantee.
 
 ## Risks
 
 - **No joint consistency point between the two stores.** A crash between a SQLite write and a document write can leave Facts and Knowledge documents inconsistent (Mindcore ADR `2026-11-27-dual-store-knowledge-boundary.md:45`, `:81`). Borne by the human-confirmed write path (`proposed/process/2026-12-01-experience-to-knowledge-write-entry.md`): documents are written only after the owner confirms, so the window is narrow and recoverable by re-reading both stores.
 - **Migration needs the identical addon revision on the target.** Mitigation: the revision in `factory.toml`; export and open refuse on mismatch.
-- **The tenant layer is only partially wired today.** `tenants.rs` is reached from the write-entry side; the daemon's `store_path` is still a single file and `crates/mindcore-daemon/src/*.rs` has no tenant handling. Until Mindcore opens a tenant root through the binding, the directory is a factory-side convention over a file path; a Phase 1 pre-test confirms the store creates `knowledge.git` beside the file it opens.
+- **The tenant layer is only partially wired today.** `tenants.rs` is reached from the write-entry side; the daemon's `store_path` is still a single file and `crates/mindcore-daemon/src/*.rs` has no tenant handling. Until Mindcore opens a tenant root through the binding, the directory is a factory-side convention over a file path; a Phase 1 pre-test confirms the store creates `knowledge.git` beside the file it opens. Mindcore remains a port with a fake adapter (`packages/node/src/ports/mindcore.ts`) in the current single-process NSH runtime.

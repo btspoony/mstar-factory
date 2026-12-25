@@ -1,10 +1,10 @@
 # ADR: Hub/DSH sign-in through a dedicated profile; desktop authorization is external-first
 
-Status: proposed — the dsh sign-in profile and plug-in and the Hub-side bridge are implemented and evidenced, but the desktop sign-in and manual-retry slice they were proved with was deleted by the Native Shell cutover in merged PR #50: `apps/desktop/src` holds no sign-in entry and the console lists sign-in as not migrated (`apps/desktop/src/readiness.ts`). Only the Hub/dsh half stands; the console-triggered desktop half is historical and superseded by external-first onboarding, not a slice to re-home under `I-000301`. Automatic credential-rejection recovery, a production Foreman turn and an end-to-end onboarding/first-turn proof remain unimplemented. The remaining Hub bridge is still built on the gateway and Node runtime that `proposed/architecture/2026-12-08-single-process-factory-runtime.md` and `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md` replace, so it is re-homed rather than extended
+Status: rejected — Superseded by proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 Desktop scope: historical, superseded by [external-first onboarding](../../implemented/architecture/2026-12-12-external-first-foreman-onboarding.md). Console-triggered sign-in, browser opening and manual retry below are retained only as Hub/DSH bridge evidence, not desktop requirements. The desktop uses external authorization plus a separate, user-requested native account check with fresh DSH evidence for the verified runtime and dedicated target; a saved grant or cached profile is not proof. DSH alone handles credentials; the Hub launcher is not part of the desktop.
-Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md, archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md, proposed/architecture/2026-12-08-single-process-factory-runtime.md, proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
+Depends on: rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md, archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md, proposed/architecture/2026-12-08-single-process-factory-runtime.md, proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
 
 ## Problem
 
@@ -44,7 +44,7 @@ No agent, tool, persistence or sandbox row is mounted: nothing in this profile r
 
 1. The platform rejects the grant (401 / 40003) → dsh deletes it: `ACCOUNT_TOKEN_INVALID`, then `deepseek-account/session-expired`.
 2. The next foreman turn fails with `ACCOUNT_SIGN_IN_REQUIRED`.
-3. The router serves that turn `deterministic`, exactly as for an unusable `dsh` in `proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`, and raises exactly one `ESCALATE_ALARM` naming the sign-in.
+3. The router serves that turn `deterministic`, exactly as for an unusable `dsh` in `rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md`, and raises exactly one `ESCALATE_ALARM` naming the sign-in.
 4. The desktop reports that external authorization is required; the historical console click and sign-in-profile launch are superseded and are not a recovery action.
 5. The next foreman turn runs on dsh again.
 

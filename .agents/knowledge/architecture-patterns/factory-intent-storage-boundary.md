@@ -1,10 +1,11 @@
 ---
 module: factory-runtime
 date: 2026-12-06
-last_updated: 2026-12-07
+last_updated: 2026-12-25
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
+status: current; pre-cutover standalone Node Hub and dsh carrier Historical / Retired
 plan_id: 31-foreman-tool-carrier-foundation
 tags:
   - sqlite
@@ -14,8 +15,12 @@ tags:
   - invariants
 related_components:
   - packages/node/src/workspace/intent-log.ts
+  - packages/node/src/workspace/factory-notepad.ts
+  - packages/node/src/workspace/store-contract.ts
   - packages/node/src/domain/pipeline.ts
-  - packages/hub/src/dsh/contract.ts
+  - apps/desktop/src/store-nsh.ts
+  - apps/desktop/src/single-process-hub.ts
+  - apps/desktop/ext/mstar-store/src/lib.rs
 applies_when:
   - A factory and the Hub both need SQLite persistence.
   - A writable database handle is exported across a module boundary.
@@ -24,11 +29,13 @@ applies_when:
 
 # Factory-owned SQLite state must keep its own authority boundary
 
+**Status: current storage-boundary rule in the single-process NSH runtime; the pre-cutover standalone Node Hub and dsh profile-row carrier are Historical / Retired (deleted).** The single-process NSH cutover landed with PR #108/#109/#112: `apps/desktop/src/single-process-hub.ts` mounts the pure-domain Hub core in-process, `apps/desktop/src/store-nsh.ts` opens `hub-state.sqlite` through `openLeaseDb` with `mstar-store` as the sole application SQLite writer, and the generic factory-owned `notepad.sqlite` intent primitive (`packages/node/src/workspace/intent-log.ts`, `factory-notepad.ts`) has landed as a separate factory-owned database per factory root, opened through the Node-free store contract (`StoreOpener`: `mstar-store` in NSH, `node:sqlite` only in the standalone developer CLI/tests). `packages/hub/src/dsh/contract.ts` and the standalone Node Hub are deleted.
+
 ## Context
 
-The Hub and a factory both use SQLite, but they do not own the same state. The Hub's `hub-state.sqlite` is opened by `openLeaseDb` and is explicitly Hub-write-only (`packages/node/src/workspace/lease.ts`). Factory business evidence, including the intent log, belongs to the factory and must remain usable without the Hub.
+The Hub runtime and a factory both use SQLite, but they do not own the same state. The application store `hub-state.sqlite` is opened by `openLeaseDb` (`packages/node/src/workspace/lease.ts`) through `apps/desktop/src/store-nsh.ts` and is explicitly written only by the in-process Hub runtime (`mstar-store` is the sole application SQLite writer in the single NSH process). Factory business evidence, including the intent log, belongs to the factory-owned `notepad.sqlite` and must remain usable without the Hub: `openFactoryNotepadDb` creates `notepad.sqlite` under the factory root, and `openFactoryNotepad` owns its single process handle. The retired standalone Node Hub and `packages/hub/src/dsh/contract.ts` are deleted; there is no second Hub process or second application writer.
 
-A convenience refactor that adds factory tables to the Hub schema chain removes a second file but introduces the wrong dependency: factory recovery and sleep admission would then rely on a Hub-owned database. File count is not the authority boundary; writer ownership is.
+A convenience refactor that adds factory tables to the Hub schema chain removes a second file but introduces the wrong dependency: factory recovery and sleep admission would then rely on a Hub-owned database. File count is not the authority boundary; writer ownership is. In the single-process runtime `hubActivity()` (`apps/desktop/src/single-process-hub.ts`) exposes `activeWork()`, `drain()` and `resume()` for the updater gate, while the storage split stays exactly as below.
 
 ## Guidance
 
@@ -41,7 +48,7 @@ A convenience refactor that adds factory tables to the Hub schema chain removes 
 
 ## Why This Matters
 
-A shared database can make two owners look consistent while coupling their failure modes. A schema that relies on every caller to use the typed wrapper leaves the exported connection as a second, unchecked write path. A guard that coerces untrusted shapes can certify a malformed baseline as the expected scalar configuration.
+A shared database can make two owners look consistent while coupling their failure modes. A schema that relies on every caller to use the typed wrapper leaves the exported connection as a second, unchecked write path. A guard that coerces untrusted shapes can certify a malformed baseline as the expected scalar configuration. In the post-cutover single-process runtime the same boundary separates the application's `hub-state.sqlite` (written only through `mstar-store` by the in-process Hub runtime) from each factory's `notepad.sqlite` (written only through its single owner); merging them would couple factory recovery and sleep admission to the Hub's application lifecycle again.
 
 These are contract failures even when the current shipped callers behave correctly. The storage and configuration boundaries are where future callers inherit their guarantees.
 
@@ -50,7 +57,7 @@ These are contract failures even when the current shipped callers behave correct
 - Adding factory persistence beside existing Hub persistence.
 - Exporting a database handle or connection from a module.
 - Adding a `CHECK`, uniqueness rule, or state-machine invariant.
-- Validating composed dsh profile rows or other normalized YAML/JSON.
+- Validating normalized YAML/JSON configuration values (the retired dsh profile-row carrier is deleted).
 - Reviewing a fix that changes only tests or only one half of a producer/consumer contract.
 
 ## Examples
