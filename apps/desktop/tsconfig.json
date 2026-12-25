@@ -54,6 +54,11 @@
     "src/components/SoftComposer.tsx",
     "src/foreman-presentation.ts",
     "src/foreman-presentation.test.ts",
+    "src/console-state.ts",
+    "src/console-state.test.ts",
+    "src/components/ForemanConsole.tsx",
+    "src/components/ForemanConsole.test.tsx",
+    "src/components/ForemanConsole.test-entry.tsx",
     "probes/**/*.tsx",
     "probes/factory-soft/fixtures.ts"
   ],

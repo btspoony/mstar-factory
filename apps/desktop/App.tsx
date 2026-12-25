@@ -1,15 +1,22 @@
-import { computed, effect, mount, signal } from "nsh";
+import { View, computed, effect, mount, signal } from "nsh";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
 import { createAgentsHubEngine } from "./src/agents-hub-engine";
+import { factoryPaths } from "./src/app-data";
+import { ForemanConsole } from "./src/components/ForemanConsole";
 import { OnboardingView } from "./src/components/OnboardingView";
-import { PetDock } from "./src/components/PetDock";
-import { ReadinessHull } from "./src/components/ReadinessHull";
-import { createEngineFlow } from "./src/engine-flow";
+import { PetDock, type PetActivity } from "./src/components/PetDock";
+import { petActivityFor } from "./src/console-state";
+import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
+import { readPreferences, writePreferences, type StoredPreferences } from "./src/preferences";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
-import { holdSingleProcessHub } from "./src/single-process-hub";
+import {
+  currentSingleProcessHub,
+  holdSingleProcessHub,
+  type SingleProcessHub,
+} from "./src/single-process-hub";
 import { appUpdater } from "./src/updater";
 
 const TITLE = "Morning Star Factory";
@@ -23,10 +30,14 @@ const petShortcut = createShortcutRegistration();
 
 const settingsOpen = signal(false);
 
-// Production ships one engine adapter: it owns discovery, probing and its recovery journey.
-const engines = createEngineFlow({ engines: [createAgentsHubEngine()] });
-const journey = signal(engines.state());
-const setupFinished = computed(() => journey().finished);
+// Production ships one engine adapter, created after stored preferences are read.
+const engineFlow = signal<EngineFlow | null>(null);
+const journey = signal<EngineViewModel | null>(null);
+const prefs = signal<StoredPreferences | null>(null);
+const setupFinished = computed(() => journey()?.finished ?? false);
+const selectedEngineId = computed(() => journey()?.selectedEngineId ?? null);
+const liveHub = signal<SingleProcessHub | null>(null);
+const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
 
 const PET_SIZE = 64;
 const PET_MARGIN = 16;
@@ -41,7 +52,7 @@ const petWindow = signal<WindowRef | null>(null);
 let petPlaced = false;
 
 const windowPolicy = createOnboardingWindow({ hide: () => consoleWindow()?.hide() });
-const activation = createAppActivation({ onEdge: (active) => engines.setFocused(active) });
+const activation = createAppActivation({ onEdge: (active) => engineFlow()?.setFocused(active) });
 
 const overlaps = (a: BoundsShape, b: BoundsShape) =>
   a.origin.x < b.origin.x + b.size.width &&
@@ -78,7 +89,7 @@ function settlePetPlacement() {
  * reopen both go through here. */
 function openConsole() {
   void login.refresh();
-  engines.reopenSnapshot();
+  engineFlow()?.reopenSnapshot();
   consoleWindow()?.show();
   consoleWindow()?.focus();
 }
@@ -91,10 +102,12 @@ function togglePet() {
   else win.show();
 }
 
-/** The journey's view model after every engine event; entering the Hub resets its Settings branch. */
+/** The journey's view model after every engine event; entering the console resets its Settings branch. */
 function applyJourney() {
-  const next = engines.state();
-  if (next.finished && !journey().finished) settingsOpen.set(false);
+  const flow = engineFlow();
+  if (flow === null) return;
+  const next = flow.state();
+  if (next.finished && !journey()?.finished) settingsOpen.set(false);
   journey.set(next);
 }
 
@@ -107,18 +120,105 @@ function Shell() {
     // The app has mounted once the shell renders: settle a pending update
     // attempt (the health file) and read the rollback state for Settings.
     void appUpdater().onAppMount();
-    // Subscribe before starting so the journey's own first busy state is never missed.
-    const unsubscribe = engines.subscribe(applyJourney);
-    applyJourney();
-    engines.start();
-    // The in-process Hub runtime lives as long as the mount: the holder disposes it on teardown
-    // and reports a failed open with its original error.
-    const releaseHub = holdSingleProcessHub();
+
+    let disposed = false;
+    let flowInstance: EngineFlow | null = null;
+    let unsubscribeFlow: (() => void) | null = null;
+    void readPreferences(process.dataDir).then((saved) => {
+      if (disposed) return;
+      prefs.set(saved);
+      const flow = createEngineFlow({
+        engines: [
+          createAgentsHubEngine({
+            restoreEntry: saved?.selectedEngineId ?? null,
+            onSetupComplete: (entry) => {
+              const model = prefs()?.model;
+              const next: StoredPreferences = {
+                selectedEngineId: entry,
+                ...(model ? { model } : {}),
+              };
+              void writePreferences(process.dataDir, next);
+              prefs.set(next);
+            },
+          }),
+        ],
+      });
+      flowInstance = flow;
+      engineFlow.set(flow);
+      // Subscribe before starting so the journey's own first busy state is never missed.
+      unsubscribeFlow = flow.subscribe(applyJourney);
+      applyJourney();
+      flow.start();
+    });
+
     return () => {
-      unsubscribe();
-      releaseHub();
+      disposed = true;
+      unsubscribeFlow?.();
+      flowInstance?.dispose();
       windowPolicy.dispose();
-      engines.dispose();
+    };
+  });
+  // Hold the in-process Hub only while setup is finished for a concrete engine id.
+  effect(() => {
+    const finished = setupFinished();
+    const engineId = selectedEngineId();
+    if (!finished || engineId === null) return;
+    const releaseHub = holdSingleProcessHub({
+      target: { id: engineId, executable: engineId },
+      sessionRequest: (factoryId) => {
+        const paths = factoryPaths(process.dataDir, factoryId);
+        const model = prefs()?.model;
+        return {
+          ...(paths ? { cwd: paths.workspace } : {}),
+          ...(model ? { model } : {}),
+        };
+      },
+    });
+    let cancelled = false;
+    let attempts = 0;
+    const attach = (): void => {
+      if (cancelled) return;
+      const hub = currentSingleProcessHub();
+      if (hub !== null) {
+        liveHub.set(hub);
+        return;
+      }
+      attempts += 1;
+      if (attempts < 200) setTimeout(attach, 25);
+    };
+    attach();
+    return () => {
+      cancelled = true;
+      liveHub.set(null);
+      releaseHub();
+    };
+  });
+  // The Pet aggregate follows persisted open alarms and active Hub work.
+  effect(() => {
+    const hub = liveHub();
+    if (hub === null) {
+      petActivity.set({ mode: "idle", label: "待命", count: 0 });
+      return;
+    }
+    const refresh = () => {
+      const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
+      const next = petActivityFor(openAlarms, hub.activeWork() > 0);
+      const prev = petActivity();
+      if (prev.mode !== next.mode || prev.count !== next.count || prev.label !== next.label) {
+        petActivity.set(next);
+      }
+    };
+    refresh();
+    const off = hub.bus.onAny((event) => {
+      if (event.type === "foreman.frame" || event.type === "foreman.alarm" || event.type === "foreman.episode") {
+        refresh();
+        queueMicrotask(refresh);
+      }
+    });
+    const timer = setInterval(refresh, 1500);
+    return () => {
+      off();
+      clearInterval(timer);
     };
   });
   // The tray offers updates only after setup: before it, no update or Settings path exists.
@@ -152,32 +252,40 @@ mount(() => (
         consoleWindow.set(node);
         windowPolicy.attach(node);
       }}
-      onClosePress={() => windowPolicy.close(engines.state().finished)}
+      onClosePress={() => windowPolicy.close(setupFinished())}
     >
-      {setupFinished() ? (
-        <ReadinessHull
-          login={login.state}
-          updater={{
-            updater: appUpdater().state,
-            onCheckUpdate: () => void appUpdater().check(),
-            onDownloadUpdate: () => void appUpdater().download(),
-            onRestartToUpdate: () => void appUpdater().restart(),
-            onSettleUpdate: () => void appUpdater().settle(),
-            onWithdrawUpdate: () => void appUpdater().withdraw(),
-          }}
-          onToggleLogin={login.toggle}
-          settingsOpen={settingsOpen}
-          onToggleSettings={() => settingsOpen.set(!settingsOpen())}
-          engineName={journey().selectedEngine ?? "驱动引擎"}
-          onChangeEngine={() => {
-            settingsOpen.set(false);
-            engines.restart();
-          }}
-          onMeasureContent={(height) => windowPolicy.measureContent(height)}
-        />
-      ) : (
-        <OnboardingView flow={engines} onMeasureContent={(height) => windowPolicy.measureContent(height)} />
-      )}
+      <View class="flex-1 flex-col bg-surface font-sans">
+        {setupFinished() ? (
+          <ForemanConsole
+            hub={liveHub()}
+            login={login.state}
+            updater={{
+              updater: appUpdater().state,
+              onCheckUpdate: () => void appUpdater().check(),
+              onDownloadUpdate: () => void appUpdater().download(),
+              onRestartToUpdate: () => void appUpdater().restart(),
+              onSettleUpdate: () => void appUpdater().settle(),
+              onWithdrawUpdate: () => void appUpdater().withdraw(),
+            }}
+            onToggleLogin={login.toggle}
+            settingsOpen={settingsOpen}
+            onToggleSettings={() => settingsOpen.set(!settingsOpen())}
+            engineName={journey()?.selectedEngine ?? "驱动引擎"}
+            modelSummary={`${journey()?.selectedEngine ?? "驱动引擎"} · ${prefs()?.model?.modelId ?? "默认模型"}`}
+            onOpenModel={() => {}}
+            onChangeEngine={() => {
+              settingsOpen.set(false);
+              engineFlow()?.restart();
+            }}
+            onMeasureContent={(height) => windowPolicy.measureContent(height)}
+          />
+        ) : engineFlow() !== null ? (
+          <OnboardingView
+            flow={engineFlow()!}
+            onMeasureContent={(height) => windowPolicy.measureContent(height)}
+          />
+        ) : null}
+      </View>
     </Window>
     <Window
       id={PET}
@@ -188,7 +296,7 @@ mount(() => (
         petWindow.set(node);
       }}
     >
-      <PetDock onOpenConsole={openConsole} />
+      <PetDock onOpenConsole={openConsole} activity={petActivity()} />
     </Window>
   </>
 ));

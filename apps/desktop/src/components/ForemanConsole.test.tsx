@@ -1,0 +1,127 @@
+import { expect, open, test, type App } from "nsh/test";
+
+const ENTRY = "./ForemanConsole.test-entry.tsx";
+const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
+const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑", "DSH", "Node.js"] as const;
+
+function expectCleanCopy(texts: readonly string[]) {
+  const joined = texts.join("\n");
+  for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+}
+
+async function ready() {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:workspace-empty"), { timeout: 15000 });
+  return app;
+}
+
+async function createFactoryViaUi(app: App, name: string) {
+  await app.press("id:new-factory");
+  await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
+  await app.paste("id:new-factory-input", { text: name });
+  await app.press("id:new-factory-create");
+  await app.waitUntil(() => app.texts().includes(name) && !app.shows("id:new-factory-input"), {
+    timeout: 10000,
+  });
+}
+
+test("empty state, model capsule and settings branch render inside 720 x 560 with clean copy", async () => {
+  const app = await ready();
+  expect(app.texts()).toContain("暂时还没有工厂。创建一个工厂后，就可以与 Foreman 开始协作。");
+  const root = app.layout("id:foreman-console");
+  expect(root?.width).toBe(720);
+  expect(root?.height).toBe(560);
+  expect(app.shows("id:new-factory")).toBe(true);
+  expect(app.shows("id:model-capsule")).toBe(true);
+  expect(app.shows("id:console-settings")).toBe(true);
+  expect(app.texts()).toContain("Claude Code · 默认模型");
+  expectCleanCopy(app.texts());
+
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
+  expect(app.shows("id:settings-change-engine")).toBe(true);
+  expect(app.shows("id:hub-scroll")).toBe(true);
+  expect(app.shows("id:settings-model")).toBe(true);
+  expect(app.texts()).toContain("模型偏好");
+  expectCleanCopy(app.texts());
+
+  await app.press("id:settings-back");
+  await app.waitUntil(() => app.shows("id:model-capsule"), { timeout: 10000 });
+  expect(app.shows("id:appearance-settings")).toBe(false);
+});
+
+test("+ 新建工厂 cancel and create flows update the roster and selection", async () => {
+  const app = await ready();
+  await app.press("id:new-factory");
+  await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
+  await app.paste("id:new-factory-input", { text: "不会保留" });
+  await app.press("id:new-factory-cancel");
+  await app.waitUntil(() => !app.shows("id:new-factory-input"), { timeout: 10000 });
+  expect(app.texts()).not.toContain("不会保留");
+  expect(app.shows("id:workspace-empty")).toBe(true);
+
+  await createFactoryViaUi(app, "首个工厂");
+  expect(app.shows("id:workspace-empty")).toBe(false);
+  expect(app.texts()).toContain("还没有对话记录，给 Foreman 留言开始协作。");
+  expectCleanCopy(app.texts());
+});
+
+test("streaming activity, cancel, attention filter and explicit alarm confirmation", async () => {
+  const app = await ready();
+  await createFactoryViaUi(app, "告警工厂");
+  await createFactoryViaUi(app, "普通工厂");
+
+  // Selected factory is the most recently created one; send a turn that streams and stays in flight.
+  await app.paste("id:composer-input", { text: "整理变更" });
+  await app.press("id:composer-send");
+  await app.waitUntil(
+    () => app.texts().includes("正在整理变更，稍等片刻。") && app.shows("id:composer-cancel"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:streaming-reply")).toBe(true);
+  expect(app.shows("id:activity-toggle")).toBe(true);
+  expect(app.count("id:activity-events")).toBe(0);
+  // status: "failed" is info-only and never opens a decision prompt or an alarm.
+  expect(app.shows("id:decision-prompt")).toBe(false);
+  expect(app.texts()).not.toContain("待你确认");
+
+  await app.press("id:activity-toggle");
+  await app.waitUntil(() => app.shows("id:activity-events"), { timeout: 10000 });
+  expect(app.texts()).toContain("状态：failed");
+  expect(app.texts()).toContain("调用工具：list_files");
+  expect(app.texts()).toContain("思考：先核对目录结构");
+
+  await app.press("id:composer-cancel");
+  await app.waitUntil(() => !app.shows("id:composer-cancel") && app.texts().includes("回复未完成"), {
+    timeout: 10000,
+  });
+  expect(app.count("id:streaming-reply")).toBe(0);
+
+  // Trigger a persisted alarm on the first factory and check 待我处理 filtering.
+  await app.press("id:factory-row-factory-1");
+  await app.waitUntil(() => app.texts().includes("告警工厂") && app.shows("id:composer-input"), {
+    timeout: 10000,
+  });
+  await app.paste("id:composer-input", { text: "请处理这条告警" });
+  await app.press("id:composer-send");
+  await app.waitUntil(() => app.shows("id:decision-prompt"), { timeout: 10000 });
+  expect(app.texts()).toContain("模型请求超时，需要确认已恢复");
+  expect(app.texts()).toContain("确认已阅");
+  expect(app.texts()).toContain("待你确认");
+
+  await app.press("id:factory-row-factory-2");
+  await app.waitUntil(() => app.count("id:decision-prompt") === 0, { timeout: 10000 });
+  await app.press("id:attention-filter");
+  await app.waitUntil(() => app.count("id:factory-row-factory-2") === 0, { timeout: 10000 });
+  expect(app.count("id:factory-row-factory-1")).toBe(1);
+
+  await app.press("id:factory-row-factory-1");
+  await app.waitUntil(() => app.shows("id:decision-prompt"), { timeout: 10000 });
+  expect(app.enabled("id:decision-confirm")).toBe(false);
+  await app.press("id:decision-option-acknowledge");
+  expect(app.enabled("id:decision-confirm")).toBe(true);
+  await app.press("id:decision-confirm");
+  await app.waitUntil(() => app.count("id:decision-prompt") === 0, { timeout: 10000 });
+  expect(app.texts()).toContain("暂时没有待处理事项。");
+  expectCleanCopy(app.texts());
+});

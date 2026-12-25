@@ -24,6 +24,10 @@ interface ReadinessHullProps {
   readonly onChangeEngine?: () => void;
   /** The laid-out height of the surface, so the window can follow it. */
   readonly onMeasureContent?: (height: number) => void;
+  /** Current model preference summary for the settings entry. */
+  readonly modelSummary?: string;
+  /** Opens the model preference surface when modelSummary is also supplied. */
+  readonly onOpenModel?: () => void;
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -101,6 +105,21 @@ export function ReadinessHull(props: ReadinessHullProps) {
         </View>
 
         {engineCard("settings")}
+
+        {props.modelSummary !== undefined && props.onOpenModel ? (
+          <View testID="settings-model-card" class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
+            <Text class="text-(length:--text-label) text-ink-dim">模型偏好</Text>
+            <Text class="text-(length:--text-copy) font-semibold text-ink">{props.modelSummary}</Text>
+            <Button
+              testID="settings-model"
+              accessibilityLabel="模型与 Provider"
+              onPress={props.onOpenModel}
+              class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-2 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-copy) text-ink">模型与 Provider</Text>
+            </Button>
+          </View>
+        ) : null}
 
         <View testID="updates" class="gap-2 rounded-(--radius-lg) border border-edge bg-surface-raised p-3">
           <Text class="text-(length:--text-copy) font-semibold text-ink">应用更新</Text>

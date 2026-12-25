@@ -49,6 +49,8 @@ test("the console opens on the guided setup and starts its own check", async () 
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:updates")).toBe(false);
   expect(app.shows("id:hub-settings")).toBe(false);
+  expect(app.shows("id:foreman-console")).toBe(false);
+  expect(app.shows("id:model-capsule")).toBe(false);
 });
 
 test("Variant A probe shows curated six plus the 26 list, auto-probes the first engine, recovers inline and switches", async () => {
@@ -445,6 +447,7 @@ test("the Pet entry raises the console without opening settings", async () => {
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:hub-settings")).toBe(false);
+  expect(app.shows("id:foreman-console")).toBe(false);
   expect(app.window("pet").state()).toMatchObject({ focused: false });
 });
 

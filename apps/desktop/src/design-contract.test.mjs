@@ -18,6 +18,7 @@ const sources = () => [
   { path: "App.tsx", text: read("App.tsx") },
   { path: "src/components/ReadinessHull.tsx", text: read("src/components/ReadinessHull.tsx") },
   { path: "src/components/PetDock.tsx", text: read("src/components/PetDock.tsx") },
+  { path: "src/components/ForemanConsole.tsx", text: read("src/components/ForemanConsole.tsx") },
   { path: "src/components/AppearanceSettings.tsx", text: read("src/components/AppearanceSettings.tsx") },
   { path: "src/components/SoftStatusPill.tsx", text: read("src/components/SoftStatusPill.tsx") },
   { path: "src/components/SoftAttentionQueue.tsx", text: read("src/components/SoftAttentionQueue.tsx") },

@@ -1,0 +1,177 @@
+import { expect, test } from "nsh/test";
+import type { Factory } from "../../../packages/node/src/domain/factory.ts";
+import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
+import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
+import {
+  alarmDecision,
+  buildForemanState,
+  formatClockTime,
+  frameActivity,
+  petActivityFor,
+  petAggregate,
+} from "./console-state";
+
+const factory = (id: string, name: string, runState: Factory["runState"] = "running"): Factory => ({
+  id: id as Factory["id"],
+  name,
+  charterPath: null,
+  runState,
+});
+
+const alarm = (
+  alarmId: string,
+  factoryId: string | null,
+  createdAt: string,
+  acknowledgedAt: string | null = null,
+): ForemanAlarm => ({
+  alarmId,
+  factoryId,
+  reason: `告警 ${alarmId}`,
+  createdAt,
+  acknowledgedAt,
+});
+
+test("frameActivity maps all five frame kinds, with status failed as a plain info row", () => {
+  expect(frameActivity({ kind: "text", text: "你好" }, "14:01")).toEqual({
+    kind: "text",
+    at: "14:01",
+    summary: "你好",
+  });
+  expect(frameActivity({ kind: "thought", text: "核对范围" }, "14:02")).toEqual({
+    kind: "thought",
+    at: "14:02",
+    summary: "思考：核对范围",
+  });
+  expect(
+    frameActivity({ kind: "tool_call", callId: "c1", name: "rg" }, "14:03"),
+  ).toEqual({
+    kind: "tool_call",
+    at: "14:03",
+    summary: "调用工具：rg",
+  });
+  expect(
+    frameActivity(
+      { kind: "tool_call_update", callId: "c1", status: "completed" },
+      "14:04",
+    ),
+  ).toEqual({
+    kind: "tool_call_update",
+    at: "14:04",
+    summary: "工具结果：completed",
+  });
+  const failedStatus = frameActivity({ kind: "status", status: "failed" }, "14:05");
+  expect(failedStatus).toEqual({
+    kind: "status",
+    at: "14:05",
+    summary: "状态：failed",
+  });
+});
+
+test("alarmDecision maps an alarm to one explicit acknowledge option", () => {
+  const mapped = alarmDecision(alarm("a1", "f1", "2026-12-25T10:00:00.000Z"));
+  expect(mapped).toEqual({
+    decisionId: "a1",
+    turnId: "alarm",
+    question: "告警 a1",
+    options: [{ optionId: "acknowledge", label: "确认已阅" }],
+  });
+});
+
+test("buildForemanState maps name, status priority, prompt/reply, activity and newest open alarm", () => {
+  const t1 = "2026-12-25T14:20:00.000Z";
+  const t2 = "2026-12-25T14:32:00.000Z";
+  const t3 = "2026-12-25T14:35:00.000Z";
+  const conversations: Record<string, ConversationSnapshot> = {
+    f1: {
+      factoryName: "Alpha",
+      entries: [
+        { sequence: 1, occurredAt: t1, role: "human", text: "第一条指令" },
+        { sequence: 2, occurredAt: t2, role: "foreman", text: "中间回复" },
+        { sequence: 3, occurredAt: t2, role: "human", text: "最新指令" },
+        { sequence: 4, occurredAt: t3, role: "foreman", text: "最新回复" },
+      ],
+      turn: { inFlight: false, humanSequence: 3 },
+    },
+  };
+  const alarms = [
+    alarm("old-open", "f1", "2026-12-25T14:25:00.000Z"),
+    alarm("acked", "f1", "2026-12-25T14:34:00.000Z", "2026-12-25T14:36:00.000Z"),
+    alarm("new-open", "f1", "2026-12-25T14:31:00.000Z"),
+    alarm("other", "f2", "2026-12-25T14:33:00.000Z"),
+  ];
+  const state = buildForemanState({
+    factories: [factory("f1", "Alpha"), factory("f2", "Sleepy", "sleeping"), factory("f3", "Working"), factory("f4", "Idle")],
+    conversations,
+    alarms,
+    workingFactoryIds: new Set(["f3"]),
+    activity: { f1: [{ kind: "thought", at: "14:21", summary: "思考：先列提纲" }] },
+    now: () => Date.parse("2026-12-25T15:00:00.000Z"),
+  });
+
+  expect(state.selectedFactoryId).toBe("f1");
+  expect(state.factories).toHaveLength(4);
+
+  const alpha = state.factories[0];
+  expect(alpha?.name).toBe("Alpha");
+  expect(alpha?.status).toBe("waiting");
+  expect(alpha?.statusText).toBe("待你确认");
+  expect(alpha?.prompt).toBe("最新指令");
+  expect(alpha?.reply).toBe("最新回复");
+  expect(alpha?.updatedAt).toBe(formatClockTime(Date.parse(t3)));
+  expect(alpha?.activity).toEqual([{ at: "14:21", summary: "思考：先列提纲" }]);
+  expect(alpha?.decision?.decisionId).toBe("new-open");
+  expect(alpha?.decision?.options).toEqual([{ optionId: "acknowledge", label: "确认已阅" }]);
+
+  const sleepy = state.factories[1];
+  expect(sleepy?.status).toBe("sleeping");
+  expect(sleepy?.statusText).toBe("休眠中");
+  expect(sleepy?.prompt).toBe("");
+  expect(sleepy?.reply).toBe("");
+  expect(sleepy?.decision?.decisionId).toBe("other");
+  expect(sleepy?.updatedAt).toBe(formatClockTime(Date.parse("2026-12-25T14:33:00.000Z")));
+
+  const working = state.factories[2];
+  expect(working?.status).toBe("working");
+  expect(working?.statusText).toBe("运行中");
+
+  const idle = state.factories[3];
+  expect(idle?.status).toBe("waiting");
+  expect(idle?.statusText).toBe("待命");
+  expect(idle?.decision).toBeNull();
+  expect(idle?.updatedAt).toBe(formatClockTime(Date.parse("2026-12-25T15:00:00.000Z")));
+
+  expect(buildForemanState({
+    factories: [],
+    conversations: {},
+    alarms: [],
+    workingFactoryIds: new Set(),
+  }).selectedFactoryId).toBeNull();
+});
+
+test("petAggregate and petActivityFor cover needs-attention, working and idle", () => {
+  const withAlarm = buildForemanState({
+    factories: [factory("f1", "Alpha")],
+    conversations: {},
+    alarms: [alarm("a1", "f1", "2026-12-25T14:00:00.000Z")],
+    workingFactoryIds: new Set(["f1"]),
+  });
+  expect(petAggregate(withAlarm, true)).toEqual({
+    mode: "needs-attention",
+    label: "待我处理 · 1",
+    count: 1,
+  });
+  expect(petAggregate(withAlarm, false).count).toBe(1);
+
+  const calm = buildForemanState({
+    factories: [factory("f1", "Alpha")],
+    conversations: {},
+    alarms: [],
+    workingFactoryIds: new Set(),
+  });
+  expect(petAggregate(calm, true)).toEqual({ mode: "working", label: "运行中", count: 0 });
+  expect(petAggregate(calm, false)).toEqual({ mode: "idle", label: "待命", count: 0 });
+
+  expect(petActivityFor(3, true)).toEqual({ mode: "needs-attention", label: "待我处理 · 3", count: 3 });
+  expect(petActivityFor(0, true)).toEqual({ mode: "working", label: "运行中", count: 0 });
+  expect(petActivityFor(0, false)).toEqual({ mode: "idle", label: "待命", count: 0 });
+});
