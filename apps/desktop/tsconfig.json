@@ -8,6 +8,8 @@
     "src/appearance.test.ts",
     "src/app-data.ts",
     "src/app-data.test.ts",
+    "src/preferences.ts",
+    "src/preferences.test.ts",
     "src/login.ts",
     "src/login.test.ts",
     "src/readiness.ts",

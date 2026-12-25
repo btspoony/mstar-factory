@@ -30,6 +30,7 @@ function journeyViewModel(rows: readonly FactoryRow[]): FactoryJourneyViewModel 
     curated: [],
     catalog: [],
     selectedEngine: null,
+    selectedEngineId: null,
     empty: false,
     guide: null,
     finished: false,
@@ -143,6 +144,10 @@ test("the first engine is the default, only it is created, and start is once", (
 
   flow.select("unknown");
   expect(flow.state().engine.id).toBe("dsh");
+
+  dsh.made[0].set({ selectedEngine: "DeepSeek Harness", selectedEngineId: "dsh" });
+  expect(flow.state().selectedEngine).toBe("DeepSeek Harness");
+  expect(flow.state().selectedEngineId).toBe("dsh");
 });
 
 test("selecting another engine detaches and disposes the old journey before it starts the new one", () => {

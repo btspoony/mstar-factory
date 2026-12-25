@@ -17,7 +17,21 @@ interface AppDataPaths {
   readonly artifacts: string;
   /** The signed updater's state. */
   readonly updates: string;
+  /** Per-factory roots, workspaces and Mindcore tenants. */
+  readonly factories: string;
+  /** The persisted driving-engine and model preference. */
+  readonly preferences: string;
 }
+
+/** One factory's app-owned directories, all below the host data directory. */
+export interface FactoryPaths {
+  readonly root: string;
+  readonly workspace: string;
+  readonly mind: string;
+}
+
+/** A single path segment: no separators, no parent traversal, bounded length. */
+const FACTORY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Absolute POSIX or Windows spelling; a relative path would make two processes disagree. */
 const ABSOLUTE = /^(?:[A-Za-z]:[\\/]|\/)/;
@@ -38,7 +52,18 @@ export function appDataPaths(dataDir: string | null): AppDataPaths | null {
     logs: `${root}/logs`,
     artifacts: `${root}/artifacts`,
     updates: `${root}/updates`,
+    factories: `${root}/factories`,
+    preferences: `${root}/preferences.json`,
   };
+}
+
+/** The directories of one factory, or `null` for an invalid id or a host without app data. */
+export function factoryPaths(dataDir: string | null, factoryId: string): FactoryPaths | null {
+  if (!FACTORY_ID.test(factoryId)) return null;
+  const paths = appDataPaths(dataDir);
+  if (paths === null) return null;
+  const root = `${paths.factories}/${factoryId}`;
+  return { root, workspace: `${root}/workspace`, mind: `${root}/mind` };
 }
 
 /**
