@@ -1,7 +1,19 @@
 # ADR: One factory, one tenant: the Mindcore physical boundary
 
-Status: proposed — awaiting implementation; the layout is fixed now so the Phase 0 factory directory already respects it and Phase 1 opens the store in place. The single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` in-process, pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`); Mindcore itself remains a port with a fake adapter (`packages/node/src/ports/mindcore.ts`), and Mindcore reasoning routing through `agents-hub` is pending.
+Status: proposed — awaiting implementation; aligned with v0.3 Attention Hub (`OD-002`) cross-platform multi-process Mindcore direction. The single-process NSH cutover landed with PR #108/#109/#112/#118/#119 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` `0.3.0` with `all-drivers` in-process, `factory-exec` native bridge, and pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`). Mindcore itself remains a port with a fake adapter (`packages/node/src/ports/mindcore.ts`); `mindcore-nshm`, `ingestStep`, and `adoptionRoute` are not yet implemented at `05e97d98`.
 Date: 2026-12-01
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore and 5-point FS boundary record for `mindcore-nshm`
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), the physical isolation boundary remains one authoritative Mindcore tenant per Factory, while the **single-process, single-owner runtime constraint is superseded** by cross-platform multi-process Mindcore access (macOS / Linux / Windows; zero Unix socket, zero daemon, zero TCP port):
+
+- **NSH desktop main process (Hub + Canvas + resident chief assistant):** links `mindcore-nshm` in-process (planned for Track V1 under the 5-point `.agents/AGENTS.md` filesystem boundary record in the v0.3 master ADR), accessing `Hub Mind` (`${dataDir}/hub/mind/`) and `Factory Mind` (`${dataDir}/factories/<id>/mind/`) strictly inside the existing `${dataDir}` root of `apps/desktop/nsh.json`. The Hub acts as administrator and serial write-convergence point (`principal` grants/revocations, serial `review` / `absorb` / `ingestStep`, cross-Mind `adopt`).
+- **Concurrent `hc` `orche` / `pm` terminals:** open the multi-process-safe store directly via upstream pure-Rust `mindcore-mcp` (stdio) or `mindcore-cli` (`mindcore` `t1tr`, `pm-b-multiprocess`), scoped by `authority_root`, `tenant`, `mind_id`, and `principal_id` to least-privilege `recall` + `knowledge_read` + `capture`. Desktop restarts do not interrupt terminal Mindcore access.
+- **Shipped baseline at `05e97d98`:** `apps/desktop/nsh.json` ships four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`). Neither `mindcore-nshm`, `ingestStep`, nor `adoptionRoute` exists in `apps/` or `packages/` yet.
+- **Teardown proof terminology:** closing an `agents-hub-nshm` external Harness session reports `ReclaimProofView` mapped to `ExternalBrainReclaimProof` (`pgid: number | null`, `treeState: "gone" | "alive" | "unverified" | null` in `packages/hub/src/external-brain-port.ts`).
+
+The original 2026-12-01 decision text below is preserved for lineage.
 
 ## Cutover status
 

@@ -1,8 +1,19 @@
 # ADR: The factory is positioned as a third layer — not a harness, not only an orchestrator
 
-Status: proposed — decided; PRD §1 has not yet been rewritten in these terms, and the Foreman brain slot now runs on external Harnesses through `agents-hub` rather than a fixed dsh profile.
+Status: proposed — updated for v0.3 Attention Hub (`OD-002`): adds the top-level **human-attention chief assistant layer** above Factories and clarifies **`Foreman = mstar-harness orche`**. Historical three-layer positioning prose is preserved below.
 Date: 2026-12-02
-Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — Foreman brain and Mindcore reasoning on `agents-hub`, `hc` locked as sole worker control plane
+Related: [v0.3 Attention Hub and multi-process Mindcore](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — defines the top-level Hub chief assistant (`Xiao Xing`), `Foreman = mstar-harness orche`, and terminology rules; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — external Harness runtime and `hc` worker control plane
+
+## v0.3 Layer Clarification (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), the stack explicitly includes a top-level **Attention Hub / chief assistant layer** above the per-project production lines:
+
+1. **Human-attention chief assistant layer (Hub + Pet):** One resident assistant persona (default customizable name `Xiao Xing`, unified with the `64×64` Pet overlay) operating over persistent `hub_inbox`/`hub_outbox`, zero-LLM gating, and L0/L1/L2 triage across all Factories. It owns owner attention and escalation presentation, never worker execution.
+2. **Factory (production line):** Single-process Native Shell + `mstar-store` (sole SQLite writer for orders, `hub_inbox`/`hub_outbox`, Archive, and alarms) paired with cross-platform multi-process Mindcore memory (`mindcore-nshm` + upstream `mindcore-mcp`/`mindcore-cli`).
+3. **Foreman (`mstar-harness` `orche`):** Each Factory's interactive line supervisor running in `hc` with `--keep` (and Codex `--no-daemon`), orchestrating `pm` / `mgr` / `drt` through the installed MStar Harness plugin and reporting back via `hc events --json` and atomic `workspace/outbox/` drops.
+4. **Harness:** The external execution environment around one model (OMP, OpenCode, Codex, etc.), managing its own credentials and tools.
+
+Per v0.3 terminology rules, product UI and new docs avoid organ metaphors (e.g. "brain") and never label a driving engine `"Agents Hub"`. The historical three-layer analysis below is kept for decision lineage.
 
 ## Problem
 

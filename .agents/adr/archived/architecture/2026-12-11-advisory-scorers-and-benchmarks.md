@@ -1,6 +1,7 @@
 # ADR: Scorers and benchmarks are an advisory evaluation layer
 
-Status: proposed — awaiting owner approval of evaluation scope and the tracked definition location; no implementation is authorized.
+Status: proposed — archived before implementation; superseded conflict with 2026-12-01-factory-and-harness-lifecycle-authority.md
+Archived: 2026-12-25 — Conflicts directly with proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md, which forbids reading or writing .mstar/store.db.
 Date: 2026-12-11
 
 ## Problem

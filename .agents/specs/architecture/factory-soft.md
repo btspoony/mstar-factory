@@ -20,7 +20,7 @@ The contract is checked statically. `design-system/validate-ux-contract.mjs` use
 
 The gate is a semantic check of declared intent. It does not render, measure, compute contrast, run a screen reader or observe a running animation; a passing run certifies the declaration, never a surface. Surface-level checks stay with the control that adapts a pattern.
 
-Permission, plan-review, run-drawer, trace and parallel-lane presentations are not implemented and have no grant, plan or meter authority behind them. They are future candidates under [Factory work surfaces](../../adr/proposed/feature/2026-12-13-factory-work-surfaces.md) and follow their own data gates; the contract does not describe them as present.
+Permission, plan-review, run-drawer, trace and parallel-lane presentations are not implemented and have no grant, plan or meter authority behind them. For v0.3 Attention Hub (`OD-002`), **Layout 3a (large Canvas main stage `1360×860+`, degrading to `720×560`, paired with the collapsible resident chief assistant feed and unified `64×64` Pet overlay)** is elevated as the target primary surface under [v0.3 Attention Hub ADR](../../adr/proposed/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) and [Factory work surfaces](../../adr/proposed/feature/2026-12-13-factory-work-surfaces.md); Charts and gamified scoreboards remain deferred. Component design may consult `https://designme.dev/` strictly within existing Factory Soft and `design-system/THIRD-PARTY-NOTICES.md` boundaries (no non-MIT assets), and that source note stays in repository records only — never in product UI copy.
 
 ## Invariants
 

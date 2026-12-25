@@ -1,8 +1,19 @@
 # ADR: hc isolation between factories — shared core plus `factory_id` labels
 
-Status: proposed — decided and implemented through `factory-exec`: the closed seven-key label set, the Rust-side `herdr.*` refusal, the per-operation label re-check before send, read and kill, and the test-only socket rule are built and tested, but no factory has yet run two cells under one `hc` core, and the reconciliation sweep, the residue cleanup UI, full `dispatch_id` fencing, commit/push/PR automation and takeover polish are still unbuilt
+Status: proposed — decided, implemented through `factory-exec` at `05e97d98`, and aligned with v0.3 Attention Hub (`OD-002`): the closed seven-key label set, Rust-side `herdr.*` refusal, per-operation label re-check before send, read, and kill, and test-only socket rule are built and tested. Still unbuilt: multi-cell runs under one `hc` core, reconciliation sweep, residue cleanup UI, full open-attempt `dispatch_id` fencing, commit/push/PR automation, takeover polish, and v0.3 interactive `hc` `orche` sessions.
 Date: 2026-12-01
 Depends on: `proposed/process/2026-12-01-human-takeover-as-factory-state.md` (A-9), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [mstar-intent v1 cross-engine dispatch](2026-12-25-mstar-intent-v1-cross-engine-dispatch.md), [factory-exec opaque native boundary](2026-12-25-factory-exec-opaque-native-boundary.md)
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+
+- **Interactive `hc` `orche` direction vs shipped `-p` workers:** at `05e97d98`, `apps/desktop/ext/factory-exec/src/hc.rs` supports optional `keep: bool` (`--keep`) while `profile_argv` launches one-shot print-mode workers (`claude -p`, `pi -p`, `omp -p`). Proposed v0.3 launches persistent interactive `hc` `orche` line supervisors automatically with `--keep`, Codex `--no-daemon`, and `first_message.sent` confirmation (no raw `hc --keep` toggle or CLI string exposed in product UI), reporting uplink state via `hc events --json --label owner_app=mstar-factory` and atomic `${dataDir}/factories/<id>/workspace/outbox/` drops ingested into `mstar-store` `hub_inbox`.
+- **`dispatch_id` consistency:** the receiver always owns `dispatch_id` (`mstar-intent/v1` has no `dispatch_id` field). Currently `packages/hub/src/foreman-intent.ts` receives `context.dispatchId` as input (`admitIntent`, `intentIdFor`), while `apps/desktop/src/single-process-hub.ts` (`nextIntentContext`) sets `orderId = factoryIdValue` and synthesizes `${orderId}/${cellId}/${attemptNo}`; the full `dispatch_attempt` schema specified in this ADR and `2026-12-02-work-order-dispatch-reliability.md` uses `<order_id>/<cell_id>/<attempt_no>`, and full open-attempt `dispatch_id` fencing across gate, commit, and push remains unbuilt.
+- **Native boundary unchanged:** production never sets `HC_SESSION` or `HC_SOCKET`, `owner_app` stays `"mstar-factory"`, `herdr.*` keys stay refused in Rust, and `apps/desktop/nsh.json` keeps JS `process`/`network` empty across its four shipped dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0`, `factory-exec`).
+
+The original 2026-12-01 decision text below is preserved for lineage.
 
 ## Problem
 

@@ -17,12 +17,21 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15
-    # The AppKit development host is the slowest cold NSH build.
-    timeout-minutes: 30
+    # Cold AppKit NSH build, updater-native tests, and pnpm e2e exceeded 30 min (run 51752061122).
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
@@ -44,11 +53,21 @@ jobs:
 
   package:
     runs-on: macos-15
-    timeout-minutes: 20
+    # Leave headroom for cold release builds so packaging does not time out mid-compile.
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: ./.github/actions/install-nsh
         with:
           version: v0.10.1

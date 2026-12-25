@@ -1,8 +1,18 @@
 # ADR: A factory sleeps only on explicit request, with zero active cells
 
-Status: proposed — the pending-intent gate is delivered: `requestSleep` requires the caller's pending-intent collection and refuses sleep for active cells or pending intents (`packages/node/src/domain/pipeline.ts:89-107`); the layered wake path, `agents-hub` brain-session drain on sleep and its L1/L2 measurements remain pending.
+Status: proposed — updated for v0.3 Attention Hub (`OD-002`): **idle external Harness sessions may be reclaimed automatically while preserving 0-token `hub_inbox` listening and keeping the single-process NSH application alive**. The pending-intent gate (`requestSleep` in `packages/node/src/domain/pipeline.ts:89-107`) remains landed.
 Date: 2026-12-01
-Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (owns the `agents-hub` Foreman brain sessions closed on sleep) and [single-process factory runtime](../../proposed/architecture/2026-12-08-single-process-factory-runtime.md) (sleep as in-process scheduling of the factory runtime while `hc` workers stay external)
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — automatic idle session reclaim with 0-token Inbox listening; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (owns external Harness session teardown via `ExternalBrainReclaimProof`) and [single-process factory runtime](../../proposed/architecture/2026-12-08-single-process-factory-runtime.md) (sleep as in-process scheduling while `hc` workers stay external)
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), distinguish **explicit Factory sleep** from **automatic idle session reclamation**:
+
+- **Automatic idle session reclaim (allowed in v0.3):** When no turn is in flight and the idle bound expires, the Hub may automatically close idle `agents-hub-nshm` external Harness sessions (verifying `ExternalBrainReclaimProof` with `treeState === "gone"`) to free memory and compute while keeping the **single-process NSH application alive** and **0-token `hub_inbox` / `hc events` / `workspace/outbox/` listening active**.
+- **Explicit Factory sleep (unchanged precondition):** Transitioning a Factory itself to `sleeping` (halting its line supervision) still requires empty `active_cells` and zero pending intents.
+- **No OSC 7501 dependence:** Wake and status transitions continue to rely on explicit user intent, `hc events --json`, and atomic `workspace/outbox/` drops — never OSC 7501 parsing.
+
+The original 2026-12-01 decision text below is preserved for lineage.
 
 ## Problem
 

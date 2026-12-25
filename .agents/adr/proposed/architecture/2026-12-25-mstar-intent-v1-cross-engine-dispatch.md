@@ -1,9 +1,20 @@
 # ADR: mstar-intent v1 — cross-engine Foreman dispatch as one fenced JSON block, owned by the receiver
 
-Status: proposed — owner-approved and built: the strict parser, receiver-side admission, the intent-before-effect outbox, the A-13 base-HEAD helpers and the reclamation, repair, wrapping and `structured_shot` helpers are tested exports of `packages/hub/src/foreman-intent.ts`, and the hub wires the Foreman turn into parse, admission and dispatch and runs the base-HEAD gate; deferred to a later track are the turn repair loop, `structured_shot` profile execution, worker-output wrapping at the Foreman hand-off and `ReclaimProof` judging at `agents-hub` session close, and still unbuilt are the reconciliation sweep, the residue cleanup UI, full `dispatch_id` fencing, commit/push/PR automation and takeover polish
+Status: proposed — owner-approved, built at `05e97d98`, and aligned with v0.3 Attention Hub (`OD-002`): the strict `mstar-intent/v1` parser, receiver-side admission, intent-before-effect outbox, A-13 base-HEAD helpers, and reclamation/repair/wrapping/`structured_shot` helpers are tested exports of `packages/hub/src/foreman-intent.ts`; the hub wires turns into parse, admission, dispatch, and base-HEAD gating. Deferred: turn repair loop, `structured_shot` profile execution, worker-output wrapping at hand-off, `isReclaimedProof` call site at session close, reconciliation sweep, residue cleanup UI, full `dispatch_id` fencing, commit/push/PR automation, takeover polish, and v0.3 interactive `hc` `orche` dispatch.
 Date: 2026-12-25
 Depends on: `proposed/architecture/2026-12-12-foreman-dsh-hc-boundary.md`, `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`, `proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md` (A-13), `proposed/architecture/2026-12-01-foreman-no-shell-boundary.md` (A-10)
-Related: `proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md` — the only path a `dispatch` intent takes to a worktree or a worker
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — Hub chief assistant, `hub_inbox`/`hub_outbox`, and interactive `hc` `orche` direction; `proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md` — the only path a `dispatch` intent takes to a worktree or a worker
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+
+- **Shipped v0.2 (`05e97d98`) vs proposed v0.3:** today `apps/desktop/src/single-process-hub.ts` dispatches single-cell (`main` default) one-shot `-p` workers through `factory-exec` (`apps/desktop/ext/factory-exec/src/hc.rs`, which already accepts optional `keep: bool` for `--keep`). Proposed v0.3 moves line supervision to interactive `hc` `orche` sessions (automatic `--keep`, Codex `--no-daemon`, `first_message.sent` confirmation) with `hc events --json --label owner_app=mstar-factory` and atomic `${dataDir}/factories/<id>/workspace/outbox/` drops ingested into `mstar-store` `hub_inbox`.
+- **`ExternalBrainReclaimProof` contract (exact shipped types):** `packages/hub/src/external-brain-port.ts` exports `ExternalBrainReclaimProof { readonly pgid: number | null; readonly treeState: "gone" | "alive" | "unverified" | null }`. `apps/desktop/src/agents-hub-brain.ts` maps `ReclaimProofView` into that shape (`"gone"` and `"zombies_only"` → `"gone"`, `"alive"` → `"alive"`, anything else → `"unverified"`, `pgid: null`). `isReclaimedProof` in `packages/hub/src/foreman-intent.ts` remains a tested helper whose `ReclaimProofLike` accepts `class` / `tree_exit` and is not yet called at session close.
+- **Native module baseline:** `apps/desktop/nsh.json` ships four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`). `mindcore-nshm` is planned for Track V1 under the 5-point FS boundary record in the v0.3 master ADR.
+- **Cross-reference alignment:** `2026-12-24-agents-hub-external-brain-runtime.md` is now aligned with `ExternalBrainReclaimProof` / `ReclaimProofView`.
+
+The original 2026-12-25 decision text below is preserved for lineage.
 
 ## Problem
 
@@ -84,5 +95,5 @@ One measured fact shapes the rest: a worker's permission mode is not a commit ba
 - **The permission default is not a boundary.** On a host with `auto_review`, a worker can commit; the base-HEAD check is what catches it (A-13).
 - **One repair is one more turn.** A rejected first parse costs a full model turn on the slowest engine. Accepted: none were needed in the spike, and the alternative is a refused dispatch.
 - **`zombies_only` rests on an upstream classification.** Accepting it relies on `agents-hub` classifying a `zombies_only` tree whose cleanup is done as `Reclaimed`; `Alive` is still rejected, and a recurrence is reported upstream.
-- **One earlier record still says `tree_exit == Gone` literally.** `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` was not revised here; its criterion holds under the class reading, and aligning its wording is a follow-up.
+- **Earlier record alignment:** `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` previously stated `tree_exit == Gone` literally and has been aligned to `ReclaimProofView` → `ExternalBrainReclaimProof` (`treeState === "gone"`, normalizing `"gone"` and `"zombies_only"`).
 - **Four seams are helpers without callers.** Until the turn repair loop, the `structured_shot` profile, the worker-output wrapping and the session-close `ReclaimProof` judging are wired, a malformed block ends the turn unrepaired, worker text reaches the Foreman unwrapped, and a closed `agents-hub` session is not judged by `isReclaimedProof`. Each helper exists and is tested, so closing a seam is a call-site change, not new logic.

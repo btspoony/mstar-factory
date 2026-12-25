@@ -1,11 +1,23 @@
 # ADR: Treat Workspace, Canvas, Charts and playful rendering as separate future surfaces with their own evidence
 
-Status: proposed — no surface, chart, canvas or gamified rendering is implemented; this record fixes the conditions under which each may be designed later, so no plan imports a template, invents data, or treats an upstream demo as an approved product screen.
+Status: proposed — updated for v0.3 Attention Hub (`OD-002`): **Layout 3a (large Canvas main stage + collapsible resident assistant feed)** is elevated to the v0.3 primary surface, replacing the earlier compact-only console assumption while preserving all honest-data, plain-list fallback, and licensing red lines. Charts and gamified scoreboards remain deferred.
 Date: 2026-12-13
-Scope: Future presentation directions beyond the confirmed console and Pet surfaces. It does not authorize implementation, new windows, storage or permissions.
+Scope: Presentation surfaces for v0.3 and future directions beyond the v0.2 console and Pet baseline. Does not authorize non-MIT assets, new window kinds, or fabricated metrics.
 Depends on: [Factory Soft design language](../../implemented/architecture/2026-12-13-factory-soft-design-language.md) for the pinned source, catalog and licence boundary.
 Notice: [design-system/THIRD-PARTY-NOTICES.md](../../../../design-system/THIRD-PARTY-NOTICES.md)
-Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) governs `agents-hub` discovery and external brain sessions behind Foreman surfaces; [guided onboarding](../../implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs first-use setup through `agents-hub` discovery with no DSH profile setup steps.
+Related: [v0.3 Attention Hub and multi-process Mindcore](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) promotes Layout 3a Canvas + unified assistant feed + minimal 5-item node briefing drawer + browser `MStar View` split; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) governs `agents-hub` discovery and external Harness sessions; [guided onboarding](../../implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md) governs first-use setup through `agents-hub` discovery with no DSH profile setup steps.
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) (`OD-002`, prototype `p2`):
+
+- **Canvas becomes the v0.3 primary surface (Layout 3a).** Default wide layout is `1360×860+` (**large Canvas main stage ~70%** + **collapsible resident Hub chief assistant feed ~30%**), degrading gracefully to `720×560` as a switchable single-primary pane without losing any action. Multi-Factory clusters and concurrent `orche` sessions sharing a single Mindcore card render with event-backed edges only (no inferred or decorative wiring).
+- **Minimal 5-item Node Briefing drawer + browser `MStar View` split.** Do not rebuild a heavy review workbench inside NSH. The node drawer holds only identity/real elapsed time, <= 3-line conclusion/blocker, inline L2 decision card (when pending, no preselection), 3 exit buttons (open `MStar View` in system browser, take over in Herdr, view project Mind), and default-collapsed technical details.
+- **Unified assistant & Pet surface.** The resident Hub chief assistant and floating `64×64` Pet overlay remain one persona (user-customizable name, default `Xiao Xing`). Two-window ceiling stands.
+- **Preserved red lines.** Honest event-backed data only (zero fake percentages, ETA, or cost), plain text **list fallback** always available alongside Canvas, keyboard focus ring (`#ffcb91`), `prefers-reduced-motion: reduce` complete static state, and zero forbidden engine/organ labels.
+- **DesignMe consultation rule (repository records only):** Component design may consult `https://designme.dev/` strictly within existing Factory Soft and [`design-system/THIRD-PARTY-NOTICES.md`](../../../../design-system/THIRD-PARTY-NOTICES.md) boundaries (no non-MIT assets, Factory-owned markup only). This reference note belongs strictly in repository records and **must never appear in product UI copy**.
+
+The historical ITER 10 assessment and direction analysis below are preserved for decision history.
 
 ## Problem
 
@@ -37,7 +49,7 @@ Four directions are recorded, each with a concrete future use, its identity and 
 
 **Identity and data.** Nodes keyed by `factoryId`, `runId` and `turnId`; edges exist only where an event states a parent/child or hand-off relation. Requires event-backed topology with timestamps and terminal states. No inferred edges, no decorative wiring as fact.
 
-**Trigger.** A proven event stream carries run lineage for at least two concurrent runs, and the owner asks for an overview that lists cannot provide.
+- **Trigger (v0.3 satisfied by design; Track V1–V3 target).** Multi-Factory and concurrent `orche` event streams (`hc events --json` + `hub_inbox` / `outbox/`) supply observed parent/child and hand-off lineage, and the owner explicitly approved Layout 3a (`OD-002`). Implementation proceeds in Track V3 after Track V1 establishes the event kernel.
 
 **Fallback.** Rows and a timeline — the attention queue or an event-backed run list — with the same facts and no spatial claim. Canvas is never the only route to a decision.
 

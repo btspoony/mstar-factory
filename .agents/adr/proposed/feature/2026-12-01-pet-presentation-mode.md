@@ -1,12 +1,24 @@
 # ADR: The pet is one aggregated dock from Phase 0; standalone edge-docked pets are a later client preference
 
-Status: proposed — awaiting implementation; the `PetDock.tsx` worker shell and the `overlay` pet window in `apps/desktop/App.tsx` have landed with the single-process NSH cutover (PR #108/#109/#112), while the multi-factory badge switcher and live factory-state binding remain pending. The pet is built for the application the shell record decides rather than rebuilt from the shell being replaced, and Phase 1 still adds factories without rebuilding the window.
+Status: proposed — aligned with v0.3 Attention Hub (`OD-002`): **the `64×64` Pet overlay is unified with the single resident Hub chief assistant persona (customizable display name defaulting to `Xiao Xing`), receiving live state pushes and jumping directly to pending L2 cards**. The `PetDock.tsx` worker shell and the `overlay` pet window in `apps/desktop/App.tsx` landed with PR #108/#109/#112; the unified persona binding, live state bubble, L2 jump, and residency measurements remain pending for v0.3.
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md (the pet is an overlay window of the application, which renders native views and carries no system webview)
+Related: [v0.3 Attention Hub and multi-process Mindcore](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — unified `Xiao Xing` persona, L2 gating, and two-window ceiling
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), the Pet evolves from a multi-factory badge shell into the compact surface of the Hub's single chief assistant:
+
+- **One unified persona:** the single resident Hub chief assistant (driven via `agents-hub-nshm`, never recreated per Factory or per topic) and the floating `64×64` Pet overlay share one identity and persona.
+- **Customizable name:** the display name is user-customizable and defaults to **`Xiao Xing`** in localized UI.
+- **Live state bubble and direct L2 jump:** live operational state — active line count, pending L2 decisions, deliverable arrivals, and blockers — pushes directly from the zero-LLM Inbox gate / Hub bus to the Pet status bubble. Clicking the Pet focuses the existing main Hub window and jumps directly to the active L2 decision card when one is pending.
+- **Two-window ceiling preserved:** strictly one main Hub/Canvas window (Layout 3a) plus one non-activating `64×64` `overlay` Pet window (`apps/desktop/nsh.json` `windows.max: 2`).
+
+The original 2026-12-01 decision text and cutover record below are preserved for lineage.
 
 ## Cutover status
 
-**Landed with PR #108/#109/#112:** the single-process NSH application mounts one `overlay` pet window in `apps/desktop/App.tsx` (`kind="overlay"`, `pointerEvents="box-none"`, 64 × 64) containing the `PetDock.tsx` worker shell: a press opens the existing console and a drag moves the window without focusing the console; the pet window is toggled by the global shortcut; `apps/desktop/src/components/PetDock.test.tsx` exercises the shell through `apps/desktop/probes/pet-overlay/App.tsx`; `apps/desktop/nsh.json` grants the `overlay` window kind with `normal` and `aboveDock` levels (`max: 2`), and `macos.activationPolicy: "regular"` shows the Dock icon. The pure-domain Hub core and in-process bus are mounted by `apps/desktop/src/single-process-hub.ts` over `mstar-store`; `agents-hub-nshm` is linked in-process.
+**Landed with PR #108/#109/#112/#118/#119:** the single-process NSH application mounts one `overlay` pet window in `apps/desktop/App.tsx` (`kind="overlay"`, `pointerEvents="box-none"`, 64 × 64) containing the `PetDock.tsx` worker shell: a press opens the existing console and a drag moves the window without focusing the console; the pet window is toggled by the global shortcut; `apps/desktop/src/components/PetDock.test.tsx` exercises the shell through `apps/desktop/probes/pet-overlay/App.tsx`; `apps/desktop/nsh.json` lists four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`), grants the `overlay` window kind with `normal` and `aboveDock` levels (`max: 2`), keeps JS `process`/`network` empty and `capabilities.fs` at `["${dataDir}"]`, and sets `macos.activationPolicy: "regular"`. The pure-domain Hub core and in-process bus are mounted by `apps/desktop/src/single-process-hub.ts` over `mstar-store`.
 
 **Still pending:** the multi-factory badge switcher, live factory-state binding of the pet to the in-process Hub bus (`packages/hub/src/bus.ts`), measured pet resident size and ten-minute hidden-window residency proof, and full VoiceOver/hotkey native acceptance. The pet currently shows only the worker shell and claims no factory, connection, activity or badge state.
 
