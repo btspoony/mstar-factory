@@ -186,7 +186,7 @@ fn label_validation_enforces_closed_set_and_consistency() {
     numeric_attempt["attempt_no"] = json!(1);
     assert_eq!(hc::validated_labels(&numeric_attempt).unwrap_err(), Code::LabelInvalid);
 
-    for role in ["worker", "gate", "inspector"] {
+    for role in ["orche", "pm", "mgr", "drt", "worker", "gate", "inspector"] {
         let mut role_labels = valid_labels();
         role_labels["session_role"] = json!(role);
         assert!(hc::validated_labels(&role_labels).is_ok(), "role {role}");
@@ -1325,9 +1325,13 @@ fn scratch_hc_probe_labels_list_read_send_kill() {
     let version = probe["version"].as_str().unwrap();
     assert!(hc::version_supported(version), "version {version}");
     let capabilities = probe["capabilities"].as_array().unwrap();
-    assert_eq!(capabilities.len(), 5);
+    assert!(capabilities.len() >= 5, "capabilities: {capabilities:?}");
     for capability in hc::TERMINAL_CAPABILITIES {
         assert!(capabilities.contains(&json!(capability)), "missing {capability}");
+    }
+    let optional = probe["optionalCapabilities"].as_array().unwrap();
+    for cap in optional {
+        assert!(capabilities.contains(cap), "optional cap missing from capabilities: {cap}");
     }
 
     let labels = hc::validated_labels(&valid_labels()).unwrap();
@@ -1652,7 +1656,8 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
         })
         .to_string(),
     ));
-    assert_eq!(sent, json!({"sent": true}));
+    assert_eq!(sent["sent"], true);
+    assert!(sent.get("turn").is_some(), "expected turn in SendResult: {sent}");
 
     let mut saw_echo = false;
     let start = Instant::now();
@@ -1706,4 +1711,590 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
         .to_string(),
     ));
     assert_eq!(killed, json!({"killed": true, "state": "finished"}));
+}
+
+// --- V2 Track tests -----------------------------------------------------------------
+
+#[test]
+fn interactive_profile_argv_excludes_print_flags_and_adds_codex_no_daemon() {
+    assert_eq!(
+        hc::interactive_profile_argv("codex", &[]).unwrap(),
+        vec!["codex", "--no-daemon"]
+    );
+    assert_eq!(
+        hc::interactive_profile_argv("codex", &["--no-daemon".into(), "--model".into(), "o3".into()])
+            .unwrap(),
+        vec!["codex", "--no-daemon", "--model", "o3"]
+    );
+    for profile in ["claude", "opencode", "dsh", "pi", "omp"] {
+        let argv = hc::interactive_profile_argv(profile, &[]).unwrap();
+        assert_eq!(argv, vec![profile]);
+        assert!(!argv.iter().any(|a| matches!(a.as_str(), "-p" | "exec" | "headless" | "run")));
+    }
+    assert_eq!(
+        hc::interactive_profile_argv("gemini", &[]).unwrap_err(),
+        Code::WorkerProfileUnsupported
+    );
+    for bad_arg in ["-p", "--print", "--headless", "exec", "headless", "run", "", "bad\0arg", "a\nb", "a\rb"] {
+        assert_eq!(
+            hc::interactive_profile_argv("claude", &[bad_arg.to_string()]).unwrap_err(),
+            Code::InvalidInput,
+            "extra arg {bad_arg:?}"
+        );
+    }
+    let too_many: Vec<String> = (0..33).map(|i| format!("arg{i}")).collect();
+    assert_eq!(
+        hc::interactive_profile_argv("omp", &too_many).unwrap_err(),
+        Code::InvalidInput
+    );
+    let overlong = vec!["a".repeat(513)];
+    assert_eq!(
+        hc::interactive_profile_argv("omp", &overlong).unwrap_err(),
+        Code::InvalidInput
+    );
+    assert_eq!(
+        hc::interactive_profile_argv("claude", &["--prompt".into(), "run".into()]).unwrap(),
+        vec!["claude", "--prompt", "run"]
+    );
+}
+
+#[test]
+fn mindcore_env_allowlist_and_wrap_argv() {
+    assert!(hc::validated_mindcore_env(None).unwrap().is_empty());
+    assert!(hc::validated_mindcore_env(Some(&json!(null))).unwrap().is_empty());
+    assert_eq!(
+        hc::validated_mindcore_env(Some(&json!("not-obj"))).unwrap_err(),
+        Code::InvalidInput
+    );
+    let valid = json!({
+        "MINDCORE_PRINCIPAL_ID": "p1",
+        "MINDCORE_AUTHORITY_ROOT": "/tmp/auth",
+        "MINDCORE_JOURNAL_DIR": "/tmp/journal",
+        "MINDCORE_TENANT": "t1",
+        "MINDCORE_MIND_ID": "m1",
+    });
+    let pairs = hc::validated_mindcore_env(Some(&valid)).unwrap();
+    assert_eq!(pairs.len(), 5);
+    assert_eq!(pairs[0], ("MINDCORE_AUTHORITY_ROOT".into(), "/tmp/auth".into()));
+    let wrapped = hc::wrap_env_argv(&pairs, vec!["codex".into(), "--no-daemon".into()]);
+    assert_eq!(wrapped[0], "env");
+    assert!(wrapped.contains(&"MINDCORE_TENANT=t1".to_string()));
+    assert_eq!(&wrapped[wrapped.len() - 2..], &["codex", "--no-daemon"]);
+
+    assert_eq!(
+        hc::validated_mindcore_env(Some(&json!({"PATH": "/evil"}))).unwrap_err(),
+        Code::InvalidInput
+    );
+    assert_eq!(
+        hc::validated_mindcore_env(Some(&json!({"MINDCORE_TENANT": "bad\nval"}))).unwrap_err(),
+        Code::InvalidInput
+    );
+    assert_eq!(
+        hc::validated_mindcore_env(Some(&json!({"MINDCORE_TENANT": "bad\0val"}))).unwrap_err(),
+        Code::InvalidInput
+    );
+    assert_eq!(
+        hc::validated_mindcore_env(Some(&json!({"MINDCORE_TENANT": 123}))).unwrap_err(),
+        Code::InvalidInput
+    );
+}
+
+#[test]
+fn shell_fallback_detection_covers_posix_and_windows_shells() {
+    for shell in [
+        "zsh",
+        "-zsh",
+        "/bin/zsh",
+        "bash",
+        "-bash",
+        "/usr/bin/bash",
+        "sh",
+        "-sh",
+        "fish",
+        "dash",
+        "pwsh",
+        "pwsh.exe",
+        "powershell",
+        "powershell.exe",
+        "cmd",
+        "cmd.exe",
+        "C:\\Windows\\System32\\cmd.exe",
+    ] {
+        assert!(
+            hc::is_shell_fallback_argv(&[shell.to_string()]),
+            "expected shell fallback for {shell:?}"
+        );
+    }
+    for agent in ["omp", "codex", "claude", "/usr/local/bin/pi", "env", "opencode", "dsh"] {
+        assert!(
+            !hc::is_shell_fallback_argv(&[agent.to_string()]),
+            "did not expect shell fallback for {agent:?}"
+        );
+    }
+    assert!(!hc::is_shell_fallback_argv(&[]));
+}
+
+#[test]
+fn run_session_contract_for_interactive_and_template_modes() {
+    let labels = hc::validated_labels(&valid_labels()).unwrap();
+
+    // Interactive mode never fabricates firstMessageSent even if response had first_message.
+    let mut raw_resp = serde_json::Map::new();
+    raw_resp.insert("address".into(), json!("t9"));
+    raw_resp.insert("name".into(), json!("orche-1"));
+    raw_resp.insert("state".into(), json!("live"));
+    raw_resp.insert("first_message".into(), json!({"sent": true}));
+
+    let interactive = hc::build_session_result(false, "codex", "orche-1", true, &labels, &raw_resp).unwrap();
+    assert_eq!(interactive["mode"], "interactive");
+    assert_eq!(interactive["keep"], true);
+    assert_eq!(interactive["readyWaitMs"], 10_000);
+    assert_eq!(interactive["isTemplateRun"], false);
+    assert!(interactive["firstMessageSent"].is_null());
+
+    let interactive_claude = hc::build_session_result(false, "claude", "orche-1", true, &labels, &raw_resp).unwrap();
+    assert_eq!(interactive_claude["readyWaitMs"], 2_000);
+
+    // Template mode sets isTemplateRun/firstMessageSent ONLY when hc reports first_message.sent.
+    let tpl_sent = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &raw_resp).unwrap();
+    assert_eq!(tpl_sent["mode"], "template");
+    assert_eq!(tpl_sent["isTemplateRun"], true);
+    assert_eq!(tpl_sent["firstMessageSent"], true);
+
+    let mut tpl_unsent_resp = raw_resp.clone();
+    tpl_unsent_resp.insert("first_message".into(), json!({"sent": false, "reason": "blocked"}));
+    let tpl_unsent = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &tpl_unsent_resp).unwrap();
+    assert_eq!(tpl_unsent["isTemplateRun"], true);
+    assert_eq!(tpl_unsent["firstMessageSent"], false);
+
+    let mut tpl_missing_resp = raw_resp.clone();
+    tpl_missing_resp.remove("first_message");
+    let tpl_missing = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &tpl_missing_resp).unwrap();
+    assert_eq!(tpl_missing["isTemplateRun"], true);
+    assert!(tpl_missing["firstMessageSent"].is_null());
+
+    // Cell role with repoHandle only (no worktreeHandle) must be rejected.
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        code_of(hc::run_session(
+            &json!({
+                "repoHandle": repo_handle,
+                "workerProfile": "omp",
+                "labels": valid_labels(),
+            })
+            .to_string()
+        )),
+        "INVALID_INPUT"
+    );
+
+    // Template mode rejects non-empty mindcoreEnv rather than dropping it silently.
+    let mut orche_labels = valid_labels();
+    orche_labels["session_role"] = json!("orche");
+    assert_eq!(
+        code_of(hc::run_session(
+            &json!({
+                "repoHandle": repo_handle,
+                "templateName": "reviewer",
+                "task": "review code",
+                "mindcoreEnv": { "MINDCORE_TENANT": "t1" },
+                "labels": orche_labels,
+            })
+            .to_string()
+        )),
+        "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn send_result_formatting_and_worker_validation() {
+    let mut full = serde_json::Map::new();
+    full.insert("started".into(), json!(true));
+    full.insert("status".into(), json!("working"));
+    full.insert("turn".into(), json!(3));
+    full.insert("wait".into(), json!({"reason": "idle"}));
+    assert_eq!(
+        hc::format_send_result(&full),
+        json!({
+            "sent": true,
+            "started": true,
+            "status": "working",
+            "turn": 3,
+            "wait": {"reason": "idle"},
+        })
+    );
+
+    let mut sparse = serde_json::Map::new();
+    sparse.insert("started".into(), json!(null));
+    sparse.insert("status".into(), json!(null));
+    sparse.insert("turn".into(), json!(0));
+    sparse.insert("wait".into(), json!(null));
+    assert_eq!(hc::format_send_result(&sparse), json!({"sent": true, "turn": 0}));
+
+    assert_eq!(
+        code_of(hc::get_worker(&json!({"address": "-bad", "expectedFactoryId": "f1"}).to_string())),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        code_of(hc::rm_worker(
+            &json!({
+                "address": "t1",
+                "expectedFactoryId": "f1",
+                "expectedCellId": "c1",
+                "expectedDispatchId": "o1/c1/1\n",
+            })
+            .to_string()
+        )),
+        "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn outbox_scan_and_ack_filter_unsafe_entries() {
+    let dir = TempDir::new("outbox");
+    let outbox = dir.path.join("outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    let outside = dir.path.join("secret.json");
+    std::fs::write(&outside, r#"{"secret":true}"#).unwrap();
+
+    std::fs::write(outbox.join("msg-1.json"), r#"{"id":1}"#).unwrap();
+    std::fs::write(outbox.join("msg-2.json"), r#"{"id":2}"#).unwrap();
+    std::fs::write(outbox.join(".hidden.json"), r#"{"hidden":true}"#).unwrap();
+    std::fs::write(outbox.join("partial.json.tmp"), r#"{"tmp":true}"#).unwrap();
+    std::fs::write(outbox.join("notes.txt"), "not json").unwrap();
+    std::fs::write(outbox.join("big.json"), "x".repeat(128)).unwrap();
+    std::os::unix::fs::symlink(&outside, outbox.join("link.json")).unwrap();
+
+    let scanned = value_of(watch::scan_outbox(
+        &json!({
+            "outboxDir": outbox.to_str().unwrap(),
+            "maxBytes": 64,
+        })
+        .to_string(),
+    ));
+    let files = scanned["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["fileName"], "msg-1.json");
+    assert_eq!(files[0]["content"], r#"{"id":1}"#);
+    assert_eq!(files[0]["bytes"], 8);
+    assert_eq!(files[1]["fileName"], "msg-2.json");
+
+    for bad_name in ["../secret.json", "sub/a.json", ".hidden.json", "a.tmp", "a.txt", "a\0.json"] {
+        assert_eq!(
+            code_of(watch::ack_outbox(
+                &json!({
+                    "outboxDir": outbox.to_str().unwrap(),
+                    "fileNames": [bad_name],
+                })
+                .to_string()
+            )),
+            "INVALID_INPUT",
+            "bad_name {bad_name:?}"
+        );
+    }
+    assert_eq!(
+        code_of(watch::ack_outbox(
+            &json!({
+                "outboxDir": outbox.to_str().unwrap(),
+                "fileNames": ["link.json"],
+            })
+            .to_string()
+        )),
+        "PATH_OUTSIDE_ANCHOR"
+    );
+    assert!(outside.exists(), "symlink target must not be deleted");
+
+    let acked = value_of(watch::ack_outbox(
+        &json!({
+            "outboxDir": outbox.to_str().unwrap(),
+            "fileNames": ["msg-1.json", "missing.json"],
+        })
+        .to_string(),
+    ));
+    assert_eq!(acked["acked"], json!(["msg-1.json"]));
+    assert!(!outbox.join("msg-1.json").exists());
+    assert!(outbox.join("msg-2.json").exists());
+}
+
+#[test]
+fn watch_detects_atomic_write_within_five_seconds() {
+    let dir = TempDir::new("watch");
+    let outbox = dir.path.join("outbox");
+    let started = value_of(watch::start_outbox_watch(
+        &json!({
+            "factoryId": "f1",
+            "outboxDir": outbox.to_str().unwrap(),
+        })
+        .to_string(),
+    ));
+    let watch_id = started["watchId"].as_str().unwrap().to_string();
+    assert!(outbox.is_dir());
+
+    // Give the OS watcher a brief moment to register before writing.
+    std::thread::sleep(Duration::from_millis(150));
+
+    std::fs::write(outbox.join(".ignored.json"), "{}").unwrap();
+    std::fs::write(outbox.join("atomic.json.tmp"), r#"{"ok":true}"#).unwrap();
+    std::fs::rename(outbox.join("atomic.json.tmp"), outbox.join("atomic.json")).unwrap();
+
+    let mut saw_atomic = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let drained = value_of(watch::drain_watch_events(
+            &json!({"watchId": watch_id}).to_string(),
+        ));
+        let events = drained["events"].as_array().unwrap();
+        for ev in events {
+            let name = ev["fileName"].as_str().unwrap_or("");
+            assert!(!name.starts_with('.'), "dotfile leaked: {ev}");
+            assert!(!name.ends_with(".tmp"), "tmp file leaked: {ev}");
+            if name == "atomic.json" {
+                saw_atomic = true;
+            }
+        }
+        if saw_atomic {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let stopped = value_of(watch::stop_watch(&json!({"watchId": watch_id}).to_string()));
+    assert_eq!(stopped, json!({"stopped": true, "count": 1}));
+    assert!(saw_atomic, "notify watcher did not observe atomic.json within 5s");
+}
+
+#[test]
+fn mstar_view_decide_guard_rejects_unconfirmed_or_wildcard() {
+    let valid = json!({
+        "humanConfirmed": true,
+        "source": "owner_click",
+        "bundle": "notes:2026-12-25/v03-attention-hub",
+        "key": "d1",
+        "revision": "1",
+        "action": "approve",
+    });
+    assert!(mstar_cli::validate_decide_guard(valid.as_object().unwrap()).is_ok());
+
+    for (label, mutate) in [
+        ("missing humanConfirmed", Box::new(|v: &mut Value| { v.as_object_mut().unwrap().remove("humanConfirmed"); }) as Box<dyn Fn(&mut Value)>),
+        ("false humanConfirmed", Box::new(|v: &mut Value| { v["humanConfirmed"] = json!(false); })),
+        ("string humanConfirmed", Box::new(|v: &mut Value| { v["humanConfirmed"] = json!("true"); })),
+        ("wrong source", Box::new(|v: &mut Value| { v["source"] = json!("agent_auto"); })),
+        ("missing source", Box::new(|v: &mut Value| { v.as_object_mut().unwrap().remove("source"); })),
+        ("empty bundle", Box::new(|v: &mut Value| { v["bundle"] = json!(""); })),
+        ("wildcard star", Box::new(|v: &mut Value| { v["bundle"] = json!("notes:*"); })),
+        ("wildcard question", Box::new(|v: &mut Value| { v["bundle"] = json!("notes:?"); })),
+        ("dotdot bundle", Box::new(|v: &mut Value| { v["bundle"] = json!("notes:../evil"); })),
+        ("flag bundle", Box::new(|v: &mut Value| { v["bundle"] = json!("--all"); })),
+        ("empty key", Box::new(|v: &mut Value| { v["key"] = json!(""); })),
+        ("newline revision", Box::new(|v: &mut Value| { v["revision"] = json!("1\n"); })),
+    ] {
+        let mut case = valid.clone();
+        mutate(&mut case);
+        assert_eq!(
+            code_of(mstar_cli::view_decide(&case.to_string())),
+            "INVALID_INPUT",
+            "case {label}"
+        );
+    }
+}
+
+#[test]
+fn mstar_cli_snapshot_unavailable_and_view_serve_lifecycle() {
+    let dir = TempDir::new("fake-mstar");
+    let bin = dir.path.join("mstar");
+    let script = r#"#!/bin/sh
+case "$1 $2" in
+  "status snapshot")
+    echo '{"version":1,"command":"status.snapshot","status":"usage","code":"command.invalid-input","exitCode":2,"message":"error: unknown command '\''snapshot'\''","details":{"diagnostics":[{"code":"commander.unknownCommand"}]}}'
+    exit 2
+    ;;
+  "view list")
+    echo '{"version":1,"command":"view.list","status":"ok","data":{"bundles":[]}}'
+    exit 0
+    ;;
+  "view decisions")
+    echo '{"version":1,"command":"view.decisions","status":"ok","data":{"items":[]}}'
+    exit 0
+    ;;
+  "view serve")
+    echo '{"version":1,"command":"view.serve","status":"ok","code":"view.started","exitCode":0,"data":{"url":"http://127.0.0.1:45678/?token=tok-123","lifetime":"connection"}}'
+    exec /bin/sleep 60
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+    std::fs::write(&bin, script).unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+
+    let inherited_path = std::env::var("PATH").unwrap_or_default();
+    let _guard = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *mstar_cli::TEST_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
+        vars: vec![("PATH".into(), format!("{}:{inherited_path}", dir.path.display()))],
+    });
+
+    let snap = value_of(mstar_cli::status_snapshot("{}"));
+    assert_eq!(snap["supported"], false);
+    assert_eq!(snap["fallbackRequired"], true);
+    assert_eq!(snap["reason"], "snapshot_unavailable");
+
+    let list = value_of(mstar_cli::view_list(&json!({"root": "notes", "pending": true}).to_string()));
+    assert_eq!(list["data"]["data"]["bundles"], json!([]));
+    assert_eq!(
+        code_of(mstar_cli::view_list(&json!({"root": "invalid"}).to_string())),
+        "INVALID_INPUT"
+    );
+
+    let decisions = value_of(mstar_cli::view_decisions(&json!({"bundle": "notes:x"}).to_string()));
+    assert_eq!(decisions["data"]["data"]["items"], json!([]));
+
+    let harness = dir.path.join(".mstar");
+    std::fs::create_dir_all(&harness).unwrap();
+    let served = value_of(mstar_cli::view_serve_start(
+        &json!({"harnessPath": harness.to_str().unwrap(), "lang": "en"}).to_string(),
+    ));
+    assert_eq!(served["origin"], "http://127.0.0.1:45678");
+    assert_eq!(served["token"], "tok-123");
+    assert_eq!(served["reused"], false);
+
+    let reused = value_of(mstar_cli::view_serve_start(
+        &json!({"harnessPath": harness.to_str().unwrap(), "lang": "en"}).to_string(),
+    ));
+    assert_eq!(reused["reused"], true);
+    assert_eq!(reused["serverKey"], served["serverKey"]);
+
+    assert_eq!(
+        code_of(mstar_cli::view_serve_start(&json!({"lang": "fr"}).to_string())),
+        "INVALID_INPUT"
+    );
+
+    let stopped = value_of(mstar_cli::view_serve_stop(
+        &json!({"serverKey": served["serverKey"]}).to_string(),
+    ));
+    assert_eq!(stopped, json!({"stopped": true, "count": 1}));
+    let stopped_again = value_of(mstar_cli::view_serve_stop("{}"));
+    assert_eq!(stopped_again, json!({"stopped": true, "count": 0}));
+
+    *mstar_cli::TEST_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[test]
+fn events_validation_and_clean_stop() {
+    assert_eq!(events::clamp_max_buffer(None), Ok(256));
+    assert_eq!(events::clamp_max_buffer(Some(&json!(4))), Ok(16));
+    assert_eq!(events::clamp_max_buffer(Some(&json!(10_000))), Ok(4096));
+    assert_eq!(events::clamp_max_buffer(Some(&json!("x"))), Err(Code::InvalidInput));
+
+    assert_eq!(
+        code_of(events::start_hc_events(&json!({"factoryId": "../bad"}).to_string())),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        code_of(events::start_hc_events(&json!({"terminal": "-t1"}).to_string())),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        code_of(events::drain_hc_events(&json!({"subscriptionId": "ev_missing"}).to_string())),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        value_of(events::stop_hc_events(&json!({"subscriptionId": "ev_missing"}).to_string())),
+        json!({"stopped": true, "count": 0})
+    );
+
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = scratch_dir();
+    let _env = HcEnvGuard::install(&dir);
+    let Some(_core) = ScratchCore::start(dir.clone()) else {
+        eprintln!("skipping events scratch-hc test: hc is not installed");
+        return;
+    };
+
+    let started = value_of(events::start_hc_events(
+        &json!({"factoryId": "f1", "maxBuffer": 32}).to_string(),
+    ));
+    let sub_id = started["subscriptionId"].as_str().unwrap().to_string();
+    assert_eq!(started["maxBuffer"], 32);
+
+    // Spawn and remove a labeled worker to trigger live events and exercise get_worker/rm_worker.
+    let mut labels = valid_labels();
+    labels["session_role"] = json!("orche");
+    let label_pairs = hc::validated_labels(&labels).unwrap();
+    let run = hc::run_bg(
+        &dir,
+        "ev-test",
+        &label_pairs,
+        true,
+        None,
+        &["/bin/sleep".to_string(), "600".to_string()],
+    )
+    .unwrap();
+    let addr = run["address"].as_str().unwrap().to_string();
+
+    let info = value_of(hc::get_worker(
+        &json!({"address": addr, "expectedFactoryId": "f1"}).to_string(),
+    ));
+    assert_eq!(info["address"], addr.as_str());
+    assert_eq!(info["state"], "live");
+    assert_eq!(info["shellFallback"], false);
+    assert_eq!(info["labels"]["session_role"], "orche");
+    assert_eq!(
+        code_of(hc::get_worker(
+            &json!({"address": addr, "expectedFactoryId": "f2"}).to_string()
+        )),
+        "LABEL_MISMATCH"
+    );
+
+    let mut saw_event = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let drained = value_of(events::drain_hc_events(
+            &json!({"subscriptionId": sub_id}).to_string(),
+        ));
+        if !drained["events"].as_array().unwrap().is_empty() {
+            saw_event = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_event, "expected at least one hc event for labeled terminal");
+
+    let killed = value_of(hc::kill(
+        &json!({
+            "address": addr,
+            "expectedFactoryId": "f1",
+            "expectedCellId": "c1",
+            "expectedDispatchId": "o1/c1/1",
+        })
+        .to_string(),
+    ));
+    assert_eq!(killed["killed"], true);
+
+    let removed = value_of(hc::rm_worker(
+        &json!({
+            "address": addr,
+            "expectedFactoryId": "f1",
+            "expectedCellId": "c1",
+            "expectedDispatchId": "o1/c1/1",
+        })
+        .to_string(),
+    ));
+    assert_eq!(removed, json!({"removed": true}));
+
+    let stopped = value_of(events::stop_hc_events(
+        &json!({"subscriptionId": sub_id}).to_string(),
+    ));
+    assert_eq!(stopped, json!({"stopped": true, "count": 1}));
+    assert_eq!(events::stop_all(), 0);
 }

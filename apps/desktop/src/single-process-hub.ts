@@ -97,6 +97,8 @@ import {
   type FactoryExecCode,
   type FactoryExecPort,
   type FactoryExecResult,
+  type GetWorkerRequest,
+  type GetWorkerResult,
   type HcVersion,
   type KillWorkerRequest,
   type ListWorkersRequest,
@@ -106,7 +108,12 @@ import {
   type RemovedWorktree,
   type RemoveWorktreeRequest,
   type RepoRehydrateEntry,
+  type RmWorkerRequest,
+  type RmWorkerResult,
+  type RunSessionRequest,
+  type RunSessionResult,
   type SendToWorkerRequest,
+  type SendToWorkerResult,
   type WorkerKill,
   type WorkerLabels,
   type WorkerList,
@@ -115,6 +122,21 @@ import {
   type WorktreeInfo,
   type WorktreeStatus,
 } from "./factory-exec";
+import {
+  createHcEventConsumer,
+  type HcEventConsumer,
+  type HcEventConsumerOptions,
+} from "./hc-events";
+import {
+  createMstarViewBridge,
+  type MstarViewBridge,
+  type MstarViewBridgeOptions,
+} from "./mstar-view-bridge";
+import {
+  createOutboxIngestor,
+  type OutboxIngestor,
+  type OutboxIngestorOptions,
+} from "./outbox-ingest";
 
 interface MindcoreReasoningRequest {
   readonly kind: "pure_reasoning" | "structured_shot";
@@ -189,6 +211,9 @@ interface SingleProcessHubOptions {
   readonly factoryMindFor?: (factoryId: FactoryId) => MindcoreHandlePort | null;
   readonly handoffCompact?: HandoffCompactorFn;
   readonly attentionGate?: AttentionGate;
+  readonly hcEvents?: Omit<HcEventConsumerOptions, "factoryExec" | "attentionGate" | "now"> | null;
+  readonly outboxIngest?: Omit<OutboxIngestorOptions, "factoryExec" | "attentionGate" | "now"> | null;
+  readonly mstarView?: Omit<MstarViewBridgeOptions, "factoryExec" | "now"> | null;
 }
 
 export interface SingleProcessHub {
@@ -199,6 +224,9 @@ export interface SingleProcessHub {
   readonly factoryExec?: FactoryExecPort;
   readonly attentionGate?: AttentionGate;
   readonly scheduler?: SessionScheduler;
+  readonly hcEvents?: HcEventConsumer | null;
+  readonly outboxIngestor?: OutboxIngestor | null;
+  readonly mstarViewBridge?: MstarViewBridge | null;
   activeWork(): number;
   /** Resolves when the mount attempt settles, whether it succeeded or failed. */
   whenReady(): Promise<void>;
@@ -240,8 +268,11 @@ export interface SingleProcessHub {
     request: ReadWorkerRequest,
     reclaimProof?: ReclaimProofLike | null,
   ): Promise<FactoryExecResult<WorkerReportBlock>>;
-  sendToWorker?(request: SendToWorkerRequest): Promise<FactoryExecResult<{ readonly sent: boolean }>>;
+  sendToWorker?(request: SendToWorkerRequest): Promise<FactoryExecResult<SendToWorkerResult>>;
   killWorker?(request: KillWorkerRequest): Promise<FactoryExecResult<WorkerKill>>;
+  runSession?(request: RunSessionRequest): Promise<FactoryExecResult<RunSessionResult>>;
+  getWorker?(request: GetWorkerRequest): Promise<FactoryExecResult<GetWorkerResult>>;
+  rmWorker?(request: RmWorkerRequest): Promise<FactoryExecResult<RmWorkerResult>>;
   dispatchIntent?(
     factoryId: FactoryId,
     context: IntentDispatchContext,
@@ -321,6 +352,32 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     options.factoryExec === undefined
       ? createFactoryExec()
       : options.factoryExec ?? createFactoryExec({ native: null });
+  const hcEvents: HcEventConsumer | null =
+    options.hcEvents != null
+      ? createHcEventConsumer({
+          ...options.hcEvents,
+          factoryExec,
+          attentionGate,
+          now,
+        })
+      : null;
+  const outboxIngestor: OutboxIngestor | null =
+    options.outboxIngest != null
+      ? createOutboxIngestor({
+          ...options.outboxIngest,
+          factoryExec,
+          attentionGate,
+          now,
+        })
+      : null;
+  const mstarViewBridge: MstarViewBridge | null =
+    options.mstarView != null
+      ? createMstarViewBridge({
+          ...options.mstarView,
+          factoryExec,
+          now,
+        })
+      : null;
   const mountedRepos = new Map<string, AttachedRepo>();
   const trackedDispatches = new Map<string, TrackedDispatch>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
@@ -577,6 +634,27 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     disposePromise = (async () => {
       await ready;
       await stopEpisodes();
+      if (hcEvents !== null) {
+        try {
+          await hcEvents.stop();
+        } catch (cause) {
+          report("hc events stop failed", cause);
+        }
+      }
+      if (outboxIngestor !== null) {
+        try {
+          await outboxIngestor.stop();
+        } catch (cause) {
+          report("outbox ingestor stop failed", cause);
+        }
+      }
+      if (mstarViewBridge !== null) {
+        try {
+          await mstarViewBridge.dispose();
+        } catch (cause) {
+          report("mstar view bridge dispose failed", cause);
+        }
+      }
       try {
         await scheduler.drain();
       } catch (cause) {
@@ -848,6 +926,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     get scheduler() {
       return scheduler;
     },
+    get hcEvents() {
+      return hcEvents;
+    },
+    get outboxIngestor() {
+      return outboxIngestor;
+    },
+    get mstarViewBridge() {
+      return mstarViewBridge;
+    },
     activeWork: () => episodes?.inFlight() ?? 0,
     whenReady: () => ready,
     turnActive: () => episodes?.turnActive() ?? false,
@@ -1086,6 +1173,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return { ok: true, value: formatWorkerReportBlock(result.value.text, reclaimProof) };
     },
     sendToWorker: (request) => factoryExec.sendToWorker(request),
+    runSession: (request) =>
+      factoryExec.runSession !== undefined
+        ? factoryExec.runSession(request)
+        : Promise.resolve({ ok: false, code: "IO_FAILED" }),
+    getWorker: (request) =>
+      factoryExec.getWorker !== undefined
+        ? factoryExec.getWorker(request)
+        : Promise.resolve({ ok: false, code: "IO_FAILED" }),
+    rmWorker: (request) =>
+      factoryExec.rmWorker !== undefined
+        ? factoryExec.rmWorker(request)
+        : Promise.resolve({ ok: false, code: "IO_FAILED" }),
     killWorker: async (request) => {
       const result = await factoryExec.killWorker(request);
       if (result.ok) {

@@ -9,7 +9,7 @@ use std::process::Command;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Code, Outcome, RunFailure, worktree};
+use crate::{Code, Outcome, RunFailure, repo, worktree};
 
 /// The oldest `hc` that carries the terminal API this module drives.
 pub(crate) const MIN_HC_VERSION: &str = "0.1.22";
@@ -22,6 +22,27 @@ pub(crate) const TERMINAL_CAPABILITIES: [&str; 5] = [
     "terminal.send",
     "terminal.kill",
 ];
+
+/// Optional v0.3 `hc schema` capabilities probed opportunistically.
+pub(crate) const OPTIONAL_CAPABILITIES: [&str; 4] = [
+    "events.subscribe",
+    "terminal.get",
+    "terminal.keep",
+    "terminal.rm",
+];
+
+/// Closed allowlist of Mindcore environment variables permitted on interactive sessions.
+pub(crate) const MINDCORE_ENV_KEYS: [&str; 5] = [
+    "MINDCORE_AUTHORITY_ROOT",
+    "MINDCORE_JOURNAL_DIR",
+    "MINDCORE_TENANT",
+    "MINDCORE_MIND_ID",
+    "MINDCORE_PRINCIPAL_ID",
+];
+
+const MAX_EXTRA_ARGS: usize = 32;
+const MAX_EXTRA_ARG_LEN: usize = 512;
+const MAX_ENV_VALUE_LEN: usize = 4096;
 
 const LABEL_KEYS: [&str; 7] = [
     "factory_id",
@@ -184,7 +205,10 @@ pub(crate) fn validated_labels(input: &Value) -> Result<Vec<(String, String)>, C
     let dispatch_id = value("dispatch_id");
     let session_role = value("session_role");
     let attempt_no = value("attempt_no");
-    if !matches!(session_role, "worker" | "gate" | "inspector") {
+    if !matches!(
+        session_role,
+        "orche" | "pm" | "mgr" | "drt" | "worker" | "gate" | "inspector"
+    ) {
         return Err(Code::LabelInvalid);
     }
     if attempt_no.is_empty() || !attempt_no.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -221,6 +245,114 @@ pub(crate) fn profile_argv(profile: &str, task: &str) -> Result<Vec<String>, Cod
     Ok(vec![program.to_string(), mode.to_string(), task.to_string()])
 }
 
+/// Interactive profile argv with NO `-p`/`exec`/`headless`/`run` print flags.
+/// Automatically appends `--no-daemon` for `codex`.
+pub(crate) fn interactive_profile_argv(
+    profile: &str,
+    extra_args: &[String],
+) -> Result<Vec<String>, Code> {
+    let program = match profile {
+        "codex" => "codex",
+        "claude" => "claude",
+        "opencode" => "opencode",
+        "dsh" => "dsh",
+        "pi" => "pi",
+        "omp" => "omp",
+        _ => return Err(Code::WorkerProfileUnsupported),
+    };
+    if extra_args.len() > MAX_EXTRA_ARGS {
+        return Err(Code::InvalidInput);
+    }
+    for (idx, arg) in extra_args.iter().enumerate() {
+        if arg.is_empty()
+            || arg.len() > MAX_EXTRA_ARG_LEN
+            || arg.contains('\0')
+            || arg.contains('\n')
+            || arg.contains('\r')
+        {
+            return Err(Code::InvalidInput);
+        }
+        if matches!(arg.as_str(), "-p" | "--print" | "--headless") {
+            return Err(Code::InvalidInput);
+        }
+        if idx == 0 && matches!(arg.as_str(), "exec" | "headless" | "run") {
+            return Err(Code::InvalidInput);
+        }
+    }
+    let mut argv = vec![program.to_string()];
+    if profile == "codex" && !extra_args.iter().any(|arg| arg == "--no-daemon") {
+        argv.push("--no-daemon".to_string());
+    }
+    argv.extend(extra_args.iter().cloned());
+    Ok(argv)
+}
+
+/// Validates an optional `mindcoreEnv` JSON object against the closed five-key allowlist.
+pub(crate) fn validated_mindcore_env(input: Option<&Value>) -> Result<Vec<(String, String)>, Code> {
+    let Some(value) = input else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let map = value.as_object().ok_or(Code::InvalidInput)?;
+    for (key, val) in map {
+        if !MINDCORE_ENV_KEYS.contains(&key.as_str()) {
+            return Err(Code::InvalidInput);
+        }
+        let Some(s) = val.as_str() else {
+            return Err(Code::InvalidInput);
+        };
+        if !crate::is_safe_value(s) || s.len() > MAX_ENV_VALUE_LEN {
+            return Err(Code::InvalidInput);
+        }
+    }
+    let mut out = Vec::with_capacity(map.len());
+    for key in MINDCORE_ENV_KEYS {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            out.push((key.to_string(), s.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// Wraps an argv array with `["env", "K=V", ...]` when env pairs are present (never a shell).
+pub(crate) fn wrap_env_argv(env: &[(String, String)], argv: Vec<String>) -> Vec<String> {
+    if env.is_empty() {
+        return argv;
+    }
+    let mut out = Vec::with_capacity(1 + env.len() + argv.len());
+    out.push("env".to_string());
+    for (k, v) in env {
+        out.push(format!("{k}={v}"));
+    }
+    out.extend(argv);
+    out
+}
+
+/// Detects when `hc --keep` restarted a terminal into a bare shell without OSC 7577.
+pub(crate) fn is_shell_fallback_argv(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let basename = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let stripped = basename.strip_prefix('-').unwrap_or(basename);
+    matches!(
+        stripped.to_ascii_lowercase().as_str(),
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "dash"
+            | "pwsh"
+            | "pwsh.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "cmd"
+            | "cmd.exe"
+    )
+}
+
 /// The full `hc run` argument array: flags, seven labels, `--`, then the profile argv.
 pub(crate) fn run_args(
     cwd: &str,
@@ -238,15 +370,20 @@ pub(crate) fn run_args(
         name.to_string(),
         "--cwd".to_string(),
         cwd.to_string(),
-        "--no-parent".to_string(),
-        "--no-notify".to_string(),
     ];
-    if keep {
-        args.push("--keep".to_string());
-    }
     if let Some(parent) = parent {
+        args.push("--no-notify".to_string());
+        if keep {
+            args.push("--keep".to_string());
+        }
         args.push("--parent".to_string());
         args.push(parent.to_string());
+    } else {
+        args.push("--no-parent".to_string());
+        args.push("--no-notify".to_string());
+        if keep {
+            args.push("--keep".to_string());
+        }
     }
     for (key, value) in labels {
         args.push("--label".to_string());
@@ -310,7 +447,7 @@ pub(crate) fn version_supported(version: &str) -> bool {
     (major, minor, patch) >= (0, 1, 22)
 }
 
-fn probe_capabilities() -> Result<Vec<&'static str>, Code> {
+fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> {
     match crate::run_capture(command(&["schema"]), SCHEMA_LIMIT) {
         Ok((true, bytes)) => {
             if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
@@ -323,7 +460,14 @@ fn probe_capabilities() -> Result<Vec<&'static str>, Code> {
                         .iter()
                         .all(|capability| names.contains(capability))
                     {
-                        return Ok(TERMINAL_CAPABILITIES.to_vec());
+                        let optional: Vec<&'static str> = OPTIONAL_CAPABILITIES
+                            .iter()
+                            .copied()
+                            .filter(|cap| names.contains(cap))
+                            .collect();
+                        let mut capabilities = TERMINAL_CAPABILITIES.to_vec();
+                        capabilities.extend(optional.iter().copied());
+                        return Ok((capabilities, optional));
                     }
                     return Err(Code::HcVersionUnsupported);
                 }
@@ -341,7 +485,7 @@ fn probe_capabilities() -> Result<Vec<&'static str>, Code> {
         ("send", "terminal.send"),
         ("kill", "terminal.kill"),
     ];
-    let mut capabilities = Vec::with_capacity(fallback.len());
+    let mut capabilities = Vec::with_capacity(fallback.len() + OPTIONAL_CAPABILITIES.len());
     for (subcommand, capability) in fallback {
         match crate::run_status(command(&[subcommand, "--help"])) {
             Ok(true) => capabilities.push(capability),
@@ -350,10 +494,28 @@ fn probe_capabilities() -> Result<Vec<&'static str>, Code> {
             Err(_) => return Err(Code::HcUnavailable),
         }
     }
-    Ok(capabilities)
+    let mut optional = Vec::new();
+    for (subcommand, capability) in [
+        ("events", "events.subscribe"),
+        ("get", "terminal.get"),
+        ("rm", "terminal.rm"),
+    ] {
+        if matches!(crate::run_status(command(&[subcommand, "--help"])), Ok(true)) {
+            optional.push(capability);
+            capabilities.push(capability);
+        }
+    }
+    if let Ok((true, bytes)) = crate::run_capture(command(&["run", "--help"]), 64 * 1024) {
+        if String::from_utf8_lossy(&bytes).contains("--keep") {
+            optional.push("terminal.keep");
+            capabilities.push("terminal.keep");
+        }
+    }
+    Ok((capabilities, optional))
 }
 
-/// Checks `hc --version`, the `0.1.22` floor, and the five terminal capabilities.
+/// Checks `hc --version`, the `0.1.22` floor, required terminal capabilities, and optional v0.3
+/// capabilities.
 pub(crate) fn probe_hc_version() -> Outcome {
     let (success, bytes) = match crate::run_capture(command(&["--version"]), 4096) {
         Ok(pair) => pair,
@@ -368,11 +530,12 @@ pub(crate) fn probe_hc_version() -> Outcome {
     if !version_supported(&version) {
         return Err(Code::HcVersionUnsupported);
     }
-    let capabilities = probe_capabilities()?;
+    let (capabilities, optional_capabilities) = probe_capabilities()?;
     Ok(json!({
         "version": version,
         "minVersion": MIN_HC_VERSION,
         "capabilities": capabilities,
+        "optionalCapabilities": optional_capabilities,
     }))
 }
 
@@ -462,6 +625,192 @@ pub(crate) fn run_worker(request_json: &str) -> Outcome {
     }))
 }
 
+/// Formats `hc run --json` output into the `run_session` response shape.
+///
+/// Only reports `isTemplateRun: true` and `firstMessageSent: <bool>` when `templateName` was used
+/// AND `hc` returned a boolean `first_message.sent`.
+pub(crate) fn build_session_result(
+    is_template: bool,
+    profile: &str,
+    name: &str,
+    keep: bool,
+    labels: &[(String, String)],
+    response: &Map<String, Value>,
+) -> Result<Value, Code> {
+    let address = response
+        .get("address")
+        .and_then(Value::as_str)
+        .ok_or(Code::HcUnavailable)?;
+    let state = response
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("live");
+    let response_name = response
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(name);
+    let (is_template_run, first_message_sent) = if is_template {
+        let sent = response
+            .get("first_message")
+            .and_then(Value::as_object)
+            .and_then(|fm| fm.get("sent"))
+            .and_then(Value::as_bool)
+            .map_or(Value::Null, Value::Bool);
+        (true, sent)
+    } else {
+        (false, Value::Null)
+    };
+    let mode = if is_template { "template" } else { "interactive" };
+    let ready_wait_ms = if profile == "codex" { 10_000 } else { 2_000 };
+    let mut labels_object = Map::new();
+    for (key, value) in labels {
+        labels_object.insert(key.clone(), Value::String(value.clone()));
+    }
+    Ok(json!({
+        "address": address,
+        "name": response_name,
+        "profile": profile,
+        "mode": mode,
+        "state": state,
+        "keep": keep,
+        "readyWaitMs": ready_wait_ms,
+        "isTemplateRun": is_template_run,
+        "firstMessageSent": first_message_sent,
+        "labels": Value::Object(labels_object),
+    }))
+}
+
+/// Starts one interactive or template `hc` session (defaults `keep: true`).
+/// Non-cell roles (`orche`, `pm`, `mgr`, `drt`) may pass `repoHandle` without `worktreeHandle`.
+pub(crate) fn run_session(request_json: &str) -> Outcome {
+    let object = crate::parse_object(request_json)?;
+    let labels_value = object.get("labels").ok_or(Code::LabelInvalid)?;
+    let labels = validated_labels(labels_value)?;
+    let label_value = |key: &str| {
+        labels
+            .iter()
+            .find(|(label_key, _)| label_key == key)
+            .map(|(_, value)| value.as_str())
+            .unwrap_or("")
+    };
+    let session_role = label_value("session_role");
+
+    let worktree_handle = crate::optional_str(&object, "worktreeHandle")?;
+    let repo_handle = crate::optional_str(&object, "repoHandle")?;
+    let cwd = if let Some(wt_handle) = worktree_handle {
+        let mount = worktree::lookup(wt_handle).ok_or(Code::WorktreeNotOwned)?;
+        if label_value("factory_id") != mount.factory_id.as_str()
+            || label_value("cell_id") != mount.cell_id.as_str()
+        {
+            return Err(Code::LabelInvalid);
+        }
+        match crate::stat_identity(&mount.anchor) {
+            Some(identity) if identity == mount.identity => {}
+            _ => return Err(Code::WorktreeNotOwned),
+        }
+        mount.anchor
+    } else if let Some(r_handle) = repo_handle {
+        if !matches!(session_role, "orche" | "pm" | "mgr" | "drt") {
+            return Err(Code::InvalidInput);
+        }
+        let mount = repo::lookup(r_handle).ok_or(Code::RepoNotAttached)?;
+        if !mount.path.is_dir() {
+            return Err(Code::RepoInvalid);
+        }
+        mount.path
+    } else {
+        return Err(Code::InvalidInput);
+    };
+
+    let name = match crate::optional_str(&object, "name")? {
+        Some(name) => {
+            if !crate::is_worker_name(name) {
+                return Err(Code::InvalidInput);
+            }
+            name.to_string()
+        }
+        None => {
+            let dispatch_id = label_value("dispatch_id");
+            format!("mf-{:016x}", crate::fnv1a64(dispatch_id.as_bytes()))
+        }
+    };
+    let parent = crate::optional_str(&object, "parentAddress")?;
+    if let Some(parent) = parent {
+        if !crate::is_address(parent) {
+            return Err(Code::InvalidInput);
+        }
+    }
+    let keep = match object.get("keep") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(Code::InvalidInput),
+    };
+
+    let mindcore_env = validated_mindcore_env(object.get("mindcoreEnv"))?;
+    let template_name = crate::optional_str(&object, "templateName")?;
+    let profile_opt = crate::optional_str(&object, "workerProfile")?;
+
+    let (is_template, profile_out, argv) = if let Some(tpl) = template_name {
+        if !crate::is_single_segment(tpl) {
+            return Err(Code::InvalidInput);
+        }
+        if !mindcore_env.is_empty() {
+            return Err(Code::InvalidInput);
+        }
+        let task = crate::field_str(&object, "task")?;
+        if task.is_empty()
+            || task.len() > TASK_LIMIT
+            || task.contains('\0')
+            || task.trim().starts_with('-')
+        {
+            return Err(Code::InvalidInput);
+        }
+        let profile_out = profile_opt.unwrap_or(tpl).to_string();
+        (true, profile_out, vec![tpl.to_string(), task.to_string()])
+    } else {
+        let profile = profile_opt.ok_or(Code::InvalidInput)?;
+        let extra_args = match object.get("extraArgs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item.as_str().ok_or(Code::InvalidInput)?;
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(_) => return Err(Code::InvalidInput),
+        };
+        let raw_argv = interactive_profile_argv(profile, &extra_args)?;
+        let argv = wrap_env_argv(&mindcore_env, raw_argv);
+        (false, profile.to_string(), argv)
+    };
+
+    let response = run_bg(&cwd, &name, &labels, keep, parent, &argv)?;
+    build_session_result(is_template, &profile_out, &name, keep, &labels, &response)
+}
+
+/// Parses `hc send --json` into `{ sent: true, started?, status?, turn?, wait? }`.
+pub(crate) fn format_send_result(map: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    out.insert("sent".into(), Value::Bool(true));
+    if let Some(Value::Bool(started)) = map.get("started") {
+        out.insert("started".into(), Value::Bool(*started));
+    }
+    if let Some(Value::String(status)) = map.get("status") {
+        out.insert("status".into(), Value::String(status.clone()));
+    }
+    if let Some(turn @ Value::Number(_)) = map.get("turn") {
+        out.insert("turn".into(), turn.clone());
+    }
+    if let Some(wait) = map.get("wait") {
+        if !wait.is_null() {
+            out.insert("wait".into(), wait.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 /// Sends text to a worker after re-checking its live factory and dispatch labels.
 pub(crate) fn send(request_json: &str) -> Outcome {
     let object = crate::parse_object(request_json)?;
@@ -504,8 +853,85 @@ pub(crate) fn send(request_json: &str) -> Outcome {
     args.push("--");
     args.push(text);
     let (success, stdout, stderr) = run_hc(&args, crate::LIMIT_SEND)?;
+    let map = hc_json(success, &stdout, &stderr)?;
+    Ok(format_send_result(&map))
+}
+
+/// Gets detailed state for one worker after re-checking its live `factory_id` label.
+pub(crate) fn get_worker(request_json: &str) -> Outcome {
+    let object = crate::parse_object(request_json)?;
+    let address = crate::field_str(&object, "address")?;
+    let expected_factory = crate::field_str(&object, "expectedFactoryId")?;
+    if !crate::is_address(address) || !crate::is_safe_value(expected_factory) {
+        return Err(Code::InvalidInput);
+    }
+    let detail = get(address)?;
+    let labels = labels_of(&detail);
+    require_labels(&labels, &[("factory_id", expected_factory)])?;
+    let argv: Vec<String> = detail
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let shell_fallback = is_shell_fallback_argv(&argv);
+    let state = detail
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let status = detail
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let name = detail
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let turn = detail.get("turn").and_then(Value::as_i64).unwrap_or(0);
+    Ok(json!({
+        "address": address,
+        "name": name,
+        "state": state,
+        "status": status,
+        "turn": turn,
+        "argv": argv,
+        "shellFallback": shell_fallback,
+        "labels": Value::Object(labels),
+    }))
+}
+
+/// Removes a finished worker after re-checking its factory, cell and dispatch labels.
+pub(crate) fn rm_worker(request_json: &str) -> Outcome {
+    let object = crate::parse_object(request_json)?;
+    let address = crate::field_str(&object, "address")?;
+    let expected_factory = crate::field_str(&object, "expectedFactoryId")?;
+    let expected_cell = crate::field_str(&object, "expectedCellId")?;
+    let expected_dispatch = crate::field_str(&object, "expectedDispatchId")?;
+    if !crate::is_address(address)
+        || !crate::is_safe_value(expected_factory)
+        || !crate::is_safe_value(expected_cell)
+        || !crate::is_safe_value(expected_dispatch)
+    {
+        return Err(Code::InvalidInput);
+    }
+    let worker = get(address)?;
+    let labels = labels_of(&worker);
+    require_labels(
+        &labels,
+        &[
+            ("factory_id", expected_factory),
+            ("cell_id", expected_cell),
+            ("dispatch_id", expected_dispatch),
+        ],
+    )?;
+    let (success, stdout, stderr) = run_hc(&["rm", address, "--json"], HC_LIMIT)?;
     hc_json(success, &stdout, &stderr)?;
-    Ok(json!({ "sent": true }))
+    Ok(json!({ "removed": true }))
 }
 
 /// Lists this app's workers for one factory.
