@@ -1,8 +1,19 @@
 # ADR: Cross-factory read-only knowledge reference uses `knowledge.adopt` copy semantics
 
-Status: proposed — awaiting a named consumer; no Phase 2 user story yet names who reads another factory's Knowledge, and scheduling waits for one
+Status: proposed — awaiting a named consumer and upstream `mindcore` (`t1tr`) multi-process/adoption delivery; aligned with v0.3 Attention Hub (`OD-002`). Neither `adoptionRoute` nor `ingestStep` is implemented in `mstar-factory` at `05e97d98`.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (the tenant boundary this crosses), proposed/architecture/2026-12-01-mode-b-transport-and-spoke-endpoint-timing.md (the transport a cross-process read would need)
+Depends on: proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (the tenant boundary this crosses), proposed/architecture/2026-12-01-mode-b-transport-and-spoke-endpoint-timing.md (superseded for cross-process Mindcore reads by direct multi-process access in v0.3)
+Related: [v0.3 Attention Hub and multi-process Mindcore](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore and serial Hub `adopt` / `ingestStep` convergence
+
+## v0.3 Direction Update (2026-12-25)
+
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+
+- **Same-project concurrent sharing needs no copy and no socket:** multiple `hc` `orche` / `pm` terminals working on the same project open that project's single authoritative Factory Mind directly via upstream pure-Rust `mindcore-mcp` (stdio) or `mindcore-cli` (`t1tr`, `pm-b-multiprocess`), scoped to least-privilege `recall` + `knowledge_read` + `capture`. Zero Unix socket, zero daemon, zero TCP port.
+- **Cross-Factory knowledge reference stays explicit copy-on-adopt:** the NSH desktop main process (linking `mindcore-nshm` in-process, planned for Track V1 under the 5-point FS boundary record in the v0.3 master ADR) remains the serial administrator for cross-Mind `adopt` / `knowledge.adopt` alongside `review` / `absorb` / `ingestStep`.
+- **Implementation honesty check at `05e97d98`:** `git grep` finds zero occurrences of `adoptionRoute` anywhere in the repository and zero occurrences of `ingestStep` in `apps/` or `packages/`. Neither is shipped yet; both wait on upstream `mindcore` (`t1tr`) delivery and Track V1.
+
+The original 2026-12-01 decision text below is preserved for lineage.
 
 ## Problem
 
