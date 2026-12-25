@@ -61,6 +61,9 @@
     "src/components/ForemanConsole.tsx",
     "src/components/ForemanConsole.test.tsx",
     "src/components/ForemanConsole.test-entry.tsx",
+    "src/components/ModelDrawer.tsx",
+    "src/components/ModelDrawer.test.tsx",
+    "src/components/ModelDrawer.test-entry.tsx",
     "probes/**/*.tsx",
     "probes/factory-soft/fixtures.ts"
   ],

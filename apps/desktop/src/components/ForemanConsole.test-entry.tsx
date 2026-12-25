@@ -6,11 +6,13 @@ import type { ConversationSnapshot } from "../../../../packages/hub/src/foreman-
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { CellId } from "../../../../packages/node/src/domain/ids.ts";
+import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
 import type { ForemanConsoleProps } from "./ForemanConsole";
 import { ForemanConsole } from "./ForemanConsole";
 import type { SingleProcessHub } from "../single-process-hub";
 import type { LoginState } from "../login";
 import type { UpdaterState } from "../updater";
+import { describeModelPreference } from "../model-catalog";
 
 function createFakeHub(): SingleProcessHub {
   const bus = createBus();
@@ -119,14 +121,85 @@ function createFakeHub(): SingleProcessHub {
       );
       return true;
     },
-    listModels: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture hub does not list models" }),
-    advertisedModels: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture hub has no session models" }),
-    currentModel: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture hub has no current model" }),
+    listModels: async () => ({
+      ok: true as const,
+      value: {
+        providers: [
+          {
+            id: "openai",
+            kind: "real" as const,
+            displayName: "OpenAI",
+            isDefault: true,
+            models: [
+              {
+                modelId: "gpt-5.2",
+                displayName: "GPT-5.2",
+                isDefault: true,
+                contextWindow: 200000,
+                capabilities: ["文本"],
+                reasoningEfforts: ["low", "high"],
+              },
+              {
+                modelId: "gpt-5.2-mini",
+                displayName: "GPT-5.2 Mini",
+                isDefault: false,
+                contextWindow: 128000,
+                capabilities: ["文本"],
+                reasoningEfforts: [],
+              },
+            ],
+          },
+          {
+            id: "claude-host",
+            kind: "host_managed" as const,
+            displayName: "Claude 宿主账号",
+            isDefault: false,
+            models: [
+              {
+                modelId: "sonnet-managed",
+                displayName: "Sonnet 托管",
+                isDefault: false,
+                contextWindow: 200000,
+                capabilities: ["文本"],
+                reasoningEfforts: [],
+              },
+            ],
+          },
+        ],
+        defaultProvider: "openai",
+        defaultModel: "gpt-5.2",
+        customizable: true,
+        source: "fixture",
+      },
+    }),
+    advertisedModels: async () => ({
+      ok: true as const,
+      value: [
+        {
+          modelId: "session-model-a",
+          displayName: "Session Model A",
+          isDefault: true,
+          capabilities: ["文本"],
+          reasoningEfforts: [],
+        },
+      ],
+    }),
+    currentModel: async () => ({
+      ok: true as const,
+      value: {
+        modelId: "session-model-a",
+        displayName: "Session Model A",
+        isDefault: true,
+        capabilities: ["文本"],
+        reasoningEfforts: [],
+      },
+    }),
   };
 }
 
 const hub = createFakeHub();
 const settingsOpen = signal(false);
+const modelSelection = signal<ExternalBrainModelPreference | null>(null);
 const login = signal<LoginState>("off");
 const updaterState = signal<UpdaterState>({
   status: "idle",
@@ -147,10 +220,12 @@ mount(() => (
     <ForemanConsole
       hub={hub}
       engineName="Claude Code"
-      modelSummary="Claude Code · 默认模型"
+      modelSummary={describeModelPreference(modelSelection(), "Claude Code")}
       settingsOpen={settingsOpen}
       onToggleSettings={() => settingsOpen.set(!settingsOpen())}
-      onOpenModel={() => {}}
+      catalogTier="catalog"
+      modelSelection={modelSelection()}
+      onSelectModel={(pref) => modelSelection.set(pref)}
       login={login}
       onToggleLogin={() => login.set(login() === "off" ? "on" : "off")}
       updater={{

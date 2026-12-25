@@ -25,6 +25,7 @@ const sources = () => [
   { path: "src/components/SoftDecisionPrompt.tsx", text: read("src/components/SoftDecisionPrompt.tsx") },
   { path: "src/components/SoftActivity.tsx", text: read("src/components/SoftActivity.tsx") },
   { path: "src/components/SoftComposer.tsx", text: read("src/components/SoftComposer.tsx") },
+  { path: "src/components/ModelDrawer.tsx", text: read("src/components/ModelDrawer.tsx") },
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));

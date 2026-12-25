@@ -50,6 +50,28 @@ test("empty state, model capsule and settings branch render inside 720 x 560 wit
   expect(app.shows("id:appearance-settings")).toBe(false);
 });
 
+test("model capsule and settings model entry open the drawer, load catalog and close cleanly", async () => {
+  const app = await ready();
+  await app.press("id:model-capsule");
+  await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:model-option-openai-gpt-5.2-mini"), { timeout: 10000 });
+  expect(app.texts()).toContain("驱动引擎：Claude Code · 完整模型目录");
+  await app.press("id:model-option-openai-gpt-5.2-mini");
+  await app.waitUntil(() => app.texts().includes("已选：gpt-5.2-mini"), { timeout: 10000 });
+  await app.press("id:model-drawer-done");
+  await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
+  expect(app.texts()).toContain("Claude Code · gpt-5.2-mini");
+
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:settings-model"), { timeout: 10000 });
+  await app.press("id:settings-model");
+  await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
+  expect(app.shows("id:model-option-claude-host-sonnet-managed")).toBe(true);
+  await app.press("id:model-drawer-close");
+  await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
 test("+ 新建工厂 cancel and create flows update the roster and selection", async () => {
   const app = await ready();
   await app.press("id:new-factory");

@@ -4,6 +4,7 @@ import statusIcon from "./assets/status-helmet.svg";
 import { createAgentsHubEngine } from "./src/agents-hub-engine";
 import { factoryPaths } from "./src/app-data";
 import { ForemanConsole } from "./src/components/ForemanConsole";
+import { describeModelPreference } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
 import { petActivityFor } from "./src/console-state";
@@ -271,10 +272,21 @@ mount(() => (
             settingsOpen={settingsOpen}
             onToggleSettings={() => settingsOpen.set(!settingsOpen())}
             engineName={journey()?.selectedEngine ?? "驱动引擎"}
-            modelSummary={`${journey()?.selectedEngine ?? "驱动引擎"} · ${prefs()?.model?.modelId ?? "默认模型"}`}
-            onOpenModel={() => {}}
+            catalogTier={journey()?.selectedCatalogTier ?? "unavailable"}
+            modelSelection={prefs()?.model ?? null}
+            onSelectModel={(pref) => {
+              const engine = journey()?.selectedEngineId ?? prefs()?.selectedEngineId ?? "";
+              const next: StoredPreferences = {
+                selectedEngineId: engine,
+                ...(pref ? { model: pref } : {}),
+              };
+              void writePreferences(process.dataDir, next);
+              prefs.set(next);
+            }}
+            modelSummary={describeModelPreference(prefs()?.model, journey()?.selectedEngine ?? "驱动引擎")}
             onChangeEngine={() => {
               settingsOpen.set(false);
+              prefs.set(null);
               engineFlow()?.restart();
             }}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}

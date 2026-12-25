@@ -4,6 +4,11 @@ import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ConversationSnapshot } from "../../../../packages/hub/src/foreman-conversation.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
+import type {
+  ExternalBrainModel,
+  ExternalBrainModelCatalog,
+  ExternalBrainModelPreference,
+} from "../../../../packages/hub/src/external-brain-port.ts";
 import {
   acknowledgeDecision,
   applyDecisionReceipt,
@@ -24,12 +29,18 @@ import type { LoginState } from "../login";
 import type { HubUpdaterProps } from "../readiness";
 import type { SingleProcessHub } from "../single-process-hub";
 import {
+  modelDrawerState,
+  type CatalogTier,
+  type ModelDrawerViewState,
+} from "../model-catalog";
+import {
   buildForemanState,
   formatClockTime,
   frameActivity,
   type ConsoleActivityRow,
 } from "../console-state";
 import { FactoryScene } from "./FactoryScene";
+import { ModelDrawer } from "./ModelDrawer";
 import { ReadinessHull } from "./ReadinessHull";
 import { SoftActivity } from "./SoftActivity";
 import { SoftAttentionQueue } from "./SoftAttentionQueue";
@@ -42,7 +53,8 @@ import { SoftStatusPill } from "./SoftStatusPill";
  * `hub` is the live SingleProcessHub (null while mounting or after setup ends);
  * `engineName` is the official driving-engine display name; `modelSummary` is
  * the top model capsule line; `settingsOpen`/`onToggleSettings` switch to the
- * ReadinessHull settings branch; `onOpenModel` is the model entry callback;
+ * ReadinessHull settings branch; `catalogTier`/`modelSelection`/`onSelectModel`
+ * drive the model drawer opened from the capsule or the settings model entry;
  * `login`/`updater`/`onToggleLogin`/`onChangeEngine`/`onMeasureContent` forward
  * the shell's settings dependencies.
  */
@@ -52,7 +64,9 @@ export interface ForemanConsoleProps {
   readonly modelSummary: string;
   readonly settingsOpen: Accessor<boolean>;
   readonly onToggleSettings: () => void;
-  readonly onOpenModel: () => void;
+  readonly catalogTier: CatalogTier;
+  readonly modelSelection: ExternalBrainModelPreference | null;
+  readonly onSelectModel: (pref: ExternalBrainModelPreference | null) => void;
   readonly login: Accessor<LoginState>;
   readonly onToggleLogin: () => void;
   readonly updater: HubUpdaterProps;
@@ -92,6 +106,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const creating = signal(false);
   const newName = signal("");
   const createFailed = signal(false);
+  const modelOpen = signal(false);
+  const drawerView = signal<ModelDrawerViewState>(
+    modelDrawerState({
+      tier: props.catalogTier,
+      catalog: null,
+      selected: props.modelSelection,
+      sessionOpen: false,
+      advertised: [],
+      current: null,
+    }),
+  );
+  let modelLoadSeq = 0;
 
   const rebuild = (nextWorking?: ReadonlySet<string>): void => {
     untracked(() => {
@@ -241,6 +267,63 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     );
   };
 
+  const openModelDrawer = (): void => {
+    const request = ++modelLoadSeq;
+    modelOpen.set(true);
+    const hub = props.hub;
+    const tier = props.catalogTier;
+    const selectedModel = props.modelSelection;
+    const factoryId = untracked(() => selected()?.factoryId ?? null);
+    drawerView.set(
+      modelDrawerState({
+        tier,
+        catalog: null,
+        selected: selectedModel,
+        sessionOpen: false,
+        advertised: [],
+        current: null,
+      }),
+    );
+    void (async () => {
+      let catalog: ExternalBrainModelCatalog | null = null;
+      let sessionOpen = false;
+      let advertised: readonly ExternalBrainModel[] = [];
+      let current: ExternalBrainModel | null = null;
+      if (hub !== null) {
+        if (tier === "catalog" || tier === "default_only") {
+          const result = await hub.listModels();
+          if (result.ok) catalog = result.value;
+        } else if (tier === "session_advertised" && factoryId !== null) {
+          const [advertisedResult, currentResult] = await Promise.all([
+            hub.advertisedModels(factoryId as FactoryId),
+            hub.currentModel(factoryId as FactoryId),
+          ]);
+          if (advertisedResult.ok) {
+            sessionOpen = true;
+            advertised = advertisedResult.value;
+            current = currentResult.ok ? currentResult.value : null;
+          }
+        }
+      }
+      if (request !== modelLoadSeq) return;
+      drawerView.set(
+        modelDrawerState({
+          tier,
+          catalog,
+          selected: selectedModel,
+          sessionOpen,
+          advertised,
+          current,
+        }),
+      );
+    })();
+  };
+
+  const closeModelDrawer = (): void => {
+    modelLoadSeq += 1;
+    modelOpen.set(false);
+  };
+
   const editMessage = (text: string): void => {
     const factoryId = untracked(() => selected()?.factoryId ?? null);
     if (factoryId !== null) foreman.set(updateMessageDraft(foreman(), factoryId, text));
@@ -370,7 +453,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onChangeEngine={props.onChangeEngine}
           onMeasureContent={props.onMeasureContent}
           modelSummary={props.modelSummary}
-          onOpenModel={props.onOpenModel}
+          onOpenModel={openModelDrawer}
         />
       ) : (
         <View class="flex-1 flex-row">
@@ -464,7 +547,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               )}
               <Button
                 testID="model-capsule"
-                onPress={props.onOpenModel}
+                onPress={openModelDrawer}
                 class="min-h-9 items-center justify-center rounded-(--radius-full) border border-edge bg-surface-raised px-3 py-1 focus-visible:ring-2 focus-visible:ring-focus"
               >
                 <Text class="text-(length:--text-label) text-ink-dim">{props.modelSummary}</Text>
@@ -583,6 +666,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           </View>
         </View>
       )}
+      <ModelDrawer
+        open={modelOpen()}
+        engineName={props.engineName}
+        tier={props.catalogTier}
+        view={drawerView()}
+        selected={props.modelSelection}
+        onSelect={props.onSelectModel}
+        onClose={closeModelDrawer}
+      />
     </View>
   );
 }
