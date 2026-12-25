@@ -35,11 +35,13 @@ import {
   composeFirstInput,
   EPISODE_GROWTH_BOUND_BYTES,
   EPISODE_RESERVED_MARGIN_BYTES,
+  EPISODE_WORKING_SET_LIMIT_BYTES,
   FOREMAN_STANDING,
   measureEpisodeWorkingSet,
   neutralizeMarkers,
   type EpisodeWorkingSetMeasure,
 } from "./foreman-working-set.ts";
+import { utf8ByteLength } from "./mindcore-port.ts";
 import {
   OUTCOME_ROTATED,
   OUTCOME_TURN_ABORTED,
@@ -47,8 +49,14 @@ import {
   type SealReason,
 } from "./foreman-episode.ts";
 import {
+  HANDOFF_MAX_BYTES,
+  shouldTriggerHandoffCompaction,
+  truncateUtf8Bytes,
+} from "./handoff-header.ts";
+import {
   INTENT_PROTOCOL_INSTRUCTION,
-  normalizeReclaimTreeExit,
+  isReclaimedProof,
+  reconcileStalePendingIntents,
 } from "./foreman-intent.ts";
 
 /** Seeds, each an inference until the implementing phase's measurement record says otherwise. */
@@ -112,6 +120,15 @@ interface ResidentDeps {
   readonly onTurnSettled?: (status: "completed" | "failed" | "cancelled", reply?: string) => void;
   /** The cwd and model each new session opens with; nothing is fabricated when absent. */
   readonly sessionRequest?: () => { readonly cwd?: string; readonly model?: ExternalBrainModelPreference };
+  /** Optional compacted handoff header injected into fresh episode baselines (neutralized, capped to `HANDOFF_MAX_BYTES`). */
+  readonly handoffHeader?: () => string | null;
+  /** Optional observer invoked asynchronously when a turn's projected working set reaches `0.6E`. */
+  readonly onSoftWatermark?: (info: {
+    readonly factoryId: FactoryId;
+    readonly projectedBytes: number;
+    readonly transcript: string;
+    readonly sourceSequence: number;
+  }) => void;
 }
 
 export interface ResidentEpisode {
@@ -144,6 +161,7 @@ interface TailRow {
 interface ResidentState {
   readonly episodeId: string;
   readonly baseline: string;
+  readonly handoffBlock: string;
   readonly tail: readonly TailRow[];
   readonly admitted: string[];
   session: ExternalBrainSession | null;
@@ -189,7 +207,7 @@ function safeAlarm(
 
 /** A reclaim proof proves a tree gone only when a close reported `gone`/`zombies_only` or no process started. */
 function provesGone(state: ExternalBrainReclaimProof["treeState"]): boolean {
-  return state === null || normalizeReclaimTreeExit(state) === "gone";
+  return state === null || isReclaimedProof({ class: "Reclaimed", treeExit: state });
 }
 
 /** What a reclaim proves about an orphan's process group; `null` pgid never started a process. */
@@ -309,8 +327,12 @@ export function createRestartRecovery(
   port: ExternalBrainPort,
   now: () => number = Date.now,
   onAlarm?: (reason: string, factoryId?: FactoryId) => void,
+  intentRecoveryCutoffMs?: number,
 ): () => Promise<boolean> {
   const alarm = safeAlarm(onAlarm);
+  // Capture the cutoff before any in-process intent can be recorded so a lazy first call
+  // (or a fresh episode service after `resume()`) never sweeps this process's pending rows.
+  const cutoffMs = intentRecoveryCutoffMs ?? now();
   let recovered: Promise<boolean> | null = null;
   return () => {
     if (recovered !== null) return recovered;
@@ -319,6 +341,17 @@ export function createRestartRecovery(
         let unproven = false;
         for (const factory of listRecordedFactories(db)) {
           if (await settleOrphanedEpisodes(db, factory, port, now, onAlarm)) unproven = true;
+        }
+        const hasIntentTable =
+          db.connection
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'foreman_intents'")
+            .get() !== undefined;
+        if (hasIntentTable) {
+          reconcileStalePendingIntents(db, {
+            maxAgeMs: 0,
+            cutoffMs,
+            now: now(),
+          });
         }
         return unproven;
       } catch (cause) {
@@ -345,6 +378,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     onFrame,
     onTurnSettled,
     sessionRequest,
+    handoffHeader,
+    onSoftWatermark,
   } = deps;
 
   let episode: ResidentState | null = null;
@@ -394,12 +429,37 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       byteBudget: EPISODE_BOUNDS.tailBudgetBytes,
     });
 
+  const readHandoffBlock = (): string => {
+    if (handoffHeader === undefined) return "";
+    try {
+      const rawHeader = handoffHeader();
+      if (typeof rawHeader === "string" && rawHeader.trim().length > 0) {
+        const safeHeader = truncateUtf8Bytes(neutralizeMarkers(rawHeader.trim()), HANDOFF_MAX_BYTES);
+        if (safeHeader.length > 0) {
+          return `handoff_header: ${safeHeader}`;
+        }
+      }
+    } catch {
+      // A handoff header lookup failure never prevents opening an episode.
+    }
+    return "";
+  };
+
   const measure = (
     tail: readonly TailRow[],
     admitted: readonly string[],
     candidate: string,
-  ): EpisodeWorkingSetMeasure =>
-    measureEpisodeWorkingSet({ standing: FOREMAN_STANDING, tail, admitted, candidate });
+    handoffBlock = "",
+  ): EpisodeWorkingSetMeasure => {
+    const base = measureEpisodeWorkingSet({ standing: FOREMAN_STANDING, tail, admitted, candidate });
+    if (!base.ok || handoffBlock.length === 0) return base;
+    const baseline = `${base.baseline}${base.baseline.endsWith("\n") ? "" : "\n"}${handoffBlock}`;
+    const bytes = utf8ByteLength(JSON.stringify({ baseline, admitted, candidate }));
+    if (bytes > EPISODE_WORKING_SET_LIMIT_BYTES) {
+      return { ok: false, refusal: "over-bound", bytes, limit: EPISODE_WORKING_SET_LIMIT_BYTES };
+    }
+    return { ok: true, baseline, bytes };
+  };
 
   const clearIdle = (): void => {
     if (idleTimer === null) return;
@@ -610,7 +670,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       });
       state.admitted.push(text, reply);
       state.lastAdmittedAt = now();
-      const after = measure(state.tail, state.admitted, "");
+      const after = measure(state.tail, state.admitted, "", state.handoffBlock);
       if (after.ok) state.projectedBytes = after.bytes;
       endTurn(handle, "completed", reply.length > 0 ? reply : undefined);
       armIdle();
@@ -640,7 +700,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     // The measure reads the turn as delivered; a marker collision is refused, never rewritten into a pass.
     const candidate = input.text;
     let tail = episode?.tail ?? freshTail();
-    let measurement = measure(tail, episode?.admitted ?? [], candidate);
+    let handoffBlock = episode !== null ? episode.handoffBlock : readHandoffBlock();
+    let measurement = measure(tail, episode?.admitted ?? [], candidate, handoffBlock);
     // An overflow on an open episode's projection is a rotation, not a refusal: only a candidate
     // that also overflows a fresh baseline is over-bound.
     if (!measurement.ok && measurement.refusal === "unmeasurable") return refuse(measurement.refusal);
@@ -671,7 +732,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       if (stopping) return refuse("hub-stopping");
       if (latched) return refuse("latched");
       tail = freshTail();
-      measurement = measure(tail, [], candidate);
+      handoffBlock = readHandoffBlock();
+      measurement = measure(tail, [], candidate, handoffBlock);
       if (!measurement.ok) return refuse(measurement.refusal);
       if (!ensureReady()) return refuse("unavailable");
     }
@@ -688,7 +750,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         if (stopping) return refuse("hub-stopping");
         if (latched) return refuse("latched");
         tail = freshTail();
-        measurement = measure(tail, [], candidate);
+        handoffBlock = readHandoffBlock();
+        measurement = measure(tail, [], candidate, handoffBlock);
         if (!measurement.ok) return refuse(measurement.refusal);
       }
     }
@@ -705,6 +768,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       episode = {
         episodeId,
         baseline: measurement.baseline,
+        handoffBlock,
         tail,
         admitted: [],
         session: null,
@@ -729,6 +793,23 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     });
     if (claimed.outcome === "duplicate") {
       return { status: "duplicate", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
+    }
+
+    if (onSoftWatermark !== undefined && shouldTriggerHandoffCompaction(measurement.bytes)) {
+      const tailTranscript = current.tail.map((row) => `timeline ${row.sequence} ${row.kind}: ${row.text}`);
+      const info = {
+        factoryId,
+        projectedBytes: measurement.bytes,
+        transcript: [...tailTranscript, ...current.admitted, text].join("\n"),
+        sourceSequence: claimed.claim.humanSequence,
+      };
+      Promise.resolve().then(() => {
+        try {
+          onSoftWatermark(info);
+        } catch {
+          // A watermark observer never affects turn admission or outcomes.
+        }
+      });
     }
 
     const handle = deferred();

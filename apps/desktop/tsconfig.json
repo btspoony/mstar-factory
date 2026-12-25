@@ -45,6 +45,8 @@
     "src/agents-hub-brain.ts",
     "src/agents-hub-brain.test.ts",
     "src/agents-hub-nshm.probe.test.ts",
+    "src/mindcore-bridge.ts",
+    "src/mindcore-bridge.test.ts",
     "src/guide-copy.ts",
     "src/guide-copy.test.ts",
     "src/components/ReadinessHull.tsx",

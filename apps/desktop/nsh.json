@@ -28,6 +28,9 @@
     },
     "factory-exec": {
       "path": "ext/factory-exec"
+    },
+    "mindcore-nshm-shim": {
+      "path": "ext/mindcore-nshm"
     }
   },
   "updater": {

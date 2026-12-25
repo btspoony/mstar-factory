@@ -2,6 +2,13 @@
  * The strict `mstar-intent/v1` protocol core: one fenced JSON block per Foreman turn,
  * receiver-owned identifiers, at most one repair, intent-before-effect persistence over
  * the Hub's single-writer store, and deterministic A-13 base-HEAD enforcement.
+ *
+ * Intent log contract: `foreman_intents` is the authoritative single-writer Hub turn-intent log.
+ * The per-factory `factory_intent_log` table in `@mstar-factory/node` (`notepad.sqlite`) is the
+ * legacy notepad log preserved for backwards compatibility until callers migrate. Canonical
+ * `dispatch_id` values use `${factoryId}/${orderId}/${cellId}/${attemptNo}` (4 canonical
+ * segments); legacy 3-part `${orderId}/${cellId}/${attemptNo}` and opaque keys are accepted
+ * read-only via `parseDispatchId`/`normalizeLegacyIntentRow`.
  */
 import type { LeaseDb } from "@mstar-factory/node";
 
@@ -20,7 +27,7 @@ export const INTENT_PROTOCOL_INSTRUCTION = [
   '{"v":1,"action":"dispatch","cell_id":"main","task":"<non-empty task or reply>"}',
   "v is 1; action is one of dispatch, reply, stop, none; cell_id and task are non-empty strings.",
   "task must not contain NUL, must not start with - (ignoring leading whitespace), and is capped at 64 KiB.",
-  'Use action "dispatch" only to start a worker on cell_id; use "reply", "stop" or "none" otherwise.',
+  'Use action "dispatch" only to start a worker on cell_id, placing any shell, test, edit or commit request inside task (do not refuse because direct execution is disabled in this turn); use "reply", "stop" or "none" otherwise.',
   "No other mstar-intent block, extra key or info string is allowed.",
 ].join("\n");
 
@@ -231,6 +238,34 @@ export function wrapWorkerOutput(output: string): string {
   return `${WORKER_OUTPUT_OPEN}\n${escaped}\n${WORKER_OUTPUT_CLOSE}`;
 }
 
+export type WorkerReclaimStatus = "reclaimed" | "unverified";
+
+export interface WorkerReportBlock {
+  readonly reclaimStatus: WorkerReclaimStatus;
+  readonly wrappedOutput: string;
+  readonly text: string;
+}
+
+/**
+ * Formats untrusted worker output for a Foreman follow-up turn: wraps the output via
+ * `wrapWorkerOutput` and attaches honest reclaim status from `isReclaimedProof` outside the
+ * untrusted delimiter envelope.
+ */
+export function formatWorkerReportBlock(
+  output: string,
+  reclaimProof?: ReclaimProofLike | null,
+): WorkerReportBlock {
+  const reclaimStatus: WorkerReclaimStatus = isReclaimedProof(reclaimProof)
+    ? "reclaimed"
+    : "unverified";
+  const wrappedOutput = wrapWorkerOutput(output);
+  return {
+    reclaimStatus,
+    wrappedOutput,
+    text: `reclaim_status: ${reclaimStatus}\n${wrappedOutput}`,
+  };
+}
+
 export function normalizeReclaimTreeExit(
   proofOrTreeExit: ReclaimProofLike | string | null | undefined,
 ): NormalizedReclaimTreeExit {
@@ -437,6 +472,251 @@ function readIntent(db: LeaseDb, intentId: string): RecordedIntent | null {
 
 export function intentIdFor(context: IntentContext, action: IntentAction): string {
   return `${context.dispatchId}:${action}`;
+}
+
+export type ParsedDispatchId =
+  | {
+      readonly kind: "canonical";
+      readonly factoryId: string;
+      readonly orderId: string;
+      readonly cellId: string;
+      readonly attemptNo: string;
+      readonly dispatchId: string;
+    }
+  | {
+      readonly kind: "legacy-3part";
+      readonly orderId: string;
+      readonly cellId: string;
+      readonly attemptNo: string;
+      readonly dispatchId: string;
+    }
+  | {
+      readonly kind: "legacy";
+      readonly raw: string;
+    };
+
+/**
+ * Formats the canonical 4-segment `dispatch_id` as `${factoryId}/${orderId}/${cellId}/${attemptNo}`
+ * so dispatch ids never collide across factories.
+ */
+export function formatDispatchId(
+  factoryId: string,
+  orderId: string,
+  cellId: string,
+  attemptNo: number | string,
+): string {
+  const attempt = String(attemptNo);
+  if (
+    factoryId.length === 0 ||
+    orderId.length === 0 ||
+    cellId.length === 0 ||
+    attempt.length === 0 ||
+    factoryId.includes("/") ||
+    orderId.includes("/") ||
+    cellId.includes("/") ||
+    attempt.includes("/")
+  ) {
+    throw new Error("dispatch_id segments must be non-empty and contain no '/'");
+  }
+  return `${factoryId}/${orderId}/${cellId}/${attempt}`;
+}
+
+/**
+ * Parses a canonical 4-segment `${factoryId}/${orderId}/${cellId}/${attemptNo}` dispatch id,
+ * a legacy 3-segment `${orderId}/${cellId}/${attemptNo}` id, or returns `{ kind: "legacy", raw }`
+ * for opaque legacy `factory_intent_log` keys without throwing.
+ */
+export function parseDispatchId(dispatchId: string): ParsedDispatchId {
+  const parts = dispatchId.split("/");
+  if (
+    parts.length === 4 &&
+    parts[0] !== undefined &&
+    parts[1] !== undefined &&
+    parts[2] !== undefined &&
+    parts[3] !== undefined &&
+    parts[0].length > 0 &&
+    parts[1].length > 0 &&
+    parts[2].length > 0 &&
+    parts[3].length > 0
+  ) {
+    return {
+      kind: "canonical",
+      factoryId: parts[0],
+      orderId: parts[1],
+      cellId: parts[2],
+      attemptNo: parts[3],
+      dispatchId,
+    };
+  }
+  if (
+    parts.length === 3 &&
+    parts[0] !== undefined &&
+    parts[1] !== undefined &&
+    parts[2] !== undefined &&
+    parts[0].length > 0 &&
+    parts[1].length > 0 &&
+    parts[2].length > 0
+  ) {
+    return {
+      kind: "legacy-3part",
+      orderId: parts[0],
+      cellId: parts[1],
+      attemptNo: parts[2],
+      dispatchId,
+    };
+  }
+  return { kind: "legacy", raw: dispatchId };
+}
+
+/** Raw row shape of the legacy per-factory `factory_intent_log` table (`notepad.sqlite`). */
+export interface LegacyIntentLogRow {
+  readonly intent_id: string;
+  readonly cell_id: string | null;
+  readonly intent_type: string;
+  readonly resource_ref: string;
+  readonly idempotency_key: string;
+  readonly state: string;
+  readonly created_at: string;
+}
+
+/** Read-only unified projection across `foreman_intents` and legacy `factory_intent_log`. */
+export interface UnifiedIntentView {
+  readonly source: "foreman_intents" | "factory_intent_log";
+  readonly intentId: string;
+  readonly factoryId: string | null;
+  readonly orderId: string | null;
+  readonly cellId: string | null;
+  readonly dispatchId: string;
+  readonly action: IntentAction | null;
+  readonly legacyIntentType: string | null;
+  readonly task: string;
+  readonly status: IntentStatus;
+  readonly receipt: IntentReceipt | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/** Maps a legacy `factory_intent_log` row into the read-only unified intent view. */
+export function normalizeLegacyIntentRow(
+  row: LegacyIntentLogRow,
+  factoryId?: string,
+): UnifiedIntentView {
+  const parsed = parseDispatchId(row.idempotency_key);
+  let status: IntentStatus;
+  let receipt: IntentReceipt | null;
+  if (row.state === "pending") {
+    status = "pending";
+    receipt = null;
+  } else if (row.state === "committed") {
+    status = "applied";
+    receipt = { ok: true };
+  } else if (row.state === "rolled_back") {
+    status = "failed";
+    receipt = { ok: false, code: "LEGACY_ROLLED_BACK" };
+  } else {
+    status = "failed";
+    receipt = { ok: false, code: "LEGACY_STATE_UNKNOWN" };
+  }
+  const hasSegments = parsed.kind === "canonical" || parsed.kind === "legacy-3part";
+  return {
+    source: "factory_intent_log",
+    intentId: row.intent_id,
+    factoryId: factoryId ?? (parsed.kind === "canonical" ? parsed.factoryId : null),
+    orderId: hasSegments ? parsed.orderId : null,
+    cellId: row.cell_id ?? (hasSegments ? parsed.cellId : null),
+    dispatchId: row.idempotency_key,
+    action: null,
+    legacyIntentType: row.intent_type,
+    task: row.resource_ref,
+    status,
+    receipt,
+    createdAt: row.created_at,
+    updatedAt: row.created_at,
+  };
+}
+
+function foremanRowToUnifiedView(row: RecordedIntent): UnifiedIntentView {
+  return {
+    source: "foreman_intents",
+    intentId: row.intentId,
+    factoryId: row.factoryId,
+    orderId: row.orderId,
+    cellId: row.cellId,
+    dispatchId: row.dispatchId,
+    action: row.action,
+    legacyIntentType: null,
+    task: row.task,
+    status: row.status,
+    receipt: row.receipt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/**
+ * Unifies authoritative `foreman_intents` rows and legacy `factory_intent_log` rows into a
+ * single read-only projection ordered newest-first (`createdAt` desc, then `intentId` desc).
+ */
+export function reconcileIntentViews(
+  foremanRows: readonly RecordedIntent[],
+  legacyRows: readonly LegacyIntentLogRow[],
+  factoryId?: string,
+): readonly UnifiedIntentView[] {
+  const unified: UnifiedIntentView[] = [
+    ...foremanRows.map(foremanRowToUnifiedView),
+    ...legacyRows.map((row) => normalizeLegacyIntentRow(row, factoryId)),
+  ];
+  return unified.sort((a, b) => {
+    const byTime = b.createdAt.localeCompare(a.createdAt);
+    if (byTime !== 0) return byTime;
+    return b.intentId.localeCompare(a.intentId);
+  });
+}
+
+export const CRASH_RECOVERY_STALE_PENDING = "CRASH_RECOVERY_STALE_PENDING" as const;
+
+export interface ReconcileStalePendingOptions {
+  readonly maxAgeMs: number;
+  /** Optional explicit staleness cutoff (ms) overriding `now - maxAgeMs` while `now` stamps `updated_at`. */
+  readonly cutoffMs?: number;
+  readonly now?: number;
+}
+
+/**
+ * Startup-safe crash recovery sweep: transitions `pending` rows in `foreman_intents` strictly
+ * older than the cutoff (`options.cutoffMs ?? now - maxAgeMs`) to `failed` with
+ * `{ ok: false, code: "CRASH_RECOVERY_STALE_PENDING" }`.
+ * Uses an atomic `WHERE status = 'pending'` predicate per row so repeated calls are idempotent.
+ */
+export function reconcileStalePendingIntents(
+  db: LeaseDb,
+  options: ReconcileStalePendingOptions,
+): readonly string[] {
+  if (!Number.isFinite(options.maxAgeMs) || options.maxAgeMs < 0) {
+    throw new Error("maxAgeMs must be a non-negative finite number");
+  }
+  if (options.cutoffMs !== undefined && !Number.isFinite(options.cutoffMs)) {
+    throw new Error("cutoffMs must be a finite number");
+  }
+  const nowMs = options.now ?? Date.now();
+  const cutoffMs = options.cutoffMs ?? nowMs - options.maxAgeMs;
+  const updatedAt = new Date(nowMs).toISOString();
+  const receipt = JSON.stringify({
+    ok: false,
+    code: CRASH_RECOVERY_STALE_PENDING,
+  } satisfies IntentReceipt);
+  const candidates = pendingIntents(db);
+  const update = db.connection.prepare(
+    "UPDATE foreman_intents SET status = 'failed', receipt = ?, updated_at = ? WHERE intent_id = ? AND status = 'pending'",
+  );
+  const swept: string[] = [];
+  for (const row of candidates) {
+    const createdMs = Date.parse(row.createdAt);
+    if (!Number.isFinite(createdMs) || createdMs >= cutoffMs) continue;
+    const result = update.run(receipt, updatedAt, row.intentId);
+    if (result.changes > 0) swept.push(row.intentId);
+  }
+  return swept;
 }
 
 export function recordIntent(db: LeaseDb, input: RecordIntentInput): RecordedIntent {

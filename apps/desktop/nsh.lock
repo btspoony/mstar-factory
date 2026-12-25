@@ -16,6 +16,12 @@
       "module": "factory-exec"
     },
     {
+      "name": "mindcore-nshm-shim",
+      "version": "0.1.0",
+      "path": "ext/mindcore-nshm",
+      "module": "mindcore"
+    },
+    {
       "name": "mstar-store",
       "version": "0.1.0",
       "path": "ext/mstar-store",

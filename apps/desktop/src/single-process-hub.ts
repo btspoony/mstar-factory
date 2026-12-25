@@ -26,14 +26,24 @@ import {
   type ForemanAlarm,
 } from "../../../packages/hub/src/foreman-alarms.ts";
 import {
+  deleteRepoMount,
+  ensureRepoMountSchema,
+  listRepoMounts,
+  upsertRepoMount,
+} from "../../../packages/hub/src/repo-mounts.ts";
+import {
   admitIntent,
   applyIntentReceipt,
   enforceBaseHeadDelta,
   ensureIntentSchema as ensureIntentTables,
+  formatDispatchId,
+  formatWorkerReportBlock,
   intentIdFor,
   listIntents as listIntentRows,
+  parseDispatchId,
   parseMstarIntent,
   readBaseHead,
+  reconcileIntentViews,
   recordBaseHead,
   recordIntent,
   runIntentOutbox,
@@ -42,7 +52,11 @@ import {
   type IntentContext,
   type IntentOutboxResult,
   type IntentReceipt,
+  type LegacyIntentLogRow,
+  type ReclaimProofLike,
   type RecordedIntent,
+  type UnifiedIntentView,
+  type WorkerReportBlock,
 } from "../../../packages/hub/src/foreman-intent.ts";
 import { projectConversation, type ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import {
@@ -52,6 +66,23 @@ import {
 } from "../../../packages/hub/src/foreman-episode.ts";
 import { redact } from "../../../packages/hub/src/foreman-redact.ts";
 import type { TurnAdmission } from "../../../packages/hub/src/foreman-resident.ts";
+import {
+  createHandoffCompactor,
+  ensureHandoffHeaderSchema,
+  loadHandoffHeader,
+  type HandoffCompactor,
+  type HandoffCompactorFn,
+  type HandoffHeaderRecord,
+} from "../../../packages/hub/src/handoff-header.ts";
+import {
+  createAttentionGate,
+  createSessionScheduler,
+  ensureHubEventSchema,
+  reclaimExpiredInboxClaims,
+  type AttentionGate,
+  type SessionScheduler,
+} from "../../../packages/hub/src/hub-events.ts";
+import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort } from "./agents-hub-brain";
 import { factoryPaths, type FactoryPaths } from "./app-data";
@@ -154,6 +185,10 @@ interface SingleProcessHubOptions {
   readonly intentContext?: (factoryId: FactoryId, ids: IntentContext) => IntentDispatchContext | null;
   /** Local cell id for turn-driven intents; defaults to "main". */
   readonly intentCellId?: string;
+  readonly hubMind?: MindcoreHandlePort | null;
+  readonly factoryMindFor?: (factoryId: FactoryId) => MindcoreHandlePort | null;
+  readonly handoffCompact?: HandoffCompactorFn;
+  readonly attentionGate?: AttentionGate;
 }
 
 export interface SingleProcessHub {
@@ -162,6 +197,8 @@ export interface SingleProcessHub {
   readonly episodes: ForemanEpisodeService | null;
   readonly reasoner: MindcoreReasoner | null;
   readonly factoryExec?: FactoryExecPort;
+  readonly attentionGate?: AttentionGate;
+  readonly scheduler?: SessionScheduler;
   activeWork(): number;
   /** Resolves when the mount attempt settles, whether it succeeded or failed. */
   whenReady(): Promise<void>;
@@ -198,6 +235,11 @@ export interface SingleProcessHub {
   probeHcVersion?(): Promise<FactoryExecResult<HcVersion>>;
   listWorkers?(request: ListWorkersRequest): Promise<FactoryExecResult<WorkerList>>;
   readWorker?(request: ReadWorkerRequest): Promise<FactoryExecResult<WorktreeStatus>>;
+  formatWorkerReport?(output: string, reclaimProof?: ReclaimProofLike | null): WorkerReportBlock;
+  readWorkerReport?(
+    request: ReadWorkerRequest,
+    reclaimProof?: ReclaimProofLike | null,
+  ): Promise<FactoryExecResult<WorkerReportBlock>>;
   sendToWorker?(request: SendToWorkerRequest): Promise<FactoryExecResult<{ readonly sent: boolean }>>;
   killWorker?(request: KillWorkerRequest): Promise<FactoryExecResult<WorkerKill>>;
   dispatchIntent?(
@@ -206,7 +248,14 @@ export interface SingleProcessHub {
     text: string,
   ): Promise<IntentDispatchOutcome>;
   listIntents?(factoryId?: FactoryId): readonly RecordedIntent[];
+  reconcileLegacyIntents?(
+    factoryId: FactoryId,
+    legacyRows: readonly LegacyIntentLogRow[],
+  ): readonly UnifiedIntentView[];
   verifyWorkerHead?(worktreeHandle: string, dispatchId: string): Promise<WorkerHeadVerification>;
+  handoffHeader?(factoryId: FactoryId): HandoffHeaderRecord | null;
+  hubMind?(): MindcoreHandlePort | null;
+  factoryMind?(factoryId: FactoryId): MindcoreHandlePort | null;
 }
 
 /** A mounted hub carries every optional member as a required one. */
@@ -222,6 +271,24 @@ interface TrackedDispatch {
   readonly factoryId: string;
   readonly dispatchId: string;
   readonly worktreeHandle: string;
+  readonly workerAddress?: string;
+}
+
+function extractReclaimProof(value: WorkerKill): ReclaimProofLike {
+  const record = value as unknown as Record<string, unknown>;
+  const nested = record.reclaimProof ?? record.reclaim_proof;
+  if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+    return nested as ReclaimProofLike;
+  }
+  if (typeof record.treeExit === "string" || typeof record.tree_exit === "string") {
+    return {
+      ...(typeof record.class === "string" ? { class: record.class } : {}),
+      ...(record.treeExit !== undefined ? { treeExit: record.treeExit as string } : {}),
+      ...(record.tree_exit !== undefined ? { tree_exit: record.tree_exit as string } : {}),
+    };
+  }
+  // `factory-exec` WorkerKill only reports `{ killed, state }` without a tree-exit proof.
+  return { class: "Unverified", treeExit: "unverified" };
 }
 
 /** Every live mount holds itself here for the updater's active-work gate and the console lookup. */
@@ -235,6 +302,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   if (target === undefined) throw new Error("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
   const openDb = options.openDb ?? openHubStore;
   const now = options.now ?? Date.now;
+  const hubStartedAt = now();
   const reasoner = options.reasoner ?? null;
   const pathsFor = options.pathsFor ?? ((factoryId: FactoryId) => factoryPaths(process.dataDir, factoryId));
   const makeDir =
@@ -243,15 +311,21 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       await mkdir(path, mkdirOptions);
     });
   const bus = createBus();
+  let db: LeaseDb | null = null;
+  const attentionGate = options.attentionGate ?? createAttentionGate({ bus, getDb: () => db, now });
+  const scheduler = createSessionScheduler();
+  const hubMindHandle: MindcoreHandlePort | null = options.hubMind ?? null;
+  const cachedFactoryMinds = new Map<FactoryId, MindcoreHandlePort>();
+  let compactor: HandoffCompactor | null = null;
   const factoryExec =
     options.factoryExec === undefined
       ? createFactoryExec()
       : options.factoryExec ?? createFactoryExec({ native: null });
   const mountedRepos = new Map<string, AttachedRepo>();
   const trackedDispatches = new Map<string, TrackedDispatch>();
+  const reclaimProofs = new Map<string, ReclaimProofLike>();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
-  let db: LeaseDb | null = null;
   let port: ExternalBrainPort | null = null;
   let closeBrain: (() => Promise<void>) | null = null;
   let disposed = false;
@@ -296,8 +370,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     if (handle !== null) {
       for (const row of listIntentRows(handle, factoryIdValue)) {
         if (row.cellId !== cellId) continue;
-        const suffix = row.dispatchId.slice(row.dispatchId.lastIndexOf("/") + 1);
-        const parsedAttempt = Number(suffix);
+        const parsed = parseDispatchId(row.dispatchId);
+        if (parsed.kind === "legacy") continue;
+        const parsedAttempt = Number(parsed.attemptNo);
         if (Number.isInteger(parsedAttempt) && parsedAttempt > attempt) attempt = parsedAttempt;
       }
     }
@@ -308,8 +383,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       orderId,
       cellId,
       attemptNo,
-      dispatchId: `${orderId}/${cellId}/${attemptNo}`,
+      dispatchId: formatDispatchId(factoryIdValue, orderId, cellId, attemptNo),
     };
+  };
+
+  const resolveFactoryMind = (factoryIdValue: FactoryId): MindcoreHandlePort | null => {
+    const existing = cachedFactoryMinds.get(factoryIdValue);
+    if (existing !== undefined) return existing;
+    if (options.factoryMindFor === undefined) return null;
+    const opened = options.factoryMindFor(factoryIdValue);
+    if (opened !== null) cachedFactoryMinds.set(factoryIdValue, opened);
+    return opened;
   };
 
   const episodeService = (handle: LeaseDb, brainPort: ExternalBrainPort): ForemanEpisodeService =>
@@ -318,6 +402,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       port: brainPort,
       target,
       now,
+      intentRecoveryCutoffMs: hubStartedAt,
       emit,
       onAlarm,
       onFrame: (event) => bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame }),
@@ -327,6 +412,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           void handleTurnReply(event.factoryId, event.reply);
         }
       },
+      handoffHeader: (factoryIdValue) => loadHandoffHeader(handle, factoryIdValue)?.headerText ?? null,
+      ...(compactor === null
+        ? {}
+        : {
+            onSoftWatermark: (info) => {
+              compactor?.maybeCompact({
+                sessionKey: info.factoryId,
+                projectedBytes: info.projectedBytes,
+                transcript: info.transcript,
+                sourceSequence: info.sourceSequence,
+              });
+            },
+          }),
       ...(options.sessionRequest === undefined ? {} : { sessionRequest: options.sessionRequest }),
     });
 
@@ -396,6 +494,45 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       store = createStore(opened);
       ensureForemanAlarmSchema(opened);
       ensureIntentTables(opened);
+      ensureRepoMountSchema(opened);
+      ensureHubEventSchema(opened);
+      ensureHandoffHeaderSchema(opened);
+      reclaimExpiredInboxClaims(opened, now());
+      if (options.handoffCompact !== undefined) {
+        compactor = createHandoffCompactor({
+          db: opened,
+          compact: options.handoffCompact,
+          now,
+          onError: (cause, sessionKey) => {
+            report(`handoff compaction failed for ${sessionKey}`, cause);
+          },
+        });
+      }
+      const persistedMounts = listRepoMounts(opened);
+      if (persistedMounts.length > 0 && !disposed) {
+        try {
+          const rehydrated = await factoryExec.rehydrateRepos(
+            persistedMounts.map(({ repoHandle, path }) => ({ repoHandle, path })),
+          );
+          if (!disposed) {
+            if (!rehydrated.ok) {
+              report("repo mount rehydrate failed", rehydrated.code);
+            } else {
+              for (const entry of rehydrated.value.results) {
+                if (entry.status === "active") {
+                  mountedRepos.set(entry.repoHandle, entry);
+                } else {
+                  mountedRepos.delete(entry.repoHandle);
+                  deleteRepoMount(opened, entry.repoHandle);
+                  report("repo mount stale", entry.repoHandle);
+                }
+              }
+            }
+          }
+        } catch (cause) {
+          report("repo mount rehydrate failed", cause);
+        }
+      }
       closeBrain = closer;
       episodes = episodeService(opened, brainPort);
     } catch (cause) {
@@ -440,6 +577,40 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     disposePromise = (async () => {
       await ready;
       await stopEpisodes();
+      try {
+        await scheduler.drain();
+      } catch (cause) {
+        report("scheduler drain failed", cause);
+      }
+      if (compactor !== null) {
+        const currentCompactor = compactor;
+        compactor = null;
+        try {
+          await currentCompactor.waitForIdle();
+        } catch (cause) {
+          report("handoff compactor drain failed", cause);
+        }
+      }
+      try {
+        attentionGate.flush(now());
+      } catch (cause) {
+        report("attention gate flush failed", cause);
+      }
+      for (const [factoryIdValue, mindHandle] of [...cachedFactoryMinds.entries()]) {
+        cachedFactoryMinds.delete(factoryIdValue);
+        try {
+          await mindHandle.close();
+        } catch (cause) {
+          report(`factory mind close failed for ${factoryIdValue}`, cause);
+        }
+      }
+      if (hubMindHandle !== null) {
+        try {
+          await hubMindHandle.close();
+        } catch (cause) {
+          report("hub mind close failed", cause);
+        }
+      }
       const closer = closeBrain;
       closeBrain = null;
       if (closer !== null) {
@@ -555,6 +726,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           factoryId: ctx.factoryId,
           dispatchId: ctx.dispatchId,
           worktreeHandle,
+          workerAddress: worker.value.address,
         });
         const snapshot: WorkerSnapshot = {
           address: worker.value.address,
@@ -670,6 +842,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     get factoryExec() {
       return factoryExec;
     },
+    get attentionGate() {
+      return attentionGate;
+    },
+    get scheduler() {
+      return scheduler;
+    },
     activeWork: () => episodes?.inFlight() ?? 0,
     whenReady: () => ready,
     turnActive: () => episodes?.turnActive() ?? false,
@@ -754,27 +932,70 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     attachRepo: async (path) => {
       const result = await factoryExec.attachRepo(path);
-      if (result.ok) mountedRepos.set(result.value.repoHandle, result.value);
+      if (result.ok) {
+        mountedRepos.set(result.value.repoHandle, result.value);
+        const handle = db;
+        if (handle !== null) {
+          upsertRepoMount(handle, { repoHandle: result.value.repoHandle, path, now: now() });
+        }
+      }
       return result;
     },
     rehydrateRepos: async (entries) => {
       const result = await factoryExec.rehydrateRepos(entries);
       if (result.ok) {
+        const handle = db;
+        const pathByHandle = new Map<string, string>();
+        if (handle !== null) {
+          for (const row of listRepoMounts(handle)) {
+            pathByHandle.set(row.repoHandle, row.path);
+          }
+        }
+        for (const entry of entries) {
+          if (entry.path !== undefined) pathByHandle.set(entry.repoHandle, entry.path);
+        }
         for (const entry of result.value.results) {
-          if (entry.status === "active") mountedRepos.set(entry.repoHandle, entry);
-          else mountedRepos.delete(entry.repoHandle);
+          if (entry.status === "active") {
+            mountedRepos.set(entry.repoHandle, entry);
+            const path = pathByHandle.get(entry.repoHandle);
+            if (handle !== null && path !== undefined) {
+              upsertRepoMount(handle, { repoHandle: entry.repoHandle, path, now: now() });
+            }
+          } else {
+            mountedRepos.delete(entry.repoHandle);
+            if (handle !== null) deleteRepoMount(handle, entry.repoHandle);
+          }
         }
       }
       return result;
     },
     verifyRepo: async (handle) => {
       const result = await factoryExec.verifyRepo(handle);
-      if (result.ok) mountedRepos.set(result.value.repoHandle, result.value);
+      if (result.ok) {
+        mountedRepos.set(result.value.repoHandle, result.value);
+        const storeHandle = db;
+        if (storeHandle !== null) {
+          const existing = listRepoMounts(storeHandle).find(
+            (entry) => entry.repoHandle === result.value.repoHandle,
+          );
+          if (existing !== undefined) {
+            upsertRepoMount(storeHandle, {
+              repoHandle: result.value.repoHandle,
+              path: existing.path,
+              now: now(),
+            });
+          }
+        }
+      }
       return result;
     },
     detachRepo: async (handle) => {
       const result = await factoryExec.detachRepo(handle);
-      if (result.ok) mountedRepos.delete(handle);
+      if (result.ok) {
+        mountedRepos.delete(handle);
+        const storeHandle = db;
+        if (storeHandle !== null) deleteRepoMount(storeHandle, handle);
+      }
       return result;
     },
     listMountedRepos: () => [...mountedRepos.values()],
@@ -788,6 +1009,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     listWorkers: async (request) => {
       const result = await factoryExec.listWorkers(request);
       if (!result.ok) return result;
+      let ingestedExit = false;
       for (const tracked of [...trackedDispatches.values()]) {
         if (tracked.factoryId !== request.factoryId) continue;
         const worker = result.value.workers.find(
@@ -804,23 +1026,96 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
         // Stop tracking before awaiting so a concurrent list cannot verify the same dispatch twice.
         trackedDispatches.delete(tracked.dispatchId);
+        let verification: WorkerHeadVerification = { ok: false, code: "IO_FAILED" };
         try {
-          await verifyWorkerHead(tracked.worktreeHandle, tracked.dispatchId);
+          verification = await verifyWorkerHead(tracked.worktreeHandle, tracked.dispatchId);
         } catch (cause) {
           report("worker exit head verification failed", cause);
+        }
+        const workerState = worker?.state ?? "absent";
+        const addressKey = worker?.address ?? tracked.workerAddress;
+        const reclaimProof =
+          reclaimProofs.get(tracked.dispatchId) ??
+          (addressKey !== undefined ? reclaimProofs.get(addressKey) : undefined) ??
+          null;
+        reclaimProofs.delete(tracked.dispatchId);
+        if (addressKey !== undefined) reclaimProofs.delete(addressKey);
+        if (tracked.workerAddress !== undefined) reclaimProofs.delete(tracked.workerAddress);
+        const reportBlock = formatWorkerReportBlock(
+          `worker ${tracked.dispatchId} state=${workerState} head_check=${verification.ok ? "ok" : verification.code}`,
+          reclaimProof,
+        );
+        try {
+          attentionGate.ingest({
+            sessionKey: tracked.factoryId,
+            factoryId: tracked.factoryId,
+            nodeKey: tracked.dispatchId,
+            source: "worker",
+            eventType: "worker.exited",
+            summary: reportBlock.text,
+            text: reportBlock.wrappedOutput,
+            dedupeKey: `worker.exited:${tracked.factoryId}:${tracked.dispatchId}`,
+            payload: {
+              dispatchId: tracked.dispatchId,
+              state: workerState,
+              reclaimStatus: reportBlock.reclaimStatus,
+              headOk: verification.ok,
+              ...(verification.ok ? {} : { headCode: verification.code }),
+            },
+            at: now(),
+          });
+          ingestedExit = true;
+        } catch (cause) {
+          report("worker exit attention gate ingest failed", cause);
+        }
+      }
+      if (ingestedExit) {
+        try {
+          attentionGate.flush(now());
+        } catch (cause) {
+          report("worker exit attention gate flush failed", cause);
         }
       }
       return result;
     },
     readWorker: (request) => factoryExec.readWorker(request),
+    formatWorkerReport: (output, reclaimProof) => formatWorkerReportBlock(output, reclaimProof),
+    readWorkerReport: async (request, reclaimProof) => {
+      const result = await factoryExec.readWorker(request);
+      if (!result.ok) return result;
+      return { ok: true, value: formatWorkerReportBlock(result.value.text, reclaimProof) };
+    },
     sendToWorker: (request) => factoryExec.sendToWorker(request),
-    killWorker: (request) => factoryExec.killWorker(request),
+    killWorker: async (request) => {
+      const result = await factoryExec.killWorker(request);
+      if (result.ok) {
+        const isTracked =
+          request.expectedDispatchId.length > 0 && trackedDispatches.has(request.expectedDispatchId);
+        if (isTracked) {
+          const proof = extractReclaimProof(result.value);
+          reclaimProofs.set(request.address, proof);
+          reclaimProofs.set(request.expectedDispatchId, proof);
+        }
+      }
+      return result;
+    },
     dispatchIntent,
     listIntents: (factoryIdValue) => {
       const handle = db;
       return handle === null ? [] : listIntentRows(handle, factoryIdValue);
     },
+    reconcileLegacyIntents: (factoryIdValue, legacyRows) => {
+      const handle = db;
+      const foremanRows = handle === null ? [] : listIntentRows(handle, factoryIdValue);
+      return reconcileIntentViews(foremanRows, legacyRows, factoryIdValue);
+    },
     verifyWorkerHead,
+    handoffHeader: (factoryIdValue) => {
+      const handle = db;
+      return handle === null ? null : loadHandoffHeader(handle, factoryIdValue);
+    },
+    hubMind: () => hubMindHandle,
+    factoryMind: resolveFactoryMind,
   };
 
   return { hub, ready };

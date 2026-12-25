@@ -15,8 +15,8 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    # Cold NSH builds take about 12 minutes; warm runs should stay under 10.
-    timeout-minutes: 25
+    # Cold 5-crate NSH builds (with mindcore-nshm) exceeded 25 min (run 51812405712); warm runs stay under 10.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:

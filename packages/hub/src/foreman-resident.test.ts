@@ -37,7 +37,11 @@ import {
   type SealInput,
   type ResidentEpisode,
 } from "./foreman-resident.ts";
-import { composeEpisodeBaseline, FOREMAN_STANDING } from "./foreman-working-set.ts";
+import {
+  composeEpisodeBaseline,
+  EPISODE_WORKING_SET_LIMIT_BYTES,
+  FOREMAN_STANDING,
+} from "./foreman-working-set.ts";
 
 const FACTORY = factoryId("factory-1");
 const CLOCK = Date.parse("2026-12-06T00:00:00.000Z");
@@ -888,6 +892,35 @@ describe("resident restart accounting", () => {
       "latched",
       "hub-stopping",
     ]);
+  });
+
+  it("includes handoffHeader bytes in the working-set ceiling check", async () => {
+    const db = await newDb();
+    const brain = fakeBrain({ turn: replyWith([{ kind: "text", text: "ok" }]) });
+    const episode = createResidentEpisode({
+      db,
+      factoryId: FACTORY,
+      port: brain.port,
+      target: TARGET,
+      now: () => CLOCK,
+      handoffHeader: () => "h".repeat(4_096),
+    });
+
+    const baselineBytes = Buffer.byteLength(
+      JSON.stringify({
+        baseline: composeEpisodeBaseline({ standing: FOREMAN_STANDING, tail: [] }),
+        admitted: [],
+        candidate: "",
+      }),
+      "utf8",
+    );
+    // Fits without handoffHeader (leaves ~1,000 bytes headroom) but overflows with the 4 KiB header.
+    const candidate = "x".repeat(EPISODE_WORKING_SET_LIMIT_BYTES - baselineBytes - 1_000);
+    expect(await episode.submit({ turnId: "turn-overflow", text: candidate })).toEqual({
+      status: "refused",
+      reason: "over-bound",
+    });
+    expect(brain.openCalls).toHaveLength(0);
   });
 });
 

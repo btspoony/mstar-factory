@@ -1,0 +1,11 @@
+[package]
+name = "mindcore-nshm-shim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.10.1"
+mindcore-nshm = { git = "https://github.com/42ch-dev/mindcore.git", rev = "0ea5c9333def091c189b0b7449ed76f265fe30a9" }

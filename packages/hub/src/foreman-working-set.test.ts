@@ -39,6 +39,16 @@ function firstInputOf(inputValue: WorkingSetInput): string {
   return measure.firstInput;
 }
 
+describe("FOREMAN_STANDING", () => {
+  it("stays marker-free and directs execution requests to mstar-intent dispatch", () => {
+    expect(markerCollisions(FOREMAN_STANDING)).toEqual([]);
+    expect(FOREMAN_STANDING).not.toContain("answer in plain text");
+    expect(FOREMAN_STANDING).toContain("do not execute shell commands");
+    expect(FOREMAN_STANDING).toContain("mstar-intent");
+    expect(FOREMAN_STANDING).toContain('"action":"dispatch"');
+  });
+});
+
 describe("composeFirstInput", () => {
   it("puts the frozen baseline ahead of the turn", () => {
     expect(composeFirstInput({ baseline: "b", turn: "t" })).toBe(`b${BASELINE_END}t`);

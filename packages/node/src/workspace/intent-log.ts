@@ -1,3 +1,12 @@
+/**
+ * Legacy per-factory notepad intent log (`<factoryDir>/notepad.sqlite`, table `factory_intent_log`).
+ *
+ * Intent log contract: the Hub's single-writer `foreman_intents` table
+ * (`packages/hub/src/foreman-intent.ts`) is the authoritative turn-intent log. `factory_intent_log`
+ * is preserved unchanged for backwards compatibility until existing per-factory callers migrate.
+ * Do not drop or alter this table's schema here; read-only reconciliation uses
+ * `normalizeLegacyIntentRow` and `parseDispatchId` in `@mstar-factory/hub`.
+ */
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
