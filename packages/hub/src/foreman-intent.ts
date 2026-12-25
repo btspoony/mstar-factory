@@ -31,7 +31,7 @@ export interface ForemanIntent {
   readonly task: string;
 }
 
-export type IntentParseErrorCode =
+type IntentParseErrorCode =
   | "INTENT_MISSING"
   | "INTENT_MULTIPLE"
   | "INTENT_FENCE_INVALID"
@@ -43,7 +43,7 @@ export interface IntentParseFailure {
   readonly code: IntentParseErrorCode;
 }
 
-export type IntentParseResult =
+type IntentParseResult =
   | { readonly ok: true; readonly intent: ForemanIntent }
   | IntentParseFailure;
 
@@ -55,21 +55,21 @@ export interface IntentContext {
   readonly dispatchId: string;
 }
 
-export type IntentAdmissionResult =
+type IntentAdmissionResult =
   | { readonly ok: true; readonly dispatchId: string }
   | { readonly ok: false; readonly code: "INTENT_CELL_MISMATCH" };
 
-export type IntentRepairPlan =
+type IntentRepairPlan =
   | { readonly needed: true; readonly prompt: string }
   | { readonly needed: false; readonly stop: "REPAIR_EXHAUSTED" };
 
-export type ShotMode =
+type ShotMode =
   | { readonly mode: "structured_shot"; readonly fallbackToText: true }
   | { readonly mode: "text" };
 
-export type NormalizedReclaimTreeExit = "gone" | "alive" | "unverified";
+type NormalizedReclaimTreeExit = "gone" | "alive" | "unverified";
 
-export interface ReclaimTreeExitLike {
+interface ReclaimTreeExitLike {
   readonly state?: string;
 }
 
@@ -248,7 +248,7 @@ export function isReclaimedProof(proof: ReclaimProofLike | null | undefined): bo
   return proof?.class === "Reclaimed" && normalizeReclaimTreeExit(proof) === "gone";
 }
 
-export type IntentStatus = "pending" | "applied" | "failed";
+type IntentStatus = "pending" | "applied" | "failed";
 
 export interface IntentReceipt {
   readonly ok: boolean;
@@ -270,18 +270,18 @@ export interface RecordedIntent {
   readonly updatedAt: string;
 }
 
-export interface RecordIntentInput {
+interface RecordIntentInput {
   readonly context: IntentContext;
   readonly intent: ForemanIntent;
   readonly intentId?: string;
   readonly now?: number;
 }
 
-export interface ApplyIntentReceiptInput extends IntentReceipt {
+interface ApplyIntentReceiptInput extends IntentReceipt {
   readonly now?: number;
 }
 
-export interface BaseHeadRecord {
+interface BaseHeadRecord {
   readonly dispatchId: string;
   readonly factoryId: string;
   readonly cellId: string;
@@ -289,7 +289,7 @@ export interface BaseHeadRecord {
   readonly recordedAt: string;
 }
 
-export interface RecordBaseHeadInput {
+interface RecordBaseHeadInput {
   readonly factoryId: string;
   readonly cellId: string;
   readonly dispatchId: string;
@@ -297,7 +297,7 @@ export interface RecordBaseHeadInput {
   readonly now?: number;
 }
 
-export type BaseHeadDeltaResult =
+type BaseHeadDeltaResult =
   | { readonly ok: true }
   | {
       readonly ok: false;
@@ -306,7 +306,7 @@ export type BaseHeadDeltaResult =
       readonly observedHead: string;
     };
 
-export interface IntentOutboxDeps {
+interface IntentOutboxDeps {
   readonly db: LeaseDb;
   readonly dispatch: (
     intent: ForemanIntent,
@@ -315,7 +315,7 @@ export interface IntentOutboxDeps {
   readonly now?: () => number;
 }
 
-export interface IntentOutboxInput {
+interface IntentOutboxInput {
   readonly context: IntentContext;
   readonly text: string;
   readonly repair?: (prompt: string) => Promise<string>;
