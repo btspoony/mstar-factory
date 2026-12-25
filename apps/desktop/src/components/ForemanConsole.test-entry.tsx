@@ -240,7 +240,7 @@ const switcherClient: AgentsHubEngineClient = {
   close: async () => {},
 };
 
-const hub = createFakeHub();
+const liveHub = signal<SingleProcessHub | null>(createFakeHub());
 const settingsOpen = signal(false);
 const consoleEngineName = signal("Claude Code");
 const switcherOpen = signal(false);
@@ -271,7 +271,7 @@ const updaterState = signal<UpdaterState>({
 mount(() => (
   <Window id="console" title="ForemanConsole test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
     <ForemanConsole
-      hub={hub}
+      hub={liveHub()}
       engineName={consoleEngineName()}
       modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
       settingsOpen={settingsOpen}
@@ -298,6 +298,14 @@ mount(() => (
         consoleEngineName.set(agentName(entry));
         modelSelection.set(null);
         switcherOpen.set(false);
+        const names = (liveHub()?.listFactories() ?? []).map((factory) => factory.name);
+        liveHub.set(null);
+        setTimeout(() => {
+          const next = createFakeHub();
+          void Promise.all(names.map((name) => next.createFactory(name))).then(() => {
+            liveHub.set(next);
+          });
+        }, 50);
       }}
       engineSwitcherClient={switcherClient}
     />

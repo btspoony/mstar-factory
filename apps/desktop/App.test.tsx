@@ -1,7 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { engineAlertFor, startupView } from "./src/app-startup";
 import {
-  clearPreferences,
   readPreferences,
   writePreferences,
   type PreferencesIo,
@@ -65,8 +64,8 @@ test("changing the driving engine clears the stored model preference", async () 
   expect(await writePreferences(root, stored, io)).toBe(true);
   expect(await readPreferences(root, io)).toEqual(stored);
 
-  expect(await clearPreferences(root, io)).toBe(true);
-  expect(await readPreferences(root, io)).toBeNull();
+  expect(await writePreferences(root, { selectedEngineId: "codex" }, io)).toBe(true);
+  expect(await readPreferences(root, io)).toEqual({ selectedEngineId: "codex" });
 });
 
 test("r3 startup state machine only routes null preferences to onboarding and names unavailable engines", () => {

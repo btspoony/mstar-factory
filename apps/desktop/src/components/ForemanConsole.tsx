@@ -175,6 +175,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const hub = props.hub;
     untracked(() => {
       streamingText.set({});
+      activityRows.set({});
+      activityOpen.set({});
       hubReady.set(false);
       hubFailed.set(false);
     });

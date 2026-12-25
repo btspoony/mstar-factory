@@ -291,6 +291,38 @@ test("in-settings switcher applies a ready engine through onApplyEngine and stay
   expectCleanCopy(app.texts());
 });
 
+test("switching the Hub through null to a new engine drops previous activity rows", async () => {
+  const app = await ready();
+  await createFactoryViaUi(app, "切换活动工厂");
+  await app.paste("id:composer-input", { text: "整理变更" });
+  await app.press("id:composer-send");
+  await app.waitUntil(() => app.shows("id:activity-toggle"), { timeout: 10000 });
+  await app.press("id:activity-toggle");
+  await app.waitUntil(() => app.shows("id:activity-events"), { timeout: 10000 });
+  expect(app.texts()).toContain("思考：先核对目录结构");
+  expect(app.texts()).toContain("调用工具：list_files");
+
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 10000 });
+  await app.press("id:settings-change-engine");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-dsh"), { timeout: 10000 });
+  await app.press("id:engine-switcher-row-dsh");
+  await app.waitUntil(() => app.enabled("id:engine-switcher-apply"), { timeout: 10000 });
+  await app.press("id:engine-switcher-apply");
+  await app.waitUntil(
+    () => !app.shows("id:engine-switcher") && app.shows("id:settings-view"),
+    { timeout: 10000 },
+  );
+  await app.press("id:settings-back");
+
+  await app.waitUntil(() => app.shows("id:factory-row-factory-1"), { timeout: 10000 });
+  expect(app.shows("id:activity-toggle")).toBe(false);
+  expect(app.shows("id:activity-events")).toBe(false);
+  expect(app.texts()).not.toContain("思考：先核对目录结构");
+  expect(app.texts()).not.toContain("调用工具：list_files");
+  expectCleanCopy(app.texts());
+});
+
 test("a global alarm with no factory renders a row and its confirm button clears it", async () => {
   const app = await ready();
   await createFactoryViaUi(app, "全局告警工厂");

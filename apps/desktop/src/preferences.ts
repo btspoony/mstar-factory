@@ -101,21 +101,3 @@ export async function writePreferences(
     return false;
   }
 }
-
-/**
- * Clears the stored preference so a cold start returns to onboarding: writes an empty object,
- * which `readPreferences` rejects, and reports an IO failure without throwing.
- */
-export async function clearPreferences(
-  dataDir: string | null,
-  io: PreferencesIo = NSH_IO,
-): Promise<boolean> {
-  const paths = appDataPaths(dataDir);
-  if (paths === null) return false;
-  try {
-    await io.writeFile(paths.preferences, "{}");
-    return true;
-  } catch {
-    return false;
-  }
-}
