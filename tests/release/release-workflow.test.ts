@@ -483,7 +483,7 @@ it("fetches the LFS icon and proves the branded Dock icon on the release path", 
 it("keeps the signing stages in order and pins Node and NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');
-  expect(text).toContain("node-version: 24.23.0");
+  expect(text).toContain("node-version: 24.22.3");
   expect(text).toContain("version: v0.10.1");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
@@ -497,6 +497,7 @@ it("keeps the signing stages in order and pins Node and NSH", () => {
   const order = [
     "Import the Developer ID certificate",
     "Package, sign, notarize, staple and assess the app",
+    "Check packaged bundle compliance",
     "Archive the stapled app",
     "Generate the signed manifest and the differential patch",
     "Verify the signed manifest with the release public key",
@@ -505,4 +506,24 @@ it("keeps the signing stages in order and pins Node and NSH", () => {
   ].map(stepStart);
   expect(order.every((index) => index >= 0)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
+});
+
+it("checks the packaged bundle compliance after packaging and before archiving", () => {
+  const packageStep = stepStart("Package, sign, notarize, staple and assess the app");
+  const complianceStep = stepStart("Check packaged bundle compliance");
+  const archiveStep = stepStart("Archive the stapled app");
+  expect(complianceStep).toBeGreaterThan(packageStep);
+  expect(complianceStep).toBeLessThan(archiveStep);
+  const run = runOf("Check packaged bundle compliance");
+  expect(run).toContain("apps/desktop/.nsh/out/Morning Star Factory.app");
+  expect(run).toContain("THIN_MACHO");
+  expect(run).toContain("expected exactly 1 Mach-O file");
+  expect(run).toContain("capabilities.json");
+  expect(run).toContain('("LSMinimumSystemVersion", "14.0")');
+  expect(run).toContain('("CFBundleIdentifier", "dev.42ch.mstar-factory")');
+  expect(run).toContain("bundle.nshc");
+  expect(run).toContain("Copyright (c) 2026 DesignMe");
+  expect(run).toContain('"process", {"execute": [], "exit": False, "env": []}');
+  expect(run).toContain('"fs", {"read": ["${dataDir}"], "write": ["${dataDir}"]}');
+  expect(run).toContain('"network", {"hosts": [], "http": []}');
 });

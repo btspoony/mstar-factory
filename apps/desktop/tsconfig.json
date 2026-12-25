@@ -18,6 +18,7 @@
     "src/store-nsh.test.ts",
     "src/single-process-hub.ts",
     "src/single-process-hub.test.ts",
+    "src/updater.test.ts",
     "src/nsh-node-domain.ts",
     "src/nsh-node-builtins.d.ts",
     "src/nsh-shims/node-path.ts",
