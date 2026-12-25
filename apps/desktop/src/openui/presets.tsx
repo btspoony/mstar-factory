@@ -24,8 +24,8 @@ import {
 } from "./live-ref";
 
 export type OpenUITone = "info" | "warn" | "danger" | "positive";
-export type OpenUIChecklistStatus = "pass" | "warn" | "blocked" | "pending";
-export type OpenUIActionTone = "primary" | "secondary" | "danger" | "ghost";
+type OpenUIChecklistStatus = "pass" | "warn" | "blocked" | "pending";
+type OpenUIActionTone = "primary" | "secondary" | "danger" | "ghost";
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 const DEFAULT_ACTION_BAR_TONE = "border-edge-strong bg-surface-raised text-ink";
@@ -219,7 +219,7 @@ function formatMetricFromLive(
 /* 1. CanvasBoard                                                             */
 /* -------------------------------------------------------------------------- */
 
-export interface CanvasBoardProps {
+interface CanvasBoardProps {
   readonly surfaceId: string;
   readonly boardId?: string;
   readonly title: string;
@@ -333,7 +333,7 @@ export function CanvasBoard(props: CanvasBoardProps) {
 /* 2. SplitGrid                                                               */
 /* -------------------------------------------------------------------------- */
 
-export interface SplitGridProps {
+interface SplitGridProps {
   readonly columns?: number;
   readonly narrow?: boolean;
   readonly children?: ViewProps["children"];
@@ -362,7 +362,7 @@ export interface OpenUIMetricItem {
   readonly queryRef?: string;
 }
 
-export interface MetricStripProps {
+interface MetricStripProps {
   readonly items: readonly OpenUIMetricItem[];
   readonly liveSource: LiveRefDataSource;
 }
@@ -418,7 +418,7 @@ export function MetricStrip(props: MetricStripProps) {
 /* 4. CompareTable                                                            */
 /* -------------------------------------------------------------------------- */
 
-export interface CompareTableProps {
+interface CompareTableProps {
   readonly caption?: string;
   readonly columns: readonly string[];
   readonly rows: readonly (readonly (string | number | boolean)[])[];
@@ -486,7 +486,7 @@ export interface OpenUIDecisionOption {
   readonly detail: string;
 }
 
-export interface DecisionCardProps {
+interface DecisionCardProps {
   readonly cardKey: string;
   readonly cardId?: string;
   readonly bundle?: string;
@@ -689,7 +689,7 @@ export function DecisionCard(props: DecisionCardProps) {
 /* 6. FactoryLiveCard                                                         */
 /* -------------------------------------------------------------------------- */
 
-export interface FactoryLiveCardProps {
+interface FactoryLiveCardProps {
   readonly factoryId?: string;
   readonly laneId?: string;
   readonly title?: string;
@@ -850,7 +850,7 @@ export function FactoryLiveCard(props: FactoryLiveCardProps) {
 /* 7. ArtifactLink                                                            */
 /* -------------------------------------------------------------------------- */
 
-export interface ArtifactLinkProps {
+interface ArtifactLinkProps {
   readonly label: string;
   readonly targetType: "mstar_view" | "mind";
   readonly factoryId?: string;
@@ -913,7 +913,7 @@ export interface OpenUIChecklistItem {
   readonly detail?: string;
 }
 
-export interface ChecklistProps {
+interface ChecklistProps {
   readonly title?: string;
   readonly items: readonly OpenUIChecklistItem[];
 }
@@ -968,7 +968,7 @@ export interface OpenUITimelineItem {
   readonly tone?: OpenUITone;
 }
 
-export interface TimelineProps {
+interface TimelineProps {
   readonly title?: string;
   readonly items: readonly OpenUITimelineItem[];
 }
@@ -1021,7 +1021,7 @@ export function Timeline(props: TimelineProps) {
 /* 10. MindCandidateCard                                                      */
 /* -------------------------------------------------------------------------- */
 
-export interface MindCandidateCardProps {
+interface MindCandidateCardProps {
   readonly factoryId?: string;
   readonly title?: string;
   readonly queryRef?: string;
@@ -1139,7 +1139,7 @@ export function MindCandidateCard(props: MindCandidateCardProps) {
 /* 11. Callout                                                                */
 /* -------------------------------------------------------------------------- */
 
-export interface CalloutProps {
+interface CalloutProps {
   readonly tone?: OpenUITone;
   readonly title?: string;
   readonly body: string;
@@ -1166,7 +1166,7 @@ export function Callout(props: CalloutProps) {
 /* 12. ActionBar (defense-in-depth re-validation against ActionBar origin)    */
 /* -------------------------------------------------------------------------- */
 
-export interface ActionBarProps {
+interface ActionBarProps {
   readonly actions: readonly (SafeOpenUIAction | RawOpenUIActionInput)[];
   readonly onAction: (action: SafeOpenUIAction) => void;
 }
