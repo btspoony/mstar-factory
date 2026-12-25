@@ -156,7 +156,7 @@ The following designs are closed. They must not be reintroduced, extended, or us
 
 ## Change obligations
 
-- Any change to a role, authority, data writer, reclamation rule or the brain/worker/state boundary updates this page and [ADR `2026-12-12-foreman-dsh-hc-boundary`](../../adr/proposed/architecture/2026-12-12-foreman-dsh-hc-boundary.md) (and [ADR `2026-12-25-v03-attention-hub-and-multiprocess-mindcore`](../../adr/proposed/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) for v0.3 Hub/Mindcore contracts) in the same change; a change to the cutover scope also updates the external brain ADR.
+- Any change to a role, authority, data writer, reclamation rule or the chief-assistant/Foreman/worker/state boundary updates this page and [ADR `2026-12-12-foreman-dsh-hc-boundary`](../../adr/proposed/architecture/2026-12-12-foreman-dsh-hc-boundary.md) (and [ADR `2026-12-25-v03-attention-hub-and-multiprocess-mindcore`](../../adr/proposed/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) for v0.3 Hub/Mindcore contracts) in the same change; a change to the cutover scope also updates the external brain ADR.
 - A new worker carrier, terminal operation or label key updates this page and the `hc` boundary records; worker operations must remain behind `hc`.
 - Moving pure-domain Archive/Episode/alarm code out of `packages/hub` updates [foreman-event-timeline.md](foreman-event-timeline.md) and [foreman-conversation.md](foreman-conversation.md) in the same change and must preserve `mstar-store` single-writer ownership.
 - A new business store, a second SQLite writer, or routing Mindcore model calls outside `agents-hub` requires a superseding ADR before code changes.

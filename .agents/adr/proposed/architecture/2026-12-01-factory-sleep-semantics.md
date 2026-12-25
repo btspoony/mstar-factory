@@ -2,7 +2,7 @@
 
 Status: proposed — updated for v0.3 Attention Hub (`OD-002`): **idle external Harness sessions may be reclaimed automatically while preserving 0-token `hub_inbox` listening and keeping the single-process NSH application alive**. The pending-intent gate (`requestSleep` in `packages/node/src/domain/pipeline.ts:89-107`) remains landed.
 Date: 2026-12-01
-Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — automatic idle session reclaim with 0-token Inbox listening; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (owns external Harness session teardown via `ReclaimProof`) and [single-process factory runtime](../../proposed/architecture/2026-12-08-single-process-factory-runtime.md) (sleep as in-process scheduling while `hc` workers stay external)
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — automatic idle session reclaim with 0-token Inbox listening; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (owns external Harness session teardown via `ExternalBrainReclaimProof`) and [single-process factory runtime](../../proposed/architecture/2026-12-08-single-process-factory-runtime.md) (sleep as in-process scheduling while `hc` workers stay external)
 
 ## v0.3 Direction Update (2026-12-25)
 
