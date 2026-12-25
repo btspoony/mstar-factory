@@ -1,6 +1,6 @@
 # ADR: mstar-intent v1 — cross-engine Foreman dispatch as one fenced JSON block, owned by the receiver
 
-Status: proposed — the direction is owner-approved and the 2026-12-25 spike parsed nine of nine first turns with zero repairs, but the parser, the intent-before-effect outbox and the `SingleProcessHub` wiring are not built
+Status: proposed — owner-approved and built: the strict parser, receiver-side admission, the intent-before-effect outbox, the A-13 base-HEAD helpers and the reclamation, repair, wrapping and `structured_shot` helpers are tested exports of `packages/hub/src/foreman-intent.ts`, and the hub wires the Foreman turn into parse, admission and dispatch and runs the base-HEAD gate; deferred to a later track are the turn repair loop, `structured_shot` profile execution, worker-output wrapping at the Foreman hand-off and `ReclaimProof` judging at `agents-hub` session close, and still unbuilt are the reconciliation sweep, the residue cleanup UI, full `dispatch_id` fencing, commit/push/PR automation and takeover polish
 Date: 2026-12-25
 Depends on: `proposed/architecture/2026-12-12-foreman-dsh-hc-boundary.md`, `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`, `proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md` (A-13), `proposed/architecture/2026-12-01-foreman-no-shell-boundary.md` (A-10)
 Related: `proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md` — the only path a `dispatch` intent takes to a worktree or a worker
@@ -33,7 +33,7 @@ One measured fact shapes the rest: a worker's permission mode is not a commit ba
 
 **The commit rule is the factory's (A-13).** Measured on 2026-12-25: `permissionMode: "denyAll"` and `workspace-write` are not a commit barrier when the host Codex runs `approval_policy=on-request` with `approvals_reviewer=auto_review` — both a direct `codex exec` and an `agents-hub` session under `DenyAll` escalated and committed. The factory therefore records the worker's base HEAD before dispatch and deterministically enforces the delta when the worker exits: an unchanged HEAD is the only accepted state, and a changed one raises `ESCALATE_ALARM` with code `BASE_HEAD_CHANGED` for the gate to reject or flag. Disabling auto-escalation is an optional hardening, never assumed.
 
-**Reclamation is judged by class, not by one literal state.** A closed `agents-hub` session counts as reclaimed only when `ReclaimProof.class` is `Reclaimed` and `tree_exit` is `gone` or `zombies_only` — the spike returned `gone` for `dsh` and `zombies_only` for `codex` and `pi`, with no `Alive` orphan — and is rejected when the class is `Alive` or the proof is missing or unverified.
+**Reclamation is judged by class, not by one literal state.** A closed `agents-hub` session counts as reclaimed only when `ReclaimProof.class` is `Reclaimed` and `tree_exit` is `gone` or `zombies_only` — the spike returned `gone` for `dsh` and `zombies_only` for `codex` and `pi`, with no `Alive` orphan — and is rejected when the class is `Alive` or the proof is missing or unverified. The `tree_exit` is read in either form `agents-hub` returns it, a string or an object with a `state` field, and `zombies_only` counts as `gone`.
 
 **Scheme 3 is an optional upgrade.** On a binding that supports the `structured_shot` profile, Factory may send the same turn as a `StructuredShotTask` with an `outputSchema` of exactly the four keys (`additionalProperties: false`, all four required), so the engine enforces the shape itself. The upgrade is optional and falls back to scheme 1 automatically when a binding does not support the profile or the call fails; the receiver does not depend on which of the two produced the object.
 
@@ -42,6 +42,10 @@ One measured fact shapes the rest: a worker's permission mode is not a commit ba
 **Why scheme 1 covers every binding.** It asks only that a binding return text from an `agentic` turn, which all twenty-six bindings do. Scheme 2 would reach about twenty-four and at the cost of a sidecar process, and scheme 3 reaches three.
 
 **Spike evidence (2026-12-25).** Three engines — `codex` and `dsh` over `native_sdk`, `pi` over `pi-rpc` — each ran three turns against the same prompt: nine of nine parsed on the first attempt, zero repairs, every `action` `dispatch`. `codex` under its current `xhigh` reasoning configuration took about 118 seconds per turn, against roughly six for `dsh` and two for `pi`.
+
+**What is built.** `packages/hub/src/foreman-intent.ts` exports, each covered by its own tests: the strict parser (`parseMstarIntent`), receiver-side admission (`admitIntent`), the intent-before-effect outbox (`runIntentOutbox` over the `pending`, `applied` and `failed` rows), the A-13 base-HEAD helpers (`recordBaseHead`, `readBaseHead`, `enforceBaseHeadDelta`), `isReclaimedProof`, `wrapWorkerOutput`, the repair prompt (`buildRepairPrompt`, `planIntentRepair`) and the `structured_shot` helpers (`structuredShotSchema`, `intentFromStructuredShot`, `shotModeFor`). `packages/hub/src/foreman-resident.ts` puts the protocol instruction into the Foreman prompt, and `apps/desktop/src/single-process-hub.ts` wires the settled turn into that path — its reply text is parsed and admitted, a `dispatch` block is dispatched through `dispatchIntent`, and any other action is recorded as an applied intent with no effect — and runs the base-HEAD gate (`verifyWorkerHead`) from the worker panel's status and reclaim actions, which raises `BASE_HEAD_CHANGED` when the worktree HEAD has moved from the recorded base.
+
+**What is deferred to a later track.** Four seams have a tested helper and no caller: the turn repair loop (the hub passes no `repair`, so a rejected block ends the turn without the one repair message), `structured_shot` profile execution (no session is opened with the profile), worker-output wrapping at the Foreman hand-off (`wrapWorkerOutput` is not called there) and `ReclaimProof` judging at `agents-hub` session close (`isReclaimedProof` is not called there). For those four the rules above are the contract the helpers already implement, not behaviour the product exercises yet.
 
 ## Alternatives considered
 
@@ -56,15 +60,22 @@ One measured fact shapes the rest: a worker's permission mode is not a commit ba
 
 ## Acceptance criteria
 
+**Built**
+
 - A turn with exactly one `mstar-intent` block whose object has exactly `v` (`1`), `action` (in the enum), `cell_id` and `task` (non-empty strings) is accepted; an unknown key, a missing key, a second block, another info string, a non-object body or an out-of-enum `action` is rejected.
-- A rejected turn receives at most one repair message; a second rejection ends the turn with a refused intent and no effect.
+- A settled Foreman turn is parsed and admitted before any dispatch, and no worktree or worker effect happens without a persisted intent; the settled-reply cases in `apps/desktop/src/single-process-hub.test.ts` cover a reply with a `dispatch` block, one with no block, and one whose action is `reply`.
 - The receiver validates every handle and id against the `mstar-store` dispatch context of the turn and overrides them from it; an id naming no open cell rejects the intent, and no handle or id a model echoed reaches `factory-exec`.
-- The `pending` row is written before any worktree or worker effect is requested, and an `applied` or `failed` receipt closes it; a crash between the write and the effect leaves a row the restart settles without a second dispatch.
-- Worker text enters a Foreman turn wrapped in delimiters, and an embedded closing delimiter is escaped.
-- Every dispatch records the worker's base HEAD before the worker starts; a HEAD that differs after exit raises `BASE_HEAD_CHANGED` and the gate rejects or flags the delta, on a host whose Codex uses `approval_policy=on-request` with `approvals_reviewer=auto_review` as well as on one that does not.
+- The `pending` row is written before any worktree or worker effect is requested, an `applied` or `failed` receipt closes it, and a `pending` row is never dispatched twice (`INTENT_PENDING`); `apps/desktop/src/single-process-hub.test.ts` and `apps/desktop/src/hc-worker.integration.test.ts` observe that row, and the recorded base HEAD, inside `createWorktree` and `runWorker`.
+- Every dispatch records the worker's base HEAD before the worker starts, and the base-HEAD gate raises `BASE_HEAD_CHANGED` when the worktree HEAD differs afterwards, on a host whose Codex uses `approval_policy=on-request` with `approvals_reviewer=auto_review` as well as on one that does not; what the gate then does with that delta is defined by A-13.
 - `ContractView.permissionMode` is `"denyAll"` for every Foreman session; no session configures `mcpServers`; no `factory-mcp` carrier exists in the tree.
-- On a binding with `structured_shot` the same turn can be sent with the four-key `outputSchema`, and an unsupported binding or a failed call falls back to scheme 1 without a refused intent.
-- A closed `agents-hub` session counts as reclaimed only when `ReclaimProof.class` is `Reclaimed` with `tree_exit` `gone` or `zombies_only`; `Alive`, a missing proof or an unverified one is rejected.
+
+**Built as tested library exports; their seams are deferred to a later track**
+
+- `buildRepairPrompt` and `planIntentRepair` produce the one repair message a rejected turn is allowed; no turn loop sends it yet, so a rejected block ends the turn with a refused intent and no effect.
+- `wrapWorkerOutput` wraps worker text in the delimiters and escapes an embedded closing delimiter; the Foreman hand-off does not call it yet.
+- `structuredShotSchema`, `intentFromStructuredShot` and `shotModeFor` implement the scheme 3 request and its fallback to scheme 1; no session runs the `structured_shot` profile yet.
+- `isReclaimedProof` accepts `class == Reclaimed` with `tree_exit` `gone` or `zombies_only` and rejects `Alive`, a missing proof or an unverified one; `agents-hub` session close does not call it yet.
+- `pendingIntents` lists a `pending` row left by a crash, and the outbox refuses to dispatch it twice; no restart loop settles it yet, which is the replay loop of `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`.
 
 ## Risks
 
@@ -73,4 +84,5 @@ One measured fact shapes the rest: a worker's permission mode is not a commit ba
 - **The permission default is not a boundary.** On a host with `auto_review`, a worker can commit; the base-HEAD check is what catches it (A-13).
 - **One repair is one more turn.** A rejected first parse costs a full model turn on the slowest engine. Accepted: none were needed in the spike, and the alternative is a refused dispatch.
 - **`zombies_only` rests on an upstream classification.** Accepting it relies on `agents-hub` classifying a `zombies_only` tree whose cleanup is done as `Reclaimed`; `Alive` is still rejected, and a recurrence is reported upstream.
-- **Two earlier records say `tree_exit == Gone` literally.** `proposed/architecture/2026-12-12-foreman-dsh-hc-boundary.md` and `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` were not revised here; their criterion holds under the class reading, and aligning their wording is a follow-up.
+- **One earlier record still says `tree_exit == Gone` literally.** `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` was not revised here; its criterion holds under the class reading, and aligning its wording is a follow-up.
+- **Four seams are helpers without callers.** Until the turn repair loop, the `structured_shot` profile, the worker-output wrapping and the session-close `ReclaimProof` judging are wired, a malformed block ends the turn unrepaired, worker text reaches the Foreman unwrapped, and a closed `agents-hub` session is not judged by `isReclaimedProof`. Each helper exists and is tested, so closing a seam is a call-site change, not new logic.

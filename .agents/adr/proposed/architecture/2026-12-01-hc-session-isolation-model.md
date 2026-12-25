@@ -1,6 +1,6 @@
 # ADR: hc isolation between factories — shared core plus `factory_id` labels
 
-Status: proposed — decided; the closed seven-key label set, the Rust-side `herdr.*` refusal and the test-only socket rule were confirmed by the 2026-12-25 spike, but no factory has yet run two cells under one `hc` core, the reconciliation sweep is not implemented and `factory-exec` is not built
+Status: proposed — decided and implemented through `factory-exec`: the closed seven-key label set, the Rust-side `herdr.*` refusal, the per-operation label re-check before send, read and kill, and the test-only socket rule are built and tested, but no factory has yet run two cells under one `hc` core, and the reconciliation sweep, the residue cleanup UI, full `dispatch_id` fencing, commit/push/PR automation and takeover polish are still unbuilt
 Date: 2026-12-01
 Depends on: `proposed/process/2026-12-01-human-takeover-as-factory-state.md` (A-9), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
 
@@ -20,7 +20,7 @@ Without a decision, the Phase 1 exit criterion "two factories in parallel" has n
 - Opening a cell records the parent/child relationship explicitly (which pane spawned which terminals) so that a cascade from `terminal.kill` is bounded to the factory's own subtree.
 - A sleeping factory (per `proposed/architecture/2026-12-01-factory-sleep-semantics.md`) has no running terminals to reconcile; its reconciliation set is empty and that is the expected state, not an alarm.
 - `hc` is the user's install, not bundled. Onboarding checks that `hc` is present and at least the minimum supported version — the first release whose schema carries every method and `labels` parameter this record names; the value is owned by the desktop manifest/configuration and asserted by the `factory-exec` probe, never copied into this record — and guides the owner to the official installer when it is not; the Hub repeats the version check at every start and creates no terminal until it passes (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`).
-- `factory-exec` is the only path that writes these labels, and it re-reads them before any `send`, `read` or `kill`: the live labels of the target terminal must match the factory, cell and dispatch the caller expects, or the call is refused with `LABEL_MISMATCH` and nothing is sent or killed.
+- `factory-exec` is the only path that writes these labels, and it re-reads them before any `send`, `read` or `kill` — `send` against `factory_id` and `dispatch_id`, `read` against `factory_id`, `kill` against all three of `factory_id`, `cell_id` and `dispatch_id`: a mismatch with the labels the caller expects is refused with `LABEL_MISMATCH`, and nothing is sent, read or killed.
 
 ## Alternatives considered
 

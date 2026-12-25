@@ -1,6 +1,6 @@
 # ADR: Task Leader has no `.git` write permission; commit ownership sits with the gate
 
-Status: proposed — decided and measured on 2026-12-25: the Codex `.git` read-only behaviour holds only under a sandbox that cannot escalate, and the host default `approval_policy="on-request"` with `approvals_reviewer="auto_review"` commits under both `workspace-write` and `DenyAll`, so Factory enforces the rule itself by base HEAD; that check is not built
+Status: proposed — decided and measured on 2026-12-25: the Codex `.git` read-only behaviour holds only under a sandbox that cannot escalate, and the host default `approval_policy="on-request"` with `approvals_reviewer="auto_review"` commits under both `workspace-write` and `DenyAll`, so Factory enforces the rule itself by base HEAD; that check is implemented, while the deterministic commit, push and PR steps and full `dispatch_id` fencing are still unbuilt
 Date: 2026-12-01
 Constrains: `proposed/process/2026-12-01-inspector-position-in-pipeline.md` (A-17)
 Related: `proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md` — the module Factory reads a worktree's HEAD through
