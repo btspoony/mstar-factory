@@ -101,14 +101,14 @@ export interface MindcoreReasoner {
 }
 
 /** Optional worktree request carried beside the receiver-owned intent context. */
-export interface IntentWorktreeRequest {
+interface IntentWorktreeRequest {
   readonly repoHandle?: string;
   readonly baseRef?: string;
   readonly charterText?: string;
 }
 
 /** The local dispatch context; `worktreeRequest`/`workerProfile` choose the worktree and driver. */
-export interface IntentDispatchContext extends IntentContext {
+interface IntentDispatchContext extends IntentContext {
   readonly repoHandle?: string;
   readonly baseRef?: string;
   readonly charterText?: string;
@@ -117,7 +117,7 @@ export interface IntentDispatchContext extends IntentContext {
   readonly worktreeRequest?: IntentWorktreeRequest;
 }
 
-export type IntentDispatchOutcome =
+type IntentDispatchOutcome =
   | {
       readonly ok: true;
       readonly intentId: string;
@@ -132,11 +132,11 @@ export type IntentDispatchOutcome =
     }
   | { readonly ok: false; readonly code: string; readonly intentId?: string };
 
-export type WorkerHeadVerification =
+type WorkerHeadVerification =
   | { readonly ok: true }
   | { readonly ok: false; readonly code: "BASE_HEAD_CHANGED" | FactoryExecCode };
 
-export interface SingleProcessHubOptions {
+interface SingleProcessHubOptions {
   readonly openDb?: () => Promise<LeaseDb | null>;
   readonly brain?: ExternalBrainPort | null;
   readonly closeBrain?: () => Promise<void>;
@@ -210,7 +210,7 @@ export interface SingleProcessHub {
 }
 
 /** A mounted hub carries every optional member as a required one. */
-export type LiveSingleProcessHub = Required<SingleProcessHub>;
+type LiveSingleProcessHub = Required<SingleProcessHub>;
 
 interface BuiltHub {
   readonly hub: LiveSingleProcessHub;
