@@ -208,6 +208,8 @@ export interface OutboxIngestorOptions {
     envelope: OutboxEnvelope,
     fileName: string,
   ) => Promise<boolean | void> | boolean | void;
+  /** Optional persistent dedupe check (e.g. querying `hub_inbox`) surviving process restarts. */
+  readonly isDuplicate?: (dedupeKey: string) => boolean;
   readonly onQuarantine?: (record: OutboxQuarantineRecord) => void;
   readonly now?: () => number;
   readonly setIntervalFn?: typeof setInterval;
@@ -257,6 +259,11 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
     let quarantined = 0;
     let failed = 0;
     const toAck: string[] = [];
+    const pendingGateAck: {
+      readonly fileName: string;
+      readonly envelope: OutboxEnvelope;
+      readonly tier: EventTier;
+    }[] = [];
     try {
       if (watchId !== null && options.factoryExec.drainWatchEvents !== undefined) {
         await options.factoryExec.drainWatchEvents({ watchId });
@@ -291,7 +298,8 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
         }
 
         const envelope = parsed.value;
-        if (committedDedupeKeys.has(envelope.dedupeKey)) {
+        if (committedDedupeKeys.has(envelope.dedupeKey) || options.isDuplicate?.(envelope.dedupeKey) === true) {
+          committedDedupeKeys.add(envelope.dedupeKey);
           duplicates += 1;
           duplicatesTotal += 1;
           toAck.push(file.fileName);
@@ -329,15 +337,44 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
               },
               at: now(),
             });
+            // Defer committedDedupeKeys and ack until attentionGate.flush() persists to hub_inbox.
+            pendingGateAck.push({ fileName: file.fileName, envelope, tier });
+          } else {
+            committedDedupeKeys.add(envelope.dedupeKey);
+            ingested += 1;
+            ingestedTotal += 1;
+            toAck.push(file.fileName);
           }
-          committedDedupeKeys.add(envelope.dedupeKey);
-          ingested += 1;
-          ingestedTotal += 1;
-          toAck.push(file.fileName);
         } catch {
           // Crash-safety invariant: leave unacked when durable processing fails.
           failed += 1;
           failedTotal += 1;
+        }
+      }
+
+      if (pendingGateAck.length > 0 && options.attentionGate !== undefined) {
+        try {
+          const flushed = options.attentionGate.flush(now());
+          const durableKeys = new Set<string>();
+          for (const item of flushed.l1Feed) durableKeys.add(item.dedupeKey);
+          for (const item of flushed.l2Interrupts) durableKeys.add(item.dedupeKey);
+          for (const entry of pendingGateAck) {
+            // L0 events project directly to Canvas with no hub_inbox row by design.
+            if (entry.tier === "L0" || durableKeys.has(entry.envelope.dedupeKey)) {
+              committedDedupeKeys.add(entry.envelope.dedupeKey);
+              ingested += 1;
+              ingestedTotal += 1;
+              toAck.push(entry.fileName);
+            } else {
+              // Item was not confirmed durable by flush (e.g. invalid L2 card or cooldown drop).
+              failed += 1;
+              failedTotal += 1;
+            }
+          }
+        } catch {
+          // Crash-safety invariant: flush failed before DB commit; leave every pending file unacked.
+          failed += pendingGateAck.length;
+          failedTotal += pendingGateAck.length;
         }
       }
 

@@ -78,6 +78,20 @@ export function isShellFallbackArgv(argv: readonly string[]): boolean {
   return SHELL_NAMES.has(commandBasename(entry));
 }
 
+/** Unwraps `hc 0.1.23` JSON-RPC 2.0 event envelopes and returns `null` for snapshot/heartbeat frames. */
+function unwrapHcEvent(
+  event: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> | null {
+  const method = typeof event.method === "string" ? event.method.trim().toLowerCase() : "";
+  if (method === "snapshot" || method === "heartbeat") return null;
+  if (method === "event" && typeof event.params === "object" && event.params !== null && !Array.isArray(event.params)) {
+    return event.params as Readonly<Record<string, unknown>>;
+  }
+  const type = eventTypeOf(event);
+  if (type === "snapshot" || type === "heartbeat") return null;
+  return event;
+}
+
 function eventTypeOf(event: Readonly<Record<string, unknown>>): string {
   for (const key of ["type", "event", "eventType", "kind"] as const) {
     const value = event[key];
@@ -386,7 +400,9 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
     return expired;
   };
 
-  const processSingle = async (event: Readonly<Record<string, unknown>>): Promise<boolean> => {
+  const processSingle = async (rawEvent: Readonly<Record<string, unknown>>): Promise<boolean> => {
+    const event = unwrapHcEvent(rawEvent);
+    if (event === null) return false;
     totalEvents += 1;
 
     if (isTitleSpinnerNoise(event)) {

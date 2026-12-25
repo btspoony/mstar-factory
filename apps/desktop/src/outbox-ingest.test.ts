@@ -7,14 +7,17 @@ import {
   parseOutboxEnvelope,
 } from "./outbox-ingest";
 
-function fakeGate(throwOnEventId?: string) {
+function fakeGate(options: { readonly throwOnEventId?: string; readonly throwOnFlush?: () => boolean; readonly dropL2?: boolean } = {}) {
   const ingested: AttentionEventInput[] = [];
+  const queued: AttentionEventInput[] = [];
+  let flushCount = 0;
   const gate: AttentionGate = {
     ingest(input) {
-      if (throwOnEventId && input.dedupeKey?.includes(throwOnEventId)) {
+      if (options.throwOnEventId && input.dedupeKey?.includes(options.throwOnEventId)) {
         throw new Error("simulated gate crash");
       }
       ingested.push(input);
+      queued.push(input);
       return {
         tier: input.explicitTier ?? "L1",
         disposition: "queued",
@@ -22,15 +25,56 @@ function fakeGate(throwOnEventId?: string) {
         reason: "fake",
       };
     },
-    readyToFlush: () => false,
-    flush: () => ({
-      flushedAt: 0,
-      l0Projections: [],
-      l1Feed: [],
-      l2Interrupts: [],
-      suppressedCount: 0,
-    }),
-    pendingCount: () => 0,
+    readyToFlush: () => queued.length > 0,
+    flush: (at) => {
+      flushCount += 1;
+      const batch = queued.splice(0, queued.length);
+      if (options.throwOnFlush?.()) {
+        throw new Error("simulated flush crash before hub_inbox commit");
+      }
+      const l1Feed = batch
+        .filter((i) => (i.explicitTier ?? "L1") === "L1")
+        .map((i) => ({
+          eventId: i.dedupeKey ?? "e",
+          cardId: i.cardId ?? i.dedupeKey ?? "c",
+          dedupeKey: i.dedupeKey ?? "d",
+          sessionKey: i.sessionKey,
+          factoryId: i.factoryId ?? null,
+          source: i.source,
+          eventType: i.eventType,
+          tier: "L1" as const,
+          summary: i.summary ?? "",
+          count: 1,
+          firstAt: at ?? 0,
+          lastAt: at ?? 0,
+        }));
+      const l2Interrupts = options.dropL2
+        ? []
+        : batch
+            .filter((i) => i.explicitTier === "L2")
+            .map((i) => ({
+              eventId: i.dedupeKey ?? "e",
+              cardId: i.cardId ?? i.dedupeKey ?? "c",
+              dedupeKey: i.dedupeKey ?? "d",
+              sessionKey: i.sessionKey,
+              factoryId: i.factoryId ?? null,
+              source: i.source,
+              eventType: i.eventType,
+              tier: "L2" as const,
+              summary: i.summary ?? "",
+              count: 1,
+              firstAt: at ?? 0,
+              lastAt: at ?? 0,
+            }));
+      return {
+        flushedAt: at ?? 0,
+        l0Projections: [],
+        l1Feed,
+        l2Interrupts,
+        suppressedCount: 0,
+      };
+    },
+    pendingCount: () => queued.length,
     stats: () => ({
       received: ingested.length,
       l0: 0,
@@ -41,7 +85,7 @@ function fakeGate(throwOnEventId?: string) {
       modelCalls: 0,
     }),
   };
-  return { gate, ingested };
+  return { gate, ingested, getFlushCount: () => flushCount };
 }
 
 function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
@@ -100,7 +144,7 @@ test("parseOutboxEnvelope validates schema, defaults dedupeKey, and extracts nes
 
 test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, and deduplicates", async () => {
   expect(DEFAULT_OUTBOX_POLL_MS).toBeLessThan(5_000);
-  const { gate, ingested } = fakeGate("e-crash");
+  const { gate, ingested, getFlushCount } = fakeGate({ throwOnEventId: "e-crash" });
   const ackedBatches: string[][] = [];
   const quarantined: string[] = [];
   const committed: string[] = [];
@@ -222,4 +266,118 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
   expect(ingestor.isRunning()).toBe(false);
   expect(stoppedWatch).toBe("w_out");
   expect(cleared).toBe(1);
+  expect(getFlushCount()).toBe(1);
+});
+
+test("leaves files unacked on disk when flush fails before DB commit and retries cleanly (memo-001)", async () => {
+  let failFlush = true;
+  const { gate, getFlushCount } = fakeGate({ throwOnFlush: () => failFlush });
+  const ackedBatches: string[][] = [];
+  const files = [
+    {
+      fileName: "pending.json",
+      content: JSON.stringify({
+        eventId: "e-retry",
+        factoryId: "f1",
+        kind: "report",
+        summary: "Must survive flush crash",
+      }),
+      bytes: 90,
+    },
+  ];
+  const exec = fakeExec({
+    scanOutbox: async () => ({ ok: true, value: { files } }),
+    ackOutbox: async (req) => {
+      ackedBatches.push([...req.fileNames]);
+      return { ok: true, value: { acked: req.fileNames } };
+    },
+  });
+  const ingestor = createOutboxIngestor({
+    factoryExec: exec,
+    factoryId: "f1",
+    outboxDir: "/outbox",
+    attentionGate: gate,
+  });
+
+  // First scan: flush throws -> ZERO acks, file stays on disk, dedupeKey NOT poisoned.
+  const first = await ingestor.scanOnce();
+  expect(first).toEqual({
+    scanned: 1,
+    ingested: 0,
+    duplicates: 0,
+    quarantined: 0,
+    failed: 1,
+    acked: 0,
+  });
+  expect(ackedBatches).toEqual([]);
+  expect(getFlushCount()).toBe(1);
+
+  // Second scan: flush succeeds -> now acked once.
+  failFlush = false;
+  const second = await ingestor.scanOnce();
+  expect(second).toEqual({
+    scanned: 1,
+    ingested: 1,
+    duplicates: 0,
+    quarantined: 0,
+    failed: 0,
+    acked: 1,
+  });
+  expect(ackedBatches).toEqual([["pending.json"]]);
+  expect(getFlushCount()).toBe(2);
+});
+
+test("does not ack unconfirmed L2 items dropped by flush and honors persistent isDuplicate", async () => {
+  const { gate } = fakeGate({ dropL2: true });
+  const ackedBatches: string[][] = [];
+  const exec = fakeExec({
+    scanOutbox: async () => ({
+      ok: true,
+      value: {
+        files: [
+          {
+            fileName: "l2.json",
+            content: JSON.stringify({
+              eventId: "e-l2",
+              factoryId: "f1",
+              kind: "blocked",
+              summary: "Needs human",
+            }),
+            bytes: 80,
+          },
+          {
+            fileName: "seen.json",
+            content: JSON.stringify({
+              eventId: "e-seen",
+              factoryId: "f1",
+              kind: "report",
+              summary: "Already in hub_inbox before restart",
+            }),
+            bytes: 90,
+          },
+        ],
+      },
+    }),
+    ackOutbox: async (req) => {
+      ackedBatches.push([...req.fileNames]);
+      return { ok: true, value: { acked: req.fileNames } };
+    },
+  });
+  const ingestor = createOutboxIngestor({
+    factoryExec: exec,
+    factoryId: "f1",
+    outboxDir: "/outbox",
+    attentionGate: gate,
+    isDuplicate: (key) => key === "outbox:f1:e-seen",
+  });
+  const summary = await ingestor.scanOnce();
+  expect(summary).toEqual({
+    scanned: 2,
+    ingested: 0,
+    duplicates: 1,
+    quarantined: 0,
+    failed: 1,
+    acked: 1,
+  });
+  expect(ackedBatches).toEqual([["seen.json"]]);
 });

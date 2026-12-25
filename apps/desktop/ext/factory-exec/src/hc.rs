@@ -370,15 +370,20 @@ pub(crate) fn run_args(
         name.to_string(),
         "--cwd".to_string(),
         cwd.to_string(),
-        "--no-parent".to_string(),
-        "--no-notify".to_string(),
     ];
-    if keep {
-        args.push("--keep".to_string());
-    }
     if let Some(parent) = parent {
+        args.push("--no-notify".to_string());
+        if keep {
+            args.push("--keep".to_string());
+        }
         args.push("--parent".to_string());
         args.push(parent.to_string());
+    } else {
+        args.push("--no-parent".to_string());
+        args.push("--no-notify".to_string());
+        if keep {
+            args.push("--keep".to_string());
+        }
     }
     for (key, value) in labels {
         args.push("--label".to_string());

@@ -220,3 +220,30 @@ test("consumer drops title churn before AttentionGate, handles foreground as L0,
   expect(stoppedSub).toBe("sub_9");
   expect(cleared).toBe(1);
 });
+
+test("unwraps hc 0.1.23 JSON-RPC 2.0 event envelopes and ignores snapshot/heartbeat frames", async () => {
+  const { gate, ingested } = fakeGate();
+  const foregrounds: string[] = [];
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec(),
+    factoryId: "f1",
+    attentionGate: gate,
+    onForeground: (ev) => foregrounds.push(ev.address),
+  });
+
+  const processed = await consumer.processEvents([
+    { jsonrpc: "2.0", method: "snapshot", params: { terminals: [] } },
+    { jsonrpc: "2.0", method: "heartbeat", params: {} },
+    { jsonrpc: "2.0", method: "event", params: { terminal: "t1", type: "title", data: "π ⠙ proj" } },
+    { jsonrpc: "2.0", method: "event", params: { terminal: "t1", type: "foreground", data: { name: "omp" } } },
+    { jsonrpc: "2.0", method: "event", params: { terminal: "t1", type: "turn", data: { turn: 1 } } },
+  ]);
+
+  expect(processed).toBe(2);
+  expect(foregrounds).toEqual(["t1"]);
+  expect(ingested.some((e) => e.eventType === "title")).toBe(false);
+  expect(ingested.find((e) => e.eventType === "foreground")?.nodeKey).toBe("t1");
+  expect(ingested.find((e) => e.eventType === "turn")?.nodeKey).toBe("t1");
+  expect(consumer.stats().titleNoiseFiltered).toBe(1);
+  expect(consumer.stats().totalEvents).toBe(3);
+});
