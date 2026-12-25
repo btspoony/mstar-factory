@@ -14,14 +14,17 @@ import { beforeAll, describe, expect, it } from "vitest";
  * release is verified with, and the unchanged TSX capabilities.
  *
  * The release workflow re-signs, notarizes and staples this bundle and builds its own archive
- * from the stapled copy, so this is not the published artifact. The signed manifest, its patch
- * and signature stay in `tests/release/update-manifest.test.ts`.
+ * from the stapled copy, so this is not the published artifact. The signed manifest's signature
+ * and patch checks stay in `tests/release/update-manifest.test.ts`; this file additionally proves
+ * the packaged archive is keyed as `macos-<arch>` in a manifest built with a throwaway key.
  */
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const DESKTOP = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
 const OUT = join(DESKTOP, ".nsh/out");
 const APP = join(OUT, "Morning Star Factory.app");
 const RESOURCES = join(APP, "Contents/Resources/nsh");
+/** The updater's platform key for this host: `nsh` maps `arm64` to `aarch64`, `x64` to `x86_64`. */
+const ARCH = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
 /** The first run builds the release host around this app (minutes); a later one reuses it. */
 const PACKAGE_TIMEOUT_MS = 600_000;
 /** It runs asynchronously: a synchronous child blocks the worker until Vitest gives up on it. */
@@ -128,13 +131,12 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
 
     // The local archive `nsh package` writes carries the same identity in its name (the release
     // workflow rebuilds its own from the stapled app; nothing here proves that artifact).
-    const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
-    expect(existsSync(join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${arch}.tar.gz`))).toBe(true);
+    expect(existsSync(join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${ARCH}.tar.gz`))).toBe(true);
   });
 
-  it("generates a signed manifest keyed by macos-aarch64 from the packaged archive", async () => {
+  it(`generates a signed manifest keyed by macos-${ARCH} from the packaged archive`, async () => {
     const manifest = JSON.parse(readFileSync(join(DESKTOP, "nsh.json"), "utf8")) as DesktopManifest;
-    const archive = join(OUT, `Morning-Star-Factory-${manifest.version}-macos-aarch64.tar.gz`);
+    const archive = join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${ARCH}.tar.gz`);
     expect(existsSync(archive)).toBe(true);
 
     const temp = mkdtempSync(join(tmpdir(), "mstar-updater-"));
@@ -175,9 +177,9 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
 
       const generated = JSON.parse(readFileSync(join(out, "latest.json"), "utf8")) as UpdateManifest;
       // Only the archive's platform key exists; a `uname -m` name would break updater lookup.
-      expect(Object.keys(generated.platforms)).toEqual(["macos-aarch64"]);
-      const platform = generated.platforms["macos-aarch64"];
-      if (!platform) throw new Error("latest.json has no macos-aarch64 platform");
+      expect(Object.keys(generated.platforms)).toEqual([`macos-${ARCH}`]);
+      const platform = generated.platforms[`macos-${ARCH}`];
+      if (!platform) throw new Error(`latest.json has no macos-${ARCH} platform`);
       expect(platform.sha256).toBe(createHash("sha256").update(readFileSync(archive)).digest("hex"));
       expect(platform.size).toBe(statSync(archive).size);
     } finally {

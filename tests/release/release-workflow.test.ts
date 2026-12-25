@@ -12,9 +12,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
-const WORKFLOW = fileURLToPath(new URL("../../.github/workflows/release.yml", import.meta.url));
+const WORKFLOWS = fileURLToPath(new URL("../../.github/workflows/", import.meta.url));
+const WORKFLOW = join(WORKFLOWS, "release.yml");
 const LINES = readFileSync(WORKFLOW, "utf8").split("\n");
 const STEP = /^      - (?:name|uses): /;
+
+/** Every `node-version:` value a workflow sets up, so the workflows can be held to one Node. */
+function nodeVersions(file: string): string[] {
+  return [...readFileSync(join(WORKFLOWS, file), "utf8").matchAll(/^\s*node-version:\s*(\S+)\s*$/gm)]
+    .map((match) => match[1] ?? "");
+}
 
 function stepStart(name: string): number {
   return LINES.findIndex((line) => line === `      - name: ${name}`);
@@ -480,10 +487,17 @@ it("fetches the LFS icon and proves the branded Dock icon on the release path", 
   expect(run).toContain('test -f "$APP/Contents/Resources/AppIcon.icns"');
 });
 
-it("keeps the signing stages in order and pins Node and NSH", () => {
+it("keeps the signing stages in order and pins NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');
-  expect(text).toContain("node-version: 24.22.3");
+  // Release runs on the same Node as PR CI; a lone bump in one workflow must fail here.
+  const releaseNode = nodeVersions("release.yml");
+  const ciNode = nodeVersions("ci.yml");
+  const macosNode = nodeVersions("macos.yml");
+  expect(releaseNode.length).toBeGreaterThan(0);
+  expect(ciNode.length).toBeGreaterThan(0);
+  expect(macosNode.length).toBeGreaterThan(0);
+  expect(new Set([...releaseNode, ...ciNode, ...macosNode]).size).toBe(1);
   expect(text).toContain("version: v0.10.1");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
@@ -508,6 +522,39 @@ it("keeps the signing stages in order and pins Node and NSH", () => {
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });
 
+const APP = "apps/desktop/.nsh/out/Morning Star Factory.app";
+
+function bundleFixture(capabilities: Record<string, unknown> = {
+  application: true,
+  windows: { kinds: ["normal", "overlay"], overlay: true },
+  process: { execute: [], exit: false, env: [] },
+  fs: { read: ["${dataDir}"], write: ["${dataDir}"] },
+  network: { hosts: [], http: [] },
+}): Fixture {
+  const f = fixture();
+  const app = join(f.root, APP);
+  const resources = join(app, "Contents/Resources/nsh");
+  mkdirSync(join(app, "Contents/MacOS"), { recursive: true });
+  mkdirSync(resources, { recursive: true });
+  writeFileSync(
+    join(app, "Contents/Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>CFBundleIdentifier</key><string>dev.42ch.mstar-factory</string>
+</dict>
+</plist>
+`,
+  );
+  // One thin Mach-O header is all the compliance check reads from the app executable.
+  writeFileSync(join(app, "Contents/MacOS/Morning Star Factory"), Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 0]));
+  writeFileSync(join(resources, "bundle.nshc"), "// Copyright (c) 2026 DesignMe\n");
+  writeFileSync(join(resources, "capabilities.json"), JSON.stringify(capabilities));
+  return f;
+}
+
 it("checks the packaged bundle compliance after packaging and before archiving", () => {
   const packageStep = stepStart("Package, sign, notarize, staple and assess the app");
   const complianceStep = stepStart("Check packaged bundle compliance");
@@ -515,15 +562,105 @@ it("checks the packaged bundle compliance after packaging and before archiving",
   expect(complianceStep).toBeGreaterThan(packageStep);
   expect(complianceStep).toBeLessThan(archiveStep);
   const run = runOf("Check packaged bundle compliance");
-  expect(run).toContain("apps/desktop/.nsh/out/Morning Star Factory.app");
-  expect(run).toContain("THIN_MACHO");
-  expect(run).toContain("expected exactly 1 Mach-O file");
-  expect(run).toContain("capabilities.json");
-  expect(run).toContain('("LSMinimumSystemVersion", "14.0")');
-  expect(run).toContain('("CFBundleIdentifier", "dev.42ch.mstar-factory")');
-  expect(run).toContain("bundle.nshc");
-  expect(run).toContain("Copyright (c) 2026 DesignMe");
-  expect(run).toContain('"process", {"execute": [], "exit": False, "env": []}');
-  expect(run).toContain('"fs", {"read": ["${dataDir}"], "write": ["${dataDir}"]}');
-  expect(run).toContain('"network", {"hosts": [], "http": []}');
-});
+
+  const compliant = bundleFixture();
+  try {
+    const result = compliant.run(run);
+    expect(result.status, result.stderr).toBe(0);
+  } finally {
+    rmSync(compliant.root, { recursive: true, force: true });
+  }
+
+  const widened = bundleFixture({
+    application: true,
+    windows: { kinds: ["normal", "overlay"], overlay: true },
+    process: { execute: [], exit: false, env: [] },
+    fs: { read: ["${dataDir}", "/etc"], write: ["${dataDir}"] },
+    network: { hosts: [], http: [] },
+  });
+  try {
+    const result = widened.run(run);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("FAIL capabilities.fs");
+  } finally {
+    rmSync(widened.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+/** `uname -m` is stubbed per machine; the archive step must map it to the updater's key. */
+const ARCHIVE_MACHINES = [
+  { machine: "arm64", arch: "aarch64" },
+  { machine: "x86_64", arch: "x86_64" },
+] as const;
+
+function archiveFixture(machine: string): Fixture {
+  const f = fixture();
+  mkdirSync(join(f.root, APP), { recursive: true });
+  writeFileSync(
+    join(f.root, "apps/desktop/nsh.json"),
+    JSON.stringify({ name: "Morning Star Factory", version: "0.2.1" }),
+  );
+  f.stub("uname", `#!/bin/sh\nprintf '%s\\n' '${machine}'\n`);
+  return f;
+}
+
+function exportedEnv(root: string): Record<string, string> {
+  return Object.fromEntries(
+    envFile(root).trim().split("\n").filter((line) => line.includes("="))
+      .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+  );
+}
+
+it("archives the stapled app under the updater's macos-<arch> key and exports the platform", () => {
+  const script = runOf("Archive the stapled app");
+  for (const { machine, arch } of ARCHIVE_MACHINES) {
+    const f = archiveFixture(machine);
+    try {
+      const result = f.run(script, { VERSION: "0.2.1" });
+      expect(result.status, result.stderr).toBe(0);
+      expect(exportedEnv(f.root)).toMatchObject({
+        ARCHIVE: `Morning-Star-Factory-0.2.1-macos-${arch}.tar.gz`,
+        PLATFORM: `macos-${arch}`,
+      });
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 60_000);
+
+it("downloads the previous release with the exported platform key", () => {
+  const archive = runOf("Archive the stapled app");
+  const manifest = runOf("Generate the signed manifest and the differential patch");
+  for (const { machine, arch } of ARCHIVE_MACHINES) {
+    const f = archiveFixture(machine);
+    try {
+      f.stub("gh", `#!/bin/sh
+printf '%s\\n' "$*" >> "$GH_LOG"
+if [ "$1 $2" = "release download" ]; then
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--dir" ]; then mkdir -p "$2"; : > "$2/previous.tar.gz"; fi
+    shift
+  done
+fi
+exit 0
+`);
+      f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
+      f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
+      const archived = f.run(archive, { VERSION: "0.2.1" });
+      expect(archived.status, archived.stderr).toBe(0);
+      const result = f.run(manifest, {
+        ...exportedEnv(f.root),
+        PREV_TAG: "v0.1.0",
+        TAG: "v0.2.0",
+        GITHUB_REPOSITORY: "btspoony/mstar-factory",
+        MSTAR_UPDATE_SECRET: "test-secret",
+        GH_LOG: join(f.root, "gh.log"),
+      });
+      expect(result.status, `stderr: ${result.stderr}`).toBe(0);
+      const log = readFileSync(join(f.root, "gh.log"), "utf8");
+      expect(log).toContain(`release download v0.1.0 --pattern *-macos-${arch}.tar.gz --dir previous`);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+}, 60_000);
