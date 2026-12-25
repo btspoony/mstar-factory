@@ -13,6 +13,9 @@ import { L2DecisionCard } from "./L2DecisionCard";
 export interface HubAssistantL1Item extends HubL1BriefMessage {
   readonly title?: string;
   readonly deliverable?: string;
+  readonly surfaceId?: string;
+  readonly surfacePinned?: boolean;
+  readonly surfaceProjected?: boolean;
 }
 
 export interface HubAssistantUserItem extends HubUserMessage {
@@ -39,6 +42,7 @@ export interface HubAssistantPanelProps {
   readonly onSelectL2Option: (cardId: string, optionId: string) => void;
   readonly onConfirmL2: (cardId: string) => void;
   readonly onJumpNode: (nodeId: string) => void;
+  readonly onJumpSurface?: (surfaceId: string) => void;
   readonly onChangeDraft: (text: string) => void;
   readonly onSend: () => void;
   readonly onCancel?: () => void;
@@ -237,6 +241,29 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
               </Text>
             </View>
             <Text class="text-(length:--text-copy) text-ink-dim">{message.text}</Text>
+            {message.surfacePinned || message.surfaceProjected ? (
+              <View
+                testID={`l1-surface-bar-${message.id}`}
+                class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-2 py-1"
+              >
+                <View class="rounded-(--radius-full) border border-accent bg-bubble px-2 py-0.5">
+                  <Text class="text-(length:--text-label) font-semibold text-accent">
+                    {message.surfacePinned ? "已钉住" : "已投影至画布"}
+                  </Text>
+                </View>
+                {message.surfaceId && props.onJumpSurface ? (
+                  <Button
+                    testID={`l1-surface-jump-${message.id}`}
+                    onPress={() => props.onJumpSurface?.(message.surfaceId!)}
+                    class={`min-h-6 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2 py-0.5 ${focusRing}`}
+                  >
+                    <Text class="text-(length:--text-label) font-semibold text-ink">
+                      查看看板
+                    </Text>
+                  </Button>
+                ) : null}
+              </View>
+            ) : null}
             {message.deliverable ? (
               <View class="flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1.5">
                 <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink">

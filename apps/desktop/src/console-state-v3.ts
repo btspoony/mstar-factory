@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
+import type { CanvasSurfaceRecord } from "../../../packages/hub/src/canvas-surfaces.ts";
 import type { Factory } from "../../../packages/node/src/domain/factory.ts";
 import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
@@ -20,6 +21,11 @@ import type {
   RoleCardConfig,
   WorkTemplateSnapshot,
 } from "./console-state-ports";
+import {
+  parseOpenUIReply,
+  type OpenUIBoardOutcome,
+  type OpenUIFallbackOutcome,
+} from "./openui/parser";
 
 export const DEFAULT_ASSISTANT_NAME = "小星";
 export const MAX_ASSISTANT_NAME_LENGTH = 12;
@@ -874,4 +880,84 @@ export function findForbiddenUiCopy(text: string): readonly string[] {
     }
   }
   return hits;
+}
+
+export interface HydratedCanvasSurface {
+  readonly surfaceId: string;
+  readonly outcome: OpenUIBoardOutcome | OpenUIFallbackOutcome;
+  readonly pinned: boolean;
+  readonly streaming?: boolean;
+}
+
+/**
+ * Hydrates persisted `canvas_surfaces` rows into renderable OpenUI surface items.
+ * - Rejects any row whose `source !== "assistant"` (authority guard).
+ * - Gracefully degrades corrupted/non-board DSL rows to a structured `fallback`
+ *   card instead of crashing startup.
+ */
+export function hydratePinnedCanvasSurfaces(
+  records: readonly CanvasSurfaceRecord[],
+): readonly HydratedCanvasSurface[] {
+  const items: HydratedCanvasSurface[] = [];
+  for (const record of records) {
+    if (record.source !== "assistant") continue;
+    const parsed = parseOpenUIReply({
+      text: record.dsl,
+      source: record.source,
+      surfaceId: record.surfaceId,
+      streaming: false,
+    });
+    if (parsed.kind === "rejected") continue;
+    if (parsed.kind === "board" || parsed.kind === "fallback") {
+      items.push({
+        surfaceId: record.surfaceId,
+        outcome: parsed,
+        pinned: record.pinned,
+        streaming: false,
+      });
+      continue;
+    }
+    items.push({
+      surfaceId: record.surfaceId,
+      outcome: {
+        kind: "fallback",
+        surfaceId: record.surfaceId,
+        dsl: record.dsl,
+        reason: "persisted surface did not contain a valid CanvasBoard",
+        summary: `已钉住画板「${record.title}」内容无法解析为动态看板。`,
+        warnings: [],
+      },
+      pinned: record.pinned,
+      streaming: false,
+    });
+  }
+  return items;
+}
+
+/**
+ * Parses a Hub chief assistant reply strictly for transient canvas projection.
+ * Enforces S6 suppression (`plain_text` returns `null`, zero board spawned) and
+ * rejects any non-assistant source.
+ */
+export function parseAssistantTransientSurface(input: {
+  readonly text: string;
+  readonly surfaceId: string;
+  readonly streaming: boolean;
+}): HydratedCanvasSurface | null {
+  if (typeof input.text !== "string" || input.text.trim().length === 0) return null;
+  const parsed = parseOpenUIReply({
+    text: input.text,
+    source: "assistant",
+    surfaceId: input.surfaceId,
+    streaming: input.streaming,
+  });
+  if (parsed.kind !== "board" && parsed.kind !== "fallback") {
+    return null;
+  }
+  return {
+    surfaceId: input.surfaceId,
+    outcome: parsed,
+    pinned: false,
+    streaming: input.streaming,
+  };
 }

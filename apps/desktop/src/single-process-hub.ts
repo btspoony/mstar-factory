@@ -19,6 +19,16 @@ import type {
   ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import {
+  deleteCanvasSurface,
+  ensureCanvasSurfaceSchema,
+  listCanvasSurfaces,
+  setCanvasSurfacePinned,
+  upsertCanvasSurface,
+  type CanvasSurfaceRecord,
+  type CanvasSurfaceResult,
+  type UpsertCanvasSurfaceInput,
+} from "../../../packages/hub/src/canvas-surfaces.ts";
+import {
   acknowledgeForemanAlarm,
   ensureForemanAlarmSchema,
   listForemanAlarms,
@@ -285,6 +295,13 @@ export interface SingleProcessHub {
   ): readonly UnifiedIntentView[];
   verifyWorkerHead?(worktreeHandle: string, dispatchId: string): Promise<WorkerHeadVerification>;
   handoffHeader?(factoryId: FactoryId): HandoffHeaderRecord | null;
+  listCanvasSurfaces?(options?: { readonly pinnedOnly?: boolean }): readonly CanvasSurfaceRecord[];
+  pinCanvasSurface?(input: UpsertCanvasSurfaceInput): CanvasSurfaceResult<CanvasSurfaceRecord>;
+  setCanvasSurfacePinned?(
+    surfaceId: string,
+    pinned: boolean,
+  ): CanvasSurfaceResult<CanvasSurfaceRecord>;
+  dismissCanvasSurface?(surfaceId: string): boolean;
   hubMind?(): MindcoreHandlePort | null;
   factoryMind?(factoryId: FactoryId): MindcoreHandlePort | null;
 }
@@ -554,6 +571,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureRepoMountSchema(opened);
       ensureHubEventSchema(opened);
       ensureHandoffHeaderSchema(opened);
+      ensureCanvasSurfaceSchema(opened);
       reclaimExpiredInboxClaims(opened, now());
       if (options.handoffCompact !== undefined) {
         compactor = createHandoffCompactor({
@@ -1212,6 +1230,36 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     handoffHeader: (factoryIdValue) => {
       const handle = db;
       return handle === null ? null : loadHandoffHeader(handle, factoryIdValue);
+    },
+    listCanvasSurfaces: (options) => {
+      const handle = db;
+      return handle === null ? [] : listCanvasSurfaces(handle, options);
+    },
+    pinCanvasSurface: (input) => {
+      const handle = db;
+      if (handle === null) {
+        return {
+          ok: false,
+          code: "CANVAS_SURFACE_UNAVAILABLE",
+          message: "The Hub store is not mounted.",
+        };
+      }
+      return upsertCanvasSurface(handle, { ...input, now: now() });
+    },
+    setCanvasSurfacePinned: (surfaceId, pinned) => {
+      const handle = db;
+      if (handle === null) {
+        return {
+          ok: false,
+          code: "CANVAS_SURFACE_UNAVAILABLE",
+          message: "The Hub store is not mounted.",
+        };
+      }
+      return setCanvasSurfacePinned(handle, surfaceId, pinned, now());
+    },
+    dismissCanvasSurface: (surfaceId) => {
+      const handle = db;
+      return handle === null ? false : deleteCanvasSurface(handle, surfaceId);
     },
     hubMind: () => hubMindHandle,
     factoryMind: resolveFactoryMind,

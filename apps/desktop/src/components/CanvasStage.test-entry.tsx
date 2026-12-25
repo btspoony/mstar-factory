@@ -7,11 +7,14 @@ import type {
   L2DecisionCardItem,
   PetBubbleState,
 } from "../console-state-v3";
+import type { LiveRefDataSource } from "../openui/live-ref";
+import type { OpenUISurfaceItem } from "../openui/OpenUISurfaceRenderer";
+import { parseOpenUIReply } from "../openui/parser";
 import { CanvasStage } from "./CanvasStage";
 import { DynamicSurfaceSlot } from "./DynamicSurfaceSlot";
 import { ListFallbackView } from "./ListFallbackView";
 
-type HarnessMode = "canvas" | "empty" | "list" | "slot-empty" | "slot-custom";
+type HarnessMode = "canvas" | "canvas-openui" | "empty" | "list" | "slot-empty" | "slot-custom";
 
 const mode = signal<HarnessMode>("canvas");
 const narrow = signal(false);
@@ -21,6 +24,9 @@ const panY = signal(0);
 const selectedNodeId = signal<string | null>(null);
 const selectedMindFactoryId = signal<string | null>(null);
 const lastEvent = signal("none");
+const liveRev = signal(7);
+const surfacePinned = signal(false);
+const surfaceDismissed = signal(false);
 
 const SAMPLE_CLUSTERS: readonly FactoryClusterItem[] = [
   {
@@ -256,6 +262,54 @@ const SURFACE_CTX: DynamicSurfaceContext = {
   assistantName: "小星",
 };
 
+const OPENUI_SAMPLE_REPLY = `\`\`\`openui
+root = CanvasBoard("画布集成看板", [
+  MetricStrip([
+    { label: "工厂数", value: "live", queryRef: "factory.live" }
+  ]),
+  MindCandidateCard("mstar", "Mindcore 实时候选", "mind.candidates?factoryId=mstar"),
+  ActionBar([
+    { label: "打开心智", action: "inspect_mind", tone: "secondary", params: { factoryId: "mstar" } },
+    { label: "固定画板", action: "pin_board", tone: "ghost" }
+  ])
+], "来自 Live-Ref 实时回填")
+\`\`\``;
+
+const parsedSample = parseOpenUIReply({
+  text: OPENUI_SAMPLE_REPLY,
+  source: "assistant",
+  surfaceId: "surf-canvas-1",
+  streaming: false,
+});
+
+const dynamicSurfaces = (): readonly OpenUISurfaceItem[] => {
+  if (surfaceDismissed() || (parsedSample.kind !== "board" && parsedSample.kind !== "fallback")) {
+    return [];
+  }
+  return [
+    {
+      surfaceId: "surf-canvas-1",
+      outcome: parsedSample,
+      pinned: surfacePinned(),
+      streaming: false,
+    },
+  ];
+};
+
+const liveClusters = (): readonly FactoryClusterItem[] =>
+  SAMPLE_CLUSTERS.map((cluster) =>
+    cluster.id === "mstar"
+      ? { ...cluster, mind: { ...cluster.mind, rev: liveRev() } }
+      : cluster,
+  );
+
+const liveSource = (): LiveRefDataSource => ({
+  clusters: liveClusters(),
+  pendingL2Cards: SAMPLE_L2_CARDS,
+  selectedFactoryId: "mstar",
+  selectedNodeId: selectedNodeId(),
+});
+
 mount(() => (
   <Window
     id="canvas-stage-test"
@@ -267,6 +321,12 @@ mount(() => (
       <View class="flex-row flex-wrap items-center gap-1 border-b border-edge bg-surface-raised px-2 py-1">
         <Button testID="mode-canvas" onPress={() => mode.set("canvas")}>
           <Text class="text-(length:--text-label) text-ink">canvas</Text>
+        </Button>
+        <Button testID="mode-canvas-openui" onPress={() => mode.set("canvas-openui")}>
+          <Text class="text-(length:--text-label) text-ink">canvas-openui</Text>
+        </Button>
+        <Button testID="bump-mind-rev" onPress={() => liveRev.set(14)}>
+          <Text class="text-(length:--text-label) text-ink">bump-rev</Text>
         </Button>
         <Button testID="mode-empty" onPress={() => mode.set("empty")}>
           <Text class="text-(length:--text-label) text-ink">empty</Text>
@@ -321,6 +381,52 @@ mount(() => (
             selectedNodeId.set(nodeId);
             selectedMindFactoryId.set(selectMode === "mind" ? nodeId.replace(/^mind:/, "") : null);
             lastEvent.set(`select:${selectMode}:${nodeId}`);
+          }}
+        />
+      ) : null}
+
+      {mode() === "canvas-openui" ? (
+        <CanvasStage
+          clusters={liveClusters()}
+          selectedNodeId={selectedNodeId()}
+          selectedMindFactoryId={selectedMindFactoryId()}
+          zoom={zoom()}
+          panX={panX()}
+          panY={panY()}
+          narrow={narrow()}
+          dynamicSurfaceContext={SURFACE_CTX}
+          dynamicSurfaces={dynamicSurfaces()}
+          liveSource={liveSource()}
+          onOpenUIAction={(action, meta) => {
+            if (action.action === "pin_board") surfacePinned.set(true);
+            if (action.action === "dismiss_board") surfaceDismissed.set(true);
+            lastEvent.set(`openui:${meta.originComponent}:${action.action}`);
+          }}
+          onPinSurface={(surfaceId, nextPinned) => {
+            surfacePinned.set(nextPinned);
+            lastEvent.set(`pin:${surfaceId}:${String(nextPinned)}`);
+          }}
+          onDismissSurface={(surfaceId) => {
+            surfaceDismissed.set(true);
+            lastEvent.set(`dismiss:${surfaceId}`);
+          }}
+          petSentinel={{
+            bubble: SAMPLE_BUBBLE,
+            onOpen: () => lastEvent.set("pet:open"),
+          }}
+          onZoomChange={(next) => zoom.set(next)}
+          onPanChange={(x, y) => {
+            panX.set(x);
+            panY.set(y);
+          }}
+          onResetView={() => {
+            zoom.set(1);
+            panX.set(0);
+            panY.set(0);
+          }}
+          onSelectNode={(nodeId, selectMode) => {
+            selectedNodeId.set(nodeId);
+            selectedMindFactoryId.set(selectMode === "mind" ? nodeId.replace(/^mind:/, "") : null);
           }}
         />
       ) : null}

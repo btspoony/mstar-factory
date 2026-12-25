@@ -2,6 +2,11 @@ import { Canvas, Scroll, Text, View, signal, type PanEvent } from "nsh";
 import { Button } from "nsh/base";
 import theme from "../../theme.json";
 import type { DynamicSurfaceContext } from "../console-state-ports";
+import type { LiveRefDataSource } from "../openui/live-ref";
+import type {
+  OpenUIActionHandler,
+  OpenUISurfaceItem,
+} from "../openui/OpenUISurfaceRenderer";
 import {
   clampZoom,
   formatNodeHeading,
@@ -30,6 +35,13 @@ export interface CanvasStageProps {
   readonly onSelectNode: (nodeId: string, mode: "brief" | "mind") => void;
   readonly onCreateFactory?: () => void;
   readonly dynamicSurfaceContext?: DynamicSurfaceContext;
+  readonly dynamicSurfaces?: readonly OpenUISurfaceItem[];
+  readonly liveSource?: LiveRefDataSource;
+  readonly openuiDecisionSelections?: Readonly<Record<string, string | null>>;
+  readonly onSelectOpenUIDecisionOption?: (key: string, optionId: string) => void;
+  readonly onOpenUIAction?: OpenUIActionHandler;
+  readonly onPinSurface?: (surfaceId: string, nextPinned: boolean) => void;
+  readonly onDismissSurface?: (surfaceId: string) => void;
   readonly petSentinel?: CanvasStagePetSentinel;
   readonly narrow?: boolean;
   readonly appearance?: "dark" | "light";
@@ -696,7 +708,17 @@ export function CanvasStage(props: CanvasStageProps) {
             </View>
           )}
 
-          <DynamicSurfaceSlot context={props.dynamicSurfaceContext} />
+          <DynamicSurfaceSlot
+            context={props.dynamicSurfaceContext}
+            surfaces={props.dynamicSurfaces}
+            liveSource={props.liveSource}
+            narrow={isNarrow()}
+            decisionSelections={props.openuiDecisionSelections}
+            onSelectDecisionOption={props.onSelectOpenUIDecisionOption}
+            onAction={props.onOpenUIAction}
+            onPinToggle={props.onPinSurface}
+            onDismiss={props.onDismissSurface}
+          />
         </View>
       </Scroll>
 

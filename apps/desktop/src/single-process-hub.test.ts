@@ -2640,3 +2640,87 @@ test("dispose flushes pending attentionGate events before closing db and listWor
     db.close();
   }
 });
+
+test("canvas surfaces return unavailable when unmounted, enforce assistant authority, and persist across hub reopen", async () => {
+  const inert = createSingleProcessHub({ openDb: async () => null, target: TARGET });
+  await inert.whenReady();
+  expect(inert.listCanvasSurfaces()).toEqual([]);
+  expect(
+    inert.pinCanvasSurface({
+      surfaceId: "board-1",
+      title: "Board",
+      dsl: "root = Text('x')",
+      source: "assistant",
+    }),
+  ).toMatchObject({ ok: false, code: "CANVAS_SURFACE_UNAVAILABLE" });
+  expect(inert.setCanvasSurfacePinned("board-1", false)).toMatchObject({
+    ok: false,
+    code: "CANVAS_SURFACE_UNAVAILABLE",
+  });
+  expect(inert.dismissCanvasSurface("board-1")).toBe(false);
+  await inert.dispose();
+
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let nowMs = 1_000;
+    const hubA = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      now: () => nowMs,
+    });
+    await mounted(hubA);
+
+    expect(
+      hubA.pinCanvasSurface({
+        surfaceId: "board-denied",
+        title: "Orche board",
+        dsl: "root = Text('no')",
+        source: "orche",
+      }),
+    ).toMatchObject({ ok: false, code: "CANVAS_SURFACE_AUTHORITY_DENIED" });
+
+    const pinned = hubA.pinCanvasSurface({
+      surfaceId: "board-1",
+      title: "Overview Board",
+      dsl: "root = Card(title='Overview')",
+      source: "assistant",
+    });
+    expect(pinned).toEqual({
+      ok: true,
+      value: {
+        surfaceId: "board-1",
+        title: "Overview Board",
+        dsl: "root = Card(title='Overview')",
+        pinned: true,
+        source: "assistant",
+        createdBy: "assistant",
+        createdAt: new Date(1_000).toISOString(),
+        updatedAt: new Date(1_000).toISOString(),
+      },
+    });
+    await hubA.dispose();
+
+    nowMs = 2_000;
+    const hubB = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      now: () => nowMs,
+    });
+    await mounted(hubB);
+
+    expect(hubB.listCanvasSurfaces({ pinnedOnly: true })).toHaveLength(1);
+    const unpinned = hubB.setCanvasSurfacePinned("board-1", false);
+    expect(unpinned.ok && unpinned.value.pinned).toBe(false);
+    expect(hubB.listCanvasSurfaces({ pinnedOnly: true })).toEqual([]);
+    expect(hubB.listCanvasSurfaces()).toHaveLength(1);
+    expect(hubB.dismissCanvasSurface("board-1")).toBe(true);
+    expect(hubB.dismissCanvasSurface("board-1")).toBe(false);
+    expect(hubB.listCanvasSurfaces()).toEqual([]);
+    await hubB.dispose();
+  } finally {
+    db.close();
+  }
+});
