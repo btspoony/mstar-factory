@@ -122,7 +122,7 @@ Migration obligations:
 - Escalation writes go through `escalateToHuman` / `ESCALATE_ALARM` in `packages/node` against Factory SQLite: deduplicated alarms, request-id idempotency and operator-only acknowledgement pass without any MCP server or receipt file.
 - The Hub and the pet import no model client and no second store; both read Factory state in-process through Factory interfaces.
 - A Foreman decision never writes state directly; it becomes state only through a Factory-persisted intent transition, and merge/push belongs to the deterministic gate.
-- Every factory-created worker terminal carries `factory_id`, `order_id`, `cell_id`, `dispatch_id` and `session_role` at creation; a kill is scoped by the intent log, and a mismatch raises an alarm instead of a kill.
+- Every factory-created worker terminal carries the closed seven-key label set — `factory_id`, `order_id`, `cell_id`, `dispatch_id`, `session_role`, `attempt_no`, `owner_app` — at creation, as `proposed/architecture/2026-12-01-hc-session-isolation-model.md` defines it and `proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md` writes it; a kill is scoped by the intent log, and a mismatch raises an alarm instead of a kill.
 - Mindcore is not imported by Factory's business store, and a Mindcore failure or reasoning outage leaves order, gate and approval operations working.
 - A restart of the application leaves worker terminals alive in the owner's `hc` core; Factory re-attaches by `cell_id` and creates no duplicate terminal.
 - Runtime paths resolve from the app-data root and explicit host inputs (no `dshHome` requirement), and the application graph has no production `node:sqlite` import.

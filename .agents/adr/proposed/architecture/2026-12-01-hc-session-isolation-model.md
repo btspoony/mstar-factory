@@ -1,6 +1,6 @@
 # ADR: hc isolation between factories — shared core plus `factory_id` labels
 
-Status: proposed — decided, but no factory has yet run two cells under one `hc` core and the reconciliation sweep is not implemented
+Status: proposed — decided; the closed seven-key label set, the Rust-side `herdr.*` refusal and the test-only socket rule were confirmed by the 2026-12-25 spike, but no factory has yet run two cells under one `hc` core, the reconciliation sweep is not implemented and `factory-exec` is not built
 Date: 2026-12-01
 Depends on: `proposed/process/2026-12-01-human-takeover-as-factory-state.md` (A-9), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
 
@@ -12,14 +12,15 @@ Without a decision, the Phase 1 exit criterion "two factories in parallel" has n
 
 ## Proposal
 
-- All factories share one default `hc` core — the user's own core, the one their herdr-app window is attached to. There is no per-factory `HC_SESSION`, and the application sets no `HC_SESSION` or `HC_SOCKET` at all, so a factory terminal and a herdr-app pane are terminals of the same core (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`).
-- Every factory-created terminal carries the full label set at creation time inside the `terminal.run` call, so there is no create-then-label window in which an unlabelled terminal exists. One of the keys is `factory_id`.
-- Factory-owned label keys never use the `herdr.` prefix. `herdr.space` is written only by the takeover path described in `proposed/process/2026-12-01-human-takeover-as-factory-state.md`.
+- All factories share one default `hc` core — the user's own core, the one their herdr-app window is attached to. There is no per-factory `HC_SESSION`, and the application sets no `HC_SESSION` or `HC_SOCKET` at all, so a factory terminal and a herdr-app pane are terminals of the same core (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`). Production never sets either variable, and neither is exposed to the application's script runtime; the only place either is set is the Rust `#[cfg(test)]` integration tests of `factory-exec`, which point `HC_SOCKET` at a short `/tmp/.../core.sock` path of a scratch core. The path is short because the operating system limits a Unix socket path's length, which a named `HC_SESSION` exceeds, and the core is a scratch one so the tests never touch the owner's live core.
+- Every factory-created terminal carries the closed seven-key label set — `factory_id`, `order_id`, `cell_id`, `dispatch_id`, `session_role`, `attempt_no`, `owner_app` — atomically inside the `terminal.run` call that creates it, so there is no create-then-label window in which an unlabelled or partly labelled terminal exists. No eighth key is written, and the values are closed: `dispatch_id` is `<order_id>/<cell_id>/<attempt_no>`; `session_role` is one of `worker`, `gate`, `inspector`; `attempt_no` is a decimal integer that matches the `dispatch_id` suffix; `owner_app` is injected as `"mstar-factory"` and never taken from caller input.
+- Factory-owned label keys never use the `herdr.` prefix. `herdr.space` is written only by the takeover path described in `proposed/process/2026-12-01-human-takeover-as-factory-state.md`. `hc` does not enforce this — the release measured on 2026-12-25 accepts a `herdr.`-prefixed label and stores it — so `factory-exec` (`proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md`) rejects every `herdr.`-prefixed or unknown key in Rust, with `LABEL_INVALID`, before it calls `hc`.
 - Reconciliation is a double check: `terminal.list{labels:{factory_id}}` intersected with the addresses recorded in the factory's intent log. A terminal is the factory's only if both agree.
 - The symmetric difference is reported, never acted on: a terminal that carries the label but is absent from the intent log, or that is in the intent log but no longer carries the label, raises `ESCALATE_ALARM`. The factory does not kill it.
 - Opening a cell records the parent/child relationship explicitly (which pane spawned which terminals) so that a cascade from `terminal.kill` is bounded to the factory's own subtree.
 - A sleeping factory (per `proposed/architecture/2026-12-01-factory-sleep-semantics.md`) has no running terminals to reconcile; its reconciliation set is empty and that is the expected state, not an alarm.
-- `hc` is the user's install, not bundled. Onboarding checks that `hc` is present and at least the minimum version (`0.1.22`, the release whose schema carries every method and `labels` parameter this record names) and guides the owner to the official installer when it is not; the Hub repeats the version check at every start and creates no terminal until it passes (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`).
+- `hc` is the user's install, not bundled. Onboarding checks that `hc` is present and at least the minimum supported version — the first release whose schema carries every method and `labels` parameter this record names; the value is owned by the desktop manifest/configuration and asserted by the `factory-exec` probe, never copied into this record — and guides the owner to the official installer when it is not; the Hub repeats the version check at every start and creates no terminal until it passes (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`).
+- `factory-exec` is the only path that writes these labels, and it re-reads them before any `send`, `read` or `kill`: the live labels of the target terminal must match the factory, cell and dispatch the caller expects, or the call is refused with `LABEL_MISMATCH` and nothing is sent or killed.
 
 ## Alternatives considered
 
@@ -28,9 +29,10 @@ Without a decision, the Phase 1 exit criterion "two factories in parallel" has n
 
 ## Acceptance criteria
 
-- Every factory-created terminal carries all seven label keys at creation; no terminal is observable without `factory_id`.
+- Every factory-created terminal carries the closed seven-key label set — `factory_id`, `order_id`, `cell_id`, `dispatch_id`, `session_role`, `attempt_no`, `owner_app` — at creation; no terminal is observable without `factory_id`, each `attempt_no` matches its `dispatch_id` suffix, and every `owner_app` reads `"mstar-factory"`.
 - Reconciliation is `terminal.list{labels:{factory_id}}` ∩ intent-log addresses; the symmetric difference raises `ESCALATE_ALARM` and is never auto-killed.
-- Factory keys never use the `herdr.` prefix; `herdr.space` appears only on terminals the takeover path wrote.
+- Factory keys never use the `herdr.` prefix; `herdr.space` appears only on terminals the takeover path wrote, and a `herdr.`-prefixed or unknown key handed to `factory-exec` is refused with `LABEL_INVALID` before `hc` is called.
+- No production code path sets `HC_SESSION` or `HC_SOCKET`; the only assignment is the short scratch-core `HC_SOCKET` inside the `factory-exec` Rust `#[cfg(test)]` integration tests.
 - A `terminal.kill` issued by one factory is provably scoped to the subtree recorded at cell open; the scope is read from the intent log, not inferred from the terminal tree.
 
 ## Risks
@@ -39,3 +41,4 @@ Without a decision, the Phase 1 exit criterion "two factories in parallel" has n
 - A shared core is a single API point; terminals survive a core restart but the API is unavailable during it. Factories queue intent-log writes and reconcile after the core returns.
 - Closing a pane ends its terminals; the factory must treat `finished` after takeover as a normal event (see `proposed/process/2026-12-01-human-takeover-as-factory-state.md`).
 - Labels are free text, so a factory_id collision between two factories is a configuration error `hc` will not catch; the Hub's factory registry is the only guard.
+- The prefix rule is the factory's, not the core's: `hc` accepts a `herdr.`-prefixed label, so a caller that bypassed `factory-exec` could write one. The Rust-side refusal and its test are the whole guard, and the label re-check before `send`, `read` or `kill` bounds what a mislabelled terminal can be made to do.
