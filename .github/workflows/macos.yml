@@ -28,8 +28,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/git
-          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}
-          restore-keys: cargo-git-${{ runner.os }}-${{ runner.arch }}-
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
@@ -62,8 +64,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cargo/git
-          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}
-          restore-keys: cargo-git-${{ runner.os }}-${{ runner.arch }}-
+          key: cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/desktop/nsh.json', 'apps/desktop/nsh.lock', 'apps/desktop/ext/*/Cargo.lock') }}-
+            cargo-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: ./.github/actions/install-nsh
         with:
           version: v0.10.1
