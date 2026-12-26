@@ -2617,7 +2617,19 @@ function fakeMindcoreHandle(
     },
     async capture(request) {
       calls.push({ method: "capture", args: [request] });
-      return options.capture ? options.capture(request) : { ok: true, value: undefined };
+      if (options.capture) return options.capture(request);
+      const anchor = request.sourceAnchor;
+      if (
+        anchor === undefined ||
+        anchor.sourceId.trim().length === 0 ||
+        !Number.isInteger(anchor.start) ||
+        anchor.start < 0 ||
+        !Number.isInteger(anchor.end) ||
+        anchor.end < anchor.start
+      ) {
+        return { ok: false, code: "INVALID_INPUT", message: "sourceAnchor required" };
+      }
+      return { ok: true, value: undefined };
     },
     async review(request) {
       calls.push({ method: "review", args: [request] });
@@ -4304,41 +4316,55 @@ test("hubMind and factoryMind expose full MindcoreHandlePort passthrough includi
 test("hub chief injects recalled Hub Mind context and captures the conversation after reply", async () => {
   const { db } = memoryDb();
   const handleCalls: FakeMindcoreCall[] = [];
-  const hubHandle = fakeMindcoreHandle("hub", {
-    calls: handleCalls,
-    recallContext: async () => ({
-      ok: true,
-      value: {
-        records: [{ recordId: "r1", content: "RECALL-MEMORY-MARKER previous decision" }],
-        knowledge: [{ entryId: "k1", title: "Knowledge", content: "RECALL-KNOWLEDGE-MARKER" }],
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const hubHandle = fakeMindcoreHandle("hub", {
+      calls: handleCalls,
+      recallContext: async () => ({
+        ok: true,
+        value: {
+          records: [{ recordId: "r1", content: "RECALL-MEMORY-MARKER previous decision" }],
+          knowledge: [{ entryId: "k1", title: "Knowledge", content: "RECALL-KNOWLEDGE-MARKER" }],
+        },
+      }),
+    });
+    const brain = fakeBrain({ reply: "答复已收到" });
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: brain.port,
+      target: TARGET,
+      dataDir: DATA_DIR,
+      mindcore: {
+        openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: hubHandle }) }),
       },
-    }),
-  });
-  const brain = fakeBrain({ reply: "答复已收到" });
-  const hub = createSingleProcessHub({
-    openDb: async () => db,
-    brain: brain.port,
-    target: TARGET,
-    dataDir: DATA_DIR,
-    mindcore: {
-      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: hubHandle }) }),
-    },
-  });
-  await hub.whenReady();
-  expect((await hub.sendChiefMessage("帮我回忆一下")).status).toBe("admitted");
-  const snapshot = await chiefConversationWith(hub, 2);
-  expect(snapshot!.entries[1]!.text).toBe("答复已收到");
-  const prompt = brain.prompts()[0]!;
-  expect(prompt).toContain("RECALL-MEMORY-MARKER");
-  expect(prompt).toContain("RECALL-KNOWLEDGE-MARKER");
-  expect(handleCalls.find((call) => call.method === "recallContext")?.args[0]).toEqual({
-    query: "帮我回忆一下",
-  });
-  expect(handleCalls.find((call) => call.method === "capture")?.args[0]).toEqual({
-    content: "user: 帮我回忆一下\nassistant: 答复已收到",
-    kind: "conversation",
-  });
-  await hub.dispose();
+    });
+    await hub.whenReady();
+    const admission = await hub.sendChiefMessage("帮我回忆一下");
+    expect(admission.status).toBe("admitted");
+    if (admission.status !== "admitted") throw new Error("expected admitted chief turn");
+    const snapshot = await chiefConversationWith(hub, 2);
+    expect(snapshot!.entries[1]!.text).toBe("答复已收到");
+    const prompt = brain.prompts()[0]!;
+    expect(prompt).toContain("RECALL-MEMORY-MARKER");
+    expect(prompt).toContain("RECALL-KNOWLEDGE-MARKER");
+    expect(handleCalls.find((call) => call.method === "recallContext")?.args[0]).toEqual({
+      query: "帮我回忆一下",
+    });
+    const content = "user: 帮我回忆一下\nassistant: 答复已收到";
+    expect(handleCalls.find((call) => call.method === "capture")?.args[0]).toEqual({
+      content,
+      kind: "conversation",
+      sourceAnchor: { sourceId: `hub-chief:${admission.turnId}`, start: 0, end: content.length },
+    });
+    expect(logged.join("\n")).not.toContain("hub chief capture failed");
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
 });
 
 test("hub chief still answers when Hub Mind recall and capture fail", async () => {

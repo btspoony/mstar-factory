@@ -938,13 +938,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
-  const captureChiefReply = async (userText: string, replyText: string): Promise<void> => {
+  const captureChiefReply = async (
+    userText: string,
+    replyText: string,
+    turnId: string,
+  ): Promise<void> => {
     const handle = hubMindHandle;
     if (handle === null) return;
     try {
+      const content = `user: ${userText}\nassistant: ${replyText}`;
       const captured = await handle.capture({
-        content: `user: ${userText}\nassistant: ${replyText}`,
+        content,
         kind: "conversation",
+        sourceAnchor: { sourceId: `hub-chief:${turnId}`, start: 0, end: content.length },
       });
       if (!captured.ok) report("hub chief capture failed", captured.code);
     } catch (cause) {
@@ -2191,7 +2197,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         text: visibleText,
         occurredAt: new Date(now()).toISOString(),
       });
-      await captureChiefReply(userText, visibleText);
+      await captureChiefReply(userText, visibleText, turnId);
       if (!parsed.ok) {
         if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
         return;
