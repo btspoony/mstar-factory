@@ -28,7 +28,6 @@ export interface SceneProjectionInput {
     readonly name?: string | null;
     readonly state?: string | null;
     readonly where?: string | null;
-    readonly labels?: Readonly<Record<string, string>>;
   }[];
   readonly filteredNoiseCount?: number;
   readonly nowMs?: number;
@@ -71,9 +70,7 @@ function machineStatus(state: string | undefined): SceneMachineIR["status"] {
 function isTakingOver(term: SceneTerminal | undefined): boolean {
   if (term === undefined) return false;
   const state = (term.state ?? "").toLowerCase();
-  if (state === "taking_over" || state === "taking-over" || state === "takingover") return true;
-  const flag = term.labels?.taking_over ?? term.labels?.takingOver;
-  return flag === "true" || flag === "1";
+  return state === "taking_over" || state === "taking-over" || state === "takingover";
 }
 
 function actorStateFromStatus(status: CanvasNodeStatus, takingOver: boolean): SceneActorState {
@@ -104,13 +101,6 @@ function actorRole(node: CanvasNodeItem): SceneActorRole {
   return "drt";
 }
 
-
-function createdMsFromLabels(labels: Readonly<Record<string, string>> | undefined): number | null {
-  const raw = labels?.created_ms ?? labels?.started_ms;
-  if (raw === undefined) return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : null;
-}
 
 function matchesAddress(termAddress: string, nodeAddress: string): boolean {
   if (termAddress === nodeAddress) return true;
@@ -148,7 +138,7 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
 
   const resolveMachineId = (addr: string): string => {
     const term = findTerminal(addr);
-    const fromTerm = term?.where ?? term?.labels?.machine ?? term?.labels?.where;
+    const fromTerm = term?.where;
     if (fromTerm !== undefined && fromTerm !== null && fromTerm.trim() !== "") return fromTerm.trim();
     if (input.machines !== undefined && input.machines.length === 1) return input.machines[0].name;
     return "local";
@@ -189,7 +179,7 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
           statusSummary: node.brief || node.statusText,
           state,
           takingOver: state === "taking_over",
-          createdMs: createdMsFromLabels(term?.labels),
+          createdMs: node.createdMs ?? null,
           updatedMs: null,
           repoDisplayName: cluster.repoLabel,
           ...(node.worktree !== "未标注" ? { branch: node.worktree } : {}),
@@ -212,21 +202,18 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
     actorMachineIds.add(machineId);
     const takingOver = isTakingOver(term);
     const state = actorStateFromTerminalState(term.state, takingOver);
-    const branch = term.labels?.branch ?? term.labels?.worktree;
     actors.push({
       id: `external:${machineId}:${term.address}`,
       address: term.address,
       machineId,
-      ...(term.labels?.factory_id !== undefined ? { factoryId: term.labels.factory_id } : {}),
       kind: "external_hc",
       role: "external",
       title: term.name !== undefined && term.name !== null && term.name.trim() !== "" ? term.name : term.address,
-      statusSummary: term.labels?.summary ?? term.state ?? "",
+      statusSummary: term.state ?? "",
       state,
       takingOver: state === "taking_over",
-      createdMs: createdMsFromLabels(term.labels),
+      createdMs: null,
       updatedMs: null,
-      ...(branch !== undefined && branch !== "" ? { branch } : {}),
       hasMStarView: false,
     });
   }

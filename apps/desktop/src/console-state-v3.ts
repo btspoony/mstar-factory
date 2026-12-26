@@ -463,6 +463,7 @@ function projectWorkerNode(
     status,
     statusText,
     elapsed,
+    createdMs: typeof elapsedStart === "number" && Number.isFinite(elapsedStart) ? elapsedStart : null,
     hetero,
     brief,
     l2CardId: latestAlarmId,

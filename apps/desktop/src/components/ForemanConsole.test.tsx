@@ -701,7 +701,7 @@ test("external actor detail click prefers Scene IR actor over fuzzy managed addr
   expect(app.texts("id:node-inspector-drawer").join(" ")).toContain("外部协作");
 });
 
-test("external brief drawer elapsed tracks scene clock and absent optional fields render neutrally", async () => {
+test("external brief drawer renders honest unknown elapsed and absent optional fields neutrally", async () => {
   const t0 = 1_800_000_000_000;
   const app = await open(ENTRY, { ...WIDE, clock: { time: t0 } });
   await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
@@ -711,30 +711,16 @@ test("external brief drawer elapsed tracks scene clock and absent optional field
   await app.press(`id:scene-actor-select-${externalId}`);
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
 
-  const sceneElapsed = () =>
-    app.texts(`id:scene-actor-${externalId}`).join(" ").match(/已耗时 (\d{2}:\d{2}(?::\d{2})?)/)?.[1];
   const drawerElapsed = () => {
     const texts = app.texts();
     const index = texts.indexOf("已耗时");
     return index >= 0 ? texts[index + 1] : undefined;
   };
-  const secondsOf = (label: string | undefined) => {
-    const parts = (label ?? "0:0").split(":").map(Number);
-    return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
-  };
 
-  await app.waitUntil(() => drawerElapsed() !== undefined && sceneElapsed() !== undefined, { timeout: 10000 });
-  const before = drawerElapsed()!;
-  expect(before).toMatch(/^\d{2}:\d{2}$/);
-
-  await app.clock?.runFor(190_000);
+  await app.waitUntil(() => drawerElapsed() === "—", { timeout: 10000 });
+  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).toContain("已耗时 —");
   await app.press("id:detail-mode-toggle");
-  expect(drawerElapsed()).toBe(sceneElapsed());
-  expect(secondsOf(drawerElapsed())).toBeGreaterThan(secondsOf(before));
-
-  const synced = drawerElapsed()!;
-  await app.clock?.runFor(3_000);
-  expect(secondsOf(drawerElapsed())).toBeGreaterThan(secondsOf(synced));
+  expect(drawerElapsed()).toBe("—");
   expect(app.texts()).toContain("未提供");
   expect(app.texts()).toContain("未提供 · 未提供");
 });

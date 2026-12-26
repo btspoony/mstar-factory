@@ -79,6 +79,7 @@ const CLUSTER_ALPHA: FactoryClusterItem = {
         addr: "t-orche",
         status: "running",
         l2CardId: "alarm-1",
+        createdMs: NOW - 125_000,
       }),
       workers: [
         makeNode({ id: "n-pm", kind: "worker", roleLabel: "pm", title: "交付开发", addr: "t-pm", status: "attention", parentId: "n-orche" }),
@@ -132,10 +133,10 @@ const BASE_INPUT: SceneProjectionInput = {
     { name: "gcp-vps", state: "offline" },
   ],
   terminals: [
-    { address: "t-orche", name: "orche", state: "running", where: "local", labels: { created_ms: String(NOW - 125_000) } },
+    { address: "t-orche", name: "orche", state: "running", where: "local" },
     { address: "t-mini-orche", name: "mini-orche", state: "running", where: "local-mini" },
     { address: "t-ext-1", name: "外部构建观察", state: "working", where: "gcp-vps" },
-    { address: "t-ext-2", name: "外部已接管会话", state: "running", where: "local-mini", labels: { taking_over: "true" } },
+    { address: "t-ext-2", name: "外部已接管会话", state: "taking_over", where: "local-mini" },
   ],
   filteredNoiseCount: 23,
   nowMs: NOW,
@@ -190,7 +191,7 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
     ...BASE_INPUT,
     terminals: [
       ...(BASE_INPUT.terminals ?? []),
-      { address: "t-pm", state: "running", where: "local", labels: { taking_over: "1" } },
+      { address: "t-pm", state: "taking_over", where: "local" },
     ],
   };
   expect(projectSceneIr(managedTakeoverInput).actors.find((actor) => actor.id === "n-pm")).toMatchObject({

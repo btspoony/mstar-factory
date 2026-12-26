@@ -806,7 +806,7 @@ test("HcObservationUiPort maps hub and factoryExec observations and reports miss
       ok: true as const,
       value: {
         machines: [{ name: "local", state: "online" }],
-        terminals: [{ address: "t1", name: null, state: "working", where: "local", labels: {} }],
+        terminals: [{ address: "t1", name: null, state: "working", where: "local" }],
       },
     }),
     getHcTerminalDetail: async (address: string) => {
@@ -1067,6 +1067,7 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
   })[0]!;
   const orche = withDetails.lanes[0]?.orche;
   expect(orche?.elapsed).toBe("01:04");
+  expect(orche?.createdMs).toBe(2000);
   expect(orche?.files).toEqual(["src/console-state-ports.ts"]);
   expect(orche?.snippet).toBe("const ports = createDefaultV3Ports();");
   expect(orche?.diff).toBe("+const ports = createDefaultV3Ports();");
@@ -1075,6 +1076,7 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
 
   const child = withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a2");
   expect(child?.elapsed).toBe("—");
+  expect(child?.createdMs).toBeNull();
   expect(child?.files).toEqual([]);
   expect(child?.snippet).toBe("");
   expect(child?.diff).toBe("");
@@ -1082,10 +1084,13 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
 
   const nanWorker = withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a3");
   expect(nanWorker?.elapsed).toBe("—");
+  expect(nanWorker?.createdMs).toBeNull();
 
   const withoutDetails = projectFactoryClusters(base)[0]!;
   const fallback = withoutDetails.lanes[0]?.orche;
   expect(fallback?.elapsed).toBe("01:05");
+  expect(fallback?.createdMs).toBe(1000);
+  expect(withoutDetails.lanes[0]?.workers[0]?.createdMs).toBeNull();
   expect(fallback?.files).toEqual([]);
   expect(fallback?.snippet).toBe("");
   expect(fallback?.diff).toBe("");

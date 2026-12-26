@@ -34,7 +34,6 @@ const hcListCalls = signal(0);
 const takeoverRefuse = signal(false);
 const takeoverReject = signal(false);
 const externalTerminalEnabled = signal(false);
-let externalCreatedMs = Date.now() - 125_000;
 const prefixExternalActor = {
   id: "external:local:term-mid/wk-1",
   address: "term-mid/wk-1",
@@ -539,7 +538,6 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
                     name: "外部联调终端",
                     state: "working",
                     where: "local",
-                    labels: { created_ms: String(externalCreatedMs) },
                   },
                 ]
               : []),
@@ -690,7 +688,6 @@ mount(() => (
         <Button
           testID="harness-external-terminals"
           onPress={() => {
-            externalCreatedMs = Date.now() - 125_000;
             externalTerminalEnabled.set(true);
             const next = createFakeHub();
             void next.createFactory("外部观察工厂").then(() => liveHub.set(next));

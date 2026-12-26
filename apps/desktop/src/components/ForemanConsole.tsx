@@ -251,7 +251,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       readonly name: string | null;
       readonly state: string | null;
       readonly where: string | null;
-      readonly labels?: Readonly<Record<string, string>>;
     }[]
   >([]);
   const herdrTemplates = signal<readonly { readonly name: string; readonly content: string }[]>([]);
@@ -1039,19 +1038,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         alarms: alarms(),
         mindsByFactory: mindsByFactory(),
         machines: hcMachines(),
-        terminals: hcTerminals().map((term) => {
-          const createdMs = details[term.address]?.createdMs;
-          const taking = takingMap[term.address] === true;
-          const labels: Record<string, string> = {
-            ...term.labels,
-            ...(createdMs !== undefined && createdMs !== null ? { created_ms: String(createdMs) } : {}),
-            ...(taking ? { taking_over: "true" } : {}),
-          };
-          return {
-            ...term,
-            ...(Object.keys(labels).length > 0 ? { labels } : {}),
-          };
-        }),
+        terminals: hcTerminals(),
         filteredNoiseCount: hcStats !== null ? hcStats.titleNoiseFiltered : gateSources().length,
       });
     }
