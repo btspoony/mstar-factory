@@ -208,23 +208,9 @@ fn label_validation_enforces_closed_set_and_consistency() {
 }
 
 #[test]
-fn profile_whitelist_and_argv_arrays() {
-    assert_eq!(hc::profile_argv("codex", "do it").unwrap(), vec!["codex", "exec", "do it"]);
-    assert_eq!(hc::profile_argv("claude", "do it").unwrap(), vec!["claude", "-p", "do it"]);
-    assert_eq!(hc::profile_argv("opencode", "do it").unwrap(), vec!["opencode", "run", "do it"]);
-    assert_eq!(hc::profile_argv("dsh", "do it").unwrap(), vec!["dsh", "headless", "do it"]);
-    assert_eq!(hc::profile_argv("pi", "do it").unwrap(), vec!["pi", "-p", "do it"]);
-    assert_eq!(hc::profile_argv("omp", "do it").unwrap(), vec!["omp", "-p", "do it"]);
-    assert_eq!(
-        hc::profile_argv("gemini", "do it").unwrap_err(),
-        Code::WorkerProfileUnsupported
-    );
-}
-
-#[test]
 fn run_args_is_a_multi_argument_argv_array() {
     let labels = hc::validated_labels(&valid_labels()).unwrap();
-    let argv = hc::profile_argv("omp", "say hi").unwrap();
+    let argv = hc::interactive_profile_argv("omp", &["say hi".to_string()]).unwrap();
     let args = hc::run_args("/anchor/wt", "mf-0123456789abcdef", &labels, false, None, &argv);
     let expected: Vec<String> = vec![
         "run",
@@ -252,7 +238,6 @@ fn run_args_is_a_multi_argument_argv_array() {
         "owner_app=mstar-factory",
         "--",
         "omp",
-        "-p",
         "say hi",
     ]
     .into_iter()
@@ -272,13 +257,20 @@ fn run_args_is_a_multi_argument_argv_array() {
 }
 
 #[test]
-fn run_worker_rejects_dash_and_oversized_task() {
+fn run_session_template_rejects_dash_and_oversized_task() {
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut labels = valid_labels();
+    labels["session_role"] = json!("orche");
     let request = |task: String| {
         json!({
-            "worktreeHandle": "wt_0000000000000000",
-            "workerProfile": "omp",
+            "repoHandle": repo_handle,
+            "templateName": "reviewer",
             "task": task,
-            "labels": valid_labels(),
+            "labels": labels.clone(),
         })
         .to_string()
     };
@@ -290,26 +282,12 @@ fn run_worker_rejects_dash_and_oversized_task() {
         oversized,
     ] {
         assert_eq!(
-            code_of(hc::run_worker(&request(bad.clone()))),
+            code_of(hc::run_session(&request(bad.clone()))),
             "INVALID_INPUT",
             "task {:?}",
             &bad[..bad.len().min(32)]
         );
     }
-    let max = "a".repeat(64 * 1024);
-    assert_eq!(code_of(hc::run_worker(&request(max))), "WORKTREE_NOT_OWNED");
-    assert_eq!(
-        code_of(hc::run_worker(&request("Add a badge".into()))),
-        "WORKTREE_NOT_OWNED"
-    );
-    assert_eq!(
-        hc::profile_argv("omp", "Add a badge").unwrap(),
-        vec!["omp".to_string(), "-p".to_string(), "Add a badge".to_string()]
-    );
-    let labels = hc::validated_labels(&valid_labels()).unwrap();
-    let argv = hc::profile_argv("omp", "Add a badge").unwrap();
-    let args = hc::run_args("/anchor/wt", "n1", &labels, false, None, &argv);
-    assert_eq!(args.last().unwrap(), "Add a badge");
 }
 
 #[test]
@@ -1299,28 +1277,6 @@ fn requests_validate_before_touching_host_state() {
         "INVALID_INPUT"
     );
 
-    let worker_request = json!({
-        "worktreeHandle": "wt_0000000000000000",
-        "workerProfile": "omp",
-        "task": "do it",
-        "labels": valid_labels(),
-    });
-    assert_eq!(code_of(hc::run_worker(&worker_request.to_string())), "WORKTREE_NOT_OWNED");
-    let mut herdr = worker_request.clone();
-    herdr["labels"]["herdr.space"] = json!("x");
-    assert_eq!(code_of(hc::run_worker(&herdr.to_string())), "LABEL_INVALID");
-    let mut bad_profile = worker_request.clone();
-    bad_profile["workerProfile"] = json!("gemini");
-    assert_eq!(
-        code_of(hc::run_worker(&bad_profile.to_string())),
-        "WORKER_PROFILE_UNSUPPORTED"
-    );
-    let mut bad_dispatch = worker_request.clone();
-    bad_dispatch["labels"]["dispatch_id"] = json!("o1/c1/2");
-    assert_eq!(code_of(hc::run_worker(&bad_dispatch.to_string())), "LABEL_INVALID");
-    let mut missing_label = worker_request.clone();
-    missing_label["labels"].as_object_mut().unwrap().remove("attempt_no");
-    assert_eq!(code_of(hc::run_worker(&missing_label.to_string())), "LABEL_INVALID");
 }
 
 #[test]
@@ -1939,7 +1895,7 @@ fn charter_write_refuses_symlink_components() {
 }
 
 #[test]
-fn run_worker_rejects_mismatched_labels_and_identity() {
+fn run_session_rejects_mismatched_labels_and_identity() {
     let repo = TempRepo::new(true);
     let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
         .as_str()
@@ -1953,17 +1909,16 @@ fn run_worker_rejects_mismatched_labels_and_identity() {
         json!({
             "worktreeHandle": worktree_handle,
             "workerProfile": "omp",
-            "task": "do it",
             "labels": labels,
         })
         .to_string()
     };
     let mut wrong_factory = valid_labels();
     wrong_factory["factory_id"] = json!("f2");
-    assert_eq!(code_of(hc::run_worker(&request(wrong_factory))), "LABEL_INVALID");
+    assert_eq!(code_of(hc::run_session(&request(wrong_factory))), "LABEL_INVALID");
     let mut wrong_cell = valid_labels();
     wrong_cell["cell_id"] = json!("c2");
-    assert_eq!(code_of(hc::run_worker(&request(wrong_cell))), "LABEL_INVALID");
+    assert_eq!(code_of(hc::run_session(&request(wrong_cell))), "LABEL_INVALID");
 
     let mount = worktree::lookup(&worktree_handle).unwrap();
     let anchor = repo.anchor("f1", "c1");
@@ -1976,7 +1931,7 @@ fn run_worker_rejects_mismatched_labels_and_identity() {
         std::fs::remove_dir(&anchor).unwrap();
     }
     assert_eq!(
-        code_of(hc::run_worker(&request(valid_labels()))),
+        code_of(hc::run_session(&request(valid_labels()))),
         "WORKTREE_NOT_OWNED"
     );
 }
@@ -2323,7 +2278,7 @@ fn scratch_hc_probe_labels_list_read_send_kill() {
 }
 
 #[test]
-fn scratch_hc_run_worker_profile_argv_and_tree_kill() {
+fn scratch_hc_run_session_and_tree_kill() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = scratch_dir();
     let _env = HcEnvGuard::install(&dir);
@@ -2352,11 +2307,10 @@ fn scratch_hc_run_worker_profile_argv_and_tree_kill() {
         ),
     );
 
-    let worker = value_of(hc::run_worker(
+    let worker = value_of(hc::run_session(
         &json!({
             "worktreeHandle": worktree_handle,
             "workerProfile": "omp",
-            "task": "long lived worker",
             "labels": valid_labels(),
             "name": "w-omp-1",
         })
@@ -2441,11 +2395,10 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
     let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
 
     core.bin("pi", "#!/bin/sh\nexec /bin/cat\n");
-    let worker = value_of(hc::run_worker(
+    let worker = value_of(hc::run_session(
         &json!({
             "worktreeHandle": worktree_handle,
             "workerProfile": "pi",
-            "task": "echo worker",
             "labels": valid_labels(),
         })
         .to_string(),

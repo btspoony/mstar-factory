@@ -124,11 +124,6 @@ impl FactoryExec {
         off(hc::probe_hc_version).await
     }
 
-    /// Starts one `hc` worker with the closed seven-label set and profile argv array.
-    pub async fn run_worker(request_json: String) -> String {
-        off(move || hc::run_worker(&request_json)).await
-    }
-
     /// Sends text to a worker after re-checking its live labels: `{ sent: true }`.
     pub async fn send_to_worker(request_json: String) -> String {
         off(move || hc::send(&request_json)).await

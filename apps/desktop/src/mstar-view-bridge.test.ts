@@ -19,7 +19,6 @@ function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
     worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
     removeWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
     probeHcVersion: async () => ({ ok: false, code: "IO_FAILED" }),
-    runWorker: async () => ({ ok: false, code: "IO_FAILED" }),
     sendToWorker: async () => ({ ok: false, code: "IO_FAILED" }),
     listWorkers: async () => ({ ok: false, code: "IO_FAILED" }),
     readWorker: async () => ({ ok: false, code: "IO_FAILED" }),

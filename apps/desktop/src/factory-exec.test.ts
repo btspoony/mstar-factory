@@ -44,7 +44,6 @@ function fakeNative(overrides: Partial<FactoryExecNativeModule> = {}) {
     removeWorktree: async () => JSON.stringify({ ok: true, value: { removed: true } }),
     probeHcVersion: async () =>
       JSON.stringify({ ok: true, value: { version: "0.1.23", minVersion: "0.1.22", capabilities: [] } }),
-    runWorker: async () => JSON.stringify({ ok: true, value: { address: "t7", name: "mf-worker", profile: "omp", state: "live", labels: {} } }),
     sendToWorker: async () => JSON.stringify({ ok: true, value: { sent: true } }),
     listWorkers: async () => JSON.stringify({ ok: true, value: { workers: [] } }),
     readWorker: async () => JSON.stringify({ ok: true, value: { text: "" } }),
@@ -297,21 +296,6 @@ test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 e
     }).native,
   }).verifyRepo("repo_x");
   expect(timeout).toEqual({ ok: false, code: "TIMEOUT" });
-
-  const legacy = await port.runWorker({
-    worktreeHandle: WORKTREE.worktreeHandle,
-    workerProfile: "omp",
-    task: "legacy",
-    labels: {
-      factory_id: "f1",
-      order_id: "o1",
-      cell_id: "c1",
-      dispatch_id: "d1",
-      session_role: "worker",
-      attempt_no: "1",
-    },
-  });
-  expect(legacy.ok).toBe(true);
 
   const version = await port.probeHcVersion();
   expect(version.ok).toBe(true);

@@ -202,18 +202,6 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
         capabilities: ["terminal.run", "terminal.list", "terminal.read", "terminal.send", "terminal.kill"],
       });
     },
-    runWorker: async (request) => {
-      record("runWorker", request);
-      const info: WorkerInfo = {
-        address: WORKER_ADDRESS,
-        name: request.name ?? "mf-worker",
-        profile: request.workerProfile,
-        state: "live",
-        labels: { ...request.labels, owner_app: "mstar-factory" },
-      };
-      state.workers.push({ address: info.address, name: info.name, state: info.state, labels: info.labels });
-      return ok(info);
-    },
     runSession: async (request: RunSessionRequest) => {
       record("runSession", request);
       state.observed.push({

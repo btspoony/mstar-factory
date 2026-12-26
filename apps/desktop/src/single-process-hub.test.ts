@@ -172,16 +172,6 @@ function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
         capabilities: ["terminal.run", "terminal.list", "terminal.read", "terminal.send", "terminal.kill"],
       },
     }),
-    runWorker: async (request) => ({
-      ok: true,
-      value: {
-        address: "t7",
-        name: request.name ?? "mf-worker",
-        profile: request.workerProfile,
-        state: "live",
-        labels: { ...request.labels, owner_app: "mstar-factory" },
-      },
-    }),
     runSession: async (request) => ({
       ok: true,
       value: runSessionOk(request, "mf-orche"),
@@ -2209,7 +2199,7 @@ test("attachRepo binds repositories to factories and listMountedRepos filters wi
   await hub.dispose();
 });
 
-test("dispatchIntent resolves bound repos per factory and launches orchestrator sessions without runWorker", async () => {
+test("dispatchIntent resolves bound repos per factory and launches orchestrator sessions", async () => {
   const { db } = memoryDb();
   const repoB: AttachedRepo = {
     ...ATTACHED_REPO,
@@ -2296,7 +2286,7 @@ test("dispatchIntent resolves bound repos per factory and launches orchestrator 
     MINDCORE_MIND_ID: `factory:${FACTORY}`,
     MINDCORE_PRINCIPAL_ID: `factory:${FACTORY}:${FACTORY}/o1/c1/1`,
   });
-  expect(fake.calls.filter((call) => call.method === "runWorker")).toEqual([]);
+  expect(fake.calls.filter((call) => call.method === "runSession")).toHaveLength(2);
   await hub.dispose();
 });
 
