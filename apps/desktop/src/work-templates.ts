@@ -12,10 +12,10 @@ import {
 } from "./factory-exec";
 import { CODEX_READINESS_WAIT_MS, DEFAULT_READINESS_WAIT_MS } from "./hc-events";
 
-export const CORE_ROLE_CARDS = ["foreman", "pm", "mgr", "drt"] as const;
+const CORE_ROLE_CARDS = ["foreman", "pm", "mgr", "drt"] as const;
 export type CoreRoleCardId = (typeof CORE_ROLE_CARDS)[number];
 
-export interface CoreRoleCardDefinition {
+interface CoreRoleCardDefinition {
   readonly id: CoreRoleCardId;
   readonly sessionRole: Exclude<WorkerSessionRole, "worker" | "gate" | "inspector">;
   readonly label: string;
@@ -47,9 +47,9 @@ export const CANONICAL_LEAF_ROLES = [
 export type CanonicalLeafRole = (typeof CANONICAL_LEAF_ROLES)[number];
 
 export const DEFAULT_LEAF_ROLE_MODE = "inherit-plugin" as const;
-export type LeafRoleMode = typeof DEFAULT_LEAF_ROLE_MODE | "override";
+type LeafRoleMode = typeof DEFAULT_LEAF_ROLE_MODE | "override";
 
-export type TaskRouteKey =
+type TaskRouteKey =
   | "small-fix"
   | "standard-feature"
   | "large-iteration"
@@ -109,7 +109,7 @@ export function toWorkTemplateUiDto(template: WorkTemplate): WorkTemplateUiDto {
   };
 }
 
-export interface ResolvedSessionPolicy {
+interface ResolvedSessionPolicy {
   readonly sessionRole: WorkerSessionRole;
   readonly engine: WorkerProfile;
   readonly keep: true;
@@ -137,7 +137,7 @@ export function resolveSessionPolicy(
   };
 }
 
-export interface MindcoreEnvBinding {
+interface MindcoreEnvBinding {
   readonly authorityRoot: string;
   readonly journalDir: string;
   readonly tenant: string;
@@ -145,7 +145,7 @@ export interface MindcoreEnvBinding {
   readonly principalId: string;
 }
 
-export type BuildMindcoreEnvResult =
+type BuildMindcoreEnvResult =
   | { readonly ok: true; readonly env: Readonly<Record<MindcoreEnvKey, string>> }
   | { readonly ok: false; readonly code: "INVALID_MINDCORE_ENV"; readonly reason: string };
 
@@ -177,7 +177,7 @@ export function buildMindcoreEnv(binding: MindcoreEnvBinding): BuildMindcoreEnvR
   return { ok: true, env: env as Readonly<Record<MindcoreEnvKey, string>> };
 }
 
-export interface ParsedHerdrTemplate {
+interface ParsedHerdrTemplate {
   readonly fileName: string;
   readonly name: string;
   readonly description?: string;
@@ -271,7 +271,7 @@ export function parseHerdrTemplateMarkdown(
   };
 }
 
-export interface EngineValidationEntry {
+interface EngineValidationEntry {
   readonly role: string;
   readonly engine: string;
   readonly known: boolean;
@@ -279,7 +279,7 @@ export interface EngineValidationEntry {
   readonly displayName: string;
 }
 
-export interface TemplateEngineValidationResult {
+interface TemplateEngineValidationResult {
   readonly ok: boolean;
   readonly catalogSize: number;
   readonly missingFromCatalog: readonly string[];
@@ -338,7 +338,7 @@ export function validateTemplateEngines(
   };
 }
 
-export interface MultiOrcheInstanceInput {
+interface MultiOrcheInstanceInput {
   readonly name?: string;
   readonly principalId: string;
   readonly orderId: string;
@@ -352,14 +352,14 @@ export interface MultiOrcheInstanceInput {
   readonly engine?: WorkerProfile;
 }
 
-export interface MultiOrcheLaunchInput {
+interface MultiOrcheLaunchInput {
   readonly factoryId: string;
   readonly template: WorkTemplate;
   readonly mindcore: Omit<MindcoreEnvBinding, "principalId">;
   readonly instances: readonly MultiOrcheInstanceInput[];
 }
 
-export type MultiOrcheLaunchResult =
+type MultiOrcheLaunchResult =
   | { readonly ok: true; readonly specs: readonly RunSessionRequest[] }
   | { readonly ok: false; readonly code: "INVALID_INPUT" | "INVALID_MINDCORE_ENV"; readonly reason: string };
 
