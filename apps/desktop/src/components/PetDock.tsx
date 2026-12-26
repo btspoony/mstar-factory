@@ -22,7 +22,7 @@ export interface PetActivity {
   readonly pendingLabel?: string;
 }
 
-export interface PetDockProps {
+interface PetDockProps {
   /** Raises the existing console; it never opens settings or resets navigation. */
   onOpenConsole: () => void;
   /** Live aggregate; absent renders the original idle worker with no badge. */

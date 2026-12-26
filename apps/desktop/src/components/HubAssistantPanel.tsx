@@ -24,7 +24,7 @@ export interface HubAssistantUserItem extends HubUserMessage {
   readonly targetNodeId?: string | null;
 }
 
-export interface HubAssistantPanelProps {
+interface HubAssistantPanelProps {
   readonly assistantName: string;
   readonly engineLabel: string;
   readonly gateEvents: readonly HubGateEventLine[];

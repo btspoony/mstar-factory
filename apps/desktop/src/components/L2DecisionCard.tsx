@@ -2,7 +2,7 @@ import { Text, View } from "nsh";
 import { Button } from "nsh/base";
 import type { L2DecisionCardItem } from "../console-state-v3";
 
-export interface L2DecisionCardProps {
+interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
   readonly compact?: boolean;
   readonly highlighted?: boolean;

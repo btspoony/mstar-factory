@@ -14,7 +14,7 @@ import {
   countLeafRoleOverrides,
 } from "../console-state-v3";
 
-export interface WorkTemplatesViewProps {
+interface WorkTemplatesViewProps {
   readonly snapshot: WorkTemplateSnapshot;
   readonly onChangeRoleCard: (
     id: RoleCardId,
