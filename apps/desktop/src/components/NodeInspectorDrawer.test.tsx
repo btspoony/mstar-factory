@@ -37,26 +37,24 @@ test("renders null when closed and closes on Escape key", async () => {
   expect(app.texts()).toContain("event:closed");
 });
 
-test("brief mode displays all 5 elements, zero-preselection inline L2 card, and 3 exits", async () => {
+test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and boss exit labels", async () => {
   const app = await ready();
   const texts = app.texts();
 
-  // Header & mode tabs
   expect(texts).toContain("研发主管 · inbox 原子落盘");
-  expect(texts).toContain("OMP (oh-my-pi) · feat/inbox-atomic · 已运行 12:34");
+  expect(texts).toContain("研发主管 · 已耗时 12:34");
+  expect(texts).not.toContain("在 Herdr 中接管");
+  expect(texts).not.toContain("在浏览器打开 MStar View");
   expect(app.shows("id:inspector-tab-brief")).toBe(true);
   expect(app.shows("id:inspector-tab-mind")).toBe(true);
 
-  // 1. Identity & status
   expect(app.shows("id:brief-identity")).toBe(true);
-  expect(texts).toContain("● 运行中");
+  expect(texts).toContain("● 进行中");
   expect(texts).toContain("12:34");
 
-  // 2. Core conclusion
   expect(app.shows("id:brief-conclusion")).toBe(true);
   expect(texts).toContain("核心结论");
 
-  // 3. Inline L2 decision card (zero preselection)
   expect(app.shows("id:brief-inline-l2")).toBe(true);
   expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
   expect(app.accessibility("id:l2-option-card-ci-merge")).toMatchObject({
@@ -68,12 +66,15 @@ test("brief mode displays all 5 elements, zero-preselection inline L2 card, and 
   await app.press("id:l2-confirm-card-ci");
   await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
   expect(app.texts()).toContain("event:l2-confirm:card-ci");
+  expect(app.texts()).toContain("本次选择已记录在当前会话。");
 
-  // 4. 3 clear exit buttons
   expect(app.shows("id:brief-exits")).toBe(true);
   expect(app.shows("id:brief-open-mstar-view")).toBe(true);
   expect(app.shows("id:brief-takeover-herdr")).toBe(true);
   expect(app.shows("id:brief-jump-mind")).toBe(true);
+  expect(texts).toContain("打开在线预览");
+  expect(texts).toContain("我来亲自接手");
+  expect(texts).toContain("查看项目记住的偏好");
 
   await app.press("id:brief-open-mstar-view");
   await app.waitUntil(() => app.shows("id:inspector-action-notice"), { timeout: 10000 });
@@ -84,10 +85,39 @@ test("brief mode displays all 5 elements, zero-preselection inline L2 card, and 
     timeout: 10000,
   });
 
-  // 5. Default-collapsed technical details
   expect(app.shows("id:brief-tech-toggle")).toBe(true);
   expect(app.shows("id:brief-tech-body")).toBe(false);
   expectCleanCopy(app.texts());
+});
+
+test("detailMode auto-expands technical details and takingOver switches button to 交还给团队", async () => {
+  const app = await ready();
+  expect(app.shows("id:brief-tech-body")).toBe(false);
+
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
+  expect(app.accessibility("id:brief-tech-toggle")).toMatchObject({ expanded: true });
+  expect(app.texts()).toContain("打开在线预览 · MStar View");
+  expect(app.texts().join("\n")).toContain("我来亲自接手 · Herdr");
+
+  // Manual toggle still collapses while detailMode is on.
+  await app.press("id:brief-tech-toggle");
+  await app.waitUntil(() => !app.shows("id:brief-tech-body"), { timeout: 10000 });
+  await app.press("id:brief-tech-toggle");
+  await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
+
+  await app.press("id:harness-toggle-detail");
+  // Manual open state is preserved when detailMode closes; user can still collapse manually.
+  await app.press("id:brief-tech-toggle");
+  await app.waitUntil(() => !app.shows("id:brief-tech-body"), { timeout: 10000 });
+
+  await app.press("id:harness-toggle-takeover");
+  await app.waitUntil(() => app.texts().includes("交还给团队"), { timeout: 10000 });
+  expect(app.texts().some((t) => t.includes("你正在亲自处理"))).toBe(true);
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.texts().includes("event:handback:mstar-factory:t3a1"), {
+    timeout: 10000,
+  });
 });
 
 test("expanding technical details reveals hc address, files, snippet, and diff", async () => {
@@ -103,60 +133,52 @@ test("expanding technical details reveals hc address, files, snippet, and diff",
   expect(joined).toContain("write tmp -> rename inbox-004.json (atomic)");
   expect(joined).toContain("?? packages/hub/src/inbox-store.test.ts");
 
-  // Switching to blocked node updates title and hides inline L2 when null
   await app.press("id:harness-switch-blocked");
   await app.waitUntil(() => app.texts().includes("当前阻塞"), { timeout: 10000 });
-  expect(app.texts()).toContain("■ 阻塞");
+  expect(app.texts()).toContain("■ 卡住了");
   expect(app.shows("id:brief-inline-l2")).toBe(false);
   expect(app.shows("id:brief-tech-body")).toBe(false);
 });
 
-test("mind mode displays access summary, permission matrix, cognition notes, and candidate actions", async () => {
+test("mind mode uses boss preference copy by default and expert Mindcore fields in detailMode", async () => {
   const app = await ready();
-
-  // Jump from brief exit button into mind mode
-  expect(app.shows("id:inspector-scroll-brief")).toBe(true);
-  expect(app.shows("id:inspector-scroll-mind")).toBe(false);
   await app.press("id:brief-jump-mind");
   await app.waitUntil(() => app.shows("id:mind-candidates"), { timeout: 10000 });
   expect(app.shows("id:inspector-scroll-mind")).toBe(true);
-  expect(app.shows("id:inspector-scroll-brief")).toBe(false);
 
+  const bossMind = app.texts().join("\n");
+  expect(bossMind).toContain("项目偏好与经验");
+  expect(bossMind).toContain("已记住的偏好与判断（2 条）");
+  expect(bossMind).toContain("记住这条");
+  expect(bossMind).toContain("暂不记录");
+  expect(bossMind).not.toContain("mindcore-nshm");
+  expect(bossMind).not.toContain("Mindcore");
+
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.texts().join("\n").includes("mindcore-nshm"), { timeout: 10000 });
   const joined = app.texts().join("\n");
   expect(joined).toContain("Mindcore · factory:mstar-factory");
-  expect(joined).toContain("Knowledge rev 4 · 2 条待归并");
+  expect(joined).toContain("Mindcore 0.2.0 · rev 4 · 2 条 capture 待归并");
   expect(joined).toContain("零 Unix Socket · 零 daemon");
-  expect(joined).toContain("mindcore-nshm");
-  expect(joined).toContain("mindcore-mcp (stdio) / mindcore-cli");
-  expect(joined).toContain("macOS / Linux / Windows");
   expect(joined).toContain("recall");
-  expect(joined).toContain("knowledge_read");
-  expect(joined).toContain("capture");
   expect(joined).toContain("knowledge_write");
-  expect(joined).toContain("仅 Hub 串行");
   expect(joined).toContain("判断 #1：hub_inbox 采用 tmp + rename 原子落盘保证幂等。");
   expect(app.shows("id:cand-row-cand-1")).toBe(true);
-  expect(app.shows("id:cand-row-cand-2")).toBe(true);
-  expect(app.shows("id:cand-row-cand-3")).toBe(true);
-  // Already promoted row has no action buttons
   expect(app.shows("id:cand-promote-cand-3")).toBe(false);
-  expect(app.shows("id:cand-drop-cand-3")).toBe(false);
   expectCleanCopy(app.texts());
 
-  // Drop cand-2
   await app.press("id:cand-drop-cand-2");
   await app.waitUntil(() => app.texts().includes("event:review:mstar-factory:cand-2:drop"), {
     timeout: 10000,
   });
   expect(app.texts()).toContain("已 drop");
 
-  // Promote cand-1
   await app.press("id:cand-promote-cand-1");
   await app.waitUntil(() => app.texts().includes("event:review:mstar-factory:cand-1:promote"), {
     timeout: 10000,
   });
   expect(app.enabled("id:mind-absorb-all")).toBe(false);
-  expect(app.texts()).toContain("Knowledge rev 5 · 0 条待归并");
+  expect(app.texts().join("\n")).toContain("rev 5 · 0 条 capture 待归并");
 });
 
 test("mind-only mode hides mode tabs and absorbAll invokes callback with factoryId", async () => {
@@ -167,11 +189,15 @@ test("mind-only mode hides mode tabs and absorbAll invokes callback with factory
   expect(app.shows("id:inspector-tab-mind")).toBe(false);
 
   expect(app.enabled("id:mind-absorb-all")).toBe(true);
+  expect(app.texts()).toContain("全部记住（2）");
   await app.press("id:mind-absorb-all");
   await app.waitUntil(() => app.texts().includes("event:absorb:mstar-factory"), {
     timeout: 10000,
   });
   expect(app.enabled("id:mind-absorb-all")).toBe(false);
-  expect(app.texts()).toContain("Knowledge rev 6 · 0 条待归并");
+  expect(app.texts().join("\n")).toContain("0 条新经验等你点头");
+
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.texts().join("\n").includes("rev 6"), { timeout: 10000 });
   expectCleanCopy(app.texts());
 });

@@ -1,20 +1,32 @@
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
+import { stripMstarIntentBlock } from "../console-state-copy";
 import type { L2DecisionCardItem } from "../console-state-v3";
 
 interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
   readonly compact?: boolean;
   readonly highlighted?: boolean;
+  readonly detailMode?: boolean;
   readonly synced?: boolean;
   readonly syncNote?: string | null;
   readonly onSelectOption: (cardId: string, optionId: string) => void;
   readonly onConfirm: (cardId: string) => void;
+  readonly onConfirmFocus?: () => void;
   readonly onJumpNode?: (nodeId: string) => void;
 }
 
 const DEFAULT_DISCONNECTED_SYNC_NOTE = "本次选择已记录在当前会话；MStar View 同步桥接尚未接入。";
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
+
+function bossProse(text: string): string {
+  return stripMstarIntentBlock(text)
+    .replace(/告警编号\s+\S+\s*·\s*/g, "")
+    .replace(/在 Herdr 中接管/g, "亲自接手处理")
+    .replace(/Herdr/g, "团队终端")
+    .replace(/MStar View/g, "在线看板")
+    .trim();
+}
 
 function SpecRow(props: { readonly label: string; readonly value: string }) {
   return (
@@ -35,10 +47,17 @@ function SpecRow(props: { readonly label: string; readonly value: string }) {
  * explicitly picks an option (`selectedOptionId !== null`).
  */
 export function L2DecisionCard(props: L2DecisionCardProps) {
+  const detailMode = () => props.detailMode === true;
   const isResolved = () => props.card.resolvedOptionId !== null;
   const isBlocked = () => props.card.tone === "blocked";
   const isSynced = () => (props.synced ?? props.card.synced) === true;
+  const displayText = (text: string) => (detailMode() ? stripMstarIntentBlock(text) : bossProse(text));
   const resolvedSyncText = () => {
+    if (!detailMode()) {
+      return isSynced()
+        ? "已记录你的拍板，团队会按此继续。"
+        : "本次选择已记录在当前会话。";
+    }
     if (isSynced()) return "已记录至 owner-decisions.md，与浏览器 MStar View 同步。";
     const note = props.syncNote ?? props.card.syncNote;
     return note != null && note.trim().length > 0 ? note : DEFAULT_DISCONNECTED_SYNC_NOTE;
@@ -60,6 +79,13 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
     if (isResolved()) return "text-positive";
     return isBlocked() ? "text-danger" : "text-warn";
   };
+  const cardWithExtras = () =>
+    props.card as L2DecisionCardItem & { readonly bundleId?: string; readonly prRef?: string };
+  const confirm = () => {
+    if (isResolved() || props.card.selectedOptionId === null) return;
+    props.onConfirm(props.card.id);
+    props.onConfirmFocus?.();
+  };
 
   return (
     <View
@@ -71,7 +97,13 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
       <View class="flex-row items-center justify-between gap-2">
         <View class={`rounded-(--radius-full) border px-2 py-0.5 ${pillClass()}`}>
           <Text class={`text-(length:--text-label) font-semibold ${pillTextClass()}`}>
-            {isResolved() ? "✓ 已记录拍板" : props.card.badge}
+            {isResolved()
+              ? "✓ 已记录拍板"
+              : detailMode()
+                ? displayText(props.card.badge)
+                : isBlocked()
+                  ? "卡住了"
+                  : "等你拿主意"}
           </Text>
         </View>
         {!props.compact && props.onJumpNode ? (
@@ -86,15 +118,29 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
       </View>
 
       <Text class="text-(length:--text-copy) font-semibold text-ink">
-        {props.card.title}
+        {displayText(props.card.title)}
       </Text>
 
       <View class="gap-1 rounded-(--radius-sm) border border-edge bg-surface p-2">
-        <SpecRow label="动作" value={props.card.action} />
-        <SpecRow label="目标" value={props.card.target} />
-        <SpecRow label="范围" value={props.card.scope} />
-        <SpecRow label="风险" value={props.card.risk} />
-        <SpecRow label="可逆替代" value={props.card.reversible} />
+        <SpecRow label="动作" value={displayText(props.card.action)} />
+        <SpecRow label="目标" value={displayText(props.card.target)} />
+        <SpecRow label="范围" value={displayText(props.card.scope)} />
+        <SpecRow label="风险" value={displayText(props.card.risk)} />
+        <SpecRow label="可逆替代" value={displayText(props.card.reversible)} />
+        {detailMode() ? (
+          <>
+            {cardWithExtras().bundleId || props.card.bundle ? (
+              <SpecRow label="bundleId" value={cardWithExtras().bundleId ?? props.card.bundle ?? ""} />
+            ) : null}
+            {cardWithExtras().prRef ? <SpecRow label="prRef" value={cardWithExtras().prRef!} /> : null}
+            {props.card.decisionKey !== undefined ? (
+              <SpecRow label="key" value={props.card.decisionKey} />
+            ) : null}
+            {props.card.revision !== undefined ? (
+              <SpecRow label="rev" value={String(props.card.revision)} />
+            ) : null}
+          </>
+        ) : null}
       </View>
 
       {isResolved() ? (
@@ -114,7 +160,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
           <View
             testID={`l2-options-${props.card.id}`}
             role="radiogroup"
-            accessibilityLabel={props.card.title}
+            accessibilityLabel={displayText(props.card.title)}
             class="gap-1.5"
           >
             {props.card.options.map((opt) => {
@@ -136,10 +182,10 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
                   />
                   <View class="min-w-0 flex-1 gap-0.5">
                     <Text class="text-(length:--text-label) font-semibold text-ink">
-                      {opt.label}
+                      {displayText(opt.label)}
                     </Text>
                     <Text class="text-(length:--text-label) text-ink-faint">
-                      {opt.detail}
+                      {displayText(opt.detail)}
                     </Text>
                   </View>
                 </Button>
@@ -152,7 +198,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
             <Button
               testID={`l2-confirm-${props.card.id}`}
               disabled={props.card.selectedOptionId === null}
-              onPress={() => props.onConfirm(props.card.id)}
+              onPress={confirm}
               class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
             >
               <Text class="text-(length:--text-label) font-semibold text-primary-ink">

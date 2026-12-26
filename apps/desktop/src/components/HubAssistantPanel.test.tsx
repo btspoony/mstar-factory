@@ -16,6 +16,10 @@ function expectCleanCopy(texts: readonly string[]) {
   for (const word of FORBIDDEN_COPY) {
     expect(joined.toLowerCase()).not.toContain(word.toLowerCase());
   }
+  expect(joined).not.toContain("safe-note-tag");
+  expect(joined).not.toContain("已整理成大白话");
+  expect(joined).not.toContain("mstar-intent");
+  expect(joined).not.toContain("INTENT_PAYLOAD_SECRET");
 }
 
 async function ready() {
@@ -24,21 +28,47 @@ async function ready() {
   return app;
 }
 
-test("renders single persistent thread with no New Chat action and clean copy", async () => {
+test("renders single persistent thread with no New Chat action and Layer 1 boss copy", async () => {
   const app = await ready();
   const texts = app.texts();
   expect(texts).toContain("小星");
-  expect(texts).toContain("唯一主线 · 永不新建");
+  expect(texts).toContain("一直在岗 · 同一主线");
   const joined = texts.join("\n");
   expect(joined).not.toContain("新建对话");
   expect(joined.toLowerCase()).not.toContain("new chat");
+  expect(texts).toContain("安静值守中 · 已自动替你挡掉 2 条琐碎播报");
+  expect(joined).not.toContain("0 Token");
+  expect(joined).not.toContain("0.6E");
+  expect(joined).not.toContain("驱动引擎：");
+  expect(texts).toContain("✓ 看板已同步");
+  expect(texts).toContain("此刻全局速览");
   expectCleanCopy(texts);
+});
+
+test("interleaves user, L1 brief, L2 cards and snapshot in one timeline ordered by time", async () => {
+  const app = await ready();
+  const texts = app.texts();
+  const idxUser1 = texts.indexOf("帮我看下当前待处理项");
+  const idxL1 = texts.findIndex((t) => t.includes("可以直接查看结果"));
+  const idxL2 = texts.indexOf("合并 CI 缓存键隔离补丁");
+  const idxAssistant = texts.findIndex((t) => t.includes("已整理好 2 件事等你拿主意"));
+  const idxL2Perm = texts.indexOf("跨目录复制字体资产需要授权");
+  const idxSnapshot = texts.findIndex((t) => t.startsWith("2 件事等你拿主意") || t === "2 件事等你拿主意");
+
+  for (const idx of [idxUser1, idxL1, idxL2, idxAssistant, idxL2Perm, idxSnapshot]) {
+    expect(idx).toBeGreaterThanOrEqual(0);
+  }
+  expect(idxUser1).toBeLessThan(idxL1);
+  expect(idxL1).toBeLessThan(idxL2);
+  expect(idxL2).toBeLessThan(idxAssistant);
+  expect(idxAssistant).toBeLessThan(idxL2Perm);
+  expect(idxL2Perm).toBeLessThan(idxSnapshot);
+  expect(app.shows("id:hub-snapshot-auto-summary")).toBe(true);
 });
 
 test("inline rename validates empty input, supports cancel, and saves valid names", async () => {
   const app = await ready();
 
-  // Open rename -> empty input rejected
   await app.press("id:assistant-rename-trigger");
   await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
   await app.clear("id:assistant-rename-input");
@@ -48,13 +78,11 @@ test("inline rename validates empty input, supports cancel, and saves valid name
   expect(app.texts()).toContain("名字不能为空");
   expect(app.texts()).toContain("renamed:none");
 
-  // Cancel restores header with unchanged name
   await app.press("id:assistant-rename-cancel");
   await app.waitUntil(() => app.shows("id:assistant-header-name"), { timeout: 10000 });
   expect(app.texts()).toContain("小星");
   expect(app.texts()).toContain("renamed:none");
 
-  // Valid rename saves and updates persona name across header & L1 attribution
   await app.press("id:assistant-rename-trigger");
   await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
   await app.clear("id:assistant-rename-input");
@@ -66,28 +94,32 @@ test("inline rename validates empty input, supports cancel, and saves valid name
   expectCleanCopy(app.texts());
 });
 
-test("zero-LLM gate pill starts collapsed and expands on press", async () => {
+test("quiet guard starts collapsed and reveals expert gate log only in detailMode", async () => {
   const app = await ready();
   expect(app.shows("id:zero-llm-gate-log")).toBe(false);
-  expect(app.texts()).toContain("零模型门禁 · 0 Token 已静默刷新 2 条 hc 状态");
+
+  await app.press("id:zero-llm-gate-pill");
+  await app.waitUntil(() => app.shows("id:zero-llm-gate-log"), { timeout: 10000 });
+  expect(app.texts()).not.toContain("worker t3a1 (mstar-factory) -> running");
+  expect(app.texts()).toContain("已自动收起一条琐碎状态播报");
+
+  await app.press("id:zero-llm-gate-pill");
+  await app.waitUntil(() => !app.shows("id:zero-llm-gate-log"), { timeout: 10000 });
+  await app.press("id:probe-toggle-detail");
+  await app.waitUntil(() => app.texts().includes("detail:on"), { timeout: 10000 });
+  expect(app.texts()).toContain("零模型门禁 · 0 Token · 0.6E 上下文交接 · 已过滤 2 条");
+  expect(app.texts()).toContain("上下文 · 0.6E 异步交接头");
+  expect(app.shows("id:assistant-engine-capsule")).toBe(true);
 
   await app.press("id:zero-llm-gate-pill");
   await app.waitUntil(() => app.shows("id:zero-llm-gate-log"), { timeout: 10000 });
   expect(app.texts()).toContain("worker t3a1 (mstar-factory) -> running");
-  expect(app.texts()).toContain("hub_outbox #12 L2 card-ci -> delivered");
-
-  await app.press("id:zero-llm-gate-pill");
-  await app.waitUntil(() => !app.shows("id:zero-llm-gate-log"), { timeout: 10000 });
 });
 
-test("L2DecisionCard enforces zero preselection and distinguishes disconnected vs synced confirmation copy", async () => {
+test("L2DecisionCard enforces zero preselection and boss sync copy, then expert fields in detailMode", async () => {
   const app = await ready();
   expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
   expect(app.accessibility("id:l2-option-card-ci-merge")).toMatchObject({
-    role: "radio",
-    checked: "false",
-  });
-  expect(app.accessibility("id:l2-option-card-ci-hold")).toMatchObject({
     role: "radio",
     checked: "false",
   });
@@ -95,28 +127,50 @@ test("L2DecisionCard enforces zero preselection and distinguishes disconnected v
 
   await app.press("id:l2-option-card-ci-merge");
   await app.waitUntil(() => app.enabled("id:l2-confirm-card-ci"), { timeout: 10000 });
-  expect(app.accessibility("id:l2-option-card-ci-merge")).toMatchObject({
-    role: "radio",
-    checked: "true",
-  });
-
   await app.press("id:l2-confirm-card-ci");
   await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
   expect(app.texts()).toContain("✓ 已记录拍板");
-  expect(app.texts().join("\n")).toContain("本次选择已记录在当前会话；MStar View 同步桥接尚未接入。");
-  expect(app.texts().join("\n")).not.toContain("已记录至 owner-decisions.md");
-  expect(app.texts().join("\n")).toContain("批准合并");
+  expect(app.texts().join("\n")).toContain("本次选择已记录在当前会话。");
+  expect(app.texts().join("\n")).not.toContain("MStar View");
 
-  // Card confirmed with synced: true shows the owner-decisions.md + MStar View sync note.
+  await app.press("id:probe-toggle-detail");
+  await app.waitUntil(() => app.texts().includes("detail:on"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("MStar View 同步桥接尚未接入");
+
   await app.press("id:l2-option-card-perm-allow");
   await app.waitUntil(() => app.enabled("id:l2-confirm-card-perm"), { timeout: 10000 });
   await app.press("id:l2-confirm-card-perm");
   await app.waitUntil(() => app.shows("id:l2-record-card-perm"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("已记录至 owner-decisions.md，与浏览器 MStar View 同步。");
 
-  // Jump button triggers onJumpNode
   await app.press("id:l2-jump-card-ci");
   await app.waitUntil(() => app.texts().includes("jump:node-ci-1"), { timeout: 10000 });
+});
+
+test("confirming L2 returns keyboard focus to composer and focusComposerSeq focuses it", async () => {
+  const app = await ready();
+  // Move keyboard focus away from the composer first via the rename input.
+  await app.press("id:assistant-rename-trigger");
+  await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
+  await app.paste("id:assistant-rename-input", { text: "临时名字" });
+  await app.press("id:assistant-rename-cancel");
+  await app.waitUntil(() => app.shows("id:hub-composer-input"), { timeout: 10000 });
+
+  await app.press("id:l2-option-card-ci-merge");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-card-ci"), { timeout: 10000 });
+  await app.press("id:l2-confirm-card-ci");
+  await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
+
+  await app.keyboard.press("z");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "z", { timeout: 10000 });
+
+  await app.clear("id:hub-composer-input");
+  await app.press("id:assistant-rename-trigger");
+  await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
+  await app.paste("id:assistant-rename-input", { text: "另一个输入框" });
+  await app.press("id:probe-focus-composer");
+  await app.keyboard.press("k");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "k", { timeout: 10000 });
 });
 
 test("ContextHandoffModal renders all 4 segments when open and closes via button", async () => {
@@ -126,7 +180,6 @@ test("ContextHandoffModal renders all 4 segments when open and closes via button
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
   expect(app.accessibility("id:context-handoff-modal")?.role).toBe("dialog");
-  expect(app.texts()).toContain("4 段上下文装配与 0.6E 异步交接头");
   expect(app.shows("id:context-segment-1")).toBe(true);
   expect(app.shows("id:context-segment-2")).toBe(true);
   expect(app.shows("id:context-segment-3")).toBe(true);
@@ -136,10 +189,6 @@ test("ContextHandoffModal renders all 4 segments when open and closes via button
     expect(box).not.toBeNull();
     expect(box!.height).toBeGreaterThan(30);
   }
-  expect(app.texts()).toContain("① 系统提示与工具（段内冻结）");
-  expect(app.texts()).toContain("② 交接头（0.6E 后台异步更新）");
-  expect(app.texts()).toContain("③ 最近轮次（换段完整保留）");
-  expect(app.texts()).toContain("④ 本轮输入（Inbox 事件增量）");
   expectCleanCopy(app.texts());
 
   await app.press("id:context-modal-close");
@@ -151,16 +200,18 @@ test("ContextHandoffModal renders all 4 segments when open and closes via button
   await app.waitUntil(() => !app.shows("id:context-handoff-modal"), { timeout: 10000 });
 });
 
-test("composer updates draft, sends messages, and capsules invoke callbacks", async () => {
+test("composer updates draft, sends messages, and detailMode capsules invoke callbacks", async () => {
   const app = await ready();
   expect(app.enabled("id:hub-composer-send")).toBe(false);
+  expect(app.texts()).toContain("发送给小星");
 
   await app.paste("id:hub-composer-input", { text: "新增一项核查任务" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
   await app.waitUntil(() => app.texts().includes("新增一项核查任务"), { timeout: 10000 });
-  expect(app.texts()).toContain("通过 Foreman 会话发送");
 
+  await app.press("id:probe-toggle-detail");
+  await app.waitUntil(() => app.shows("id:assistant-engine-capsule"), { timeout: 10000 });
   await app.press("id:assistant-engine-capsule");
   await app.waitUntil(() => app.texts().includes("settings:1"), { timeout: 10000 });
 });

@@ -115,6 +115,8 @@ const mind = signal<MindcoreNodeSnapshot>(INITIAL_MIND);
 const l2Card = signal<L2DecisionCardItem | null>(INITIAL_L2_CARD);
 const actionNotice = signal<string | null>(null);
 const lastEvent = signal("none");
+const detailMode = signal(false);
+const takingOver = signal(false);
 
 mount(() => (
   <Window
@@ -155,6 +157,20 @@ mount(() => (
         >
           <Text class="text-(length:--text-label) text-ink">mind-only</Text>
         </Button>
+        <Button
+          testID="harness-toggle-detail"
+          onPress={() => detailMode.set(!detailMode())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">detail</Text>
+        </Button>
+        <Button
+          testID="harness-toggle-takeover"
+          onPress={() => takingOver.set(!takingOver())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">takeover</Text>
+        </Button>
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}
         </Text>
@@ -168,6 +184,12 @@ mount(() => (
           mind={mind()}
           l2Card={l2Card()}
           actionNotice={actionNotice()}
+          detailMode={detailMode()}
+          takingOver={takingOver()}
+          onHandBack={(node) => {
+            actionNotice.set("已交还给团队继续处理");
+            lastEvent.set(`handback:${node.id}`);
+          }}
           onChangeMode={(next) => {
             mode.set(next);
             lastEvent.set(`mode:${next}`);

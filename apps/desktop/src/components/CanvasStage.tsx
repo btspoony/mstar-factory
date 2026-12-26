@@ -15,6 +15,7 @@ import {
   type FactoryClusterItem,
   type PetBubbleState,
 } from "../console-state-v3";
+import { bossRoleLabel, bossStatusLabel } from "../console-state-copy";
 import { DynamicSurfaceSlot } from "./DynamicSurfaceSlot";
 
 interface CanvasStagePetSentinel {
@@ -45,6 +46,12 @@ interface CanvasStageProps {
   readonly petSentinel?: CanvasStagePetSentinel;
   readonly narrow?: boolean;
   readonly appearance?: "dark" | "light";
+  readonly detailMode?: boolean;
+}
+
+function nodeRoleLabel(node: CanvasNodeItem, detailMode: boolean): string {
+  if (node.kind === "orche") return bossRoleLabel("orche", detailMode);
+  return bossRoleLabel(node.roleLabel, detailMode);
 }
 
 const PAN_LIMIT = 960;
@@ -282,6 +289,7 @@ function LegendItem(props: {
 function WorkerCard(props: {
   readonly worker: CanvasNodeItem;
   readonly selected: boolean;
+  readonly detailMode?: boolean;
   readonly onSelect: () => void;
 }) {
   const borderClass = () =>
@@ -313,23 +321,30 @@ function WorkerCard(props: {
         </View>
         <View class="flex-row flex-wrap items-center gap-x-1 gap-y-0.5">
           <Text class="text-(length:--text-label) text-ink-faint">
-            {props.worker.roleLabel}
+            {nodeRoleLabel(props.worker, props.detailMode === true)}
           </Text>
-          <Text class="text-(length:--text-label) text-ink-faint">·</Text>
-          <Text class="text-(length:--text-label) text-ink-faint">
-            {shortHarness(props.worker.harness)}
-          </Text>
-          {props.worker.addr.trim().length > 0 ? (
+          {props.detailMode ? (
             <>
               <Text class="text-(length:--text-label) text-ink-faint">·</Text>
               <Text class="text-(length:--text-label) text-ink-faint">
-                {props.worker.addr}
+                {shortHarness(props.worker.harness)}
               </Text>
+              {props.worker.addr.trim().length > 0 ? (
+                <>
+                  <Text class="text-(length:--text-label) text-ink-faint">·</Text>
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {props.worker.addr}
+                  </Text>
+                </>
+              ) : null}
             </>
           ) : null}
         </View>
         <View class="flex-row flex-wrap items-center gap-1.5">
-          <StatusPill status={props.worker.status} label={props.worker.statusText} />
+          <StatusPill
+            status={props.worker.status}
+            label={bossStatusLabel(props.worker.status, props.detailMode === true)}
+          />
           {props.worker.hetero ? (
             <View class="rounded-(--radius-full) border border-accent bg-bubble px-1.5 py-0.5">
               <Text class="text-(length:--text-label) font-semibold text-accent">跨引擎</Text>
@@ -351,10 +366,12 @@ function FactoryClusterCard(props: {
   readonly narrow: boolean;
   readonly multiCluster: boolean;
   readonly appearance?: AppearanceMode;
+  readonly detailMode?: boolean;
   readonly onSelectNode: (nodeId: string, mode: "brief" | "mind") => void;
 }) {
   const pendingCandidates = () =>
     props.cluster.mind.candidates.filter((item) => item.status === "pending").length;
+  const detailMode = () => props.detailMode === true;
   const isMindSelected = () =>
     props.selectedMindFactoryId === props.cluster.id ||
     props.selectedNodeId === props.cluster.mind.id;
@@ -386,16 +403,25 @@ function FactoryClusterCard(props: {
               {props.cluster.repoLabel}
             </Text>
           </View>
-          <StatusPill status={props.cluster.status} label={props.cluster.statusText} />
+          <StatusPill
+            status={props.cluster.status}
+            label={bossStatusLabel(props.cluster.status, detailMode())}
+          />
         </View>
         <Text class="text-(length:--text-label) text-ink-faint">
-          {`${props.cluster.lanes.length} 条并发 orche · 共享 1 个 Factory Mind`}
+          {detailMode()
+            ? `${props.cluster.lanes.length} 条并发 orche · 共享 1 个 Factory Mind`
+            : `${props.cluster.lanes.length} 条产线在推进`}
         </Text>
       </View>
 
       <Button
         testID={`node-mind-${props.cluster.id}`}
-        accessibilityLabel={`${props.cluster.mind.label}，${pendingCandidates()} 条待归并候选`}
+        accessibilityLabel={
+          detailMode()
+            ? `${props.cluster.mind.label}，${pendingCandidates()} 条待归并候选`
+            : `项目偏好与经验，${pendingCandidates()} 条新经验等你点头`
+        }
         onPress={() => props.onSelectNode(props.cluster.mind.id, "mind")}
         class={`min-h-9 w-full rounded-(--radius-md) border px-3.5 py-3 ${
           isMindSelected()
@@ -409,38 +435,38 @@ function FactoryClusterCard(props: {
               ◉
             </Text>
             <Text class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-accent">
-              {props.cluster.mind.label}
+              {detailMode() ? props.cluster.mind.label : "项目偏好与经验"}
             </Text>
           </View>
           <View class="w-full min-w-0 flex-row flex-wrap items-center gap-1.5">
-            <View
-              class={`rounded-(--radius-full) border px-2 py-0.5 ${
-                pendingCandidates() > 0
-                  ? "border-warn bg-surface"
-                  : "border-positive bg-surface"
-              }`}
-            >
-              <Text
-                class={`text-(length:--text-label) font-semibold ${
-                  pendingCandidates() > 0 ? "text-warn" : "text-positive"
-                }`}
-              >
-                {`${pendingCandidates()} 条待归并候选 (capture)`}
-              </Text>
-            </View>
-            <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+            {detailMode() ? (
+              <>
+                <View class="rounded-(--radius-full) border border-warn bg-surface px-2 py-0.5">
+                  <Text class="text-(length:--text-label) font-semibold text-warn">
+                    {`${pendingCandidates()} 条待归并候选 (capture)`}
+                  </Text>
+                </View>
+                <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+                  <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                    {`Knowledge rev ${props.cluster.mind.rev}`}
+                  </Text>
+                </View>
+                <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+                  <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                    {`Cognition ${props.cluster.mind.cognitionCount} 条生效判断`}
+                  </Text>
+                </View>
+              </>
+            ) : (
               <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-                {`Knowledge rev ${props.cluster.mind.rev}`}
+                {`已记住 ${props.cluster.mind.cognitionCount} 条偏好 · ${pendingCandidates()} 条新经验等你点头`}
               </Text>
-            </View>
-            <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
-              <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-                {`Cognition ${props.cluster.mind.cognitionCount} 条生效判断`}
-              </Text>
-            </View>
+            )}
           </View>
           <Text class="text-(length:--text-label) text-ink-faint">
-            多进程直享：mindcore-nshm（Hub 直连）+ 并发 orche 经 mindcore-mcp/cli（recall·read·capture）· 零 Unix Socket / 零 daemon
+            {detailMode()
+              ? "多进程直享：mindcore-nshm（Hub 直连）+ 并发 orche 经 mindcore-mcp/cli（recall·read·capture）· 零 Unix Socket / 零 daemon"
+              : "团队共享这份偏好与经验，不用反复交代。"}
           </Text>
         </View>
       </Button>
@@ -454,7 +480,7 @@ function FactoryClusterCard(props: {
       {props.cluster.lanes.length === 0 ? (
         <View class="mt-2 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2">
           <Text class="text-(length:--text-label) text-ink-faint">
-            当前工厂暂无活跃并发 orche 产线。
+            {detailMode() ? "当前工厂暂无活跃并发 orche 产线。" : "当前团队暂无进行中的产线。"}
           </Text>
         </View>
       ) : (
@@ -470,7 +496,7 @@ function FactoryClusterCard(props: {
             >
               <Button
                 testID={`node-${lane.orche.id}`}
-                accessibilityLabel={`${lane.orche.title} ${lane.orche.statusText} ${lane.orche.elapsed}`}
+                accessibilityLabel={`${lane.orche.title} ${bossStatusLabel(lane.orche.status, detailMode())} ${lane.orche.elapsed}`}
                 onPress={() => props.onSelectNode(lane.orche.id, "brief")}
                 class={`min-h-9 w-full rounded-(--radius-md) border px-3 py-2.5 ${
                   props.selectedNodeId === lane.orche.id
@@ -487,7 +513,7 @@ function FactoryClusterCard(props: {
                       <Text class="min-w-0 text-(length:--text-copy) font-semibold text-ink">
                         {lane.orche.title}
                       </Text>
-                      {formatNodeHeading(lane.orche.title, lane.orche.addr) !==
+                      {detailMode() && formatNodeHeading(lane.orche.title, lane.orche.addr) !==
                       lane.orche.title.trim() ? (
                         <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
                           {`(${lane.orche.addr.trim()})`}
@@ -496,18 +522,25 @@ function FactoryClusterCard(props: {
                     </View>
                     <StatusPill
                       status={lane.orche.status}
-                      label={`${lane.orche.statusText} · ${lane.orche.elapsed}`}
+                      label={`${bossStatusLabel(lane.orche.status, detailMode())} · ${lane.orche.elapsed}`}
                     />
                   </View>
                   <View class="flex-row flex-wrap items-center gap-2">
-                    <View class="rounded-(--radius-sm) border border-edge bg-surface px-1.5 py-0.5">
-                      <Text class="text-(length:--text-label) text-ink-dim">
-                        {lane.orche.worktree}
-                      </Text>
-                    </View>
                     <Text class="text-(length:--text-label) text-ink-faint">
-                      {lane.orche.harness}
+                      {nodeRoleLabel(lane.orche, detailMode())}
                     </Text>
+                    {detailMode() ? (
+                      <>
+                        <View class="rounded-(--radius-sm) border border-edge bg-surface px-1.5 py-0.5">
+                          <Text class="text-(length:--text-label) text-ink-dim">
+                            {lane.orche.worktree}
+                          </Text>
+                        </View>
+                        <Text class="text-(length:--text-label) text-ink-faint">
+                          {lane.orche.harness}
+                        </Text>
+                      </>
+                    ) : null}
                   </View>
                   {lane.orche.brief.length > 0 ? (
                     <View
@@ -534,6 +567,7 @@ function FactoryClusterCard(props: {
                       <WorkerCard
                         worker={worker}
                         selected={props.selectedNodeId === worker.id}
+                        detailMode={detailMode()}
                         onSelect={() => props.onSelectNode(worker.id, "brief")}
                       />
                     ))}
@@ -578,6 +612,12 @@ export function CanvasStage(props: CanvasStageProps) {
       clampPan(start.y + event.translation.y),
     );
   };
+
+  const runningLanes = () =>
+    props.clusters.reduce(
+      (sum, cluster) => sum + cluster.lanes.filter((lane) => lane.orche.status === "running").length,
+      0,
+    );
 
   const bubbleBorderClass = () => {
     const tone = props.petSentinel?.bubble.bubbleTone;
@@ -636,14 +676,14 @@ export function CanvasStage(props: CanvasStageProps) {
         </View>
 
         <View class="flex-row flex-wrap items-center gap-3">
-          <LegendItem symbol="●" label="运行中" toneClass="text-accent" />
-          <LegendItem symbol="▲" label="待拍板 L2" toneClass="text-warn" />
-          <LegendItem symbol="■" label="阻塞" toneClass="text-danger" />
+          <LegendItem symbol="●" label={props.detailMode ? "运行中" : "进行中"} toneClass="text-accent" />
+          <LegendItem symbol="▲" label={props.detailMode ? "待拍板 L2" : "等你拿主意"} toneClass="text-warn" />
+          <LegendItem symbol="■" label={props.detailMode ? "阻塞" : "卡住了"} toneClass="text-danger" />
           <LegendItem symbol="✓" label="已完成" toneClass="text-positive" />
           <View class="flex-row items-center gap-1.5">
             <View class="h-0.5 w-4 rounded-(--radius-full) bg-accent" />
             <Text class="text-(length:--text-label) text-ink-faint">
-              同一 Factory Mind 共享连线
+              {props.detailMode ? "同一 Factory Mind 共享连线" : "团队共享偏好连线"}
             </Text>
           </View>
         </View>
@@ -687,24 +727,36 @@ export function CanvasStage(props: CanvasStageProps) {
               ) : null}
             </View>
           ) : (
-            <View
-              class={
-                isNarrow() || orderedClusters().length === 1
-                  ? "flex-col gap-4"
-                  : "flex-row flex-wrap items-start gap-4"
-              }
-            >
-              {orderedClusters().map((cluster) => (
-                <FactoryClusterCard
-                  cluster={cluster}
-                  selectedNodeId={props.selectedNodeId}
-                  selectedMindFactoryId={props.selectedMindFactoryId}
-                  narrow={isNarrow()}
-                  multiCluster={orderedClusters().length > 1}
-                  appearance={props.appearance}
-                  onSelectNode={props.onSelectNode}
-                />
-              ))}
+            <View class="gap-4">
+              <View
+                testID="canvas-boss-summary"
+                class="flex-row flex-wrap items-center gap-3 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2"
+              >
+                <Text class="text-(length:--text-label) font-semibold text-accent">此刻全局速览</Text>
+                <Text class="text-(length:--text-label) text-ink-dim">
+                  {`${runningLanes()} 条线在推进`}
+                </Text>
+              </View>
+              <View
+                class={
+                  isNarrow() || orderedClusters().length === 1
+                    ? "flex-col gap-4"
+                    : "flex-row flex-wrap items-start gap-4"
+                }
+              >
+                {orderedClusters().map((cluster) => (
+                  <FactoryClusterCard
+                    cluster={cluster}
+                    selectedNodeId={props.selectedNodeId}
+                    selectedMindFactoryId={props.selectedMindFactoryId}
+                    narrow={isNarrow()}
+                    multiCluster={orderedClusters().length > 1}
+                    appearance={props.appearance}
+                    detailMode={props.detailMode}
+                    onSelectNode={props.onSelectNode}
+                  />
+                ))}
+              </View>
             </View>
           )}
 

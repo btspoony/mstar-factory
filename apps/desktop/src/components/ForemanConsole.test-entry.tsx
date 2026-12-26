@@ -89,6 +89,15 @@ function createFakeHub(): SingleProcessHub {
         return { status: "busy" };
       }
       const humanSequence = pushEntry(factoryId, "human", text);
+      if (text.includes("协议块测试")) {
+        pushEntry(
+          factoryId,
+          "foreman",
+          '已核对当前进展，等你确认方向。\n\n```mstar-intent\n{"action":"dispatch","secret":"CONSOLE_SECRET_INTENT"}\n```',
+        );
+        pushEntry(factoryId, "foreman", '```mstar-intent\n{"action":"reply_only"}\n```');
+        return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
+      }
       if (text.includes("告警")) {
         const global = text.includes("全局");
         const at = new Date().toISOString();

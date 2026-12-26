@@ -12,14 +12,59 @@ const FORBIDDEN_COPY = [
   "/skill:",
 ] as const;
 
+const LAYER1_BANNED = [
+  "画布总览",
+  "工作安排模板",
+  "清单兜底",
+  "驱动与设置",
+  "local",
+  "local-mini",
+  "gcp-vps",
+  "Mindcore",
+  "rev ",
+  "capture",
+  "promote",
+  "drop",
+  "absorb",
+  "adopt",
+  "running",
+  "attention",
+  "blocked",
+  "done",
+  "TAKING_OVER",
+  "Foreman",
+  "pm",
+  "mgr",
+  "drt",
+  "0 Token",
+  "0.6E",
+  "OpenUI",
+  "Live-Ref",
+  "bundleId",
+  "prRef",
+  "worktree",
+  "hc addr",
+  "Herdr",
+  "PetCue:",
+  "在浏览器打开 MStar View",
+  "在 Herdr 中接管",
+] as const;
+
 function expectCleanCopy(texts: readonly string[]) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
 }
 
+function expectLayer1NoJargon(texts: readonly string[]) {
+  const joined = texts.join("\n");
+  for (const banned of LAYER1_BANNED) {
+    expect(joined).not.toContain(banned);
+  }
+}
+
 async function openWide() {
   const app = await open(ENTRY, WIDE);
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:canvas-stage"), {
+  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), {
     timeout: 15000,
   });
   return app;
@@ -33,6 +78,17 @@ async function openNarrow() {
   return app;
 }
 
+async function showInAssistantStream(app: App, id: string) {
+  for (let i = 0; i < 8; i++) {
+    if (app.shows(`id:${id}`)) return;
+    await app.scroll("id:hub-assistant-stream", 300);
+  }
+  for (let i = 0; i < 8 && !app.shows(`id:${id}`); i++) {
+    await app.scroll("id:hub-assistant-stream", -300);
+  }
+  expect(app.shows(`id:${id}`)).toBe(true);
+}
+
 async function createFactoryViaUi(app: App, name: string) {
   await app.press("id:new-factory");
   await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
@@ -43,30 +99,33 @@ async function createFactoryViaUi(app: App, name: string) {
   });
 }
 
-test("Layout 3a wide renders Canvas and collapsible Hub Assistant side by side with clean copy", async () => {
+test("Layout 3a wide renders SceneRenderer dashboard and collapsible Hub Assistant with Layer 1 copy", async () => {
   const app = await openWide();
   const root = app.layout("id:foreman-console");
   expect(root?.width).toBe(1360);
   expect(root?.height).toBe(860);
-  // C1: console must never collapse 1360x860 to 1360x560 via onMeasureContent(560).
   expect(app.shows("id:measure-560-seen")).toBe(false);
   expect(app.shows("id:narrow-banner")).toBe(false);
-  expect(app.shows("id:canvas-stage")).toBe(true);
+  expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(true);
-  expect(app.shows("id:canvas-empty")).toBe(true);
-  expect(app.shows("id:canvas-pet-bubble")).toBe(true);
+  expect(app.shows("id:scene-empty")).toBe(true);
+  expect(app.shows("id:scene-pet-bubble")).toBe(true);
   expect(app.shows("id:toggle-hub-btn")).toBe(true);
+  expect(app.shows("id:detail-mode-toggle")).toBe(true);
   expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
   expect(app.texts()).toContain("小星");
+  for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
+    expect(app.texts()).toContain(label);
+  }
+  expectLayer1NoJargon(app.texts());
   expectCleanCopy(app.texts());
 
-  const canvasBox = app.layout("id:canvas-stage");
+  const canvasBox = app.layout("id:scene-dashboard");
   const hubBox = app.layout("id:hub-assistant-panel");
   expect(canvasBox).not.toBeNull();
   expect(hubBox).not.toBeNull();
   expect(hubBox!.x).toBeGreaterThanOrEqual(canvasBox!.x + canvasBox!.width - 2);
 
-  // Collapse and re-expand the right-hand Hub Assistant panel.
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => !app.shows("id:hub-assistant-panel"), { timeout: 10000 });
   expect(app.texts()).toContain("展开 小星");
@@ -74,12 +133,67 @@ test("Layout 3a wide renders Canvas and collapsible Hub Assistant side by side w
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
   expect(app.texts()).toContain("收起 小星");
 
-  // Context handoff modal uses real hub.handoffHeader bytes.
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
   await app.press("id:context-modal-close");
   await app.waitUntil(() => !app.shows("id:context-handoff-modal"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses back", async () => {
+  const app = await openWide();
+  expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
+    selected: false,
+    expanded: false,
+  });
+  expectLayer1NoJargon(app.texts());
+
+  await createFactoryViaUi(app, "详情工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  expect(app.shows("id:scene-empty")).toBe(false);
+  expect(app.texts()).toContain("本机电脑");
+  expect(app.texts()).not.toContain("hc 地址");
+  expectLayer1NoJargon(app.texts());
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.texts().includes("画布总览"), { timeout: 10000 });
+  expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
+    selected: true,
+    expanded: true,
+  });
+  const expertBody = app.texts().join("\n");
+  for (const expert of [
+    "工作安排模板",
+    "清单兜底",
+    "驱动与设置",
+    "hc 地址",
+    "分支",
+    "Mindcore 0.2.0",
+    "rev ",
+    "capture",
+    "0 Token",
+    "0.6E",
+    "OpenUI",
+    "PetCue:",
+  ]) {
+    expect(expertBody).toContain(expert);
+  }
+
+  await app.press("id:nav-tab-templates");
+  await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
+  expect(app.texts()).toContain("Foreman (orche)");
+  expect(app.shows("id:advanced-roles-list")).toBe(true);
+
+  await app.press("id:nav-tab-canvas");
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.texts().includes("全局看板"), { timeout: 10000 });
+  expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
+    selected: false,
+    expanded: false,
+  });
+  expect(app.texts().join("\n")).not.toContain("0 Token");
+  expectLayer1NoJargon(app.texts());
 });
 
 test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and Hub Assistant", async () => {
@@ -88,26 +202,25 @@ test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and 
   expect(root?.width).toBe(720);
   expect(root?.height).toBe(560);
   expect(app.texts()).toContain(
-    "窄屏模式：已平滑折叠为单主区，可切换画布 / 模板 / 清单 / 设置 / 总助理。",
+    "窄屏模式：已折叠为单主区，可切换全局看板 / 团队分工 / 列表视图 / 偏好设置 / 小星。",
   );
-  expect(app.shows("id:canvas-stage")).toBe(true);
+  expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
 
-  // Expand Hub Assistant in single-pane mode; Canvas is hidden cleanly with zero overlap.
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
-  expect(app.shows("id:canvas-stage")).toBe(false);
+  expect(app.shows("id:scene-dashboard")).toBe(false);
 
-  // Switching to Templates tab collapses Hub overlay and shows the 4-card template view.
   await app.press("id:nav-tab-templates");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
   expectCleanCopy(app.texts());
 });
 
-test("all 4 tabs work seamlessly and Work Templates keeps 12 leaf roles collapsed by default", async () => {
+test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert roles collapsed by default", async () => {
   const app = await openWide();
-  expect(app.shows("id:canvas-stage")).toBe(true);
+  expect(app.shows("id:scene-dashboard")).toBe(true);
+  expect(app.texts()).toContain("团队分工");
 
   await app.press("id:nav-tab-templates");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
@@ -115,32 +228,39 @@ test("all 4 tabs work seamlessly and Work Templates keeps 12 leaf roles collapse
   expect(app.shows("id:role-card-pm")).toBe(true);
   expect(app.shows("id:role-card-mgr")).toBe(true);
   expect(app.shows("id:role-card-drt")).toBe(true);
+  for (const role of ["总管", "开发", "核验", "专项"]) {
+    expect(app.texts()).toContain(role);
+  }
   expect(app.shows("id:advanced-roles-list")).toBe(false);
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
-  expectCleanCopy(app.texts());
+  expectLayer1NoJargon(app.texts());
 
   await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
-  expectCleanCopy(app.texts());
+  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
+  expect(app.shows("id:scene-plain-table")).toBe(true);
+  expect(app.texts()).toContain("列表视图");
+  expectLayer1NoJargon(app.texts());
 
   await app.press("id:nav-tab-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.shows("id:settings-persona-card")).toBe(true);
-  expectCleanCopy(app.texts());
+  expect(app.texts()).toContain("偏好设置");
+  expect(app.texts()).toContain("项目偏好与经验");
+  expectLayer1NoJargon(app.texts());
 
   await app.press("id:nav-tab-canvas");
-  await app.waitUntil(() => app.shows("id:canvas-stage"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
 });
 
-test("create factory flow updates Canvas cluster and Mind card; cancel and error states behave cleanly", async () => {
+test("create factory flow updates SceneRenderer actors and memory card, and memory opens drawer", async () => {
   const app = await openWide();
   await app.press("id:new-factory");
   await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
   await app.paste("id:new-factory-input", { text: "不会保留" });
   await app.press("id:new-factory-cancel");
   await app.waitUntil(() => !app.shows("id:new-factory-input"), { timeout: 10000 });
-  expect(app.shows("id:canvas-empty")).toBe(true);
+  expect(app.shows("id:scene-empty")).toBe(true);
 
   await app.press("id:new-factory");
   await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
@@ -152,9 +272,17 @@ test("create factory flow updates Canvas cluster and Mind card; cancel and error
   await app.clear("id:new-factory-input");
   await app.paste("id:new-factory-input", { text: "首个工厂" });
   await app.press("id:new-factory-create");
-  await app.waitUntil(() => app.shows("id:node-mind-factory-1"), { timeout: 10000 });
-  expect(app.shows("id:canvas-empty")).toBe(false);
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  expect(app.shows("id:scene-empty")).toBe(false);
   expect(app.texts()).toContain("首个工厂");
+  expect(app.texts()).toContain("项目偏好与经验");
+
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.shows("id:mind-candidates")).toBe(true);
+  expect(app.texts()).toContain("项目偏好与经验");
+  await app.press("id:mind-footer-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expectCleanCopy(app.texts());
 });
 
@@ -179,30 +307,56 @@ test("inline rename in Hub Assistant syncs toggle button, Pet sentinel bubble, a
   expectCleanCopy(app.texts());
 });
 
-test("alarm creates L2 card with ZERO preselection and confirming clears badge and bubble", async () => {
+test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps timeline record and returns composer focus", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "告警工厂");
 
   await app.paste("id:hub-composer-input", { text: "请处理这条告警" });
   await app.press("id:hub-composer-send");
-  await app.waitUntil(() => app.shows("id:l2-card-alarm-1"), { timeout: 10000 });
-  expect(app.texts()).toContain("告警工厂：模型请求超时，需要确认已恢复");
+  await app.clear("id:hub-composer-input");
+  await showInAssistantStream(app, "l2-card-alarm-1");
+  expect(app.texts().join("\n")).toContain("告警工厂：模型请求超时，需要确认已恢复");
   expect(app.texts().some((text) => text.includes("1 项待拍板"))).toBe(true);
 
-  // Confirm button starts disabled because L2 enforces ZERO preselection.
+  await showInAssistantStream(app, "l2-option-alarm-1-acknowledge");
   expect(app.enabled("id:l2-confirm-alarm-1")).toBe(false);
   await app.press("id:l2-option-alarm-1-acknowledge");
   await app.waitUntil(() => app.enabled("id:l2-confirm-alarm-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-alarm-1");
   await app.press("id:l2-confirm-alarm-1");
-
-  // W1 + W2: resolved L2 card stays visible in session timeline with honest disconnected notice.
   await app.waitUntil(() => app.shows("id:l2-record-alarm-1"), { timeout: 10000 });
+
+  // I-000370: keyboard input right after confirming lands in the composer without clicking it.
+  await app.keyboard.press("v");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "v", { timeout: 10000 });
+
+  await showInAssistantStream(app, "l2-record-alarm-1");
   const recordText = app.texts().join("\n");
   expect(recordText).toContain("✓ 已记录拍板");
-  expect(recordText).toContain("MStar View 决策回写桥接尚未接入");
+  expect(recordText).toContain("本次选择已记录在当前会话");
   expect(recordText).not.toContain("已记录至 owner-decisions.md");
-  expect(app.texts().some((text) => text.includes("无待拍板"))).toBe(true);
+  expect(recordText).not.toContain("MStar View");
+  expect(app.shows("id:scene-pet-bubble")).toBe(true);
   expectCleanCopy(app.texts());
+});
+
+test("single timeline strips mstar-intent blocks, hides pure-intent bubbles and has no mechanical tag", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "协议剥离工厂");
+
+  await app.paste("id:hub-composer-input", { text: "协议块测试" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("已核对当前进展，等你确认方向")), {
+    timeout: 10000,
+  });
+
+  const joined = app.texts().join("\n");
+  expect(joined).not.toContain("mstar-intent");
+  expect(joined).not.toContain("CONSOLE_SECRET_INTENT");
+  expect(joined).not.toContain("safe-note-tag");
+  expect(joined).not.toContain("已整理成大白话");
+  expect(app.shows("id:hub-snapshot-global-summary")).toBe(true);
+  expect(app.texts()).toContain("此刻全局速览");
 });
 
 test("refused composer send preserves draft text instead of discarding it", async () => {
@@ -217,7 +371,6 @@ test("refused composer send preserves draft text instead of discarding it", asyn
     () => app.texts().includes("工厂正在处理上一条消息，请稍后再试"),
     { timeout: 10000 },
   );
-  // W3: draft stays intact so the Send button remains enabled and the text is not lost.
   expect(app.enabled("id:hub-composer-send")).toBe(true);
   expect(app.value("id:hub-composer-input")).toBe("模拟拒绝保留这段草稿");
 });
@@ -231,7 +384,7 @@ test("clicking composer-cancel during an in-flight turn calls cancelTurn and re-
   await app.press("id:hub-composer-send");
 
   await app.waitUntil(() => app.shows("id:composer-cancel"), { timeout: 10000 });
-  expect(app.texts()).toContain("已提交至 Foreman 会话");
+  expect(app.texts()).toContain("已提交给小星");
   expect(app.texts()).toContain("停止生成");
   expect(app.enabled("id:hub-composer-send")).toBe(false);
 
@@ -266,18 +419,21 @@ test("rejected cancelTurn surfaces failure notice and keeps stop button availabl
   expectCleanCopy(app.texts());
 });
 
-test("node brief drawer docks right of Canvas in 1360x860, Escape closes modal before drawer, and Mind tab opens cleanly", async () => {
+test("node brief drawer docks right of SceneRenderer dashboard, Escape closes modal before drawer, and Mind tab uses boss copy", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "抽屉工厂");
-  await app.waitUntil(() => app.shows("id:node-factory-1:wk-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
 
-  await app.press("id:node-factory-1:wk-1");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expect(app.texts()).toContain("节点简报");
   expect(app.texts()).toContain("console-worker");
+  expect(app.texts()).toContain("打开在线预览");
+  expect(app.texts()).toContain("我来亲自接手");
+  expect(app.texts()).toContain("查看项目记住的偏好");
+  expect(app.texts()).not.toContain("在 Herdr 中接管");
 
-  // C2: drawer must dock horizontally to the right of CanvasStage, not stack below it.
-  const canvasBox = app.layout("id:canvas-stage");
+  const canvasBox = app.layout("id:scene-stage-pane");
   const drawerBox = app.layout("id:node-inspector-drawer");
   expect(canvasBox).not.toBeNull();
   expect(drawerBox).not.toBeNull();
@@ -285,22 +441,22 @@ test("node brief drawer docks right of Canvas in 1360x860, Escape closes modal b
   expect(Math.abs(drawerBox!.y - canvasBox!.y)).toBeLessThanOrEqual(2);
   expect(drawerBox!.width).toBeGreaterThanOrEqual(350);
 
-  // W9: Escape closes only the topmost ContextHandoffModal while keeping the drawer open.
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:context-handoff-modal"), { timeout: 10000 });
   expect(app.shows("id:node-inspector-drawer")).toBe(true);
 
-  // Trigger Herdr takeover V2 port honest notice.
   await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:inspector-action-notice"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("Herdr 终端接管桥接尚未接入");
+  expect(app.texts().join("\n")).toContain("接管桥接尚未接入");
 
-  // Switch to Mind tab and inspect candidate queue.
   await app.press("id:inspector-tab-mind");
   await app.waitUntil(() => app.shows("id:mind-absorb-all"), { timeout: 10000 });
   expect(app.shows("id:mind-candidates")).toBe(true);
+  expect(app.texts()).toContain("新经验等你点头（0 条待确认）");
+  expect(app.texts()).toContain("全部记住（0）");
+  expect(app.enabled("id:mind-absorb-all")).toBe(false);
   await app.press("id:mind-footer-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expectCleanCopy(app.texts());
@@ -358,7 +514,6 @@ test("a global alarm with no factory renders a row and its confirm button clears
 
   await app.press("id:global-alarm-ack");
   await app.waitUntil(() => !app.shows("id:global-alarm"), { timeout: 10000 });
-  // W2: global alarms must never duplicate as L2 cards in HubAssistantPanel.
   expect(app.shows("id:l2-card-alarm-1")).toBe(false);
   expectCleanCopy(app.texts());
 });

@@ -1,4 +1,4 @@
-import { Text, View, effect, signal, untracked, type Accessor } from "nsh";
+import { Scroll, Text, View, effect, signal, untracked, type Accessor } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
@@ -34,7 +34,6 @@ import {
   DEFAULT_ASSISTANT_NAME,
   buildGateEventLines,
   buildPetBubbleState,
-  clampZoom,
   createDefaultWorkTemplateSnapshot,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
@@ -47,6 +46,10 @@ import {
   type HydratedCanvasSurface,
   type L2ResolvedRecord,
 } from "../console-state-v3";
+import { navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
+import { projectSceneIr } from "../console-state-scene";
+import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
+import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
 import {
@@ -73,16 +76,16 @@ import {
 } from "../model-catalog";
 import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { AGENT_CATALOG } from "../agents-hub-catalog";
-import { CanvasStage } from "./CanvasStage";
 import { ContextHandoffModal } from "./ContextHandoffModal";
+import { DynamicSurfaceSlot } from "./DynamicSurfaceSlot";
 import { EngineSwitcher } from "./EngineSwitcher";
 import {
   HubAssistantPanel,
   type HubAssistantL1Item,
   type HubAssistantUserItem,
+  type HubTimelineItem,
 } from "./HubAssistantPanel";
 import { HubSettingsView } from "./HubSettingsView";
-import { ListFallbackView } from "./ListFallbackView";
 import { ModelDrawer } from "./ModelDrawer";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
@@ -120,17 +123,27 @@ export interface ForemanConsoleProps {
   readonly assistantName?: string;
   readonly onRenameAssistant?: (nextName: string) => void;
   readonly petJumpSeq?: Accessor<number>;
+  readonly detailModeDefault?: boolean;
+}
+
+interface SceneHubExtensions {
+  getSceneSnapshot?: () => Promise<FactorySceneIR>;
+  subscribeSceneEvents?: (listener: (event: SceneEventIR) => void) => () => void;
+  setTakingOver?: (
+    actorId: string,
+    takingOver: boolean,
+  ) => Promise<{ readonly ok: boolean }>;
 }
 
 const NARROW_BREAKPOINT = 900;
 const MAX_GATE_EVENTS = 50;
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 
-const NAV_TABS: readonly { readonly id: ConsoleViewId; readonly label: string }[] = [
-  { id: "canvas", label: "画布总览" },
-  { id: "templates", label: "工作安排模板" },
-  { id: "list", label: "清单兜底" },
-  { id: "settings", label: "驱动与设置" },
+const NAV_TABS: readonly { readonly id: ConsoleViewId }[] = [
+  { id: "canvas" },
+  { id: "templates" },
+  { id: "list" },
+  { id: "settings" },
 ];
 
 const QUICK_CHIPS = [
@@ -227,12 +240,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const localAssistantName = signal(DEFAULT_ASSISTANT_NAME);
   const activeView = signal<ConsoleViewId>("canvas");
+  const detailMode = signal(props.detailModeDefault ?? false);
+  const sceneSnapshot = signal<FactorySceneIR | null>(null);
+  const hubSceneEvents = signal<readonly SceneEventIR[]>([]);
+  const localSceneEvents = signal<readonly SceneEventIR[]>([]);
+  const focusComposerSeq = signal(0);
   const hubOpen = signal(true);
   const containerWidth = signal(0);
-
-  const canvasZoom = signal(1);
-  const canvasPanX = signal(0);
-  const canvasPanY = signal(0);
 
   const inspectorOpen = signal(false);
   const inspectorMode = signal<"brief" | "mind">("brief");
@@ -283,6 +297,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   let modelLoadSeq = 0;
   let localMsgSeq = 0;
+  let localSceneEventSeq = 0;
   let lastPetJumpSeq = untracked(() => props.petJumpSeq?.() ?? 0);
 
   const assistantName = () =>
@@ -318,6 +333,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         selectedFactoryId: keepSelection ? prev.selectedFactoryId : built.selectedFactoryId,
       });
     });
+  };
+
+  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<void> => {
+    const getSceneSnapshot = (hub as unknown as SceneHubExtensions).getSceneSnapshot;
+    if (typeof getSceneSnapshot !== "function") return;
+    try {
+      const snapshot = await getSceneSnapshot.call(hub);
+      if (stale() || props.hub !== hub || snapshot === null) return;
+      untracked(() => sceneSnapshot.set(snapshot));
+    } catch {
+      // Fall back to projectSceneIr when the optional hub snapshot is unavailable.
+    }
   };
 
   const loadSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<void> => {
@@ -370,6 +397,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       pinnedSurfaces.set(nextPinned);
       rebuild();
     });
+    await refreshSceneSnapshot(hub, stale);
   };
 
   // Rebuild default ports when hub or dataDir changes and load template snapshot from active ports.
@@ -421,6 +449,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       mindsByFactory.set({});
       pinnedSurfaces.set([]);
       dismissedSurfaceIds.set([]);
+      sceneSnapshot.set(null);
+      hubSceneEvents.set([]);
+      localSceneEvents.set([]);
       hubReady.set(false);
       hubFailed.set(false);
       inspectorActionNotice.set(null);
@@ -438,6 +469,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
     let stale = false;
     const isStale = () => stale;
+    const sceneExtensions = hub as unknown as SceneHubExtensions;
+    const offSceneEvents =
+      typeof sceneExtensions.subscribeSceneEvents === "function"
+        ? sceneExtensions.subscribeSceneEvents((sceneEvent) => {
+            if (stale) return;
+            untracked(() => {
+              hubSceneEvents.set([...hubSceneEvents(), sceneEvent].slice(-50));
+            });
+            void refreshSceneSnapshot(hub, isStale);
+          })
+        : undefined;
+    const recordLocalSceneEvent = (event: SceneEventIR): void => {
+      if (typeof sceneExtensions.subscribeSceneEvents === "function") return;
+      untracked(() => {
+        localSceneEvents.set([...localSceneEvents(), event].slice(-50));
+      });
+    };
     void hub
       .whenReady()
       .then(() => {
@@ -487,6 +535,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             }),
           );
         });
+        recordLocalSceneEvent({
+          id: `local-scene-${++localSceneEventSeq}`,
+          kind:
+            event.worker.state === "blocked"
+              ? "actor_blocked"
+              : event.worker.state === "done" || event.worker.state === "completed"
+                ? "deliverable_ready"
+                : "actor_progressed",
+          occurredAtMs: Date.now(),
+          actorId: event.worker.address,
+          factoryId: event.factoryId,
+          label: event.worker.state,
+        });
         void loadSnapshot(hub, isStale);
         return;
       }
@@ -500,6 +561,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               at,
             }),
           );
+        });
+        recordLocalSceneEvent({
+          id: `local-scene-${++localSceneEventSeq}`,
+          kind: "decision_requested",
+          occurredAtMs: Date.now(),
+          factoryId: event.alarm.factoryId ?? undefined,
+          label: event.alarm.reason,
         });
         void loadSnapshot(hub, isStale);
         return;
@@ -555,6 +623,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return () => {
       stale = true;
       off();
+      offSceneEvents?.();
     };
   });
 
@@ -660,6 +729,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       const factoryName = byId[factoryId]?.name ?? factoryId;
       for (const entry of snapshot.entries) {
         if (entry.role === "foreman") {
+          const displayText = stripMstarIntentBlock(entry.text);
+          if (displayText.trim() === "") continue;
           const surfaceId = `assistant-${factoryId}-${entry.sequence}`;
           const parsedSurface = parseAssistantTransientCached({
             text: entry.text,
@@ -672,7 +743,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             at: safeClockTime(entry.occurredAt),
             sender: factoryName,
             title: `${factoryName} 汇报`,
-            text: entry.text,
+            text: displayText,
             factoryId,
             targetNodeId: factoryId,
             ...(parsedSurface !== null
@@ -696,7 +767,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         }
       }
       const draft = streamingText()[factoryId];
-      if (draft) {
+      if (draft && stripMstarIntentBlock(draft).trim() !== "") {
         const streamSurfaceId = `stream-${factoryId}`;
         const parsedStream = parseAssistantTransientCached({
           text: draft,
@@ -709,7 +780,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           at: formatClockTime(Date.now()),
           sender: factoryName,
           title: `${factoryName} 生成中`,
-          text: draft,
+          text: stripMstarIntentBlock(draft),
           factoryId,
           targetNodeId: factoryId,
           ...(parsedStream !== null
@@ -730,10 +801,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     for (const [factoryId, snapshot] of Object.entries(conversations())) {
       for (const entry of snapshot.entries) {
         if (entry.role === "human") {
+          const displayText = stripMstarIntentBlock(entry.text);
+          if (displayText.trim() === "") continue;
           items.push({
             id: `${factoryId}-u-${entry.sequence}`,
             at: safeClockTime(entry.occurredAt),
-            text: entry.text,
+            text: displayText,
             factoryId,
             sender: "user",
           });
@@ -741,6 +814,55 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
     }
     return [...items, ...localMessages()];
+  };
+
+  const sceneIr = (): FactorySceneIR => {
+    const cached = sceneSnapshot();
+    if (cached !== null) return cached;
+    const hub = props.hub;
+    const hcStats = hub?.hcEvents != null ? hub.hcEvents.stats() : null;
+    return projectSceneIr({
+      clusters: clusters(),
+      alarms: alarms(),
+      mindsByFactory: mindsByFactory(),
+      filteredNoiseCount: hcStats !== null ? hcStats.titleNoiseFiltered : gateSources().length,
+    });
+  };
+
+  const sceneEvents = (): readonly SceneEventIR[] => {
+    const fromHub = hubSceneEvents();
+    return fromHub.length > 0 ? fromHub : localSceneEvents();
+  };
+
+  const assistantTimeline = (): readonly HubTimelineItem[] => {
+    const base: HubTimelineItem[] = [
+      ...userMessages().map((message): HubTimelineItem => ({ kind: "user", at: message.at, message })),
+      ...l1Messages().map((message): HubTimelineItem => ({ kind: "l1", at: message.at, message })),
+      ...l2Cards().map((card): HubTimelineItem => {
+        const alarm = alarms().find((item) => item.alarmId === card.id);
+        const at = alarm !== undefined ? safeClockTime(alarm.createdAt) : (card.resolvedAt ?? "");
+        return { kind: "l2", at, card };
+      }),
+    ];
+    let latestAt = "";
+    for (const item of base) {
+      if (item.at > latestAt) latestAt = item.at;
+    }
+    const ir = sceneIr();
+    const pendingExperience = ir.memories.reduce((sum, memory) => sum + memory.pendingCount, 0);
+    return [
+      ...base,
+      {
+        kind: "snapshot",
+        at: latestAt || formatClockTime(Date.now()),
+        id: "global-summary",
+        lines: [
+          `${ir.summary.runningActors} 条线在推进`,
+          `${ir.summary.pendingDecisions} 件等你拿主意`,
+          `${pendingExperience} 条新经验待点头`,
+        ],
+      },
+    ];
   };
 
   const isAnyFactoryWorking = () => {
@@ -1069,7 +1191,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         },
       });
       if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
-      if (!synced || !inspectorOpen()) {
+      focusComposerSeq.set(focusComposerSeq() + 1);
+      if (!detailMode()) {
+        composerStatus.set("已记录你的拍板，团队会按此继续。");
+      } else if (!synced || !inspectorOpen()) {
         composerStatus.set(
           syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
         );
@@ -1140,7 +1265,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       if (admission.status === "admitted" || admission.status === "duplicate") {
         hubDraft.set("");
-        composerStatus.set("已提交至 Foreman 会话");
+        composerStatus.set(`已提交给${assistantName()}`);
       } else {
         clearWorking();
         composerStatus.set(
@@ -1670,6 +1795,91 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
   };
 
+  const allNodes = (): readonly CanvasNodeItem[] => {
+    const nodes: CanvasNodeItem[] = [];
+    for (const cluster of clusters()) {
+      for (const lane of cluster.lanes) {
+        nodes.push(lane.orche, ...lane.workers);
+      }
+    }
+    return nodes;
+  };
+
+  const findNodeForActor = (actorId: string): CanvasNodeItem | null => {
+    const nodes = allNodes();
+    const direct = nodes.find((node) => node.id === actorId || node.addr === actorId);
+    if (direct !== undefined) return direct;
+    const actor = sceneIr().actors.find((item) => item.id === actorId);
+    if (actor !== undefined) {
+      const byAddr = nodes.find(
+        (node) => node.addr === actor.address || actor.address.endsWith(`/${node.addr}`),
+      );
+      if (byAddr !== undefined) return byAddr;
+    }
+    return null;
+  };
+
+  const handleScenePreview = (url: string): void => {
+    const openPort = activePorts().openUrl;
+    if (openPort === undefined) {
+      composerStatus.set("在线预览出口尚未接入，请稍后重试。");
+      return;
+    }
+    void openPort
+      .open(url)
+      .then((res) => {
+        if (disposed) return;
+        composerStatus.set(res.message);
+        if (inspectorOpen()) inspectorActionNotice.set(res.message);
+      })
+      .catch(() => {
+        if (!disposed) composerStatus.set("打开在线预览失败，请稍后重试。");
+      });
+  };
+
+  const handleSceneTakeOver = (actorId: string): void => {
+    const node = findNodeForActor(actorId);
+    if (node !== null) {
+      void handleTakeoverHerdr(node.addr, node.factoryId, node.id);
+      return;
+    }
+    const actor = sceneIr().actors.find((item) => item.id === actorId);
+    if (actor !== undefined) {
+      void handleTakeoverHerdr(actor.address, actor.factoryId ?? actor.machineId, actor.id);
+    }
+  };
+
+  const handleSceneHandBack = (actorId: string): void => {
+    const hub = props.hub;
+    const setTakingOver = hub
+      ? (hub as unknown as SceneHubExtensions).setTakingOver
+      : undefined;
+    if (hub === null || typeof setTakingOver !== "function") {
+      composerStatus.set("交还请求已收到；接管桥接尚未接入，未自动发送控制指令。");
+      return;
+    }
+    void setTakingOver.call(hub, actorId, false)
+      .then(() => {
+        if (!disposed) composerStatus.set("已交还给团队继续跟进。");
+      })
+      .catch(() => {
+        if (!disposed) composerStatus.set("暂时无法交还，请稍后重试。");
+      });
+  };
+
+  const sceneActions = (): SceneRenderActions => ({
+    onSelectActor: (actorId) => {
+      const node = findNodeForActor(actorId);
+      openInspector(node?.id ?? actorId, "brief");
+    },
+    onSelectDecision: (decisionId) => jumpToL2(decisionId),
+    onSelectMemory: (factoryId) => openInspector(factoryId, "mind"),
+    onOpenPreview: handleScenePreview,
+    onTakeOver: handleSceneTakeOver,
+    onHandBack: handleSceneHandBack,
+    onJumpDecision: (decisionId) => jumpToL2(decisionId),
+  });
+
   const renderPrimaryView = () => {
     const view = activeView();
     if (view === "templates") {
@@ -1680,21 +1890,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onChangeLeafRole={updateLeafRole}
           onSave={() => void saveTemplates()}
           saveNotice={templateSaveNotice()}
+          detailMode={detailMode()}
         />
       );
     }
     if (view === "list") {
       return (
-        <ListFallbackView
-          clusters={clusters()}
-          pendingL2Cards={pendingL2Cards()}
-          narrow={isNarrow()}
-          onInspectNode={openInspector}
-          onTakeover={(address, factoryId, nodeId) =>
-            void handleTakeoverHerdr(address, factoryId, nodeId)
-          }
-          onJumpL2={(cardId) => jumpToL2(cardId)}
-        />
+        <View class="min-h-0 flex-1 flex-col">
+          {sceneRendererById("plain-list").render(sceneIr(), sceneEvents(), sceneActions(), detailMode())}
+        </View>
       );
     }
     if (view === "settings") {
@@ -1709,50 +1913,99 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onOpenModel={openModelDrawer}
           onOpenFullSettings={props.onToggleSettings}
           mindcoreLiveConnected={anyMindLive()}
+          detailMode={detailMode()}
         />
       );
     }
+    const ir = sceneIr();
+    const bubble = petBubble();
     return (
       <View class="relative min-h-0 flex-1 flex-row">
-        <CanvasStage
-          clusters={clusters()}
-          selectedNodeId={selectedNodeId()}
-          selectedMindFactoryId={selectedMindFactoryId()}
-          zoom={canvasZoom()}
-          panX={canvasPanX()}
-          panY={canvasPanY()}
-          onZoomChange={(next) => canvasZoom.set(clampZoom(next))}
-          onPanChange={(x, y) => {
-            canvasPanX.set(x);
-            canvasPanY.set(y);
-          }}
-          onResetView={() => {
-            canvasZoom.set(1);
-            canvasPanX.set(0);
-            canvasPanY.set(0);
-          }}
-          onSelectNode={openInspector}
-          onCreateFactory={openCreateFactory}
-          dynamicSurfaceContext={dynamicSurfaceContext()}
-          dynamicSurfaces={dynamicSurfaces()}
-          liveSource={liveSource()}
-          openuiDecisionSelections={openuiDecisionSelections()}
-          onSelectOpenUIDecisionOption={(key, optionId) => {
-            openuiDecisionSelections.set({
-              ...openuiDecisionSelections(),
-              [key]: optionId,
-            });
-          }}
-          onOpenUIAction={handleOpenUIAction}
-          onPinSurface={handlePinSurface}
-          onDismissSurface={handleDismissSurface}
-          petSentinel={{
-            bubble: petBubble(),
-            onOpen: () => jumpToL2(),
-          }}
-          narrow={isNarrow()}
-          appearance="dark"
-        />
+        <View testID="scene-stage-pane" class="min-w-0 flex-1 flex-col bg-surface">
+          {ir.factories.length === 0 ? (
+            <View
+              testID="scene-empty"
+              class="mx-4 mt-3 flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2.5"
+            >
+              <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim">
+                还没有进行中的项目产线，新建工厂后即可在这里查看全局进展。
+              </Text>
+              <Button
+                testID="scene-create-factory"
+                onPress={openCreateFactory}
+                class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-3 py-1 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新建工厂</Text>
+              </Button>
+            </View>
+          ) : null}
+          {ir.factories.length > 0 ? (
+            <View
+              testID="scene-factory-strip"
+              class="flex-row flex-wrap items-center gap-2 px-4 pt-3"
+            >
+              {ir.factories.map((factory) => (
+                <View
+                  testID={`scene-factory-chip-${factory.id}`}
+                  class="flex-row items-center gap-2 rounded-(--radius-full) border border-edge bg-surface-raised px-2.5 py-1"
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">{factory.name}</Text>
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {`${factory.activeActorCount} 项在推进`}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+          <View class="min-h-0 flex-1">
+            {sceneRendererById("factory-soft-dashboard").render(ir, sceneEvents(), sceneActions(), detailMode())}
+          </View>
+          {dynamicSurfaces().length > 0 ? (
+            <Scroll class="max-h-64 shrink-0 border-t border-edge" contentClass="px-3 pb-3">
+              <DynamicSurfaceSlot
+                context={dynamicSurfaceContext()}
+                surfaces={dynamicSurfaces()}
+                liveSource={liveSource()}
+                narrow={isNarrow()}
+                decisionSelections={openuiDecisionSelections()}
+                onSelectDecisionOption={(key, optionId) => {
+                  openuiDecisionSelections.set({
+                    ...openuiDecisionSelections(),
+                    [key]: optionId,
+                  });
+                }}
+                onAction={handleOpenUIAction}
+                onPinToggle={handlePinSurface}
+                onDismiss={handleDismissSurface}
+              />
+            </Scroll>
+          ) : null}
+          <View
+            testID="scene-footer-bar"
+            class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-edge bg-surface-raised px-3 py-1.5"
+          >
+            <Button
+              testID="scene-pet-bubble"
+              accessibilityLabel={bubble.bubbleText}
+              onPress={() => jumpToL2()}
+              class={`min-h-8 max-w-full flex-row items-center gap-2 rounded-(--radius-md) border bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+            >
+              {bubble.badgeCount > 0 ? (
+                <View class="min-w-5 items-center justify-center rounded-(--radius-full) bg-warn px-1.5 py-0.5">
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                    {String(bubble.badgeCount)}
+                  </Text>
+                </View>
+              ) : null}
+              <Text class="min-w-0 text-(length:--text-label) font-semibold text-ink">
+                {bubble.bubbleText}
+              </Text>
+            </Button>
+            <Text class="text-(length:--text-label) text-ink-faint">
+              点击节点「查看详情」可打开简报抽屉
+            </Text>
+          </View>
+        </View>
         {inspectorOpen() && (inspectedNode() !== null || inspectedMind() !== null) ? (
           <View
             class={
@@ -1769,6 +2022,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               l2Card={inspectedL2Card()}
               actionNotice={inspectorActionNotice()}
               escapeDisabled={contextModalOpen()}
+              detailMode={detailMode()}
               onChangeMode={(mode) => inspectorMode.set(mode)}
               onClose={() => inspectorOpen.set(false)}
               onOpenMStarView={(node) => void handleOpenMStarView(node)}
@@ -1906,7 +2160,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                           isActive() ? "font-semibold text-accent" : "text-ink-dim"
                         }`}
                       >
-                        {tab.label}
+                        {navTabLabel(tab.id, detailMode())}
                       </Text>
                     </Button>
                   );
@@ -1915,6 +2169,25 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
 
             <View class="flex-row flex-wrap items-center gap-1.5">
+              <Button
+                testID="detail-mode-toggle"
+                accessibilityLabel="显示详情"
+                expanded={detailMode()}
+                accessibilityState={{
+                  selected: detailMode(),
+                  pressed: detailMode(),
+                  expanded: detailMode(),
+                }}
+                onPress={() => detailMode.set(!detailMode())}
+                class={`min-h-8 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) border px-2.5 py-1 ${FOCUS_RING} ${
+                  detailMode() ? "border-accent bg-bubble" : "border-edge-strong bg-surface"
+                }`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-ink">显示详情</Text>
+                <Text class="text-(length:--text-label) text-ink-faint">
+                  {detailMode() ? "开" : "关"}
+                </Text>
+              </Button>
               <Button
                 testID="new-factory"
                 accessibilityLabel="+ 新建工厂"
@@ -2064,7 +2337,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               class="border-b border-edge bg-bubble px-3 py-1.5"
             >
               <Text class="text-(length:--text-label) text-accent">
-                窄屏模式：已平滑折叠为单主区，可切换画布 / 模板 / 清单 / 设置 / 总助理。
+                {detailMode()
+                  ? "窄屏模式：已平滑折叠为单主区，可切换画布 / 模板 / 清单 / 设置 / 总助理。"
+                  : "窄屏模式：已折叠为单主区，可切换全局看板 / 团队分工 / 列表视图 / 偏好设置 / 小星。"}
               </Text>
             </View>
           ) : null}
@@ -2086,6 +2361,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     composerStatus={composerStatus() ?? undefined}
                     highlightedL2Id={highlightedL2Id()}
                     quickChips={QUICK_CHIPS}
+                    detailMode={detailMode()}
+                    focusComposerSeq={focusComposerSeq()}
+                    timeline={assistantTimeline()}
                     onRename={renameAssistant}
                     onOpenSettings={() => {
                       activeView.set("settings");
@@ -2125,6 +2403,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     composerStatus={composerStatus() ?? undefined}
                     highlightedL2Id={highlightedL2Id()}
                     quickChips={QUICK_CHIPS}
+                    detailMode={detailMode()}
+                    focusComposerSeq={focusComposerSeq()}
+                    timeline={assistantTimeline()}
                     onRename={renameAssistant}
                     onOpenSettings={() => activeView.set("settings")}
                     onOpenContextModal={() => contextModalOpen.set(true)}

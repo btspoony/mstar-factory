@@ -46,20 +46,33 @@ test("CanvasStage renders multi-factory clusters, shared Mind card, hetero worke
   expect(app.shows("id:dynamic-surface-slot")).toBe(false);
 
   const body = app.texts().join("\n");
-  expect(body).toContain("1 条待归并候选 (capture)");
-  expect(body).toContain("Knowledge rev 7");
-  expect(body).toContain("Cognition 4 条生效判断");
-  expect(body).toContain("mindcore-nshm");
-  expect(body).toContain("mindcore-mcp/cli");
+  expect(body).toContain("项目偏好与经验");
+  expect(body).toContain("已记住 4 条偏好 · 1 条新经验等你点头");
+  expect(body).toContain("条产线在推进");
+  expect(body).toContain("此刻全局速览");
+  expect(body).toContain("条线在推进");
   expect(body).toContain("跨引擎");
-  expect(body).toContain("运行中");
-  expect(body).toContain("待拍板 L2");
-  expect(body).toContain("阻塞");
+  expect(body).toContain("进行中");
+  expect(body).toContain("等你拿主意");
+  expect(body).toContain("卡住了");
   expect(body).toContain("已完成");
   expect(body).toContain("100%");
+  for (const jargon of ["Knowledge rev", "Cognition", "capture", "mindcore-nshm", "待拍板 L2"]) {
+    expect(body).not.toContain(jargon);
+  }
   for (const banned of FORBIDDEN_COPY) {
     expect(body).not.toContain(banned);
   }
+
+  // detailMode auto-reveals expert memory and branch details.
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => app.texts().join("\n").includes("Knowledge rev 7"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("1 条待归并候选 (capture)");
+  expect(app.texts().join("\n")).toContain("Cognition 4 条生效判断");
+  expect(app.texts().join("\n")).toContain("mindcore-nshm");
+  expect(app.texts()).toContain("feat/v03-canvas-ui");
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => !app.texts().join("\n").includes("Knowledge rev 7"), { timeout: 10000 });
 
   await app.press("id:canvas-zoom-in");
   await app.waitUntil(() => app.texts().includes("110%"), { timeout: 10000 });
@@ -101,11 +114,20 @@ test("ListFallbackView renders pending L2 jump, all factories/lanes/workers, and
   expect(app.shows("id:list-row-docs:o1")).toBe(true);
 
   const body = app.texts().join("\n");
-  expect(body).toContain("清单兜底视图（与画布完全对等）");
+  expect(body).toContain("列表视图");
+  for (const col of ["事项", "所在位置", "分工", "状态", "真实已耗时", "操作"]) {
+    expect(body).toContain(col);
+  }
+  expect(body).not.toContain("底层地址");
   expect(body).toContain("跨引擎");
   for (const banned of FORBIDDEN_COPY) {
     expect(body).not.toContain(banned);
   }
+
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => app.texts().includes("底层地址"), { timeout: 10000 });
+  expect(app.texts()).toContain("分支");
+  expect(app.texts().join("\n")).toContain("t201");
 
   await app.press("id:list-jump-l2-alarm-1");
   await app.waitUntil(() => app.texts().includes("list-jump:alarm-1"), { timeout: 10000 });
