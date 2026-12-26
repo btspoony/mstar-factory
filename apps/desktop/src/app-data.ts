@@ -7,7 +7,7 @@
 interface AppDataPaths {
   /** The host data directory itself. */
   readonly dataDir: string;
-  /** Hub state, lease DB, token and the installed runtime root. */
+  /** Hub state and lease DB. */
   readonly hubState: string;
   /** Shared lock files. */
   readonly locks: string;
@@ -21,6 +21,8 @@ interface AppDataPaths {
   readonly factories: string;
   /** The persisted driving-engine and model preference. */
   readonly preferences: string;
+  /** The persisted work-template envelope. */
+  readonly workTemplates: string;
 }
 
 /** One factory's app-owned directories, all below the host data directory. */
@@ -28,6 +30,8 @@ export interface FactoryPaths {
   readonly root: string;
   readonly workspace: string;
   readonly mind: string;
+  /** Optional for fixture compatibility; `factoryPaths` always resolves it. */
+  readonly outbox?: string;
 }
 
 /** A single path segment: no separators, no parent traversal, bounded length. */
@@ -54,6 +58,7 @@ export function appDataPaths(dataDir: string | null): AppDataPaths | null {
     updates: `${root}/updates`,
     factories: `${root}/factories`,
     preferences: `${root}/preferences.json`,
+    workTemplates: `${root}/work-templates.json`,
   };
 }
 
@@ -63,7 +68,7 @@ export function factoryPaths(dataDir: string | null, factoryId: string): Factory
   const paths = appDataPaths(dataDir);
   if (paths === null) return null;
   const root = `${paths.factories}/${factoryId}`;
-  return { root, workspace: `${root}/workspace`, mind: `${root}/mind` };
+  return { root, workspace: `${root}/workspace`, mind: `${root}/mind`, outbox: `${root}/outbox` };
 }
 
 /**

@@ -5,10 +5,12 @@
 import { randomUUID } from "node:crypto";
 import type { LeaseDb } from "@mstar-factory/node";
 import type { Bus } from "./bus.ts";
+import type { ConversationEntry } from "./foreman-conversation.ts";
 
 export type EventTier = "L0" | "L1" | "L2";
 export type InboxStatus = "pending" | "claimed" | "done" | "dead";
 export type OutboxStatus = "pending" | "delivered" | "acknowledged";
+export type ChiefMessageRole = "human" | "foreman" | "turn-failed";
 
 /** Strict Unicode code-point budget for L2 decision card bodies. */
 export const L2_MAX_CHARS = 450;
@@ -60,6 +62,7 @@ export interface ClaimNextInboxEventOptions {
   readonly now?: number;
   readonly leaseMs?: number;
   readonly maxAttempts?: number;
+  readonly excludeEventIds?: readonly string[];
 }
 
 export interface FailInboxEventOptions {
@@ -93,6 +96,7 @@ export interface HubOutboxCard {
   readonly tier: EventTier;
   readonly conclusion: string;
   readonly deliverableRef: string | null;
+  readonly bundleId: string | null;
   readonly body: string;
   readonly options: readonly OutboxOption[] | null;
   readonly status: OutboxStatus;
@@ -107,6 +111,7 @@ export interface AppendOutboxCardInput {
   readonly tier: EventTier;
   readonly conclusion: string;
   readonly deliverableRef?: string | null;
+  readonly bundleId?: string | null;
   readonly body: string;
   readonly options?: readonly OutboxOption[];
   readonly now?: number;
@@ -144,6 +149,7 @@ CREATE TABLE IF NOT EXISTS hub_outbox (
   tier             TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
   conclusion       TEXT NOT NULL,
   deliverable_ref  TEXT,
+  bundle_id        TEXT,
   body             TEXT NOT NULL,
   options_json     TEXT,
   status           TEXT NOT NULL CHECK (status IN ('pending','delivered','acknowledged')) DEFAULT 'pending',
@@ -153,13 +159,28 @@ CREATE TABLE IF NOT EXISTS hub_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS hub_outbox_cursor ON hub_outbox(status, seq);
+
+CREATE TABLE IF NOT EXISTS hub_chief_messages (
+  seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+  role             TEXT NOT NULL CHECK (role IN ('human','foreman','turn-failed')),
+  text             TEXT NOT NULL,
+  occurred_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hub_tracked_dispatches (
+  dispatch_id      TEXT PRIMARY KEY,
+  factory_id       TEXT NOT NULL,
+  worktree_handle  TEXT NOT NULL,
+  worker_address   TEXT,
+  created_at       INTEGER NOT NULL
+);
 `;
 
 const INBOX_COLUMNS =
   "event_id, dedupe_key, session_key, factory_id, source, event_type, tier, payload_json, status, claim_token, claim_expires_at, attempts, last_error, created_at, updated_at";
 
 const OUTBOX_COLUMNS =
-  "seq, card_id, factory_id, tier, conclusion, deliverable_ref, body, options_json, status, created_at, delivered_at, acknowledged_at";
+  "seq, card_id, factory_id, tier, conclusion, deliverable_ref, bundle_id, body, options_json, status, created_at, delivered_at, acknowledged_at";
 
 interface InboxRow {
   readonly event_id: string;
@@ -186,6 +207,7 @@ interface OutboxRow {
   readonly tier: EventTier;
   readonly conclusion: string;
   readonly deliverable_ref: string | null;
+  readonly bundle_id: string | null;
   readonly body: string;
   readonly options_json: string | null;
   readonly status: OutboxStatus;
@@ -222,6 +244,7 @@ function toOutboxCard(row: OutboxRow): HubOutboxCard {
     tier: row.tier,
     conclusion: row.conclusion,
     deliverableRef: row.deliverable_ref,
+    bundleId: row.bundle_id,
     body: row.body,
     options: row.options_json === null ? null : (JSON.parse(row.options_json) as readonly OutboxOption[]),
     status: row.status,
@@ -245,6 +268,136 @@ function runImmediate<T>(db: LeaseDb, fn: () => T): T {
 
 export function ensureHubEventSchema(db: LeaseDb): void {
   db.connection.exec(SCHEMA);
+  const columns = db.connection.prepare("PRAGMA table_info(hub_outbox)").all() as unknown as readonly {
+    readonly name: string;
+  }[];
+  if (!columns.some((column) => column.name === "bundle_id")) {
+    db.connection.exec("ALTER TABLE hub_outbox ADD COLUMN bundle_id TEXT");
+  }
+}
+
+interface ChiefMessageRow {
+  readonly seq: number;
+  readonly role: ChiefMessageRole;
+  readonly text: string;
+  readonly occurred_at: string;
+}
+
+export function appendChiefMessage(
+  db: LeaseDb,
+  input: { readonly role: ChiefMessageRole; readonly text: string; readonly occurredAt: string },
+): ConversationEntry {
+  db.connection
+    .prepare("INSERT INTO hub_chief_messages (role, text, occurred_at) VALUES (?, ?, ?)")
+    .run(input.role, input.text, input.occurredAt);
+  const row = db.connection.prepare("SELECT last_insert_rowid() AS seq").get() as
+    | { readonly seq?: number | bigint }
+    | undefined;
+  return {
+    sequence: Number(row?.seq ?? 0),
+    occurredAt: input.occurredAt,
+    role: input.role,
+    text: input.text,
+  };
+}
+
+export function listChiefMessages(db: LeaseDb): ConversationEntry[] {
+  const rows = db.connection
+    .prepare("SELECT seq, role, text, occurred_at FROM hub_chief_messages ORDER BY seq ASC")
+    .all() as unknown as ChiefMessageRow[];
+  return rows.map((row) => ({
+    sequence: row.seq,
+    occurredAt: row.occurred_at,
+    role: row.role,
+    text: row.text,
+  }));
+}
+
+export interface TrackedDispatchRow {
+  readonly dispatchId: string;
+  readonly factoryId: string;
+  readonly worktreeHandle: string;
+  readonly workerAddress: string | null;
+  readonly createdAt: number;
+}
+
+export interface UpsertTrackedDispatchInput {
+  readonly dispatchId: string;
+  readonly factoryId: string;
+  readonly worktreeHandle: string;
+  readonly workerAddress?: string | null;
+  readonly now?: number;
+}
+
+interface TrackedDispatchDbRow {
+  readonly dispatch_id: string;
+  readonly factory_id: string;
+  readonly worktree_handle: string;
+  readonly worker_address: string | null;
+  readonly created_at: number;
+}
+
+function toTrackedDispatchRow(row: TrackedDispatchDbRow): TrackedDispatchRow {
+  return {
+    dispatchId: row.dispatch_id,
+    factoryId: row.factory_id,
+    worktreeHandle: row.worktree_handle,
+    workerAddress: row.worker_address,
+    createdAt: row.created_at,
+  };
+}
+
+export function upsertTrackedDispatch(
+  db: LeaseDb,
+  input: UpsertTrackedDispatchInput,
+): TrackedDispatchRow {
+  const row: TrackedDispatchRow = {
+    dispatchId: input.dispatchId,
+    factoryId: input.factoryId,
+    worktreeHandle: input.worktreeHandle,
+    workerAddress: input.workerAddress ?? null,
+    createdAt: input.now ?? Date.now(),
+  };
+  db.connection
+    .prepare(
+      `INSERT INTO hub_tracked_dispatches
+         (dispatch_id, factory_id, worktree_handle, worker_address, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(dispatch_id) DO UPDATE SET
+         factory_id = excluded.factory_id,
+         worktree_handle = excluded.worktree_handle,
+         worker_address = excluded.worker_address`,
+    )
+    .run(row.dispatchId, row.factoryId, row.worktreeHandle, row.workerAddress, row.createdAt);
+  const persisted = db.connection
+    .prepare(
+      `SELECT dispatch_id, factory_id, worktree_handle, worker_address, created_at
+       FROM hub_tracked_dispatches
+       WHERE dispatch_id = ?`,
+    )
+    .get(row.dispatchId) as unknown as TrackedDispatchDbRow | undefined;
+  if (persisted === undefined) {
+    throw new Error(`hub_tracked_dispatches: failed to read back dispatch ${row.dispatchId}`);
+  }
+  return toTrackedDispatchRow(persisted);
+}
+
+export function listTrackedDispatches(db: LeaseDb): TrackedDispatchRow[] {
+  const rows = db.connection
+    .prepare(
+      `SELECT dispatch_id, factory_id, worktree_handle, worker_address, created_at
+       FROM hub_tracked_dispatches
+       ORDER BY created_at ASC, dispatch_id ASC`,
+    )
+    .all() as unknown as TrackedDispatchDbRow[];
+  return rows.map(toTrackedDispatchRow);
+}
+
+export function deleteTrackedDispatch(db: LeaseDb, dispatchId: string): boolean {
+  const result = db.connection
+    .prepare("DELETE FROM hub_tracked_dispatches WHERE dispatch_id = ?")
+    .run(dispatchId);
+  return result.changes > 0;
 }
 
 /** Validates L2 conclusion-first, length cap (Unicode code points), and zero-preselection rules. */
@@ -315,6 +468,9 @@ export function claimNextInboxEvent(
   const leaseMs = options.leaseMs ?? DEFAULT_INBOX_LEASE_MS;
   const maxAttempts = options.maxAttempts ?? DEFAULT_INBOX_MAX_ATTEMPTS;
   const iso = new Date(at).toISOString();
+  const excluded = options.excludeEventIds ?? [];
+  const excludeClause =
+    excluded.length > 0 ? ` AND event_id NOT IN (${excluded.map(() => "?").join(", ")})` : "";
 
   return runImmediate(db, () => {
     // Retire expired claims that already exhausted attempts so they cannot block or loop forever.
@@ -350,20 +506,20 @@ export function claimNextInboxEvent(
               `SELECT ${INBOX_COLUMNS} FROM hub_inbox
                WHERE (status = 'pending' OR (status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?))
                  AND attempts < ?
-                 AND session_key = ?
+                 AND session_key = ?${excludeClause}
                ORDER BY created_at ASC, rowid ASC
                LIMIT 1`,
             )
-            .get(at, maxAttempts, options.sessionKey) as InboxRow | undefined)
+            .get(at, maxAttempts, options.sessionKey, ...excluded) as InboxRow | undefined)
         : (db.connection
             .prepare(
               `SELECT ${INBOX_COLUMNS} FROM hub_inbox
                WHERE (status = 'pending' OR (status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?))
-                 AND attempts < ?
+                 AND attempts < ?${excludeClause}
                ORDER BY created_at ASC, rowid ASC
                LIMIT 1`,
             )
-            .get(at, maxAttempts) as InboxRow | undefined);
+            .get(at, maxAttempts, ...excluded) as InboxRow | undefined);
 
     if (row === undefined) {
       return null;
@@ -398,6 +554,13 @@ export function claimNextInboxEvent(
   });
 }
 
+export function hasInboxDedupeKey(db: LeaseDb, dedupeKey: string): boolean {
+  const row = db.connection
+    .prepare("SELECT 1 AS present FROM hub_inbox WHERE dedupe_key = ? LIMIT 1")
+    .get(dedupeKey) as { readonly present?: number } | undefined;
+  return row !== undefined;
+}
+
 export function completeInboxEvent(
   db: LeaseDb,
   eventId: string,
@@ -414,6 +577,28 @@ export function completeInboxEvent(
            updated_at = ?
        WHERE event_id = ?
          AND status = 'claimed'
+         AND claim_token = ?`,
+    )
+    .run(iso, eventId, claimToken);
+  return result.changes > 0;
+}
+
+/** Returns a claimed event to pending without spending an attempt (takeover deferral). */
+export function releaseInboxEvent(
+  db: LeaseDb,
+  eventId: string,
+  claimToken: string,
+  now?: number,
+): boolean {
+  const iso = new Date(now ?? Date.now()).toISOString();
+  const result = db.connection
+    .prepare(
+      `UPDATE hub_inbox
+       SET status = 'pending',
+           claim_token = NULL,
+           claim_expires_at = NULL,
+           updated_at = ?
+       WHERE event_id = ?
          AND claim_token = ?`,
     )
     .run(iso, eventId, claimToken);
@@ -564,8 +749,8 @@ export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): App
     const insertResult = db.connection
       .prepare(
         `INSERT OR IGNORE INTO hub_outbox
-         (card_id, factory_id, tier, conclusion, deliverable_ref, body, options_json, status, created_at, delivered_at, acknowledged_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)`,
+         (card_id, factory_id, tier, conclusion, deliverable_ref, bundle_id, body, options_json, status, created_at, delivered_at, acknowledged_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)`,
       )
       .run(
         cardId,
@@ -573,6 +758,7 @@ export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): App
         input.tier,
         input.conclusion,
         input.deliverableRef ?? null,
+        input.bundleId ?? null,
         input.body,
         optionsJson,
         iso,
@@ -592,6 +778,22 @@ export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): App
       card: toOutboxCard(row),
     };
   });
+}
+
+/** Latest unacknowledged decision cards (pending or delivered), oldest-first within the window. */
+export function listUnacknowledgedOutboxCards(
+  db: LeaseDb,
+  limit: number = 200,
+): readonly HubOutboxCard[] {
+  const rows = db.connection
+    .prepare(
+      `SELECT ${OUTBOX_COLUMNS} FROM hub_outbox
+       WHERE status IN ('pending', 'delivered')
+       ORDER BY seq DESC
+       LIMIT ?`,
+    )
+    .all(limit) as unknown as OutboxRow[];
+  return rows.map(toOutboxCard).reverse();
 }
 
 export function readOutboxFromCursor(
@@ -659,6 +861,7 @@ export interface AttentionEventInput {
   readonly explicitTier?: EventTier;
   readonly cardId?: string;
   readonly deliverableRef?: string | null;
+  readonly bundleId?: string;
   readonly options?: readonly OutboxOption[];
   readonly payload?: unknown;
   readonly at?: number;
@@ -688,6 +891,7 @@ export interface AttentionBatchItem {
   readonly lastAt: number;
   readonly payload?: unknown;
   readonly deliverableRef?: string | null;
+  readonly bundleId?: string;
   readonly options?: readonly OutboxOption[];
 }
 
@@ -852,6 +1056,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
         count: existing.count + 1,
         lastAt: at,
         payload: input.payload ?? existing.payload,
+        ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
       });
       coalesced += 1;
       markWindow(at);
@@ -880,6 +1085,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
       lastAt: at,
       payload: input.payload,
       deliverableRef: input.deliverableRef ?? null,
+      ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
       ...(input.options !== undefined ? { options: input.options } : {}),
     });
     markWindow(at);
@@ -976,6 +1182,17 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           });
           return;
         }
+        const meta = {
+          summary: item.summary,
+          count: item.count,
+          firstAt: item.firstAt,
+          lastAt: item.lastAt,
+        };
+        const rawPayload = item.payload;
+        const payload =
+          typeof rawPayload === "object" && rawPayload !== null && !Array.isArray(rawPayload)
+            ? { ...(rawPayload as Record<string, unknown>), ...meta }
+            : { ...meta, ...(rawPayload !== undefined ? { payload: rawPayload } : {}) };
         const enqueued = enqueueInboxEvent(activeDb, {
           eventId: item.eventId,
           dedupeKey: item.dedupeKey,
@@ -984,12 +1201,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           source: item.source,
           eventType: item.eventType,
           tier: item.tier,
-          payload: item.payload ?? {
-            summary: item.summary,
-            count: item.count,
-            firstAt: item.firstAt,
-            lastAt: item.lastAt,
-          },
+          payload,
           now: flushedAt,
         });
         if (enqueued.outcome === "enqueued") {
@@ -1017,6 +1229,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           tier: "L2",
           conclusion,
           deliverableRef: item.deliverableRef ?? null,
+          bundleId: item.bundleId ?? null,
           body,
           ...(item.options !== undefined ? { options: item.options } : {}),
           now: flushedAt,

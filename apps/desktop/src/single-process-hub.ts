@@ -7,7 +7,7 @@ import { mkdir } from "fs/promises";
 import { AgentsHub } from "agents-hub";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
 import type { Factory } from "../../../packages/node/src/domain/factory.ts";
-import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
+import type { CellId, FactoryId } from "../../../packages/node/src/domain/ids.ts";
 import { createBus, type Bus, type WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import type {
   ExternalBrainFrame,
@@ -16,6 +16,7 @@ import type {
   ExternalBrainModelPreference,
   ExternalBrainPort,
   ExternalBrainResult,
+  ExternalBrainSession,
   ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import {
@@ -40,18 +41,22 @@ import {
   ensureRepoMountSchema,
   listRepoMounts,
   upsertRepoMount,
+  type PersistedRepoMount,
 } from "../../../packages/hub/src/repo-mounts.ts";
 import {
   admitIntent,
   applyIntentReceipt,
+  buildRepairPrompt,
   enforceBaseHeadDelta,
   ensureIntentSchema as ensureIntentTables,
   formatDispatchId,
   formatWorkerReportBlock,
+  INTENT_PROTOCOL_INSTRUCTION,
   intentIdFor,
   listIntents as listIntentRows,
   parseDispatchId,
   parseMstarIntent,
+  planIntentRepair,
   readBaseHead,
   reconcileIntentViews,
   recordBaseHead,
@@ -68,7 +73,11 @@ import {
   type UnifiedIntentView,
   type WorkerReportBlock,
 } from "../../../packages/hub/src/foreman-intent.ts";
-import { projectConversation, type ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
+import {
+  projectConversation,
+  type ConversationEntry,
+  type ConversationSnapshot,
+} from "../../../packages/hub/src/foreman-conversation.ts";
 import {
   createForemanEpisodeService,
   type ForemanEpisodeEvent,
@@ -85,22 +94,64 @@ import {
   type HandoffHeaderRecord,
 } from "../../../packages/hub/src/handoff-header.ts";
 import {
+  appendChiefMessage,
+  claimNextInboxEvent,
+  completeInboxEvent,
   createAttentionGate,
   createSessionScheduler,
+  deleteTrackedDispatch,
   ensureHubEventSchema,
+  failInboxEvent,
+  hasInboxDedupeKey,
+  listChiefMessages,
+  listInboxEvents,
+  listTrackedDispatches,
+  listUnacknowledgedOutboxCards,
+  markOutboxDelivered,
+  readOutboxFromCursor,
   reclaimExpiredInboxClaims,
+  releaseInboxEvent,
+  upsertTrackedDispatch,
   type AttentionGate,
+  type HubInboxEvent,
   type SessionScheduler,
+  type TrackedDispatchRow,
 } from "../../../packages/hub/src/hub-events.ts";
-import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
+import {
+  buildFactorySceneIR,
+  toSceneEventIR,
+  type FactorySceneIR,
+  type SceneActorIR,
+  type SceneActorRole,
+  type SceneActorState,
+  type SceneDecisionIR,
+  type SceneEventIR,
+  type SceneEventInput,
+  type SceneFactoryIR,
+  type SceneMachineIR,
+  type SceneMachineKind,
+  type SceneMachineStatus,
+  type SceneMemoryIR,
+} from "../../../packages/hub/src/scene-ir.ts";
+import {
+  resolveMindDirectory,
+  utf8ByteLength,
+  type MindcoreClientPort,
+  type MindcoreContextPack,
+  type MindcoreHandlePort,
+  type MindcoreResult,
+} from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
-import { createAgentsHubBrainPort } from "./agents-hub-brain";
-import { factoryPaths, type FactoryPaths } from "./app-data";
+import { createAgentsHubBrainPort, createDefaultHandoffCompactor } from "./agents-hub-brain";
+import { appDataPaths, factoryPaths, type FactoryPaths } from "./app-data";
+import { createMindcoreBridge } from "./mindcore-bridge";
+import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
 import { openHubStore } from "./store-nsh";
 import {
   createFactoryExec,
   isWorkerProfile,
+  type AllHcTerminals,
   type AttachedRepo,
   type CreateWorktreeRequest,
   type DiffSummary,
@@ -109,7 +160,11 @@ import {
   type FactoryExecResult,
   type GetWorkerRequest,
   type GetWorkerResult,
+  type HcTerminal,
+  type HcTerminalDetail,
   type HcVersion,
+  type HerdrFocusResult,
+  type HerdrTemplatesResult,
   type KillWorkerRequest,
   type ListWorkersRequest,
   type OpenWorktreeRequest,
@@ -125,7 +180,6 @@ import {
   type SendToWorkerRequest,
   type SendToWorkerResult,
   type WorkerKill,
-  type WorkerLabels,
   type WorkerList,
   type WorkerProfile,
   type WorktreeHead,
@@ -147,6 +201,12 @@ import {
   type OutboxIngestor,
   type OutboxIngestorOptions,
 } from "./outbox-ingest";
+import {
+  buildMultiOrcheLaunchSpecs,
+  DEFAULT_WORK_TEMPLATE,
+  readWorkTemplatesFile,
+  type WorkTemplate,
+} from "./work-templates";
 
 interface MindcoreReasoningRequest {
   readonly kind: "pure_reasoning" | "structured_shot";
@@ -199,6 +259,14 @@ type WorkerHeadVerification =
   | { readonly ok: true }
   | { readonly ok: false; readonly code: "BASE_HEAD_CHANGED" | FactoryExecCode };
 
+type OutboxIngestTemplate = Omit<
+  OutboxIngestorOptions,
+  "factoryExec" | "attentionGate" | "now" | "factoryId" | "outboxDir"
+> & {
+  readonly factoryId?: string;
+  readonly outboxDir?: string;
+};
+
 interface SingleProcessHubOptions {
   readonly openDb?: () => Promise<LeaseDb | null>;
   readonly brain?: ExternalBrainPort | null;
@@ -217,13 +285,44 @@ interface SingleProcessHubOptions {
   readonly intentContext?: (factoryId: FactoryId, ids: IntentContext) => IntentDispatchContext | null;
   /** Local cell id for turn-driven intents; defaults to "main". */
   readonly intentCellId?: string;
+  /** Working directory for the hub-level chief session; defaults to `appDataPaths(process.dataDir)?.hubState`. */
+  readonly chiefCwd?: string;
+  /** Resolves a chief dispatch intent to a target factory; falls back to matching `cell_id` by id or name. */
+  readonly resolveChiefDispatchTarget?: (intent: ForemanIntent) => FactoryId | null;
   readonly hubMind?: MindcoreHandlePort | null;
   readonly factoryMindFor?: (factoryId: FactoryId) => MindcoreHandlePort | null;
   readonly handoffCompact?: HandoffCompactorFn;
   readonly attentionGate?: AttentionGate;
   readonly hcEvents?: Omit<HcEventConsumerOptions, "factoryExec" | "attentionGate" | "now"> | null;
-  readonly outboxIngest?: Omit<OutboxIngestorOptions, "factoryExec" | "attentionGate" | "now"> | null;
+  readonly outboxIngest?: OutboxIngestTemplate | null;
   readonly mstarView?: Omit<MstarViewBridgeOptions, "factoryExec" | "now"> | null;
+  /** Event-core loop interval for the `hub_inbox` consumer; defaults to 250 ms. */
+  readonly inboxPollMs?: number;
+  /** Event-core loop interval for the `hub_outbox` cursor delivery; defaults to 250 ms. */
+  readonly outboxPollMs?: number;
+  /** Defaults to true; false disables auto-start and the inbox/outbox pump loops. */
+  readonly eventCore?: boolean;
+  readonly workTemplatesPath?: string;
+  readonly readWorkTemplates?: () => Promise<readonly WorkTemplate[] | null>;
+  readonly dataDir?: string;
+  /** Injectable Mindcore bridge openers; defaults to the real `mindcore-nshm` bridge. */
+  readonly mindcore?: {
+    readonly openHub?: (dataDir: string) => Promise<MindcoreResult<MindcoreClientPort>>;
+    readonly openFactory?: (
+      dataDir: string,
+      factoryId: FactoryId,
+    ) => Promise<MindcoreResult<MindcoreClientPort>>;
+  };
+  readonly mindcoreBindingFor?: (
+    factoryId: FactoryId,
+    dispatchId: string,
+  ) => {
+    readonly authorityRoot: string;
+    readonly journalDir: string;
+    readonly tenant: string;
+    readonly mindId: string;
+    readonly principalId: string;
+  } | null;
 }
 
 export interface SingleProcessHub {
@@ -250,6 +349,8 @@ export interface SingleProcessHub {
   prepareFactory(factoryId: FactoryId): Promise<void>;
   readConversation(factoryId: FactoryId): Promise<ConversationSnapshot | null>;
   sendMessage(factoryId: FactoryId, text: string): Promise<TurnAdmission>;
+  sendChiefMessage?(text: string): Promise<TurnAdmission>;
+  readChiefConversation?(): Promise<ConversationSnapshot | null>;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -257,13 +358,13 @@ export interface SingleProcessHub {
   advertisedModels(factoryId: FactoryId): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
   currentModel(factoryId: FactoryId): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
   // Optional on the interface so existing test fixtures keep compiling; live hubs
-  // returned by `createSingleProcessHub` carry every member (see LiveSingleProcessHub).
+  // returned by `createSingleProcessHub` carry every member.
   ensureIntentSchema?(): void;
-  attachRepo?(path: string): Promise<FactoryExecResult<AttachedRepo>>;
+  attachRepo?(path: string, factoryId?: FactoryId): Promise<FactoryExecResult<AttachedRepo>>;
   rehydrateRepos?(entries: readonly RepoRehydrateEntry[]): Promise<FactoryExecResult<RehydrateReposValue>>;
   verifyRepo?(handle: string): Promise<FactoryExecResult<AttachedRepo>>;
   detachRepo?(handle: string): Promise<FactoryExecResult<{ readonly detached: boolean }>>;
-  listMountedRepos?(): readonly AttachedRepo[];
+  listMountedRepos?(factoryId?: FactoryId): readonly AttachedRepo[];
   createWorktree?(request: CreateWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   openWorktree?(request: OpenWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   worktreeStatus?(handle: string): Promise<FactoryExecResult<WorktreeStatus>>;
@@ -304,13 +405,23 @@ export interface SingleProcessHub {
   dismissCanvasSurface?(surfaceId: string): boolean;
   hubMind?(): MindcoreHandlePort | null;
   factoryMind?(factoryId: FactoryId): MindcoreHandlePort | null;
+  getSceneSnapshot?(): Promise<FactorySceneIR>;
+  subscribeSceneEvents?(listener: (event: SceneEventIR) => void): () => void;
+  setTakingOver?(
+    actorId: string,
+    takingOver: boolean,
+  ): Promise<FactoryExecResult<{ readonly actorId: string; readonly takingOver: boolean }>>;
+  listAllHcTerminals?(): Promise<FactoryExecResult<AllHcTerminals>>;
+  getHcTerminalDetail?(address: string): Promise<FactoryExecResult<HcTerminalDetail>>;
+  herdrFocus?(address: string): Promise<FactoryExecResult<HerdrFocusResult>>;
+  listHerdrTemplates?(): Promise<FactoryExecResult<HerdrTemplatesResult>>;
 }
 
 /** A mounted hub carries every optional member as a required one. */
-type LiveSingleProcessHub = Required<SingleProcessHub>;
+type LiveHub = Required<SingleProcessHub>;
 
 interface BuiltHub {
-  readonly hub: LiveSingleProcessHub;
+  readonly hub: LiveHub;
   readonly ready: Promise<void>;
 }
 
@@ -320,6 +431,114 @@ interface TrackedDispatch {
   readonly dispatchId: string;
   readonly worktreeHandle: string;
   readonly workerAddress?: string;
+}
+
+const MANAGED_SCENE_ROLES: Readonly<Record<string, true>> = {
+  orche: true,
+  pm: true,
+  mgr: true,
+  drt: true,
+  worker: true,
+};
+
+function sceneMachineKind(name: string): SceneMachineKind {
+  if (name === "local") return "local";
+  if (/vps|tailscale/i.test(name) || /(?:^|[-_./])ts(?:$|[-_./])/i.test(name)) return "tailscale";
+  return "lan";
+}
+
+function sceneMachineStatus(state: string): SceneMachineStatus {
+  if (state === "connected") return "connected";
+  if (state === "offline" || state === "disconnected") return "offline";
+  return "unknown";
+}
+
+function sceneActorRole(sessionRole: string | undefined): SceneActorRole {
+  if (sessionRole === "orche") return "orche";
+  if (sessionRole === "pm") return "pm";
+  if (sessionRole === "mgr") return "mgr";
+  return "drt";
+}
+
+function sceneActorState(terminal: HcTerminal, takingOver: boolean): SceneActorState {
+  if (takingOver) return "taking_over";
+  const status = terminal.status ?? "";
+  if (/blocked|error/i.test(status)) return "blocked";
+  const state = terminal.state ?? "";
+  if (state === "finished" || state === "exited") return "done";
+  if (state === "live") return status === "working" ? "working" : "idle";
+  if (status === "working") return "working";
+  return "idle";
+}
+
+function nonEmptyText(value: string | null | undefined): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function sceneActorFromTerminal(
+  terminal: HcTerminal,
+  detail: HcTerminalDetail | null,
+  takingOver: boolean,
+): SceneActorIR {
+  const labels = detail?.labels ?? {};
+  const sessionRole = labels.session_role;
+  const factoryIdValue = nonEmptyText(labels.factory_id);
+  const managed =
+    factoryIdValue !== undefined ||
+    (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
+  const address = terminal.address;
+  const slash = address.indexOf("/");
+  const machineId = slash > 0 ? address.slice(0, slash) : "local";
+  const previewUrl = nonEmptyText(labels.preview_url);
+  const bundleId = nonEmptyText(labels.bundle_id);
+  const prRef = nonEmptyText(labels.pr_ref);
+  const repoDisplayName = nonEmptyText(labels.repo_display_name);
+  const branch = nonEmptyText(labels.branch);
+  const engineProfile = nonEmptyText(labels.engine_profile);
+  const modelName = nonEmptyText(labels.model_name);
+  const createdMs = typeof detail?.created_ms === "number" ? detail.created_ms : null;
+  const updatedMs =
+    typeof detail?.status_ms === "number"
+      ? detail.status_ms
+      : typeof detail?.finished_ms === "number"
+        ? detail.finished_ms
+        : null;
+  return {
+    id: address,
+    address,
+    machineId,
+    ...(managed && factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+    kind: managed ? (sessionRole === "orche" ? "managed_orche" : "managed_subagent") : "external_hc",
+    role: managed ? sceneActorRole(sessionRole) : "external",
+    title: terminal.name ?? address,
+    statusSummary: terminal.status ?? terminal.state ?? "",
+    state: sceneActorState(terminal, takingOver),
+    takingOver,
+    createdMs,
+    updatedMs,
+    ...(repoDisplayName !== undefined ? { repoDisplayName } : {}),
+    ...(branch !== undefined ? { branch } : {}),
+    ...(engineProfile !== undefined ? { engineProfile } : {}),
+    ...(modelName !== undefined ? { modelName } : {}),
+    ...(previewUrl !== undefined ? { previewUrl } : {}),
+    hasMStarView: previewUrl !== undefined || nonEmptyText(labels["mstar.view"]) !== undefined,
+    ...(bundleId !== undefined ? { bundleId } : {}),
+    ...(prRef !== undefined ? { prRef } : {}),
+  };
+}
+
+function inboxPayloadMatchesCard(
+  payload: Record<string, unknown> | null,
+  cardId: string,
+  eventId: string,
+  dedupeKey: string,
+): boolean {
+  if (eventId === cardId || dedupeKey === cardId) return true;
+  if (payload === null) return false;
+  for (const key of ["card_id", "cardId", "event_id", "eventId", "dedupe_key", "dedupeKey"]) {
+    if (payload[key] === cardId) return true;
+  }
+  return false;
 }
 
 function extractReclaimProof(value: WorkerKill): ReclaimProofLike {
@@ -340,10 +559,144 @@ function extractReclaimProof(value: WorkerKill): ReclaimProofLike {
 }
 
 /** Every live mount holds itself here for the updater's active-work gate and the console lookup. */
-const heldRuntime = new Set<LiveSingleProcessHub>();
+const heldRuntime = new Set<LiveHub>();
 
 /** Module-local suffix so two messages sent in the same millisecond get distinct turn ids. */
 let turnCounter = 0;
+
+/** The hub-level chief assistant's dual-protocol prompt: mstar-intent + OpenUI + v0.4 小星 semantics. */
+export const HUB_CHIEF_SYSTEM_PROMPT = [
+  INTENT_PROTOCOL_INSTRUCTION,
+  "",
+  OPENUI_SYSTEM_PREFIX,
+  "",
+  "你是小星（v0.4）——Hub 级常驻总助理，不隶属于任何工厂，可直接回答进度、协调与决策问题。",
+  "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
+  "When emitting a dispatch intent, `cell_id` MUST be one of the factory ids or names listed under `### Factories` (never `main`); it selects the target factory, not a worktree cell.",
+  'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
+  "L2 decision cards are zero-preselection. Never auto-open URLs.",
+].join("\n");
+
+const CHIEF_HISTORY_LIMIT = 20;
+const CHIEF_RECALL_MAX_BYTES = 8_192;
+
+function formatChiefRecallContext(pack: MindcoreContextPack): string {
+  const lines: string[] = [];
+  for (const record of pack.records) {
+    const content = (record.summary ?? record.content).trim();
+    if (content.length > 0) lines.push(`- ${content}`);
+  }
+  for (const entry of pack.knowledge) {
+    const title = entry.title?.trim() ?? "";
+    const content = entry.content.trim();
+    const text = title.length > 0 ? `${title}: ${content}` : content;
+    if (text.length > 0) lines.push(`- ${text}`);
+  }
+  let output = "";
+  for (const line of lines) {
+    const next = output.length === 0 ? line : `${output}\n${line}`;
+    if (utf8ByteLength(next) > CHIEF_RECALL_MAX_BYTES) break;
+    output = next;
+  }
+  return output;
+}
+
+function openHubMindBridge(dataDir: string): Promise<MindcoreResult<MindcoreClientPort>> {
+  return createMindcoreBridge({
+    dataDir,
+    scope: { kind: "hub" },
+    tenant: "mstar-factory",
+    principalId: "hub-chief",
+  });
+}
+
+function openFactoryMindBridge(
+  dataDir: string,
+  factoryId: FactoryId,
+): Promise<MindcoreResult<MindcoreClientPort>> {
+  return createMindcoreBridge({
+    dataDir,
+    scope: { kind: "factory", factoryId },
+    tenant: "mstar-factory",
+    principalId: `factory:${factoryId}`,
+  });
+}
+
+async function ensureMindHandle(
+  client: MindcoreClientPort,
+  mindId: string,
+  label: string,
+): Promise<MindcoreResult<MindcoreHandlePort>> {
+  const listed = await client.listMinds();
+  if (!listed.ok) return listed;
+  const existing = listed.value.find((mind) => mind.mindId === mindId);
+  let targetMindId = existing?.mindId;
+  if (targetMindId === undefined) {
+    const created = await client.createMind({ mindId, label });
+    if (!created.ok) return created;
+    targetMindId = created.value.mindId;
+  }
+  return client.openMind(targetMindId);
+}
+
+function buildChiefPrompt(
+  history: readonly ConversationEntry[],
+  text: string,
+  recallContext: string | null,
+  factories: readonly Factory[],
+  speaker: string,
+): string {
+  const parts = [HUB_CHIEF_SYSTEM_PROMPT];
+  if (recallContext !== null && recallContext.length > 0) {
+    parts.push("", "### Hub memory context", recallContext);
+  }
+  parts.push(
+    "",
+    "### Factories",
+    ...(factories.length === 0
+      ? ["(none)"]
+      : factories.map((factory) => `- id: ${factory.id} | name: ${factory.name}`)),
+  );
+  if (history.length > 0) {
+    parts.push(
+      "",
+      "### Recent chief conversation",
+      ...history.map((entry) => `${entry.role}: ${entry.text}`),
+    );
+  }
+  parts.push("", `${speaker}: ${text}`);
+  return parts.join("\n");
+}
+
+const INTENT_FENCE_OPEN = /^[ \t]*(`{3,})[ \t]*mstar-intent[ \t]*$/;
+const INTENT_FENCE_CLOSE = /^[ \t]*(`{3,})[ \t]*$/;
+
+/** Removes every fenced `mstar-intent` block from the visible reply text. */
+function stripIntentBlocks(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const visible: string[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const open = INTENT_FENCE_OPEN.exec(lines[index] ?? "");
+    if (!open) {
+      visible.push(lines[index] ?? "");
+      index += 1;
+      continue;
+    }
+    const fenceLength = (open[1] ?? "").length;
+    let next = index + 1;
+    let closed = false;
+    for (; next < lines.length; next += 1) {
+      const close = INTENT_FENCE_CLOSE.exec(lines[next] ?? "");
+      if (close && (close[1] ?? "").length >= fenceLength) {
+        closed = true;
+        break;
+      }
+    }
+    index = closed ? next + 1 : lines.length;
+  }
+  return visible.join("\n").trim();
+}
 
 function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const target = options.target;
@@ -362,31 +715,82 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let db: LeaseDb | null = null;
   const attentionGate = options.attentionGate ?? createAttentionGate({ bus, getDb: () => db, now });
   const scheduler = createSessionScheduler();
-  const hubMindHandle: MindcoreHandlePort | null = options.hubMind ?? null;
+  let hubMindHandle: MindcoreHandlePort | null = options.hubMind ?? null;
+  let hubMindClient: MindcoreClientPort | null = null;
   const cachedFactoryMinds = new Map<FactoryId, MindcoreHandlePort>();
+  const factoryMindClients = new Map<FactoryId, MindcoreClientPort>();
+  const openingFactoryMinds = new Map<FactoryId, Promise<void>>();
   let compactor: HandoffCompactor | null = null;
   const factoryExec =
     options.factoryExec === undefined
       ? createFactoryExec()
       : options.factoryExec ?? createFactoryExec({ native: null });
+  const eventCoreEnabled = options.eventCore !== false;
+  const inboxPollMs = Math.max(1, options.inboxPollMs ?? 250);
+  const outboxPollMs = Math.max(1, options.outboxPollMs ?? 250);
+  const trackedDispatches = new Map<string, TrackedDispatch>();
+  const report = (label: string, cause: unknown): void => {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    console.error(redact(`hub: ${label}: ${detail}`));
+  };
+  const trackedDispatchForAddress = (address: string): TrackedDispatch | undefined => {
+    for (const tracked of trackedDispatches.values()) {
+      if (tracked.workerAddress === address) return tracked;
+    }
+    return undefined;
+  };
+  const factoryForAddress = async (address: string): Promise<string | null> => {
+    const tracked = trackedDispatchForAddress(address);
+    if (tracked !== undefined) return tracked.factoryId;
+    const detailFn = factoryExec.getHcTerminalDetail;
+    if (typeof detailFn === "function") {
+      try {
+        const detail = await detailFn.call(factoryExec, address);
+        if (detail.ok) return nonEmptyText(detail.value.labels.factory_id) ?? null;
+      } catch (cause) {
+        report(`terminal detail failed for ${address}`, cause);
+      }
+    }
+    return null;
+  };
+  const takingOverScopeFor = async (actorId: string): Promise<readonly string[]> => {
+    const keys = new Set<string>([actorId]);
+    for (const tracked of trackedDispatches.values()) {
+      if (tracked.dispatchId === actorId || tracked.workerAddress === actorId) {
+        keys.add(tracked.dispatchId);
+        keys.add(tracked.factoryId);
+      }
+    }
+    const detailFn = factoryExec.getHcTerminalDetail;
+    if (typeof detailFn === "function") {
+      try {
+        const detail = await detailFn.call(factoryExec, actorId);
+        if (detail.ok) {
+          const factoryLabel = nonEmptyText(detail.value.labels.factory_id);
+          const dispatchLabel = nonEmptyText(detail.value.labels.dispatch_id);
+          if (factoryLabel !== undefined) keys.add(factoryLabel);
+          if (dispatchLabel !== undefined) keys.add(dispatchLabel);
+        }
+      } catch (cause) {
+        report(`taking-over scope lookup failed for ${actorId}`, cause);
+      }
+    }
+    return [...keys];
+  };
   const hcEvents: HcEventConsumer | null =
-    options.hcEvents != null
-      ? createHcEventConsumer({
-          ...options.hcEvents,
+    options.hcEvents === null
+      ? null
+      : createHcEventConsumer({
+          ...(options.hcEvents ?? {}),
           factoryExec,
           attentionGate,
           now,
-        })
-      : null;
-  const outboxIngestor: OutboxIngestor | null =
-    options.outboxIngest != null
-      ? createOutboxIngestor({
-          ...options.outboxIngest,
-          factoryExec,
-          attentionGate,
-          now,
-        })
-      : null;
+          resolveFactoryForAddress:
+            options.hcEvents?.resolveFactoryForAddress ?? ((address) => factoryForAddress(address)),
+        });
+  const outboxTemplate: OutboxIngestTemplate | null =
+    options.outboxIngest === null ? null : (options.outboxIngest ?? {});
+  const outboxIngestors = new Map<FactoryId, OutboxIngestor>();
   const mstarViewBridge: MstarViewBridge | null =
     options.mstarView != null
       ? createMstarViewBridge({
@@ -396,7 +800,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         })
       : null;
   const mountedRepos = new Map<string, AttachedRepo>();
-  const trackedDispatches = new Map<string, TrackedDispatch>();
+  const repoFactories = new Map<string, string | null>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
@@ -405,10 +809,145 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let disposed = false;
   let drained = false;
   let disposePromise: Promise<void> | null = null;
+  let chiefSession: ExternalBrainSession | null = null;
+  let chiefInFlight = false;
+  let chiefTurn: Promise<void> | null = null;
+  let chiefTurnCounter = 0;
+  const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  const takingOverKeys = new Set<string>();
+  const deferredInboxIds = new Set<string>();
+  let noiseFilteredCount = 0;
+  let outboxCursor = 0;
+  let inboxTimer: ReturnType<typeof setInterval> | null = null;
+  let outboxTimer: ReturnType<typeof setInterval> | null = null;
+  let inboxPump: Promise<void> | null = null;
+  let outboxPump: Promise<void> | null = null;
+  let sendChiefReport: ((text: string) => Promise<TurnAdmission>) | null = null;
 
-  const report = (label: string, cause: unknown): void => {
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    console.error(redact(`hub: ${label}: ${detail}`));
+  const resolveDataDir = (): string | null =>
+    options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
+
+  const closeMindClient = async (client: MindcoreClientPort, label: string): Promise<void> => {
+    try {
+      const closed = await client.close();
+      if (!closed.ok) report(`${label} close failed`, closed.code);
+    } catch (cause) {
+      report(`${label} close failed`, cause);
+    }
+  };
+
+  const closeMindHandle = async (handle: MindcoreHandlePort, label: string): Promise<void> => {
+    try {
+      const closed = await handle.close();
+      if (!closed.ok) report(`${label} close failed`, closed.code);
+    } catch (cause) {
+      report(`${label} close failed`, cause);
+    }
+  };
+
+  const openDefaultHubMind = async (): Promise<void> => {
+    if (options.hubMind !== undefined) return;
+    const dataDir = resolveDataDir();
+    if (dataDir === null) return;
+    let client: MindcoreClientPort | null = null;
+    try {
+      const open = options.mindcore?.openHub ?? openHubMindBridge;
+      const opened = await open(dataDir);
+      if (!opened.ok) {
+        report("hub mind open failed", opened.code);
+        return;
+      }
+      client = opened.value;
+      const handleResult = await ensureMindHandle(client, "hub", "Hub Mind");
+      if (!handleResult.ok) {
+        report("hub mind handle open failed", handleResult.code);
+        await closeMindClient(client, "hub mind client");
+        return;
+      }
+      if (disposed) {
+        await closeMindHandle(handleResult.value, "hub mind");
+        await closeMindClient(client, "hub mind client");
+        return;
+      }
+      hubMindClient = client;
+      hubMindHandle = handleResult.value;
+    } catch (cause) {
+      report("hub mind open failed", cause);
+      if (client !== null) await closeMindClient(client, "hub mind client");
+    }
+  };
+
+  const openDefaultFactoryMind = (factoryIdValue: FactoryId): void => {
+    if (options.factoryMindFor !== undefined) return;
+    if (cachedFactoryMinds.has(factoryIdValue) || openingFactoryMinds.has(factoryIdValue)) return;
+    const dataDir = resolveDataDir();
+    if (dataDir === null) return;
+    const task = (async (): Promise<void> => {
+      let client: MindcoreClientPort | null = null;
+      try {
+        const open = options.mindcore?.openFactory ?? openFactoryMindBridge;
+        const opened = await open(dataDir, factoryIdValue);
+        if (!opened.ok) {
+          report(`factory mind open failed for ${factoryIdValue}`, opened.code);
+          return;
+        }
+        client = opened.value;
+        const handleResult = await ensureMindHandle(
+          client,
+          `factory:${factoryIdValue}`,
+          `Factory Mind ${factoryIdValue}`,
+        );
+        if (!handleResult.ok) {
+          report(`factory mind handle open failed for ${factoryIdValue}`, handleResult.code);
+          await closeMindClient(client, `factory mind client ${factoryIdValue}`);
+          return;
+        }
+        if (disposed) {
+          await closeMindHandle(handleResult.value, `factory mind ${factoryIdValue}`);
+          await closeMindClient(client, `factory mind client ${factoryIdValue}`);
+          return;
+        }
+        cachedFactoryMinds.set(factoryIdValue, handleResult.value);
+        factoryMindClients.set(factoryIdValue, client);
+      } catch (cause) {
+        report(`factory mind open failed for ${factoryIdValue}`, cause);
+        if (client !== null) await closeMindClient(client, `factory mind client ${factoryIdValue}`);
+      } finally {
+        openingFactoryMinds.delete(factoryIdValue);
+      }
+    })();
+    openingFactoryMinds.set(factoryIdValue, task);
+  };
+
+  const recallChiefContext = async (text: string): Promise<string | null> => {
+    const handle = hubMindHandle;
+    if (handle === null) return null;
+    try {
+      const recalled = await handle.recallContext({ query: text });
+      if (!recalled.ok) {
+        report("hub chief recall failed", recalled.code);
+        return null;
+      }
+      const formatted = formatChiefRecallContext(recalled.value);
+      return formatted.length > 0 ? formatted : null;
+    } catch (cause) {
+      report("hub chief recall failed", cause);
+      return null;
+    }
+  };
+
+  const captureChiefReply = async (userText: string, replyText: string): Promise<void> => {
+    const handle = hubMindHandle;
+    if (handle === null) return;
+    try {
+      const captured = await handle.capture({
+        content: `user: ${userText}\nassistant: ${replyText}`,
+        kind: "conversation",
+      });
+      if (!captured.ok) report("hub chief capture failed", captured.code);
+    } catch (cause) {
+      report("hub chief capture failed", cause);
+    }
   };
 
   const emit = (event: ForemanEpisodeEvent): void => {
@@ -416,6 +955,31 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       bus.emit({ type: "foreman.episode", event });
     } catch (cause) {
       report("foreman episode emit failed", cause);
+    }
+  };
+
+  const emitSceneEvent = (input: SceneEventInput): void => {
+    let event: SceneEventIR;
+    try {
+      event = toSceneEventIR(input);
+    } catch (cause) {
+      report("scene event emit failed", cause);
+      return;
+    }
+    for (const listener of [...sceneListeners]) {
+      try {
+        listener(event);
+      } catch (cause) {
+        report("scene event listener failed", cause);
+      }
+    }
+  };
+
+  const unrefTimer = (timer: unknown): void => {
+    if (typeof timer !== "object" || timer === null || !("unref" in timer)) return;
+    const candidate = timer as { readonly unref?: unknown };
+    if (typeof candidate.unref === "function") {
+      candidate.unref();
     }
   };
 
@@ -437,9 +1001,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   };
 
   /** Deterministic local ids for the next turn-driven intent of a factory/cell. */
-  const nextIntentContext = (factoryIdValue: FactoryId): IntentContext => {
+  const nextIntentContext = (factoryIdValue: FactoryId, cellIdOverride?: string): IntentContext => {
     const handle = db;
-    const cellId = options.intentCellId ?? "main";
+    const cellId = cellIdOverride ?? options.intentCellId ?? "main";
     let attempt = 0;
     if (handle !== null) {
       for (const row of listIntentRows(handle, factoryIdValue)) {
@@ -464,10 +1028,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const resolveFactoryMind = (factoryIdValue: FactoryId): MindcoreHandlePort | null => {
     const existing = cachedFactoryMinds.get(factoryIdValue);
     if (existing !== undefined) return existing;
-    if (options.factoryMindFor === undefined) return null;
-    const opened = options.factoryMindFor(factoryIdValue);
-    if (opened !== null) cachedFactoryMinds.set(factoryIdValue, opened);
-    return opened;
+    if (options.factoryMindFor !== undefined) {
+      const opened = options.factoryMindFor(factoryIdValue);
+      if (opened !== null) cachedFactoryMinds.set(factoryIdValue, opened);
+      return opened;
+    }
+    // factoryMind stays synchronous: default opens run in the background and are cached.
+    openDefaultFactoryMind(factoryIdValue);
+    return cachedFactoryMinds.get(factoryIdValue) ?? null;
   };
 
   const episodeService = (handle: LeaseDb, brainPort: ExternalBrainPort): ForemanEpisodeService =>
@@ -522,6 +1090,443 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  const parseEventPayload = (payloadJson: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(payloadJson) as unknown;
+      return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const summaryOfEvent = (event: HubInboxEvent): string | undefined => {
+    const payload = parseEventPayload(event.payloadJson);
+    if (payload !== null) {
+      const summary = payload.summary;
+      if (typeof summary === "string" && summary.trim().length > 0) return summary;
+    }
+    return undefined;
+  };
+
+  const NOISE_EVENT_TYPE_RE = /title|spinner|heartbeat|churn|cursor|resize|tick|progress\.spinner/i;
+  const COLLABORATING_EVENT_TYPE_RE = /collaborat/i;
+  const BLOCKED_EVENT_TYPE_RE = /blocked|error|alarm/i;
+  const MAX_INBOX_EVENTS_PER_PUMP = 20;
+
+  const flushAttentionGate = (force: boolean): void => {
+    try {
+      if (!force && !attentionGate.readyToFlush(now())) return;
+      const flushed = attentionGate.flush(now());
+      if (flushed.suppressedCount > 0) {
+        noiseFilteredCount += flushed.suppressedCount;
+        emitSceneEvent({
+          kind: "noise_filtered",
+          occurredAtMs: now(),
+          count: flushed.suppressedCount,
+          label: "attention gate suppressed",
+        });
+      }
+      for (const projection of flushed.l0Projections) {
+        emitSceneEvent({
+          kind: NOISE_EVENT_TYPE_RE.test(projection.state) ? "noise_filtered" : "actor_progressed",
+          occurredAtMs: projection.lastAt,
+          factoryId: projection.factoryId,
+          actorId: projection.nodeKey,
+          count: projection.count,
+          label: projection.summary ?? projection.state,
+        });
+      }
+    } catch (cause) {
+      report("attention gate flush failed", cause);
+    }
+  };
+
+  const wakeCellIdFor = (event: HubInboxEvent): CellId => {
+    const raw = event.eventId.length > 0 ? event.eventId : event.dedupeKey;
+    const sanitized = raw.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80);
+    return `event-${sanitized.length > 0 ? sanitized : "unknown"}` as CellId;
+  };
+
+  const isTakingOver = (event: HubInboxEvent): boolean => {
+    const keys = new Set<string>([event.sessionKey]);
+    if (event.factoryId !== null) keys.add(event.factoryId);
+    const payload = parseEventPayload(event.payloadJson);
+    if (payload !== null) {
+      for (const field of [
+        "dispatchId",
+        "dispatch_id",
+        "address",
+        "terminal",
+        "workerAddress",
+        "actorId",
+        "actor_id",
+      ]) {
+        const value = payload[field];
+        if (typeof value === "string" && value.length > 0) keys.add(value);
+      }
+    }
+    for (const key of [...keys]) {
+      for (const tracked of trackedDispatches.values()) {
+        if (
+          tracked.dispatchId === key ||
+          tracked.factoryId === key ||
+          tracked.workerAddress === key
+        ) {
+          keys.add(tracked.dispatchId);
+          keys.add(tracked.factoryId);
+          if (tracked.workerAddress !== undefined) keys.add(tracked.workerAddress);
+        }
+      }
+    }
+    for (const key of keys) {
+      if (takingOverKeys.has(key)) return true;
+    }
+    return false;
+  };
+
+  const pumpInboxOnce = async (): Promise<void> => {
+    if (disposed) return;
+    const handle = db;
+    if (handle === null) return;
+    if (takingOverKeys.size === 0 && deferredInboxIds.size > 0) deferredInboxIds.clear();
+    flushAttentionGate(false);
+    for (let processed = 0; processed < MAX_INBOX_EVENTS_PER_PUMP; processed += 1) {
+      if (disposed) return;
+      const current = db;
+      if (current === null) return;
+      const event = claimNextInboxEvent(current, {
+        now: now(),
+        ...(deferredInboxIds.size > 0 ? { excludeEventIds: [...deferredInboxIds] } : {}),
+      });
+      if (event === null) return;
+      try {
+        const summary = summaryOfEvent(event);
+        const label = summary ?? event.eventType;
+        const factoryFields = event.factoryId !== null ? { factoryId: event.factoryId } : {};
+        if (event.tier === "L0") {
+          emitSceneEvent({
+            kind: NOISE_EVENT_TYPE_RE.test(event.eventType) ? "noise_filtered" : "actor_progressed",
+            occurredAtMs: now(),
+            actorId: event.sessionKey,
+            ...factoryFields,
+            count: 1,
+            label,
+          });
+        } else if (event.tier === "L1") {
+          emitSceneEvent({
+            kind: COLLABORATING_EVENT_TYPE_RE.test(event.eventType)
+              ? "actors_collaborating"
+              : "actor_progressed",
+            occurredAtMs: now(),
+            actorId: event.sessionKey,
+            ...factoryFields,
+            count: 1,
+            label,
+          });
+        } else {
+          emitSceneEvent({
+            kind: BLOCKED_EVENT_TYPE_RE.test(event.eventType) ? "actor_blocked" : "decision_requested",
+            occurredAtMs: now(),
+            actorId: event.sessionKey,
+            ...factoryFields,
+            count: 1,
+            label,
+          });
+          if (isTakingOver(event)) {
+            releaseInboxEvent(current, event.eventId, event.claimToken ?? "", now());
+            deferredInboxIds.add(event.eventId);
+            continue;
+          }
+          if (event.factoryId !== null) {
+            const currentEpisodes = episodes;
+            if (currentEpisodes !== null) {
+              const targetFactory = event.factoryId as FactoryId;
+              const targetCell = wakeCellIdFor(event);
+              try {
+                void currentEpisodes
+                  .wake({ factoryId: targetFactory, cellId: targetCell, event: "cell.ready" })
+                  .catch((cause) => report(`episode wake failed for ${event.factoryId}`, cause));
+              } catch (cause) {
+                report(`episode wake failed for ${event.factoryId}`, cause);
+              }
+            }
+          }
+          if (
+            port !== null &&
+            !chiefInFlight &&
+            !disposed &&
+            !drained &&
+            sendChiefReport !== null
+          ) {
+            void sendChiefReport(label).catch((cause) => report("hub chief report failed", cause));
+          }
+        }
+        completeInboxEvent(current, event.eventId, event.claimToken ?? "", now());
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        try {
+          failInboxEvent(current, event.eventId, event.claimToken ?? "", {
+            error: redact(detail),
+            now: now(),
+          });
+        } catch (failCause) {
+          report("inbox event fail mark failed", failCause);
+        }
+        report("inbox event processing failed", cause);
+      }
+    }
+  };
+
+  const initializeOutboxCursor = (handle: LeaseDb): void => {
+    try {
+      let max = outboxCursor;
+      for (const card of readOutboxFromCursor(handle, 0, 1000)) {
+        if (card.status !== "pending" && card.seq > max) max = card.seq;
+      }
+      outboxCursor = max;
+    } catch (cause) {
+      report("outbox cursor init failed", cause);
+    }
+  };
+
+  const pumpOutboxOnce = async (): Promise<void> => {
+    if (disposed) return;
+    const handle = db;
+    if (handle === null) return;
+    try {
+      const cards = readOutboxFromCursor(handle, outboxCursor, 50);
+      for (const card of cards) {
+        if (card.status !== "pending") {
+          outboxCursor = Math.max(outboxCursor, card.seq);
+          continue;
+        }
+        if (!markOutboxDelivered(handle, card.seq, now())) continue;
+        outboxCursor = Math.max(outboxCursor, card.seq);
+        emitSceneEvent({
+          kind: "decision_requested",
+          occurredAtMs: now(),
+          ...(card.factoryId !== null ? { factoryId: card.factoryId } : {}),
+          count: 1,
+          label: card.conclusion,
+        });
+        try {
+          bus.emit({
+            type: "hub.outbox",
+            seq: card.seq,
+            cardId: card.cardId,
+            tier: card.tier,
+            status: "delivered",
+          });
+        } catch (cause) {
+          report("hub outbox emit failed", cause);
+        }
+      }
+    } catch (cause) {
+      report("outbox pump failed", cause);
+    }
+  };
+
+  const runInboxPump = (): void => {
+    if (disposed || inboxPump !== null) return;
+    inboxPump = (async () => {
+      try {
+        await pumpInboxOnce();
+      } catch (cause) {
+        report("inbox pump failed", cause);
+      } finally {
+        inboxPump = null;
+      }
+    })();
+  };
+
+  const runOutboxPump = (): void => {
+    if (disposed || outboxPump !== null) return;
+    outboxPump = (async () => {
+      try {
+        await pumpOutboxOnce();
+      } catch (cause) {
+        report("outbox pump failed", cause);
+      } finally {
+        outboxPump = null;
+      }
+    })();
+  };
+
+  const createFactoryOutboxIngestor = (factoryId: FactoryId): OutboxIngestor | null => {
+    const template = outboxTemplate;
+    if (template === null) return null;
+    const outboxDir = pathsFor(factoryId)?.outbox ?? template.outboxDir;
+    if (outboxDir === undefined || outboxDir.length === 0) return null;
+    return createOutboxIngestor({
+      ...template,
+      factoryId,
+      outboxDir,
+      factoryExec,
+      attentionGate,
+      now,
+      isDuplicate: (key) => {
+        const handle = db;
+        return handle !== null && hasInboxDedupeKey(handle, key);
+      },
+    });
+  };
+
+  const startFactoryOutbox = async (factoryId: FactoryId): Promise<void> => {
+    if (!eventCoreEnabled || disposed || outboxTemplate === null) return;
+    if (outboxIngestors.has(factoryId)) return;
+    const ingestor = createFactoryOutboxIngestor(factoryId);
+    if (ingestor === null) return;
+    try {
+      await ingestor.start();
+    } catch (cause) {
+      report(`outbox ingestor start failed for ${factoryId}`, cause);
+      try {
+        await ingestor.stop();
+      } catch (stopCause) {
+        report(`outbox ingestor stop failed for ${factoryId}`, stopCause);
+      }
+      return;
+    }
+    if (disposed) {
+      try {
+        await ingestor.stop();
+      } catch (cause) {
+        report(`outbox ingestor stop failed for ${factoryId}`, cause);
+      }
+      return;
+    }
+    outboxIngestors.set(factoryId, ingestor);
+  };
+
+  const startEventCore = async (): Promise<void> => {
+    if (!eventCoreEnabled || disposed) return;
+    if (hcEvents !== null) {
+      try {
+        const started = await hcEvents.start();
+        if (!started.ok) report("hc events start refused", started.code);
+      } catch (cause) {
+        report("hc events start failed", cause);
+      }
+    }
+    if (disposed) return;
+    if (outboxTemplate !== null) {
+      for (const factory of store.listFactories()) {
+        if (disposed) return;
+        await startFactoryOutbox(factory.id);
+      }
+    }
+    const handle = db;
+    if (handle !== null) initializeOutboxCursor(handle);
+    if (disposed) return;
+    if (inboxTimer === null) {
+      inboxTimer = setInterval(runInboxPump, inboxPollMs);
+      unrefTimer(inboxTimer);
+    }
+    if (outboxTimer === null) {
+      outboxTimer = setInterval(runOutboxPump, outboxPollMs);
+      unrefTimer(outboxTimer);
+    }
+  };
+
+  const recoverTrackedDispatches = async (handle: LeaseDb): Promise<void> => {
+    let persisted: TrackedDispatchRow[];
+    try {
+      persisted = listTrackedDispatches(handle);
+    } catch (cause) {
+      report("tracked dispatch recovery load failed", cause);
+      return;
+    }
+    if (persisted.length === 0) return;
+    const liveByDispatch = new Map<string, string>();
+    const liveByFactory = new Map<string, string>();
+    const listAll = factoryExec.listAllHcTerminals;
+    if (typeof listAll === "function") {
+      try {
+        const listed = await listAll.call(factoryExec);
+        if (!listed.ok) {
+          report("tracked dispatch recovery terminal listing refused", listed.code);
+        } else {
+          const detailFn = factoryExec.getHcTerminalDetail;
+          for (const terminal of listed.value.terminals) {
+            let labels: Readonly<Record<string, string>> = {};
+            if (typeof detailFn === "function") {
+              try {
+                const detail = await detailFn.call(factoryExec, terminal.address);
+                if (detail.ok) labels = detail.value.labels;
+              } catch (cause) {
+                report(`tracked dispatch recovery detail failed for ${terminal.address}`, cause);
+              }
+            }
+            const dispatchId = nonEmptyText(labels.dispatch_id);
+            if (dispatchId !== undefined) liveByDispatch.set(dispatchId, terminal.address);
+            const factoryLabel = nonEmptyText(labels.factory_id);
+            if (
+              dispatchId === undefined &&
+              factoryLabel !== undefined &&
+              labels.session_role === "orche" &&
+              !liveByFactory.has(factoryLabel)
+            ) {
+              liveByFactory.set(factoryLabel, terminal.address);
+            }
+          }
+        }
+      } catch (cause) {
+        report("tracked dispatch recovery terminal listing failed", cause);
+      }
+    }
+    for (const row of persisted) {
+      if (disposed) return;
+      const matchedAddress = liveByDispatch.get(row.dispatchId) ?? liveByFactory.get(row.factoryId);
+      const workerAddress = matchedAddress ?? row.workerAddress ?? undefined;
+      let repoHandle: string | undefined;
+      try {
+        repoHandle = listRepoMounts(handle, row.factoryId)[0]?.repoHandle;
+      } catch (cause) {
+        report("tracked dispatch recovery repo lookup failed", cause);
+      }
+      if (repoHandle === undefined) {
+        for (const [candidate, bound] of repoFactories) {
+          if (bound === row.factoryId) {
+            repoHandle = candidate;
+            break;
+          }
+        }
+      }
+      if (repoHandle === undefined) {
+        report(`tracked dispatch recovery skipped for ${row.dispatchId}: no mounted repo`, row.factoryId);
+        continue;
+      }
+      const parsedDispatch = parseDispatchId(row.dispatchId);
+      const cellId = parsedDispatch.kind === "legacy" ? "main" : parsedDispatch.cellId;
+      try {
+        const opened = await factoryExec.openWorktree({
+          repoHandle,
+          factoryId: row.factoryId,
+          cellId,
+        });
+        if (!opened.ok) {
+          report(`tracked dispatch recovery openWorktree refused for ${row.dispatchId}`, opened.code);
+          continue;
+        }
+        upsertTrackedDispatch(handle, {
+          dispatchId: row.dispatchId,
+          factoryId: row.factoryId,
+          worktreeHandle: opened.value.worktreeHandle,
+          workerAddress: workerAddress ?? null,
+          now: row.createdAt,
+        });
+        trackedDispatches.set(row.dispatchId, {
+          factoryId: row.factoryId,
+          dispatchId: row.dispatchId,
+          worktreeHandle: opened.value.worktreeHandle,
+          ...(workerAddress !== undefined ? { workerAddress } : {}),
+        });
+      } catch (cause) {
+        report(`tracked dispatch recovery openWorktree failed for ${row.dispatchId}`, cause);
+      }
+    }
+  };
+
   const ready = (async (): Promise<void> => {
     let opened: LeaseDb | null;
     try {
@@ -573,16 +1578,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureHandoffHeaderSchema(opened);
       ensureCanvasSurfaceSchema(opened);
       reclaimExpiredInboxClaims(opened, now());
-      if (options.handoffCompact !== undefined) {
-        compactor = createHandoffCompactor({
-          db: opened,
-          compact: options.handoffCompact,
-          now,
-          onError: (cause, sessionKey) => {
-            report(`handoff compaction failed for ${sessionKey}`, cause);
-          },
-        });
-      }
+      const compactFn =
+        options.handoffCompact ?? createDefaultHandoffCompactor({ brain: brainPort, target });
+      compactor = createHandoffCompactor({
+        db: opened,
+        compact: compactFn,
+        now,
+        onError: (cause, sessionKey) => {
+          report(`handoff compaction failed for ${sessionKey}`, cause);
+        },
+      });
       const persistedMounts = listRepoMounts(opened);
       if (persistedMounts.length > 0 && !disposed) {
         try {
@@ -593,14 +1598,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             if (!rehydrated.ok) {
               report("repo mount rehydrate failed", rehydrated.code);
             } else {
+              const persistedFactoryByHandle = new Map(
+                persistedMounts.map((mount) => [mount.repoHandle, mount.factoryId] as const),
+              );
               for (const entry of rehydrated.value.results) {
                 if (entry.status === "active") {
                   mountedRepos.set(entry.repoHandle, entry);
+                  repoFactories.set(
+                    entry.repoHandle,
+                    persistedFactoryByHandle.get(entry.repoHandle) ?? null,
+                  );
                 } else if (entry.status === "timeout") {
                   // A timed-out probe is transient, not evidence that the mount is stale.
                   report("repo mount rehydrate timed out", entry.repoHandle);
                 } else {
                   mountedRepos.delete(entry.repoHandle);
+                  repoFactories.delete(entry.repoHandle);
                   deleteRepoMount(opened, entry.repoHandle);
                   report("repo mount stale", entry.repoHandle);
                 }
@@ -628,10 +1641,63 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
       opened.close();
     }
+    const mountedDb = db;
+    if (mountedDb !== null && !disposed) {
+      await startEventCore();
+      if (!disposed) {
+        await recoverTrackedDispatches(mountedDb);
+      }
+      if (!disposed) {
+        await openDefaultHubMind();
+        if (!disposed) {
+          for (const factory of store.listFactories()) openDefaultFactoryMind(factory.id);
+        }
+      }
+    }
   })();
 
   const drain = async (): Promise<void> => {
     await ready;
+    drained = true;
+    if (inboxTimer !== null) {
+      clearInterval(inboxTimer);
+      inboxTimer = null;
+    }
+    if (outboxTimer !== null) {
+      clearInterval(outboxTimer);
+      outboxTimer = null;
+    }
+    const pendingInbox = inboxPump;
+    if (pendingInbox !== null) {
+      try {
+        await pendingInbox;
+      } catch (cause) {
+        report("inbox pump drain failed", cause);
+      }
+    }
+    const pendingOutbox = outboxPump;
+    if (pendingOutbox !== null) {
+      try {
+        await pendingOutbox;
+      } catch (cause) {
+        report("outbox pump drain failed", cause);
+      }
+    }
+    const pendingChief = chiefTurn;
+    if (pendingChief !== null) {
+      try {
+        await pendingChief;
+      } catch (cause) {
+        report("chief turn drain failed", cause);
+      }
+    }
+    if (compactor !== null) {
+      try {
+        await compactor.waitForIdle();
+      } catch (cause) {
+        report("handoff compactor drain failed", cause);
+      }
+    }
     await stopEpisodes();
   };
 
@@ -646,6 +1712,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       drained = false;
     } catch (cause) {
       report("episode resume failed", cause);
+      return;
+    }
+    if (eventCoreEnabled) {
+      if (inboxTimer === null) {
+        inboxTimer = setInterval(runInboxPump, inboxPollMs);
+        unrefTimer(inboxTimer);
+      }
+      if (outboxTimer === null) {
+        outboxTimer = setInterval(runOutboxPump, outboxPollMs);
+        unrefTimer(outboxTimer);
+      }
     }
   };
 
@@ -654,7 +1731,46 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     disposed = true;
     disposePromise = (async () => {
       await ready;
+      if (inboxTimer !== null) {
+        clearInterval(inboxTimer);
+        inboxTimer = null;
+      }
+      if (outboxTimer !== null) {
+        clearInterval(outboxTimer);
+        outboxTimer = null;
+      }
+      const pendingInbox = inboxPump;
+      if (pendingInbox !== null) {
+        try {
+          await pendingInbox;
+        } catch (cause) {
+          report("inbox pump drain failed", cause);
+        }
+      }
+      const pendingOutbox = outboxPump;
+      if (pendingOutbox !== null) {
+        try {
+          await pendingOutbox;
+        } catch (cause) {
+          report("outbox pump drain failed", cause);
+        }
+      }
       await stopEpisodes();
+      const chief = chiefSession;
+      chiefSession = null;
+      chiefInFlight = false;
+      if (chief !== null) {
+        try {
+          chief.cancel();
+        } catch (cause) {
+          report("chief session cancel failed", cause);
+        }
+        try {
+          await chief.close();
+        } catch (cause) {
+          report("chief session close failed", cause);
+        }
+      }
       if (hcEvents !== null) {
         try {
           await hcEvents.stop();
@@ -662,11 +1778,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           report("hc events stop failed", cause);
         }
       }
-      if (outboxIngestor !== null) {
+      for (const [factoryIdValue, ingestor] of [...outboxIngestors.entries()]) {
+        outboxIngestors.delete(factoryIdValue);
         try {
-          await outboxIngestor.stop();
+          await ingestor.stop();
         } catch (cause) {
-          report("outbox ingestor stop failed", cause);
+          report(`outbox ingestor stop failed for ${factoryIdValue}`, cause);
         }
       }
       if (mstarViewBridge !== null) {
@@ -697,18 +1814,21 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
       for (const [factoryIdValue, mindHandle] of [...cachedFactoryMinds.entries()]) {
         cachedFactoryMinds.delete(factoryIdValue);
-        try {
-          await mindHandle.close();
-        } catch (cause) {
-          report(`factory mind close failed for ${factoryIdValue}`, cause);
-        }
+        await closeMindHandle(mindHandle, `factory mind ${factoryIdValue}`);
+      }
+      for (const [factoryIdValue, client] of [...factoryMindClients.entries()]) {
+        factoryMindClients.delete(factoryIdValue);
+        await closeMindClient(client, `factory mind client ${factoryIdValue}`);
       }
       if (hubMindHandle !== null) {
-        try {
-          await hubMindHandle.close();
-        } catch (cause) {
-          report("hub mind close failed", cause);
-        }
+        const handle = hubMindHandle;
+        hubMindHandle = null;
+        await closeMindHandle(handle, "hub mind");
+      }
+      if (hubMindClient !== null) {
+        const client = hubMindClient;
+        hubMindClient = null;
+        await closeMindClient(client, "hub mind client");
       }
       const closer = closeBrain;
       closeBrain = null;
@@ -771,11 +1891,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const requested = context.worktreeRequest;
         let repoHandle = context.repoHandle ?? requested?.repoHandle;
         if (repoHandle === undefined) {
-          // Guessing among several mounted repositories could target the wrong one.
-          if (mountedRepos.size > 1) return fail("INVALID_INPUT");
-          repoHandle = mountedRepos.values().next().value?.repoHandle;
+          const candidates = [...mountedRepos.values()].filter((repo) => {
+            const bound = repoFactories.get(repo.repoHandle);
+            return bound === ctx.factoryId || bound === null || bound === undefined;
+          });
+          if (candidates.length === 0) return fail("REPO_NOT_ATTACHED");
+          // Guessing among several candidate repositories could target the wrong one.
+          if (candidates.length > 1) return fail("INVALID_INPUT");
+          repoHandle = candidates[0]!.repoHandle;
         }
-        if (repoHandle === undefined) return fail("REPO_NOT_ATTACHED");
         const baseRef = context.baseRef ?? requested?.baseRef;
         const charterText = context.charterText ?? requested?.charterText;
         const worktree = await factoryExec.createWorktree({
@@ -799,42 +1923,121 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           baseHead: head.value.head,
           now: now(),
         });
-        const labels: WorkerLabels = {
-          factory_id: ctx.factoryId,
-          order_id: ctx.orderId,
-          cell_id: ctx.cellId,
-          dispatch_id: ctx.dispatchId,
-          session_role: "worker",
-          attempt_no: String(ctx.attemptNo),
-        };
-        const worker = await factoryExec.runWorker({
-          worktreeHandle: created.worktreeHandle,
-          workerProfile: context.workerProfile,
-          task: intent.task,
-          labels,
-          ...(context.workerName !== undefined ? { name: context.workerName } : {}),
-        });
-        if (!worker.ok) {
+        const worktreeHandle = created.worktreeHandle;
+        const storedTemplates =
+          (options.readWorkTemplates
+            ? await options.readWorkTemplates()
+            : await readWorkTemplatesFile(
+                options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
+              )) ?? [];
+        const templates: readonly WorkTemplate[] =
+          storedTemplates.length > 0 ? storedTemplates : [DEFAULT_WORK_TEMPLATE];
+        const template =
+          templates.find((item) => item.templateName === undefined) ?? DEFAULT_WORK_TEMPLATE;
+
+        let binding: {
+          readonly authorityRoot: string;
+          readonly journalDir: string;
+          readonly tenant: string;
+          readonly mindId: string;
+          readonly principalId: string;
+        } | null;
+        if (options.mindcoreBindingFor !== undefined) {
+          binding = options.mindcoreBindingFor(ctx.factoryId as FactoryId, ctx.dispatchId);
+        } else {
+          const dataDir = options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
+          if (dataDir === null) {
+            await cleanup();
+            return fail("INVALID_INPUT");
+          }
+          const dirs = resolveMindDirectory(dataDir, { kind: "factory", factoryId: ctx.factoryId });
+          if (!dirs.ok) {
+            await cleanup();
+            return fail("INVALID_INPUT");
+          }
+          const mindId =
+            resolveFactoryMind(ctx.factoryId as FactoryId)?.mindId ?? `factory:${ctx.factoryId}`;
+          binding = {
+            authorityRoot: dirs.value.mindDir,
+            journalDir: dirs.value.journalDir,
+            tenant: "mstar-factory",
+            mindId,
+            principalId: `factory:${ctx.factoryId}:${ctx.dispatchId}`,
+          };
+        }
+        if (binding === null) {
           await cleanup();
-          return fail(worker.code);
+          return fail("INVALID_INPUT");
+        }
+
+        const built = buildMultiOrcheLaunchSpecs({
+          factoryId: ctx.factoryId,
+          template,
+          mindcore: {
+            authorityRoot: binding.authorityRoot,
+            journalDir: binding.journalDir,
+            tenant: binding.tenant,
+            mindId: binding.mindId,
+          },
+          instances: [
+            {
+              ...(context.workerName !== undefined ? { name: context.workerName } : {}),
+              principalId: binding.principalId,
+              orderId: ctx.orderId,
+              cellId: ctx.cellId,
+              dispatchId: ctx.dispatchId,
+              attemptNo: ctx.attemptNo,
+              task: intent.task,
+              repoHandle,
+              worktreeHandle,
+            },
+          ],
+        });
+        if (!built.ok) {
+          await cleanup();
+          return fail("INVALID_INPUT");
+        }
+        const runSession = factoryExec.runSession;
+        if (runSession === undefined) {
+          await cleanup();
+          return fail("IO_FAILED");
+        }
+        let workerResult: RunSessionResult | null = null;
+        for (const spec of built.specs) {
+          const session = await runSession(spec);
+          if (!session.ok) {
+            await cleanup();
+            return fail(session.code);
+          }
+          trackedDispatches.set(ctx.dispatchId, {
+            factoryId: ctx.factoryId,
+            dispatchId: ctx.dispatchId,
+            worktreeHandle,
+            workerAddress: session.value.address,
+          });
+          upsertTrackedDispatch(handle, {
+            dispatchId: ctx.dispatchId,
+            factoryId: ctx.factoryId,
+            worktreeHandle,
+            workerAddress: session.value.address,
+            now: now(),
+          });
+          const snapshot: WorkerSnapshot = {
+            address: session.value.address,
+            ...(session.value.name.length > 0 ? { name: session.value.name } : {}),
+            state: session.value.state,
+            labels: session.value.labels,
+          };
+          bus.emit({ type: "foreman.worker", factoryId: ctx.factoryId, worker: snapshot });
+          workerResult = session.value;
+        }
+        if (workerResult === null) {
+          await cleanup();
+          return fail("IO_FAILED");
         }
         // A worker owns the worktree from here; reclaim removes it, not this failure path.
-        const worktreeHandle = created.worktreeHandle;
         created = null;
-        trackedDispatches.set(ctx.dispatchId, {
-          factoryId: ctx.factoryId,
-          dispatchId: ctx.dispatchId,
-          worktreeHandle,
-          workerAddress: worker.value.address,
-        });
-        const snapshot: WorkerSnapshot = {
-          address: worker.value.address,
-          ...(worker.value.name.length > 0 ? { name: worker.value.name } : {}),
-          state: worker.value.state,
-          labels: worker.value.labels,
-        };
-        bus.emit({ type: "foreman.worker", factoryId: ctx.factoryId, worker: snapshot });
-        return { ok: true, workerAddress: worker.value.address };
+        return { ok: true, workerAddress: workerResult.address };
       } catch {
         await cleanup();
         return fail("IO_FAILED");
@@ -908,6 +2111,218 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  const ensureChiefSession = async (): Promise<ExternalBrainSession | null> => {
+    if (chiefSession !== null) return chiefSession;
+    const brainPort = port;
+    if (brainPort === null) return null;
+    const cwd = options.chiefCwd ?? appDataPaths(process.dataDir)?.hubState ?? null;
+    const opened = await brainPort.openSession({ target, ...(cwd !== null ? { cwd } : {}) });
+    if (!opened.ok) {
+      report("hub chief session open failed", opened.code);
+      return null;
+    }
+    if (disposed) {
+      try {
+        await opened.value.close();
+      } catch (cause) {
+        report("chief session close failed", cause);
+      }
+      return null;
+    }
+    chiefSession = opened.value;
+    return opened.value;
+  };
+
+  const runChiefTurn = async (
+    session: ExternalBrainSession,
+    prompt: string,
+    turnId: string,
+    userText: string,
+  ): Promise<void> => {
+    try {
+      const collect = async (
+        input: string,
+      ): Promise<{ readonly result: ExternalBrainResult<void>; readonly text: string }> => {
+        let text = "";
+        const result = await session.turn(input, (frame) => {
+          if (frame.kind === "text") text += frame.text;
+        });
+        return { result, text };
+      };
+      const failTurn = (detail: string): void => {
+        if (disposed) return;
+        const handle = db;
+        if (handle === null) return;
+        appendChiefMessage(handle, {
+          role: "turn-failed",
+          text: "",
+          occurredAt: new Date(now()).toISOString(),
+        });
+        report(`hub chief turn ${turnId} failed`, detail);
+      };
+      let turn = await collect(prompt);
+      if (disposed) return;
+      if (!turn.result.ok) {
+        failTurn(turn.result.message);
+        return;
+      }
+      let reply = turn.text;
+      let parsed = parseMstarIntent(reply);
+      let repaired = false;
+      if (!parsed.ok && parsed.code !== "INTENT_MISSING" && planIntentRepair(parsed, 0).needed) {
+        repaired = true;
+        turn = await collect(buildRepairPrompt(parsed));
+        if (disposed) return;
+        if (!turn.result.ok) {
+          failTurn(turn.result.message);
+          return;
+        }
+        reply = turn.text;
+        parsed = parseMstarIntent(reply);
+      }
+      if (disposed) return;
+      const handle = db;
+      if (handle === null) return;
+      const visibleText = stripIntentBlocks(reply);
+      appendChiefMessage(handle, {
+        role: "foreman",
+        text: visibleText,
+        occurredAt: new Date(now()).toISOString(),
+      });
+      await captureChiefReply(userText, visibleText);
+      if (!parsed.ok) {
+        if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
+        return;
+      }
+      if (parsed.intent.action !== "dispatch") return;
+      const intent = parsed.intent;
+      let resolvedFactory: FactoryId | null = null;
+      try {
+        resolvedFactory = options.resolveChiefDispatchTarget?.(intent) ?? null;
+        if (resolvedFactory === null) {
+          const requested = intent.cellId.trim();
+          const lowered = requested.toLowerCase();
+          const match = store
+            .listFactories()
+            .find(
+              (factory) =>
+                factory.id === requested || factory.name.trim().toLowerCase() === lowered,
+            );
+          resolvedFactory = match?.id ?? null;
+        }
+        if (resolvedFactory === null) {
+          onAlarm("CHIEF_DISPATCH_UNRESOLVED");
+          return;
+        }
+        const context =
+          options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory)) ?? null;
+        if (context === null) {
+          onAlarm("CHIEF_DISPATCH_UNRESOLVED", resolvedFactory);
+          return;
+        }
+        // The chief's cell_id names the factory; the worktree cell stays a single segment.
+        const dispatchReply = [
+          "```mstar-intent",
+          JSON.stringify({
+            v: intent.v,
+            action: intent.action,
+            cell_id: context.cellId,
+            task: intent.task,
+          }),
+          "```",
+        ].join("\n");
+        await dispatchIntent(resolvedFactory, context, dispatchReply);
+      } catch (cause) {
+        report("hub chief dispatch failed", cause);
+        onAlarm("IO_FAILED", resolvedFactory ?? undefined);
+      }
+    } catch (cause) {
+      if (!disposed) {
+        const handle = db;
+        if (handle !== null) {
+          try {
+            appendChiefMessage(handle, {
+              role: "turn-failed",
+              text: "",
+              occurredAt: new Date(now()).toISOString(),
+            });
+          } catch {
+            // The failure report below is the durable signal.
+          }
+        }
+        report(`hub chief turn ${turnId} failed`, cause);
+      }
+    } finally {
+      chiefInFlight = false;
+    }
+  };
+
+  const admitChiefTurn = async (
+    text: string,
+    mode: "user" | "event",
+  ): Promise<TurnAdmission> => {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return { status: "refused", reason: "unmeasurable" };
+    if (disposed || drained) return { status: "refused", reason: "hub-stopping" };
+    await ready;
+    if (disposed || drained) return { status: "refused", reason: "hub-stopping" };
+    const handle = db;
+    if (handle === null || port === null) return { status: "refused", reason: "unavailable" };
+    if (chiefInFlight) return { status: "busy" };
+    chiefInFlight = true;
+    let session: ExternalBrainSession | null = null;
+    try {
+      session = await ensureChiefSession();
+    } catch (cause) {
+      chiefInFlight = false;
+      report("hub chief session open failed", cause);
+      return { status: "refused", reason: "unavailable" };
+    }
+    if (disposed || drained) {
+      chiefInFlight = false;
+      return { status: "refused", reason: "hub-stopping" };
+    }
+    if (session === null) {
+      chiefInFlight = false;
+      return { status: "refused", reason: "unavailable" };
+    }
+    try {
+      chiefTurnCounter += 1;
+      const turnId = `hub_chief:${now()}:${chiefTurnCounter}`;
+      const history = listChiefMessages(handle).slice(-CHIEF_HISTORY_LIMIT);
+      const recallContext = await recallChiefContext(trimmed);
+      if (disposed || drained) {
+        chiefInFlight = false;
+        return { status: "refused", reason: "hub-stopping" };
+      }
+      const message = appendChiefMessage(handle, {
+        role: mode === "event" ? "foreman" : "human",
+        text: mode === "event" ? `[event] ${trimmed}` : trimmed,
+        occurredAt: new Date(now()).toISOString(),
+      });
+      const prompt = buildChiefPrompt(
+        history,
+        trimmed,
+        recallContext,
+        store.listFactories(),
+        mode === "event" ? "事件" : "用户",
+      );
+      const turnPromise = runChiefTurn(session, prompt, turnId, trimmed)
+        .catch((cause) => {
+          report(`hub chief turn ${turnId} failed`, cause);
+        })
+        .finally(() => {
+          if (chiefTurn === turnPromise) chiefTurn = null;
+        });
+      chiefTurn = turnPromise;
+      return { status: "admitted", turnId, humanSequence: message.sequence };
+    } catch (cause) {
+      chiefInFlight = false;
+      report("hub chief admission failed", cause);
+      return { status: "refused", reason: "unavailable" };
+    }
+  };
+
   const verifyWorkerHead = async (
     worktreeHandle: string,
     dispatchId: string,
@@ -925,7 +2340,186 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     return { ok: false, code: "BASE_HEAD_CHANGED" };
   };
 
-  const hub: LiveSingleProcessHub = {
+  const getSceneSnapshot = async (): Promise<FactorySceneIR> => {
+    await ready;
+    const generatedAtMs = now();
+    const handle = db;
+    const machines: SceneMachineIR[] = [];
+    const actors: SceneActorIR[] = [];
+    let terminals: readonly HcTerminal[] = [];
+    const listAll = factoryExec.listAllHcTerminals;
+    if (typeof listAll === "function") {
+      try {
+        const listed = await listAll.call(factoryExec);
+        if (listed.ok) {
+          for (const machine of listed.value.machines) {
+            machines.push({
+              id: machine.name,
+              ownerLabel: machine.name,
+              rawName: machine.name,
+              kind: sceneMachineKind(machine.name),
+              status: sceneMachineStatus(machine.state),
+            });
+          }
+          terminals = listed.value.terminals;
+        } else {
+          report("scene snapshot terminal listing refused", listed.code);
+        }
+      } catch (cause) {
+        report("scene snapshot terminal listing failed", cause);
+      }
+    }
+    if (terminals.length > 0) {
+      const detailFn = factoryExec.getHcTerminalDetail;
+      const details = await Promise.all(
+        terminals.map(async (terminal): Promise<HcTerminalDetail | null> => {
+          if (typeof detailFn !== "function") return null;
+          try {
+            const detail = await detailFn.call(factoryExec, terminal.address);
+            return detail.ok ? detail.value : null;
+          } catch (cause) {
+            report(`scene snapshot terminal detail failed for ${terminal.address}`, cause);
+            return null;
+          }
+        }),
+      );
+      terminals.forEach((terminal, index) => {
+        const takingOver = takingOverKeys.has(terminal.address);
+        actors.push(sceneActorFromTerminal(terminal, details[index] ?? null, takingOver));
+      });
+    }
+    const decisions: SceneDecisionIR[] = [];
+    if (handle !== null) {
+      try {
+        const inboxEvents = listInboxEvents(handle, { limit: 200 });
+        for (const card of listUnacknowledgedOutboxCards(handle, 200)) {
+          const inbox = inboxEvents.find((event) =>
+            inboxPayloadMatchesCard(
+              parseEventPayload(event.payloadJson),
+              card.cardId,
+              event.eventId,
+              event.dedupeKey,
+            ),
+          );
+          const payload = inbox === undefined ? null : parseEventPayload(inbox.payloadJson);
+          const deliverableRef = nonEmptyText(card.deliverableRef);
+          const payloadPrRef =
+            payload !== null && typeof payload.prRef === "string" ? nonEmptyText(payload.prRef) : undefined;
+          const prRef =
+            deliverableRef !== undefined && /#\d+|^https?:\/\//i.test(deliverableRef)
+              ? deliverableRef
+              : payloadPrRef;
+          const cardBundleId = nonEmptyText(card.bundleId ?? undefined);
+          const payloadBundleId =
+            payload !== null && typeof payload.bundleId === "string"
+              ? nonEmptyText(payload.bundleId)
+              : undefined;
+          const bundleId = cardBundleId ?? payloadBundleId;
+          const createdMs = Date.parse(card.createdAt);
+          decisions.push({
+            id: card.cardId,
+            ...(card.factoryId !== null ? { factoryId: card.factoryId } : {}),
+            title: card.conclusion,
+            summary: card.body,
+            options: (card.options ?? []).map((option) => ({ id: option.id, label: option.label })),
+            createdMs: Number.isNaN(createdMs) ? 0 : createdMs,
+            ...(bundleId !== undefined ? { bundleId } : {}),
+            ...(prRef !== undefined ? { prRef } : {}),
+          });
+        }
+      } catch (cause) {
+        report("scene snapshot outbox read failed", cause);
+      }
+    }
+    const factoriesList = store.listFactories();
+    let repoMounts: readonly PersistedRepoMount[] = [];
+    if (handle !== null) {
+      try {
+        repoMounts = listRepoMounts(handle);
+      } catch (cause) {
+        report("scene snapshot repo mount read failed", cause);
+      }
+    }
+    const factories: SceneFactoryIR[] = factoriesList.map((factory) => {
+      const factoryActors = actors.filter((actor) => actor.factoryId === factory.id);
+      let repoHandle = repoMounts.find((mount) => mount.factoryId === factory.id)?.repoHandle;
+      if (repoHandle === undefined) {
+        for (const [candidate, bound] of repoFactories) {
+          if (bound === factory.id) {
+            repoHandle = candidate;
+            break;
+          }
+        }
+      }
+      const mounted = repoHandle !== undefined ? mountedRepos.get(repoHandle) : undefined;
+      return {
+        id: factory.id,
+        name: factory.name,
+        ...(repoHandle !== undefined ? { repoHandle } : {}),
+        ...(mounted !== undefined
+          ? { repoDisplayName: mounted.displayName, defaultBranch: mounted.defaultBranch }
+          : {}),
+        activeActorCount: factoryActors.filter(
+          (actor) => actor.state === "working" || actor.state === "taking_over",
+        ).length,
+        pendingDecisionCount: decisions.filter((decision) => decision.factoryId === factory.id).length,
+        takingOverCount: factoryActors.filter((actor) => actor.takingOver).length,
+      };
+    });
+    const memories: SceneMemoryIR[] = [];
+    const addMemory = async (
+      mind: MindcoreHandlePort | null,
+      scope: "hub" | "factory",
+      factoryIdValue?: string,
+    ): Promise<void> => {
+      if (mind === null) return;
+      try {
+        const listed = await mind.listProfileRecords();
+        if (!listed.ok) return;
+        const pending = listed.value.filter((record) => record.status === "pending");
+        const remembered = listed.value.filter((record) => record.status !== "pending");
+        memories.push({
+          scope,
+          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+          label: mind.mindId,
+          rev: 0,
+          rememberedCount: remembered.length,
+          pendingCount: pending.length,
+          notes: remembered
+            .slice(0, 5)
+            .map((record) => (record.summary ?? record.content).slice(0, 200)),
+          candidates: pending.slice(0, 20).map((record) => ({
+            id: record.recordId,
+            scope,
+            ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+            summary: (record.summary ?? record.content).slice(0, 200),
+            kind: record.kind ?? "memory",
+            principal: mind.principalId,
+            source: "mindcore",
+            status: "pending" as const,
+          })),
+          liveConnected: true,
+        });
+      } catch (cause) {
+        report("scene snapshot mind read failed", cause);
+      }
+    };
+    await addMemory(hubMindHandle, "hub");
+    for (const factory of factoriesList) {
+      await addMemory(resolveFactoryMind(factory.id), "factory", factory.id);
+    }
+    return buildFactorySceneIR({
+      generatedAtMs,
+      machines,
+      factories,
+      actors,
+      decisions,
+      memories,
+      filteredNoiseCount: noiseFilteredCount,
+    });
+  };
+
+  const hub: LiveHub = {
     get bus() {
       return bus;
     },
@@ -951,12 +2545,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return hcEvents;
     },
     get outboxIngestor() {
-      return outboxIngestor;
+      return outboxIngestors.values().next().value ?? null;
     },
     get mstarViewBridge() {
       return mstarViewBridge;
     },
-    activeWork: () => episodes?.inFlight() ?? 0,
+    activeWork: () => {
+      let total = episodes?.inFlight() ?? 0;
+      if (chiefInFlight) total += 1;
+      if (compactor?.inFlight() === true) total += 1;
+      if (inboxPump !== null) total += 1;
+      if (outboxPump !== null) total += 1;
+      return total;
+    },
     whenReady: () => ready,
     turnActive: () => episodes?.turnActive() ?? false,
     drain,
@@ -973,6 +2574,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       try {
         await prepareFactory(created.value.id);
         store.putFactory(created.value);
+        openDefaultFactoryMind(created.value.id);
+        if (eventCoreEnabled && !disposed) await startFactoryOutbox(created.value.id);
         return created.value;
       } catch (cause) {
         report("factory creation failed", cause);
@@ -998,6 +2601,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       turnCounter += 1;
       const turnId = `${factoryId}:${Date.now()}:${turnCounter}`;
       return turn({ factoryId, turnId, text: trimmed });
+    },
+    sendChiefMessage: (text) => admitChiefTurn(text, "user"),
+    readChiefConversation: async () => {
+      await ready;
+      const handle = db;
+      if (handle === null) return null;
+      const entries = listChiefMessages(handle);
+      let humanSequence: number | null = null;
+      for (const entry of entries) {
+        if (entry.role === "human") humanSequence = entry.sequence;
+      }
+      return {
+        factoryName: "小星",
+        entries,
+        turn: { inFlight: chiefInFlight, humanSequence },
+      };
     },
     cancelTurn: async (factoryId) => {
       await episodes?.cancelTurn?.(factoryId);
@@ -1038,13 +2657,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const handle = db;
       if (handle !== null) ensureIntentTables(handle);
     },
-    attachRepo: async (path) => {
+    attachRepo: async (path, factoryIdValue) => {
       const result = await factoryExec.attachRepo(path);
       if (result.ok) {
         mountedRepos.set(result.value.repoHandle, result.value);
+        repoFactories.set(result.value.repoHandle, factoryIdValue ?? null);
         const handle = db;
         if (handle !== null) {
-          upsertRepoMount(handle, { repoHandle: result.value.repoHandle, path, now: now() });
+          upsertRepoMount(handle, {
+            repoHandle: result.value.repoHandle,
+            path,
+            factoryId: factoryIdValue ?? null,
+            now: now(),
+          });
         }
       }
       return result;
@@ -1054,9 +2679,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (result.ok) {
         const handle = db;
         const pathByHandle = new Map<string, string>();
+        const factoryByHandle = new Map<string, string | null>();
         if (handle !== null) {
           for (const row of listRepoMounts(handle)) {
             pathByHandle.set(row.repoHandle, row.path);
+            factoryByHandle.set(row.repoHandle, row.factoryId);
           }
         }
         for (const entry of entries) {
@@ -1065,12 +2692,24 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         for (const entry of result.value.results) {
           if (entry.status === "active") {
             mountedRepos.set(entry.repoHandle, entry);
+            const boundFactory = factoryByHandle.get(entry.repoHandle);
+            if (boundFactory !== undefined) {
+              repoFactories.set(entry.repoHandle, boundFactory);
+            } else if (!repoFactories.has(entry.repoHandle)) {
+              repoFactories.set(entry.repoHandle, null);
+            }
             const path = pathByHandle.get(entry.repoHandle);
             if (handle !== null && path !== undefined) {
-              upsertRepoMount(handle, { repoHandle: entry.repoHandle, path, now: now() });
+              upsertRepoMount(handle, {
+                repoHandle: entry.repoHandle,
+                path,
+                factoryId: repoFactories.get(entry.repoHandle) ?? null,
+                now: now(),
+              });
             }
           } else if (entry.status === "stale") {
             mountedRepos.delete(entry.repoHandle);
+            repoFactories.delete(entry.repoHandle);
             if (handle !== null) deleteRepoMount(handle, entry.repoHandle);
           }
           // timeout: retain the persisted row and any existing in-memory mount for a later retry.
@@ -1083,17 +2722,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (result.ok) {
         mountedRepos.set(result.value.repoHandle, result.value);
         const storeHandle = db;
-        if (storeHandle !== null) {
-          const existing = listRepoMounts(storeHandle).find(
-            (entry) => entry.repoHandle === result.value.repoHandle,
-          );
-          if (existing !== undefined) {
-            upsertRepoMount(storeHandle, {
-              repoHandle: result.value.repoHandle,
-              path: existing.path,
-              now: now(),
-            });
-          }
+        const existing =
+          storeHandle === null
+            ? undefined
+            : listRepoMounts(storeHandle).find(
+                (entry) => entry.repoHandle === result.value.repoHandle,
+              );
+        if (!repoFactories.has(result.value.repoHandle)) {
+          repoFactories.set(result.value.repoHandle, existing?.factoryId ?? null);
+        }
+        if (storeHandle !== null && existing !== undefined) {
+          upsertRepoMount(storeHandle, {
+            repoHandle: result.value.repoHandle,
+            path: existing.path,
+            factoryId: repoFactories.get(result.value.repoHandle) ?? null,
+            now: now(),
+          });
         }
       }
       return result;
@@ -1102,12 +2746,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const result = await factoryExec.detachRepo(handle);
       if (result.ok) {
         mountedRepos.delete(handle);
+        repoFactories.delete(handle);
         const storeHandle = db;
         if (storeHandle !== null) deleteRepoMount(storeHandle, handle);
       }
       return result;
     },
-    listMountedRepos: () => [...mountedRepos.values()],
+    listMountedRepos: (factoryIdValue) => {
+      const repos = [...mountedRepos.values()];
+      if (factoryIdValue === undefined) return repos;
+      return repos.filter((repo) => {
+        const bound = repoFactories.get(repo.repoHandle);
+        return bound === factoryIdValue || bound === null || bound === undefined;
+      });
+    },
     createWorktree: (request) => factoryExec.createWorktree(request),
     openWorktree: (request) => factoryExec.openWorktree(request),
     worktreeStatus: (handle) => factoryExec.worktreeStatus(handle),
@@ -1124,6 +2776,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const worker = result.value.workers.find(
           (item) => item.labels.dispatch_id === tracked.dispatchId,
         );
+        const takingOver =
+          takingOverKeys.has(tracked.dispatchId) ||
+          takingOverKeys.has(tracked.factoryId) ||
+          (tracked.workerAddress !== undefined && takingOverKeys.has(tracked.workerAddress)) ||
+          (worker?.address !== undefined && takingOverKeys.has(worker.address));
+        // TAKING_OVER pauses automatic head verification and reclaim until handback.
+        if (takingOver) continue;
         // Same live-state definition as `workerActivityFor`: finished, exited and closed are gone.
         if (
           worker !== undefined &&
@@ -1177,14 +2836,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         } catch (cause) {
           report("worker exit attention gate ingest failed", cause);
         }
-      }
-      if (ingestedExit) {
-        try {
-          attentionGate.flush(now());
-        } catch (cause) {
-          report("worker exit attention gate flush failed", cause);
+        const storeHandle = db;
+        if (storeHandle !== null) {
+          try {
+            deleteTrackedDispatch(storeHandle, tracked.dispatchId);
+          } catch (cause) {
+            report("tracked dispatch delete failed", cause);
+          }
         }
       }
+      if (ingestedExit) flushAttentionGate(true);
       return result;
     },
     readWorker: (request) => factoryExec.readWorker(request),
@@ -1267,12 +2928,94 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     hubMind: () => hubMindHandle,
     factoryMind: resolveFactoryMind,
+    getSceneSnapshot,
+    subscribeSceneEvents: (listener) => {
+      sceneListeners.add(listener);
+      return () => {
+        sceneListeners.delete(listener);
+      };
+    },
+    setTakingOver: async (actorId, flag) => {
+      const keys = await takingOverScopeFor(actorId);
+      if (flag) {
+        for (const key of keys) takingOverKeys.add(key);
+      } else {
+        for (const key of keys) takingOverKeys.delete(key);
+        deferredInboxIds.clear();
+      }
+      emitSceneEvent({
+        kind: "takeover_changed",
+        occurredAtMs: now(),
+        actorId,
+        label: flag ? "你正在亲自处理" : "交还给团队",
+      });
+      if (!flag && eventCoreEnabled && !disposed && !drained) runInboxPump();
+      return { ok: true, value: { actorId, takingOver: flag } };
+    },
+    listAllHcTerminals: async () => {
+      const fn = factoryExec.listAllHcTerminals;
+      if (typeof fn !== "function") return { ok: false, code: "HC_UNAVAILABLE" };
+      try {
+        return await fn.call(factoryExec);
+      } catch (cause) {
+        report("listAllHcTerminals failed", cause);
+        return { ok: false, code: "HC_UNAVAILABLE" };
+      }
+    },
+    getHcTerminalDetail: async (address) => {
+      const fn = factoryExec.getHcTerminalDetail;
+      if (typeof fn !== "function") return { ok: false, code: "HC_UNAVAILABLE" };
+      try {
+        return await fn.call(factoryExec, address);
+      } catch (cause) {
+        report("getHcTerminalDetail failed", cause);
+        return { ok: false, code: "HC_UNAVAILABLE" };
+      }
+    },
+    herdrFocus: async (address) => {
+      const fn = factoryExec.herdrFocus;
+      if (typeof fn !== "function") return { ok: false, code: "HERDR_UNAVAILABLE" };
+      let result: FactoryExecResult<HerdrFocusResult>;
+      try {
+        result = await fn.call(factoryExec, address);
+      } catch (cause) {
+        report("herdrFocus failed", cause);
+        return { ok: false, code: "HERDR_UNAVAILABLE" };
+      }
+      if (result.ok && result.value.focused) {
+        const actorId = result.value.address.length > 0 ? result.value.address : address;
+        const scope = new Set<string>([actorId, address]);
+        for (const candidate of [actorId, address]) {
+          for (const key of await takingOverScopeFor(candidate)) scope.add(key);
+        }
+        for (const key of scope) takingOverKeys.add(key);
+        emitSceneEvent({
+          kind: "takeover_changed",
+          occurredAtMs: now(),
+          actorId,
+          label: "你正在亲自处理",
+        });
+      }
+      return result;
+    },
+    listHerdrTemplates: async () => {
+      const fn = factoryExec.listHerdrTemplates;
+      if (typeof fn !== "function") return { ok: false, code: "HERDR_UNAVAILABLE" };
+      try {
+        return await fn.call(factoryExec);
+      } catch (cause) {
+        report("listHerdrTemplates failed", cause);
+        return { ok: false, code: "HERDR_UNAVAILABLE" };
+      }
+    },
   };
+
+  sendChiefReport = (text) => admitChiefTurn(text, "event");
 
   return { hub, ready };
 }
 
-export function createSingleProcessHub(options: Partial<SingleProcessHubOptions> = {}): LiveSingleProcessHub {
+export function createSingleProcessHub(options: Partial<SingleProcessHubOptions> = {}): LiveHub {
   return build(options).hub;
 }
 
@@ -1295,8 +3038,8 @@ export function holdSingleProcessHub(options: Partial<SingleProcessHubOptions> =
 }
 
 /** The most recently held live runtime, or null when none is mounted. */
-export function currentSingleProcessHub(): LiveSingleProcessHub | null {
-  let current: LiveSingleProcessHub | null = null;
+export function currentSingleProcessHub(): LiveHub | null {
+  let current: LiveHub | null = null;
   for (const hub of heldRuntime) current = hub;
   return current;
 }

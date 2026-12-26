@@ -31,6 +31,12 @@ import type {
   ExternalBrainTarget,
   ExternalBrainUsage,
 } from "../../../packages/hub/src/external-brain-port.ts";
+import {
+  truncateUtf8Bytes,
+  type HandoffCompactionRequest,
+  type HandoffCompactorFn,
+} from "../../../packages/hub/src/handoff-header.ts";
+import { utf8ByteLength } from "../../../packages/hub/src/mindcore-port.ts";
 
 /** The session surface this adapter needs from an `agents-hub` session. */
 export type AgentsHubBrainSession = Pick<
@@ -340,17 +346,39 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
     async openSession(request: ExternalBrainOpenRequest) {
       const runtime = await runtimeOrRefresh(request.target, "turn");
       if ("ok" in runtime) return runtime;
+      let model: ContractView["model"];
+      if (request.model) {
+        const reasoningEffort =
+          request.reasoningBudget !== undefined
+            ? (request.model.reasoningEffort ?? request.reasoningBudget)
+            : request.model.reasoningEffort;
+        model = {
+          modelId: request.model.modelId,
+          ...(request.model.provider ? { provider: request.model.provider } : {}),
+          ...(reasoningEffort != null ? { reasoningEffort } : {}),
+        };
+      } else if (request.reasoningBudget !== undefined) {
+        try {
+          const catalog = await hub.listModels(runtime);
+          const defaultModel = catalog.defaultModel;
+          if (typeof defaultModel === "string" && defaultModel.length > 0) {
+            const defaultProvider = catalog.defaultProvider;
+            model = {
+              modelId: defaultModel,
+              ...(typeof defaultProvider === "string" && defaultProvider.length > 0
+                ? { provider: defaultProvider }
+                : {}),
+              reasoningEffort: request.reasoningBudget,
+            };
+          }
+        } catch {
+          // A catalog refusal keeps the session openable without an explicit model.
+        }
+      }
       const contract: ContractView = {
         profile: "agentic",
         ...(request.cwd ? { cwd: request.cwd } : {}),
-        ...(request.model
-          ? {
-              model: {
-                modelId: request.model.modelId,
-                ...(request.model.provider ? { provider: request.model.provider } : {}),
-              },
-            }
-          : {}),
+        ...(model !== undefined ? { model } : {}),
       };
       try {
         if (request.cwd) await io.mkdir(request.cwd, { recursive: true });
@@ -369,5 +397,101 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
         return refusal(error, "probe");
       }
     },
+  };
+}
+
+const DEFAULT_HANDOFF_COMPACT_TIMEOUT_MS = 30_000;
+
+function handoffCompactionPrompt(request: HandoffCompactionRequest): string {
+  return [
+    `Summarize the previous handoff header and transcript into at most ${request.maxBytes} UTF-8 bytes.`,
+    `Use a concise low-effort summary (reasoning budget: ${request.reasoningBudget}); output only the summary body.`,
+    "You MUST preserve all constraints, decisions, file paths, TODOs, failures, and open questions.",
+    "",
+    "Previous handoff header:",
+    request.previousHeader ?? "(none)",
+    "",
+    "Transcript:",
+    request.transcript,
+  ].join("\n");
+}
+
+/** Deterministic fallback: cap the previous header so recent transcript keeps budget. */
+function fallbackHandoffHeader(
+  previousHeader: string | null | undefined,
+  transcript: string,
+  maxBytes: number,
+): string {
+  const limit = Math.floor(maxBytes);
+  if (limit <= 0) return "";
+  if (previousHeader == null || previousHeader.length === 0) {
+    return truncateUtf8Bytes(transcript, limit);
+  }
+  const headerBudget = Math.max(0, Math.floor((limit - 1) / 2));
+  const header = truncateUtf8Bytes(previousHeader, headerBudget);
+  const separatorBytes = header.length > 0 ? 1 : 0;
+  const transcriptBudget = limit - utf8ByteLength(header) - separatorBytes;
+  if (transcriptBudget <= 0) return truncateUtf8Bytes(transcript, limit);
+  const body = truncateUtf8Bytes(transcript, transcriptBudget);
+  return header.length > 0 ? `${header}\n${body}` : body;
+}
+
+/**
+ * Builds the default `0.6E` handoff compactor over an `ExternalBrainPort`: one
+ * low-effort background session per compaction, bounded by `timeoutMs`, with a
+ * deterministic `truncateUtf8Bytes` fallback on any failure, empty reply, or timeout.
+ */
+export function createDefaultHandoffCompactor(input: {
+  readonly brain: ExternalBrainPort;
+  readonly target: ExternalBrainTarget;
+  readonly timeoutMs?: number;
+}): HandoffCompactorFn {
+  const timeoutMs = input.timeoutMs ?? DEFAULT_HANDOFF_COMPACT_TIMEOUT_MS;
+  return async (request: HandoffCompactionRequest): Promise<string> => {
+    const fallback = fallbackHandoffHeader(request.previousHeader, request.transcript, request.maxBytes);
+    let session: ExternalBrainSession | null = null;
+    try {
+      const opened = await input.brain.openSession({ target: input.target, reasoningBudget: "low" });
+      if (!opened.ok) return fallback;
+      const active = opened.value;
+      session = active;
+      const controller = new AbortController();
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          active.cancel();
+          resolve(null);
+        }, timeoutMs);
+      });
+      const chunks: string[] = [];
+      const turn = active
+        .turn(
+          handoffCompactionPrompt(request),
+          (frame) => {
+            if (frame.kind === "text") chunks.push(frame.text);
+          },
+          controller.signal,
+        )
+        .catch(() => null);
+      const result = await Promise.race([turn, timeout]);
+      clearTimeout(timer);
+      if (timedOut || result === null || !result.ok) return fallback;
+      const trimmed = chunks.join("").trim();
+      if (trimmed.length === 0) return fallback;
+      return truncateUtf8Bytes(trimmed, request.maxBytes);
+    } catch {
+      return fallback;
+    } finally {
+      if (session !== null) {
+        try {
+          await session.close();
+        } catch {
+          // Best-effort close; the fallback or summary is already decided.
+        }
+      }
+    }
   };
 }

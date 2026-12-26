@@ -4,19 +4,27 @@ import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import { createBus } from "./bus.js";
 import {
   acknowledgeOutboxCard,
+  appendChiefMessage,
   appendOutboxCard,
   claimNextInboxEvent,
   completeInboxEvent,
   createAttentionGate,
   createSessionScheduler,
+  deleteTrackedDispatch,
   enqueueInboxEvent,
   ensureHubEventSchema,
   failInboxEvent,
+  hasInboxDedupeKey,
   L2_MAX_CHARS,
+  listChiefMessages,
   listInboxEvents,
+  listTrackedDispatches,
+  listUnacknowledgedOutboxCards,
   markOutboxDelivered,
   readOutboxFromCursor,
   reclaimExpiredInboxClaims,
+  releaseInboxEvent,
+  upsertTrackedDispatch,
   type OutboxOption,
 } from "./hub-events.js";
 
@@ -267,6 +275,58 @@ describe("hub event schema and inbox", () => {
     }
   });
 
+  it("releaseInboxEvent returns a claimed event to pending without incrementing attempts", () => {
+    const db = memoryDb();
+    try {
+      const evt = enqueueInboxEvent(db, {
+        dedupeKey: "release-1",
+        sessionKey: "s-1",
+        factoryId: "factory-1",
+        source: "worker",
+        eventType: "decision.required",
+        tier: "L2",
+        payload: { summary: "Deferred during takeover" },
+        now: 1_000,
+      }).event;
+      const claimed = claimNextInboxEvent(db, { now: 1_000, leaseMs: 5_000 });
+      expect(claimed?.eventId).toBe(evt.eventId);
+      expect(claimed?.attempts).toBe(1);
+      expect(releaseInboxEvent(db, evt.eventId, claimed!.claimToken!, 1_100)).toBe(true);
+      expect(releaseInboxEvent(db, evt.eventId, "stale-token", 1_200)).toBe(false);
+      expect(listInboxEvents(db)[0]).toMatchObject({
+        eventId: evt.eventId,
+        status: "pending",
+        claimToken: null,
+        claimExpiresAt: null,
+        attempts: 1,
+      });
+      const reclaimed = claimNextInboxEvent(db, { now: 2_000, leaseMs: 5_000 });
+      expect(reclaimed?.eventId).toBe(evt.eventId);
+      expect(reclaimed?.attempts).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports whether a dedupe key already exists in hub_inbox", () => {
+    const db = memoryDb();
+    try {
+      expect(hasInboxDedupeKey(db, "missing")).toBe(false);
+      enqueueInboxEvent(db, {
+        dedupeKey: "present-key",
+        sessionKey: "s-1",
+        source: "worker",
+        eventType: "task.done",
+        tier: "L1",
+        payload: {},
+      });
+      expect(hasInboxDedupeKey(db, "present-key")).toBe(true);
+      expect(hasInboxDedupeKey(db, "other-key")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
   it("filters inbox events by factoryId, tier, sessionKey, status, and limit", () => {
     const db = memoryDb();
     try {
@@ -303,6 +363,128 @@ describe("hub event schema and inbox", () => {
 
       expect(listInboxEvents(db, { factoryId: "factory-1", tier: "L2" })).toHaveLength(1);
       expect(listInboxEvents(db, { limit: 2 })).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("hub chief messages", () => {
+  it("keeps the chief message schema idempotent when ensured twice", () => {
+    const db = memoryDb();
+    try {
+      ensureHubEventSchema(db);
+      ensureHubEventSchema(db);
+      expect(listChiefMessages(db)).toEqual([]);
+      const appended = appendChiefMessage(db, {
+        role: "human",
+        text: "status?",
+        occurredAt: "2026-12-26T00:00:00.000Z",
+      });
+      expect(appended.sequence).toBeGreaterThan(0);
+      expect(listChiefMessages(db)).toEqual([appended]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("appends and lists chief messages in ascending sequence order", () => {
+    const db = memoryDb();
+    try {
+      const first = appendChiefMessage(db, {
+        role: "human",
+        text: "帮我看看进度",
+        occurredAt: "2026-12-26T00:00:01.000Z",
+      });
+      const second = appendChiefMessage(db, {
+        role: "foreman",
+        text: "一切正常",
+        occurredAt: "2026-12-26T00:00:02.000Z",
+      });
+      const third = appendChiefMessage(db, {
+        role: "turn-failed",
+        text: "",
+        occurredAt: "2026-12-26T00:00:03.000Z",
+      });
+      expect(first.sequence).toBeLessThan(second.sequence);
+      expect(second.sequence).toBeLessThan(third.sequence);
+      expect(listChiefMessages(db)).toEqual([first, second, third]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("round-trips every chief message role", () => {
+    const db = memoryDb();
+    try {
+      const roles = ["human", "foreman", "turn-failed"] as const;
+      for (const role of roles) {
+        appendChiefMessage(db, {
+          role,
+          text: `role-${role}`,
+          occurredAt: "2026-12-26T00:00:00.000Z",
+        });
+      }
+      expect(listChiefMessages(db).map((entry) => entry.role)).toEqual([...roles]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("hub tracked dispatches", () => {
+  it("persists, upserts and deletes tracked dispatch rows", () => {
+    const db = memoryDb();
+    try {
+      upsertTrackedDispatch(db, {
+        dispatchId: "o1/c1/1",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-1",
+        workerAddress: "local/t1",
+        now: 1_000,
+      });
+      upsertTrackedDispatch(db, {
+        dispatchId: "o1/c1/2",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-2",
+        now: 2_000,
+      });
+      expect(listTrackedDispatches(db)).toEqual([
+        {
+          dispatchId: "o1/c1/1",
+          factoryId: "factory-1",
+          worktreeHandle: "wt-1",
+          workerAddress: "local/t1",
+          createdAt: 1_000,
+        },
+        {
+          dispatchId: "o1/c1/2",
+          factoryId: "factory-1",
+          worktreeHandle: "wt-2",
+          workerAddress: null,
+          createdAt: 2_000,
+        },
+      ]);
+
+      const updated = upsertTrackedDispatch(db, {
+        dispatchId: "o1/c1/1",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-1b",
+        workerAddress: null,
+        now: 3_000,
+      });
+      expect(updated).toEqual({
+        dispatchId: "o1/c1/1",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-1b",
+        workerAddress: null,
+        createdAt: 1_000,
+      });
+      expect(listTrackedDispatches(db)[0]).toEqual(updated);
+
+      expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(true);
+      expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(false);
+      expect(listTrackedDispatches(db).map((row) => row.dispatchId)).toEqual(["o1/c1/2"]);
     } finally {
       db.close();
     }
@@ -453,6 +635,77 @@ describe("hub outbox and L2 invariants", () => {
       expect(readOutboxFromCursor(db, 0)).toHaveLength(0);
     } finally {
       db.close();
+    }
+  });
+
+  it("persists bundle_id on hub_outbox and migrates legacy tables idempotently", () => {
+    const db = memoryDb();
+    try {
+      const appended = appendOutboxCard(db, {
+        cardId: "card-bundle",
+        factoryId: "factory-1",
+        tier: "L2",
+        conclusion: "Ship v0.5?",
+        deliverableRef: "org/repo#405",
+        bundleId: "bundle-405",
+        body: "Review bundle attached.",
+        now: 1_000,
+      });
+      expect(appended.ok && appended.card.bundleId).toBe("bundle-405");
+      const listed = listUnacknowledgedOutboxCards(db);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        cardId: "card-bundle",
+        deliverableRef: "org/repo#405",
+        bundleId: "bundle-405",
+      });
+    } finally {
+      db.close();
+    }
+
+    // Legacy table without bundle_id: ensureHubEventSchema migrates and is idempotent.
+    const legacy = openStore(":memory:");
+    const legacyDb: LeaseDb = { path: ":memory:", connection: legacy, close: () => legacy.close() };
+    try {
+      legacy.exec(`
+        CREATE TABLE hub_outbox (
+          seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+          card_id          TEXT NOT NULL UNIQUE,
+          factory_id       TEXT,
+          tier             TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
+          conclusion       TEXT NOT NULL,
+          deliverable_ref  TEXT,
+          body             TEXT NOT NULL,
+          options_json     TEXT,
+          status           TEXT NOT NULL CHECK (status IN ('pending','delivered','acknowledged')) DEFAULT 'pending',
+          created_at       TEXT NOT NULL,
+          delivered_at     TEXT,
+          acknowledged_at  TEXT
+        );
+        INSERT INTO hub_outbox (card_id, tier, conclusion, body, status, created_at)
+        VALUES ('legacy-card', 'L2', 'Legacy decision', 'Old body', 'pending', '2026-01-01T00:00:00.000Z');
+      `);
+      ensureHubEventSchema(legacyDb);
+      ensureHubEventSchema(legacyDb);
+      const columns = legacy.prepare("PRAGMA table_info(hub_outbox)").all() as unknown as readonly {
+        readonly name: string;
+      }[];
+      expect(columns.filter((column) => column.name === "bundle_id")).toHaveLength(1);
+      const migrated = readOutboxFromCursor(legacyDb, 0);
+      expect(migrated).toMatchObject([
+        { cardId: "legacy-card", bundleId: null, conclusion: "Legacy decision" },
+      ]);
+      const appended = appendOutboxCard(legacyDb, {
+        cardId: "card-after-migration",
+        tier: "L2",
+        conclusion: "New decision",
+        bundleId: "bundle-new",
+        body: "New body",
+        now: 2_000,
+      });
+      expect(appended.ok && appended.card.bundleId).toBe("bundle-new");
+    } finally {
+      legacyDb.close();
     }
   });
 });
@@ -677,6 +930,10 @@ describe("zero-LLM attention gate", () => {
       });
       expect(JSON.parse(inboxRows.find((r) => r.eventType === "task.completed")!.payloadJson)).toEqual({
         passed: 12,
+        summary: "Tests green",
+        count: 1,
+        firstAt: 10_000,
+        lastAt: 10_000,
       });
 
       const outboxRows = readOutboxFromCursor(db, 0);
@@ -692,6 +949,43 @@ describe("zero-LLM attention gate", () => {
       expect(outboxEvents).toEqual([
         { seq: outboxRows[0]!.seq, cardId: "card-persist-1", tier: "L2" },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("persistInbox retains summary alongside an object payload", () => {
+    const db = memoryDb();
+    try {
+      const gate = createAttentionGate({ db, cooldownMs: 0, batchWindowMs: 0, now: () => 1_000 });
+      gate.ingest({
+        sessionKey: "s-1",
+        factoryId: "f-1",
+        cardId: "card-summary-1",
+        source: "worker",
+        eventType: "decision.required",
+        summary: "Ship v0.4?",
+        payload: { ticket: "REL-1", nested: { ok: true } },
+        options: [{ id: "yes", label: "Ship" }],
+        at: 1_000,
+      });
+      const flushed = gate.flush(1_000);
+      expect(flushed.l2Interrupts.map((item) => item.cardId)).toEqual(["card-summary-1"]);
+      const row = listInboxEvents(db)[0];
+      expect(row?.tier).toBe("L2");
+      expect(JSON.parse(row!.payloadJson)).toEqual({
+        ticket: "REL-1",
+        nested: { ok: true },
+        summary: "Ship v0.4?",
+        count: 1,
+        firstAt: 1_000,
+        lastAt: 1_000,
+      });
+      expect(readOutboxFromCursor(db, 0)[0]).toMatchObject({
+        cardId: "card-summary-1",
+        conclusion: "Ship v0.4?",
+        bundleId: null,
+      });
     } finally {
       db.close();
     }

@@ -273,6 +273,8 @@ export interface HcEventConsumerOptions {
   readonly maxBuffer?: number;
   readonly pollIntervalMs?: number;
   readonly attentionGate?: AttentionGate;
+  /** Resolves the owning factory for a terminal address when `factoryId` is absent. */
+  readonly resolveFactoryForAddress?: (address: string) => string | null | Promise<string | null>;
   readonly onForeground?: (event: HcForegroundEvent) => void;
   readonly onShellFallback?: (event: HcShellFallbackEvent) => void;
   readonly onReadinessTimeout?: (event: HcReadinessTimeoutEvent) => void;
@@ -365,8 +367,64 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
   let readinessTimeouts = 0;
 
   const pendingReadiness = new Map<string, PendingReadinessEntry>();
+  const resolvedFactoryByAddress = new Map<string, string>();
 
   const sessionKey = options.factoryId ?? "default";
+
+  const lookupFactory = async (address: string): Promise<string | null> => {
+    if (options.factoryId !== undefined) return options.factoryId;
+    if (address.length === 0 || address === "unknown") return null;
+    const cached = resolvedFactoryByAddress.get(address);
+    if (cached !== undefined) return cached;
+    const resolver = options.resolveFactoryForAddress;
+    if (resolver === undefined) return null;
+    try {
+      const resolved = await resolver(address);
+      if (typeof resolved === "string" && resolved.length > 0) {
+        resolvedFactoryByAddress.set(address, resolved);
+        return resolved;
+      }
+    } catch {
+      // An unresolved address keeps the session-scoped fallback key.
+    }
+    return null;
+  };
+
+  const lookupFactorySync = (address: string): string | null => {
+    if (options.factoryId !== undefined) return options.factoryId;
+    if (address.length === 0 || address === "unknown") return null;
+    const cached = resolvedFactoryByAddress.get(address);
+    if (cached !== undefined) return cached;
+    const resolver = options.resolveFactoryForAddress;
+    if (resolver === undefined) return null;
+    try {
+      const resolved = resolver(address);
+      if (typeof resolved === "string" && resolved.length > 0) {
+        resolvedFactoryByAddress.set(address, resolved);
+        return resolved;
+      }
+      if (resolved instanceof Promise) {
+        void resolved.then(
+          (value) => {
+            if (typeof value === "string" && value.length > 0) {
+              resolvedFactoryByAddress.set(address, value);
+            }
+          },
+          () => undefined,
+        );
+      }
+    } catch {
+      // Fall through to the session-scoped key.
+    }
+    return null;
+  };
+
+  const resolvePendingReadinessFactories = async (): Promise<void> => {
+    if (options.factoryId !== undefined || options.resolveFactoryForAddress === undefined) return;
+    for (const address of pendingReadiness.keys()) {
+      await lookupFactory(address);
+    }
+  };
 
   const checkReadiness = (at: number = now()): readonly HcReadinessTimeoutEvent[] => {
     const expired: HcReadinessTimeoutEvent[] = [];
@@ -383,15 +441,17 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
         requiredWaitMs: entry.requiredWaitMs,
       };
       expired.push(timeoutEvent);
+      const factoryId = lookupFactorySync(address);
+      const key = factoryId ?? sessionKey;
       options.attentionGate?.ingest({
-        sessionKey,
-        ...(options.factoryId !== undefined ? { factoryId: options.factoryId } : {}),
+        sessionKey: key,
+        ...(factoryId !== null ? { factoryId } : {}),
         nodeKey: address,
         source: "hc.events",
         eventType: "session.readiness_timeout",
         explicitTier: "L2",
         summary: `session ${address} (${entry.profile}) missed initial idle after ${waitedMs}ms`,
-        dedupeKey: `session.readiness_timeout:${sessionKey}:${address}:${entry.startedAt}`,
+        dedupeKey: `session.readiness_timeout:${key}:${address}:${entry.startedAt}`,
         payload: timeoutEvent,
         at,
       });
@@ -413,6 +473,9 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
     const type = eventTypeOf(event);
     const address = extractAddress(event);
     const at = now();
+    const resolvedFactory = await lookupFactory(address);
+    const factoryKey = resolvedFactory ?? sessionKey;
+    const factoryField = resolvedFactory !== null ? { factoryId: resolvedFactory } : {};
 
     if (isReadinessSignal(event, type) && address !== "unknown") {
       pendingReadiness.delete(address);
@@ -426,8 +489,8 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
         raw: event,
       };
       options.attentionGate?.ingest({
-        sessionKey,
-        ...(options.factoryId !== undefined ? { factoryId: options.factoryId } : {}),
+        sessionKey: factoryKey,
+        ...factoryField,
         nodeKey: address,
         source: "hc.events",
         eventType: "foreground",
@@ -463,19 +526,19 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
         shellFallbacks += 1;
         const fallbackEvent: HcShellFallbackEvent = {
           address,
-          ...(options.factoryId !== undefined ? { factoryId: options.factoryId } : {}),
+          ...(resolvedFactory !== null ? { factoryId: resolvedFactory } : {}),
           argv: resolvedArgv,
           raw: event,
         };
         options.attentionGate?.ingest({
-          sessionKey,
-          ...(options.factoryId !== undefined ? { factoryId: options.factoryId } : {}),
+          sessionKey: factoryKey,
+          ...factoryField,
           nodeKey: address,
           source: "hc.events",
           eventType: "session.shell_fallback",
           explicitTier: "L2",
           summary: `session ${address} restarted into shell fallback (${resolvedArgv.join(" ") || "unknown"})`,
-          dedupeKey: `session.shell_fallback:${sessionKey}:${address}:${at}`,
+          dedupeKey: `session.shell_fallback:${factoryKey}:${address}:${at}`,
           payload: { address, argv: resolvedArgv },
           at,
         });
@@ -486,8 +549,8 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
 
     forwarded += 1;
     options.attentionGate?.ingest({
-      sessionKey,
-      ...(options.factoryId !== undefined ? { factoryId: options.factoryId } : {}),
+      sessionKey: factoryKey,
+      ...factoryField,
       nodeKey: address,
       source: "hc.events",
       eventType: type || "hc.event",
@@ -514,6 +577,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
 
   const pollOnce = async (): Promise<HcPollResult> => {
     if (stopped || subscriptionId === null || polling || options.factoryExec.drainHcEvents === undefined) {
+      await resolvePendingReadinessFactories();
       checkReadiness();
       return { drainedCount: 0, dropped: 0 };
     }
@@ -522,6 +586,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
       const activeId = subscriptionId;
       const result = await options.factoryExec.drainHcEvents({ subscriptionId: activeId });
       if (!result.ok) {
+        await resolvePendingReadinessFactories();
         checkReadiness();
         return { drainedCount: 0, dropped: 0 };
       }
@@ -535,6 +600,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
         }
         await options.factoryExec.stopHcEvents?.({ subscriptionId: activeId });
       }
+      await resolvePendingReadinessFactories();
       checkReadiness();
       return { drainedCount: processed, dropped: result.value.dropped };
     } finally {

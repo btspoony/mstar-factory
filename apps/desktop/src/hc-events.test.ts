@@ -248,6 +248,38 @@ test("unwraps hc 0.1.23 JSON-RPC 2.0 event envelopes and ignores snapshot/heartb
   expect(consumer.stats().totalEvents).toBe(3);
 });
 
+test("resolveFactoryForAddress attaches factoryId and sessionKey to L2 events for an address (I-000402)", async () => {
+  const { gate, ingested } = fakeGate();
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec(),
+    attentionGate: gate,
+    now: () => 5_000,
+    resolveFactoryForAddress: (address) => (address === "local/t1" ? "factory-7" : null),
+  });
+  const processed = await consumer.processEvents([
+    { type: "restarted", address: "local/t1", argv: ["/bin/zsh", "-l"] },
+    { type: "status", address: "local/t1", status: "working" },
+    { type: "restarted", address: "local/unknown", argv: ["/bin/zsh", "-l"] },
+  ]);
+  expect(processed).toBe(3);
+  expect(
+    ingested.find(
+      (item) => item.eventType === "session.shell_fallback" && item.nodeKey === "local/t1",
+    ),
+  ).toMatchObject({
+    sessionKey: "factory-7",
+    factoryId: "factory-7",
+    nodeKey: "local/t1",
+    explicitTier: "L2",
+  });
+  expect(
+    ingested.find((item) => item.eventType === "status" && item.nodeKey === "local/t1"),
+  ).toMatchObject({ sessionKey: "factory-7", factoryId: "factory-7" });
+  const unresolved = ingested.find((item) => item.nodeKey === "local/unknown");
+  expect(unresolved).toMatchObject({ sessionKey: "default" });
+  expect(unresolved?.factoryId).toBeUndefined();
+});
+
 test("reaps closed hc-events subscription via stopHcEvents instead of dropping its id", async () => {
   const stopped: string[] = [];
   let cleared = 0;
