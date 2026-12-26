@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -330,9 +331,41 @@ fn build_enriched_path(current: Option<&OsStr>, home: Option<&Path>, nvm_dir: Op
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
+/// Test-only RAII override of the inherited `PATH` for the current thread.
+#[cfg(test)]
+pub(crate) struct InheritedPathOverride(Option<OsString>);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INHERITED_PATH: std::cell::RefCell<Option<OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl InheritedPathOverride {
+    pub(crate) fn set(path: OsString) -> InheritedPathOverride {
+        InheritedPathOverride(TEST_INHERITED_PATH.with(|slot| slot.replace(Some(path))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for InheritedPathOverride {
+    fn drop(&mut self) {
+        TEST_INHERITED_PATH.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+fn inherited_path() -> Option<OsString> {
+    #[cfg(test)]
+    if let Some(path) = TEST_INHERITED_PATH.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
+    std::env::var_os("PATH")
+}
+
 /// The enriched `PATH` every external command inherits.
 pub(crate) fn enriched_path() -> OsString {
-    let current = std::env::var_os("PATH");
+    let current = inherited_path();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let nvm = std::env::var_os("NVM_DIR").map(PathBuf::from);
     build_enriched_path(current.as_deref(), home.as_deref(), nvm.as_deref())
@@ -357,6 +390,37 @@ pub(crate) enum RunFailure {
 /// Hard wall-clock limit for every bounded subprocess call.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Test-only RAII override of the bounded-call timeout for the current thread.
+#[cfg(test)]
+pub(crate) struct TimeoutOverride(Option<Duration>);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TIMEOUT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl TimeoutOverride {
+    pub(crate) fn set(timeout: Duration) -> TimeoutOverride {
+        TimeoutOverride(TEST_TIMEOUT.with(|cell| cell.replace(Some(timeout))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TimeoutOverride {
+    fn drop(&mut self) {
+        TEST_TIMEOUT.with(|cell| cell.set(self.0));
+    }
+}
+
+fn default_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = TEST_TIMEOUT.with(std::cell::Cell::get) {
+        return timeout;
+    }
+    DEFAULT_TIMEOUT
+}
+
 /// Shared overflow state of the concurrent pipe readers.
 struct StreamState {
     truncated: AtomicBool,
@@ -364,6 +428,9 @@ struct StreamState {
 }
 
 fn spawn_child(cmd: &mut Command) -> Result<Child, RunFailure> {
+    // Each bounded child leads its own process group so a timeout can signal descendants that
+    // inherited its pipes.
+    cmd.process_group(0);
     cmd.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             RunFailure::NotFound
@@ -412,21 +479,80 @@ fn spawn_drain<R: Read + Send + 'static>(
         })
 }
 
-fn kill_and_join(child: &mut Child, readers: Vec<JoinHandle<Vec<u8>>>) {
+/// Grace for reader threads to observe EOF after the child's process group is killed.
+const READER_JOIN_GRACE: Duration = Duration::from_millis(250);
+
+/// Sends `SIGKILL` to the process group led by `pid`, created by [`spawn_child`].
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "kill -KILL -- \"-$1\" 2>/dev/null",
+            "factory-exec-kill",
+            &pid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Kills the child's process group so descendants that inherited its pipes die too, then reaps
+/// the direct child.
+fn kill_and_reap(child: &mut Child) {
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
-    for reader in readers {
-        let _ = reader.join();
+}
+
+enum ReaderOutcome {
+    Collected(Vec<Vec<u8>>),
+    TimedOut,
+    Panicked,
+}
+
+/// Waits until every reader thread finishes or `deadline` passes.
+fn join_readers_bounded(
+    readers: &mut Vec<JoinHandle<Vec<u8>>>,
+    deadline: Instant,
+) -> ReaderOutcome {
+    while !readers.iter().all(|reader| reader.is_finished()) {
+        if Instant::now() >= deadline {
+            return ReaderOutcome::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut outputs = Vec::with_capacity(readers.len());
+    for reader in readers.drain(..) {
+        match reader.join() {
+            Ok(bytes) => outputs.push(bytes),
+            Err(_) => return ReaderOutcome::Panicked,
+        }
+    }
+    ReaderOutcome::Collected(outputs)
+}
+
+/// Joins readers after a kill without blocking past a short grace. A descendant that left the
+/// process group (`setsid`) can still hold a pipe, so a reader that does not finish is detached
+/// instead of blocking the caller.
+// shortcut: descendants that leave the process group are not signalled; readers detach after the grace, upgrade if a caller must also terminate escaped descendants.
+fn join_readers_after_kill(readers: &mut Vec<JoinHandle<Vec<u8>>>) {
+    let grace = Instant::now() + READER_JOIN_GRACE;
+    if !matches!(
+        join_readers_bounded(readers, grace),
+        ReaderOutcome::Collected(_)
+    ) {
+        readers.clear();
     }
 }
 
-/// Waits for the child while watching the readers and a wall-clock deadline; an overflow or a
-/// timeout kills and reaps the child before joining the readers, so a child blocked on a full
-/// pipe or sleeping forever can never hang the call.
+/// Waits for the child while watching the readers and a wall-clock deadline; an overflow, a
+/// timeout, or a descendant still holding the pipes past the deadline kills the child's process
+/// group before returning, so a wrapper that forks a pipe-owning helper can never hang the call.
 fn wait_bounded(
     mut child: Child,
     state: &StreamState,
-    readers: Vec<JoinHandle<Vec<u8>>>,
+    mut readers: Vec<JoinHandle<Vec<u8>>>,
     deadline: Instant,
 ) -> Result<(bool, Vec<Vec<u8>>), RunFailure> {
     let overflow = || {
@@ -435,7 +561,8 @@ fn wait_bounded(
     let status = loop {
         if overflow() {
             let truncated = state.truncated.load(Ordering::Acquire);
-            kill_and_join(&mut child, readers);
+            kill_and_reap(&mut child);
+            join_readers_after_kill(&mut readers);
             return Err(if truncated {
                 RunFailure::Truncated
             } else {
@@ -446,24 +573,29 @@ fn wait_bounded(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    kill_and_join(&mut child, readers);
+                    kill_and_reap(&mut child);
+                    join_readers_after_kill(&mut readers);
                     return Err(RunFailure::Timeout);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => {
-                kill_and_join(&mut child, readers);
+                kill_and_reap(&mut child);
+                join_readers_after_kill(&mut readers);
                 return Err(RunFailure::Failed);
             }
         }
     };
-    let mut outputs = Vec::with_capacity(readers.len());
-    for reader in readers {
-        match reader.join() {
-            Ok(bytes) => outputs.push(bytes),
-            Err(_) => return Err(RunFailure::Failed),
+    let outputs = match join_readers_bounded(&mut readers, deadline) {
+        ReaderOutcome::Collected(outputs) => outputs,
+        ReaderOutcome::Panicked => return Err(RunFailure::Failed),
+        ReaderOutcome::TimedOut => {
+            // The direct child exited, but a descendant still holds its pipes past the deadline.
+            kill_process_group(child.id());
+            join_readers_after_kill(&mut readers);
+            return Err(RunFailure::Timeout);
         }
-    }
+    };
     if state.truncated.load(Ordering::Acquire) {
         return Err(RunFailure::Truncated);
     }
@@ -477,7 +609,7 @@ fn wait_bounded(
 /// exit success flag beside the captured bytes, so a JSON error printed on a non-zero exit stays
 /// readable; over the bound the child is killed and the call is `Truncated`.
 pub(crate) fn run_capture(cmd: Command, limit: usize) -> Result<(bool, Vec<u8>), RunFailure> {
-    run_capture_with_timeout(cmd, limit, DEFAULT_TIMEOUT)
+    run_capture_with_timeout(cmd, limit, default_timeout())
 }
 
 /// [`run_capture`] with an explicit wall-clock limit.
@@ -491,8 +623,7 @@ pub(crate) fn run_capture_with_timeout(
         .stdout(Stdio::piped());
     let mut child = spawn_child(&mut cmd)?;
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap(&mut child);
         return Err(RunFailure::Failed);
     };
     let state = Arc::new(StreamState {
@@ -507,8 +638,7 @@ pub(crate) fn run_capture_with_timeout(
     ) {
         Ok(reader) => reader,
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child);
             return Err(RunFailure::Failed);
         }
     };
@@ -523,7 +653,7 @@ pub(crate) fn run_capture_with_err(
     cmd: Command,
     limit: usize,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), RunFailure> {
-    run_capture_with_err_timeout(cmd, limit, DEFAULT_TIMEOUT)
+    run_capture_with_err_timeout(cmd, limit, default_timeout())
 }
 
 /// [`run_capture_with_err`] with an explicit wall-clock limit.
@@ -537,8 +667,7 @@ pub(crate) fn run_capture_with_err_timeout(
         .stderr(Stdio::piped());
     let mut child = spawn_child(&mut cmd)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap(&mut child);
         return Err(RunFailure::Failed);
     };
     let state = Arc::new(StreamState {
@@ -553,17 +682,16 @@ pub(crate) fn run_capture_with_err_timeout(
     ) {
         Ok(reader) => reader,
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_reap(&mut child);
             return Err(RunFailure::Failed);
         }
     };
     let stderr_reader = match spawn_drain(stderr, limit, Arc::clone(&state), "factory-exec-stderr") {
         Ok(reader) => reader,
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
+            kill_and_reap(&mut child);
+            let mut readers = vec![stdout_reader];
+            join_readers_after_kill(&mut readers);
             return Err(RunFailure::Failed);
         }
     };
@@ -589,7 +717,7 @@ pub(crate) fn run_bounded(cmd: Command, limit: usize) -> Result<Vec<u8>, RunFail
 
 /// Runs `cmd` discarding all output and answers whether it exited zero.
 pub(crate) fn run_status(cmd: Command) -> Result<bool, RunFailure> {
-    run_status_with_timeout(cmd, DEFAULT_TIMEOUT)
+    run_status_with_timeout(cmd, default_timeout())
 }
 
 /// [`run_status`] with an explicit wall-clock limit.

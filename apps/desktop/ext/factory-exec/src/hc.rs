@@ -504,16 +504,24 @@ fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> 
         ("get", "terminal.get"),
         ("rm", "terminal.rm"),
     ] {
-        if matches!(crate::run_status(command(&[subcommand, "--help"])), Ok(true)) {
-            optional.push(capability);
-            capabilities.push(capability);
+        match crate::run_status(command(&[subcommand, "--help"])) {
+            Ok(true) => {
+                optional.push(capability);
+                capabilities.push(capability);
+            }
+            Err(RunFailure::Timeout) => return Err(Code::Timeout),
+            _ => {}
         }
     }
-    if let Ok((true, bytes)) = crate::run_capture(command(&["run", "--help"]), 64 * 1024) {
-        if String::from_utf8_lossy(&bytes).contains("--keep") {
-            optional.push("terminal.keep");
-            capabilities.push("terminal.keep");
+    match crate::run_capture(command(&["run", "--help"]), 64 * 1024) {
+        Ok((true, bytes)) => {
+            if String::from_utf8_lossy(&bytes).contains("--keep") {
+                optional.push("terminal.keep");
+                capabilities.push("terminal.keep");
+            }
         }
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
+        _ => {}
     }
     Ok((capabilities, optional))
 }
@@ -524,6 +532,7 @@ pub(crate) fn probe_hc_version() -> Outcome {
     let (success, bytes) = match crate::run_capture(command(&["--version"]), 4096) {
         Ok(pair) => pair,
         Err(RunFailure::NotFound) => return Err(Code::HcNotInstalled),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(_) => return Err(Code::HcUnavailable),
     };
     if !success {

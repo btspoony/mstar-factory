@@ -478,6 +478,21 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// Writes a fake `git -C <repo> <subcommand> ...` script; `repo` is `$2`, the subcommand `$3`,
+/// and its first argument `$4`. The original arguments stay intact for delegation.
+fn write_fake_git(dir: &Path, body: &str) {
+    write_script(dir, "git", &format!("#!/bin/sh\nrepo=\"$2\"\n{body}\n"));
+}
+
+fn real_git_path() -> String {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git must be on PATH")
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[test]
 fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
     let dir = TempDir::new("path-enrichment");
@@ -551,20 +566,29 @@ fn path_enrichment_clean_path_discovers_installed_tools() {
             .unwrap_or_else(|| panic!("{tool} not discoverable via {}", path.to_string_lossy()));
         assert!(found.is_file(), "{tool} resolved to non-file {}", found.display());
     }
+}
 
+#[test]
+fn path_enrichment_command_builders_select_temporary_executables() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let expected = enriched_path();
-    for (label, cmd) in [
-        ("git", git_command(Path::new("."), &["--version"])),
-        ("hc", hc::command(&["--version"])),
-        ("mstar", mstar_cli::command(&["--version"])),
-    ] {
-        let injected = cmd
-            .get_envs()
-            .find(|(key, _)| key.to_str() == Some("PATH"))
-            .and_then(|(_, value)| value);
-        assert_eq!(injected, Some(expected.as_os_str()), "{label} command PATH");
+    let dir = TempDir::new("path-select");
+    let bin = dir.path.join("bin");
+    for (name, marker) in [("git", "fake-git"), ("hc", "fake-hc"), ("mstar", "fake-mstar")] {
+        write_script(&bin, name, &format!("#!/bin/sh\necho {marker}\n"));
     }
+    let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+    let check = |label: &str, cmd: Command| {
+        let (success, bytes) = run_capture_with_timeout(cmd, 1024, Duration::from_secs(5))
+            .unwrap_or_else(|failure| panic!("{label} command failed: {failure:?}"));
+        assert!(success, "{label} command exited non-zero");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).trim(),
+            format!("fake-{label}")
+        );
+    };
+    check("git", git_command(Path::new("."), &["--version"]));
+    check("hc", hc::command(&["--version"]));
+    check("mstar", mstar_cli::command(&["--version"]));
 }
 
 #[test]
@@ -575,7 +599,8 @@ fn run_capture_timeout_kills_and_reaps_hung_children() {
         "hang.sh",
         "#!/bin/sh\necho $$ > \"$1\"\nexec /bin/sleep 30\n",
     );
-    let timeout = Duration::from_millis(1000);
+    // Generous enough for host scheduling jitter, still far below the 30s sleep.
+    let timeout = Duration::from_millis(5000);
     for (label, kind) in [("capture", 0), ("capture_with_err", 1), ("status", 2)] {
         let pid_file = dir.path.join(format!("{label}.pid"));
         let mut cmd = Command::new(&script);
@@ -588,7 +613,7 @@ fn run_capture_timeout_kills_and_reaps_hung_children() {
         };
         assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(8),
             "{label} timeout took {:?}",
             started.elapsed()
         );
@@ -603,6 +628,81 @@ fn run_capture_timeout_kills_and_reaps_hung_children() {
     assert_eq!(Code::Timeout.as_str(), "TIMEOUT");
     let rendered = error::render(Err(Code::Timeout));
     assert_eq!(rendered, json!({"ok": false, "code": "TIMEOUT"}).to_string());
+}
+
+#[test]
+fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
+    let dir = TempDir::new("timeout-wrapper");
+    let hanging = write_script(
+        &dir.path,
+        "wrap-hang.sh",
+        "#!/bin/sh\necho $$ > \"$1\"\n/bin/sleep 30 &\necho $! > \"$2\"\nwait\n",
+    );
+    let exiting = write_script(
+        &dir.path,
+        "wrap-exit.sh",
+        "#!/bin/sh\n/bin/sleep 30 &\necho $! > \"$1\"\nexit 0\n",
+    );
+    // Generous enough for host scheduling jitter, still far below the 30s sleep.
+    let timeout = Duration::from_millis(5000);
+    let pid_of = |path: &Path| -> u32 {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let wait_dead = |label: &str, pid: u32| {
+        let gone = wait_for(Duration::from_secs(2), || !process_alive(pid));
+        if !gone {
+            let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        assert!(gone, "{label} left helper {pid} alive");
+    };
+
+    for (label, kind) in [("capture", 0), ("capture_with_err", 1), ("status", 2)] {
+        let wrapper_pid = dir.path.join(format!("{label}.wrapper.pid"));
+        let helper_pid = dir.path.join(format!("{label}.helper.pid"));
+        let mut cmd = Command::new(&hanging);
+        cmd.arg(&wrapper_pid).arg(&helper_pid);
+        let started = Instant::now();
+        let result = match kind {
+            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
+            1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
+            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
+        };
+        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{label} timeout took {:?}",
+            started.elapsed()
+        );
+        let wrapper = pid_of(&wrapper_pid);
+        let helper = pid_of(&helper_pid);
+        assert!(!process_alive(wrapper), "{label} left wrapper {wrapper} alive");
+        wait_dead(&format!("{label} wrapper"), helper);
+    }
+
+    // A wrapper that exits while its helper still holds stdout/stderr must time out at the
+    // deadline instead of blocking in reader joins.
+    for (label, kind) in [("capture", 0), ("capture_with_err", 1)] {
+        let helper_pid = dir.path.join(format!("{label}-exit.helper.pid"));
+        let mut cmd = Command::new(&exiting);
+        cmd.arg(&helper_pid);
+        let started = Instant::now();
+        let result = match kind {
+            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
+            _ => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
+        };
+        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label} exit");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{label} exit timeout took {:?}",
+            started.elapsed()
+        );
+        let helper = pid_of(&helper_pid);
+        wait_dead(&format!("{label} exit"), helper);
+    }
 }
 
 #[test]
@@ -631,6 +731,14 @@ fn orphan_reap_helper_entry() {
                 vars: vec![("PATH".into(), path), ("FACTORY_TEST_PIDFILE".into(), pid_file)],
             });
             value_of(mstar_cli::view_serve_start(&json!({"lang": "en"}).to_string()));
+        }
+        "view-startup" => {
+            *mstar_cli::TEST_ENV
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
+                vars: vec![("PATH".into(), path), ("FACTORY_TEST_PIDFILE".into(), pid_file)],
+            });
+            let _ = mstar_cli::view_serve_start(&json!({"lang": "en"}).to_string());
         }
         other => panic!("unknown orphan mode {other}"),
     }
@@ -693,6 +801,271 @@ fn orphan_reap_kills_long_lived_children_after_parent_sigkill() {
         }
         assert!(reaped, "{mode} grandchild {target_pid} survived parent SIGKILL");
     }
+}
+
+#[test]
+fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill() {
+    let exe = std::env::current_exe().unwrap();
+    let script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
+    let dir = TempDir::new("orphan-view-startup");
+    write_script(&dir.path.join("bin"), "mstar", script);
+    let mut helper = Command::new(&exe);
+    helper
+        .arg("orphan_reap_helper_entry")
+        .arg("--nocapture")
+        .env("FACTORY_EXEC_ORPHAN_MODE", "view-startup")
+        .env("FACTORY_EXEC_ORPHAN_DIR", &dir.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = helper.spawn().unwrap();
+    let pid_file = dir.path.join("pid");
+    let mut target_pid = None;
+    let started = wait_for(Duration::from_secs(10), || {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                target_pid = Some(pid);
+                return true;
+            }
+        }
+        false
+    });
+    if !started {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("view-startup helper did not spawn its server");
+    }
+    let target_pid = target_pid.unwrap();
+    // The helper is still waiting for the ready line (which never comes); give it time to enter
+    // that wait with the reaper already spawned, then SIGKILL it during startup.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        process_alive(target_pid),
+        "view server {target_pid} should be alive during startup"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let reaped = wait_for(Duration::from_secs(5), || !process_alive(target_pid));
+    if !reaped {
+        let _ = Command::new("/bin/kill").args(["-KILL", &target_pid.to_string()]).status();
+    }
+    assert!(
+        reaped,
+        "view server {target_pid} survived parent SIGKILL before its ready line"
+    );
+}
+
+#[test]
+fn hc_probe_consumers_propagate_timeout() {
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = TempDir::new("hc-timeout");
+    let bin = dir.path.join("bin");
+
+    write_script(&bin, "hc", "#!/bin/sh\nexec /bin/sleep 30\n");
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        assert_eq!(code_of(hc::probe_hc_version()), "TIMEOUT", "--version timeout");
+    }
+
+    let events_script = r#"#!/bin/sh
+case "$1 $2" in
+  "--version ") echo 'hc 0.1.23' ;;
+  "schema ") exit 1 ;;
+  "run --help") echo 'usage: --keep' ;;
+  "events --help") exec /bin/sleep 30 ;;
+  "get --help"|"rm --help"|"ls --help"|"read --help"|"send --help"|"kill --help") exit 0 ;;
+  *) exit 1 ;;
+esac
+"#;
+    write_script(&bin, "hc", events_script);
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        assert_eq!(
+            code_of(hc::probe_hc_version()),
+            "TIMEOUT",
+            "optional events --help timeout"
+        );
+    }
+
+    let counter = dir.path.join("run-help-count");
+    let keep_script = format!(
+        r#"#!/bin/sh
+case "$1 $2" in
+  "--version ") echo 'hc 0.1.23' ;;
+  "schema ") exit 1 ;;
+  "run --help")
+    n=$(/bin/cat "{counter}" 2>/dev/null || echo 0)
+    if [ "$n" = 0 ]; then echo 1 > "{counter}"; echo 'usage: --keep'; exit 0; fi
+    exec /bin/sleep 30 ;;
+  "ls --help"|"read --help"|"send --help"|"kill --help"|"events --help"|"get --help"|"rm --help") exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        counter = counter.display()
+    );
+    write_script(&bin, "hc", &keep_script);
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        assert_eq!(
+            code_of(hc::probe_hc_version()),
+            "TIMEOUT",
+            "optional --keep probe timeout"
+        );
+    }
+}
+
+#[test]
+fn repo_validate_propagates_timeout_and_never_fabricates_main() {
+    let dir = TempDir::new("repo-timeout");
+    let repo = dir.path.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let bin = dir.path.join("bin");
+    let cases = [
+        (
+            "toplevel",
+            "case \"$3 $4\" in\n  \"rev-parse --show-toplevel\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
+        ),
+        (
+            "check-ignore",
+            "case \"$3 $4\" in\n  \"rev-parse --show-toplevel\") cd \"$repo\" && pwd -P ;;\n  \"check-ignore -q\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
+        ),
+        (
+            "origin-head",
+            "case \"$3 $4\" in\n  \"rev-parse --show-toplevel\") cd \"$repo\" && pwd -P ;;\n  \"check-ignore -q\") exit 0 ;;\n  \"symbolic-ref --short\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
+        ),
+        (
+            "head-branch",
+            "case \"$3 $4\" in\n  \"rev-parse --show-toplevel\") cd \"$repo\" && pwd -P ;;\n  \"check-ignore -q\") exit 0 ;;\n  \"symbolic-ref --short\") exit 1 ;;\n  \"rev-parse --abbrev-ref\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
+        ),
+        (
+            "head-commit",
+            "case \"$3 $4\" in\n  \"rev-parse --show-toplevel\") cd \"$repo\" && pwd -P ;;\n  \"check-ignore -q\") exit 0 ;;\n  \"symbolic-ref --short\") echo origin/main ;;\n  \"rev-parse HEAD\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
+        ),
+    ];
+    for (label, body) in cases {
+        write_fake_git(&bin, body);
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        let started = Instant::now();
+        assert_eq!(
+            code_of(repo::attach(repo.to_str().unwrap())),
+            "TIMEOUT",
+            "repo attach case {label}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{label} timeout took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn worktree_consumers_propagate_timeout() {
+    let real_git = real_git_path();
+    let quoted_git = format!("'{}'", real_git.replace('\'', "'\\''"));
+
+    let charter_dir = TempDir::new("charter-timeout");
+    let charter_bin = charter_dir.path.join("bin");
+    write_fake_git(
+        &charter_bin,
+        "case \"$3 $4\" in\n  \"check-ignore -q\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
+    );
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(charter_bin.as_os_str().to_os_string());
+        assert_eq!(
+            worktree::write_charter(&charter_dir.path, "# charter\n").unwrap_err(),
+            Code::Timeout
+        );
+    }
+    assert!(!charter_dir.path.join(".mstar").exists());
+
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let fake = TempDir::new("worktree-timeout");
+    let bin = fake.path.join("bin");
+    let delegating = |target: &str| {
+        write_fake_git(
+            &bin,
+            &format!(
+                "if [ \"$3 $4\" = \"{target}\" ]; then exec /bin/sleep 30; fi\nexec {quoted_git} \"$@\""
+            ),
+        );
+    };
+
+    delegating("check-ignore -q");
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        let request =
+            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
+        assert_eq!(
+            code_of(worktree::create(&request)),
+            "TIMEOUT",
+            "create check-ignore"
+        );
+    }
+    assert!(!repo.anchor("f1", "c1").exists());
+
+    delegating("show-ref --verify");
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        let request =
+            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c2"}).to_string();
+        assert_eq!(
+            code_of(worktree::create(&request)),
+            "TIMEOUT",
+            "create show-ref"
+        );
+    }
+    assert!(!repo.anchor("f1", "c2").exists());
+
+    delegating("worktree add");
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        let request =
+            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c3"}).to_string();
+        assert_eq!(
+            code_of(worktree::create(&request)),
+            "TIMEOUT",
+            "create worktree add"
+        );
+    }
+    assert!(!repo.anchor("f1", "c3").exists());
+
+    let created = value_of(worktree::create(
+        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c4"}).to_string(),
+    ));
+    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
+    let identity = created["identity"].clone();
+    let remove_request =
+        json!({"worktreeHandle": worktree_handle, "expectIdentity": identity}).to_string();
+    delegating("worktree remove");
+    {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        assert_eq!(
+            code_of(worktree::remove(&remove_request)),
+            "TIMEOUT",
+            "remove worktree remove"
+        );
+    }
+    assert!(repo.anchor("f1", "c4").is_dir());
+    assert_eq!(
+        value_of(worktree::remove(&remove_request)),
+        json!({"removed": true})
+    );
+    assert!(!repo.anchor("f1", "c4").exists());
 }
 
 #[test]

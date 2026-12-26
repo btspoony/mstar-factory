@@ -422,9 +422,17 @@ pub(crate) fn view_serve_start(request_json: &str) -> Outcome {
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|_| Code::IoFailed)?;
+    // Reap the server as soon as it exists, before the readiness wait, so a parent crash or
+    // quit during startup cannot orphan it.
+    let Some(reaper) = crate::OrphanReaper::spawn(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Code::IoFailed);
+    };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
+        reaper.stop();
         return Err(Code::IoFailed);
     };
 
@@ -462,11 +470,7 @@ pub(crate) fn view_serve_start(request_json: &str) -> Outcome {
     let Some((origin, token)) = parsed else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(Code::IoFailed);
-    };
-    let Some(reaper) = crate::OrphanReaper::spawn(child.id()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        reaper.stop();
         return Err(Code::IoFailed);
     };
 

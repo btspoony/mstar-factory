@@ -45,6 +45,15 @@ struct RepoInfo {
     head_commit: String,
 }
 
+/// Maps a git failure to `REPO_INVALID` unless the command timed out.
+fn invalid_unless_timeout(code: Code) -> Code {
+    if code == Code::Timeout {
+        Code::Timeout
+    } else {
+        Code::RepoInvalid
+    }
+}
+
 /// Canonicalizes `path` and proves it is a Git top-level with a commit and a readable ignore
 /// state for `.mstar/runtime/charter.md`.
 fn validate(path: &Path) -> Result<RepoInfo, Code> {
@@ -52,7 +61,8 @@ fn validate(path: &Path) -> Result<RepoInfo, Code> {
     if !canon.is_dir() || !canon.join(".git").exists() {
         return Err(Code::RepoInvalid);
     }
-    let top = git_text(&canon, &["rev-parse", "--show-toplevel"]).map_err(|_| Code::RepoInvalid)?;
+    let top = git_text(&canon, &["rev-parse", "--show-toplevel"])
+        .map_err(invalid_unless_timeout)?;
     let top = PathBuf::from(top.trim())
         .canonicalize()
         .map_err(|_| Code::RepoInvalid)?;
@@ -60,20 +70,33 @@ fn validate(path: &Path) -> Result<RepoInfo, Code> {
         return Err(Code::RepoInvalid);
     }
     let ignores_mstar = git_ok(&canon, &["check-ignore", "-q", ".mstar/runtime/charter.md"])
-        .map_err(|_| Code::RepoInvalid)?;
-    let default_branch = git_text(&canon, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .ok()
-        .map(|text| text.trim().to_string())
-        .and_then(|name| name.strip_prefix("origin/").map(str::to_string))
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            git_text(&canon, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .ok()
-                .map(|text| text.trim().to_string())
-                .filter(|name| !name.is_empty() && name != "HEAD")
-        })
-        .unwrap_or_else(|| "main".to_string());
-    let head_commit = git_text(&canon, &["rev-parse", "HEAD"]).map_err(|_| Code::RepoInvalid)?;
+        .map_err(invalid_unless_timeout)?;
+    let origin_head = match git_text(&canon, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        Ok(text) => text
+            .trim()
+            .strip_prefix("origin/")
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+        Err(Code::Timeout) => return Err(Code::Timeout),
+        Err(_) => None,
+    };
+    let default_branch = match origin_head {
+        Some(branch) => branch,
+        None => match git_text(&canon, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(text) => {
+                let name = text.trim();
+                if name.is_empty() || name == "HEAD" {
+                    "main".to_string()
+                } else {
+                    name.to_string()
+                }
+            }
+            Err(Code::Timeout) => return Err(Code::Timeout),
+            Err(_) => "main".to_string(),
+        },
+    };
+    let head_commit =
+        git_text(&canon, &["rev-parse", "HEAD"]).map_err(invalid_unless_timeout)?;
     let head_commit = head_commit.trim().to_string();
     if !crate::is_sha(&head_commit) {
         return Err(Code::RepoInvalid);
