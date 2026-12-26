@@ -2,8 +2,9 @@
  * Stable, version-neutral port between the Hub and the embedded Mindcore runtime.
  *
  * This module has zero imports from `"mindcore"` or any Node built-in so swapping the
- * transitional `mindcore-nshm 0.2.0-alpha.1` binding for a future multi-process upstream
- * release only requires changing `apps/desktop/src/mindcore-bridge.ts`.
+ * transitional `mindcore-nshm v0.2.0-rc.2` (`809a52641d2a457a0765ab85eab2ea3f80afd510`) binding
+ * for a future multi-process upstream release only requires changing
+ * `apps/desktop/src/mindcore-bridge.ts`.
  */
 
 /** Closed error vocabulary surfaced across the Mindcore port boundary. */
@@ -36,7 +37,7 @@ export type MindcoreScope =
 export type MindcoreOpenMode = "read_write" | "read_only" | "auto";
 
 /** Effective access mode granted to an opened Mindcore client instance. */
-export type MindcoreAccessMode = "read_write" | "read_only";
+export type MindcoreAccessMode = "read_write" | "shared_sqlite" | "read_only";
 
 /** Resolved on-disk directory layout for a validated Mindcore scope. */
 export interface MindcoreDirectoryLayout {
@@ -158,6 +159,12 @@ export interface MindcoreRecallContextRequest {
   readonly query: string;
   /** Budget in UTF-8 bytes (1 byte == 1 Mindcore token). Defaults to `DEFAULT_RECALL_CONTEXT_MAX_BYTES`. */
   readonly maxBytes?: number;
+  /**
+   * Optional byte reserve guaranteed to the Knowledge slot before bidirectional water-filling.
+   * Must be a finite integer `>= 0`. When omitted, Mindcore defaults to `floor(maxTokens / 2)`;
+   * values above `maxTokens` clamp to `maxTokens` upstream.
+   */
+  readonly knowledgeReserve?: number;
   /** Read selection mode sent as `recall.selection.mode`. Defaults to `"subject_all"`. */
   readonly selectionMode?: MindcoreSelectionMode;
   /** Context ids forwarded when `selectionMode` is `"selected_contexts"`. */
@@ -653,12 +660,35 @@ export function buildCaptureExtensions(
 }
 
 /**
+ * Validates optional `recallContext.knowledgeReserve` (finite integer `>= 0`).
+ */
+export function validateKnowledgeReserve(
+  value: unknown,
+): MindcoreResult<number | undefined> {
+  if (value === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_INPUT",
+      message: "Mindcore recallContext knowledgeReserve must be a finite integer >= 0.",
+    };
+  }
+  return { ok: true, value };
+}
+
+/**
  * Removes superseded/tombstoned entries by default. When `includeSuperseded` is `true`,
  * stably partitions active entries strictly before superseded entries.
  *
- * Note: `mindcore-nshm@0ea5c933` currently returns `extensions: {}` and `tombstone: null`
- * on readback, so superseded filtering takes effect once upstream exposes those fields
- * (tracked under I-000389).
+ * `mindcore-nshm@v0.2.0-rc.2` (`809a52641d2a457a0765ab85eab2ea3f80afd510`) round-trips
+ * `extensions` verbatim and passes through non-null `tombstone` bags on readback.
  */
 export function filterAndRankSuperseded<T extends MindcoreSupersedable>(
   items: readonly T[],

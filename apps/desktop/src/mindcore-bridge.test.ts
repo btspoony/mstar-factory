@@ -35,7 +35,7 @@ interface FakeState {
   runContributionsCalls: unknown[];
   ingestAnswers: unknown[];
   reviewOrder: string[];
-  accessMode: "read_write" | "read_only";
+  accessMode: "read_write" | "shared_sqlite" | "read_only";
 }
 
 function makeFakeDeps(overrides?: {
@@ -1019,6 +1019,50 @@ test("recallContext filters records by request.kinds and computes fallback trunc
   expect(packed.value.truncated).toBeUndefined();
 });
 
+test("forwards shared_sqlite accessMode and validates/forwards knowledgeReserve", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    mode: "auto",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+
+  state.accessMode = "shared_sqlite";
+  expect(opened.value.accessMode()).toBe("shared_sqlite");
+
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const res = await handle.value.recallContext({
+      query: "rule",
+      knowledgeReserve: bad,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.recallContextCalls).toHaveLength(0);
+
+  const omitted = await handle.value.recallContext({ query: "rule", maxBytes: 4_096 });
+  expect(omitted.ok).toBe(true);
+  expect("knowledgeReserve" in (state.recallContextCalls[0] as Record<string, unknown>)).toBe(false);
+
+  const reserved = await handle.value.recallContext({
+    query: "rule",
+    maxBytes: 4_096,
+    knowledgeReserve: 2_048,
+  });
+  expect(reserved.ok).toBe(true);
+  expect((state.recallContextCalls[1] as { knowledgeReserve?: number }).knowledgeReserve).toBe(2_048);
+});
+
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");
@@ -1097,6 +1141,316 @@ test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir 
       expect(closed.ok).toBe(true);
     }
     expect(clientClosed).toBe(true);
+  } finally {
+    await removeTree(testRoot);
+  }
+});
+
+test("live mindcore-nshm v0.2.0-rc.2 regression: extensions persistence round-trip (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm extensions regression: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = `${process.dataDir}/hub/mind/.rc2-ext-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  try {
+    const opened = await createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "wire-test",
+      principalId: "hub-admin",
+      mode: "read_write",
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    try {
+      const created = await opened.value.createMind({
+        mindId: "ext-mind",
+        label: "Extensions Regression Mind",
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const profile = await opened.value.saveProfile("ext-mind", {
+        name: "Extensions Regression Mind",
+        tags: ["rc2"],
+        description: "Verify nested extensions.mindcore round-trip",
+        aliases: ["ext"],
+      });
+      expect(profile.ok).toBe(true);
+      if (!profile.ok) return;
+
+      const handleRes = await opened.value.openMind("ext-mind");
+      expect(handleRes.ok).toBe(true);
+      if (!handleRes.ok) return;
+
+      const capText = "Extensions round-trip payload EXT-MARKER-42";
+      const captureRes = await handleRes.value.capture({
+        idempotencyKey: "rc2-ext-cap-1",
+        content: capText,
+        sourceAnchor: { sourceId: "docs/ext-src-1", start: 0, end: 20 },
+        extensions: {
+          viewer: { pinned: true, color: "amber" },
+          mindcore: { tag: "ext-roundtrip" },
+        },
+      });
+      expect(captureRes.ok).toBe(true);
+      if (!captureRes.ok) return;
+
+      const candidateIds = (captureRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+      expect(candidateIds.length).toBeGreaterThan(0);
+
+      const reviewRes = await handleRes.value.review({
+        candidateId: candidateIds[0]!,
+        decision: "promote",
+        payload: { idempotencyKey: "rc2-ext-rev-1" },
+      });
+      expect(reviewRes.ok).toBe(true);
+
+      const listed = await handleRes.value.listProfileRecords({ limit: 20 });
+      expect(listed.ok).toBe(true);
+      if (!listed.ok) return;
+      expect(listed.value.length).toBeGreaterThan(0);
+      const expectedMindcoreExt = {
+        tag: "ext-roundtrip",
+        source_id: "docs/ext-src-1",
+        quote_span: { start: 0, end: 20 },
+      };
+      const listedExt = listed.value[0]!.extensions as {
+        viewer?: { pinned?: boolean; color?: string };
+        mindcore?: Record<string, unknown>;
+      };
+      expect(listedExt.viewer).toEqual({ pinned: true, color: "amber" });
+      expect(listedExt.mindcore).toEqual(expectedMindcoreExt);
+
+      const recalled = await handleRes.value.recallContext({
+        query: "EXT-MARKER-42",
+        selectionMode: "subject_all",
+        includeKnowledgeFallback: false,
+      });
+      expect(recalled.ok).toBe(true);
+      if (!recalled.ok) return;
+      expect(recalled.value.records.length).toBeGreaterThan(0);
+      const recalledExt = recalled.value.records[0]!.extensions as {
+        viewer?: { pinned?: boolean; color?: string };
+        mindcore?: Record<string, unknown>;
+      };
+      expect(recalledExt.viewer).toEqual({ pinned: true, color: "amber" });
+      expect(recalledExt.mindcore).toEqual(expectedMindcoreExt);
+
+      const handleClose = await handleRes.value.close();
+      expect(handleClose.ok).toBe(true);
+    } finally {
+      const closed = await opened.value.close();
+      expect(closed.ok).toBe(true);
+    }
+  } finally {
+    await removeTree(testRoot);
+  }
+});
+
+test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and explicit knowledgeReserve (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm knowledgeReserve regression: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = `${process.dataDir}/hub/mind/.rc2-reserve-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  try {
+    const opened = await createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "wire-test",
+      principalId: "hub-admin",
+      mode: "read_write",
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    try {
+      const created = await opened.value.createMind({
+        mindId: "reserve-mind",
+        label: "Budget Reserve Mind",
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const profile = await opened.value.saveProfile("reserve-mind", {
+        name: "Budget Reserve Mind",
+        tags: ["rc2"],
+        description: "Verify native 50/50 split and knowledgeReserve",
+        aliases: ["reserve"],
+      });
+      expect(profile.ok).toBe(true);
+      if (!profile.ok) return;
+
+      const handleRes = await opened.value.openMind("reserve-mind");
+      expect(handleRes.ok).toBe(true);
+      if (!handleRes.ok) return;
+
+      // Seed verbose memory records exceeding the 4,096B tight recall budget.
+      for (let i = 0; i < 6; i += 1) {
+        const cap = await handleRes.value.capture({
+          idempotencyKey: `rc2-kr-cap-${i}`,
+          content: `reserve-record-${i} ${"m".repeat(950)}`,
+          sourceAnchor: { sourceId: `docs/kr-${i}`, start: 0, end: 16 },
+        });
+        expect(cap.ok).toBe(true);
+        if (!cap.ok) return;
+        const ids = (cap.value as { candidateIds?: string[] }).candidateIds ?? [];
+        expect(ids.length).toBeGreaterThan(0);
+        const rev = await handleRes.value.review({
+          candidateId: ids[0]!,
+          decision: "promote",
+          payload: { idempotencyKey: `rc2-kr-rev-${i}` },
+        });
+        expect(rev.ok).toBe(true);
+      }
+
+      const maxBytes = 4_096;
+
+      // Default 50/50 split (no JS fallback): neither knowledge (carrier entry) nor memory starves.
+      const defaultPack = await handleRes.value.recallContext({
+        query: "reserve-record",
+        maxBytes,
+        includeKnowledgeFallback: false,
+      });
+      expect(defaultPack.ok).toBe(true);
+      if (!defaultPack.ok) return;
+      expect(defaultPack.value.knowledge.length).toBeGreaterThan(0);
+      expect(defaultPack.value.records.length).toBeGreaterThan(0);
+      expect(defaultPack.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
+
+      // Explicit knowledgeReserve = maxBytes guarantees Knowledge priority first.
+      const knowledgeFirst = await handleRes.value.recallContext({
+        query: "reserve-record",
+        maxBytes,
+        knowledgeReserve: maxBytes,
+        includeKnowledgeFallback: false,
+      });
+      expect(knowledgeFirst.ok).toBe(true);
+      if (!knowledgeFirst.ok) return;
+      expect(knowledgeFirst.value.knowledge.length).toBeGreaterThan(0);
+      expect(knowledgeFirst.value.records.length).toBeLessThanOrEqual(defaultPack.value.records.length);
+      expect(knowledgeFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
+
+      // Explicit knowledgeReserve = 0 gives Memory priority first.
+      const memoryFirst = await handleRes.value.recallContext({
+        query: "reserve-record",
+        maxBytes,
+        knowledgeReserve: 0,
+        includeKnowledgeFallback: false,
+      });
+      expect(memoryFirst.ok).toBe(true);
+      if (!memoryFirst.ok) return;
+      expect(memoryFirst.value.records.length).toBeGreaterThanOrEqual(defaultPack.value.records.length);
+      expect(memoryFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
+
+      const handleClose = await handleRes.value.close();
+      expect(handleClose.ok).toBe(true);
+    } finally {
+      const closed = await opened.value.close();
+      expect(closed.ok).toBe(true);
+    }
+  } finally {
+    await removeTree(testRoot);
+  }
+});
+
+test("live mindcore-nshm v0.2.0-rc.2 regression: shared_sqlite concurrent capture and fail-closed review/startIngest (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm shared_sqlite regression: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = `${process.dataDir}/hub/mind/.rc2-shared-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  try {
+    const primary = await createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "wire-test",
+      principalId: "hub-admin",
+      mode: "read_write",
+    });
+    expect(primary.ok).toBe(true);
+    if (!primary.ok) return;
+
+    try {
+      expect(primary.value.accessMode()).toBe("read_write");
+      const created = await primary.value.createMind({
+        mindId: "shared-mind",
+        label: "Shared SQLite Mind",
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const profile = await primary.value.saveProfile("shared-mind", {
+        name: "Shared SQLite Mind",
+        tags: ["rc2", "shared_sqlite"],
+        description: "Verify Route A-lite shared_sqlite concurrent writes",
+        aliases: ["shared"],
+      });
+      expect(profile.ok).toBe(true);
+      if (!profile.ok) return;
+
+      const secondary = await createMindcoreBridge({
+        dataDir: testRoot,
+        scope: { kind: "hub" },
+        tenant: "wire-test",
+        principalId: "hub-admin",
+        mode: "auto",
+      });
+      expect(secondary.ok).toBe(true);
+      if (!secondary.ok) return;
+
+      try {
+        expect(secondary.value.accessMode()).toBe("shared_sqlite");
+        const secHandleRes = await secondary.value.openMind("shared-mind");
+        expect(secHandleRes.ok).toBe(true);
+        if (!secHandleRes.ok) return;
+
+        // Pure SQLite atomic write (`capture`) succeeds under shared_sqlite.
+        const capRes = await secHandleRes.value.capture({
+          idempotencyKey: "rc2-shared-cap-1",
+          content: "Concurrent capture under shared_sqlite mode",
+          sourceAnchor: { sourceId: "docs/shared-1", start: 0, end: 18 },
+        });
+        expect(capRes.ok).toBe(true);
+        if (!capRes.ok) return;
+        const candidateIds = (capRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+        expect(candidateIds.length).toBeGreaterThan(0);
+
+        // Git / 2-phase projection / multi-step ingest writes still fail closed.
+        const revRes = await secHandleRes.value.review({
+          candidateId: candidateIds[0]!,
+          decision: "promote",
+          payload: { idempotencyKey: "rc2-shared-rev-1" },
+        });
+        expect(revRes.ok).toBe(false);
+        if (!revRes.ok) {
+          expect(revRes.code).toBe("READ_ONLY_SECONDARY");
+        }
+
+        const ingRes = await secHandleRes.value.startIngest({
+          runId: "rc2-shared-ing-1",
+          content: "Blocked ingest under shared_sqlite",
+        });
+        expect(ingRes.ok).toBe(false);
+        if (!ingRes.ok) {
+          expect(ingRes.code).toBe("READ_ONLY_SECONDARY");
+        }
+
+        const secHandleClose = await secHandleRes.value.close();
+        expect(secHandleClose.ok).toBe(true);
+      } finally {
+        const secClosed = await secondary.value.close();
+        expect(secClosed.ok).toBe(true);
+      }
+    } finally {
+      const primClosed = await primary.value.close();
+      expect(primClosed.ok).toBe(true);
+    }
   } finally {
     await removeTree(testRoot);
   }

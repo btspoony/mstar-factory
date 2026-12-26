@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-nsh-core = "0.10.1"
-mindcore-nshm = { git = "https://github.com/42ch-dev/mindcore.git", rev = "0ea5c9333def091c189b0b7449ed76f265fe30a9" }
+nsh-core = "0.11.0"
+mindcore-nshm = { git = "https://github.com/42ch-dev/mindcore.git", rev = "809a52641d2a457a0765ab85eab2ea3f80afd510" } # v0.2.0-rc.2

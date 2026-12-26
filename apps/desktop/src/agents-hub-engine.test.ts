@@ -851,7 +851,7 @@ test("the default client forwards adaptation catalogTier into selectedCatalogTie
   ) => ({
     ...adaptation(entry, ["agentic"], catalogTier),
     status: "ready",
-    reason: "fixture",
+    reason: "none",
     profileBindings: [],
     catalogAvailable: catalogTier !== undefined && catalogTier !== "unavailable",
   });
@@ -906,4 +906,32 @@ test("closing the default client during open closes the hung-open hub once open 
   await discovering;
   await closing;
   expect(closes).toBe(1);
+});
+
+test("HANDLE_CLOSED from a disposed hub or session maps cleanly to probe failure", async () => {
+  const closedDiscover = fakeClient({
+    discover: async () => {
+      throw { code: "HANDLE_CLOSED", message: "/Users/example/.secret pid 4242", promptDispatched: false };
+    },
+  });
+  const discoverJourney = createAgentsHubEngine({ client: closedDiscover.client }).create();
+  discoverJourney.start();
+  await settle();
+  expect(discoverJourney.state().title).toBe("驱动引擎探测失败");
+  expect(userFacingCopy(discoverJourney.state())).not.toContain("/Users/");
+  expect(userFacingCopy(discoverJourney.state())).not.toContain("4242");
+
+  const closedProbe = fakeClient({
+    discover: async () =>
+      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+    probeFor: async () => {
+      throw { code: "HANDLE_CLOSED", message: "/Users/example/.secret pid 4242", promptDispatched: false };
+    },
+  });
+  const probeJourney = createAgentsHubEngine({ client: closedProbe.client }).create();
+  probeJourney.start();
+  await settle();
+  expect(probeJourney.state().choices[0]).toMatchObject({ state: "probe_failed", status: "探测失败" });
+  expect(userFacingCopy(probeJourney.state())).not.toContain("/Users/");
+  expect(userFacingCopy(probeJourney.state())).not.toContain("4242");
 });

@@ -8,7 +8,9 @@ import {
   profileSubjectIdFor,
   resolveMindDirectory,
   utf8ByteLength,
+  validateKnowledgeReserve,
   validateMindcoreExtensions,
+  type MindcoreAccessMode,
   type MindcoreHandlePort,
   type MindcoreIngestStep,
   type MindcoreRoleReply,
@@ -66,6 +68,29 @@ describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
     );
     expect(validateMindcoreExtensions(["not-an-object"]).ok).toBe(false);
     expect(validateMindcoreExtensions({ mindcore: "not-an-object" }).ok).toBe(false);
+  });
+});
+
+describe("validateKnowledgeReserve and MindcoreAccessMode", () => {
+  it("accepts read_write, shared_sqlite, and read_only access modes", () => {
+    const modes: readonly MindcoreAccessMode[] = ["read_write", "shared_sqlite", "read_only"];
+    expect(modes).toEqual(["read_write", "shared_sqlite", "read_only"]);
+  });
+
+  it("accepts undefined, 0, and positive integers for knowledgeReserve", () => {
+    expect(validateKnowledgeReserve(undefined)).toEqual({ ok: true, value: undefined });
+    expect(validateKnowledgeReserve(0)).toEqual({ ok: true, value: 0 });
+    expect(validateKnowledgeReserve(4096)).toEqual({ ok: true, value: 4096 });
+  });
+
+  it("rejects negative, fractional, non-finite, and non-numeric knowledgeReserve values", () => {
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "64", null]) {
+      const result = validateKnowledgeReserve(bad);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe("INVALID_INPUT");
+      }
+    }
   });
 });
 
