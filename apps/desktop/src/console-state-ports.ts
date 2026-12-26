@@ -9,9 +9,18 @@
  */
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
+import { openUrl as nshOpenUrl } from "nsh";
 import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
+import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { appDataPaths } from "./app-data";
-import type { WorkerProfile } from "./factory-exec";
+import type {
+  AllHcTerminals,
+  FactoryExecResult,
+  HcTerminalDetail,
+  HerdrFocusResult,
+  HerdrTemplatesResult,
+  WorkerProfile,
+} from "./factory-exec";
 import { isValidExactBundle } from "./mstar-view-bridge";
 import type { SingleProcessHub } from "./single-process-hub";
 import {
@@ -139,6 +148,15 @@ export interface MindcoreCandidateResult extends PortActionResult {
   readonly snapshot: MindcoreNodeSnapshot | null;
 }
 
+export interface MindcoreAdoptPreview {
+  readonly sourceMindId: string;
+  readonly records: readonly {
+    readonly id: string;
+    readonly kind: "record" | "entry";
+    readonly text: string;
+  }[];
+}
+
 export interface MindcoreCandidateUiPort {
   review(
     factoryId: string,
@@ -146,6 +164,43 @@ export interface MindcoreCandidateUiPort {
     action: "promote" | "drop",
   ): Promise<MindcoreCandidateResult>;
   absorbAll(factoryId: string): Promise<MindcoreCandidateResult>;
+  adoptPreview?(
+    factoryId: string,
+    sourceFactoryId: string,
+  ): Promise<PortActionResult & { readonly preview?: MindcoreAdoptPreview }>;
+  adopt?(
+    factoryId: string,
+    sourceMindId: string,
+    item: { readonly recordId?: string; readonly entryId?: string },
+  ): Promise<PortActionResult>;
+}
+
+export interface ExternalOpenUiPort {
+  open(url: string): Promise<PortActionResult>;
+}
+
+export interface HcObservationUiPort {
+  listAllHcTerminals(): Promise<{
+    readonly ok: boolean;
+    readonly machines: readonly { readonly name: string; readonly state: string }[];
+    readonly terminals: readonly {
+      readonly address: string;
+      readonly name: string | null;
+      readonly state: string | null;
+      readonly where: string | null;
+    }[];
+    readonly message: string;
+  }>;
+  getHcTerminalDetail(address: string): Promise<{
+    readonly ok: boolean;
+    readonly createdMs: number | null;
+    readonly message: string;
+  }>;
+  listHerdrTemplates(): Promise<{
+    readonly ok: boolean;
+    readonly templates: readonly { readonly name: string; readonly content: string }[];
+    readonly message: string;
+  }>;
 }
 
 /** Reserved thin no-op slot contract consumed by Track V4 dynamic surfaces. */
@@ -166,6 +221,8 @@ export interface V3UiPorts {
   readonly mstarView: MStarViewUiPort;
   readonly herdr: HerdrUiPort;
   readonly mindcore: MindcoreCandidateUiPort;
+  readonly openUrl?: ExternalOpenUiPort;
+  readonly hcObservation?: HcObservationUiPort;
 }
 
 /**
@@ -359,6 +416,15 @@ export interface DefaultV3PortsOptions {
   readonly templateIo?: WorkTemplateStorageIo;
   readonly initialTemplates?: WorkTemplateSnapshot;
   readonly initialMinds?: Readonly<Record<string, MindcoreNodeSnapshot>>;
+  readonly openUrl?: (url: string) => Promise<{ readonly opened: boolean }>;
+}
+
+/** Locked W2a v0.4 optional hub extensions consumed structurally until merged. */
+interface HubV04Extensions {
+  readonly listAllHcTerminals?: () => Promise<FactoryExecResult<AllHcTerminals>>;
+  readonly getHcTerminalDetail?: (address: string) => Promise<FactoryExecResult<HcTerminalDetail>>;
+  readonly listHerdrTemplates?: () => Promise<FactoryExecResult<HerdrTemplatesResult>>;
+  readonly herdrFocus?: (address: string) => Promise<FactoryExecResult<HerdrFocusResult>>;
 }
 
 const EMPTY_TEMPLATE_SNAPSHOT: WorkTemplateSnapshot = {
@@ -409,6 +475,7 @@ export function isFactoryMindConnected(
  */
 export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiPorts {
   const hub = options.hub ?? null;
+  const hubExt = hub as (SingleProcessHub & HubV04Extensions) | null;
   const templateLocation = workTemplateFilePath(options.dataDir);
   const templateIo = options.templateIo ?? NSH_WORK_TEMPLATE_IO;
   let templateState = cloneTemplateSnapshot(options.initialTemplates ?? EMPTY_TEMPLATE_SNAPSHOT);
@@ -603,50 +670,340 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
     },
   };
 
-  const herdr: HerdrUiPort = {
-    async focus(request) {
-      if (hub?.getWorker == null) {
+  const invokeOpenUrl = options.openUrl ?? nshOpenUrl;
+  const openExternal: ExternalOpenUiPort = {
+    async open(url) {
+      let protocol = "";
+      try {
+        protocol = new URL(url).protocol;
+      } catch {
         return {
           ok: false,
-          connected: false,
-          persisted: false,
-          message: `Herdr 终端接管桥接尚未接入，暂无法直接切换至 ${request.address}。`,
+          connected: true,
+          message: "仅支持打开 http/https 链接。",
+        };
+      }
+      if (protocol !== "http:" && protocol !== "https:") {
+        return {
+          ok: false,
+          connected: true,
+          message: "仅支持打开 http/https 链接。",
         };
       }
       try {
-        const res = await hub.getWorker({
-          address: request.address,
-          expectedFactoryId: request.factoryId,
-        });
-        if (!res.ok) {
+        const result = await invokeOpenUrl(url);
+        if (!result.opened) {
           return {
             ok: false,
             connected: true,
             persisted: false,
-            message: `Herdr 无法确认会话 ${request.address}：${res.code}`,
+            message: "系统中没有可处理该链接的应用，链接未打开。",
+          };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: false,
+          url,
+          message: `已在浏览器打开链接：${url}`,
+        };
+      } catch (error) {
+        const code = (error as { readonly code?: unknown } | null)?.code;
+        const detail = error instanceof Error ? error.message : "";
+        if (code === "ERR_ACCESS_DENIED" || detail.includes("ERR_ACCESS_DENIED")) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "当前应用未获得打开外部链接的权限，链接未打开。",
           };
         }
         return {
           ok: false,
           connected: true,
           persisted: false,
-          message: `Herdr 接管桥接尚未接入，仅确认会话 ${request.address} 存在（${res.value.state}）。`,
+          message: "打开外部链接时发生异常，链接未打开。",
+        };
+      }
+    },
+  };
+
+  const callListAllHcTerminals = (): Promise<FactoryExecResult<AllHcTerminals>> | null => {
+    if (hubExt !== null && typeof hubExt.listAllHcTerminals === "function") {
+      return hubExt.listAllHcTerminals();
+    }
+    if (hub?.factoryExec != null && typeof hub.factoryExec.listAllHcTerminals === "function") {
+      return hub.factoryExec.listAllHcTerminals();
+    }
+    return null;
+  };
+
+  const callGetHcTerminalDetail = (
+    address: string,
+  ): Promise<FactoryExecResult<HcTerminalDetail>> | null => {
+    if (hubExt !== null && typeof hubExt.getHcTerminalDetail === "function") {
+      return hubExt.getHcTerminalDetail(address);
+    }
+    if (hub?.factoryExec != null && typeof hub.factoryExec.getHcTerminalDetail === "function") {
+      return hub.factoryExec.getHcTerminalDetail(address);
+    }
+    return null;
+  };
+
+  const callListHerdrTemplates = (): Promise<FactoryExecResult<HerdrTemplatesResult>> | null => {
+    if (hubExt !== null && typeof hubExt.listHerdrTemplates === "function") {
+      return hubExt.listHerdrTemplates();
+    }
+    if (hub?.factoryExec != null && typeof hub.factoryExec.listHerdrTemplates === "function") {
+      return hub.factoryExec.listHerdrTemplates();
+    }
+    return null;
+  };
+
+  const hcObservation: HcObservationUiPort = {
+    async listAllHcTerminals() {
+      try {
+        const pending = callListAllHcTerminals();
+        if (pending === null) {
+          return {
+            ok: false,
+            machines: [],
+            terminals: [],
+            message: "本机终端列表接口尚未接入。",
+          };
+        }
+        const res = await pending;
+        if (!res.ok) {
+          return {
+            ok: false,
+            machines: [],
+            terminals: [],
+            message: `列出本机终端失败（${res.code}）。`,
+          };
+        }
+        const machines = res.value.machines.map((item) => ({ name: item.name, state: item.state }));
+        const terminals = res.value.terminals.map((item) => ({
+          address: item.address,
+          name: item.name ?? null,
+          state: item.state ?? null,
+          where: item.where ?? null,
+        }));
+        return {
+          ok: true,
+          machines,
+          terminals,
+          message: `已获取 ${machines.length} 台主机、${terminals.length} 个终端。`,
+        };
+      } catch {
+        return {
+          ok: false,
+          machines: [],
+          terminals: [],
+          message: "列出本机终端时发生异常。",
+        };
+      }
+    },
+    async getHcTerminalDetail(address) {
+      try {
+        const pending = callGetHcTerminalDetail(address);
+        if (pending === null) {
+          return {
+            ok: false,
+            createdMs: null,
+            message: "本机终端详情接口尚未接入。",
+          };
+        }
+        const res = await pending;
+        if (!res.ok) {
+          return {
+            ok: false,
+            createdMs: null,
+            message: `读取终端 ${address} 详情失败（${res.code}）。`,
+          };
+        }
+        return {
+          ok: true,
+          createdMs: res.value.created_ms ?? null,
+          message: `已读取终端 ${address} 详情。`,
+        };
+      } catch {
+        return {
+          ok: false,
+          createdMs: null,
+          message: `读取终端 ${address} 详情时发生异常。`,
+        };
+      }
+    },
+    async listHerdrTemplates() {
+      try {
+        const pending = callListHerdrTemplates();
+        if (pending === null) {
+          return {
+            ok: false,
+            templates: [],
+            message: "Herdr 模板接口尚未接入。",
+          };
+        }
+        const res = await pending;
+        if (!res.ok) {
+          return {
+            ok: false,
+            templates: [],
+            message: `读取 Herdr 模板失败（${res.code}）。`,
+          };
+        }
+        const templates = res.value.templates.map((item) => ({ name: item.name, content: item.content }));
+        return {
+          ok: true,
+          templates,
+          message: `已获取 ${templates.length} 个 Herdr 模板。`,
+        };
+      } catch {
+        return {
+          ok: false,
+          templates: [],
+          message: "读取 Herdr 模板时发生异常。",
+        };
+      }
+    },
+  };
+
+  const callHerdrFocus = (address: string): Promise<FactoryExecResult<HerdrFocusResult>> | null => {
+    if (hubExt !== null && typeof hubExt.herdrFocus === "function") {
+      return hubExt.herdrFocus(address);
+    }
+    if (hub?.factoryExec != null && typeof hub.factoryExec.herdrFocus === "function") {
+      return hub.factoryExec.herdrFocus(address);
+    }
+    return null;
+  };
+
+  const herdr: HerdrUiPort = {
+    async focus(request) {
+      try {
+        const pending = callHerdrFocus(request.address);
+        if (pending === null) {
+          return {
+            ok: false,
+            connected: false,
+            persisted: false,
+            message: `Herdr 接管桥接尚未接入，暂无法接管 ${request.address}。`,
+          };
+        }
+        const res = await pending;
+        if (!res.ok) {
+          const message =
+            res.code === "HERDR_NOT_INSTALLED"
+              ? `本机尚未安装 Herdr，无法接管 ${request.address}。`
+              : res.code === "HERDR_UNAVAILABLE"
+                ? `Herdr 当前不可用，无法接管 ${request.address}。`
+                : res.code === "TIMEOUT"
+                  ? `连接 Herdr 超时，未完成接管 ${request.address}。`
+                  : `在 Herdr 中接管 ${request.address} 失败（${res.code}）。`;
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message,
+          };
+        }
+        if (!res.value.focused) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `Herdr 未确认接管 ${request.address}，请检查终端状态。`,
+          };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: true,
+          message: `已在 Herdr 中接管 ${res.value.address || request.address}。`,
         };
       } catch {
         return {
           ok: false,
           connected: true,
           persisted: false,
-          message: `Herdr 查询会话 ${request.address} 时发生异常。`,
+          message: `在 Herdr 中接管 ${request.address} 时发生异常。`,
         };
       }
     },
   };
 
+  const resolveFactoryMind = (factoryId: string): MindcoreHandlePort | null => {
+    if (hub === null || typeof hub.factoryMind !== "function") return null;
+    try {
+      return hub.factoryMind(factoryId as FactoryId) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   const mindcore: MindcoreCandidateUiPort = {
     async review(factoryId, candidateId, action) {
-      const liveConnected = isFactoryMindConnected(hub, factoryId);
+      const handle = resolveFactoryMind(factoryId);
+      const liveConnected = handle !== null;
       const current = mindState.get(factoryId);
+      if (handle !== null) {
+        const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        try {
+          if (typeof handle.review !== "function") {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: "实时项目偏好接口缺少审阅能力，本次操作未生效。",
+              snapshot: currentClone,
+            };
+          }
+          const res = await handle.review({
+            candidateId,
+            decision: action === "promote" ? "promote" : "drop",
+          });
+          if (!res.ok) {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: `实时项目偏好写入失败（${res.code}），本次操作未生效。`,
+              snapshot: currentClone,
+            };
+          }
+          let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          if (current !== undefined) {
+            const next: MindcoreNodeSnapshot = {
+              ...current,
+              rev: action === "promote" ? current.rev + 1 : current.rev,
+              candidates: current.candidates.map((item) =>
+                item.id === candidateId
+                  ? { ...item, status: action === "promote" ? "promoted" : "dropped" }
+                  : { ...item },
+              ),
+              liveConnected: true,
+            };
+            mindState.set(factoryId, next);
+            nextSnapshot = cloneMindSnapshot(next, true);
+          }
+          return {
+            ok: true,
+            connected: true,
+            persisted: true,
+            message: action === "promote" ? "已记住这条偏好并写入项目经验。" : "已暂不记录该候选并写入项目经验。",
+            snapshot: nextSnapshot,
+          };
+        } catch {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "实时项目偏好写入时发生异常，本次操作未生效。",
+            snapshot: currentClone,
+          };
+        }
+      }
+
       if (current === undefined) {
         return {
           ok: false,
@@ -698,8 +1055,66 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       };
     },
     async absorbAll(factoryId) {
-      const liveConnected = isFactoryMindConnected(hub, factoryId);
+      const handle = resolveFactoryMind(factoryId);
+      const liveConnected = handle !== null;
       const current = mindState.get(factoryId);
+      const pendingIds =
+        current?.candidates
+          .filter((item) => item.status === "pending")
+          .map((item) => item.id) ?? [];
+      if (handle !== null) {
+        const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        try {
+          if (typeof handle.absorb !== "function") {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: "实时项目偏好接口缺少批量归并能力，本次操作未生效。",
+              snapshot: currentClone,
+            };
+          }
+          const res = await handle.absorb({ candidateIds: pendingIds });
+          if (!res.ok) {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+              snapshot: currentClone,
+            };
+          }
+          let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          if (current !== undefined) {
+            const next: MindcoreNodeSnapshot = {
+              ...current,
+              rev: current.rev + pendingIds.length,
+              candidates: current.candidates.map((item) =>
+                item.status === "pending" ? { ...item, status: "promoted" } : { ...item },
+              ),
+              liveConnected: true,
+            };
+            mindState.set(factoryId, next);
+            nextSnapshot = cloneMindSnapshot(next, true);
+          }
+          return {
+            ok: true,
+            connected: true,
+            persisted: true,
+            message: `已将 ${pendingIds.length} 条待定经验全部记住并写入项目经验。`,
+            snapshot: nextSnapshot,
+          };
+        } catch {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "实时项目经验归并时发生异常，本次操作未生效。",
+            snapshot: currentClone,
+          };
+        }
+      }
+
       if (current === undefined) {
         return {
           ok: false,
@@ -739,7 +1154,124 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         snapshot: cloneMindSnapshot(nextSnapshot, liveConnected),
       };
     },
+    async adoptPreview(_factoryId, sourceFactoryId) {
+      const sourceHandle = resolveFactoryMind(sourceFactoryId);
+      if (sourceHandle === null) {
+        return {
+          ok: false,
+          connected: false,
+          persisted: false,
+          message: `源工厂 ${sourceFactoryId} 的项目偏好尚未接入，无法预览可同步经验。`,
+        };
+      }
+      try {
+        if (
+          typeof sourceHandle.listProfileRecords !== "function" ||
+          typeof sourceHandle.knowledgeListPage !== "function"
+        ) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "源工厂项目偏好接口缺少读取能力，无法预览可同步经验。",
+          };
+        }
+        const [recordsRes, knowledgeRes] = await Promise.all([
+          sourceHandle.listProfileRecords(),
+          sourceHandle.knowledgeListPage(),
+        ]);
+        if (!recordsRes.ok) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `读取源工厂偏好记录失败（${recordsRes.code}）。`,
+          };
+        }
+        if (!knowledgeRes.ok) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `读取源工厂经验条目失败（${knowledgeRes.code}）。`,
+          };
+        }
+        const records = [
+          ...recordsRes.value.map((item) => ({ id: item.recordId, kind: "record" as const, text: item.content })),
+          ...knowledgeRes.value.entries.map((item) => ({
+            id: item.entryId,
+            kind: "entry" as const,
+            text: item.content,
+          })),
+        ];
+        const sourceMindId =
+          typeof sourceHandle.mindId === "string" && sourceHandle.mindId.length > 0
+            ? sourceHandle.mindId
+            : sourceFactoryId;
+        return {
+          ok: true,
+          connected: true,
+          persisted: false,
+          message: `已读取源工厂 ${sourceFactoryId} 的 ${records.length} 条可同步经验。`,
+          preview: { sourceMindId, records },
+        };
+      } catch {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: "读取源工厂项目偏好时发生异常，无法预览可同步经验。",
+        };
+      }
+    },
+    async adopt(factoryId, sourceMindId, item) {
+      const targetHandle = resolveFactoryMind(factoryId);
+      if (targetHandle === null) {
+        return {
+          ok: false,
+          connected: false,
+          persisted: false,
+          message: `目标工厂 ${factoryId} 的项目偏好尚未接入，无法同步经验。`,
+        };
+      }
+      try {
+        if (typeof targetHandle.adopt !== "function") {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "目标工厂项目偏好接口缺少同步能力，本次未写入。",
+          };
+        }
+        const res = await targetHandle.adopt({
+          sourceMindId,
+          ...(item.recordId ? { recordId: item.recordId } : {}),
+          ...(item.entryId ? { entryId: item.entryId } : {}),
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `同步经验到当前项目失败（${res.code}），本次未写入。`,
+          };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: true,
+          message: "已将该经验同步到当前项目。",
+        };
+      } catch {
+        return {
+          ok: false,
+          connected: true,
+          persisted: false,
+          message: "同步经验到当前项目时发生异常，本次未写入。",
+        };
+      }
+    },
   };
 
-  return { templates, mstarView, herdr, mindcore };
+  return { templates, mstarView, herdr, mindcore, openUrl: openExternal, hcObservation };
 }

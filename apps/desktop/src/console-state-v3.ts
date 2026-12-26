@@ -406,6 +406,14 @@ function defaultMindSnapshot(factoryId: string, liveConnected: boolean): Mindcor
   };
 }
 
+export interface CanvasNodeRealDetails {
+  readonly createdMs?: number | null;
+  readonly files?: readonly string[];
+  readonly snippet?: string;
+  readonly diff?: string;
+  readonly hasMStarView?: boolean;
+}
+
 function projectWorkerNode(
   factoryId: string,
   worker: WorkerSnapshot,
@@ -415,6 +423,7 @@ function projectWorkerNode(
   startedAtMs: number | undefined,
   nowMs: number,
   latestAlarmId: string | null,
+  details?: CanvasNodeRealDetails,
 ): CanvasNodeItem {
   const { status, statusText } = workerNodeStatus(worker.state);
   const roleLabel = worker.labels.role ?? (kind === "orche" ? "调度" : "执行");
@@ -422,8 +431,9 @@ function projectWorkerNode(
   const harness = worker.labels.harness ?? worker.labels.engine ?? "未声明";
   const model = worker.labels.model ?? "默认";
   const worktree = worker.labels.worktree ?? worker.labels.branch ?? "未标注";
-  const elapsed = startedAtMs !== undefined && Number.isFinite(startedAtMs)
-    ? formatElapsed(startedAtMs, nowMs)
+  const elapsedStart = details?.createdMs ?? startedAtMs;
+  const elapsed = elapsedStart !== undefined && elapsedStart !== null && Number.isFinite(elapsedStart)
+    ? formatElapsed(elapsedStart, nowMs)
     : "—";
   const hetero = parentHarness !== null && harness !== "未声明" && parentHarness !== "未声明" && harness !== parentHarness;
   const brief = worker.labels.summary ?? (
@@ -449,11 +459,11 @@ function projectWorkerNode(
     hetero,
     brief,
     l2CardId: latestAlarmId,
-    hasMStarView: false,
+    hasMStarView: details?.hasMStarView ?? false,
     mstarViewLabel: null,
-    files: [],
-    snippet: "",
-    diff: "",
+    files: details?.files !== undefined ? [...details.files] : [],
+    snippet: details?.snippet ?? "",
+    diff: details?.diff ?? "",
   };
 }
 
@@ -466,6 +476,7 @@ export interface ProjectFactoryClustersInput {
   readonly mindsByFactory?: Readonly<Record<string, MindcoreNodeSnapshot>>;
   readonly repoLabelsByFactory?: Readonly<Record<string, string>>;
   readonly workerStartedAtMs?: Readonly<Record<string, number>>;
+  readonly workerDetailsByAddress?: Readonly<Record<string, CanvasNodeRealDetails>>;
   readonly isMindLive?: (factoryId: string) => boolean;
   readonly nowMs?: number;
 }
@@ -509,6 +520,7 @@ export function projectFactoryClusters(
         input.workerStartedAtMs?.[worker.address],
         nowMs,
         latestAlarmId,
+        input.workerDetailsByAddress?.[worker.address],
       );
       orcheByAddr.set(worker.address, node);
       laneWorkers.set(worker.address, []);
@@ -528,6 +540,7 @@ export function projectFactoryClusters(
           input.workerStartedAtMs?.[worker.address],
           nowMs,
           null,
+          input.workerDetailsByAddress?.[worker.address],
         );
         laneWorkers.get(parentAddr)?.push(node);
       } else {
@@ -553,6 +566,7 @@ export function projectFactoryClusters(
         input.workerStartedAtMs?.[orphan.address],
         nowMs,
         null,
+        input.workerDetailsByAddress?.[orphan.address],
       );
       lanes.push({
         id: `${factory.id}:lane:${orphan.address}`,
