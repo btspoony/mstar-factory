@@ -114,10 +114,18 @@ import {
   type SceneEventIR,
   type SceneEventInput,
 } from "../../../packages/hub/src/scene-ir.ts";
-import { resolveMindDirectory, type MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
+import {
+  resolveMindDirectory,
+  utf8ByteLength,
+  type MindcoreClientPort,
+  type MindcoreContextPack,
+  type MindcoreHandlePort,
+  type MindcoreResult,
+} from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort, createDefaultHandoffCompactor } from "./agents-hub-brain";
 import { appDataPaths, factoryPaths, type FactoryPaths } from "./app-data";
+import { createMindcoreBridge } from "./mindcore-bridge";
 import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
 import { openHubStore } from "./store-nsh";
@@ -274,6 +282,14 @@ interface SingleProcessHubOptions {
   readonly workTemplatesPath?: string;
   readonly readWorkTemplates?: () => Promise<readonly WorkTemplate[] | null>;
   readonly dataDir?: string;
+  /** Injectable Mindcore bridge openers; defaults to the real `mindcore-nshm` bridge. */
+  readonly mindcore?: {
+    readonly openHub?: (dataDir: string) => Promise<MindcoreResult<MindcoreClientPort>>;
+    readonly openFactory?: (
+      dataDir: string,
+      factoryId: FactoryId,
+    ) => Promise<MindcoreResult<MindcoreClientPort>>;
+  };
   readonly mindcoreBindingFor?: (
     factoryId: FactoryId,
     dispatchId: string,
@@ -420,9 +436,76 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
 ].join("\n");
 
 const CHIEF_HISTORY_LIMIT = 20;
+const CHIEF_RECALL_MAX_BYTES = 8_192;
 
-function buildChiefPrompt(history: readonly ConversationEntry[], text: string): string {
+function formatChiefRecallContext(pack: MindcoreContextPack): string {
+  const lines: string[] = [];
+  for (const record of pack.records) {
+    const content = (record.summary ?? record.content).trim();
+    if (content.length > 0) lines.push(`- ${content}`);
+  }
+  for (const entry of pack.knowledge) {
+    const title = entry.title?.trim() ?? "";
+    const content = entry.content.trim();
+    const text = title.length > 0 ? `${title}: ${content}` : content;
+    if (text.length > 0) lines.push(`- ${text}`);
+  }
+  let output = "";
+  for (const line of lines) {
+    const next = output.length === 0 ? line : `${output}\n${line}`;
+    if (utf8ByteLength(next) > CHIEF_RECALL_MAX_BYTES) break;
+    output = next;
+  }
+  return output;
+}
+
+function openHubMindBridge(dataDir: string): Promise<MindcoreResult<MindcoreClientPort>> {
+  return createMindcoreBridge({
+    dataDir,
+    scope: { kind: "hub" },
+    tenant: "mstar-factory",
+    principalId: "hub-chief",
+  });
+}
+
+function openFactoryMindBridge(
+  dataDir: string,
+  factoryId: FactoryId,
+): Promise<MindcoreResult<MindcoreClientPort>> {
+  return createMindcoreBridge({
+    dataDir,
+    scope: { kind: "factory", factoryId },
+    tenant: "mstar-factory",
+    principalId: `factory:${factoryId}`,
+  });
+}
+
+async function ensureMindHandle(
+  client: MindcoreClientPort,
+  mindId: string,
+  label: string,
+): Promise<MindcoreResult<MindcoreHandlePort>> {
+  const listed = await client.listMinds();
+  if (!listed.ok) return listed;
+  const existing = listed.value.find((mind) => mind.mindId === mindId) ?? listed.value[0];
+  let targetMindId = existing?.mindId;
+  if (targetMindId === undefined) {
+    const created = await client.createMind({ mindId, label });
+    if (!created.ok) return created;
+    targetMindId = created.value.mindId;
+  }
+  return client.openMind(targetMindId);
+}
+
+function buildChiefPrompt(
+  history: readonly ConversationEntry[],
+  text: string,
+  recallContext: string | null = null,
+): string {
   const parts = [HUB_CHIEF_SYSTEM_PROMPT];
+  if (recallContext !== null && recallContext.length > 0) {
+    parts.push("", "### Hub memory context", recallContext);
+  }
   if (history.length > 0) {
     parts.push(
       "",
@@ -430,7 +513,6 @@ function buildChiefPrompt(history: readonly ConversationEntry[], text: string): 
       ...history.map((entry) => `${entry.role}: ${entry.text}`),
     );
   }
-  // T6 hook point: hubMind recallContext is injected here once T6 lands.
   parts.push("", `用户: ${text}`);
   return parts.join("\n");
 }
@@ -482,8 +564,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let db: LeaseDb | null = null;
   const attentionGate = options.attentionGate ?? createAttentionGate({ bus, getDb: () => db, now });
   const scheduler = createSessionScheduler();
-  const hubMindHandle: MindcoreHandlePort | null = options.hubMind ?? null;
+  let hubMindHandle: MindcoreHandlePort | null = options.hubMind ?? null;
+  let hubMindClient: MindcoreClientPort | null = null;
   const cachedFactoryMinds = new Map<FactoryId, MindcoreHandlePort>();
+  const factoryMindClients = new Map<FactoryId, MindcoreClientPort>();
+  const openingFactoryMinds = new Map<FactoryId, Promise<void>>();
   let compactor: HandoffCompactor | null = null;
   const factoryExec =
     options.factoryExec === undefined
@@ -539,6 +624,132 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const report = (label: string, cause: unknown): void => {
     const detail = cause instanceof Error ? cause.message : String(cause);
     console.error(redact(`hub: ${label}: ${detail}`));
+  };
+
+  const resolveDataDir = (): string | null =>
+    options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
+
+  const closeMindClient = async (client: MindcoreClientPort, label: string): Promise<void> => {
+    try {
+      const closed = await client.close();
+      if (!closed.ok) report(`${label} close failed`, closed.code);
+    } catch (cause) {
+      report(`${label} close failed`, cause);
+    }
+  };
+
+  const closeMindHandle = async (handle: MindcoreHandlePort, label: string): Promise<void> => {
+    try {
+      const closed = await handle.close();
+      if (!closed.ok) report(`${label} close failed`, closed.code);
+    } catch (cause) {
+      report(`${label} close failed`, cause);
+    }
+  };
+
+  const openDefaultHubMind = async (): Promise<void> => {
+    if (options.hubMind !== undefined) return;
+    const dataDir = resolveDataDir();
+    if (dataDir === null) return;
+    let client: MindcoreClientPort | null = null;
+    try {
+      const open = options.mindcore?.openHub ?? openHubMindBridge;
+      const opened = await open(dataDir);
+      if (!opened.ok) {
+        report("hub mind open failed", opened.code);
+        return;
+      }
+      client = opened.value;
+      const handleResult = await ensureMindHandle(client, "hub", "Hub Mind");
+      if (!handleResult.ok) {
+        report("hub mind handle open failed", handleResult.code);
+        await closeMindClient(client, "hub mind client");
+        return;
+      }
+      if (disposed) {
+        await closeMindHandle(handleResult.value, "hub mind");
+        await closeMindClient(client, "hub mind client");
+        return;
+      }
+      hubMindClient = client;
+      hubMindHandle = handleResult.value;
+    } catch (cause) {
+      report("hub mind open failed", cause);
+      if (client !== null) await closeMindClient(client, "hub mind client");
+    }
+  };
+
+  const openDefaultFactoryMind = (factoryIdValue: FactoryId): void => {
+    if (options.factoryMindFor !== undefined) return;
+    if (cachedFactoryMinds.has(factoryIdValue) || openingFactoryMinds.has(factoryIdValue)) return;
+    const dataDir = resolveDataDir();
+    if (dataDir === null) return;
+    const task = (async (): Promise<void> => {
+      let client: MindcoreClientPort | null = null;
+      try {
+        const open = options.mindcore?.openFactory ?? openFactoryMindBridge;
+        const opened = await open(dataDir, factoryIdValue);
+        if (!opened.ok) {
+          report(`factory mind open failed for ${factoryIdValue}`, opened.code);
+          return;
+        }
+        client = opened.value;
+        const handleResult = await ensureMindHandle(
+          client,
+          `factory:${factoryIdValue}`,
+          `Factory Mind ${factoryIdValue}`,
+        );
+        if (!handleResult.ok) {
+          report(`factory mind handle open failed for ${factoryIdValue}`, handleResult.code);
+          await closeMindClient(client, `factory mind client ${factoryIdValue}`);
+          return;
+        }
+        if (disposed) {
+          await closeMindHandle(handleResult.value, `factory mind ${factoryIdValue}`);
+          await closeMindClient(client, `factory mind client ${factoryIdValue}`);
+          return;
+        }
+        cachedFactoryMinds.set(factoryIdValue, handleResult.value);
+        factoryMindClients.set(factoryIdValue, client);
+      } catch (cause) {
+        report(`factory mind open failed for ${factoryIdValue}`, cause);
+        if (client !== null) await closeMindClient(client, `factory mind client ${factoryIdValue}`);
+      } finally {
+        openingFactoryMinds.delete(factoryIdValue);
+      }
+    })();
+    openingFactoryMinds.set(factoryIdValue, task);
+  };
+
+  const recallChiefContext = async (text: string): Promise<string | null> => {
+    const handle = hubMindHandle;
+    if (handle === null) return null;
+    try {
+      const recalled = await handle.recallContext({ query: text });
+      if (!recalled.ok) {
+        report("hub chief recall failed", recalled.code);
+        return null;
+      }
+      const formatted = formatChiefRecallContext(recalled.value);
+      return formatted.length > 0 ? formatted : null;
+    } catch (cause) {
+      report("hub chief recall failed", cause);
+      return null;
+    }
+  };
+
+  const captureChiefReply = async (userText: string, replyText: string): Promise<void> => {
+    const handle = hubMindHandle;
+    if (handle === null) return;
+    try {
+      const captured = await handle.capture({
+        content: `user: ${userText}\nassistant: ${replyText}`,
+        kind: "conversation",
+      });
+      if (!captured.ok) report("hub chief capture failed", captured.code);
+    } catch (cause) {
+      report("hub chief capture failed", cause);
+    }
   };
 
   const emit = (event: ForemanEpisodeEvent): void => {
@@ -620,10 +831,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const resolveFactoryMind = (factoryIdValue: FactoryId): MindcoreHandlePort | null => {
     const existing = cachedFactoryMinds.get(factoryIdValue);
     if (existing !== undefined) return existing;
-    if (options.factoryMindFor === undefined) return null;
-    const opened = options.factoryMindFor(factoryIdValue);
-    if (opened !== null) cachedFactoryMinds.set(factoryIdValue, opened);
-    return opened;
+    if (options.factoryMindFor !== undefined) {
+      const opened = options.factoryMindFor(factoryIdValue);
+      if (opened !== null) cachedFactoryMinds.set(factoryIdValue, opened);
+      return opened;
+    }
+    // factoryMind stays synchronous: default opens run in the background and are cached.
+    openDefaultFactoryMind(factoryIdValue);
+    return cachedFactoryMinds.get(factoryIdValue) ?? null;
   };
 
   const episodeService = (handle: LeaseDb, brainPort: ExternalBrainPort): ForemanEpisodeService =>
@@ -1073,6 +1288,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     if (db !== null && !disposed) {
       await startEventCore();
+      if (!disposed) {
+        await openDefaultHubMind();
+        if (!disposed) {
+          for (const factory of store.listFactories()) openDefaultFactoryMind(factory.id);
+        }
+      }
     }
   })();
 
@@ -1183,18 +1404,21 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
       for (const [factoryIdValue, mindHandle] of [...cachedFactoryMinds.entries()]) {
         cachedFactoryMinds.delete(factoryIdValue);
-        try {
-          await mindHandle.close();
-        } catch (cause) {
-          report(`factory mind close failed for ${factoryIdValue}`, cause);
-        }
+        await closeMindHandle(mindHandle, `factory mind ${factoryIdValue}`);
+      }
+      for (const [factoryIdValue, client] of [...factoryMindClients.entries()]) {
+        factoryMindClients.delete(factoryIdValue);
+        await closeMindClient(client, `factory mind client ${factoryIdValue}`);
       }
       if (hubMindHandle !== null) {
-        try {
-          await hubMindHandle.close();
-        } catch (cause) {
-          report("hub mind close failed", cause);
-        }
+        const handle = hubMindHandle;
+        hubMindHandle = null;
+        await closeMindHandle(handle, "hub mind");
+      }
+      if (hubMindClient !== null) {
+        const client = hubMindClient;
+        hubMindClient = null;
+        await closeMindClient(client, "hub mind client");
       }
       const closer = closeBrain;
       closeBrain = null;
@@ -1504,6 +1728,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     session: ExternalBrainSession,
     prompt: string,
     turnId: string,
+    userText: string,
   ): Promise<void> => {
     try {
       const collect = async (
@@ -1555,6 +1780,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         text: visibleText,
         occurredAt: new Date(now()).toISOString(),
       });
+      await captureChiefReply(userText, visibleText);
       if (!parsed.ok) {
         if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
         return;
@@ -1671,6 +1897,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       try {
         await prepareFactory(created.value.id);
         store.putFactory(created.value);
+        openDefaultFactoryMind(created.value.id);
         if (eventCoreEnabled && !disposed) await startFactoryOutbox(created.value.id);
         return created.value;
       } catch (cause) {
@@ -1728,13 +1955,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         chiefTurnCounter += 1;
         const turnId = `hub_chief:${now()}:${chiefTurnCounter}`;
         const history = listChiefMessages(handle).slice(-CHIEF_HISTORY_LIMIT);
+        const recallContext = await recallChiefContext(trimmed);
+        if (disposed) {
+          chiefInFlight = false;
+          return { status: "refused", reason: "hub-stopping" };
+        }
         const human = appendChiefMessage(handle, {
           role: "human",
           text: trimmed,
           occurredAt: new Date(now()).toISOString(),
         });
-        const prompt = buildChiefPrompt(history, trimmed);
-        void runChiefTurn(session, prompt, turnId).catch((cause) => {
+        const prompt = buildChiefPrompt(history, trimmed, recallContext);
+        void runChiefTurn(session, prompt, turnId, trimmed).catch((cause) => {
           report(`hub chief turn ${turnId} failed`, cause);
         });
         return { status: "admitted", turnId, humanSequence: human.sequence };

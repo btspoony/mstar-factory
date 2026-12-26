@@ -34,7 +34,12 @@ import {
   listInboxEvents,
   readOutboxFromCursor,
 } from "../../../packages/hub/src/hub-events.ts";
-import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
+import type {
+  MindcoreClientPort,
+  MindcoreHandlePort,
+  MindcoreMindInfo,
+  MindcoreResult,
+} from "../../../packages/hub/src/mindcore-port.ts";
 import { factoryPaths } from "./app-data";
 import { appendArchiveEntry, escalateToHuman, readFactories } from "./nsh-node-domain";
 import {
@@ -69,9 +74,20 @@ const WORKTREE_HANDLE = "wt_0123456789abcdef";
 const DATA_DIR = "/data/mstar";
 
 // Existing cases do not exercise the event core; new event-core cases call createHub directly.
+const fixtureMindcore = {
+  openHub: async (): Promise<MindcoreResult<MindcoreClientPort>> => ({
+    ok: true,
+    value: fakeMindcoreClient(),
+  }),
+  openFactory: async (): Promise<MindcoreResult<MindcoreClientPort>> => ({
+    ok: true,
+    value: fakeMindcoreClient(),
+  }),
+};
 const createSingleProcessHub: typeof createHub = (options = {}) =>
-  createHub({ eventCore: false, ...options });
-const holdSingleProcessHub: typeof holdHub = (options = {}) => holdHub({ eventCore: false, ...options });
+  createHub({ eventCore: false, mindcore: fixtureMindcore, ...options });
+const holdSingleProcessHub: typeof holdHub = (options = {}) =>
+  holdHub({ eventCore: false, mindcore: fixtureMindcore, ...options });
 
 const ATTACHED_REPO: AttachedRepo = {
   repoHandle: REPO_HANDLE,
@@ -2559,6 +2575,144 @@ test("a rehydrateRepos failure on startup is logged redacted without failing whe
   }
 });
 
+interface FakeMindcoreCall {
+  readonly method: string;
+  readonly args: readonly unknown[];
+}
+
+function fakeMindcoreHandle(
+  mindId: string,
+  options: {
+    readonly calls?: FakeMindcoreCall[];
+    readonly principalId?: string;
+    readonly recallContext?: MindcoreHandlePort["recallContext"];
+    readonly capture?: MindcoreHandlePort["capture"];
+    readonly review?: MindcoreHandlePort["review"];
+    readonly absorb?: MindcoreHandlePort["absorb"];
+    readonly adopt?: MindcoreHandlePort["adopt"];
+    readonly ingestStep?: MindcoreHandlePort["ingestStep"];
+    readonly ingestAnswer?: MindcoreHandlePort["ingestAnswer"];
+    readonly close?: MindcoreHandlePort["close"];
+  } = {},
+): MindcoreHandlePort {
+  const calls = options.calls ?? [];
+  const unsupported = async () => ({
+    ok: false as const,
+    code: "UNAVAILABLE" as const,
+    message: "unused",
+  });
+  const okVoid = async () => ({ ok: true as const, value: undefined });
+  return {
+    mindId,
+    principalId: options.principalId ?? "hub-chief",
+    async recallContext(request) {
+      calls.push({ method: "recallContext", args: [request] });
+      return options.recallContext
+        ? options.recallContext(request)
+        : { ok: true, value: { records: [], knowledge: [] } };
+    },
+    async listProfileRecords(...args) {
+      calls.push({ method: "listProfileRecords", args });
+      return { ok: true, value: [] };
+    },
+    async capture(request) {
+      calls.push({ method: "capture", args: [request] });
+      return options.capture ? options.capture(request) : { ok: true, value: undefined };
+    },
+    async review(request) {
+      calls.push({ method: "review", args: [request] });
+      return options.review ? options.review(request) : { ok: true, value: undefined };
+    },
+    async absorb(request) {
+      calls.push({ method: "absorb", args: request === undefined ? [] : [request] });
+      return options.absorb ? options.absorb(request) : { ok: true, value: undefined };
+    },
+    async adopt(request) {
+      calls.push({ method: "adopt", args: [request] });
+      return options.adopt ? options.adopt(request) : { ok: true, value: undefined };
+    },
+    issueGrant: unsupported,
+    listGrants: async () => ({ ok: true, value: [] }),
+    revokeGrant: okVoid,
+    startIngest: unsupported,
+    async ingestStep(runId) {
+      calls.push({ method: "ingestStep", args: [runId] });
+      return options.ingestStep ? options.ingestStep(runId) : unsupported();
+    },
+    async ingestAnswer(runId, reply) {
+      calls.push({ method: "ingestAnswer", args: [runId, reply] });
+      return options.ingestAnswer ? options.ingestAnswer(runId, reply) : unsupported();
+    },
+    ingestStatus: unsupported,
+    runContributions: unsupported,
+    async knowledgeListPage(optionsArg) {
+      calls.push({ method: "knowledgeListPage", args: optionsArg === undefined ? [] : [optionsArg] });
+      return { ok: true, value: { entries: [] } };
+    },
+    async close() {
+      calls.push({ method: "close", args: [] });
+      return options.close ? options.close() : { ok: true, value: undefined };
+    },
+  };
+}
+
+function fakeMindcoreClient(
+  options: {
+    readonly calls?: FakeMindcoreCall[];
+    readonly minds?: readonly MindcoreMindInfo[];
+    readonly handle?: MindcoreHandlePort | ((mindId: string) => MindcoreHandlePort);
+    readonly onClose?: () => void | Promise<void>;
+  } = {},
+): MindcoreClientPort {
+  const calls = options.calls ?? [];
+  let minds = [...(options.minds ?? [])];
+  const handleFor = (mindId: string): MindcoreHandlePort =>
+    typeof options.handle === "function"
+      ? options.handle(mindId)
+      : options.handle ?? fakeMindcoreHandle(mindId);
+  return {
+    accessMode: () => "read_write",
+    async tryPromoteWriter() {
+      calls.push({ method: "tryPromoteWriter", args: [] });
+      return { ok: true, value: "read_write" };
+    },
+    async createMind(request) {
+      calls.push({ method: "createMind", args: [request] });
+      const info: MindcoreMindInfo = {
+        mindId: request.mindId,
+        ...(request.label === undefined ? {} : { label: request.label }),
+      };
+      minds = [...minds, info];
+      return { ok: true, value: info };
+    },
+    async getMind(mindId) {
+      calls.push({ method: "getMind", args: [mindId] });
+      return { ok: true, value: minds.find((mind) => mind.mindId === mindId) ?? null };
+    },
+    async listMinds() {
+      calls.push({ method: "listMinds", args: [] });
+      return { ok: true, value: minds };
+    },
+    async saveProfile() {
+      calls.push({ method: "saveProfile", args: [] });
+      return { ok: false, code: "UNAVAILABLE", message: "unused" };
+    },
+    async openMind(mindId) {
+      calls.push({ method: "openMind", args: [mindId] });
+      return { ok: true, value: handleFor(mindId) };
+    },
+    async openMindAs(mindId, principalId) {
+      calls.push({ method: "openMindAs", args: [mindId, principalId] });
+      return { ok: true, value: handleFor(mindId) };
+    },
+    async close() {
+      calls.push({ method: "close", args: [] });
+      if (options.onClose) await options.onClose();
+      return { ok: true, value: undefined };
+    },
+  };
+}
+
 function fakeMindHandle(mindId: string, onClose: () => Promise<void>): MindcoreHandlePort {
   const unsupported = async () => ({ ok: false as const, code: "UNAVAILABLE" as const, message: "unused" });
   return {
@@ -3824,5 +3978,390 @@ test("event core outbox cursor survives restart and does not re-deliver delivere
     await hubB.dispose();
   } finally {
     db.close();
+  }
+});
+
+test("default Mindcore wiring opens Hub Mind and per-factory Factory Mind through injected bridge", async () => {
+  const { db } = memoryDb();
+  const hubCalls: FakeMindcoreCall[] = [];
+  const factoryCalls: FakeMindcoreCall[] = [];
+  const hubHandle = fakeMindcoreHandle("hub", { calls: hubCalls });
+  const factoryHandle = fakeMindcoreHandle("factory-opened", { calls: factoryCalls });
+  const openHubArgs: string[] = [];
+  const openFactoryArgs: Array<readonly [string, FactoryId]> = [];
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async (dataDir) => {
+        openHubArgs.push(dataDir);
+        return { ok: true, value: fakeMindcoreClient({ calls: hubCalls, handle: hubHandle }) };
+      },
+      openFactory: async (dataDir, factoryIdValue) => {
+        openFactoryArgs.push([dataDir, factoryIdValue]);
+        return { ok: true, value: fakeMindcoreClient({ calls: factoryCalls, handle: factoryHandle }) };
+      },
+    },
+  });
+  await hub.whenReady();
+
+  expect(openHubArgs).toEqual([DATA_DIR]);
+  expect(hubCalls.map((call) => call.method)).toEqual(["listMinds", "createMind", "openMind"]);
+  expect(hubCalls[1]!.args[0]).toEqual({ mindId: "hub", label: "Hub Mind" });
+  expect(hubCalls[2]!.args).toEqual(["hub"]);
+  const hubMind = hub.hubMind();
+  expect(hubMind).toBe(hubHandle);
+  for (const method of [
+    "recallContext",
+    "capture",
+    "review",
+    "absorb",
+    "adopt",
+    "ingestStep",
+    "ingestAnswer",
+    "close",
+  ] as const) {
+    expect(typeof hubMind![method]).toBe("function");
+  }
+
+  const created = await hub.createFactory("Mind Factory");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  await waitUntil(() => hub.factoryMind(id) !== null);
+  expect(openFactoryArgs).toEqual([[DATA_DIR, id]]);
+  expect(factoryCalls.map((call) => call.method)).toEqual(["listMinds", "createMind", "openMind"]);
+  expect(factoryCalls[1]!.args[0]).toEqual({ mindId: `factory:${id}`, label: `Factory Mind ${id}` });
+  expect(hub.factoryMind(id)).toBe(factoryHandle);
+  await hub.dispose();
+});
+
+test("default Mindcore wiring opens Factory Mind for factories registered before ready", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const hubA = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+    });
+    await hubA.whenReady();
+    const created = await hubA.createFactory("Registered");
+    expect(created).not.toBeNull();
+    await hubA.dispose();
+
+    const openedFactoryIds: FactoryId[] = [];
+    const hubB = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      dataDir: DATA_DIR,
+      mindcore: {
+        openHub: async () => ({ ok: true, value: fakeMindcoreClient() }),
+        openFactory: async (_dataDir, factoryIdValue) => {
+          openedFactoryIds.push(factoryIdValue);
+          return { ok: true, value: fakeMindcoreClient() };
+        },
+      },
+    });
+    await hubB.whenReady();
+    await waitUntil(() => hubB.factoryMind(created!.id) !== null);
+    expect(openedFactoryIds).toEqual([created!.id]);
+    expect(hubB.factoryMind(created!.id)?.mindId).toBe(`factory:${created!.id}`);
+    await hubB.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("hubMind and factoryMind expose full MindcoreHandlePort passthrough including cross-factory adopt", async () => {
+  const { db } = memoryDb();
+  const hubCalls: FakeMindcoreCall[] = [];
+  const factoryCalls = new Map<string, FakeMindcoreCall[]>();
+  const handles = new Map<string, MindcoreHandlePort>();
+  const hubHandle = fakeMindcoreHandle("hub", {
+    calls: hubCalls,
+    recallContext: async () => ({ ok: true, value: { records: [], knowledge: [] } }),
+    review: async () => ({ ok: true, value: { reviewed: true } }),
+    absorb: async () => ({ ok: true, value: { absorbed: 2 } }),
+    ingestStep: async (runId) => ({
+      ok: true,
+      value: { kind: "completed", status: { runId, state: "completed" } },
+    }),
+    ingestAnswer: async (runId, reply) => ({
+      ok: true,
+      value: { runId, state: "running", detail: reply.callId },
+    }),
+  });
+  const handleFor = (mindId: string): MindcoreHandlePort => {
+    const existing = handles.get(mindId);
+    if (existing !== undefined) return existing;
+    const calls = factoryCalls.get(mindId) ?? [];
+    factoryCalls.set(mindId, calls);
+    const handle = fakeMindcoreHandle(mindId, {
+      calls,
+      adopt: async (request) => ({
+        ok: true,
+        value: { adoptedFrom: request.sourceMindId, entryId: request.entryId },
+      }),
+    });
+    handles.set(mindId, handle);
+    return handle;
+  };
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: hubHandle }) }),
+      openFactory: async (_dataDir, factoryIdValue) => ({
+        ok: true,
+        value: fakeMindcoreClient({ handle: handleFor(`factory:${factoryIdValue}`) }),
+      }),
+    },
+  });
+  await hub.whenReady();
+  const hubMind = hub.hubMind()!;
+  expect(await hubMind.recallContext({ query: "q" })).toEqual({
+    ok: true,
+    value: { records: [], knowledge: [] },
+  });
+  expect(await hubMind.review({ candidateId: "c1", decision: "promote" })).toEqual({
+    ok: true,
+    value: { reviewed: true },
+  });
+  expect(await hubMind.absorb({ runId: "r1" })).toEqual({ ok: true, value: { absorbed: 2 } });
+  expect(await hubMind.ingestStep("run-1")).toEqual({
+    ok: true,
+    value: { kind: "completed", status: { runId: "run-1", state: "completed" } },
+  });
+  expect(
+    await hubMind.ingestAnswer("run-1", { callId: "call-1", role: "reviewer", output: { ok: true } }),
+  ).toEqual({ ok: true, value: { runId: "run-1", state: "running", detail: "call-1" } });
+  expect(hubCalls.map((call) => call.method)).toEqual([
+    "recallContext",
+    "review",
+    "absorb",
+    "ingestStep",
+    "ingestAnswer",
+  ]);
+
+  const a = await hub.createFactory("Alpha");
+  const b = await hub.createFactory("Beta");
+  expect(a).not.toBeNull();
+  expect(b).not.toBeNull();
+  await waitUntil(() => hub.factoryMind(a!.id) !== null && hub.factoryMind(b!.id) !== null);
+  const aMind = hub.factoryMind(a!.id)!;
+  const bMind = hub.factoryMind(b!.id)!;
+  expect(await aMind.adopt({ sourceMindId: bMind.mindId, entryId: "e1" })).toEqual({
+    ok: true,
+    value: { adoptedFrom: `factory:${b!.id}`, entryId: "e1" },
+  });
+  const aCalls = factoryCalls.get(`factory:${a!.id}`)!;
+  expect(aCalls.find((call) => call.method === "adopt")?.args[0]).toEqual({
+    sourceMindId: `factory:${b!.id}`,
+    entryId: "e1",
+  });
+  await hub.dispose();
+});
+
+test("hub chief injects recalled Hub Mind context and captures the conversation after reply", async () => {
+  const { db } = memoryDb();
+  const handleCalls: FakeMindcoreCall[] = [];
+  const hubHandle = fakeMindcoreHandle("hub", {
+    calls: handleCalls,
+    recallContext: async () => ({
+      ok: true,
+      value: {
+        records: [{ recordId: "r1", content: "RECALL-MEMORY-MARKER previous decision" }],
+        knowledge: [{ entryId: "k1", title: "Knowledge", content: "RECALL-KNOWLEDGE-MARKER" }],
+      },
+    }),
+  });
+  const brain = fakeBrain({ reply: "答复已收到" });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: hubHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  expect((await hub.sendChiefMessage("帮我回忆一下")).status).toBe("admitted");
+  const snapshot = await chiefConversationWith(hub, 2);
+  expect(snapshot!.entries[1]!.text).toBe("答复已收到");
+  const prompt = brain.prompts()[0]!;
+  expect(prompt).toContain("RECALL-MEMORY-MARKER");
+  expect(prompt).toContain("RECALL-KNOWLEDGE-MARKER");
+  expect(handleCalls.find((call) => call.method === "recallContext")?.args[0]).toEqual({
+    query: "帮我回忆一下",
+  });
+  expect(handleCalls.find((call) => call.method === "capture")?.args[0]).toEqual({
+    content: "user: 帮我回忆一下\nassistant: 答复已收到",
+    kind: "conversation",
+  });
+  await hub.dispose();
+});
+
+test("hub chief still answers when Hub Mind recall and capture fail", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const hubHandle = fakeMindcoreHandle("hub", {
+      recallContext: async () => ({ ok: false, code: "UNAVAILABLE", message: "recall down" }),
+      capture: async () => ({ ok: false, code: "UNAVAILABLE", message: "capture down" }),
+    });
+    const brain = fakeBrain({ reply: "仍然可以回答" });
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: brain.port,
+      target: TARGET,
+      dataDir: DATA_DIR,
+      mindcore: {
+        openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: hubHandle }) }),
+      },
+    });
+    await hub.whenReady();
+    expect((await hub.sendChiefMessage("试一下")).status).toBe("admitted");
+    const snapshot = await chiefConversationWith(hub, 2);
+    expect(snapshot!.entries[1]!.text).toBe("仍然可以回答");
+    const output = logged.join("\n");
+    expect(output).toContain("hub chief recall failed");
+    expect(output).toContain("hub chief capture failed");
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("dispose closes default-opened Hub and Factory Mind handles and clients", async () => {
+  const { db } = memoryDb();
+  const events: string[] = [];
+  const hubHandle = fakeMindcoreHandle("hub", {
+    close: async () => {
+      events.push("hub.handle.close");
+      return { ok: true, value: undefined };
+    },
+  });
+  const hubClient = fakeMindcoreClient({
+    handle: hubHandle,
+    onClose: () => {
+      events.push("hub.client.close");
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: hubClient }),
+      openFactory: async (_dataDir, factoryIdValue) => {
+        const handle = fakeMindcoreHandle(`factory:${factoryIdValue}`, {
+          close: async () => {
+            events.push(`factory.handle.close:${factoryIdValue}`);
+            return { ok: true, value: undefined };
+          },
+        });
+        return {
+          ok: true,
+          value: fakeMindcoreClient({
+            handle,
+            onClose: () => {
+              events.push(`factory.client.close:${factoryIdValue}`);
+            },
+          }),
+        };
+      },
+    },
+  });
+  await hub.whenReady();
+  const created = await hub.createFactory("Closable");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+  await waitUntil(() => hub.factoryMind(id) !== null);
+  await hub.dispose();
+  expect(events.filter((event) => event === "hub.handle.close")).toHaveLength(1);
+  expect(events.filter((event) => event === "hub.client.close")).toHaveLength(1);
+  expect(events.filter((event) => event === `factory.handle.close:${id}`)).toHaveLength(1);
+  expect(events.filter((event) => event === `factory.client.close:${id}`)).toHaveLength(1);
+});
+
+test("Mindcore open failures degrade to null without blocking hub mount", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: fakeBrain().port,
+      target: TARGET,
+      dataDir: DATA_DIR,
+      mindcore: {
+        openHub: async () => ({ ok: false, code: "UNAVAILABLE", message: "hub down" }),
+        openFactory: async () => ({ ok: false, code: "UNAVAILABLE", message: "factory down" }),
+      },
+    });
+    await hub.whenReady();
+    expect(hub.episodes).not.toBeNull();
+    expect(hub.hubMind()).toBeNull();
+    const created = await hub.createFactory("Still Works");
+    expect(created).not.toBeNull();
+    await settle();
+    expect(hub.factoryMind(created!.id)).toBeNull();
+    const output = logged.join("\n");
+    expect(output).toContain("hub mind open failed");
+    expect(output).toContain("factory mind open failed");
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("default Mindcore open closes the client when ensuring the Mind fails", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    let closed = 0;
+    const failingClient: MindcoreClientPort = {
+      ...fakeMindcoreClient({
+        onClose: () => {
+          closed += 1;
+        },
+      }),
+      listMinds: async () => ({ ok: false, code: "UNAVAILABLE", message: "list down" }),
+    };
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: fakeBrain().port,
+      target: TARGET,
+      dataDir: DATA_DIR,
+      mindcore: {
+        openHub: async () => ({ ok: true, value: failingClient }),
+      },
+    });
+    await hub.whenReady();
+    expect(hub.episodes).not.toBeNull();
+    expect(hub.hubMind()).toBeNull();
+    expect(closed).toBe(1);
+    expect(logged.join("\n")).toContain("hub mind handle open failed");
+    await hub.dispose();
+  } finally {
+    console.error = original;
   }
 });
