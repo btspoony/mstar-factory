@@ -33,7 +33,7 @@ export const OPENUI_COMPONENT_NAMES = [
 export type OpenUIComponentName = (typeof OPENUI_COMPONENT_NAMES)[number];
 
 /** Child components permitted inside container slots (`CanvasBoard`, `SplitGrid`). */
-export const OPENUI_CHILD_COMPONENT_NAMES = [
+const OPENUI_CHILD_COMPONENT_NAMES = [
   "SplitGrid",
   "MetricStrip",
   "CompareTable",
@@ -47,8 +47,6 @@ export const OPENUI_CHILD_COMPONENT_NAMES = [
   "ActionBar",
 ] as const;
 
-export type OpenUIChildComponentName = (typeof OPENUI_CHILD_COMPONENT_NAMES)[number];
-
 const COMPONENT_NAME_SET: ReadonlySet<string> = new Set(OPENUI_COMPONENT_NAMES);
 
 export function isAllowedOpenUIComponent(name: string): name is OpenUIComponentName {
@@ -59,7 +57,7 @@ export function isAllowedOpenUIComponent(name: string): name is OpenUIComponentN
  * Forbidden preselection fields that MUST NEVER appear on `DecisionCard`.
  * Every L2 decision requires an explicit human click with zero default choice.
  */
-export const DECISION_CARD_FORBIDDEN_PRESELECTION_FIELDS = [
+const DECISION_CARD_FORBIDDEN_PRESELECTION_FIELDS = [
   "selectedOptionId",
   "defaultOption",
   "defaultOptionId",

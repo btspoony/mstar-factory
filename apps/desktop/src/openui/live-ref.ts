@@ -21,7 +21,7 @@ export const LIVE_REF_QUERY_WHITELIST = [
   "inbox.pending",
 ] as const;
 
-export type LiveRefQueryName = (typeof LIVE_REF_QUERY_WHITELIST)[number];
+type LiveRefQueryName = (typeof LIVE_REF_QUERY_WHITELIST)[number];
 
 const QUERY_NAME_SET: ReadonlySet<string> = new Set(LIVE_REF_QUERY_WHITELIST);
 
@@ -37,7 +37,7 @@ export interface LiveRefQuerySpec {
   readonly raw: string;
 }
 
-export type LiveRefParseResult =
+type LiveRefParseResult =
   | { readonly ok: true; readonly query: LiveRefQuerySpec }
   | {
       readonly ok: false;
@@ -56,7 +56,7 @@ export interface LiveRefDataSource {
   readonly updatedAt?: string;
 }
 
-export interface FactoryLiveSnapshotItem {
+interface FactoryLiveSnapshotItem {
   readonly factoryId: string;
   readonly name: string;
   readonly repoLabel: string;
@@ -68,7 +68,7 @@ export interface FactoryLiveSnapshotItem {
   readonly hasOpenAlarm: boolean;
 }
 
-export interface OrcheLiveLaneSnapshot {
+interface OrcheLiveLaneSnapshot {
   readonly factoryId: string;
   readonly laneId: string;
   readonly orcheId: string;
@@ -92,7 +92,7 @@ export interface OrcheLiveLaneSnapshot {
   }[];
 }
 
-export interface ViewBriefSnapshot {
+interface ViewBriefSnapshot {
   readonly factoryId: string | null;
   readonly nodeId: string | null;
   readonly title: string;
@@ -101,7 +101,7 @@ export interface ViewBriefSnapshot {
   readonly sourceKind: "node" | "l2_card" | "empty";
 }
 
-export interface MindCandidatesSnapshotItem {
+interface MindCandidatesSnapshotItem {
   readonly factoryId: string;
   readonly label: string;
   readonly rev: number;
@@ -115,7 +115,7 @@ export interface MindCandidatesSnapshotItem {
   }[];
 }
 
-export interface InboxPendingSnapshot {
+interface InboxPendingSnapshot {
   readonly pendingL2Count: number;
   readonly pendingL2Cards: readonly {
     readonly id: string;
@@ -128,7 +128,7 @@ export interface InboxPendingSnapshot {
   readonly recentGateLines: readonly HubGateEventLine[];
 }
 
-export type LiveRefPayload =
+type LiveRefPayload =
   | { readonly kind: "factory.live"; readonly factories: readonly FactoryLiveSnapshotItem[] }
   | { readonly kind: "orche.live"; readonly lanes: readonly OrcheLiveLaneSnapshot[] }
   | { readonly kind: "view.brief"; readonly summary: ViewBriefSnapshot }

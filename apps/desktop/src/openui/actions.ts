@@ -22,13 +22,13 @@ export const SAFE_ACTION_NAMES = [
   "@ToAssistant",
 ] as const;
 
-export type SafeOpenUIActionName = (typeof SAFE_ACTION_NAMES)[number];
+type SafeOpenUIActionName = (typeof SAFE_ACTION_NAMES)[number];
 
 const SAFE_ACTION_SET: ReadonlySet<string> = new Set(SAFE_ACTION_NAMES);
 
-export type OpenUIActionOrigin = "DecisionCard" | "ActionBar" | "ArtifactLink" | "unknown";
+type OpenUIActionOrigin = "DecisionCard" | "ActionBar" | "ArtifactLink" | "unknown";
 
-export type OpenUIActionErrorCode =
+type OpenUIActionErrorCode =
   | "ACTION_UNKNOWN"
   | "ACTION_MUTATION_FORBIDDEN"
   | "ACTION_URL_FORBIDDEN"
@@ -65,7 +65,7 @@ export type SafeOpenUIAction =
       readonly params: Readonly<Record<string, unknown>>;
     };
 
-export type OpenUIActionValidationResult =
+type OpenUIActionValidationResult =
   | { readonly ok: true; readonly value: SafeOpenUIAction }
   | {
       readonly ok: false;
