@@ -1,6 +1,6 @@
 /**
  * The single thin adapter binding the Hub's version-neutral `MindcoreClientPort`
- * to the linked `"mindcore"` Native Shell module (`mindcore-nshm-shim`).
+ * to the linked `"mindcore"` Native Shell module (`mindcore-nshm`).
  *
  * This is the ONLY file in the repository permitted to import from `"mindcore"`.
  * Enforces all Spike F1/F3 hard rules:

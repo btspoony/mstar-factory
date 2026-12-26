@@ -2,7 +2,7 @@
  * Stable, version-neutral port between the Hub and the embedded Mindcore runtime.
  *
  * This module has zero imports from `"mindcore"` or any Node built-in so swapping the
- * transitional `mindcore-nshm v0.2.0-rc.2` (`809a52641d2a457a0765ab85eab2ea3f80afd510`) binding
+ * `mindcore-nshm@0.2.0` (crates.io stable) binding
  * for a future multi-process upstream release only requires changing
  * `apps/desktop/src/mindcore-bridge.ts`.
  */
@@ -682,7 +682,7 @@ export function validateKnowledgeReserve(
  * Removes superseded/tombstoned entries by default. When `includeSuperseded` is `true`,
  * stably partitions active entries strictly before superseded entries.
  *
- * `mindcore-nshm@v0.2.0-rc.2` (`809a52641d2a457a0765ab85eab2ea3f80afd510`) round-trips
+ * `mindcore-nshm@0.2.0` round-trips
  * `extensions` verbatim and passes through non-null `tombstone` bags on readback.
  */
 export function filterAndRankSuperseded<T extends MindcoreSupersedable>(

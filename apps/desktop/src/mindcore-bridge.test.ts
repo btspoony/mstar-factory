@@ -1444,7 +1444,7 @@ test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir 
   }
 });
 
-test("live mindcore-nshm v0.2.0-rc.2 regression: extensions persistence round-trip (skipped when process.dataDir is null)", async () => {
+test("live mindcore-nshm 0.2.0 regression: extensions persistence round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm extensions regression: process.dataDir is null");
     return;
@@ -1548,7 +1548,7 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: extensions persistence round-tr
   }
 });
 
-test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and explicit knowledgeReserve (skipped when process.dataDir is null)", async () => {
+test("live mindcore-nshm 0.2.0 regression: recallContext 50/50 split and explicit knowledgeReserve (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm knowledgeReserve regression: process.dataDir is null");
     return;
@@ -1746,7 +1746,7 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and e
   }
 });
 
-test("live mindcore-nshm v0.2.0-rc.2 regression: shared_sqlite concurrent capture and fail-closed review/startIngest (skipped when process.dataDir is null)", async () => {
+test("live mindcore-nshm 0.2.0 regression: shared_sqlite concurrent capture and fail-closed review/startIngest (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm shared_sqlite regression: process.dataDir is null");
     return;
