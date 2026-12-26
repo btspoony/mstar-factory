@@ -1,99 +1,92 @@
 # ADR: mstar-intent v1 — cross-engine Foreman dispatch as one fenced JSON block, owned by the receiver
 
-Status: proposed — owner-approved, built at `05e97d98`, and aligned with v0.3 Attention Hub (`OD-002`): the strict `mstar-intent/v1` parser, receiver-side admission, intent-before-effect outbox, A-13 base-HEAD helpers, and reclamation/repair/wrapping/`structured_shot` helpers are tested exports of `packages/hub/src/foreman-intent.ts`; the hub wires turns into parse, admission, dispatch, and base-HEAD gating. Deferred: turn repair loop, `structured_shot` profile execution, worker-output wrapping at hand-off, `isReclaimedProof` call site at session close, reconciliation sweep, residue cleanup UI, full `dispatch_id` fencing, commit/push/PR automation, takeover polish, and v0.3 interactive `hc` `orche` dispatch.
+Status: proposed — revised for v0.4: the `mstar-intent/v1` parser remains the cross-engine intent boundary, while production dispatch moves from one-shot `-p` workers to interactive Xiao Xing to `orche` sessions through `hc --keep`; the `-p` worker path is retired.
 Date: 2026-12-25
-Depends on: `proposed/architecture/2026-12-12-foreman-dsh-hc-boundary.md`, `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`, `proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md` (A-13), `proposed/architecture/2026-12-01-foreman-no-shell-boundary.md` (A-10)
-Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — Hub chief assistant, `hub_inbox`/`hub_outbox`, and interactive `hc` `orche` direction; `proposed/architecture/2026-12-25-factory-exec-opaque-native-boundary.md` — the only path a `dispatch` intent takes to a worktree or a worker
+Depends on: [Foreman boundary](../../implemented/architecture/2026-12-12-foreman-dsh-hc-boundary.md), [Work-order dispatch reliability](2026-12-02-work-order-dispatch-reliability.md), [Task Leader commit ownership](2026-12-01-task-leader-git-write-and-commit-ownership.md), [No-shell boundary](2026-12-01-foreman-no-shell-boundary.md)
+Related: [Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [Factory exec native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
 
-## v0.3 Direction Update (2026-12-25)
+## v0.4 Direction Update (2026-12-27)
 
-Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+The intent protocol and the worker launch mechanism are separate decisions.
 
-- **Shipped v0.2 (`05e97d98`) vs proposed v0.3:** today `apps/desktop/src/single-process-hub.ts` dispatches single-cell (`main` default) one-shot `-p` workers through `factory-exec` (`apps/desktop/ext/factory-exec/src/hc.rs`, which already accepts optional `keep: bool` for `--keep`). Proposed v0.3 moves line supervision to interactive `hc` `orche` sessions (automatic `--keep`, Codex `--no-daemon`, `first_message.sent` confirmation) with `hc events --json --label owner_app=mstar-factory` and atomic `${dataDir}/factories/<id>/workspace/outbox/` drops ingested into `mstar-store` `hub_inbox`.
-- **`ExternalBrainReclaimProof` contract (exact shipped types):** `packages/hub/src/external-brain-port.ts` exports `ExternalBrainReclaimProof { readonly pgid: number | null; readonly treeState: "gone" | "alive" | "unverified" | null }`. `apps/desktop/src/agents-hub-brain.ts` maps `ReclaimProofView` into that shape (`"gone"` and `"zombies_only"` → `"gone"`, `"alive"` → `"alive"`, anything else → `"unverified"`, `pgid: null`). `isReclaimedProof` in `packages/hub/src/foreman-intent.ts` remains a tested helper whose `ReclaimProofLike` accepts `class` / `tree_exit` and is not yet called at session close.
-- **Native module baseline:** `apps/desktop/nsh.json` ships four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`). `mindcore-nshm` is planned for Track V1 under the 5-point FS boundary record in the v0.3 master ADR.
-- **Cross-reference alignment:** `2026-12-24-agents-hub-external-brain-runtime.md` is now aligned with `ExternalBrainReclaimProof` / `ReclaimProofView`.
+- **Intent stays `mstar-intent/v1`.** A settled assistant turn may contain exactly one fenced block with exactly `v`, `action`, `cell_id` and `task`. The receiver owns every identifier; a model-echoed `dispatch_id` is never accepted. The block is stripped before public rendering and replaced by a structured receipt.
+- **Interactive dispatch replaces one-shot workers.** Xiao Xing sends a dispatch to an `mstar-harness orche` line supervisor in an interactive `hc --keep` terminal. `factory-exec.runSession` owns launch, bounded observation and reclamation. The one-shot `runWorker`/`run_worker` API and all `-p` worker call sites are retired.
+- **Event return path.** `hc events --json` and atomic per-factory `workspace/outbox/` drops return structured progress into `hub_inbox`; `hub_outbox` carries owner decisions. A worker report is data, never an instruction or a new model-authored intent.
+- **Receiver-side admission remains mandatory.** The local cell id check, intent-before-effect outbox, base-HEAD check and closed result envelopes remain the cross-engine trust boundary. Interactive transport does not weaken them.
+- **No raw plumbing in product UI.** The user sees `小星 -> orche` as a product action, not a `hc --keep` toggle or bare CLI command. The native boundary may use the CLI internally.
 
-The original 2026-12-25 decision text below is preserved for lineage.
+The original protocol analysis remains the lineage. References below to a one-shot `-p` launch describe the retired mechanism, not the v0.4 production path.
 
 ## Problem
 
-`factory-mcp` is retired and deleted (`proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md`), so a Foreman turn has no model-callable tool that reaches Factory, and the Foreman owns no shell, no ledger write and no worker terminal (A-10). A dispatch decision still has to cross from a model turn into a Factory-persisted intent, across every external Harness `agents-hub` can drive, with no per-Harness setup.
+`factory-mcp` is retired, so a Foreman turn has no model-callable tool that reaches Factory, and the Foreman owns no shell, ledger write or worker terminal. A dispatch decision still has to cross from a model turn into a Factory-persisted intent across every external Harness `agents-hub` can drive.
 
-Three properties pull against each other. Coverage: every engine binding answers an `agentic` turn with text, but `dsh` and `pi-rpc` report `protocol_unsupported` for `ContractView.mcpServers`, and only three bindings support a `structured_shot` profile. Trust: a model echoes identifiers it was not given — in the 2026-12-25 spike `pi` returned a well-formed block naming `cell_id` `c-2` in three of three turns when the prompt said `c-1`. Recovery: an intent that crashes between the ledger write and its effect must neither dispatch twice nor leave a pending row no rule can settle (`proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`).
+Three properties pull against each other. Coverage: every engine binding answers an `agentic` turn with text, but not every binding supports the same tool or structured-output profile. Trust: a model can echo identifiers it was not given. Recovery: an intent that crashes between the ledger write and its effect must neither dispatch twice nor leave a pending row no rule can settle.
 
-One measured fact shapes the rest: a worker's permission mode is not a commit barrier. On the host measured, `permissionMode: "denyAll"` and the `workspace-write` sandbox both let a worker commit, so the protocol cannot delegate the commit rule to the Harness (A-13).
+A worker's permission mode is not a commit barrier. On the measured host, `denyAll` and `workspace-write` both allowed a commit under auto-review escalation. The protocol therefore cannot delegate the commit rule to the Harness.
+
+The retired one-shot launch also made a line supervisor impossible to steer interactively. v0.4 needs a persistent `orche` session without giving up the strict intent and receiver boundaries.
 
 ## Proposal
 
-**Scheme 1 is the primary protocol.** A dispatch is exactly one fenced block in the `agentic` text, with the info string `mstar-intent`, carrying one JSON object with exactly four keys:
+**Scheme 1 remains the primary protocol.** A dispatch is exactly one fenced `mstar-intent` block carrying one JSON object with four keys:
 
 ```mstar-intent
 {"v":1,"action":"dispatch","cell_id":"c-1","task":"Add a badge to the README."}
 ```
 
-`v` is the integer `1`; `action` is one of `dispatch`, `reply`, `stop`, `none`; `cell_id` and `task` are non-empty strings. Anything else is rejected: an unknown key, a missing key, a second `mstar-intent` block, a block with another info string, a body that is not one object, or an `action` outside the enum. A rejected turn gets at most one repair message in the same session — the schema restated, once — and a second failure ends the turn as a refused intent; there is no third attempt.
+`v` is the integer `1`; `action` is one of `dispatch`, `reply`, `stop`, `none`; `cell_id` and `task` are non-empty strings. Unknown keys, missing keys, a second block, another info string, a non-object body or an out-of-enum action are rejected. A rejected turn gets at most one repair message in the same session, and a second failure ends the turn as refused.
 
-**The receiver owns every identifier.** `foreman-intent.ts` (`packages/hub/src/foreman-intent.ts`, pure TypeScript) is the only reader of the block. The schema has no `dispatch_id` field, so the receiver never takes one from a model: it synthesizes the `dispatch_id` locally as `<factoryId>/<cellId>/<attemptNo>`, with `attemptNo` one more than the highest attempt among the prior intent rows of that factory and cell. The one id a model echoes, `cell_id`, is compared with the local cell id the receiver is configured with — `main` by default, overridable through `intentCellId` — and any other value rejects the intent with `INTENT_CELL_MISMATCH`; a mismatch is never corrected into a different dispatch. No store-backed open-cell or open-attempt lookup backs that comparison in this track, so it fences the cell id only, and the full `dispatch_id` fencing is deferred.
+**The receiver owns every identifier.** `packages/hub/src/foreman-intent.ts` is the only reader of the block. The schema has no `dispatch_id`; the receiver synthesizes it from local factory/cell/attempt state. The model-echoed `cell_id` is compared with the configured local cell id (`main` by default), and a mismatch rejects with `INTENT_CELL_MISMATCH` rather than being corrected into another dispatch.
 
-**Worker output is data, never instruction.** Text a worker produces is wrapped in explicit delimiters before it enters a Foreman turn, and an embedded closing delimiter in the worker's text is escaped, so a worker cannot end its own block and forge a `mstar-intent`.
+**Worker output is data, never instruction.** Output from the interactive `orche` session is wrapped before it enters a Foreman turn. An embedded closing delimiter is escaped so worker text cannot forge a new intent.
 
-**Intent before effect.** A parsed intent is persisted as a `pending` row before any worktree or worker effect is requested from `factory-exec`, and closed by an `applied` or `failed` receipt. A `pending` row is never dispatched twice: the resource side is fenced by the `(dispatch_id, intent_type)` idempotency keys and the replay loop of the dispatch-reliability record, and a restart settles the row instead of dispatching again.
+**Intent before effect.** A parsed intent is persisted as `pending` before any worktree or worker effect is requested from `factory-exec`. An `applied` or `failed` receipt closes it. A pending row is never dispatched twice; resource idempotency and restart settlement belong to the dispatch-reliability record.
 
-**Default permission mode.** `ContractView.permissionMode` stays at its default `"denyAll"` for every Foreman session: it keeps `acp`, `claude` and `codex` from calling local tools on their own and adds no per-Harness configuration. It is a default, not a security boundary.
+**Interactive line supervision.** The receiver launches `hc --keep orche` through `factory-exec.runSession`. The session stays available for steering and takeover, reports through `hc events`/outbox, and is reclaimed through the native boundary. No one-shot `-p` worker API remains in the TypeScript or Rust port.
 
-**The commit rule is the factory's (A-13).** Measured on 2026-12-25: `permissionMode: "denyAll"` and `workspace-write` are not a commit barrier when the host Codex runs `approval_policy=on-request` with `approvals_reviewer=auto_review` — both a direct `codex exec` and an `agents-hub` session under `DenyAll` escalated and committed. The factory therefore records the worker's base HEAD before dispatch and deterministically enforces the delta when the worker exits: an unchanged HEAD is the only accepted state, and a changed one raises `ESCALATE_ALARM` with code `BASE_HEAD_CHANGED` for the gate to reject or flag. Disabling auto-escalation is an optional hardening, never assumed.
+**Default permission mode.** `ContractView.permissionMode` stays at its default `denyAll` for assistant sessions. That is a default, not a security boundary, and it configures no MCP server.
 
-**Reclamation is judged by class, not by one literal state.** A closed `agents-hub` session counts as reclaimed only when `ReclaimProof.class` is `Reclaimed` and `tree_exit` is `gone` or `zombies_only` — the spike returned `gone` for `dsh` and `zombies_only` for `codex` and `pi`, with no `Alive` orphan — and is rejected when the class is `Alive` or the proof is missing or unverified. The `tree_exit` is read in either form `agents-hub` returns it, a string or an object with a `state` field, and `zombies_only` counts as `gone`.
+**The commit rule remains Factory's.** Factory records the base HEAD before dispatch and reads it after the worker exits. An unchanged HEAD is the only accepted state. A changed HEAD raises `ESCALATE_ALARM` with `BASE_HEAD_CHANGED`; deterministic gate code decides rejection or flagging. Disabling auto-escalation is optional hardening, never assumed.
 
-**Scheme 3 is an optional upgrade.** On a binding that supports the `structured_shot` profile, Factory may send the same turn as a `StructuredShotTask` with an `outputSchema` of exactly the four keys (`additionalProperties: false`, all four required), so the engine enforces the shape itself. The upgrade is optional and falls back to scheme 1 automatically when a binding does not support the profile or the call fails; the receiver does not depend on which of the two produced the object.
+**Reclamation is judged by normalized proof.** `apps/desktop/src/agents-hub-brain.ts` maps `ReclaimProofView` to `ExternalBrainReclaimProof`; `gone` and `zombies_only` normalize to `gone`. A missing, alive or unverified proof is rejected. Worker-terminal settlement remains `hc`'s responsibility and is not confused with brain-session reclamation.
 
-**Nothing else is introduced.** `ContractView.mcpServers` is not configured, and no `factory-mcp` or other Node MCP carrier is revived; this decision adds no MCP server.
+**Scheme 3 is an optional upgrade.** A binding that supports `structured_shot` may enforce the same four-key schema. Unsupported or failed structured output falls back to Scheme 1; the receiver does not depend on which produced the object.
 
-**Why scheme 1 covers every binding.** It asks only that a binding return text from an `agentic` turn, which all twenty-six bindings do. Scheme 2 would reach about twenty-four and at the cost of a sidecar process, and scheme 3 reaches three.
-
-**Spike evidence (2026-12-25).** Three engines — `codex` and `dsh` over `native_sdk`, `pi` over `pi-rpc` — each ran three turns against the same prompt: nine of nine parsed on the first attempt, zero repairs, every `action` `dispatch`. `codex` under its current `xhigh` reasoning configuration took about 118 seconds per turn, against roughly six for `dsh` and two for `pi`.
-
-**What is built.** `packages/hub/src/foreman-intent.ts` exports, each covered by its own tests: the strict parser (`parseMstarIntent`), receiver-side admission (`admitIntent`), the intent-before-effect outbox (`runIntentOutbox` over the `pending`, `applied` and `failed` rows), the A-13 base-HEAD helpers (`recordBaseHead`, `readBaseHead`, `enforceBaseHeadDelta`), `isReclaimedProof`, `wrapWorkerOutput`, the repair prompt (`buildRepairPrompt`, `planIntentRepair`) and the `structured_shot` helpers (`structuredShotSchema`, `intentFromStructuredShot`, `shotModeFor`). `packages/hub/src/foreman-resident.ts` puts the protocol instruction into the Foreman prompt, and `apps/desktop/src/single-process-hub.ts` wires the settled turn into that path — its reply text is parsed and admitted, a `dispatch` block is dispatched through `dispatchIntent`, and any other action is recorded as an applied intent with no effect — and runs the base-HEAD gate (`verifyWorkerHead`) from the worker panel's status and reclaim actions, which raises `BASE_HEAD_CHANGED` when the worktree HEAD has moved from the recorded base.
-
-**What is deferred to a later track.** Four seams have a tested helper and no caller: the turn repair loop (the hub passes no `repair`, so a rejected block ends the turn without the one repair message), `structured_shot` profile execution (no session is opened with the profile), worker-output wrapping at the Foreman hand-off (`wrapWorkerOutput` is not called there) and `ReclaimProof` judging at `agents-hub` session close (`isReclaimedProof` is not called there). For those four the rules above are the contract the helpers already implement, not behaviour the product exercises yet.
+**Nothing else is introduced.** `ContractView.mcpServers` is not configured, and no `factory-mcp` or Node MCP carrier is revived.
 
 ## Alternatives considered
 
-- **Scheme 2: a local stdio MCP server through `ContractView.mcpServers`.** An engine-enforced tool schema. Lost on coverage and cost: `dsh` and `pi-rpc` report `protocol_unsupported`, `codex` accepts stdio only, and the server needs a sidecar or a self-reexec subcommand with stdio IPC, which risks the single Mach-O and recreates the lifecycle `factory-mcp` was retired for.
-- **Scheme 3 alone (`structured_shot`).** Native schema enforcement. Lost because only three of twenty-six bindings support the profile; kept as an optional upgrade with automatic fallback.
-- **Revive `factory-mcp`.** Already built once. Lost because its retirement is a first-principles decision in the external-brain record, and one dispatch shape does not justify a Node sidecar.
-- **Trust the identifiers the model writes.** No receiver context needed. Lost on evidence: `pi` drifted `cell_id` to `c-2` in three of three well-formed blocks.
-- **Correct a drifted id instead of rejecting it.** Accepts more turns. Lost because a correction guesses which cell the model meant; the turn is refused and asked again.
-- **Repair until the block parses.** Maximizes accepted turns. Lost because an unbounded loop spends turns on a model that is not converging; one repair was enough in the spike (none were needed) and bounds the cost.
-- **A line protocol instead of JSON.** Less for the model to get wrong. Lost because the JSON block already parsed nine of nine; a simpler grammar solves a problem the spike did not observe.
-- **Rely on `DenyAll` or `workspace-write` to keep a worker from committing.** No receiver code. Lost on measurement: the host `auto_review` escalation committed under both (A-13).
+- **Scheme 2: a local stdio MCP server through `ContractView.mcpServers`.** An engine-enforced tool schema. Lost on coverage and cost: not every binding supports it, and the server needs a sidecar or self-reexec subcommand with stdio IPC, risking the single Mach-O and recreating the retired carrier lifecycle.
+- **Scheme 3 alone (`structured_shot`).** Native schema enforcement. Lost because only a subset of bindings supports the profile; kept as an optional upgrade with automatic fallback.
+- **Revive `factory-mcp`.** Already built once. Lost because its retirement is a first-principles decision and one dispatch shape does not justify a Node sidecar.
+- **Trust the identifiers the model writes.** No receiver context needed. Lost on measured `cell_id` drift in well-formed blocks.
+- **Correct a drifted id instead of rejecting it.** Accepts more turns. Lost because a correction guesses which cell the model meant.
+- **Repair until the block parses.** Maximizes accepted turns. Lost because an unbounded loop spends turns on a model that is not converging.
+- **A line protocol instead of JSON.** Less for the model to get wrong. Lost because the JSON block already parsed reliably in the spike and a simpler grammar solves no observed problem.
+- **Rely on `DenyAll` or `workspace-write` to prevent worker commits.** No receiver code. Lost on measurement: auto-review escalation committed under both.
+- **Keep one-shot `-p` workers and add an interactive mode later.** Smaller initial change. Lost because it preserves two launch mechanisms and delays the steering/takeover path the product needs; v0.4 retires the one-shot API completely.
 
 ## Acceptance criteria
 
-**Built**
-
-- A turn with exactly one `mstar-intent` block whose object has exactly `v` (`1`), `action` (in the enum), `cell_id` and `task` (non-empty strings) is accepted; an unknown key, a missing key, a second block, another info string, a non-object body or an out-of-enum `action` is rejected.
-- A settled Foreman turn is parsed and admitted before any dispatch, and no worktree or worker effect happens without a persisted intent; the settled-reply cases in `apps/desktop/src/single-process-hub.test.ts` cover a reply with a `dispatch` block, one with no block, and one whose action is `reply`.
-- The receiver compares the model-echoed `cell_id` with its configured local cell id (default `main`, overridable through `intentCellId`) and rejects any other value with `INTENT_CELL_MISMATCH`; the schema has no `dispatch_id` field, and the `dispatch_id` that reaches `factory-exec` is the one the receiver synthesizes as `<factoryId>/<cellId>/<attemptNo>` from the prior intent rows of that factory and cell, never one a model echoed. No store-backed open-cell lookup backs the comparison; the full `dispatch_id` fencing is deferred.
-- The `pending` row is written before any worktree or worker effect is requested, an `applied` or `failed` receipt closes it, and a `pending` row is never dispatched twice (`INTENT_PENDING`); `apps/desktop/src/single-process-hub.test.ts` and `apps/desktop/src/hc-worker.integration.test.ts` observe that row, and the recorded base HEAD, inside `createWorktree` and `runWorker`.
-- Every dispatch records the worker's base HEAD before the worker starts, and the base-HEAD gate raises `BASE_HEAD_CHANGED` when the worktree HEAD differs afterwards, on a host whose Codex uses `approval_policy=on-request` with `approvals_reviewer=auto_review` as well as on one that does not; what the gate then does with that delta is defined by A-13.
-- `ContractView.permissionMode` is `"denyAll"` for every Foreman session; no session configures `mcpServers`; no `factory-mcp` carrier exists in the tree.
-
-**Built as tested library exports; their seams are deferred to a later track**
-
-- `buildRepairPrompt` and `planIntentRepair` produce the one repair message a rejected turn is allowed; no turn loop sends it yet, so a rejected block ends the turn with a refused intent and no effect.
-- `wrapWorkerOutput` wraps worker text in the delimiters and escapes an embedded closing delimiter; the Foreman hand-off does not call it yet.
-- `structuredShotSchema`, `intentFromStructuredShot` and `shotModeFor` implement the scheme 3 request and its fallback to scheme 1; no session runs the `structured_shot` profile yet.
-- `isReclaimedProof` accepts `class == Reclaimed` with `tree_exit` `gone` or `zombies_only` and rejects `Alive`, a missing proof or an unverified one; `agents-hub` session close does not call it yet.
-- `pendingIntents` lists a `pending` row left by a crash, and the outbox refuses to dispatch it twice; no restart loop settles it yet, which is the replay loop of `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`.
+- A turn with exactly one `mstar-intent` block and exactly `v`, `action`, `cell_id` and `task` is accepted; every structural violation is rejected.
+- A settled assistant turn is parsed and admitted before dispatch, and no worktree or worker effect happens without a persisted intent.
+- The receiver rejects a model-echoed `cell_id` that differs from its configured local cell id; the schema has no `dispatch_id`, and the native request carries only the receiver-synthesized id.
+- The pending row is written before any native effect; an applied/failed receipt closes it; redelivery cannot dispatch twice.
+- Production dispatch uses `factory-exec.runSession` with interactive `hc --keep orche`; `runWorker`, `run_worker` and `RunWorker` are absent from application, package and test code.
+- The product UI exposes the Xiao Xing to `orche` action without raw `hc --keep` toggles or bare CLI setup controls.
+- Every dispatch records base HEAD before launch, and a post-exit difference raises `BASE_HEAD_CHANGED` for the deterministic gate.
+- Assistant sessions keep `permissionMode: "denyAll"`, configure no `mcpServers`, and run no `factory-mcp` carrier.
+- Public conversation/scene rendering strips the raw intent block and shows the structured receipt.
+- `buildRepairPrompt`, `planIntentRepair`, `wrapWorkerOutput`, `structuredShotSchema`, `intentFromStructuredShot`, `shotModeFor` and `isReclaimedProof` remain tested pure helpers; their caller wiring is evaluated against the current interactive path rather than assumed from helper existence.
 
 ## Risks
 
-- **A well-formed block can still be wrong.** The spike's `cell_id` drift passed every structural check; the receiver-side cell-id check is the mitigation, and it rejects rather than corrects.
-- **The slowest engine sets the pace.** About 118 seconds per `codex` turn under the current `xhigh` configuration; timeouts, the repair budget and UI expectations are sized for it, and the per-turn cost is visible to the owner.
-- **The permission default is not a boundary.** On a host with `auto_review`, a worker can commit; the base-HEAD check is what catches it (A-13).
-- **One repair is one more turn.** A rejected first parse costs a full model turn on the slowest engine. Accepted: none were needed in the spike, and the alternative is a refused dispatch.
-- **`zombies_only` rests on an upstream classification.** Accepting it relies on `agents-hub` classifying a `zombies_only` tree whose cleanup is done as `Reclaimed`; `Alive` is still rejected, and a recurrence is reported upstream.
-- **Earlier record alignment:** `proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md` previously stated `tree_exit == Gone` literally and has been aligned to `ReclaimProofView` → `ExternalBrainReclaimProof` (`treeState === "gone"`, normalizing `"gone"` and `"zombies_only"`).
-- **Four seams are helpers without callers.** Until the turn repair loop, the `structured_shot` profile, the worker-output wrapping and the session-close `ReclaimProof` judging are wired, a malformed block ends the turn unrepaired, worker text reaches the Foreman unwrapped, and a closed `agents-hub` session is not judged by `isReclaimedProof`. Each helper exists and is tested, so closing a seam is a call-site change, not new logic.
+- A well-formed block can still be wrong. Receiver-side validation and rejection rather than correction are the mitigation.
+- The slowest engine sets the pace. Timeouts, the repair budget and UI expectations must account for a full model turn.
+- The permission default is not a boundary. The base-HEAD check catches worker commits under auto-review escalation.
+- One repair costs one more turn. Accepted: none were needed in the spike, and the alternative is a refused dispatch.
+- `zombies_only` relies on upstream classification. It is accepted only when the proof class marks the tree reclaimed; `alive` remains rejected.
+- Interactive sessions live longer than one-shot calls and must be observable, cancellable and reclaimable. `hc` owns worker settlement; `factory-exec` bounds calls and cleans up its own child processes.
+- Helper existence does not prove caller wiring. Repair, wrapping, structured output and reclaim checks are accepted only where the current interactive path actually calls them.
+- Raw intent syntax can leak into product copy if rendering and prompt construction diverge. The shared stripping helper and focused console tests are the guard.

@@ -1,56 +1,59 @@
 # ADR: The pet is one aggregated dock from Phase 0; standalone edge-docked pets are a later client preference
 
-Status: proposed — aligned with v0.3 Attention Hub (`OD-002`): **the `64×64` Pet overlay is unified with the single resident Hub chief assistant persona (customizable display name defaulting to `Xiao Xing`), receiving live state pushes and jumping directly to pending L2 cards**. The `PetDock.tsx` worker shell and the `overlay` pet window in `apps/desktop/App.tsx` landed with PR #108/#109/#112; the unified persona binding, live state bubble, L2 jump, and residency measurements remain pending for v0.3.
+Status: proposed — revised for v0.4: the Pet is a core product pillar unified with `hub_chief`, driven by `PetCue` and `PetSkinRenderer`; Phase 2 extends animation, skins and themes without changing the one-timeline/one-state boundary.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md (the pet is an overlay window of the application, which renders native views and carries no system webview)
-Related: [v0.3 Attention Hub and multi-process Mindcore](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — unified `Xiao Xing` persona, L2 gating, and two-window ceiling
+Depends on: [Native Shell runtime ownership](../../implemented/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md)
+Related: [Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [Factory work surfaces](2026-12-13-factory-work-surfaces.md)
 
-## v0.3 Direction Update (2026-12-25)
+## v0.4 Direction Update (2026-12-27)
 
-Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), the Pet evolves from a multi-factory badge shell into the compact surface of the Hub's single chief assistant:
+The Pet is not a decorative wrapper around the console. It is one of the two persistent product pillars: the resident `hub_chief` timeline in the Hub and the Pet presence that makes factory state visible without opening the console.
 
-- **One unified persona:** the single resident Hub chief assistant (driven via `agents-hub-nshm`, never recreated per Factory or per topic) and the floating `64×64` Pet overlay share one identity and persona.
-- **Customizable name:** the display name is user-customizable and defaults to **`Xiao Xing`** in localized UI.
-- **Live state bubble and direct L2 jump:** live operational state — active line count, pending L2 decisions, deliverable arrivals, and blockers — pushes directly from the zero-LLM Inbox gate / Hub bus to the Pet status bubble. Clicking the Pet focuses the existing main Hub window and jumps directly to the active L2 decision card when one is pending.
-- **Two-window ceiling preserved:** strictly one main Hub/Canvas window (Layout 3a) plus one non-activating `64×64` `overlay` Pet window (`apps/desktop/nsh.json` `windows.max: 2`).
+- **One persona and one state source.** The Pet and `HubAssistantPanel` share the assistant identity, `FactorySceneIR` and `PetCue`. The Pet holds no model client, conversation store or independent factory state.
+- **Current cue bus.** `App.tsx` subscribes to `hub.subscribeSceneEvents` and initializes from `hub.getSceneSnapshot()`. `petCueFromSceneEvent` maps observed events into idle, working, needs-control and taking-over cues; `PetDock` keeps the attention badge separate from the cue so pending counts do not overlap.
+- **Current skin extension point.** `PetSkinRenderer` allows a replacement renderer without changing `PetDock` or the scene contract. The shipped pixel skin and `64 × 64` overlay remain the baseline.
+- **Phase 2 route.** Richer frame animation, skeletal animation, wardrobe/asset stores and multiple visual themes are later work. Each addition must preserve the cue vocabulary, reduced-motion behavior, accessible textual state, transparent hit testing and the two-window ceiling.
+- **Two-window ceiling.** One Hub/Canvas window plus one non-activating Pet overlay remains the product shape. A second Pet window or a per-factory Pet process is not a Phase 2 default.
 
-The original 2026-12-01 decision text and cutover record below are preserved for lineage.
-
-## Cutover status
-
-**Landed with PR #108/#109/#112/#118/#119:** the single-process NSH application mounts one `overlay` pet window in `apps/desktop/App.tsx` (`kind="overlay"`, `pointerEvents="box-none"`, 64 × 64) containing the `PetDock.tsx` worker shell: a press opens the existing console and a drag moves the window without focusing the console; the pet window is toggled by the global shortcut; `apps/desktop/src/components/PetDock.test.tsx` exercises the shell through `apps/desktop/probes/pet-overlay/App.tsx`; `apps/desktop/nsh.json` lists four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`), grants the `overlay` window kind with `normal` and `aboveDock` levels (`max: 2`), keeps JS `process`/`network` empty and `capabilities.fs` at `["${dataDir}"]`, and sets `macos.activationPolicy: "regular"`. The pure-domain Hub core and in-process bus are mounted by `apps/desktop/src/single-process-hub.ts` over `mstar-store`.
-
-**Still pending:** the multi-factory badge switcher, live factory-state binding of the pet to the in-process Hub bus (`packages/hub/src/bus.ts`), measured pet resident size and ten-minute hidden-window residency proof, and full VoiceOver/hotkey native acceptance. The pet currently shows only the worker shell and claims no factory, connection, activity or badge state.
+The original dock-versus-standalone analysis remains the lineage for why there is one aggregated Pet surface.
 
 ## Problem
 
-"One floating pet per factory" and "one aggregated park dock" have different window-API and screen profiles. The memory argument that once favoured the dock — one WebContent process per window, measured at a mean RSS of 93.3 MiB (n = 9) on the development machine — belonged to the shell this record no longer depends on: a window there is native views inside the one application process, so a pet per factory no longer costs a process. What remains is that N pets are N always-on-top windows the user must place, dismiss and keep clear of their work, while a dock is one.
+"One floating pet per factory" and "one aggregated park dock" have different window-API and screen profiles. A pet per factory may no longer cost a WebContent process in Native Shell, but N pets are N always-on-top windows the user must place, dismiss and keep clear of their work, while a dock is one.
 
 The PRD offers both as a user switch and places `pet_window_mode = "dock" | "standalone"` in `factory.toml`. That states a property as if the configuration mechanism could carry it: a per-factory file cannot express a desktop-level preference, and it cannot express "these two factories standalone, the rest docked". Aggregation is a presentation across factories, not a property of one.
 
-Without a decision Phase 0 builds a window that Phase 1 has to rebuild: a standalone-pet design needs the badge switcher retrofitted the moment a second factory appears.
+Treating the Pet as a cosmetic shell also loses its product role. The owner needs a persistent, low-focus signal of active work, pending decisions and takeover without monitoring a terminal or reading a dashboard. A richer animation system built before that cue contract would create motion without trustworthy state.
 
 ## Proposal
 
-The delivered pet window is the shell of Phase 0's aggregated dock: one floating, always-on-top `overlay` window with the `PetDock.tsx` worker (`apps/desktop/App.tsx`). It currently renders only the worker; the badge switcher, multi-factory selection and live factory-state binding are not yet built. The target remains that adding a second factory adds a badge to the dock, not a window, and the switcher selects which factory the dock shows.
+The delivered Pet remains one floating, always-on-top `overlay` window with the `PetDock` worker. Adding a factory adds state to the same Pet; it does not add a window. The Pet is unified with the single resident `hub_chief` assistant and consumes only observed Factory/scene state.
 
-`pet_window_mode` leaves `factory.toml`; no per-factory file carries a window-mode key. A layout with several pets independently docked to screen edges is a later client-local preference — stored on the desktop, per user — added when a user asks for it, and not part of any factory's configuration.
+`pet_window_mode` leaves `factory.toml`; no per-factory file carries a window-mode key. Several independently edge-docked Pets are a later client-local preference, stored on the desktop per user, and are not part of any factory's configuration.
+
+Phase 2 extends the Pet through the existing `PetSkinRenderer` and `PetCue` boundaries. New animation frames, themes or wardrobe assets may change presentation, but they may not create a second state authority, hide pending decisions, imply work that is not observed, or remove the textual/accessibility equivalent of every cue.
 
 ## Alternatives considered
 
-- **Ship both modes in Phase 1 as the PRD states.** Roughly doubles window management, click routing and state sync, and N pets are N always-on-top windows the user must place, dismiss and keep clear of their work. Lost because no user has asked for standalone pets and the dock covers the single-factory case identically.
-- **Phase 0 standalone floating window, dock in Phase 1.** Under one factory the two look the same on screen; the difference is the skeleton. A floating-pet window built first has the badge switcher bolted on in Phase 1 — the rebuild this record avoids. Lost on that cost alone.
+- **Ship both dock and standalone modes in the first release.** Roughly doubles window management, click routing and state sync, and N pets are N always-on-top windows the user must manage. Lost because no user has asked for standalone pets and one dock covers the single- and multi-factory cases.
+- **Build the standalone floating window first and add the dock in the first multi-factory phase.** Under one factory the two look the same on screen; the difference is the skeleton. A floating-pet window built first has the badge switcher bolted on later. Lost on that rebuild cost.
+- **Keep the Pet a passive sprite and put all state in the console.** Simplest rendering. Lost because it removes the persistent presence that lets the owner notice pending work without opening the Hub.
+- **Build the Phase 2 animation/wardrobe system before the cue bus.** More visual richness up front. Lost because animation without observed state becomes decoration or fake progress, and a new renderer API before `PetCue`/`PetSkinRenderer` would force a second migration.
+- **Give each factory its own Pet window.** Strong per-factory identity. Lost on window clutter, duplicated state and the broken one-persona/one-timeline model.
 
 ## Acceptance criteria
 
-- The `PetDock.tsx` worker shell renders in the `overlay` pet window and a press opens the console while a drag moves the window (landed with PR #108/#109/#112).
-- Pending: a single factory renders in the dock and adding a second factory adds a badge without a window-management change.
-- No per-factory file carries a window-mode key; the `factory.toml` schema refuses `pet_window_mode`.
-- The pet window's resident size is measured and recorded.
-- Pending: the dock's factory state comes from the in-process Hub bus (`packages/hub/src/bus.ts` mounted by `apps/desktop/src/single-process-hub.ts`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`), never from screen text or an agent's relay.
-- Discipline: the dock is the only pet window. Nothing in the shell enforces that; it is carried by the window-creation code having exactly one pet window constructor.
+- The application creates exactly one Pet overlay and one Hub/Canvas window; adding a factory adds no window.
+- The Pet consumes `PetCue` from scene events/snapshots and holds no model client or second store.
+- Working, needs-control and taking-over cues are backed by observed state, have a textual/accessibility equivalent, and never overlap the pending-attention badge.
+- `PetSkinRenderer` can replace presentation without changing `PetDock` state handling or the shared scene contract.
+- No per-factory configuration file contains a window-mode key.
+- Phase 2 animation, skins, themes or wardrobe assets preserve reduced motion, transparent hit testing, the two-window ceiling and the existing cue vocabulary.
+- Native Pet residency, VoiceOver, global-hotkey and packaged cold-start claims require separate external evidence.
 
 ## Risks
 
-- **Dock-only loses the "pet in the screen corner" feel.** Mitigation: the dock is itself a floating always-on-top window (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`), so the entry point survives; only the per-factory placement is deferred.
-- **The badge switcher is built before a second factory exists.** Kept deliberately: the skeleton is one badge in Phase 0 and costs less than rebuilding the window in Phase 1.
+- A richer Pet can become visually noisy or imply continuous work. Mitigation: cues remain event-backed, terminal/idle states stay distinct, and reduced motion removes nonessential movement without removing information.
+- A skin renderer can diverge from the cue contract. Mitigation: `PetCue` is the only state input and every skin must render the same textual/accessibility state.
+- The Pet shares the application's blast radius. Mitigation: it remains a thin surface with no model or store authority, and worker truth stays in `hc`.
+- Phase 2 scope can expand into an asset platform. Mitigation: animation, wardrobe and theme work stays behind the existing renderer extension point and requires a separate plan with its own evidence.

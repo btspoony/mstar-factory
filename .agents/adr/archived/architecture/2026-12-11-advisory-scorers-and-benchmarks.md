@@ -1,7 +1,7 @@
 # ADR: Scorers and benchmarks are an advisory evaluation layer
 
-Status: proposed — archived before implementation; superseded conflict with 2026-12-01-factory-and-harness-lifecycle-authority.md
-Archived: 2026-12-25 — Conflicts directly with proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md, which forbids reading or writing .mstar/store.db.
+Status: implemented — retired before implementation because direct harness-store access conflicts with the Factory lifecycle boundary
+Archived: 2026-12-25 — direct `.mstar/store.db` access conflicts with the Factory and harness lifecycle authority boundary
 Date: 2026-12-11
 
 ## Problem
@@ -21,11 +21,12 @@ requires `"0.1"`. Adopting it wholesale would make mstar-factory's lifecycle
 subordinate to an unstable external format and would add no claim, lease,
 worktree, QC or merge-gate semantics.
 
-## Proposal
+## Decision
 
-Add an **advisory, read-only evaluation layer** to mstar-factory. It measures
-completed work and configuration changes; it never drives plan status, dispatch,
-merge or Done.
+The advisory evaluation layer was retired before implementation. It would have
+measured completed work and configuration changes without driving plan status,
+dispatch, merge or Done, but its proposed run records in `.mstar/store.db`
+conflicted with the Factory lifecycle boundary.
 
 ### Artifacts
 
@@ -41,11 +42,9 @@ merge or Done.
   judge configuration, sampled evidence, score or comparison, cost, latency,
   timestamps and redaction status.
 
-Definitions are tracked in the repository. Run records and scores live in
-`.mstar/store.db` as process state. The exact tracked definition path is an open
-question and must be reconciled with the proposed `.mstar/factory.yaml` charter
-ADR; this decision does not create a second config authority or a new top-level
-configuration root.
+Definitions would be tracked in the repository. The proposed run records in
+`.mstar/store.db` are the conflict that retired this record; no Factory-owned
+scorer or benchmark store is authorized.
 
 ### Authority boundary
 
@@ -114,8 +113,7 @@ upstream examples and specification agree on a release.
   Acceptance remain the authority, and scores stay advisory.
 - **Build a separate evaluation service and database.** Clean isolation from the
   lifecycle store. Rejected for the first phase: it adds a deployment and a
-  second state store before the value is proven; existing artifacts and
-  `.mstar/store.db` are sufficient.
+  second state store before the value is proven; existing artifacts would have been sufficient only inside the harness authority boundary.
 - **Keep evaluation definitions only in gitignored `.mstar/`.** Avoids a new
   tracked corpus. Rejected because rubrics and benchmark tasks must be reviewed,
   versioned and shared across checkouts; only run records belong in process
@@ -124,24 +122,32 @@ upstream examples and specification agree on a release.
   Rejected: uncalibrated judges would block or approve work, and a score target
   invites gaming before the rubric and sampling are stable.
 
-## Acceptance criteria
+## Consequences
 
-- One completed plan is scored with a tracked rubric; the score, sampled
+The evaluation layer was never implemented. Its proposed direct run-record
+storage in `.mstar/store.db` conflicted with the Factory lifecycle boundary;
+tracked rubric and benchmark exploration remains historical reference only.
+
+### Retired acceptance evidence
+
+- One completed plan would have been scored with a tracked rubric; the score, sampled
   evidence, judge configuration and redaction status are stored and reproducible
   from the recorded inputs.
-- A three-task benchmark suite replays on pinned commit SHAs and compares two
+- A three-task benchmark suite would have replayed on pinned commit SHAs and compared two
   model or harness configurations; the report includes quality, latency and cost
   and does not mutate any plan or iteration.
-- No scorer or benchmark path writes plan status, iteration status, QC verdict,
+- No scorer or benchmark path may write plan status, iteration status, QC verdict,
   PM Acceptance, merge readiness or Done.
-- Disabling sampling or deleting a definition leaves the lifecycle and the store
+- Disabling sampling or deleting a definition would leave the lifecycle and the store
   usable; no migration is required.
-- A future export produces schema-valid Open Factory scorer and benchmark
+- A future export would produce schema-valid Open Factory scorer and benchmark
   documents without adding an Open Factory runtime dependency.
-- Redaction is verified on stored evidence; no secret, token or unrelated
+- Redaction would be verified on stored evidence; no secret, token or unrelated
   repository content is retained.
 
-## Risks
+### Historical risks
+
+The retired design carried these unresolved risks:
 
 - **Judge bias and score gaming.** A rubric can reward plausible prose over real
   evidence. Mitigation: evidence-bound rubrics, sampling, periodic human audit,
@@ -181,7 +187,7 @@ upstream examples and specification agree on a release.
 
 
 Date: 2026-12-11
-Status: research; read-only
+Research status: read-only
 Scope: `warpdotdev/open-factory-spec` and `warpdotdev/warp-factory-examples`
 Audience: mstar-factory architecture and iteration planning
 
