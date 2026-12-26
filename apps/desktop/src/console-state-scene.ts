@@ -117,6 +117,29 @@ function matchesAddress(termAddress: string, nodeAddress: string): boolean {
   return termAddress.endsWith(`/${nodeAddress}`) || nodeAddress.endsWith(`/${termAddress}`);
 }
 
+export function actorTakeoverKeys(actor: {
+  readonly id: string;
+  readonly address: string;
+  readonly factoryId?: string | null;
+  readonly machineId?: string | null;
+}): readonly string[] {
+  const scope = (actor.factoryId ?? "").trim() || (actor.machineId ?? "").trim();
+  return scope !== "" ? [actor.id, `${scope}:${actor.address}`] : [actor.id];
+}
+
+export function formatSceneElapsed(createdMs: number | null | undefined, nowMs: number): string {
+  if (createdMs === null || createdMs === undefined || !Number.isFinite(createdMs) || nowMs < createdMs) {
+    return "—";
+  }
+  const totalSeconds = Math.floor((nowMs - createdMs) / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${String(hours).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
   const nowMs = input.nowMs ?? Date.now();
   const terminals = input.terminals ?? [];

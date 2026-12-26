@@ -18,7 +18,7 @@ import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { engineAlertFor } from "../app-startup";
 import { createDefaultV3Ports, type MindcoreNodeSnapshot, type V3UiPorts } from "../console-state-ports";
 import { DEFAULT_ASSISTANT_NAME, createDefaultWorkTemplateSnapshot } from "../console-state-v3";
-import type { SceneEventIR } from "./scene-ir-contract";
+import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
 
 let sceneSubTotal = 0;
 let sceneUnsubTotal = 0;
@@ -32,13 +32,32 @@ const omitOpenUrl = signal(false);
 const mstarShouldFail = signal(false);
 const hcListCalls = signal(0);
 const takeoverRefuse = signal(false);
+const takeoverReject = signal(false);
 const externalTerminalEnabled = signal(false);
+let externalCreatedMs = Date.now() - 125_000;
+const prefixExternalActor = {
+  id: "external:local:term-mid/wk-1",
+  address: "term-mid/wk-1",
+  machineId: "local",
+  kind: "external_hc",
+  role: "external",
+  title: "外部前缀终端",
+  statusSummary: "外部联调中",
+  state: "working",
+  takingOver: false,
+  createdMs: null,
+  updatedMs: null,
+  hasMStarView: false,
+} as const;
 
 const pushExitLog = (entry: string): void => {
   exitLog.set([...exitLog(), entry].slice(-20));
 };
 
-function createFakeHub(options?: { readonly withSceneEvents?: boolean }): SingleProcessHub {
+function createFakeHub(options?: {
+  readonly withSceneEvents?: boolean;
+  readonly withPrefixExternalSnapshot?: boolean;
+}): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
   const conversations = new Map<string, ConversationSnapshot["entries"][number][]>();
@@ -349,12 +368,37 @@ function createFakeHub(options?: { readonly withSceneEvents?: boolean }): Single
       value: { text: `[${request.address}] 正在核对原子写入逻辑\n[${request.address}] 幂等重放检查通过` },
     }),
     setTakingOver: async (actorId: string, takingOver: boolean) => {
+      if (takingOver && takeoverReject()) {
+        throw new Error("simulated hub setTakingOver failure");
+      }
       if (takingOver && takeoverRefuse()) {
         return { ok: false as const, code: "IO_FAILED" as const };
       }
       takeoverHubLog.set([...takeoverHubLog(), `${actorId}:${takingOver ? "on" : "off"}`]);
       return { ok: true as const, value: { actorId, takingOver } };
     },
+    ...(options?.withPrefixExternalSnapshot === true
+      ? {
+          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
+            schemaVersion: 1,
+            generatedAtMs: Date.now(),
+            machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+            factories: [],
+            actors: [prefixExternalActor],
+            decisions: [],
+            memories: [],
+            summary: {
+              activeFactories: 0,
+              runningActors: 1,
+              externalActors: 1,
+              pendingDecisions: 0,
+              takingOverActors: 0,
+              blockedActors: 0,
+              filteredNoiseCount: 0,
+            },
+          }),
+        }
+      : {}),
     ...(options?.withSceneEvents === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
@@ -489,7 +533,15 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
           terminals: [
             { address: "wk-1", name: "console-worker", state: "running", where: "local" },
             ...(externalTerminalEnabled()
-              ? [{ address: "ext-term-1", name: "外部联调终端", state: "working", where: "local" }]
+              ? [
+                  {
+                    address: "ext-term-1",
+                    name: "外部联调终端",
+                    state: "working",
+                    where: "local",
+                    labels: { created_ms: String(externalCreatedMs) },
+                  },
+                ]
               : []),
           ],
           message: "已读取终端观测",
@@ -617,12 +669,28 @@ mount(() => (
         <Button testID="harness-herdr-ok" onPress={() => herdrShouldSucceed.set(!herdrShouldSucceed())} class="h-4 w-4 items-center justify-center">
           <Text class="text-(length:--text-label) text-ink">接</Text>
         </Button>
-        <Button testID="harness-takeover-refuse" onPress={() => takeoverRefuse.set(!takeoverRefuse())} class="h-4 w-4 items-center justify-center">
+        <Button
+          testID="harness-takeover-refuse"
+          onPress={() => takeoverRefuse.set(!takeoverRefuse())} class="h-4 w-4 items-center justify-center">
           <Text class="text-(length:--text-label) text-ink">拒</Text>
+        </Button>
+        <Button testID="harness-takeover-reject" onPress={() => takeoverReject.set(!takeoverReject())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">抛</Text>
+        </Button>
+        <Button
+          testID="harness-prefix-external"
+          onPress={() => {
+            const next = createFakeHub({ withPrefixExternalSnapshot: true });
+            void next.createFactory("前缀冲突工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">缀</Text>
         </Button>
         <Button
           testID="harness-external-terminals"
           onPress={() => {
+            externalCreatedMs = Date.now() - 125_000;
             externalTerminalEnabled.set(true);
             const next = createFakeHub();
             void next.createFactory("外部观察工厂").then(() => liveHub.set(next));

@@ -140,6 +140,22 @@ test("detailMode auto-expands advanced roles and toggle collapses and re-expands
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
   expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: true });
+
+  await app.press("id:toggle-detail-mode");
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: true });
+  expect(app.shows("id:advanced-roles-list")).toBe(true);
+  await app.press("id:toggle-detail-mode");
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: true });
+  expect(app.shows("id:advanced-roles-list")).toBe(true);
+
+  await app.press("id:toggle-advanced-roles");
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: false });
+  expect(app.shows("id:advanced-roles-list")).toBe(false);
+  await app.press("id:toggle-detail-mode");
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: false });
+  await app.press("id:toggle-detail-mode");
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: false });
+  expect(app.shows("id:advanced-roles-list")).toBe(false);
 });
 
 test("role card engine/model changes and save button invoke callbacks in detailMode", async () => {

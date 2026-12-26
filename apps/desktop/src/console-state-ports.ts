@@ -188,6 +188,7 @@ export interface HcObservationUiPort {
       readonly name: string | null;
       readonly state: string | null;
       readonly where: string | null;
+      readonly labels?: Readonly<Record<string, string>>;
     }[];
     readonly message: string;
   }>;

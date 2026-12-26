@@ -234,6 +234,7 @@ export interface CanvasNodeItem {
   readonly status: CanvasNodeStatus;
   readonly statusText: string;
   readonly elapsed: string;
+  readonly createdMs?: number | null;
   readonly hetero: boolean;
   readonly brief: string;
   readonly l2CardId: string | null;

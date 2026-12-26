@@ -37,7 +37,9 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   expect(app.shows("id:canvas-pet-bubble")).toBeTruthy();
 
   const texts = app.texts();
-  expect(texts).toContain("3 条待归并候选 (capture)");
+  expect(texts).toContain("项目偏好与经验");
+  expect(texts).toContain("已记住 2 条偏好 · 3 条新经验等你点头");
+  expect(texts).not.toContain("3 条待归并候选 (capture)");
   expect(texts).toContain("跨引擎");
   expect(texts).toContain("小星");
   expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
@@ -59,8 +61,12 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   expect(app.count("id:zero-llm-gate-log")).toBe(0);
   await app.press("id:zero-llm-gate-pill");
   await app.waitUntil(() => app.shows("id:zero-llm-gate-log"));
-  expect(app.texts().join("\n")).toContain("hc.status t3a1 working");
-  expect(app.texts().join("\n")).toContain("hc.status t5d8 blocked");
+  expect(app.texts()).toContain("安静值守中 · 已自动替你挡掉 6 条琐碎播报");
+  const gateLogText = app.texts("id:zero-llm-gate-log").join("\n");
+  expect(
+    gateLogText.match(/已自动收起一条琐碎状态播报/g) ?? [],
+  ).toHaveLength(6);
+  expect(gateLogText).not.toContain("hc.status");
 
   // 4-segment context modal opens and closes cleanly
   await app.press("id:assistant-context-pill");
@@ -91,7 +97,9 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   expect(app.enabled("id:l2-confirm-l2-ci-cache")).toBe(true);
   await app.press("id:l2-confirm-l2-ci-cache");
   await app.waitUntil(() => app.shows("id:l2-record-l2-ci-cache"));
-  expect(app.texts().join("\n")).toContain("owner-decisions.md");
+  const recordText = app.texts("id:l2-record-l2-ci-cache").join("\n");
+  expect(recordText).toContain("决策记录");
+  expect(recordText).toContain("已记录你的拍板，团队会按此继续。");
 
   assertNoForbiddenCopy(app.texts());
 });
@@ -154,15 +162,27 @@ test("s4 opens node brief drawer for orche-2 and switches to Mindcore candidate 
   expect(app.shows("id:cand-row-cand-3")).toBeTruthy();
 
   await app.press("id:cand-promote-cand-1");
-  await app.waitUntil(() => app.texts().includes("已 promote"));
-  expect(app.texts().join("\n")).toContain("rev 19");
+  await app.waitUntil(() => !app.shows("id:cand-promote-cand-1"));
+  const cand1Text = app.texts("id:cand-row-cand-1").join("\n");
+  expect(cand1Text).toContain("已记住");
+  expect(cand1Text).not.toContain("已 promote");
+  expect(app.shows("id:cand-promote-cand-2")).toBe(true);
 
   await app.press("id:cand-drop-cand-2");
-  await app.waitUntil(() => app.texts().includes("已 drop"));
+  await app.waitUntil(() => !app.shows("id:cand-drop-cand-2"));
+  const cand2Text = app.texts("id:cand-row-cand-2").join("\n");
+  expect(cand2Text).toContain("暂不记录");
+  expect(cand2Text).not.toContain("已 drop");
+  expect(app.shows("id:cand-drop-cand-3")).toBe(true);
 
   await app.press("id:mind-absorb-all");
-  await app.waitUntil(() => app.texts().join("\n").includes("rev 20"));
-  expect(app.texts().join("\n")).toContain("0 条待归并");
+  await app.waitUntil(() =>
+    app.texts().join("\n").includes("0 条新经验等你点头"),
+  );
+  expect(app.texts()).toContain("新经验等你点头（0 条待确认）");
+  const mindTexts = app.texts().join("\n");
+  expect(mindTexts).not.toContain("rev 19");
+  expect(mindTexts).not.toContain("rev 20");
 
   assertNoForbiddenCopy(app.texts());
 });

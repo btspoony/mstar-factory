@@ -36,7 +36,6 @@ import {
   buildGateEventLines,
   buildPetBubbleState,
   createDefaultWorkTemplateSnapshot,
-  formatElapsed,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
   projectContextSegments,
@@ -50,7 +49,7 @@ import {
   type L2ResolvedRecord,
 } from "../console-state-v3";
 import { bossRoleLabel, bossStatusLabel, navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
-import { PET_CUE_LABELS, petCueFromSceneEvent, projectSceneIr } from "../console-state-scene";
+import { PET_CUE_LABELS, actorTakeoverKeys, formatSceneElapsed, petCueFromSceneEvent, projectSceneIr } from "../console-state-scene";
 import type { PetCue, FactorySceneIR, SceneActorIR, SceneEventIR } from "./scene-ir-contract";
 import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
@@ -252,6 +251,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       readonly name: string | null;
       readonly state: string | null;
       readonly where: string | null;
+      readonly labels?: Readonly<Record<string, string>>;
     }[]
   >([]);
   const herdrTemplates = signal<readonly { readonly name: string; readonly content: string }[]>([]);
@@ -1043,6 +1043,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           const createdMs = details[term.address]?.createdMs;
           const taking = takingMap[term.address] === true;
           const labels: Record<string, string> = {
+            ...term.labels,
             ...(createdMs !== undefined && createdMs !== null ? { created_ms: String(createdMs) } : {}),
             ...(taking ? { taking_over: "true" } : {}),
           };
@@ -1056,8 +1057,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
     const overlayLocal = Object.keys(takingMap).length > 0;
     const actors = base.actors.map((actor) => {
-      const key = `${actor.factoryId}:${actor.address}`;
-      const taking = takingMap[actor.id] === true || takingMap[key] === true;
+      const taking = actorTakeoverKeys(actor).some((key) => takingMap[key] === true);
       const createdMs = details[actor.address]?.createdMs;
       const previewUrl = details[actor.address]?.previewUrl ?? actor.previewUrl;
       if (
@@ -1430,18 +1430,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             : "running";
     const node: CanvasNodeItem = {
       id: actor.id,
-      factoryId: actor.factoryId ?? "",
+      factoryId: actor.factoryId || actor.machineId,
       parentId: null,
       kind: "worker",
       roleLabel: actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, detailMode()),
       title: actor.title,
       addr: actor.address,
-      harness: actor.engineProfile ?? "—",
-      model: actor.modelName ?? "—",
-      worktree: actor.branch ?? "—",
+      harness: actor.engineProfile ?? "未提供",
+      model: actor.modelName ?? "未提供",
+      worktree: actor.branch ?? "未提供",
       status,
       statusText: bossStatusLabel(status, detailMode()),
-      elapsed: actor.createdMs !== null ? formatElapsed(actor.createdMs, Date.now()) : "—",
+      elapsed: formatSceneElapsed(actor.createdMs, Date.now()),
+      createdMs: actor.createdMs,
       hetero: false,
       brief: actor.statusSummary,
       l2CardId: null,
@@ -1774,22 +1775,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (activeView() !== "canvas" || !inspectorOpen()) composerStatus.set(res.message);
       return;
     }
-    const matched = untracked(() =>
-      allNodes().find((node) => node.id === nodeId || node.addr === address),
+    const matched = untracked(
+      () =>
+        allNodes().find((node) => node.id === nodeId) ??
+        (nodeId === "" ? allNodes().find((node) => node.addr === address) : undefined),
     );
     const actorId =
       matched?.id ?? (nodeId !== "" ? nodeId : `${factoryId}:${address}`);
+    const keys = actorTakeoverKeys({ id: actorId, address, factoryId });
     const prevTakingOver = untracked(() => takingOverByActorId());
     untracked(() => {
-      takingOverByActorId.set({
-        ...prevTakingOver,
-        [actorId]: true,
-        [`${factoryId}:${address}`]: true,
-      });
+      const next = { ...prevTakingOver };
+      for (const key of keys) next[key] = true;
+      takingOverByActorId.set(next);
     });
     const rollBackTakeover = () => {
       const next = { ...takingOverByActorId() };
-      for (const key of [actorId, `${factoryId}:${address}`]) {
+      for (const key of keys) {
         if (prevTakingOver[key] === undefined) delete next[key];
         else next[key] = prevTakingOver[key];
       }
@@ -1847,13 +1849,27 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
     }
     if (disposed) return;
-    const node = untracked(() => findNodeForActor(actorId));
+    const keys = new Set<string>([actorId]);
+    untracked(() => {
+      const irActor = sceneIr().actors.find((item) => item.id === actorId);
+      if (irActor !== undefined) {
+        for (const key of actorTakeoverKeys(irActor)) keys.add(key);
+      }
+      const managed = allNodes().find((item) => item.id === actorId);
+      if (managed !== undefined) {
+        for (const key of actorTakeoverKeys({ id: managed.id, address: managed.addr, factoryId: managed.factoryId })) {
+          keys.add(key);
+        }
+      }
+      const external = externalInspectedNode();
+      if (external !== null && external.id === actorId) {
+        for (const key of actorTakeoverKeys({ id: external.id, address: external.addr, factoryId: external.factoryId })) {
+          keys.add(key);
+        }
+      }
+    });
     const next = { ...takingOverByActorId() };
-    delete next[actorId];
-    if (node !== null) {
-      delete next[node.id];
-      delete next[`${node.factoryId}:${node.addr}`];
-    }
+    for (const key of keys) delete next[key];
     takingOverByActorId.set(next);
     petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
     inspectorActionNotice.set("已交还给团队继续处理。");
@@ -2308,14 +2324,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const handleSceneTakeOver = (actorId: string): void => {
+    const actor = sceneIr().actors.find((item) => item.id === actorId);
+    if (actor !== undefined && actor.kind === "external_hc") {
+      void handleTakeoverHerdr(actor.address, actor.factoryId || actor.machineId, actor.id);
+      return;
+    }
     const node = findNodeForActor(actorId);
     if (node !== null) {
       void handleTakeoverHerdr(node.addr, node.factoryId, node.id);
       return;
     }
-    const actor = sceneIr().actors.find((item) => item.id === actorId);
     if (actor !== undefined) {
-      void handleTakeoverHerdr(actor.address, actor.factoryId ?? actor.machineId, actor.id);
+      void handleTakeoverHerdr(actor.address, actor.factoryId || actor.machineId, actor.id);
     }
   };
 
@@ -2325,12 +2345,16 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const sceneActions = (): SceneRenderActions => ({
     onSelectActor: (actorId) => {
+      const actor = sceneIr().actors.find((item) => item.id === actorId);
+      if (actor !== undefined && actor.kind === "external_hc") {
+        openExternalActorInspector(actor);
+        return;
+      }
       const node = findNodeForActor(actorId);
       if (node !== null) {
         openInspector(node.id, "brief");
         return;
       }
-      const actor = sceneIr().actors.find((item) => item.id === actorId);
       if (actor !== undefined) openExternalActorInspector(actor);
     },
     onSelectDecision: (decisionId) => jumpToL2(decisionId),
@@ -2419,7 +2443,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
           ) : null}
           <View class="min-h-0 flex-1">
-            {sceneRendererById("factory-soft-dashboard").render(ir, sceneEvents(), sceneActions(), detailMode())}
+            {sceneRendererById("factory-soft-dashboard").render(sceneIr(), sceneEvents(), sceneActions(), detailMode())}
           </View>
           {dynamicSurfaces().length > 0 ? (
             <Scroll class="max-h-64 shrink-0 border-t border-edge" contentClass="px-3 pb-3">

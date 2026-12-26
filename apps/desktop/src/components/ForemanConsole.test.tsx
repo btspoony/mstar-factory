@@ -582,10 +582,120 @@ test("takeover rolls back local taking_over state and shows notice when hub setT
   expect(app.shows("id:taking-over-banner")).toBe(false);
   expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
   expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
-  expect(app.texts().join("\n")).not.toContain("同步态:factory-1:wk-1:on");
+  expect(app.texts("id:inspector-action-notice").join("\n")).toContain("接管状态未获同步确认，已恢复团队自动处理。");
+  expect(app.texts("id:hub-composer-status").join("\n")).toContain("接管状态未获同步确认，已恢复团队自动处理。");
+  expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
 
   await app.press("id:harness-takeover-refuse");
   await app.press("id:harness-herdr-ok");
+});
+
+test("takeover rolls back local taking_over state and shows notice when hub setTakingOver rejects", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "接管异常工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:harness-takeover-reject");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("接管同步发生异常"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:taking-over-banner")).toBe(false);
+  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
+  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.texts("id:inspector-action-notice").join("\n")).toContain("接管同步发生异常，已恢复团队自动处理，请稍后重试。");
+  expect(app.texts("id:hub-composer-status").join("\n")).toContain("接管同步发生异常，已恢复团队自动处理，请稍后重试。");
+  expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
+
+  await app.press("id:harness-takeover-reject");
+  await app.press("id:harness-herdr-ok");
+});
+
+test("external_hc takeover and handback clear every written key when factoryId is absent", async () => {
+  const app = await openWide();
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:harness-external-terminals");
+  const externalId = "external:local:ext-term-1";
+  await app.waitUntil(() => app.shows(`id:scene-actor-takeover-${externalId}`), { timeout: 10000 });
+
+  await app.press(`id:scene-actor-takeover-${externalId}`);
+  await app.waitUntil(() => app.shows(`id:scene-actor-handback-${externalId}`), { timeout: 10000 });
+  await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => !app.shows("id:taking-over-banner") && !app.shows(`id:scene-actor-handback-${externalId}`),
+    { timeout: 10000 },
+  );
+  expect(app.shows(`id:scene-actor-takeover-${externalId}`)).toBe(true);
+  expect(app.texts()).toContain("已交还给团队继续处理。");
+
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.shows(`id:scene-actor-handback-${externalId}`)).toBe(true);
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(
+    () => !app.shows("id:taking-over-banner") && !app.shows(`id:scene-actor-handback-${externalId}`),
+    { timeout: 10000 },
+  );
+  expect(app.shows(`id:scene-actor-takeover-${externalId}`)).toBe(true);
+  await app.press("id:harness-herdr-ok");
+});
+
+test("external actor detail click prefers Scene IR actor over fuzzy managed address match", async () => {
+  const app = await openWide();
+  await app.press("id:harness-prefix-external");
+  const externalId = "external:local:term-mid/wk-1";
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+
+  await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:node-inspector-drawer").join(" ").includes("外部前缀终端"), { timeout: 10000 });
+  expect(app.texts("id:node-inspector-drawer").join(" ")).toContain("外部协作");
+});
+
+test("external brief drawer elapsed tracks scene clock and absent optional fields render neutrally", async () => {
+  const t0 = 1_800_000_000_000;
+  const app = await open(ENTRY, { ...WIDE, clock: { time: t0 } });
+  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.press("id:harness-external-terminals");
+  const externalId = "external:local:ext-term-1";
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+  await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  const sceneElapsed = () =>
+    app.texts(`id:scene-actor-${externalId}`).join(" ").match(/已耗时 (\d{2}:\d{2}(?::\d{2})?)/)?.[1];
+  const drawerElapsed = () => {
+    const texts = app.texts();
+    const index = texts.indexOf("已耗时");
+    return index >= 0 ? texts[index + 1] : undefined;
+  };
+  const secondsOf = (label: string | undefined) => {
+    const parts = (label ?? "0:0").split(":").map(Number);
+    return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
+  };
+
+  await app.waitUntil(() => drawerElapsed() !== undefined && sceneElapsed() !== undefined, { timeout: 10000 });
+  const before = drawerElapsed()!;
+  expect(before).toMatch(/^\d{2}:\d{2}$/);
+
+  await app.clock?.runFor(190_000);
+  await app.press("id:detail-mode-toggle");
+  expect(drawerElapsed()).toBe(sceneElapsed());
+  expect(secondsOf(drawerElapsed())).toBeGreaterThan(secondsOf(before));
+
+  const synced = drawerElapsed()!;
+  await app.clock?.runFor(3_000);
+  expect(secondsOf(drawerElapsed())).toBeGreaterThan(secondsOf(synced));
+  expect(app.texts()).toContain("未提供");
+  expect(app.texts()).toContain("未提供 · 未提供");
 });
 
 test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and handBack resets them", async () => {

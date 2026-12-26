@@ -9,7 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from "nsh/base";
-import { bossMachineName, petCueFromSceneEvents } from "../console-state-scene";
+import { bossMachineName, formatSceneElapsed, petCueFromSceneEvents } from "../console-state-scene";
 import type {
   FactorySceneIR,
   SceneActorIR,
@@ -96,17 +96,6 @@ function statusToneClass(actor: SceneActorIR): string {
     case "idle":
       return "border-edge bg-surface text-ink-faint";
   }
-}
-
-function elapsedLabel(actor: SceneActorIR, nowMs: number): string {
-  if (actor.createdMs === null || !Number.isFinite(actor.createdMs) || nowMs < actor.createdMs) return "—";
-  const totalSeconds = Math.floor((nowMs - actor.createdMs) / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const mm = String(minutes).padStart(2, "0");
-  const ss = String(seconds).padStart(2, "0");
-  return hours > 0 ? `${String(hours).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 function ActorStatusChip(props: { readonly actor: SceneActorIR }) {
@@ -417,9 +406,9 @@ const FACTORY_DASHBOARD: SceneRenderer = {
                           <View class="flex-row flex-wrap items-center gap-2">
                             <Text class="text-(length:--text-label) text-ink-dim">{ROLE_LABELS[actor.role]}</Text>
                             <Text class="text-(length:--text-label) text-ink-faint">
-                              {elapsedLabel(actor, ir.generatedAtMs) === "—"
+                              {formatSceneElapsed(actor.createdMs, ir.generatedAtMs) === "—"
                                 ? "已耗时 —"
-                                : `已耗时 ${elapsedLabel(actor, ir.generatedAtMs)}`}
+                                : `已耗时 ${formatSceneElapsed(actor.createdMs, ir.generatedAtMs)}`}
                             </Text>
                           </View>
                           {detailMode ? <ActorExpertLines actor={actor} /> : null}
@@ -503,7 +492,7 @@ const PLAIN_LIST: SceneRenderer = {
             <TableBody>
               {ir.actors.map((actor) => {
                 const machine = machineForActor(actor, ir.machines);
-                const elapsed = elapsedLabel(actor, ir.generatedAtMs);
+                const elapsed = formatSceneElapsed(actor.createdMs, ir.generatedAtMs);
                 return (
                   <TableRow testID={`scene-actor-${actor.id}`} class="border-b border-edge">
                     <TableCell class="min-w-32 flex-[1.4] gap-1 p-2">

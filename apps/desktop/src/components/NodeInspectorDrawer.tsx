@@ -12,6 +12,7 @@ import type {
 } from "../console-state-v3";
 import { L2DecisionCard } from "./L2DecisionCard";
 import { bossRoleLabel, bossStatusLabel, stripMstarIntentBlock } from "../console-state-copy";
+import { formatSceneElapsed } from "../console-state-scene";
 
 interface NodeInspectorDrawerProps {
   readonly open: boolean;
@@ -147,6 +148,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     }
   };
 
+  const clockNowMs = signal(Date.now());
+  effect(() => {
+    if (!props.open || props.node?.createdMs == null) return;
+    const timer = setInterval(() => clockNowMs.set(Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+  const nodeElapsed = (node: CanvasNodeItem): string => {
+    if (node.createdMs == null) return node.elapsed;
+    clockNowMs();
+    return formatSceneElapsed(node.createdMs, Date.now());
+  };
+
   const isVisible = () =>
     props.open && (props.node !== null || props.mind !== null);
 
@@ -182,8 +195,8 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     }
     if (props.node !== null) {
       return detailMode()
-        ? `${props.node.harness} · ${props.node.worktree} · ${props.node.addr} · 已运行 ${props.node.elapsed}`
-        : `${nodeRoleText(props.node)} · 已耗时 ${props.node.elapsed}`;
+        ? `${props.node.harness} · ${props.node.worktree} · ${props.node.addr} · 已运行 ${nodeElapsed(props.node)}`
+        : `${nodeRoleText(props.node)} · 已耗时 ${nodeElapsed(props.node)}`;
     }
     return "";
   };
@@ -251,7 +264,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 <KvRow label="分支 / worktree" value={node.worktree} />
               </>
             ) : null}
-            <KvRow label="已耗时" value={node.elapsed} />
+            <KvRow label="已耗时" value={nodeElapsed(node)} />
           </View>
         </View>
 
