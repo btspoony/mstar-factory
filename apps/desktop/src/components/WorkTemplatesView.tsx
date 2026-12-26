@@ -81,9 +81,10 @@ function chipTextClass(active: boolean, disabled = false): string {
  * and exposes local template markdown files strictly as a collapsed read-only preview.
  */
 export function WorkTemplatesView(props: WorkTemplatesViewProps) {
-  const advancedOpen = signal(false);
+  const advancedOverride = signal<boolean | null>(null);
   const importedOpen = signal(false);
   const detailMode = () => props.detailMode === true;
+  const advancedShown = () => advancedOverride() ?? detailMode();
   const bossTitle = (id: RoleCardId) => bossRoleLabel(id, false);
   const expertTitle = (id: RoleCardId) => (id === "foreman" ? "Foreman (orche)" : id);
 
@@ -195,19 +196,19 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           <View class="gap-2.5 border-t border-edge pt-3">
             <Button
               testID="toggle-advanced-roles"
-              expanded={detailMode() || advancedOpen()}
-              onPress={() => advancedOpen.set(!advancedOpen())}
+              expanded={advancedShown()}
+              onPress={() => advancedOverride.set(!advancedShown())}
               class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-2 ${FOCUS_RING}`}
             >
               <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
                 {`高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`}
               </Text>
               <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-                {detailMode() || advancedOpen() ? "收起 ▴" : "展开 ▾"}
+                {advancedShown() ? "收起 ▴" : "展开 ▾"}
               </Text>
             </Button>
 
-            {detailMode() || advancedOpen() ? (
+            {advancedShown() ? (
               <View testID="advanced-roles-list" class="gap-2">
                 {props.snapshot.leafRoles.map((row) => {
                   const isOverride = row.mode === "override";

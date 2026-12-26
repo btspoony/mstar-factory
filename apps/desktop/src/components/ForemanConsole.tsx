@@ -36,6 +36,7 @@ import {
   buildGateEventLines,
   buildPetBubbleState,
   createDefaultWorkTemplateSnapshot,
+  formatElapsed,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
   projectContextSegments,
@@ -48,9 +49,9 @@ import {
   type HydratedCanvasSurface,
   type L2ResolvedRecord,
 } from "../console-state-v3";
-import { navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
+import { bossRoleLabel, bossStatusLabel, navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
 import { PET_CUE_LABELS, petCueFromSceneEvent, projectSceneIr } from "../console-state-scene";
-import type { PetCue, FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
+import type { PetCue, FactorySceneIR, SceneActorIR, SceneEventIR } from "./scene-ir-contract";
 import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
@@ -318,6 +319,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const inspectorOpen = signal(false);
   const inspectorMode = signal<"brief" | "mind">("brief");
   const selectedNodeId = signal<string | null>(null);
+  const externalInspectedNode = signal<CanvasNodeItem | null>(null);
   const selectedMindFactoryId = signal<string | null>(null);
   const inspectorActionNotice = signal<string | null>(null);
 
@@ -635,6 +637,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       pinnedSurfaces.set([]);
       dismissedSurfaceIds.set([]);
       sceneSnapshot.set(null);
+      externalInspectedNode.set(null);
       hubSceneEvents.set([]);
       localSceneEvents.set([]);
       hubReady.set(false);
@@ -1260,7 +1263,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (found !== undefined) return found;
       }
     }
-    return null;
+    const external = externalInspectedNode();
+    return external !== null && external.id === targetId ? external : null;
   };
 
   const inspectedMind = (): MindcoreNodeSnapshot | null => {
@@ -1370,6 +1374,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const openInspector = (nodeId: string, mode: "brief" | "mind"): void => {
+    externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
     const list = clusters();
     if (mode === "mind") {
@@ -1412,6 +1417,48 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
     }
+  };
+
+  const openExternalActorInspector = (actor: SceneActorIR): void => {
+    const status: CanvasNodeItem["status"] =
+      actor.state === "blocked"
+        ? "blocked"
+        : actor.state === "done"
+          ? "done"
+          : actor.state === "waiting_decision" || actor.state === "taking_over"
+            ? "attention"
+            : "running";
+    const node: CanvasNodeItem = {
+      id: actor.id,
+      factoryId: actor.factoryId ?? "",
+      parentId: null,
+      kind: "worker",
+      roleLabel: actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, detailMode()),
+      title: actor.title,
+      addr: actor.address,
+      harness: actor.engineProfile ?? "—",
+      model: actor.modelName ?? "—",
+      worktree: actor.branch ?? "—",
+      status,
+      statusText: bossStatusLabel(status, detailMode()),
+      elapsed: actor.createdMs !== null ? formatElapsed(actor.createdMs, Date.now()) : "—",
+      hetero: false,
+      brief: actor.statusSummary,
+      l2CardId: null,
+      hasMStarView: actor.hasMStarView,
+      mstarViewLabel: null,
+      files: actor.touchedFiles ?? [],
+      snippet: actor.snippet ?? "",
+      diff: actor.diffSummary ?? "",
+    };
+    externalInspectedNode.set(node);
+    selectedNodeId.set(node.id);
+    selectedMindFactoryId.set(actor.factoryId ?? null);
+    inspectorMode.set("brief");
+    inspectorActionNotice.set(null);
+    inspectorOpen.set(true);
+    activeView.set("canvas");
+    if (isNarrow()) hubOpen.set(false);
   };
 
   const jumpToL2 = (cardId?: string): void => {
@@ -1732,22 +1779,44 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     );
     const actorId =
       matched?.id ?? (nodeId !== "" ? nodeId : `${factoryId}:${address}`);
+    const prevTakingOver = untracked(() => takingOverByActorId());
     untracked(() => {
       takingOverByActorId.set({
-        ...takingOverByActorId(),
+        ...prevTakingOver,
         [actorId]: true,
         [`${factoryId}:${address}`]: true,
       });
     });
+    const rollBackTakeover = () => {
+      const next = { ...takingOverByActorId() };
+      for (const key of [actorId, `${factoryId}:${address}`]) {
+        if (prevTakingOver[key] === undefined) delete next[key];
+        else next[key] = prevTakingOver[key];
+      }
+      takingOverByActorId.set(next);
+    };
     const hub = props.hub;
     const setTakingOver = hub
       ? (hub as unknown as SceneHubExtensions).setTakingOver
       : undefined;
     if (hub !== null && typeof setTakingOver === "function") {
       try {
-        await setTakingOver.call(hub, actorId, true);
+        const res = await setTakingOver.call(hub, actorId, true);
+        if (disposed) return;
+        if (!res.ok) {
+          rollBackTakeover();
+          const message = "接管状态未获同步确认，已恢复团队自动处理。";
+          inspectorActionNotice.set(message);
+          composerStatus.set(message);
+          return;
+        }
       } catch {
-        // Local takeover state already reflects confirmed Herdr focus.
+        if (disposed) return;
+        rollBackTakeover();
+        const message = "接管同步发生异常，已恢复团队自动处理，请稍后重试。";
+        inspectorActionNotice.set(message);
+        composerStatus.set(message);
+        return;
       }
     }
     if (disposed) return;
@@ -2257,7 +2326,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const sceneActions = (): SceneRenderActions => ({
     onSelectActor: (actorId) => {
       const node = findNodeForActor(actorId);
-      openInspector(node?.id ?? actorId, "brief");
+      if (node !== null) {
+        openInspector(node.id, "brief");
+        return;
+      }
+      const actor = sceneIr().actors.find((item) => item.id === actorId);
+      if (actor !== undefined) openExternalActorInspector(actor);
     },
     onSelectDecision: (decisionId) => jumpToL2(decisionId),
     onSelectMemory: (factoryId) => openInspector(factoryId, "mind"),
@@ -2424,7 +2498,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 .map((factory) => factory.id)
                 .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
               onChangeMode={(mode) => inspectorMode.set(mode)}
-              onClose={() => inspectorOpen.set(false)}
+              onClose={() => {
+                externalInspectedNode.set(null);
+                inspectorOpen.set(false);
+              }}
               onOpenMStarView={(node) => void handleOpenMStarView(node)}
               onTakeoverHerdr={(node) =>
                 void handleTakeoverHerdr(node.addr, node.factoryId, node.id)

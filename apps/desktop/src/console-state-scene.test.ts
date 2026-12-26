@@ -265,6 +265,34 @@ test("projectSceneIr keeps technical English alarm reasons out of Layer 1 decisi
   expect(ir.decisions.find((decision) => decision.id === "alarm-tech")?.title).toBe("一号项目：有一件事等你拿主意");
 });
 
+test("projectSceneIr decision title uses generic boss copy when alarm factoryId is unknown", () => {
+  const rawFactoryId = "unknown-factory-xyz";
+  const ir = projectSceneIr({
+    ...BASE_INPUT,
+    alarms: [
+      { alarmId: "alarm-unknown-factory", factoryId: rawFactoryId, reason: "需要你确认", createdAt: "2026-12-26T10:08:00.000Z", acknowledgedAt: null },
+    ],
+  });
+  expect(ir.decisions).toHaveLength(1);
+  expect(ir.decisions[0].title).toBe("有一件事等你拿主意");
+  expect(ir.decisions[0].title).not.toContain(rawFactoryId);
+});
+
+test("projectSceneIr memory projection uses resolved map key when snapshot factoryId is empty", () => {
+  const ir = projectSceneIr({
+    ...BASE_INPUT,
+    mindsByFactory: {
+      "f-from-key": { ...makeMind("f-from-key", 11), factoryId: "" },
+    },
+  });
+  const memory = ir.memories.find((item) => item.rev === 11);
+  expect(memory?.factoryId).toBe("f-from-key");
+  expect(memory?.candidates.length).toBeGreaterThan(0);
+  for (const candidate of memory?.candidates ?? []) {
+    expect(candidate.factoryId).toBe("f-from-key");
+  }
+});
+
 test("projectSceneIr maps node previewUrl onto managed actors and marks MStar View available", () => {
   const node = makeNode({
     id: "n-preview",

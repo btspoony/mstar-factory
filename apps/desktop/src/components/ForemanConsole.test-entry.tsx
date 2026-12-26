@@ -31,6 +31,8 @@ const openUrlShouldFail = signal(false);
 const omitOpenUrl = signal(false);
 const mstarShouldFail = signal(false);
 const hcListCalls = signal(0);
+const takeoverRefuse = signal(false);
+const externalTerminalEnabled = signal(false);
 
 const pushExitLog = (entry: string): void => {
   exitLog.set([...exitLog(), entry].slice(-20));
@@ -347,6 +349,9 @@ function createFakeHub(options?: { readonly withSceneEvents?: boolean }): Single
       value: { text: `[${request.address}] 正在核对原子写入逻辑\n[${request.address}] 幂等重放检查通过` },
     }),
     setTakingOver: async (actorId: string, takingOver: boolean) => {
+      if (takingOver && takeoverRefuse()) {
+        return { ok: false as const, code: "IO_FAILED" as const };
+      }
       takeoverHubLog.set([...takeoverHubLog(), `${actorId}:${takingOver ? "on" : "off"}`]);
       return { ok: true as const, value: { actorId, takingOver } };
     },
@@ -481,7 +486,12 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
         return {
           ok: true,
           machines: [{ name: "local", state: "connected" }],
-          terminals: [{ address: "wk-1", name: "console-worker", state: "running", where: "local" }],
+          terminals: [
+            { address: "wk-1", name: "console-worker", state: "running", where: "local" },
+            ...(externalTerminalEnabled()
+              ? [{ address: "ext-term-1", name: "外部联调终端", state: "working", where: "local" }]
+              : []),
+          ],
           message: "已读取终端观测",
         };
       },
@@ -606,6 +616,20 @@ mount(() => (
       <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
         <Button testID="harness-herdr-ok" onPress={() => herdrShouldSucceed.set(!herdrShouldSucceed())} class="h-4 w-4 items-center justify-center">
           <Text class="text-(length:--text-label) text-ink">接</Text>
+        </Button>
+        <Button testID="harness-takeover-refuse" onPress={() => takeoverRefuse.set(!takeoverRefuse())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">拒</Text>
+        </Button>
+        <Button
+          testID="harness-external-terminals"
+          onPress={() => {
+            externalTerminalEnabled.set(true);
+            const next = createFakeHub();
+            void next.createFactory("外部观察工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">外</Text>
         </Button>
         <Button testID="harness-openurl-fail" onPress={() => openUrlShouldFail.set(true)} class="h-4 w-4 items-center justify-center">
           <Text class="text-(length:--text-label) text-ink">败</Text>

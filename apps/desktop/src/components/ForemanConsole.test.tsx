@@ -550,6 +550,44 @@ test("openUrl exit runs only on click after preview open and reports missing or 
   await app.press("id:harness-mstar-fail");
 });
 
+test("external_hc actor detail click opens node inspector drawer with synthesized brief", async () => {
+  const app = await openWide();
+  await app.press("id:harness-external-terminals");
+  const externalId = "external:local:ext-term-1";
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+  await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.texts()).toContain("外部联调终端");
+  expect(app.texts()).toContain("外部协作");
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("takeover rolls back local taking_over state and shows notice when hub setTakingOver refuses", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "接管拒绝工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:harness-takeover-refuse");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(
+    () => app.texts().some((item) => item.includes("接管状态未获同步确认")),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:taking-over-banner")).toBe(false);
+  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
+  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.texts().join("\n")).not.toContain("同步态:factory-1:wk-1:on");
+
+  await app.press("id:harness-takeover-refuse");
+  await app.press("id:harness-herdr-ok");
+});
+
 test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and handBack resets them", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "亲自接管工厂");

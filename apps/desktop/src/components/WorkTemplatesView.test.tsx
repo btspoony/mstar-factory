@@ -123,6 +123,25 @@ test("12 canonical leaf roles accordion starts collapsed and expands with overri
   );
 });
 
+test("detailMode auto-expands advanced roles and toggle collapses and re-expands them", async () => {
+  const app = await ready();
+  expect(app.shows("id:advanced-roles-list")).toBe(false);
+
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: true });
+  expect(app.texts()).toContain("收起 ▴");
+
+  await app.press("id:toggle-advanced-roles");
+  await app.waitUntil(() => !app.shows("id:advanced-roles-list"), { timeout: 10000 });
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: false });
+  expect(app.texts()).toContain("展开 ▾");
+
+  await app.press("id:toggle-advanced-roles");
+  await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
+  expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: true });
+});
+
 test("role card engine/model changes and save button invoke callbacks in detailMode", async () => {
   const app = await ready();
   expect(app.shows("id:role-card-pm-engine-codex")).toBe(false);

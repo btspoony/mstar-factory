@@ -232,7 +232,7 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
   const decisions: SceneDecisionIR[] = openAlarms.map((alarm) => {
     const parsedMs = Date.parse(alarm.createdAt);
     const createdMs = Number.isFinite(parsedMs) ? parsedMs : 0;
-    const factoryName = alarm.factoryId !== null ? factoryNameById.get(alarm.factoryId) ?? alarm.factoryId : null;
+    const factoryName = alarm.factoryId !== null ? factoryNameById.get(alarm.factoryId) ?? null : null;
     const linkedActor = managedPairs.find(
       ({ node }) => node.l2CardId === alarm.alarmId,
     )?.node.id;
@@ -258,20 +258,22 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
     };
   });
 
-  const memorySnapshots = new Map<string, MindcoreNodeSnapshot>();
+  const memorySnapshots = new Map<string, { readonly mind: MindcoreNodeSnapshot; readonly factoryId: string }>();
   for (const cluster of input.clusters) {
-    memorySnapshots.set(cluster.mind.factoryId || cluster.id, cluster.mind);
+    const key = cluster.mind.factoryId || cluster.id;
+    memorySnapshots.set(key, { mind: cluster.mind, factoryId: key });
   }
   for (const [factoryId, snapshot] of Object.entries(input.mindsByFactory ?? {})) {
-    memorySnapshots.set(snapshot.factoryId || factoryId, snapshot);
+    const key = snapshot.factoryId || factoryId;
+    memorySnapshots.set(key, { mind: snapshot, factoryId: key });
   }
   const memories: SceneMemoryIR[] = [...memorySnapshots.values()]
-    .sort((a, b) => (a.factoryId || a.id).localeCompare(b.factoryId || b.id))
-    .map((mind) => {
+    .sort((a, b) => (a.factoryId || a.mind.id).localeCompare(b.factoryId || b.mind.id))
+    .map(({ mind, factoryId }) => {
       const pendingCount = mind.candidates.filter((candidate) => candidate.status === "pending").length;
       return {
         scope: "factory" as const,
-        factoryId: mind.factoryId,
+        factoryId,
         label: mind.label,
         rev: mind.rev,
         rememberedCount: mind.cognitionCount,
@@ -280,7 +282,7 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
         candidates: mind.candidates.map((candidate) => ({
           id: candidate.id,
           scope: "factory" as const,
-          factoryId: mind.factoryId,
+          factoryId,
           summary: candidate.text,
           kind: candidate.kind,
           principal: candidate.principal,
