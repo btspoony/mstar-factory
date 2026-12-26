@@ -84,7 +84,7 @@ pnpm exec vitest run tests/release
 pnpm exec tsc --noEmit -p tests/release
 ```
 
-The test needs `nsh 0.10.1` on `PATH` (PR CI's `release-gates` job pins `v0.10.1`, as the release
+The test needs `nsh 0.11.0` on `PATH` (PR CI's `release-gates` job pins `v0.11.0`, as the release
 workflow does through `.github/actions/install-nsh`). It builds two tiny app
 archives, generates a
 test key, runs `nsh update-manifest` with `--previous`, and checks the manifest's id, version,

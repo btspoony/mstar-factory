@@ -41,7 +41,7 @@ jobs:
           cache: pnpm
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.10.1
+          version: v0.11.0
           build-kind: test
       - run: pnpm install --frozen-lockfile
       - name: Desktop app tests on the macOS development host
@@ -70,10 +70,10 @@ jobs:
             cargo-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.10.1
+          version: v0.11.0
           build-kind: release
       - name: Package the local macOS app
-        # NSH 0.10 signs only with --sign; "-" keeps the local ad-hoc signature.
+        # NSH 0.10+ signs only with --sign; "-" keeps the local ad-hoc signature.
         run: cd apps/desktop && nsh package --target macos --sign -
       - name: Inspect the packaged host
         run: |
