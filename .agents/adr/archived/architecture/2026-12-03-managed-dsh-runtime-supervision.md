@@ -1,9 +1,9 @@
 # ADR: Supervise the managed dsh runtime as an owned process tree
 
 Status: implemented — the Hub owns install, startup, cancellation and teardown across an application-owned home
-Archived: 2026-12-24 — superseded by architecture/2026-12-24-agents-hub-external-brain-runtime.md
+Archived: 2026-12-24 — superseded by implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 Date: 2026-12-03
-Superseded by: architecture/2026-12-24-agents-hub-external-brain-runtime.md
+Superseded by: implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 
 ## Problem
 
