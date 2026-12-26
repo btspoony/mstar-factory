@@ -7,7 +7,7 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Map, Value, json};
@@ -42,7 +42,8 @@ pub(crate) fn list_herdr_templates() -> Outcome {
     list_herdr_templates_in_home(std::env::var_os("HOME").as_deref())
 }
 
-/// Resolves `$HOME/.config/herdr-core/templates` from an explicit home value.
+/// Resolves `$HOME/.config/herdr-core/templates` from an explicit home value, rejecting a
+/// symlink or non-directory at any anchor component before reading templates.
 pub(crate) fn list_herdr_templates_in_home(home: Option<&OsStr>) -> Outcome {
     let Some(home) = home.filter(|value| !value.is_empty()) else {
         return Err(Code::IoFailed);
@@ -51,7 +52,22 @@ pub(crate) fn list_herdr_templates_in_home(home: Option<&OsStr>) -> Outcome {
     if !home.is_absolute() {
         return Err(Code::IoFailed);
     }
-    list_herdr_templates_in(&home.join(".config/herdr-core/templates"))
+    let config = home.join(".config");
+    let core = config.join("herdr-core");
+    let templates = core.join("templates");
+    for component in [home, config.as_path(), core.as_path(), templates.as_path()] {
+        match std::fs::symlink_metadata(component) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(Code::PathOutsideAnchor);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({ "templates": [] }));
+            }
+            Err(_) => return Err(Code::IoFailed),
+        }
+    }
+    list_herdr_templates_in(&templates)
 }
 
 /// Reads bounded regular `.md` files directly inside `dir`, skipping any entry that is not a

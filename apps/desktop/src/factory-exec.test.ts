@@ -413,48 +413,26 @@ test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 e
     ),
   ).toBe(true);
 
-  const allTerminals = await port.listAllHcTerminals();
-  expect(allTerminals.ok).toBe(true);
-  if (allTerminals.ok) {
-    expect(allTerminals.value.machines).toEqual([{ name: "local-mini", state: "connected" }]);
-    expect(allTerminals.value.terminals[0]?.address).toBe("local-mini/t4c");
-  }
-  const detail = await port.getHcTerminalDetail("local-mini/t4c");
-  expect(detail.ok).toBe(true);
-  if (detail.ok) {
-    expect(detail.value.address).toBe("local-mini/t4c");
-    expect(detail.value.created_ms).toBe(1700000000000);
-    expect(detail.value.finished_ms).toBeNull();
-  }
-  expect(await port.herdrFocus("local-mini/t4c")).toEqual({
-    ok: true,
-    value: { focused: true, address: "local-mini/t4c" },
+  const malformedHerdr = createFactoryExec({
+    native: fakeNative({
+      listAllHcTerminals: async () => "not-json",
+      getHcTerminalDetail: async () => JSON.stringify({ ok: true }),
+      herdrFocus: async () => {
+        throw new Error("host path /secret and pid 42 leaked");
+      },
+      listHerdrTemplates: async () => JSON.stringify({ ok: false, code: "NOT_A_CODE" }),
+    }).native,
   });
-  expect(await port.listHerdrTemplates()).toEqual({
-    ok: true,
-    value: { templates: [{ name: "default.md", content: "# Default" }] },
+  expect(await malformedHerdr.listAllHcTerminals()).toEqual({ ok: false, code: "IO_FAILED" });
+  expect(await malformedHerdr.getHcTerminalDetail("local-mini/t4c")).toEqual({
+    ok: false,
+    code: "IO_FAILED",
   });
-  expect(
-    fake.calls.some(
-      (call) =>
-        call.method === "getHcTerminalDetail" && call.args[0] === "local-mini/t4c",
-    ),
-  ).toBe(true);
-  expect(
-    fake.calls.some(
-      (call) => call.method === "herdrFocus" && call.args[0] === "local-mini/t4c",
-    ),
-  ).toBe(true);
-  expect(
-    fake.calls.some(
-      (call) => call.method === "listAllHcTerminals" && call.args.length === 0,
-    ),
-  ).toBe(true);
-  expect(
-    fake.calls.some(
-      (call) => call.method === "listHerdrTemplates" && call.args.length === 0,
-    ),
-  ).toBe(true);
+  expect(await malformedHerdr.herdrFocus("local-mini/t4c")).toEqual({
+    ok: false,
+    code: "IO_FAILED",
+  });
+  expect(await malformedHerdr.listHerdrTemplates()).toEqual({ ok: false, code: "IO_FAILED" });
 
   const herdrMissing = await createFactoryExec({
     native: fakeNative({

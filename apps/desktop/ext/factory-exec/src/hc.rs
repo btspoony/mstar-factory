@@ -1065,20 +1065,25 @@ pub(crate) fn list_all_hc_terminals() -> Outcome {
     Ok(json!({ "machines": machines, "terminals": terminals }))
 }
 
-/// Reads one terminal's detail by address; every listed field is present, missing as `null`.
+/// Reads one terminal's detail by address; every listed field is present, missing as `null`,
+/// and `labels` preserves the full `hc get` labels object (`{}` when absent).
 pub(crate) fn get_hc_terminal_detail(address: &str) -> Outcome {
     if !crate::is_address(address) {
         return Err(Code::InvalidInput);
     }
     let detail = get(address)?;
     let field = |key: &str| detail.get(key).cloned().unwrap_or(Value::Null);
+    let labels = match detail.get("labels") {
+        Some(Value::Object(labels)) => Value::Object(labels.clone()),
+        _ => json!({}),
+    };
     Ok(json!({
         "address": address,
         "created_ms": field("created_ms"),
         "finished_ms": field("finished_ms"),
         "status_ms": field("status_ms"),
         "foreground": field("foreground"),
-        "labels": Value::Object(labels_of(&detail)),
+        "labels": labels,
         "keep": field("keep"),
         "title": field("title"),
     }))
