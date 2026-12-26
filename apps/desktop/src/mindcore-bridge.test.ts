@@ -1063,6 +1063,218 @@ test("forwards shared_sqlite accessMode and validates/forwards knowledgeReserve"
   expect((state.recallContextCalls[1] as { knowledgeReserve?: number }).knowledgeReserve).toBe(2_048);
 });
 
+test("recallContext fallback honors knowledgeReserve boundaries (0, > maxBytes, small positive)", async () => {
+  const verboseRecords = [
+    {
+      recordId: "mem-1",
+      spaceId: "factory-alpha",
+      subjectId: "subj_factory-alpha",
+      kind: "fact",
+      revision: 1,
+      scope: {},
+      content: { text: "m".repeat(1_000) },
+      provenance: {},
+      tombstone: null,
+      createdAt: "2026-12-25T00:00:00Z",
+      updatedAt: "2026-12-25T00:00:00Z",
+      extensions: {},
+    },
+    {
+      recordId: "mem-2",
+      spaceId: "factory-alpha",
+      subjectId: "subj_factory-alpha",
+      kind: "fact",
+      revision: 1,
+      scope: {},
+      content: { text: "n".repeat(1_000) },
+      provenance: {},
+      tombstone: null,
+      createdAt: "2026-12-25T00:00:00Z",
+      updatedAt: "2026-12-25T00:00:00Z",
+      extensions: {},
+    },
+  ];
+
+  // Case 1: knowledgeReserve: 0 skips knowledgeListPage and preserves native records/totalBytes/truncated.
+  const zeroDeps = makeFakeDeps({
+    handleOverrides: {
+      async recallContext(input) {
+        zeroDeps.state.recallContextCalls.push(input);
+        return {
+          tokensUsed: 2_000,
+          records: verboseRecords,
+          knowledge: [],
+        };
+      },
+      async knowledgeListPage(options) {
+        zeroDeps.state.knowledgeListPageCalls.push(options);
+        return {
+          entries: [
+            {
+              entryId: "k-should-skip",
+              entryType: "note",
+              canonicalName: "k",
+              status: "active",
+              body: { text: "should not be fetched" },
+              modules: {},
+              extensions: {},
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+  const zeroClient = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io: zeroDeps.io,
+    native: zeroDeps.native,
+  });
+  expect(zeroClient.ok).toBe(true);
+  if (!zeroClient.ok) return;
+  const zeroHandle = await zeroClient.value.openMind("factory-alpha");
+  expect(zeroHandle.ok).toBe(true);
+  if (!zeroHandle.ok) return;
+
+  const zeroPack = await zeroHandle.value.recallContext({
+    query: "rule",
+    maxBytes: 2_000,
+    knowledgeReserve: 0,
+  });
+  expect(zeroPack.ok).toBe(true);
+  if (!zeroPack.ok) return;
+  expect(zeroDeps.state.knowledgeListPageCalls).toHaveLength(0);
+  expect(zeroPack.value.records.map((r) => r.recordId)).toEqual(["mem-1", "mem-2"]);
+  expect(zeroPack.value.knowledge).toEqual([]);
+  expect(zeroPack.value.totalBytes).toBe(2_000);
+  expect(zeroPack.value.truncated).toBeUndefined();
+
+  // Case 2: knowledgeReserve > maxBytes clamps knowledgeShare to maxTokens.
+  const overDeps = makeFakeDeps({
+    handleOverrides: {
+      async recallContext(input) {
+        overDeps.state.recallContextCalls.push(input);
+        return {
+          tokensUsed: 2_000,
+          records: verboseRecords,
+          knowledge: [],
+        };
+      },
+      async knowledgeListPage(options) {
+        overDeps.state.knowledgeListPageCalls.push(options);
+        return {
+          entries: [
+            {
+              entryId: "k-too-big",
+              entryType: "note",
+              canonicalName: "big",
+              status: "active",
+              body: { text: "b".repeat(1_500) },
+              modules: {},
+              extensions: {},
+            },
+            {
+              entryId: "k-fits",
+              entryType: "note",
+              canonicalName: "fit",
+              status: "active",
+              body: { text: "f".repeat(900) },
+              modules: {},
+              extensions: {},
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+  const overClient = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io: overDeps.io,
+    native: overDeps.native,
+  });
+  expect(overClient.ok).toBe(true);
+  if (!overClient.ok) return;
+  const overHandle = await overClient.value.openMind("factory-alpha");
+  expect(overHandle.ok).toBe(true);
+  if (!overHandle.ok) return;
+
+  const overPack = await overHandle.value.recallContext({
+    query: "rule",
+    maxBytes: 1_200,
+    knowledgeReserve: 5_000,
+  });
+  expect(overPack.ok).toBe(true);
+  if (!overPack.ok) return;
+  expect((overDeps.state.recallContextCalls[0] as { knowledgeReserve?: number }).knowledgeReserve).toBe(
+    5_000,
+  );
+  expect(overPack.value.knowledge.map((k) => k.entryId)).toEqual(["k-fits"]);
+  expect(overPack.value.totalBytes ?? 0).toBeLessThanOrEqual(1_200);
+
+  // Case 3: small positive knowledgeReserve forbids firstFit from exceeding knowledgeShare.
+  const smallDeps = makeFakeDeps({
+    handleOverrides: {
+      async recallContext(input) {
+        smallDeps.state.recallContextCalls.push(input);
+        return {
+          tokensUsed: 2_000,
+          records: verboseRecords,
+          knowledge: [],
+        };
+      },
+      async knowledgeListPage(options) {
+        smallDeps.state.knowledgeListPageCalls.push(options);
+        return {
+          entries: [
+            {
+              entryId: "k-exceeds-reserve",
+              entryType: "note",
+              canonicalName: "k",
+              status: "active",
+              body: { text: "x".repeat(400) },
+              modules: {},
+              extensions: {},
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+  const smallClient = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io: smallDeps.io,
+    native: smallDeps.native,
+  });
+  expect(smallClient.ok).toBe(true);
+  if (!smallClient.ok) return;
+  const smallHandle = await smallClient.value.openMind("factory-alpha");
+  expect(smallHandle.ok).toBe(true);
+  if (!smallHandle.ok) return;
+
+  const smallPack = await smallHandle.value.recallContext({
+    query: "rule",
+    maxBytes: 2_000,
+    knowledgeReserve: 100,
+  });
+  expect(smallPack.ok).toBe(true);
+  if (!smallPack.ok) return;
+  expect(smallDeps.state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
+  expect(smallPack.value.knowledge).toEqual([]);
+  expect(smallPack.value.records.map((r) => r.recordId)).toEqual(["mem-1", "mem-2"]);
+  expect(smallPack.value.totalBytes).toBe(2_000);
+});
+
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");
@@ -1289,6 +1501,84 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and e
       expect(handleRes.ok).toBe(true);
       if (!handleRes.ok) return;
 
+      // Seed 4 active Knowledge entries via startIngest so Knowledge and Memory genuinely contend.
+      const kFacts = Array.from(
+        { length: 4 },
+        (_, i) => `reserve-knowledge-${i} ${"k".repeat(900)}`,
+      );
+      const doc = `Alpha reserve policy (2026-12-26).\n${kFacts.join("\n")}\nEnd policy.`;
+      const started = await handleRes.value.startIngest({
+        runId: "rc2-kr-ing-1",
+        content: doc,
+        source: "docs/reserve-policy.md",
+        title: "reserve-policy",
+      });
+      expect(started.ok).toBe(true);
+      if (!started.ok) return;
+
+      let ingestCompleted = false;
+      for (let i = 0; i < 16; i += 1) {
+        const step = await handleRes.value.ingestStep("rc2-kr-ing-1");
+        expect(step.ok).toBe(true);
+        if (!step.ok) return;
+        if (step.value.kind === "completed") {
+          ingestCompleted = true;
+          break;
+        }
+        expect(step.value.kind).toBe("request");
+        if (step.value.kind !== "request") return;
+
+        const req = step.value.request;
+        let output: unknown;
+        if (req.role === "access") {
+          output = {
+            access: "learned",
+            anchors: ["Alpha reserve policy (2026-12-26)."],
+            date_quote: "2026-12-26",
+          };
+        } else if (req.role === "extractor") {
+          output = {
+            claims: kFacts.map((fact) => ({
+              family: "knowledge",
+              kind: "note",
+              text: fact,
+              as_of: "2026-12-26",
+              facts: [fact],
+              prior: [],
+            })),
+          };
+        } else if (req.role === "reviewer") {
+          const payload = JSON.parse(String(req.payload)) as { claims?: unknown[] };
+          const count = payload.claims?.length ?? 0;
+          output = {
+            decisions: Array.from({ length: count }, (_, index) => ({
+              index,
+              action: "accept",
+              reason: "grounded",
+              kind: null,
+              content: null,
+            })),
+          };
+        } else if (req.role === "synthesis") {
+          output = { judgments: [] };
+        } else {
+          throw new Error(`Unexpected ingest role: ${req.role}`);
+        }
+        const ans = await handleRes.value.ingestAnswer("rc2-kr-ing-1", {
+          callId: req.callId,
+          role: req.role,
+          output,
+        });
+        expect(ans.ok).toBe(true);
+        if (!ans.ok) return;
+      }
+      expect(ingestCompleted).toBe(true);
+
+      const seededKnowledge = await handleRes.value.knowledgeListPage({ limit: 16 });
+      expect(seededKnowledge.ok).toBe(true);
+      if (!seededKnowledge.ok) return;
+      expect(seededKnowledge.value.entries.length).toBeGreaterThanOrEqual(5);
+
       // Seed verbose memory records exceeding the 4,096B tight recall budget.
       for (let i = 0; i < 6; i += 1) {
         const cap = await handleRes.value.capture({
@@ -1310,9 +1600,9 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and e
 
       const maxBytes = 4_096;
 
-      // Default 50/50 split (no JS fallback): neither knowledge (carrier entry) nor memory starves.
+      // Default 50/50 split (no JS fallback): neither knowledge nor memory starves.
       const defaultPack = await handleRes.value.recallContext({
-        query: "reserve-record",
+        query: "reserve",
         maxBytes,
         includeKnowledgeFallback: false,
       });
@@ -1324,7 +1614,7 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and e
 
       // Explicit knowledgeReserve = maxBytes guarantees Knowledge priority first.
       const knowledgeFirst = await handleRes.value.recallContext({
-        query: "reserve-record",
+        query: "reserve",
         maxBytes,
         knowledgeReserve: maxBytes,
         includeKnowledgeFallback: false,
@@ -1332,20 +1622,32 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: recallContext 50/50 split and e
       expect(knowledgeFirst.ok).toBe(true);
       if (!knowledgeFirst.ok) return;
       expect(knowledgeFirst.value.knowledge.length).toBeGreaterThan(0);
-      expect(knowledgeFirst.value.records.length).toBeLessThanOrEqual(defaultPack.value.records.length);
       expect(knowledgeFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
 
       // Explicit knowledgeReserve = 0 gives Memory priority first.
       const memoryFirst = await handleRes.value.recallContext({
-        query: "reserve-record",
+        query: "reserve",
         maxBytes,
         knowledgeReserve: 0,
         includeKnowledgeFallback: false,
       });
       expect(memoryFirst.ok).toBe(true);
       if (!memoryFirst.ok) return;
-      expect(memoryFirst.value.records.length).toBeGreaterThanOrEqual(defaultPack.value.records.length);
       expect(memoryFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
+
+      // Strict, non-tautological separation proving reserve shifts budget between slots.
+      expect(knowledgeFirst.value.knowledge.length).toBeGreaterThan(
+        memoryFirst.value.knowledge.length,
+      );
+      expect(memoryFirst.value.records.length).toBeGreaterThan(
+        knowledgeFirst.value.records.length,
+      );
+      expect(knowledgeFirst.value.knowledge.length).toBeGreaterThan(
+        defaultPack.value.knowledge.length,
+      );
+      expect(memoryFirst.value.records.length).toBeGreaterThan(
+        defaultPack.value.records.length,
+      );
 
       const handleClose = await handleRes.value.close();
       expect(handleClose.ok).toBe(true);
@@ -1406,43 +1708,88 @@ test("live mindcore-nshm v0.2.0-rc.2 regression: shared_sqlite concurrent captur
 
       try {
         expect(secondary.value.accessMode()).toBe("shared_sqlite");
+        const primHandleRes = await primary.value.openMind("shared-mind");
+        expect(primHandleRes.ok).toBe(true);
+        if (!primHandleRes.ok) return;
+
         const secHandleRes = await secondary.value.openMind("shared-mind");
         expect(secHandleRes.ok).toBe(true);
-        if (!secHandleRes.ok) return;
-
-        // Pure SQLite atomic write (`capture`) succeeds under shared_sqlite.
-        const capRes = await secHandleRes.value.capture({
-          idempotencyKey: "rc2-shared-cap-1",
-          content: "Concurrent capture under shared_sqlite mode",
-          sourceAnchor: { sourceId: "docs/shared-1", start: 0, end: 18 },
-        });
-        expect(capRes.ok).toBe(true);
-        if (!capRes.ok) return;
-        const candidateIds = (capRes.value as { candidateIds?: string[] }).candidateIds ?? [];
-        expect(candidateIds.length).toBeGreaterThan(0);
-
-        // Git / 2-phase projection / multi-step ingest writes still fail closed.
-        const revRes = await secHandleRes.value.review({
-          candidateId: candidateIds[0]!,
-          decision: "promote",
-          payload: { idempotencyKey: "rc2-shared-rev-1" },
-        });
-        expect(revRes.ok).toBe(false);
-        if (!revRes.ok) {
-          expect(revRes.code).toBe("READ_ONLY_SECONDARY");
+        if (!secHandleRes.ok) {
+          await primHandleRes.value.close();
+          return;
         }
 
-        const ingRes = await secHandleRes.value.startIngest({
-          runId: "rc2-shared-ing-1",
-          content: "Blocked ingest under shared_sqlite",
-        });
-        expect(ingRes.ok).toBe(false);
-        if (!ingRes.ok) {
-          expect(ingRes.code).toBe("READ_ONLY_SECONDARY");
-        }
+        try {
+          // Concurrent pure SQLite atomic writes (`capture`) succeed on both primary and secondary.
+          const [primCapRes, secCapRes] = await Promise.all([
+            primHandleRes.value.capture({
+              idempotencyKey: "rc2-shared-prim-cap-1",
+              content: "Primary concurrent capture marker PRIMARY-CONCURRENT-1",
+              sourceAnchor: { sourceId: "docs/shared-prim-1", start: 0, end: 20 },
+            }),
+            secHandleRes.value.capture({
+              idempotencyKey: "rc2-shared-sec-cap-1",
+              content: "Secondary concurrent capture marker SECONDARY-CONCURRENT-2",
+              sourceAnchor: { sourceId: "docs/shared-sec-1", start: 0, end: 20 },
+            }),
+          ]);
+          expect(primCapRes.ok).toBe(true);
+          expect(secCapRes.ok).toBe(true);
+          if (!primCapRes.ok || !secCapRes.ok) return;
 
-        const secHandleClose = await secHandleRes.value.close();
-        expect(secHandleClose.ok).toBe(true);
+          const primCandidateIds =
+            (primCapRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+          const secCandidateIds =
+            (secCapRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+          expect(primCandidateIds.length).toBeGreaterThan(0);
+          expect(secCandidateIds.length).toBeGreaterThan(0);
+
+          // Git / 2-phase projection / multi-step ingest writes still fail closed on secondary.
+          const revRes = await secHandleRes.value.review({
+            candidateId: secCandidateIds[0]!,
+            decision: "promote",
+            payload: { idempotencyKey: "rc2-shared-rev-1" },
+          });
+          expect(revRes.ok).toBe(false);
+          if (!revRes.ok) {
+            expect(revRes.code).toBe("READ_ONLY_SECONDARY");
+          }
+
+          const ingRes = await secHandleRes.value.startIngest({
+            runId: "rc2-shared-ing-1",
+            content: "Blocked ingest under shared_sqlite",
+          });
+          expect(ingRes.ok).toBe(false);
+          if (!ingRes.ok) {
+            expect(ingRes.code).toBe("READ_ONLY_SECONDARY");
+          }
+
+          // Primary promotes both candidates and reads them back to prove shared visibility.
+          const primRevPrim = await primHandleRes.value.review({
+            candidateId: primCandidateIds[0]!,
+            decision: "promote",
+            payload: { idempotencyKey: "rc2-shared-prim-rev-1" },
+          });
+          const primRevSec = await primHandleRes.value.review({
+            candidateId: secCandidateIds[0]!,
+            decision: "promote",
+            payload: { idempotencyKey: "rc2-shared-prim-rev-2" },
+          });
+          expect(primRevPrim.ok).toBe(true);
+          expect(primRevSec.ok).toBe(true);
+
+          const visible = await primHandleRes.value.listProfileRecords({ limit: 50 });
+          expect(visible.ok).toBe(true);
+          if (!visible.ok) return;
+          const contents = visible.value.map((r) => r.content);
+          expect(contents.some((c) => c.includes("PRIMARY-CONCURRENT-1"))).toBe(true);
+          expect(contents.some((c) => c.includes("SECONDARY-CONCURRENT-2"))).toBe(true);
+        } finally {
+          const secHandleClose = await secHandleRes.value.close();
+          const primHandleClose = await primHandleRes.value.close();
+          expect(secHandleClose.ok).toBe(true);
+          expect(primHandleClose.ok).toBe(true);
+        }
       } finally {
         const secClosed = await secondary.value.close();
         expect(secClosed.ok).toBe(true);

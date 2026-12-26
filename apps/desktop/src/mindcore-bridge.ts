@@ -616,7 +616,11 @@ export async function createMindcoreBridge(
           let truncated: boolean | undefined;
 
           // B5 (F3 knowledge starvation fix): verbose memory records can starve pack.knowledge to 0.
-          if (request.includeKnowledgeFallback !== false && pack.knowledge.length === 0) {
+          if (
+            request.includeKnowledgeFallback !== false &&
+            pack.knowledge.length === 0 &&
+            knowledgeReserve !== 0
+          ) {
             const page = await nativeHandle.knowledgeListPage({ limit: 64 });
             const fallbackCandidates = filterAndRankSuperseded(
               page.entries.map(mapKnowledgeEntry),
@@ -659,7 +663,7 @@ export async function createMindcoreBridge(
                     knowledgeBytes += entryBytes;
                   }
                 }
-                if (mergedKnowledge.length === 0 && knowledgeShare > 0) {
+                if (mergedKnowledge.length === 0 && knowledgeReserve === undefined && knowledgeShare > 0) {
                   const firstFit = fallbackCandidates.find(
                     (entry) => measureKnowledgeEntryBytes(entry) <= maxTokens,
                   );

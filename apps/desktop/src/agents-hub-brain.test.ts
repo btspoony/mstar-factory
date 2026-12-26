@@ -25,6 +25,7 @@ import type {
   ExternalBrainReclaimProof,
   ExternalBrainRefusalCode,
   ExternalBrainResult,
+  ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import {
   createAgentsHubBrainPort,
@@ -1033,6 +1034,112 @@ test("discover forwards optional loginShell to the underlying hub", async () => 
     { loginShell: false },
     undefined,
   ]);
+});
+
+test("overlapping discover calls serialize without concurrent runs and return snapshot copies", async () => {
+  type Deferred<T> = {
+    readonly promise: Promise<T>;
+    readonly resolve: (value: T) => void;
+    readonly reject: (reason: unknown) => void;
+  };
+  const defer = <T>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const gates: Deferred<DiscoveryView>[] = [];
+  const callOrder: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fake = fakeHub({
+    discovery: async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const gate = defer<DiscoveryView>();
+      gates.push(gate);
+      try {
+        return await gate.promise;
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  });
+  const baseDiscover = fake.hub.discover;
+  fake.hub.discover = async (opts) => {
+    callOrder.push(
+      opts?.loginShell === undefined ? "default" : opts.loginShell ? "login:true" : "login:false",
+    );
+    return baseDiscover(opts);
+  };
+
+  const port = createAgentsHubBrainPort(fake.hub);
+  const pDefault = port.discover();
+  const pLoginTrue = port.discover({ loginShell: true });
+  const pLoginFalse = port.discover({ loginShell: false });
+
+  // Only the first discover call should have started; both loginShell calls wait.
+  expect(callOrder).toEqual(["default"]);
+  expect(inFlight).toBe(1);
+
+  const makeView = (entry: string, handle: string): DiscoveryView =>
+    discovery({
+      runtimes: [{ handle, entry }],
+      adaptations: [adaptation(entry, ["agentic"])],
+    });
+
+  // Fail the first call: waiting loginShell calls still serialize strictly one at a time.
+  gates[0]!.reject(new Error("transient /secret pid 999"));
+  for (let i = 0; i < 10 && gates.length < 2; i += 1) {
+    await Promise.resolve();
+  }
+  expect(inFlight).toBe(1);
+  expect(gates).toHaveLength(2);
+
+  // While the second (login:true) call is running, a default discover() coalesces onto it.
+  const pCoalesced = port.discover();
+  await Promise.resolve();
+  expect(gates).toHaveLength(2);
+  expect(inFlight).toBe(1);
+
+  gates[1]!.resolve(makeView("claude", HANDLE));
+  for (let i = 0; i < 10 && gates.length < 3; i += 1) {
+    await Promise.resolve();
+  }
+  expect(inFlight).toBe(1);
+  expect(gates).toHaveLength(3);
+
+  gates[2]!.resolve(makeView("codex", OTHER_HANDLE));
+
+  const [rDefault, rLoginTrue, rLoginFalse, rCoalesced] = await Promise.all([
+    pDefault,
+    pLoginTrue,
+    pLoginFalse,
+    pCoalesced,
+  ]);
+  expect(maxInFlight).toBe(1);
+  expect(callOrder).toEqual(["default", "login:true", "login:false"]);
+  expectRefusal(rDefault, "PROBE_FAILED");
+  expect(rLoginTrue.ok).toBe(true);
+  expect(rCoalesced.ok).toBe(true);
+  expect(rLoginFalse).toEqual({
+    ok: true,
+    value: [{ id: "codex", executable: "codex", catalogTier: "unavailable" }],
+  });
+
+  // Coalesced callers receive distinct snapshot copies, and mutating one must not affect the other.
+  if (rLoginTrue.ok && rCoalesced.ok) {
+    expect(rLoginTrue.value).not.toBe(rCoalesced.value);
+    (rLoginTrue.value as ExternalBrainTarget[]).pop();
+    expect(rCoalesced.value).toEqual([
+      { id: "claude", executable: "claude", catalogTier: "unavailable" },
+    ]);
+  }
+  expect(fake.calls.discover()).toBe(3);
 });
 
 test("disposed handle HANDLE_CLOSED refusal maps cleanly without leaking host details", async () => {

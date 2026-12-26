@@ -161,7 +161,7 @@ export interface MindcoreRecallContextRequest {
   readonly maxBytes?: number;
   /**
    * Optional byte reserve guaranteed to the Knowledge slot before bidirectional water-filling.
-   * Must be a finite integer `>= 0`. When omitted, Mindcore defaults to `floor(maxTokens / 2)`;
+   * Must be a safe integer `>= 0`. When omitted, Mindcore defaults to `floor(maxTokens / 2)`;
    * values above `maxTokens` clamp to `maxTokens` upstream.
    */
   readonly knowledgeReserve?: number;
@@ -660,7 +660,7 @@ export function buildCaptureExtensions(
 }
 
 /**
- * Validates optional `recallContext.knowledgeReserve` (finite integer `>= 0`).
+ * Validates optional `recallContext.knowledgeReserve` (safe integer `>= 0`).
  */
 export function validateKnowledgeReserve(
   value: unknown,
@@ -668,19 +668,14 @@ export function validateKnowledgeReserve(
   if (value === undefined) {
     return { ok: true, value: undefined };
   }
-  if (
-    typeof value !== "number" ||
-    !Number.isFinite(value) ||
-    !Number.isInteger(value) ||
-    value < 0
-  ) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     return {
       ok: false,
       code: "INVALID_INPUT",
-      message: "Mindcore recallContext knowledgeReserve must be a finite integer >= 0.",
+      message: "Mindcore recallContext knowledgeReserve must be a safe integer >= 0.",
     };
   }
-  return { ok: true, value };
+  return { ok: true, value: value === 0 ? 0 : value };
 }
 
 /**

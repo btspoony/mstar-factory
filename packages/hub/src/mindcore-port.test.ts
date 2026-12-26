@@ -77,14 +77,28 @@ describe("validateKnowledgeReserve and MindcoreAccessMode", () => {
     expect(modes).toEqual(["read_write", "shared_sqlite", "read_only"]);
   });
 
-  it("accepts undefined, 0, and positive integers for knowledgeReserve", () => {
+  it("accepts undefined, 0, -0 (normalized to +0), and positive integers for knowledgeReserve", () => {
     expect(validateKnowledgeReserve(undefined)).toEqual({ ok: true, value: undefined });
     expect(validateKnowledgeReserve(0)).toEqual({ ok: true, value: 0 });
+    const negZero = validateKnowledgeReserve(-0);
+    expect(negZero.ok).toBe(true);
+    if (negZero.ok) {
+      expect(Object.is(negZero.value, 0)).toBe(true);
+    }
     expect(validateKnowledgeReserve(4096)).toEqual({ ok: true, value: 4096 });
   });
 
-  it("rejects negative, fractional, non-finite, and non-numeric knowledgeReserve values", () => {
-    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "64", null]) {
+  it("rejects negative, fractional, unsafe, non-finite, and non-numeric knowledgeReserve values", () => {
+    for (const bad of [
+      -1,
+      1.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "64",
+      null,
+    ]) {
       const result = validateKnowledgeReserve(bad);
       expect(result.ok).toBe(false);
       if (!result.ok) {
