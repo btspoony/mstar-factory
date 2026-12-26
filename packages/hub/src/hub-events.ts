@@ -62,6 +62,7 @@ export interface ClaimNextInboxEventOptions {
   readonly now?: number;
   readonly leaseMs?: number;
   readonly maxAttempts?: number;
+  readonly excludeEventIds?: readonly string[];
 }
 
 export interface FailInboxEventOptions {
@@ -95,6 +96,7 @@ export interface HubOutboxCard {
   readonly tier: EventTier;
   readonly conclusion: string;
   readonly deliverableRef: string | null;
+  readonly bundleId: string | null;
   readonly body: string;
   readonly options: readonly OutboxOption[] | null;
   readonly status: OutboxStatus;
@@ -109,6 +111,7 @@ export interface AppendOutboxCardInput {
   readonly tier: EventTier;
   readonly conclusion: string;
   readonly deliverableRef?: string | null;
+  readonly bundleId?: string | null;
   readonly body: string;
   readonly options?: readonly OutboxOption[];
   readonly now?: number;
@@ -146,6 +149,7 @@ CREATE TABLE IF NOT EXISTS hub_outbox (
   tier             TEXT NOT NULL CHECK (tier IN ('L0','L1','L2')),
   conclusion       TEXT NOT NULL,
   deliverable_ref  TEXT,
+  bundle_id        TEXT,
   body             TEXT NOT NULL,
   options_json     TEXT,
   status           TEXT NOT NULL CHECK (status IN ('pending','delivered','acknowledged')) DEFAULT 'pending',
@@ -176,7 +180,7 @@ const INBOX_COLUMNS =
   "event_id, dedupe_key, session_key, factory_id, source, event_type, tier, payload_json, status, claim_token, claim_expires_at, attempts, last_error, created_at, updated_at";
 
 const OUTBOX_COLUMNS =
-  "seq, card_id, factory_id, tier, conclusion, deliverable_ref, body, options_json, status, created_at, delivered_at, acknowledged_at";
+  "seq, card_id, factory_id, tier, conclusion, deliverable_ref, bundle_id, body, options_json, status, created_at, delivered_at, acknowledged_at";
 
 interface InboxRow {
   readonly event_id: string;
@@ -203,6 +207,7 @@ interface OutboxRow {
   readonly tier: EventTier;
   readonly conclusion: string;
   readonly deliverable_ref: string | null;
+  readonly bundle_id: string | null;
   readonly body: string;
   readonly options_json: string | null;
   readonly status: OutboxStatus;
@@ -239,6 +244,7 @@ function toOutboxCard(row: OutboxRow): HubOutboxCard {
     tier: row.tier,
     conclusion: row.conclusion,
     deliverableRef: row.deliverable_ref,
+    bundleId: row.bundle_id,
     body: row.body,
     options: row.options_json === null ? null : (JSON.parse(row.options_json) as readonly OutboxOption[]),
     status: row.status,
@@ -262,6 +268,12 @@ function runImmediate<T>(db: LeaseDb, fn: () => T): T {
 
 export function ensureHubEventSchema(db: LeaseDb): void {
   db.connection.exec(SCHEMA);
+  const columns = db.connection.prepare("PRAGMA table_info(hub_outbox)").all() as unknown as readonly {
+    readonly name: string;
+  }[];
+  if (!columns.some((column) => column.name === "bundle_id")) {
+    db.connection.exec("ALTER TABLE hub_outbox ADD COLUMN bundle_id TEXT");
+  }
 }
 
 interface ChiefMessageRow {
@@ -446,6 +458,9 @@ export function claimNextInboxEvent(
   const leaseMs = options.leaseMs ?? DEFAULT_INBOX_LEASE_MS;
   const maxAttempts = options.maxAttempts ?? DEFAULT_INBOX_MAX_ATTEMPTS;
   const iso = new Date(at).toISOString();
+  const excluded = options.excludeEventIds ?? [];
+  const excludeClause =
+    excluded.length > 0 ? ` AND event_id NOT IN (${excluded.map(() => "?").join(", ")})` : "";
 
   return runImmediate(db, () => {
     // Retire expired claims that already exhausted attempts so they cannot block or loop forever.
@@ -481,20 +496,20 @@ export function claimNextInboxEvent(
               `SELECT ${INBOX_COLUMNS} FROM hub_inbox
                WHERE (status = 'pending' OR (status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?))
                  AND attempts < ?
-                 AND session_key = ?
+                 AND session_key = ?${excludeClause}
                ORDER BY created_at ASC, rowid ASC
                LIMIT 1`,
             )
-            .get(at, maxAttempts, options.sessionKey) as InboxRow | undefined)
+            .get(at, maxAttempts, options.sessionKey, ...excluded) as InboxRow | undefined)
         : (db.connection
             .prepare(
               `SELECT ${INBOX_COLUMNS} FROM hub_inbox
                WHERE (status = 'pending' OR (status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?))
-                 AND attempts < ?
+                 AND attempts < ?${excludeClause}
                ORDER BY created_at ASC, rowid ASC
                LIMIT 1`,
             )
-            .get(at, maxAttempts) as InboxRow | undefined);
+            .get(at, maxAttempts, ...excluded) as InboxRow | undefined);
 
     if (row === undefined) {
       return null;
@@ -552,6 +567,28 @@ export function completeInboxEvent(
            updated_at = ?
        WHERE event_id = ?
          AND status = 'claimed'
+         AND claim_token = ?`,
+    )
+    .run(iso, eventId, claimToken);
+  return result.changes > 0;
+}
+
+/** Returns a claimed event to pending without spending an attempt (takeover deferral). */
+export function releaseInboxEvent(
+  db: LeaseDb,
+  eventId: string,
+  claimToken: string,
+  now?: number,
+): boolean {
+  const iso = new Date(now ?? Date.now()).toISOString();
+  const result = db.connection
+    .prepare(
+      `UPDATE hub_inbox
+       SET status = 'pending',
+           claim_token = NULL,
+           claim_expires_at = NULL,
+           updated_at = ?
+       WHERE event_id = ?
          AND claim_token = ?`,
     )
     .run(iso, eventId, claimToken);
@@ -702,8 +739,8 @@ export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): App
     const insertResult = db.connection
       .prepare(
         `INSERT OR IGNORE INTO hub_outbox
-         (card_id, factory_id, tier, conclusion, deliverable_ref, body, options_json, status, created_at, delivered_at, acknowledged_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)`,
+         (card_id, factory_id, tier, conclusion, deliverable_ref, bundle_id, body, options_json, status, created_at, delivered_at, acknowledged_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL)`,
       )
       .run(
         cardId,
@@ -711,6 +748,7 @@ export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): App
         input.tier,
         input.conclusion,
         input.deliverableRef ?? null,
+        input.bundleId ?? null,
         input.body,
         optionsJson,
         iso,
@@ -730,6 +768,22 @@ export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): App
       card: toOutboxCard(row),
     };
   });
+}
+
+/** Latest unacknowledged decision cards (pending or delivered), oldest-first within the window. */
+export function listUnacknowledgedOutboxCards(
+  db: LeaseDb,
+  limit: number = 200,
+): readonly HubOutboxCard[] {
+  const rows = db.connection
+    .prepare(
+      `SELECT ${OUTBOX_COLUMNS} FROM hub_outbox
+       WHERE status IN ('pending', 'delivered')
+       ORDER BY seq DESC
+       LIMIT ?`,
+    )
+    .all(limit) as unknown as OutboxRow[];
+  return rows.map(toOutboxCard).reverse();
 }
 
 export function readOutboxFromCursor(
@@ -797,6 +851,7 @@ export interface AttentionEventInput {
   readonly explicitTier?: EventTier;
   readonly cardId?: string;
   readonly deliverableRef?: string | null;
+  readonly bundleId?: string;
   readonly options?: readonly OutboxOption[];
   readonly payload?: unknown;
   readonly at?: number;
@@ -826,6 +881,7 @@ export interface AttentionBatchItem {
   readonly lastAt: number;
   readonly payload?: unknown;
   readonly deliverableRef?: string | null;
+  readonly bundleId?: string;
   readonly options?: readonly OutboxOption[];
 }
 
@@ -990,6 +1046,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
         count: existing.count + 1,
         lastAt: at,
         payload: input.payload ?? existing.payload,
+        ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
       });
       coalesced += 1;
       markWindow(at);
@@ -1018,6 +1075,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
       lastAt: at,
       payload: input.payload,
       deliverableRef: input.deliverableRef ?? null,
+      ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
       ...(input.options !== undefined ? { options: input.options } : {}),
     });
     markWindow(at);
@@ -1114,6 +1172,17 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           });
           return;
         }
+        const meta = {
+          summary: item.summary,
+          count: item.count,
+          firstAt: item.firstAt,
+          lastAt: item.lastAt,
+        };
+        const rawPayload = item.payload;
+        const payload =
+          typeof rawPayload === "object" && rawPayload !== null && !Array.isArray(rawPayload)
+            ? { ...(rawPayload as Record<string, unknown>), ...meta }
+            : { ...meta, ...(rawPayload !== undefined ? { payload: rawPayload } : {}) };
         const enqueued = enqueueInboxEvent(activeDb, {
           eventId: item.eventId,
           dedupeKey: item.dedupeKey,
@@ -1122,12 +1191,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           source: item.source,
           eventType: item.eventType,
           tier: item.tier,
-          payload: item.payload ?? {
-            summary: item.summary,
-            count: item.count,
-            firstAt: item.firstAt,
-            lastAt: item.lastAt,
-          },
+          payload,
           now: flushedAt,
         });
         if (enqueued.outcome === "enqueued") {
@@ -1155,6 +1219,7 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
           tier: "L2",
           conclusion,
           deliverableRef: item.deliverableRef ?? null,
+          bundleId: item.bundleId ?? null,
           body,
           ...(item.options !== undefined ? { options: item.options } : {}),
           now: flushedAt,

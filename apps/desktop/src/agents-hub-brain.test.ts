@@ -1267,7 +1267,7 @@ test("createDefaultHandoffCompactor runs a low-effort background session, trunca
 
   expect(result).toBe(truncateUtf8Bytes(`HEADER ${"BODY🚀".repeat(20)}`, 32));
   expect(result).not.toContain("internal reasoning");
-  expect(fake.openRequests).toEqual([{ target: TARGET }]);
+  expect(fake.openRequests).toEqual([{ target: TARGET, reasoningBudget: "low" }]);
   expect(fake.prompts).toHaveLength(1);
   const prompt = fake.prompts[0] ?? "";
   expect(prompt).toContain("PREVIOUS-HEADER");
@@ -1290,7 +1290,7 @@ test("createDefaultHandoffCompactor falls back deterministically on empty reply 
     maxBytes: 10,
     reasoningBudget: "low",
   });
-  expect(emptyResult).toBe(truncateUtf8Bytes("PREVIOUS\nTRANSCRIPT", 10));
+  expect(emptyResult).toBe("PREV\nTRANS");
   expect(empty.closed()).toBe(1);
 
   const refused = compactionFake({
@@ -1305,7 +1305,7 @@ test("createDefaultHandoffCompactor falls back deterministically on empty reply 
     reasoningBudget: "low",
   });
   expect(refusedResult).toBe(truncateUtf8Bytes("TRANSCRIPT-ONLY", 8));
-  expect(refused.openRequests).toEqual([{ target: TARGET }]);
+  expect(refused.openRequests).toEqual([{ target: TARGET, reasoningBudget: "low" }]);
   expect(refused.opened()).toBe(0);
   expect(refused.closed()).toBe(0);
 });
@@ -1320,7 +1320,7 @@ test("createDefaultHandoffCompactor cancels, falls back, and closes on timeout",
     maxBytes: 12,
     reasoningBudget: "low",
   });
-  expect(result).toBe(truncateUtf8Bytes("PREVIOUS\nTRANSCRIPT", 12));
+  expect(result).toBe("PREVI\nTRANSC");
   expect(fake.opened()).toBe(1);
   expect(fake.cancelled()).toBeGreaterThanOrEqual(1);
   expect(fake.closed()).toBe(1);
@@ -1389,7 +1389,11 @@ test("createDefaultHandoffCompactor preserves all constraints across 15 cross-se
     expect(recall).toBe(1);
     expect(fake.opened()).toBe(15);
     expect(fake.closed()).toBe(15);
-    expect(fake.openRequests.every((request) => request.target === TARGET)).toBe(true);
+    expect(
+      fake.openRequests.every(
+        (request) => request.target === TARGET && request.reasoningBudget === "low",
+      ),
+    ).toBe(true);
   } finally {
     db.close();
   }

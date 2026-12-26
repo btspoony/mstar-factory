@@ -106,9 +106,11 @@ import {
   listChiefMessages,
   listInboxEvents,
   listTrackedDispatches,
+  listUnacknowledgedOutboxCards,
   markOutboxDelivered,
   readOutboxFromCursor,
   reclaimExpiredInboxClaims,
+  releaseInboxEvent,
   upsertTrackedDispatch,
   type AttentionGate,
   type HubInboxEvent,
@@ -202,7 +204,6 @@ import {
 import {
   buildMultiOrcheLaunchSpecs,
   DEFAULT_WORK_TEMPLATE,
-  mergeHerdrTemplates,
   readWorkTemplatesFile,
   type WorkTemplate,
 } from "./work-templates";
@@ -571,6 +572,7 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
   "",
   "你是小星（v0.4）——Hub 级常驻总助理，不隶属于任何工厂，可直接回答进度、协调与决策问题。",
   "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
+  "When emitting a dispatch intent, `cell_id` MUST be one of the factory ids or names listed under `### Factories` (never `main`); it selects the target factory, not a worktree cell.",
   'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
   "L2 decision cards are zero-preselection. Never auto-open URLs.",
 ].join("\n");
@@ -640,12 +642,21 @@ async function ensureMindHandle(
 function buildChiefPrompt(
   history: readonly ConversationEntry[],
   text: string,
-  recallContext: string | null = null,
+  recallContext: string | null,
+  factories: readonly Factory[],
+  speaker: string,
 ): string {
   const parts = [HUB_CHIEF_SYSTEM_PROMPT];
   if (recallContext !== null && recallContext.length > 0) {
     parts.push("", "### Hub memory context", recallContext);
   }
+  parts.push(
+    "",
+    "### Factories",
+    ...(factories.length === 0
+      ? ["(none)"]
+      : factories.map((factory) => `- id: ${factory.id} | name: ${factory.name}`)),
+  );
   if (history.length > 0) {
     parts.push(
       "",
@@ -653,7 +664,7 @@ function buildChiefPrompt(
       ...history.map((entry) => `${entry.role}: ${entry.text}`),
     );
   }
-  parts.push("", `用户: ${text}`);
+  parts.push("", `${speaker}: ${text}`);
   return parts.join("\n");
 }
 
@@ -717,6 +728,55 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const eventCoreEnabled = options.eventCore !== false;
   const inboxPollMs = Math.max(1, options.inboxPollMs ?? 250);
   const outboxPollMs = Math.max(1, options.outboxPollMs ?? 250);
+  const trackedDispatches = new Map<string, TrackedDispatch>();
+  const report = (label: string, cause: unknown): void => {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    console.error(redact(`hub: ${label}: ${detail}`));
+  };
+  const trackedDispatchForAddress = (address: string): TrackedDispatch | undefined => {
+    for (const tracked of trackedDispatches.values()) {
+      if (tracked.workerAddress === address) return tracked;
+    }
+    return undefined;
+  };
+  const factoryForAddress = async (address: string): Promise<string | null> => {
+    const tracked = trackedDispatchForAddress(address);
+    if (tracked !== undefined) return tracked.factoryId;
+    const detailFn = factoryExec.getHcTerminalDetail;
+    if (typeof detailFn === "function") {
+      try {
+        const detail = await detailFn.call(factoryExec, address);
+        if (detail.ok) return nonEmptyText(detail.value.labels.factory_id) ?? null;
+      } catch (cause) {
+        report(`terminal detail failed for ${address}`, cause);
+      }
+    }
+    return null;
+  };
+  const takingOverScopeFor = async (actorId: string): Promise<readonly string[]> => {
+    const keys = new Set<string>([actorId]);
+    for (const tracked of trackedDispatches.values()) {
+      if (tracked.dispatchId === actorId || tracked.workerAddress === actorId) {
+        keys.add(tracked.dispatchId);
+        keys.add(tracked.factoryId);
+      }
+    }
+    const detailFn = factoryExec.getHcTerminalDetail;
+    if (typeof detailFn === "function") {
+      try {
+        const detail = await detailFn.call(factoryExec, actorId);
+        if (detail.ok) {
+          const factoryLabel = nonEmptyText(detail.value.labels.factory_id);
+          const dispatchLabel = nonEmptyText(detail.value.labels.dispatch_id);
+          if (factoryLabel !== undefined) keys.add(factoryLabel);
+          if (dispatchLabel !== undefined) keys.add(dispatchLabel);
+        }
+      } catch (cause) {
+        report(`taking-over scope lookup failed for ${actorId}`, cause);
+      }
+    }
+    return [...keys];
+  };
   const hcEvents: HcEventConsumer | null =
     options.hcEvents === null
       ? null
@@ -725,6 +785,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           factoryExec,
           attentionGate,
           now,
+          resolveFactoryForAddress:
+            options.hcEvents?.resolveFactoryForAddress ?? ((address) => factoryForAddress(address)),
         });
   const outboxTemplate: OutboxIngestTemplate | null =
     options.outboxIngest === null ? null : (options.outboxIngest ?? {});
@@ -739,7 +801,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       : null;
   const mountedRepos = new Map<string, AttachedRepo>();
   const repoFactories = new Map<string, string | null>();
-  const trackedDispatches = new Map<string, TrackedDispatch>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
@@ -750,9 +811,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let disposePromise: Promise<void> | null = null;
   let chiefSession: ExternalBrainSession | null = null;
   let chiefInFlight = false;
+  let chiefTurn: Promise<void> | null = null;
   let chiefTurnCounter = 0;
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
   const takingOverKeys = new Set<string>();
+  const deferredInboxIds = new Set<string>();
   let noiseFilteredCount = 0;
   let outboxCursor = 0;
   let inboxTimer: ReturnType<typeof setInterval> | null = null;
@@ -760,11 +823,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let inboxPump: Promise<void> | null = null;
   let outboxPump: Promise<void> | null = null;
   let sendChiefReport: ((text: string) => Promise<TurnAdmission>) | null = null;
-
-  const report = (label: string, cause: unknown): void => {
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    console.error(redact(`hub: ${label}: ${detail}`));
-  };
 
   const resolveDataDir = (): string | null =>
     options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
@@ -908,7 +966,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       report("scene event emit failed", cause);
       return;
     }
-    if (event.kind === "noise_filtered") noiseFilteredCount += event.count ?? 1;
     for (const listener of [...sceneListeners]) {
       try {
         listener(event);
@@ -1056,45 +1113,91 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const BLOCKED_EVENT_TYPE_RE = /blocked|error|alarm/i;
   const MAX_INBOX_EVENTS_PER_PUMP = 20;
 
-  const isTakingOver = (event: HubInboxEvent): boolean =>
-    takingOverKeys.has(event.sessionKey) ||
-    (event.factoryId !== null && takingOverKeys.has(event.factoryId));
+  const flushAttentionGate = (force: boolean): void => {
+    try {
+      if (!force && !attentionGate.readyToFlush(now())) return;
+      const flushed = attentionGate.flush(now());
+      if (flushed.suppressedCount > 0) {
+        noiseFilteredCount += flushed.suppressedCount;
+        emitSceneEvent({
+          kind: "noise_filtered",
+          occurredAtMs: now(),
+          count: flushed.suppressedCount,
+          label: "attention gate suppressed",
+        });
+      }
+      for (const projection of flushed.l0Projections) {
+        emitSceneEvent({
+          kind: NOISE_EVENT_TYPE_RE.test(projection.state) ? "noise_filtered" : "actor_progressed",
+          occurredAtMs: projection.lastAt,
+          factoryId: projection.factoryId,
+          actorId: projection.nodeKey,
+          count: projection.count,
+          label: projection.summary ?? projection.state,
+        });
+      }
+    } catch (cause) {
+      report("attention gate flush failed", cause);
+    }
+  };
+
+  const wakeCellIdFor = (event: HubInboxEvent): CellId => {
+    const raw = event.eventId.length > 0 ? event.eventId : event.dedupeKey;
+    const sanitized = raw.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80);
+    return `event-${sanitized.length > 0 ? sanitized : "unknown"}` as CellId;
+  };
+
+  const isTakingOver = (event: HubInboxEvent): boolean => {
+    const keys = new Set<string>([event.sessionKey]);
+    if (event.factoryId !== null) keys.add(event.factoryId);
+    const payload = parseEventPayload(event.payloadJson);
+    if (payload !== null) {
+      for (const field of [
+        "dispatchId",
+        "dispatch_id",
+        "address",
+        "terminal",
+        "workerAddress",
+        "actorId",
+        "actor_id",
+      ]) {
+        const value = payload[field];
+        if (typeof value === "string" && value.length > 0) keys.add(value);
+      }
+    }
+    for (const key of [...keys]) {
+      for (const tracked of trackedDispatches.values()) {
+        if (
+          tracked.dispatchId === key ||
+          tracked.factoryId === key ||
+          tracked.workerAddress === key
+        ) {
+          keys.add(tracked.dispatchId);
+          keys.add(tracked.factoryId);
+          if (tracked.workerAddress !== undefined) keys.add(tracked.workerAddress);
+        }
+      }
+    }
+    for (const key of keys) {
+      if (takingOverKeys.has(key)) return true;
+    }
+    return false;
+  };
 
   const pumpInboxOnce = async (): Promise<void> => {
     if (disposed) return;
     const handle = db;
     if (handle === null) return;
-    try {
-      if (attentionGate.readyToFlush(now())) {
-        const flushed = attentionGate.flush(now());
-        noiseFilteredCount += flushed.suppressedCount;
-        if (flushed.suppressedCount > 0) {
-          emitSceneEvent({
-            kind: "noise_filtered",
-            occurredAtMs: now(),
-            count: flushed.suppressedCount,
-            label: "attention gate suppressed",
-          });
-        }
-        for (const projection of flushed.l0Projections) {
-          emitSceneEvent({
-            kind: "noise_filtered",
-            occurredAtMs: projection.lastAt,
-            factoryId: projection.factoryId,
-            actorId: projection.nodeKey,
-            count: projection.count,
-            label: projection.summary ?? projection.state,
-          });
-        }
-      }
-    } catch (cause) {
-      report("attention gate flush failed", cause);
-    }
+    if (takingOverKeys.size === 0 && deferredInboxIds.size > 0) deferredInboxIds.clear();
+    flushAttentionGate(false);
     for (let processed = 0; processed < MAX_INBOX_EVENTS_PER_PUMP; processed += 1) {
       if (disposed) return;
       const current = db;
       if (current === null) return;
-      const event = claimNextInboxEvent(current, { now: now() });
+      const event = claimNextInboxEvent(current, {
+        now: now(),
+        ...(deferredInboxIds.size > 0 ? { excludeEventIds: [...deferredInboxIds] } : {}),
+      });
       if (event === null) return;
       try {
         const summary = summaryOfEvent(event);
@@ -1129,12 +1232,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             count: 1,
             label,
           });
-          const suppressed = isTakingOver(event);
-          if (event.factoryId !== null && !suppressed) {
+          if (isTakingOver(event)) {
+            releaseInboxEvent(current, event.eventId, event.claimToken ?? "", now());
+            deferredInboxIds.add(event.eventId);
+            continue;
+          }
+          if (event.factoryId !== null) {
             const currentEpisodes = episodes;
             if (currentEpisodes !== null) {
               const targetFactory = event.factoryId as FactoryId;
-              const targetCell = (event.sessionKey.length > 0 ? event.sessionKey : "main") as CellId;
+              const targetCell = wakeCellIdFor(event);
               try {
                 void currentEpisodes
                   .wake({ factoryId: targetFactory, cellId: targetCell, event: "cell.ready" })
@@ -1144,7 +1251,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               }
             }
           }
-          if (port !== null && !chiefInFlight && !disposed && sendChiefReport !== null && !suppressed) {
+          if (
+            port !== null &&
+            !chiefInFlight &&
+            !disposed &&
+            !drained &&
+            sendChiefReport !== null
+          ) {
             void sendChiefReport(label).catch((cause) => report("hub chief report failed", cause));
           }
         }
@@ -1362,15 +1475,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     for (const row of persisted) {
       if (disposed) return;
       const matchedAddress = liveByDispatch.get(row.dispatchId) ?? liveByFactory.get(row.factoryId);
-      if (matchedAddress !== undefined) {
-        trackedDispatches.set(row.dispatchId, {
-          factoryId: row.factoryId,
-          dispatchId: row.dispatchId,
-          worktreeHandle: row.worktreeHandle,
-          workerAddress: matchedAddress,
-        });
-        continue;
-      }
+      const workerAddress = matchedAddress ?? row.workerAddress ?? undefined;
       let repoHandle: string | undefined;
       try {
         repoHandle = listRepoMounts(handle, row.factoryId)[0]?.repoHandle;
@@ -1405,14 +1510,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           dispatchId: row.dispatchId,
           factoryId: row.factoryId,
           worktreeHandle: opened.value.worktreeHandle,
-          workerAddress: row.workerAddress,
+          workerAddress: workerAddress ?? null,
           now: row.createdAt,
         });
         trackedDispatches.set(row.dispatchId, {
           factoryId: row.factoryId,
           dispatchId: row.dispatchId,
           worktreeHandle: opened.value.worktreeHandle,
-          ...(row.workerAddress !== null ? { workerAddress: row.workerAddress } : {}),
+          ...(workerAddress !== undefined ? { workerAddress } : {}),
         });
       } catch (cause) {
         report(`tracked dispatch recovery openWorktree failed for ${row.dispatchId}`, cause);
@@ -1551,6 +1656,46 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
 
   const drain = async (): Promise<void> => {
     await ready;
+    drained = true;
+    if (inboxTimer !== null) {
+      clearInterval(inboxTimer);
+      inboxTimer = null;
+    }
+    if (outboxTimer !== null) {
+      clearInterval(outboxTimer);
+      outboxTimer = null;
+    }
+    const pendingInbox = inboxPump;
+    if (pendingInbox !== null) {
+      try {
+        await pendingInbox;
+      } catch (cause) {
+        report("inbox pump drain failed", cause);
+      }
+    }
+    const pendingOutbox = outboxPump;
+    if (pendingOutbox !== null) {
+      try {
+        await pendingOutbox;
+      } catch (cause) {
+        report("outbox pump drain failed", cause);
+      }
+    }
+    const pendingChief = chiefTurn;
+    if (pendingChief !== null) {
+      try {
+        await pendingChief;
+      } catch (cause) {
+        report("chief turn drain failed", cause);
+      }
+    }
+    if (compactor !== null) {
+      try {
+        await compactor.waitForIdle();
+      } catch (cause) {
+        report("handoff compactor drain failed", cause);
+      }
+    }
     await stopEpisodes();
   };
 
@@ -1565,6 +1710,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       drained = false;
     } catch (cause) {
       report("episode resume failed", cause);
+      return;
+    }
+    if (eventCoreEnabled) {
+      if (inboxTimer === null) {
+        inboxTimer = setInterval(runInboxPump, inboxPollMs);
+        unrefTimer(inboxTimer);
+      }
+      if (outboxTimer === null) {
+        outboxTimer = setInterval(runOutboxPump, outboxPollMs);
+        unrefTimer(outboxTimer);
+      }
     }
   };
 
@@ -1772,16 +1928,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             : await readWorkTemplatesFile(
                 options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
               )) ?? [];
-        let templates: readonly WorkTemplate[] = storedTemplates;
-        if (factoryExec.listHerdrTemplates !== undefined) {
-          try {
-            const herdr = await factoryExec.listHerdrTemplates();
-            if (herdr.ok) templates = mergeHerdrTemplates(storedTemplates, herdr.value.templates);
-          } catch {
-            // Herdr template listing is best-effort; stored templates remain usable.
-          }
-        }
-        if (templates.length === 0) templates = [DEFAULT_WORK_TEMPLATE];
+        const templates: readonly WorkTemplate[] =
+          storedTemplates.length > 0 ? storedTemplates : [DEFAULT_WORK_TEMPLATE];
         const template =
           templates.find((item) => item.templateName === undefined) ?? DEFAULT_WORK_TEMPLATE;
 
@@ -2050,9 +2198,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       try {
         resolvedFactory = options.resolveChiefDispatchTarget?.(intent) ?? null;
         if (resolvedFactory === null) {
+          const requested = intent.cellId.trim();
+          const lowered = requested.toLowerCase();
           const match = store
             .listFactories()
-            .find((factory) => factory.id === intent.cellId || factory.name === intent.cellId);
+            .find(
+              (factory) =>
+                factory.id === requested || factory.name.trim().toLowerCase() === lowered,
+            );
           resolvedFactory = match?.id ?? null;
         }
         if (resolvedFactory === null) {
@@ -2060,12 +2213,23 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           return;
         }
         const context =
-          options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory, intent.cellId)) ?? null;
+          options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory)) ?? null;
         if (context === null) {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED", resolvedFactory);
           return;
         }
-        await dispatchIntent(resolvedFactory, context, reply);
+        // The chief's cell_id names the factory; the worktree cell stays a single segment.
+        const dispatchReply = [
+          "```mstar-intent",
+          JSON.stringify({
+            v: intent.v,
+            action: intent.action,
+            cell_id: context.cellId,
+            task: intent.task,
+          }),
+          "```",
+        ].join("\n");
+        await dispatchIntent(resolvedFactory, context, dispatchReply);
       } catch (cause) {
         report("hub chief dispatch failed", cause);
         onAlarm("IO_FAILED", resolvedFactory ?? undefined);
@@ -2088,6 +2252,72 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
     } finally {
       chiefInFlight = false;
+    }
+  };
+
+  const admitChiefTurn = async (
+    text: string,
+    mode: "user" | "event",
+  ): Promise<TurnAdmission> => {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return { status: "refused", reason: "unmeasurable" };
+    if (disposed || drained) return { status: "refused", reason: "hub-stopping" };
+    await ready;
+    if (disposed || drained) return { status: "refused", reason: "hub-stopping" };
+    const handle = db;
+    if (handle === null || port === null) return { status: "refused", reason: "unavailable" };
+    if (chiefInFlight) return { status: "busy" };
+    chiefInFlight = true;
+    let session: ExternalBrainSession | null = null;
+    try {
+      session = await ensureChiefSession();
+    } catch (cause) {
+      chiefInFlight = false;
+      report("hub chief session open failed", cause);
+      return { status: "refused", reason: "unavailable" };
+    }
+    if (disposed || drained) {
+      chiefInFlight = false;
+      return { status: "refused", reason: "hub-stopping" };
+    }
+    if (session === null) {
+      chiefInFlight = false;
+      return { status: "refused", reason: "unavailable" };
+    }
+    try {
+      chiefTurnCounter += 1;
+      const turnId = `hub_chief:${now()}:${chiefTurnCounter}`;
+      const history = listChiefMessages(handle).slice(-CHIEF_HISTORY_LIMIT);
+      const recallContext = await recallChiefContext(trimmed);
+      if (disposed || drained) {
+        chiefInFlight = false;
+        return { status: "refused", reason: "hub-stopping" };
+      }
+      const message = appendChiefMessage(handle, {
+        role: mode === "event" ? "foreman" : "human",
+        text: mode === "event" ? `[event] ${trimmed}` : trimmed,
+        occurredAt: new Date(now()).toISOString(),
+      });
+      const prompt = buildChiefPrompt(
+        history,
+        trimmed,
+        recallContext,
+        store.listFactories(),
+        mode === "event" ? "事件" : "用户",
+      );
+      const turnPromise = runChiefTurn(session, prompt, turnId, trimmed)
+        .catch((cause) => {
+          report(`hub chief turn ${turnId} failed`, cause);
+        })
+        .finally(() => {
+          if (chiefTurn === turnPromise) chiefTurn = null;
+        });
+      chiefTurn = turnPromise;
+      return { status: "admitted", turnId, humanSequence: message.sequence };
+    } catch (cause) {
+      chiefInFlight = false;
+      report("hub chief admission failed", cause);
+      return { status: "refused", reason: "unavailable" };
     }
   };
 
@@ -2160,8 +2390,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     if (handle !== null) {
       try {
         const inboxEvents = listInboxEvents(handle, { limit: 200 });
-        for (const card of readOutboxFromCursor(handle, 0, 200)) {
-          if (card.status === "delivered") continue;
+        for (const card of listUnacknowledgedOutboxCards(handle, 200)) {
           const inbox = inboxEvents.find((event) =>
             inboxPayloadMatchesCard(
               parseEventPayload(event.payloadJson),
@@ -2178,10 +2407,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             deliverableRef !== undefined && /#\d+|^https?:\/\//i.test(deliverableRef)
               ? deliverableRef
               : payloadPrRef;
-          const bundleId =
+          const cardBundleId = nonEmptyText(card.bundleId ?? undefined);
+          const payloadBundleId =
             payload !== null && typeof payload.bundleId === "string"
               ? nonEmptyText(payload.bundleId)
               : undefined;
+          const bundleId = cardBundleId ?? payloadBundleId;
           const createdMs = Date.parse(card.createdAt);
           decisions.push({
             id: card.cardId,
@@ -2275,12 +2506,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     for (const factory of factoriesList) {
       await addMemory(resolveFactoryMind(factory.id), "factory", factory.id);
     }
-    let filteredNoiseCount = noiseFilteredCount;
-    try {
-      filteredNoiseCount += attentionGate.stats().suppressed;
-    } catch (cause) {
-      report("scene snapshot attention stats failed", cause);
-    }
     return buildFactorySceneIR({
       generatedAtMs,
       machines,
@@ -2288,7 +2513,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       actors,
       decisions,
       memories,
-      filteredNoiseCount,
+      filteredNoiseCount: noiseFilteredCount,
     });
   };
 
@@ -2323,7 +2548,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     get mstarViewBridge() {
       return mstarViewBridge;
     },
-    activeWork: () => episodes?.inFlight() ?? 0,
+    activeWork: () => {
+      let total = episodes?.inFlight() ?? 0;
+      if (chiefInFlight) total += 1;
+      if (compactor?.inFlight() === true) total += 1;
+      if (inboxPump !== null) total += 1;
+      if (outboxPump !== null) total += 1;
+      return total;
+    },
     whenReady: () => ready,
     turnActive: () => episodes?.turnActive() ?? false,
     drain,
@@ -2368,57 +2600,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const turnId = `${factoryId}:${Date.now()}:${turnCounter}`;
       return turn({ factoryId, turnId, text: trimmed });
     },
-    sendChiefMessage: async (text) => {
-      const trimmed = text.trim();
-      if (trimmed.length === 0) return { status: "refused", reason: "unmeasurable" };
-      if (disposed) return { status: "refused", reason: "hub-stopping" };
-      await ready;
-      if (disposed) return { status: "refused", reason: "hub-stopping" };
-      const handle = db;
-      if (handle === null || port === null) return { status: "refused", reason: "unavailable" };
-      if (chiefInFlight) return { status: "busy" };
-      chiefInFlight = true;
-      let session: ExternalBrainSession | null = null;
-      try {
-        session = await ensureChiefSession();
-      } catch (cause) {
-        chiefInFlight = false;
-        report("hub chief session open failed", cause);
-        return { status: "refused", reason: "unavailable" };
-      }
-      if (disposed) {
-        chiefInFlight = false;
-        return { status: "refused", reason: "hub-stopping" };
-      }
-      if (session === null) {
-        chiefInFlight = false;
-        return { status: "refused", reason: "unavailable" };
-      }
-      try {
-        chiefTurnCounter += 1;
-        const turnId = `hub_chief:${now()}:${chiefTurnCounter}`;
-        const history = listChiefMessages(handle).slice(-CHIEF_HISTORY_LIMIT);
-        const recallContext = await recallChiefContext(trimmed);
-        if (disposed) {
-          chiefInFlight = false;
-          return { status: "refused", reason: "hub-stopping" };
-        }
-        const human = appendChiefMessage(handle, {
-          role: "human",
-          text: trimmed,
-          occurredAt: new Date(now()).toISOString(),
-        });
-        const prompt = buildChiefPrompt(history, trimmed, recallContext);
-        void runChiefTurn(session, prompt, turnId, trimmed).catch((cause) => {
-          report(`hub chief turn ${turnId} failed`, cause);
-        });
-        return { status: "admitted", turnId, humanSequence: human.sequence };
-      } catch (cause) {
-        chiefInFlight = false;
-        report("hub chief admission failed", cause);
-        return { status: "refused", reason: "unavailable" };
-      }
-    },
+    sendChiefMessage: (text) => admitChiefTurn(text, "user"),
     readChiefConversation: async () => {
       await ready;
       const handle = db;
@@ -2661,13 +2843,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           }
         }
       }
-      if (ingestedExit) {
-        try {
-          attentionGate.flush(now());
-        } catch (cause) {
-          report("worker exit attention gate flush failed", cause);
-        }
-      }
+      if (ingestedExit) flushAttentionGate(true);
       return result;
     },
     readWorker: (request) => factoryExec.readWorker(request),
@@ -2758,14 +2934,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       };
     },
     setTakingOver: async (actorId, flag) => {
-      if (flag) takingOverKeys.add(actorId);
-      else takingOverKeys.delete(actorId);
+      const keys = await takingOverScopeFor(actorId);
+      if (flag) {
+        for (const key of keys) takingOverKeys.add(key);
+      } else {
+        for (const key of keys) takingOverKeys.delete(key);
+        deferredInboxIds.clear();
+      }
       emitSceneEvent({
         kind: "takeover_changed",
         occurredAtMs: now(),
         actorId,
         label: flag ? "你正在亲自处理" : "交还给团队",
       });
+      if (!flag && eventCoreEnabled && !disposed && !drained) runInboxPump();
       return { ok: true, value: { actorId, takingOver: flag } };
     },
     listAllHcTerminals: async () => {
@@ -2800,8 +2982,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
       if (result.ok && result.value.focused) {
         const actorId = result.value.address.length > 0 ? result.value.address : address;
-        takingOverKeys.add(actorId);
-        takingOverKeys.add(address);
+        const scope = new Set<string>([actorId, address]);
+        for (const candidate of [actorId, address]) {
+          for (const key of await takingOverScopeFor(candidate)) scope.add(key);
+        }
+        for (const key of scope) takingOverKeys.add(key);
         emitSceneEvent({
           kind: "takeover_changed",
           occurredAtMs: now(),
@@ -2823,7 +3008,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
   };
 
-  sendChiefReport = (text) => hub.sendChiefMessage(text);
+  sendChiefReport = (text) => admitChiefTurn(text, "event");
 
   return { hub, ready };
 }

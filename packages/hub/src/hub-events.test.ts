@@ -823,6 +823,10 @@ describe("zero-LLM attention gate", () => {
       });
       expect(JSON.parse(inboxRows.find((r) => r.eventType === "task.completed")!.payloadJson)).toEqual({
         passed: 12,
+        summary: "Tests green",
+        count: 1,
+        firstAt: 10_000,
+        lastAt: 10_000,
       });
 
       const outboxRows = readOutboxFromCursor(db, 0);

@@ -37,6 +37,7 @@ export interface ExternalBrainTarget {
 export interface ExternalBrainModelPreference {
   readonly provider?: string;
   readonly modelId: string;
+  readonly reasoningEffort?: string | null;
 }
 
 /** One model a runtime advertises, cataloged or session-scoped. */
@@ -110,6 +111,7 @@ export interface ExternalBrainOpenRequest {
   readonly target: ExternalBrainTarget;
   readonly model?: ExternalBrainModelPreference;
   readonly cwd?: string;
+  readonly reasoningBudget?: "low";
 }
 
 export interface ExternalBrainSession {

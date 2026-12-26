@@ -1280,7 +1280,6 @@ test("dispatchIntent records the intent pending before worktree and orchestrator
     "attachRepo",
     "createWorktree",
     "worktreeHead",
-    "listHerdrTemplates",
     "runSession",
   ]);
   expect(fake.calls.find((call) => call.method === "createWorktree")?.args[0]).toEqual({
@@ -1428,7 +1427,6 @@ test("a refused dispatch records a failed intent, one alarm row and one foreman.
     "attachRepo",
     "createWorktree",
     "worktreeHead",
-    "listHerdrTemplates",
     "runSession",
     "removeWorktree",
   ]);
@@ -1705,7 +1703,6 @@ test("a settled Foreman reply with one mstar-intent dispatch block creates the w
     "attachRepo",
     "createWorktree",
     "worktreeHead",
-    "listHerdrTemplates",
     "runSession",
   ]);
   expect(workers[0]).toMatchObject({ address: "t7", state: "live" });
@@ -1934,7 +1931,6 @@ test("a turn-driven dispatch whose task starts with - is refused INVALID_INPUT a
     "attachRepo",
     "createWorktree",
     "worktreeHead",
-    "listHerdrTemplates",
     "runSession",
     "removeWorktree",
   ]);
@@ -2072,7 +2068,6 @@ test("a failed runSession removes the fresh worktree so the cell is retryable", 
     "attachRepo",
     "createWorktree",
     "worktreeHead",
-    "listHerdrTemplates",
     "runSession",
     "removeWorktree",
   ]);
@@ -2302,7 +2297,7 @@ test("dispatchIntent resolves bound repos per factory and launches orchestrator 
   await hub.dispose();
 });
 
-test("dispatchIntent uses stored templates and survives listHerdrTemplates merge or failure", async () => {
+test("dispatchIntent uses stored templates without a per-dispatch listHerdrTemplates call", async () => {
   const storedTemplate = {
     id: "stored",
     name: "Stored",
@@ -2337,7 +2332,7 @@ test("dispatchIntent uses stored templates and survives listHerdrTemplates merge
     dispatchText("c1", "Merged templates"),
   );
   expect(mergedOutcome).toMatchObject({ ok: true, dispatched: true });
-  expect(mergedFake.calls.some((call) => call.method === "listHerdrTemplates")).toBe(true);
+  expect(mergedFake.calls.some((call) => call.method === "listHerdrTemplates")).toBe(false);
   const mergedRequest = mergedFake.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
   expect(mergedRequest.workerProfile).toBe("claude");
   await mergedHub.dispose();
@@ -3566,14 +3561,13 @@ test("hub chief dispatch resolves a factory by name and runs the orchestrator se
     "attachRepo",
     "createWorktree",
     "worktreeHead",
-    "listHerdrTemplates",
     "runSession",
   ]);
   expect(hub.listIntents(id)).toMatchObject([
     {
-      intentId: `${id}/${id}/Fixture/1:dispatch`,
+      intentId: `${id}/${id}/main/1:dispatch`,
       action: "dispatch",
-      cellId: "Fixture",
+      cellId: "main",
       status: "applied",
       receipt: { ok: true, workerAddress: "t7" },
     },
@@ -3901,8 +3895,11 @@ test("event core delivers L2 cards, wakes the factory episode and reports to hub
     await waitUntil(() => brain.openCalls().some((call) => call.cwd === undefined));
     const chiefSnapshot = await hub.readChiefConversation();
     expect(
-      chiefSnapshot?.entries.some((entry) => entry.role === "human" && entry.text === summary),
+      chiefSnapshot?.entries.some(
+        (entry) => entry.role === "foreman" && entry.text.includes(summary),
+      ),
     ).toBe(true);
+    expect(chiefSnapshot?.entries.some((entry) => entry.role === "human")).toBe(false);
     expect(chiefSnapshot?.turn.inFlight).toBe(true);
     brain.finishTurn();
     await chiefConversationWith(hub, 2);
@@ -4557,18 +4554,20 @@ test("startup recovery restores live dispatch labels and reopens missing worktre
     });
     await hub.whenReady();
     expect(fake.calls.filter((call) => call.method === "openWorktree").map((call) => call.args[0])).toEqual([
+      { repoHandle: REPO_HANDLE, factoryId: FACTORY, cellId: "c1" },
       { repoHandle: REPO_HANDLE, factoryId: FACTORY, cellId: "c2" },
       { repoHandle: REPO_HANDLE, factoryId: FACTORY, cellId: "c3" },
     ]);
     const persisted = listTrackedDispatches(shared);
-    expect(persisted.find((row) => row.dispatchId === "o1/c1/1")?.worktreeHandle).toBe("wt_live");
+    expect(persisted.find((row) => row.dispatchId === "o1/c1/1")?.worktreeHandle).toBe("wt_recovered");
+    expect(persisted.find((row) => row.dispatchId === "o1/c1/1")?.workerAddress).toBe("local/t1");
     expect(persisted.find((row) => row.dispatchId === "o2/c2/1")?.worktreeHandle).toBe("wt_recovered");
     expect(persisted.find((row) => row.dispatchId === "o3/c3/1")?.worktreeHandle).toBe("wt_keep");
 
     await hub.listWorkers({ factoryId: FACTORY });
     expect(
       fake.calls.filter((call) => call.method === "worktreeHead").map((call) => call.args[0]),
-    ).toEqual(["wt_live", "wt_recovered"]);
+    ).toEqual(["wt_recovered", "wt_recovered"]);
     expect(listTrackedDispatches(shared).map((row) => row.dispatchId)).toEqual(["o3/c3/1"]);
     await hub.dispose();
   } finally {
@@ -4617,25 +4616,30 @@ test("setTakingOver pauses L2 auto-nudge and resumes after handback", async () =
       payload: { summary: "Blocked while taking over" },
       now: nowMs,
     });
+    const firstRow = (): ReturnType<typeof listInboxEvents>[number] | undefined =>
+      listInboxEvents(shared, { factoryId: FACTORY }).find(
+        (row) => row.eventId === first.event.eventId,
+      );
     await waitUntil(
       () =>
-        listInboxEvents(shared, { factoryId: FACTORY }).find(
-          (row) => row.eventId === first.event.eventId,
-        )?.status === "done",
+        sceneEvents.some(
+          (event) => event.kind === "decision_requested" && event.label === "Blocked while taking over",
+        ),
     );
+    expect(firstRow()?.status).toBe("pending");
+    expect(firstRow()?.attempts).toBe(1);
     expect(brain.turnStarted()).toBe(0);
     expect(brain.openCalls()).toEqual([]);
     expect((await hub.readChiefConversation())?.entries ?? []).toEqual([]);
-    expect(
-      sceneEvents.some(
-        (event) => event.kind === "decision_requested" && event.label === "Blocked while taking over",
-      ),
-    ).toBe(true);
 
     expect(await hub.setTakingOver?.(FACTORY, false)).toEqual({
       ok: true,
       value: { actorId: FACTORY, takingOver: false },
     });
+    await waitUntil(() => firstRow()?.status === "done");
+    await waitUntil(() => brain.turnStarted() > 0);
+    await waitUntil(() => brain.prompts().some((prompt) => prompt.includes("Blocked while taking over")));
+    await chiefConversationWith(hub, 2);
     const second = enqueueInboxEvent(shared, {
       dedupeKey: "takeover-l2-2",
       sessionKey: FACTORY,
@@ -4653,7 +4657,7 @@ test("setTakingOver pauses L2 auto-nudge and resumes after handback", async () =
         )?.status === "done",
     );
     await waitUntil(() => brain.turnStarted() > 0);
-    expect(brain.prompts().some((prompt) => prompt.includes("Resume report"))).toBe(true);
+    await waitUntil(() => brain.prompts().some((prompt) => prompt.includes("Resume report")));
     brain.finishTurn();
     await hub.dispose();
   } finally {

@@ -34,6 +34,7 @@ export interface OutboxEnvelope {
   readonly tier?: EventTier;
   readonly cardId?: string;
   readonly prRef?: string;
+  readonly bundleId?: string;
   readonly options?: readonly OutboxOption[];
   readonly payload?: unknown;
   readonly createdAt?: string;
@@ -148,6 +149,8 @@ export function parseOutboxEnvelope(rawJson: string): ParseOutboxEnvelopeResult 
     return { ok: false, code: "INVALID_ENVELOPE", reason: "options must contain { id, label } entries" };
   }
 
+  const bundleId = isNonEmptyString(record.bundleId) ? record.bundleId.trim() : undefined;
+
   return {
     ok: true,
     value: {
@@ -158,6 +161,7 @@ export function parseOutboxEnvelope(rawJson: string): ParseOutboxEnvelopeResult 
       ...(tier !== undefined ? { tier } : {}),
       ...(isNonEmptyString(record.cardId) ? { cardId: record.cardId.trim() } : {}),
       ...(prRef !== undefined ? { prRef } : {}),
+      ...(bundleId !== undefined ? { bundleId } : {}),
       ...(options !== undefined ? { options } : {}),
       ...(Object.hasOwn(record, "payload") ? { payload: record.payload } : {}),
       ...(isNonEmptyString(record.createdAt) ? { createdAt: record.createdAt.trim() } : {}),
@@ -354,11 +358,14 @@ export function createOutboxIngestor(options: OutboxIngestorOptions): OutboxInge
               dedupeKey: envelope.dedupeKey,
               ...(envelope.cardId !== undefined ? { cardId: envelope.cardId } : {}),
               ...(envelope.prRef !== undefined ? { deliverableRef: envelope.prRef } : {}),
+              ...(envelope.bundleId !== undefined ? { bundleId: envelope.bundleId } : {}),
               ...(envelope.options !== undefined ? { options: envelope.options } : {}),
               payload: {
                 eventId: envelope.eventId,
+                ...(envelope.cardId !== undefined ? { cardId: envelope.cardId } : {}),
                 kind: envelope.kind,
                 ...(envelope.prRef !== undefined ? { prRef: envelope.prRef } : {}),
+                ...(envelope.bundleId !== undefined ? { bundleId: envelope.bundleId } : {}),
                 ...(envelope.payload !== undefined ? { payload: envelope.payload } : {}),
               },
               at: now(),
