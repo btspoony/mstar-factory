@@ -18,7 +18,7 @@
 | NSH standard modules | <https://nsh.dev/modules/standard-modules> |
 | NSH sandbox and capabilities | <https://nsh.dev/docs/sandbox-and-capabilities> |
 | NSH modules (`nshm`) and `ext/` | <https://nsh.dev/docs/nshm> |
-| ADRs under test | `.agents/adr/proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `.agents/adr/proposed/architecture/2026-12-08-single-process-factory-runtime.md` |
+| ADRs under test | [Native Shell runtime ownership](../../adr/implemented/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md), [Single-process Factory runtime](../../adr/implemented/architecture/2026-12-08-single-process-factory-runtime.md) |
 
 Out of scope: tests (their impact is in §11), `apps/desktop`, the dsh upstream packages, and any measurement of the NSH runtime itself — that is plan Tasks 2/3. Everything about NSH here is quoted from the module, capability and nshm documentation; nothing was executed. Everything about this repository is read from the sources at the base commit.
 
