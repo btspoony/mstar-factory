@@ -299,6 +299,7 @@ function fakeBrain(options: {
   readonly pendingTurn?: boolean;
   readonly cancellable?: boolean;
   readonly reply?: string;
+  readonly compactReply?: string;
   readonly replies?: readonly string[];
   readonly frames?: readonly ExternalBrainFrame[];
   readonly openFailure?: { readonly code: ExternalBrainRefusalCode; readonly message: string };
@@ -339,7 +340,13 @@ function fakeBrain(options: {
         async turn(prompt, onFrame, signal): Promise<ExternalBrainResult<void>> {
           started += 1;
           prompts.push(prompt);
-          const reply = options.replies === undefined ? options.reply : options.replies[turnIndex];
+          const compaction = prompt.includes("Summarize the previous handoff header");
+          const reply =
+            compaction && options.compactReply !== undefined
+              ? options.compactReply
+              : options.replies === undefined
+                ? options.reply
+                : options.replies[turnIndex];
           turnIndex += 1;
           if (reply !== undefined) onFrame({ kind: "text", text: reply });
           for (const frame of options.frames ?? []) onFrame(frame);
@@ -2688,6 +2695,43 @@ test("0.6E soft watermark triggers non-blocking background compaction capped to 
   expect((await hub.sendMessage(FACTORY, "follow-up")).status).toBe("admitted");
   await waitFor(() => brain.prompts().length === 2);
   expect(brain.prompts()[1]).toContain("handoff_header: HEADER-MARKER");
+
+  await hub.dispose();
+});
+
+test("default handoff compactor runs a brain-port background session when handoffCompact is not injected", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "ack", compactReply: "HEADER-MARKER compacted constraints" });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+  });
+  await mounted(hub);
+
+  expect((await hub.sendMessage(FACTORY, "x".repeat(330_000))).status).toBe("admitted");
+  await waitUntil(() => hub.handoffHeader(FACTORY) !== null);
+  const saved = hub.handoffHeader(FACTORY)!;
+  expect(saved.revision).toBe(1);
+  expect(saved.bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
+  expect(saved.headerText).toContain("HEADER-MARKER");
+
+  const compactionPrompt = brain.prompts().find((prompt) =>
+    prompt.includes("Summarize the previous handoff header"),
+  );
+  expect(compactionPrompt).toBeDefined();
+  expect(compactionPrompt).toContain("low-effort");
+  expect(compactionPrompt).toContain("Previous handoff header:\n(none)");
+  expect(
+    brain.openCalls().some((request) => request.target === TARGET && request.cwd === undefined),
+  ).toBe(true);
+
+  await hub.drain();
+  await hub.resume();
+  expect((await hub.sendMessage(FACTORY, "follow-up")).status).toBe("admitted");
+  await waitUntil(() =>
+    brain.prompts().some((prompt) => prompt.includes("handoff_header: HEADER-MARKER")),
+  );
 
   await hub.dispose();
 });

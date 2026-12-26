@@ -116,7 +116,7 @@ import {
 } from "../../../packages/hub/src/scene-ir.ts";
 import { resolveMindDirectory, type MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
-import { createAgentsHubBrainPort } from "./agents-hub-brain";
+import { createAgentsHubBrainPort, createDefaultHandoffCompactor } from "./agents-hub-brain";
 import { appDataPaths, factoryPaths, type FactoryPaths } from "./app-data";
 import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
@@ -1008,16 +1008,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureHandoffHeaderSchema(opened);
       ensureCanvasSurfaceSchema(opened);
       reclaimExpiredInboxClaims(opened, now());
-      if (options.handoffCompact !== undefined) {
-        compactor = createHandoffCompactor({
-          db: opened,
-          compact: options.handoffCompact,
-          now,
-          onError: (cause, sessionKey) => {
-            report(`handoff compaction failed for ${sessionKey}`, cause);
-          },
-        });
-      }
+      const compactFn =
+        options.handoffCompact ?? createDefaultHandoffCompactor({ brain: brainPort, target });
+      compactor = createHandoffCompactor({
+        db: opened,
+        compact: compactFn,
+        now,
+        onError: (cause, sessionKey) => {
+          report(`handoff compaction failed for ${sessionKey}`, cause);
+        },
+      });
       const persistedMounts = listRepoMounts(opened);
       if (persistedMounts.length > 0 && !disposed) {
         try {
