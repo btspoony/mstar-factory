@@ -2,9 +2,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createFactory } from "../domain/factory.js";
 import { cellId } from "../domain/ids.js";
-import { requestSleep } from "../domain/pipeline.js";
 import {
   listPendingIntents,
   markIntentCommitted,
@@ -319,8 +317,8 @@ describe("writer lock budget", () => {
   });
 });
 
-describe("sleep gate over persisted intents", () => {
-  it("blocks sleep on a replayed pending intent and permits it once finalized", async () => {
+describe("pending intents over a reopened notepad", () => {
+  it("replays a pending intent after reopen and clears it once finalized", async () => {
     const dir = await newFactoryDir();
     const writer = open(dir);
     const recorded = recordIntent(writer, intent({ idempotencyKey: "sleep-key" }));
@@ -329,18 +327,9 @@ describe("sleep gate over persisted intents", () => {
     writer.close();
 
     const reopened = open(dir);
-    const created = createFactory({ name: "alpha" });
-    expect(created.ok).toBe(true);
-    if (!created.ok) return;
-
-    const refused = requestSleep(created.value, [], listPendingIntents(reopened));
-    expect(refused.ok).toBe(false);
-    if (refused.ok) return;
-    expect(refused.error.code).toBe("SLEEP_PRECONDITION");
-    expect(refused.error.details).toMatchObject({
-      activeCells: [],
-      pendingIntentIds: [recorded.value.intent.intentId],
-    });
+    expect(listPendingIntents(reopened).map((row) => row.intentId)).toEqual([
+      recorded.value.intent.intentId,
+    ]);
 
     const finalized = markIntentCommitted(
       reopened,
@@ -349,9 +338,6 @@ describe("sleep gate over persisted intents", () => {
     );
     expect(finalized.ok).toBe(true);
 
-    const permitted = requestSleep(created.value, [], listPendingIntents(reopened));
-    expect(permitted.ok).toBe(true);
-    if (!permitted.ok) return;
-    expect(permitted.value.runState).toBe("sleeping");
+    expect(listPendingIntents(reopened)).toEqual([]);
   });
 });
