@@ -1,0 +1,374 @@
+import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
+import type {
+  CanvasNodeItem,
+  CanvasNodeStatus,
+  FactoryClusterItem,
+} from "./console-state-v3";
+import type { MindcoreNodeSnapshot } from "./console-state-ports";
+import type {
+  FactorySceneIR,
+  PetCue,
+  PetCueKind,
+  SceneActorIR,
+  SceneActorRole,
+  SceneActorState,
+  SceneDecisionIR,
+  SceneEventIR,
+  SceneMachineIR,
+  SceneMemoryIR,
+} from "./components/scene-ir-contract";
+
+export interface SceneProjectionInput {
+  readonly clusters: readonly FactoryClusterItem[];
+  readonly alarms: readonly ForemanAlarm[];
+  readonly mindsByFactory?: Readonly<Record<string, MindcoreNodeSnapshot>>;
+  readonly machines?: readonly { readonly name: string; readonly state: string }[];
+  readonly terminals?: readonly {
+    readonly address: string;
+    readonly name?: string | null;
+    readonly state?: string | null;
+    readonly where?: string | null;
+    readonly labels?: Readonly<Record<string, string>>;
+  }[];
+  readonly filteredNoiseCount?: number;
+  readonly nowMs?: number;
+}
+
+type SceneTerminal = NonNullable<SceneProjectionInput["terminals"]>[number];
+
+export const PET_CUE_LABELS: Readonly<Record<PetCueKind, string>> = {
+  idle: "悠闲待命",
+  working: "忙碌干活",
+  collaborating: "团队配合中",
+  deliverable_ready: "带回好消息",
+  needs_control: "想听你的看法",
+  taking_over: "你正在亲自处理",
+};
+
+export function bossMachineName(machineId: string, rawName: string): string {
+  const id = machineId.trim().toLowerCase();
+  const raw = rawName.trim().toLowerCase();
+  if (id === "local-mini" || raw.includes("local-mini")) return "工作室 Mini";
+  if (id === "gcp-vps" || raw.includes("gcp-vps")) return "云端主机";
+  if (id === "local" || raw === "local" || raw.startsWith("local ·")) return "本机电脑";
+  return rawName.trim() || machineId;
+}
+
+function machineKind(id: string, rawName: string): SceneMachineIR["kind"] {
+  const key = `${id} ${rawName}`.toLowerCase();
+  if (id === "local" || rawName === "local") return "local";
+  if (key.includes("gcp-vps") || key.includes("ts.net")) return "tailscale";
+  return "lan";
+}
+
+function machineStatus(state: string | undefined): SceneMachineIR["status"] {
+  const normalized = (state ?? "").toLowerCase();
+  if (["connected", "online", "ready", "running", "up"].includes(normalized)) return "connected";
+  if (["offline", "disconnected", "down", "unreachable"].includes(normalized)) return "offline";
+  return "unknown";
+}
+
+function isTakingOver(term: SceneTerminal | undefined): boolean {
+  if (term === undefined) return false;
+  const state = (term.state ?? "").toLowerCase();
+  if (state === "taking_over" || state === "taking-over" || state === "takingover") return true;
+  const flag = term.labels?.taking_over ?? term.labels?.takingOver;
+  return flag === "true" || flag === "1";
+}
+
+function actorStateFromStatus(status: CanvasNodeStatus, takingOver: boolean): SceneActorState {
+  if (takingOver) return "taking_over";
+  if (status === "attention") return "waiting_decision";
+  if (status === "blocked") return "blocked";
+  if (status === "done") return "done";
+  return "working";
+}
+
+function actorStateFromTerminalState(state: string | null | undefined, takingOver: boolean): SceneActorState {
+  if (takingOver) return "taking_over";
+  const normalized = (state ?? "").toLowerCase();
+  if (normalized === "blocked" || normalized === "failed" || normalized === "error") return "blocked";
+  if (normalized === "waiting" || normalized === "attention" || normalized === "paused") return "waiting_decision";
+  if (["done", "completed", "exited", "finished", "stopped", "closed"].includes(normalized)) return "done";
+  if (normalized === "running" || normalized === "working" || normalized === "busy" || normalized === "active") return "working";
+  return "idle";
+}
+
+function actorRole(node: CanvasNodeItem): SceneActorRole {
+  if (node.kind === "orche") return "orche";
+  const label = node.roleLabel.toLowerCase();
+  if (label.includes("orche") || label.includes("foreman") || label.includes("总管")) return "orche";
+  if (label.includes("pm") || label.includes("研发") || label.includes("开发")) return "pm";
+  if (label.includes("mgr") || label.includes("管理") || label.includes("核验")) return "mgr";
+  if (label.includes("external")) return "external";
+  return "drt";
+}
+
+
+function createdMsFromLabels(labels: Readonly<Record<string, string>> | undefined): number | null {
+  const raw = labels?.created_ms ?? labels?.started_ms;
+  if (raw === undefined) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function matchesAddress(termAddress: string, nodeAddress: string): boolean {
+  if (termAddress === nodeAddress) return true;
+  return termAddress.endsWith(`/${nodeAddress}`) || nodeAddress.endsWith(`/${termAddress}`);
+}
+
+export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
+  const nowMs = input.nowMs ?? Date.now();
+  const terminals = input.terminals ?? [];
+  const findTerminal = (addr: string): SceneTerminal | undefined =>
+    terminals.find((term) => term.address === addr) ?? terminals.find((term) => matchesAddress(term.address, addr));
+
+  const resolveMachineId = (addr: string): string => {
+    const term = findTerminal(addr);
+    const fromTerm = term?.where ?? term?.labels?.machine ?? term?.labels?.where;
+    if (fromTerm !== undefined && fromTerm !== null && fromTerm.trim() !== "") return fromTerm.trim();
+    if (input.machines !== undefined && input.machines.length === 1) return input.machines[0].name;
+    return "local";
+  };
+
+  const actorMachineIds = new Set<string>();
+  const machineById = new Map<string, SceneMachineIR>();
+  for (const machine of input.machines ?? []) {
+    machineById.set(machine.name, {
+      id: machine.name,
+      ownerLabel: bossMachineName(machine.name, machine.name),
+      rawName: machine.name,
+      kind: machineKind(machine.name, machine.name),
+      status: machineStatus(machine.state),
+    });
+  }
+
+  const managedPairs: { readonly node: CanvasNodeItem; readonly cluster: FactoryClusterItem }[] = [];
+  const actors: SceneActorIR[] = [];
+  for (const cluster of input.clusters) {
+    for (const lane of cluster.lanes) {
+      for (const node of [lane.orche, ...lane.workers]) {
+        managedPairs.push({ node, cluster });
+        const machineId = resolveMachineId(node.addr);
+        actorMachineIds.add(machineId);
+        const term = findTerminal(node.addr);
+        const takingOver = isTakingOver(term);
+        const state = actorStateFromStatus(node.status, takingOver);
+        actors.push({
+          id: node.id,
+          address: node.addr,
+          machineId,
+          factoryId: node.factoryId,
+          ...(node.parentId !== null ? { parentId: node.parentId } : {}),
+          kind: node.kind === "orche" ? "managed_orche" : "managed_subagent",
+          role: actorRole(node),
+          title: node.title,
+          statusSummary: node.brief || node.statusText,
+          state,
+          takingOver: state === "taking_over",
+          createdMs: createdMsFromLabels(term?.labels),
+          updatedMs: null,
+          repoDisplayName: cluster.repoLabel,
+          ...(node.worktree !== "未标注" ? { branch: node.worktree } : {}),
+          engineProfile: node.harness,
+          modelName: node.model,
+          hasMStarView: node.hasMStarView,
+          ...(node.files.length > 0 ? { touchedFiles: node.files } : {}),
+          ...(node.diff !== "" ? { diffSummary: node.diff } : {}),
+          ...(node.snippet !== "" ? { snippet: node.snippet } : {}),
+        });
+      }
+    }
+  }
+
+  for (const term of terminals) {
+    const alreadyManaged = managedPairs.some(({ node }) => matchesAddress(term.address, node.addr));
+    if (alreadyManaged) continue;
+    const machineId = (term.where && term.where.trim() !== "" ? term.where : resolveMachineId(term.address)).trim();
+    actorMachineIds.add(machineId);
+    const takingOver = isTakingOver(term);
+    const state = actorStateFromTerminalState(term.state, takingOver);
+    const branch = term.labels?.branch ?? term.labels?.worktree;
+    actors.push({
+      id: `external:${machineId}:${term.address}`,
+      address: term.address,
+      machineId,
+      ...(term.labels?.factory_id !== undefined ? { factoryId: term.labels.factory_id } : {}),
+      kind: "external_hc",
+      role: "external",
+      title: term.name !== undefined && term.name !== null && term.name.trim() !== "" ? term.name : term.address,
+      statusSummary: term.labels?.summary ?? term.state ?? "",
+      state,
+      takingOver: state === "taking_over",
+      createdMs: createdMsFromLabels(term.labels),
+      updatedMs: null,
+      ...(branch !== undefined && branch !== "" ? { branch } : {}),
+      hasMStarView: false,
+    });
+  }
+
+  for (const machineId of actorMachineIds) {
+    if (!machineById.has(machineId)) {
+      machineById.set(machineId, {
+        id: machineId,
+        ownerLabel: bossMachineName(machineId, machineId),
+        rawName: machineId,
+        kind: machineKind(machineId, machineId),
+        status: "unknown",
+      });
+    }
+  }
+
+  const openAlarms = input.alarms
+    .filter((alarm) => alarm.acknowledgedAt === null)
+    .slice()
+    .sort((a, b) => {
+      const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      return diff !== 0 ? diff : a.alarmId.localeCompare(b.alarmId);
+    });
+
+  const factoryNameById = new Map(input.clusters.map((cluster) => [cluster.id, cluster.name]));
+  const decisions: SceneDecisionIR[] = openAlarms.map((alarm) => {
+    const parsedMs = Date.parse(alarm.createdAt);
+    const createdMs = Number.isFinite(parsedMs) ? parsedMs : 0;
+    const factoryName = alarm.factoryId !== null ? factoryNameById.get(alarm.factoryId) ?? alarm.factoryId : null;
+    const linkedActor = managedPairs.find(
+      ({ node }) => node.l2CardId === alarm.alarmId,
+    )?.node.id;
+    return {
+      id: alarm.alarmId,
+      ...(alarm.factoryId !== null ? { factoryId: alarm.factoryId } : {}),
+      ...(linkedActor !== undefined ? { actorId: linkedActor } : {}),
+      title: factoryName !== null ? `${factoryName}：${alarm.reason}` : alarm.reason,
+      summary: alarm.reason,
+      options: [
+        {
+          id: "acknowledge",
+          label: "知道了，先继续观察",
+          impactSummary: "只记下已知悉，不会自动改动项目文件",
+        },
+        {
+          id: "hold-takeover",
+          label: "先停一停，等我来处理",
+          impactSummary: "保持当前现场，由你亲自查看后再决定",
+        },
+      ],
+      createdMs,
+    };
+  });
+
+  const memorySnapshots = new Map<string, MindcoreNodeSnapshot>();
+  for (const cluster of input.clusters) {
+    memorySnapshots.set(cluster.mind.factoryId || cluster.id, cluster.mind);
+  }
+  for (const [factoryId, snapshot] of Object.entries(input.mindsByFactory ?? {})) {
+    memorySnapshots.set(snapshot.factoryId || factoryId, snapshot);
+  }
+  const memories: SceneMemoryIR[] = [...memorySnapshots.values()]
+    .sort((a, b) => (a.factoryId || a.id).localeCompare(b.factoryId || b.id))
+    .map((mind) => {
+      const pendingCount = mind.candidates.filter((candidate) => candidate.status === "pending").length;
+      return {
+        scope: "factory" as const,
+        factoryId: mind.factoryId,
+        label: mind.label,
+        rev: mind.rev,
+        rememberedCount: mind.cognitionCount,
+        pendingCount,
+        notes: mind.cognitionNotes,
+        candidates: mind.candidates.map((candidate) => ({
+          id: candidate.id,
+          scope: "factory" as const,
+          factoryId: mind.factoryId,
+          summary: candidate.text,
+          kind: candidate.kind,
+          principal: candidate.principal,
+          source: candidate.source,
+          status: candidate.status,
+        })),
+        liveConnected: mind.liveConnected,
+      };
+    });
+
+  const factories = input.clusters.map((cluster) => {
+    const factoryActors = actors.filter((actor) => actor.factoryId === cluster.id && actor.kind !== "external_hc");
+    return {
+      id: cluster.id,
+      name: cluster.name,
+      repoDisplayName: cluster.repoLabel,
+      activeActorCount: factoryActors.filter((actor) => actor.state === "working").length,
+      pendingDecisionCount: decisions.filter((decision) => decision.factoryId === cluster.id).length,
+      takingOverCount: factoryActors.filter((actor) => actor.takingOver).length,
+    };
+  });
+
+  return {
+    schemaVersion: 1,
+    generatedAtMs: nowMs,
+    machines: [...machineById.values()],
+    factories,
+    actors,
+    decisions,
+    memories,
+    summary: {
+      activeFactories: factories.length,
+      runningActors: actors.filter((actor) => actor.state === "working").length,
+      externalActors: actors.filter((actor) => actor.kind === "external_hc").length,
+      pendingDecisions: decisions.length,
+      takingOverActors: actors.filter((actor) => actor.takingOver).length,
+      blockedActors: actors.filter((actor) => actor.state === "blocked").length,
+      filteredNoiseCount: input.filteredNoiseCount ?? 0,
+    },
+  };
+}
+
+function mappedCueKind(event: SceneEventIR): PetCueKind | null {
+  switch (event.kind) {
+    case "actor_started":
+    case "actor_progressed":
+      return "working";
+    case "actors_collaborating":
+      return "collaborating";
+    case "deliverable_ready":
+      return "deliverable_ready";
+    case "decision_requested":
+    case "actor_blocked":
+      return "needs_control";
+    case "takeover_changed": {
+      const label = (event.label ?? "").toLowerCase();
+      if (label.includes("交还") || label.includes("hand_back") || label.includes("handback")) return null;
+      return "taking_over";
+    }
+    case "noise_filtered":
+    case "memory_updated":
+      return null;
+  }
+}
+
+function idleCue(): PetCue {
+  return { kind: "idle", label: PET_CUE_LABELS.idle };
+}
+
+function cueForKind(kind: PetCueKind, event: SceneEventIR): PetCue {
+  return {
+    kind,
+    label: PET_CUE_LABELS[kind],
+    ...(event.actorId !== undefined ? { sourceNodeId: event.actorId } : {}),
+    ...(event.count !== undefined ? { count: event.count } : {}),
+  };
+}
+
+export function petCueFromSceneEvent(event: SceneEventIR | null, fallback?: PetCue): PetCue {
+  if (event === null) return fallback ?? idleCue();
+  const kind = mappedCueKind(event);
+  return kind === null ? (fallback ?? idleCue()) : cueForKind(kind, event);
+}
+
+export function petCueFromSceneEvents(events: readonly SceneEventIR[], fallback?: PetCue): PetCue {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    const kind = mappedCueKind(event);
+    if (kind !== null) return cueForKind(kind, event);
+  }
+  return fallback ?? idleCue();
+}

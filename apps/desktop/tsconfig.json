@@ -121,7 +121,14 @@
     "src/openui/OpenUISurfaceRenderer.tsx",
     "src/openui/openui.test.ts",
     "probes/**/*.tsx",
-    "probes/factory-soft/fixtures.ts"
+    "probes/factory-soft/fixtures.ts",
+    "src/components/scene-ir-contract.ts",
+    "src/components/SceneRenderer.tsx",
+    "src/components/SceneRenderer.test-entry.tsx",
+    "src/components/SceneRenderer.test.tsx",
+    "src/components/pet-skin.ts",
+    "src/console-state-scene.ts",
+    "src/console-state-scene.test.ts"
   ],
   "compilerOptions": {
     "resolveJsonModule": true,

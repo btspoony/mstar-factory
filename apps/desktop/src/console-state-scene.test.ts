@@ -1,0 +1,353 @@
+import { expect, test } from "nsh/test";
+import type { CanvasRenderingContext2D } from "nsh";
+import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
+import type { CanvasNodeItem, FactoryClusterItem } from "./console-state-v3";
+import type { MindcoreNodeSnapshot } from "./console-state-ports";
+import {
+  PET_CUE_LABELS,
+  bossMachineName,
+  petCueFromSceneEvent,
+  petCueFromSceneEvents,
+  projectSceneIr,
+  type SceneProjectionInput,
+} from "./console-state-scene";
+import type { PetCue, SceneEventIR, SceneEventKind } from "./components/scene-ir-contract";
+import {
+  DEFAULT_PET_SKIN_RENDERER,
+  DEFAULT_PET_THEMES,
+} from "./components/pet-skin";
+import { drawWorker } from "./components/worker-art";
+
+const NOW = 1_735_193_000_000;
+
+function makeNode(partial: Partial<CanvasNodeItem> & Pick<CanvasNodeItem, "id" | "kind" | "roleLabel" | "title" | "addr" | "status">): CanvasNodeItem {
+  return {
+    factoryId: "f-alpha",
+    parentId: null,
+    harness: "OMP",
+    model: "default-high",
+    worktree: "feat/main-line",
+    statusText: "运行中",
+    elapsed: "02:00",
+    hetero: false,
+    brief: `${partial.title} 的最新简报`,
+    l2CardId: null,
+    hasMStarView: false,
+    mstarViewLabel: null,
+    files: [],
+    snippet: "",
+    diff: "",
+    ...partial,
+  };
+}
+
+function makeMind(factoryId: string, rev: number): MindcoreNodeSnapshot {
+  return {
+    id: `mind:${factoryId}`,
+    factoryId,
+    label: "项目心智快照",
+    rev,
+    cognitionCount: 12,
+    cognitionNotes: ["界面保持简洁"],
+    candidates: [
+      { id: `${factoryId}-c1`, principal: "owner", source: "capture", kind: "preference", text: "偏好深色背景", status: "pending" },
+      { id: `${factoryId}-c2`, principal: "owner", source: "capture", kind: "preference", text: "已归并条目", status: "promoted" },
+    ],
+    liveConnected: true,
+  };
+}
+
+const CLUSTER_ALPHA: FactoryClusterItem = {
+  id: "f-alpha",
+  name: "一号项目",
+  repoLabel: "alpha-repo",
+  featured: true,
+  status: "running",
+  statusText: "运行中",
+  mind: makeMind("f-alpha", 7),
+  pendingL2Count: 1,
+  activeWorkerCount: 1,
+  hasOpenAlarm: true,
+  lanes: [
+    {
+      id: "lane-1",
+      orche: makeNode({
+        id: "n-orche",
+        kind: "orche",
+        roleLabel: "orche",
+        title: "一号总管",
+        addr: "t-orche",
+        status: "running",
+        l2CardId: "alarm-1",
+      }),
+      workers: [
+        makeNode({ id: "n-pm", kind: "worker", roleLabel: "pm", title: "交付开发", addr: "t-pm", status: "attention", parentId: "n-orche" }),
+        makeNode({ id: "n-mgr", kind: "worker", roleLabel: "mgr", title: "质量核验", addr: "t-mgr", status: "blocked", parentId: "n-orche" }),
+        makeNode({ id: "n-drt", kind: "worker", roleLabel: "drt", title: "专项攻坚", addr: "t-drt", status: "done", parentId: "n-orche" }),
+      ],
+    },
+  ],
+};
+
+const CLUSTER_BETA: FactoryClusterItem = {
+  id: "f-beta",
+  name: "二号项目",
+  repoLabel: "beta-repo",
+  featured: false,
+  status: "running",
+  statusText: "运行中",
+  mind: makeMind("f-beta", 3),
+  pendingL2Count: 0,
+  activeWorkerCount: 1,
+  hasOpenAlarm: false,
+  lanes: [
+    {
+      id: "lane-2",
+      orche: makeNode({
+        id: "n-mini-orche",
+        factoryId: "f-beta",
+        kind: "orche",
+        roleLabel: "orche",
+        title: "远端总管",
+        addr: "t-mini-orche",
+        status: "running",
+      }),
+      workers: [],
+    },
+  ],
+};
+
+const ALARMS: readonly ForemanAlarm[] = [
+  { alarmId: "alarm-1", factoryId: "f-alpha", reason: "首页配色方案需要你拍板", createdAt: "2026-12-26T10:00:00.000Z", acknowledgedAt: null },
+  { alarmId: "alarm-old", factoryId: "f-alpha", reason: "已处理的旧告警", createdAt: "2026-12-25T10:00:00.000Z", acknowledgedAt: "2026-12-25T11:00:00.000Z" },
+  { alarmId: "alarm-global", factoryId: null, reason: "整体进度优先级确认", createdAt: "2026-12-26T09:00:00.000Z", acknowledgedAt: null },
+];
+
+const BASE_INPUT: SceneProjectionInput = {
+  clusters: [CLUSTER_ALPHA, CLUSTER_BETA],
+  alarms: ALARMS,
+  machines: [
+    { name: "local", state: "connected" },
+    { name: "local-mini", state: "online" },
+    { name: "gcp-vps", state: "offline" },
+  ],
+  terminals: [
+    { address: "t-orche", name: "orche", state: "running", where: "local", labels: { created_ms: String(NOW - 125_000) } },
+    { address: "t-mini-orche", name: "mini-orche", state: "running", where: "local-mini" },
+    { address: "t-ext-1", name: "外部构建观察", state: "working", where: "gcp-vps" },
+    { address: "t-ext-2", name: "外部已接管会话", state: "running", where: "local-mini", labels: { taking_over: "true" } },
+  ],
+  filteredNoiseCount: 23,
+  nowMs: NOW,
+};
+
+function sceneEvent(kind: SceneEventKind, extra: Partial<SceneEventIR> = {}): SceneEventIR {
+  return { id: `ev-${kind}`, kind, occurredAtMs: NOW, ...extra };
+}
+
+function collectJsonKeys(value: unknown, into: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectJsonKeys(item, into);
+  } else if (typeof value === "object" && value !== null) {
+    for (const [key, child] of Object.entries(value)) {
+      into.add(key);
+      collectJsonKeys(child, into);
+    }
+  }
+}
+
+test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine labels and zero fake metrics", () => {
+  const inputSnapshot = JSON.stringify(BASE_INPUT);
+  const first = projectSceneIr(BASE_INPUT);
+  const second = projectSceneIr(BASE_INPUT);
+
+  expect(first).toEqual(second);
+  expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+  expect(JSON.stringify(BASE_INPUT)).toBe(inputSnapshot);
+  expect(first.schemaVersion).toBe(1);
+  expect(first.generatedAtMs).toBe(NOW);
+  expect(Number.isFinite(projectSceneIr({ clusters: [], alarms: [] }).generatedAtMs)).toBe(true);
+
+  const machineById = new Map(first.machines.map((machine) => [machine.id, machine]));
+  expect(machineById.get("local")).toMatchObject({ ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" });
+  expect(machineById.get("local-mini")).toMatchObject({ ownerLabel: "工作室 Mini", rawName: "local-mini", status: "connected" });
+  expect(machineById.get("gcp-vps")).toMatchObject({ ownerLabel: "云端主机", rawName: "gcp-vps", status: "offline" });
+
+  const actorById = new Map(first.actors.map((actor) => [actor.id, actor]));
+  expect(actorById.get("n-orche")).toMatchObject({ kind: "managed_orche", role: "orche", state: "working", machineId: "local" });
+  expect(actorById.get("n-pm")).toMatchObject({ kind: "managed_subagent", role: "pm", state: "waiting_decision" });
+  expect(actorById.get("n-mgr")).toMatchObject({ role: "mgr", state: "blocked" });
+  expect(actorById.get("n-drt")).toMatchObject({ role: "drt", state: "done" });
+  expect(actorById.get("n-mini-orche")?.machineId).toBe("local-mini");
+  expect(actorById.get("n-orche")?.createdMs).toBe(NOW - 125_000);
+
+  const externalActors = first.actors.filter((actor) => actor.kind === "external_hc");
+  expect(externalActors.length).toBe(2);
+  const externalTakeover = externalActors.find((actor) => actor.address === "t-ext-2");
+  expect(externalTakeover).toMatchObject({ role: "external", state: "taking_over", takingOver: true, machineId: "local-mini" });
+
+  const managedTakeoverInput: SceneProjectionInput = {
+    ...BASE_INPUT,
+    terminals: [
+      ...(BASE_INPUT.terminals ?? []),
+      { address: "t-pm", state: "running", where: "local", labels: { taking_over: "1" } },
+    ],
+  };
+  expect(projectSceneIr(managedTakeoverInput).actors.find((actor) => actor.id === "n-pm")).toMatchObject({
+    state: "taking_over",
+    takingOver: true,
+  });
+
+  expect(first.decisions.map((decision) => decision.id)).toEqual(["alarm-1", "alarm-global"]);
+  const linked = first.decisions[0];
+  expect(linked.factoryId).toBe("f-alpha");
+  expect(linked.actorId).toBe("n-orche");
+  expect(linked.options.length).toBeGreaterThan(0);
+  for (const option of linked.options) {
+    expect(option.label).not.toContain("promote");
+    expect(option.label).not.toContain("absorb");
+    expect("selected" in option).toBe(false);
+    expect("selectedOptionId" in linked).toBe(false);
+  }
+  expect(first.decisions[1].factoryId).toBeUndefined();
+
+  const alphaMemory = first.memories.find((memory) => memory.factoryId === "f-alpha");
+  expect(alphaMemory).toMatchObject({ scope: "factory", rev: 7, rememberedCount: 12, pendingCount: 1, liveConnected: true });
+  expect(alphaMemory?.candidates[0]).toMatchObject({ summary: "偏好深色背景", status: "pending" });
+  const overridden = projectSceneIr({ ...BASE_INPUT, mindsByFactory: { "f-alpha": makeMind("f-alpha", 99) } });
+  expect(overridden.memories.find((memory) => memory.factoryId === "f-alpha")?.rev).toBe(99);
+
+  expect(first.summary).toEqual({
+    activeFactories: 2,
+    runningActors: 3,
+    externalActors: 2,
+    pendingDecisions: 2,
+    takingOverActors: 1,
+    blockedActors: 1,
+    filteredNoiseCount: 23,
+  });
+  expect(first.factories.find((factory) => factory.id === "f-alpha")).toMatchObject({
+    activeActorCount: 1,
+    pendingDecisionCount: 1,
+    takingOverCount: 0,
+  });
+
+  const serialized = JSON.stringify(first);
+  expect(serialized).not.toContain("%");
+  const keys = new Set<string>();
+  collectJsonKeys(first, keys);
+  for (const key of keys) {
+    expect(/percent|percentage|^eta/i.test(key)).toBe(false);
+  }
+});
+
+test("bossMachineName maps known machine ids and raw names to Layer 1 owner labels", () => {
+  expect(bossMachineName("local", "local")).toBe("本机电脑");
+  expect(bossMachineName("local-mini", "local-mini")).toBe("工作室 Mini");
+  expect(bossMachineName("gcp-vps", "gcp-vps")).toBe("云端主机");
+  expect(bossMachineName("mini-alias", "local-mini · 100.108.6.56")).toBe("工作室 Mini");
+  expect(bossMachineName("unknown-box", "我的另一台主机")).toBe("我的另一台主机");
+});
+
+test("PET_CUE_LABELS and scene event mapping cover all 6 boss cues", () => {
+  expect(PET_CUE_LABELS).toEqual({
+    idle: "悠闲待命",
+    working: "忙碌干活",
+    collaborating: "团队配合中",
+    deliverable_ready: "带回好消息",
+    needs_control: "想听你的看法",
+    taking_over: "你正在亲自处理",
+  });
+
+  const expectedByEvent: readonly [SceneEventKind, string, string][] = [
+    ["actor_started", "working", "忙碌干活"],
+    ["actor_progressed", "working", "忙碌干活"],
+    ["actors_collaborating", "collaborating", "团队配合中"],
+    ["deliverable_ready", "deliverable_ready", "带回好消息"],
+    ["decision_requested", "needs_control", "想听你的看法"],
+    ["actor_blocked", "needs_control", "想听你的看法"],
+    ["takeover_changed", "taking_over", "你正在亲自处理"],
+  ];
+  for (const [kind, cueKind, label] of expectedByEvent) {
+    const cue = petCueFromSceneEvent(sceneEvent(kind, { actorId: "n-orche", count: 2 }));
+    expect(cue).toMatchObject({ kind: cueKind, label, sourceNodeId: "n-orche", count: 2 });
+  }
+
+  const fallback: PetCue = { kind: "collaborating", label: PET_CUE_LABELS.collaborating };
+  for (const kind of ["noise_filtered", "memory_updated"] as const) {
+    expect(petCueFromSceneEvent(sceneEvent(kind), fallback)).toBe(fallback);
+    expect(petCueFromSceneEvent(sceneEvent(kind))).toEqual({ kind: "idle", label: "悠闲待命" });
+  }
+  expect(petCueFromSceneEvent(null, fallback)).toBe(fallback);
+  expect(petCueFromSceneEvent(null)).toEqual({ kind: "idle", label: "悠闲待命" });
+  expect(petCueFromSceneEvent(sceneEvent("takeover_changed", { label: "交还给团队" }), fallback)).toBe(fallback);
+
+  expect(
+    petCueFromSceneEvents([
+      sceneEvent("actor_started"),
+      sceneEvent("deliverable_ready"),
+      sceneEvent("noise_filtered"),
+    ]),
+  ).toMatchObject({ kind: "deliverable_ready", label: "带回好消息" });
+  expect(petCueFromSceneEvents([sceneEvent("noise_filtered")], fallback)).toBe(fallback);
+  expect(petCueFromSceneEvents([])).toEqual({ kind: "idle", label: "悠闲待命" });
+});
+
+function createRecordingCanvas() {
+  const rects: { x: number; y: number; w: number; h: number; color: string }[] = [];
+  const cx = {
+    fillStyle: "",
+    save() {},
+    restore() {},
+    translate() {},
+    scale() {},
+    fillRect(x: number, y: number, w: number, h: number) {
+      rects.push({ x, y, w, h, color: String(this.fillStyle) });
+    },
+  };
+  return { cx: cx as unknown as CanvasRenderingContext2D, rects };
+}
+
+test("PetSkinRenderer keeps default+idle compatible with drawWorker and draws integer pixels per cue/theme", () => {
+  expect(DEFAULT_PET_THEMES.length).toBeGreaterThanOrEqual(3);
+  const themeIds = DEFAULT_PET_THEMES.map((theme) => theme.id);
+  for (const id of ["default", "sentinel", "engineer"]) {
+    expect(themeIds).toContain(id);
+  }
+  for (const theme of DEFAULT_PET_THEMES) {
+    expect(theme.label.length).toBeGreaterThan(0);
+    expect(theme.accent).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(theme.hat).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(theme.body).toMatch(/^#[0-9a-f]{6}$/i);
+  }
+
+  const defaultTheme = DEFAULT_PET_THEMES[0];
+  const idleCanvas = createRecordingCanvas();
+  DEFAULT_PET_SKIN_RENDERER.draw(idleCanvas.cx, { width: 64, height: 64 }, "idle", defaultTheme);
+
+  const baselineCanvas = createRecordingCanvas();
+  drawWorker(baselineCanvas.cx, 26, 12, false);
+  expect(idleCanvas.rects).toEqual(baselineCanvas.rects);
+
+  const cues = ["idle", "working", "collaborating", "deliverable_ready", "needs_control", "taking_over"] as const;
+  const signatures = new Set<string>();
+  for (const theme of DEFAULT_PET_THEMES) {
+    for (const cue of cues) {
+      const canvas = createRecordingCanvas();
+      DEFAULT_PET_SKIN_RENDERER.draw(canvas.cx, { width: 64, height: 64 }, cue, theme);
+      expect(canvas.rects.length).toBeGreaterThan(0);
+      for (const rect of canvas.rects) {
+        expect(Number.isInteger(rect.x)).toBe(true);
+        expect(Number.isInteger(rect.y)).toBe(true);
+        expect(Number.isInteger(rect.w)).toBe(true);
+        expect(Number.isInteger(rect.h)).toBe(true);
+      }
+      if (theme.id === "default") signatures.add(JSON.stringify(canvas.rects));
+    }
+  }
+  expect(signatures.size).toBe(cues.length);
+
+  const sentinelIdle = createRecordingCanvas();
+  DEFAULT_PET_SKIN_RENDERER.draw(sentinelIdle.cx, { width: 64, height: 64 }, "idle", DEFAULT_PET_THEMES[1]);
+  expect(JSON.stringify(sentinelIdle.rects)).not.toBe(JSON.stringify(idleCanvas.rects));
+});
