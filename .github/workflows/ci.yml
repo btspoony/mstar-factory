@@ -30,7 +30,7 @@ jobs:
           cache: pnpm
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.10.1
+          version: v0.11.0
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the workspace
         run: pnpm typecheck
@@ -105,7 +105,7 @@ jobs:
       # from the rest of PR CI; this job never writes the desktop build cache.
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.10.1
+          version: v0.11.0
           cache-builds: false
       - run: pnpm install --frozen-lockfile
       - name: Release workflow gates
