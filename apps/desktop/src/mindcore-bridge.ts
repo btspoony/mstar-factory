@@ -635,13 +635,22 @@ export async function createMindcoreBridge(
               const mergedKnowledge: MindcoreKnowledgeEntry[] = [];
               let knowledgeBytes = 0;
 
+              const knowledgeShare =
+                knowledgeReserve !== undefined
+                  ? Math.min(maxTokens, knowledgeReserve)
+                  : Math.floor(maxTokens / 2);
+
               // First try fitting fallback knowledge into remaining budget without trimming records.
+              // When an explicit positive knowledgeReserve exceeds remaining, skip the shortcut so
+              // knowledge fills up to knowledgeShare and records are trimmed to fit.
               const remaining = Math.max(0, maxTokens - usedByRecords);
-              for (const entry of fallbackCandidates) {
-                const entryBytes = measureKnowledgeEntryBytes(entry);
-                if (knowledgeBytes + entryBytes <= remaining) {
-                  mergedKnowledge.push(entry);
-                  knowledgeBytes += entryBytes;
+              if (knowledgeReserve === undefined || remaining >= knowledgeShare) {
+                for (const entry of fallbackCandidates) {
+                  const entryBytes = measureKnowledgeEntryBytes(entry);
+                  if (knowledgeBytes + entryBytes <= remaining) {
+                    mergedKnowledge.push(entry);
+                    knowledgeBytes += entryBytes;
+                  }
                 }
               }
 
@@ -652,10 +661,6 @@ export async function createMindcoreBridge(
               } else if (records.length > 0) {
                 // Memory records starved knowledge to 0: reserve up to knowledgeShare (default half
                 // of maxTokens) for active knowledge so recallContext balances both slots within maxTokens.
-                const knowledgeShare =
-                  knowledgeReserve !== undefined
-                    ? Math.min(maxTokens, knowledgeReserve)
-                    : Math.floor(maxTokens / 2);
                 for (const entry of fallbackCandidates) {
                   const entryBytes = measureKnowledgeEntryBytes(entry);
                   if (knowledgeBytes + entryBytes <= knowledgeShare) {

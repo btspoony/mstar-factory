@@ -1275,6 +1275,92 @@ test("recallContext fallback honors knowledgeReserve boundaries (0, > maxBytes, 
   expect(smallPack.value.totalBytes).toBe(2_000);
 });
 
+test("recallContext fallback honors explicit knowledgeReserve when remaining > 0 but < knowledgeReserve", async () => {
+  const records = Array.from({ length: 3 }, (_, i) => ({
+    recordId: `mem-${i + 1}`,
+    spaceId: "factory-alpha",
+    subjectId: "subj_factory-alpha",
+    kind: "fact",
+    revision: 1,
+    scope: {},
+    content: { text: "r".repeat(1_000) },
+    provenance: {},
+    tombstone: null,
+    createdAt: "2026-12-25T00:00:00Z",
+    updatedAt: "2026-12-25T00:00:00Z",
+    extensions: {},
+  }));
+
+  const { state, io, native } = makeFakeDeps({
+    handleOverrides: {
+      async recallContext(input) {
+        state.recallContextCalls.push(input);
+        return {
+          tokensUsed: 3_000,
+          records,
+          knowledge: [],
+        };
+      },
+      async knowledgeListPage(options) {
+        state.knowledgeListPageCalls.push(options);
+        return {
+          entries: [
+            {
+              entryId: "k-1",
+              entryType: "note",
+              canonicalName: "k1",
+              status: "active",
+              body: { text: "a".repeat(898) },
+              modules: {},
+              extensions: {},
+            },
+            {
+              entryId: "k-2",
+              entryType: "note",
+              canonicalName: "k2",
+              status: "active",
+              body: { text: "b".repeat(898) },
+              modules: {},
+              extensions: {},
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    },
+  });
+
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const packed = await handle.value.recallContext({
+    query: "rule",
+    maxBytes: 4_096,
+    knowledgeReserve: 2_048,
+  });
+  expect(packed.ok).toBe(true);
+  if (!packed.ok) return;
+  expect(state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
+  // Knowledge fills to 1,800B (> remaining 1,096B and <= reserve 2,048B) instead of stopping at 900B.
+  expect(packed.value.knowledge.map((k) => k.entryId)).toEqual(["k-1", "k-2"]);
+  // Records are trimmed from 3 (3,000B) to 2 (2,000B) so totalBytes stays within maxBytes.
+  expect(packed.value.records.map((r) => r.recordId)).toEqual(["mem-1", "mem-2"]);
+  expect(packed.value.totalBytes).toBe(3_800);
+  expect(packed.value.totalBytes ?? 0).toBeLessThanOrEqual(4_096);
+  expect(packed.value.truncated).toBe(true);
+});
+
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");

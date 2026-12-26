@@ -10,7 +10,6 @@ import {
   utf8ByteLength,
   validateKnowledgeReserve,
   validateMindcoreExtensions,
-  type MindcoreAccessMode,
   type MindcoreHandlePort,
   type MindcoreIngestStep,
   type MindcoreRoleReply,
@@ -71,12 +70,7 @@ describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
   });
 });
 
-describe("validateKnowledgeReserve and MindcoreAccessMode", () => {
-  it("accepts read_write, shared_sqlite, and read_only access modes", () => {
-    const modes: readonly MindcoreAccessMode[] = ["read_write", "shared_sqlite", "read_only"];
-    expect(modes).toEqual(["read_write", "shared_sqlite", "read_only"]);
-  });
-
+describe("validateKnowledgeReserve", () => {
   it("accepts undefined, 0, -0 (normalized to +0), and positive integers for knowledgeReserve", () => {
     expect(validateKnowledgeReserve(undefined)).toEqual({ ok: true, value: undefined });
     expect(validateKnowledgeReserve(0)).toEqual({ ok: true, value: 0 });
