@@ -13,6 +13,7 @@ import {
   enqueueInboxEvent,
   ensureHubEventSchema,
   failInboxEvent,
+  hasInboxDedupeKey,
   L2_MAX_CHARS,
   listChiefMessages,
   listInboxEvents,
@@ -264,6 +265,25 @@ describe("hub event schema and inbox", () => {
       const c2 = claimNextInboxEvent(db, { now: 1_200, leaseMs: 100, maxAttempts: 1 });
       expect(c2?.eventId).toBe(healthy.eventId);
       expect(listInboxEvents(db, { status: "dead" }).map((e) => e.eventId)).toEqual([poison.eventId]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reports whether a dedupe key already exists in hub_inbox", () => {
+    const db = memoryDb();
+    try {
+      expect(hasInboxDedupeKey(db, "missing")).toBe(false);
+      enqueueInboxEvent(db, {
+        dedupeKey: "present-key",
+        sessionKey: "s-1",
+        source: "worker",
+        eventType: "task.done",
+        tier: "L1",
+        payload: {},
+      });
+      expect(hasInboxDedupeKey(db, "present-key")).toBe(true);
+      expect(hasInboxDedupeKey(db, "other-key")).toBe(false);
     } finally {
       db.close();
     }

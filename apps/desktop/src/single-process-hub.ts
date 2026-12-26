@@ -7,7 +7,7 @@ import { mkdir } from "fs/promises";
 import { AgentsHub } from "agents-hub";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
 import type { Factory } from "../../../packages/node/src/domain/factory.ts";
-import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
+import type { CellId, FactoryId } from "../../../packages/node/src/domain/ids.ts";
 import { createBus, type Bus, type WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import type {
   ExternalBrainFrame,
@@ -94,14 +94,26 @@ import {
 } from "../../../packages/hub/src/handoff-header.ts";
 import {
   appendChiefMessage,
+  claimNextInboxEvent,
+  completeInboxEvent,
   createAttentionGate,
   createSessionScheduler,
   ensureHubEventSchema,
+  failInboxEvent,
+  hasInboxDedupeKey,
   listChiefMessages,
+  markOutboxDelivered,
+  readOutboxFromCursor,
   reclaimExpiredInboxClaims,
   type AttentionGate,
+  type HubInboxEvent,
   type SessionScheduler,
 } from "../../../packages/hub/src/hub-events.ts";
+import {
+  toSceneEventIR,
+  type SceneEventIR,
+  type SceneEventInput,
+} from "../../../packages/hub/src/scene-ir.ts";
 import { resolveMindDirectory, type MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort } from "./agents-hub-brain";
@@ -216,6 +228,14 @@ type WorkerHeadVerification =
   | { readonly ok: true }
   | { readonly ok: false; readonly code: "BASE_HEAD_CHANGED" | FactoryExecCode };
 
+type OutboxIngestTemplate = Omit<
+  OutboxIngestorOptions,
+  "factoryExec" | "attentionGate" | "now" | "factoryId" | "outboxDir"
+> & {
+  readonly factoryId?: string;
+  readonly outboxDir?: string;
+};
+
 interface SingleProcessHubOptions {
   readonly openDb?: () => Promise<LeaseDb | null>;
   readonly brain?: ExternalBrainPort | null;
@@ -243,8 +263,14 @@ interface SingleProcessHubOptions {
   readonly handoffCompact?: HandoffCompactorFn;
   readonly attentionGate?: AttentionGate;
   readonly hcEvents?: Omit<HcEventConsumerOptions, "factoryExec" | "attentionGate" | "now"> | null;
-  readonly outboxIngest?: Omit<OutboxIngestorOptions, "factoryExec" | "attentionGate" | "now"> | null;
+  readonly outboxIngest?: OutboxIngestTemplate | null;
   readonly mstarView?: Omit<MstarViewBridgeOptions, "factoryExec" | "now"> | null;
+  /** Event-core loop interval for the `hub_inbox` consumer; defaults to 250 ms. */
+  readonly inboxPollMs?: number;
+  /** Event-core loop interval for the `hub_outbox` cursor delivery; defaults to 250 ms. */
+  readonly outboxPollMs?: number;
+  /** Defaults to true; false disables auto-start and the inbox/outbox pump loops. */
+  readonly eventCore?: boolean;
   readonly workTemplatesPath?: string;
   readonly readWorkTemplates?: () => Promise<readonly WorkTemplate[] | null>;
   readonly dataDir?: string;
@@ -463,24 +489,21 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     options.factoryExec === undefined
       ? createFactoryExec()
       : options.factoryExec ?? createFactoryExec({ native: null });
+  const eventCoreEnabled = options.eventCore !== false;
+  const inboxPollMs = Math.max(1, options.inboxPollMs ?? 250);
+  const outboxPollMs = Math.max(1, options.outboxPollMs ?? 250);
   const hcEvents: HcEventConsumer | null =
-    options.hcEvents != null
-      ? createHcEventConsumer({
-          ...options.hcEvents,
+    options.hcEvents === null
+      ? null
+      : createHcEventConsumer({
+          ...(options.hcEvents ?? {}),
           factoryExec,
           attentionGate,
           now,
-        })
-      : null;
-  const outboxIngestor: OutboxIngestor | null =
-    options.outboxIngest != null
-      ? createOutboxIngestor({
-          ...options.outboxIngest,
-          factoryExec,
-          attentionGate,
-          now,
-        })
-      : null;
+        });
+  const outboxTemplate: OutboxIngestTemplate | null =
+    options.outboxIngest === null ? null : (options.outboxIngest ?? {});
+  const outboxIngestors = new Map<FactoryId, OutboxIngestor>();
   const mstarViewBridge: MstarViewBridge | null =
     options.mstarView != null
       ? createMstarViewBridge({
@@ -503,6 +526,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefSession: ExternalBrainSession | null = null;
   let chiefInFlight = false;
   let chiefTurnCounter = 0;
+  const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  const takingOverKeys = new Set<string>();
+  let noiseFilteredCount = 0;
+  let outboxCursor = 0;
+  let inboxTimer: ReturnType<typeof setInterval> | null = null;
+  let outboxTimer: ReturnType<typeof setInterval> | null = null;
+  let inboxPump: Promise<void> | null = null;
+  let outboxPump: Promise<void> | null = null;
+  let sendChiefReport: ((text: string) => Promise<TurnAdmission>) | null = null;
 
   const report = (label: string, cause: unknown): void => {
     const detail = cause instanceof Error ? cause.message : String(cause);
@@ -514,6 +546,32 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       bus.emit({ type: "foreman.episode", event });
     } catch (cause) {
       report("foreman episode emit failed", cause);
+    }
+  };
+
+  const emitSceneEvent = (input: SceneEventInput): void => {
+    let event: SceneEventIR;
+    try {
+      event = toSceneEventIR(input);
+    } catch (cause) {
+      report("scene event emit failed", cause);
+      return;
+    }
+    if (event.kind === "noise_filtered") noiseFilteredCount += event.count ?? 1;
+    for (const listener of [...sceneListeners]) {
+      try {
+        listener(event);
+      } catch (cause) {
+        report("scene event listener failed", cause);
+      }
+    }
+  };
+
+  const unrefTimer = (timer: unknown): void => {
+    if (typeof timer !== "object" || timer === null || !("unref" in timer)) return;
+    const candidate = timer as { readonly unref?: unknown };
+    if (typeof candidate.unref === "function") {
+      candidate.unref();
     }
   };
 
@@ -617,6 +675,285 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       report("episode stop failed", cause);
     } finally {
       drained = true;
+    }
+  };
+
+  const parseEventPayload = (payloadJson: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(payloadJson) as unknown;
+      return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const summaryOfEvent = (event: HubInboxEvent): string | undefined => {
+    const payload = parseEventPayload(event.payloadJson);
+    if (payload !== null) {
+      const summary = payload.summary;
+      if (typeof summary === "string" && summary.trim().length > 0) return summary;
+    }
+    return undefined;
+  };
+
+  const NOISE_EVENT_TYPE_RE = /title|spinner|heartbeat|churn|cursor|resize|tick|progress\.spinner/i;
+  const COLLABORATING_EVENT_TYPE_RE = /collaborat/i;
+  const BLOCKED_EVENT_TYPE_RE = /blocked|error|alarm/i;
+  const MAX_INBOX_EVENTS_PER_PUMP = 20;
+
+  const isTakingOver = (event: HubInboxEvent): boolean =>
+    takingOverKeys.has(event.sessionKey) ||
+    (event.factoryId !== null && takingOverKeys.has(event.factoryId));
+
+  const pumpInboxOnce = async (): Promise<void> => {
+    if (disposed) return;
+    const handle = db;
+    if (handle === null) return;
+    try {
+      if (attentionGate.readyToFlush(now())) {
+        const flushed = attentionGate.flush(now());
+        noiseFilteredCount += flushed.suppressedCount;
+        if (flushed.suppressedCount > 0) {
+          emitSceneEvent({
+            kind: "noise_filtered",
+            occurredAtMs: now(),
+            count: flushed.suppressedCount,
+            label: "attention gate suppressed",
+          });
+        }
+        for (const projection of flushed.l0Projections) {
+          emitSceneEvent({
+            kind: "noise_filtered",
+            occurredAtMs: projection.lastAt,
+            factoryId: projection.factoryId,
+            actorId: projection.nodeKey,
+            count: projection.count,
+            label: projection.summary ?? projection.state,
+          });
+        }
+      }
+    } catch (cause) {
+      report("attention gate flush failed", cause);
+    }
+    for (let processed = 0; processed < MAX_INBOX_EVENTS_PER_PUMP; processed += 1) {
+      if (disposed) return;
+      const current = db;
+      if (current === null) return;
+      const event = claimNextInboxEvent(current, { now: now() });
+      if (event === null) return;
+      try {
+        const summary = summaryOfEvent(event);
+        const label = summary ?? event.eventType;
+        const factoryFields = event.factoryId !== null ? { factoryId: event.factoryId } : {};
+        if (event.tier === "L0") {
+          emitSceneEvent({
+            kind: NOISE_EVENT_TYPE_RE.test(event.eventType) ? "noise_filtered" : "actor_progressed",
+            occurredAtMs: now(),
+            actorId: event.sessionKey,
+            ...factoryFields,
+            count: 1,
+            label,
+          });
+        } else if (event.tier === "L1") {
+          emitSceneEvent({
+            kind: COLLABORATING_EVENT_TYPE_RE.test(event.eventType)
+              ? "actors_collaborating"
+              : "actor_progressed",
+            occurredAtMs: now(),
+            actorId: event.sessionKey,
+            ...factoryFields,
+            count: 1,
+            label,
+          });
+        } else {
+          emitSceneEvent({
+            kind: BLOCKED_EVENT_TYPE_RE.test(event.eventType) ? "actor_blocked" : "decision_requested",
+            occurredAtMs: now(),
+            actorId: event.sessionKey,
+            ...factoryFields,
+            count: 1,
+            label,
+          });
+          if (event.factoryId !== null && !isTakingOver(event)) {
+            const currentEpisodes = episodes;
+            if (currentEpisodes !== null) {
+              const targetFactory = event.factoryId as FactoryId;
+              const targetCell = (event.sessionKey.length > 0 ? event.sessionKey : "main") as CellId;
+              try {
+                void currentEpisodes
+                  .wake({ factoryId: targetFactory, cellId: targetCell, event: "cell.ready" })
+                  .catch((cause) => report(`episode wake failed for ${event.factoryId}`, cause));
+              } catch (cause) {
+                report(`episode wake failed for ${event.factoryId}`, cause);
+              }
+            }
+          }
+          if (port !== null && !chiefInFlight && !disposed && sendChiefReport !== null) {
+            void sendChiefReport(label).catch((cause) => report("hub chief report failed", cause));
+          }
+        }
+        completeInboxEvent(current, event.eventId, event.claimToken ?? "", now());
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        try {
+          failInboxEvent(current, event.eventId, event.claimToken ?? "", {
+            error: redact(detail),
+            now: now(),
+          });
+        } catch (failCause) {
+          report("inbox event fail mark failed", failCause);
+        }
+        report("inbox event processing failed", cause);
+      }
+    }
+  };
+
+  const initializeOutboxCursor = (handle: LeaseDb): void => {
+    try {
+      let max = outboxCursor;
+      for (const card of readOutboxFromCursor(handle, 0, 1000)) {
+        if (card.status !== "pending" && card.seq > max) max = card.seq;
+      }
+      outboxCursor = max;
+    } catch (cause) {
+      report("outbox cursor init failed", cause);
+    }
+  };
+
+  const pumpOutboxOnce = async (): Promise<void> => {
+    if (disposed) return;
+    const handle = db;
+    if (handle === null) return;
+    try {
+      const cards = readOutboxFromCursor(handle, outboxCursor, 50);
+      for (const card of cards) {
+        outboxCursor = Math.max(outboxCursor, card.seq);
+        if (card.status !== "pending") continue;
+        emitSceneEvent({
+          kind: "decision_requested",
+          occurredAtMs: now(),
+          ...(card.factoryId !== null ? { factoryId: card.factoryId } : {}),
+          count: 1,
+          label: card.conclusion,
+        });
+        if (markOutboxDelivered(handle, card.seq, now())) {
+          try {
+            bus.emit({
+              type: "hub.outbox",
+              seq: card.seq,
+              cardId: card.cardId,
+              tier: card.tier,
+              status: "delivered",
+            });
+          } catch (cause) {
+            report("hub outbox emit failed", cause);
+          }
+        }
+      }
+    } catch (cause) {
+      report("outbox pump failed", cause);
+    }
+  };
+
+  const runInboxPump = (): void => {
+    if (disposed || inboxPump !== null) return;
+    inboxPump = (async () => {
+      try {
+        await pumpInboxOnce();
+      } catch (cause) {
+        report("inbox pump failed", cause);
+      } finally {
+        inboxPump = null;
+      }
+    })();
+  };
+
+  const runOutboxPump = (): void => {
+    if (disposed || outboxPump !== null) return;
+    outboxPump = (async () => {
+      try {
+        await pumpOutboxOnce();
+      } catch (cause) {
+        report("outbox pump failed", cause);
+      } finally {
+        outboxPump = null;
+      }
+    })();
+  };
+
+  const createFactoryOutboxIngestor = (factoryId: FactoryId): OutboxIngestor | null => {
+    const template = outboxTemplate;
+    if (template === null) return null;
+    const outboxDir = pathsFor(factoryId)?.outbox ?? template.outboxDir;
+    if (outboxDir === undefined || outboxDir.length === 0) return null;
+    return createOutboxIngestor({
+      ...template,
+      factoryId,
+      outboxDir,
+      factoryExec,
+      attentionGate,
+      now,
+      isDuplicate: (key) => {
+        const handle = db;
+        return handle !== null && hasInboxDedupeKey(handle, key);
+      },
+    });
+  };
+
+  const startFactoryOutbox = async (factoryId: FactoryId): Promise<void> => {
+    if (!eventCoreEnabled || disposed || outboxTemplate === null) return;
+    if (outboxIngestors.has(factoryId)) return;
+    const ingestor = createFactoryOutboxIngestor(factoryId);
+    if (ingestor === null) return;
+    try {
+      await ingestor.start();
+    } catch (cause) {
+      report(`outbox ingestor start failed for ${factoryId}`, cause);
+      try {
+        await ingestor.stop();
+      } catch (stopCause) {
+        report(`outbox ingestor stop failed for ${factoryId}`, stopCause);
+      }
+      return;
+    }
+    if (disposed) {
+      try {
+        await ingestor.stop();
+      } catch (cause) {
+        report(`outbox ingestor stop failed for ${factoryId}`, cause);
+      }
+      return;
+    }
+    outboxIngestors.set(factoryId, ingestor);
+  };
+
+  const startEventCore = async (): Promise<void> => {
+    if (!eventCoreEnabled || disposed) return;
+    if (hcEvents !== null) {
+      try {
+        const started = await hcEvents.start();
+        if (!started.ok) report("hc events start refused", started.code);
+      } catch (cause) {
+        report("hc events start failed", cause);
+      }
+    }
+    if (disposed) return;
+    if (outboxTemplate !== null) {
+      for (const factory of store.listFactories()) {
+        if (disposed) return;
+        await startFactoryOutbox(factory.id);
+      }
+    }
+    const handle = db;
+    if (handle !== null) initializeOutboxCursor(handle);
+    if (disposed) return;
+    if (inboxTimer === null) {
+      inboxTimer = setInterval(runInboxPump, inboxPollMs);
+      unrefTimer(inboxTimer);
+    }
+    if (outboxTimer === null) {
+      outboxTimer = setInterval(runOutboxPump, outboxPollMs);
+      unrefTimer(outboxTimer);
     }
   };
 
@@ -734,6 +1071,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
       opened.close();
     }
+    if (db !== null && !disposed) {
+      await startEventCore();
+    }
   })();
 
   const drain = async (): Promise<void> => {
@@ -760,6 +1100,30 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     disposed = true;
     disposePromise = (async () => {
       await ready;
+      if (inboxTimer !== null) {
+        clearInterval(inboxTimer);
+        inboxTimer = null;
+      }
+      if (outboxTimer !== null) {
+        clearInterval(outboxTimer);
+        outboxTimer = null;
+      }
+      const pendingInbox = inboxPump;
+      if (pendingInbox !== null) {
+        try {
+          await pendingInbox;
+        } catch (cause) {
+          report("inbox pump drain failed", cause);
+        }
+      }
+      const pendingOutbox = outboxPump;
+      if (pendingOutbox !== null) {
+        try {
+          await pendingOutbox;
+        } catch (cause) {
+          report("outbox pump drain failed", cause);
+        }
+      }
       await stopEpisodes();
       const chief = chiefSession;
       chiefSession = null;
@@ -783,11 +1147,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           report("hc events stop failed", cause);
         }
       }
-      if (outboxIngestor !== null) {
+      for (const [factoryIdValue, ingestor] of [...outboxIngestors.entries()]) {
+        outboxIngestors.delete(factoryIdValue);
         try {
-          await outboxIngestor.stop();
+          await ingestor.stop();
         } catch (cause) {
-          report("outbox ingestor stop failed", cause);
+          report(`outbox ingestor stop failed for ${factoryIdValue}`, cause);
         }
       }
       if (mstarViewBridge !== null) {
@@ -1284,7 +1649,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return hcEvents;
     },
     get outboxIngestor() {
-      return outboxIngestor;
+      return outboxIngestors.values().next().value ?? null;
     },
     get mstarViewBridge() {
       return mstarViewBridge;
@@ -1306,6 +1671,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       try {
         await prepareFactory(created.value.id);
         store.putFactory(created.value);
+        if (eventCoreEnabled && !disposed) await startFactoryOutbox(created.value.id);
         return created.value;
       } catch (cause) {
         report("factory creation failed", cause);
@@ -1695,6 +2061,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     hubMind: () => hubMindHandle,
     factoryMind: resolveFactoryMind,
   };
+
+  sendChiefReport = (text) => hub.sendChiefMessage(text);
 
   return { hub, ready };
 }

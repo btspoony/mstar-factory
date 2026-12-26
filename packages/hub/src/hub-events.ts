@@ -444,6 +444,13 @@ export function claimNextInboxEvent(
   });
 }
 
+export function hasInboxDedupeKey(db: LeaseDb, dedupeKey: string): boolean {
+  const row = db.connection
+    .prepare("SELECT 1 AS present FROM hub_inbox WHERE dedupe_key = ? LIMIT 1")
+    .get(dedupeKey) as { readonly present?: number } | undefined;
+  return row !== undefined;
+}
+
 export function completeInboxEvent(
   db: LeaseDb,
   eventId: string,
