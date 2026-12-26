@@ -596,6 +596,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               for (const entry of rehydrated.value.results) {
                 if (entry.status === "active") {
                   mountedRepos.set(entry.repoHandle, entry);
+                } else if (entry.status === "timeout") {
+                  // A timed-out probe is transient, not evidence that the mount is stale.
+                  report("repo mount rehydrate timed out", entry.repoHandle);
                 } else {
                   mountedRepos.delete(entry.repoHandle);
                   deleteRepoMount(opened, entry.repoHandle);
@@ -1066,10 +1069,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             if (handle !== null && path !== undefined) {
               upsertRepoMount(handle, { repoHandle: entry.repoHandle, path, now: now() });
             }
-          } else {
+          } else if (entry.status === "stale") {
             mountedRepos.delete(entry.repoHandle);
             if (handle !== null) deleteRepoMount(handle, entry.repoHandle);
           }
+          // timeout: retain the persisted row and any existing in-memory mount for a later retry.
         }
       }
       return result;
