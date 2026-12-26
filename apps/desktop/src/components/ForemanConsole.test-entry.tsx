@@ -307,7 +307,7 @@ function createFakeHub(options?: {
             ? [
                 {
                   address: "wk-1",
-                  name: "console-worker",
+                  name: "看板主线",
                   state: "working",
                   labels: {
                     factory_id: request.factoryId,
@@ -531,7 +531,7 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
           ok: true,
           machines: [{ name: "local", state: "connected" }],
           terminals: [
-            { address: "wk-1", name: "console-worker", state: "running", where: "local" },
+            { address: "wk-1", name: "看板主线", state: "running", where: "local" },
             ...(externalTerminalEnabled()
               ? [
                   {

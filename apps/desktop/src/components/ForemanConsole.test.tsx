@@ -48,6 +48,8 @@ const LAYER1_BANNED = [
   "PetCue:",
   "在浏览器打开 MStar View",
   "在 Herdr 中接管",
+  "引擎",
+  "模型",
 ] as const;
 
 function expectCleanCopy(texts: readonly string[]) {
@@ -112,6 +114,7 @@ test("Layout 3a wide renders SceneRenderer dashboard and collapsible Hub Assista
   expect(app.shows("id:scene-pet-bubble")).toBe(true);
   expect(app.shows("id:toggle-hub-btn")).toBe(true);
   expect(app.shows("id:detail-mode-toggle")).toBe(true);
+  expect(app.shows("id:model-capsule")).toBe(false);
   expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
   expect(app.texts()).toContain("小星");
   for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
@@ -152,20 +155,25 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
   expect(app.shows("id:scene-empty")).toBe(false);
   expect(app.texts()).toContain("本机电脑");
+  expect(app.texts()).toContain("看板主线");
   expect(app.texts()).not.toContain("hc 地址");
+  expect(app.shows("id:model-capsule")).toBe(false);
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.texts().includes("画布总览"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().join("\n").includes("hc 地址"), { timeout: 10000 });
   expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
     selected: true,
     expanded: true,
   });
+  expect(app.shows("id:model-capsule")).toBe(true);
+  for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
+    expect(app.texts()).toContain(label);
+  }
   const expertBody = app.texts().join("\n");
   for (const expert of [
-    "工作安排模板",
-    "清单兜底",
-    "驱动与设置",
+    "引擎",
+    "模型",
     "hc 地址",
     "分支",
     "Mindcore 0.2.0",
@@ -183,15 +191,18 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.texts()).toContain("Foreman (orche)");
   expect(app.shows("id:advanced-roles-list")).toBe(true);
+  expect(app.texts().join("\n")).toContain("驱动引擎");
+  expect(app.texts().join("\n")).toContain("默认模型");
 
   await app.press("id:nav-tab-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.texts().includes("全局看板"), { timeout: 10000 });
+  await app.waitUntil(() => !app.texts().join("\n").includes("hc 地址"), { timeout: 10000 });
   expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
     selected: false,
     expanded: false,
   });
+  expect(app.shows("id:model-capsule")).toBe(false);
   expect(app.texts().join("\n")).not.toContain("0 Token");
   expectLayer1NoJargon(app.texts());
 });
@@ -229,6 +240,8 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.texts()).toContain("团队分工");
 
+  expectLayer1NoJargon(app.texts());
+
   await app.press("id:nav-tab-templates");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.shows("id:role-card-foreman")).toBe(true);
@@ -238,10 +251,14 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   for (const role of ["总管", "开发", "核验", "专项"]) {
     expect(app.texts()).toContain(role);
   }
+  expect(app.texts()).toContain("默认按推荐方式安排，无需手动调整。");
   expect(app.shows("id:advanced-roles-list")).toBe(false);
+  expectLayer1NoJargon(app.texts());
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
   expectLayer1NoJargon(app.texts());
+  await app.press("id:toggle-advanced-roles");
+  await app.waitUntil(() => !app.shows("id:advanced-roles-list"), { timeout: 10000 });
 
   await app.press("id:nav-tab-list");
   await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
@@ -252,12 +269,29 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   await app.press("id:nav-tab-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.shows("id:settings-persona-card")).toBe(true);
+  expect(app.shows("id:settings-engine-card")).toBe(true);
+  expect(app.shows("id:settings-engine-name")).toBe(false);
+  expect(app.shows("id:settings-model-summary")).toBe(false);
+  expect(app.shows("id:settings-change-engine")).toBe(false);
+  expect(app.shows("id:settings-open-model")).toBe(false);
   expect(app.texts()).toContain("偏好设置");
   expect(app.texts()).toContain("项目偏好与经验");
   expectLayer1NoJargon(app.texts());
 
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.shows("id:settings-engine-name"), { timeout: 10000 });
+  expect(app.shows("id:model-capsule")).toBe(true);
+  expect(app.shows("id:settings-model-summary")).toBe(true);
+  expect(app.texts().join("\n")).toContain("更换驱动引擎");
+  expect(app.texts().join("\n")).toContain("模型与 Provider");
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => !app.shows("id:settings-engine-name"), { timeout: 10000 });
+  expectLayer1NoJargon(app.texts());
+
   await app.press("id:nav-tab-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  expectLayer1NoJargon(app.texts());
 });
 
 test("create factory flow updates SceneRenderer actors and memory card, and memory opens drawer", async () => {
@@ -435,7 +469,7 @@ test("node brief drawer docks right of SceneRenderer dashboard, Escape closes mo
   await app.press("id:scene-actor-select-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expect(app.texts()).toContain("节点简报");
-  expect(app.texts()).toContain("console-worker");
+  expect(app.texts()).toContain("看板主线");
   expect(app.texts()).toContain("打开在线预览");
   expect(app.texts()).toContain("我来亲自接手");
   expect(app.texts()).toContain("查看项目记住的偏好");
@@ -473,7 +507,10 @@ test("node brief drawer docks right of SceneRenderer dashboard, Escape closes mo
 test("model drawer, ReadinessHull settings, engine switcher, repo and node drawer open and close cleanly without legacy Worker button", async () => {
   const app = await openWide();
   expect(app.shows("id:engine-alert")).toBe(true);
+  expect(app.shows("id:model-capsule")).toBe(false);
 
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.shows("id:model-capsule"), { timeout: 10000 });
   await app.press("id:model-capsule");
   await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:model-option-openai-gpt-5.2-mini"), { timeout: 10000 });
@@ -493,6 +530,10 @@ test("model drawer, ReadinessHull settings, engine switcher, repo and node drawe
   expect(app.texts()).toContain("DeepSeek Harness · 默认模型");
   await app.press("id:settings-back");
   await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
+  if (app.shows("id:model-capsule")) {
+    await app.press("id:detail-mode-toggle");
+    await app.waitUntil(() => !app.shows("id:model-capsule"), { timeout: 10000 });
+  }
 
   await app.press("id:repo-mount-open");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
@@ -778,18 +819,24 @@ test("PetCue indicator follows hub bus events and scene event subscription with 
 
 test("hub-unready settings buttons show inline notice and engineAlert distinguishes reason", async () => {
   const app = await openWide();
-  expect(app.texts().some((item) => item.includes("未附带具体原因代码"))).toBe(true);
+  expect(app.texts()).toContain("当前工作方式暂时不可用，请在偏好设置中重新扫描检测或重新选择。");
+  expectLayer1NoJargon(app.texts());
 
   await app.press("id:harness-alert-missing");
-  await app.waitUntil(() => app.texts().includes("驱动引擎未安装或找不到程序，请在偏好设置中重新扫描或更换驱动引擎。"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("当前工作方式未安装或找不到程序，请在偏好设置中重新扫描或重新选择。"), { timeout: 10000 });
+  expectLayer1NoJargon(app.texts());
   await app.press("id:harness-alert-untrusted");
-  await app.waitUntil(() => app.texts().includes("驱动引擎未通过信任校验，请在偏好设置中完成信任后重新扫描，或更换驱动引擎。"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("当前工作方式未通过信任校验，请在偏好设置中完成信任后重新扫描。"), { timeout: 10000 });
+  expectLayer1NoJargon(app.texts());
 
   await app.press("id:harness-hub-null");
   await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
+  expect(app.texts()).toContain("正在连接团队…");
+  expectLayer1NoJargon(app.texts());
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
-  expect(app.texts()).toContain("驱动引擎尚未就绪，暂时无法打开设置，请连接成功后再试。");
+  expect(app.texts()).toContain("当前工作方式尚未就绪，暂时无法打开设置，请连接成功后再试。");
+  expectLayer1NoJargon(app.texts());
   expect(app.shows("id:appearance-settings")).toBe(false);
 
   await app.press("id:engine-alert-settings");
@@ -800,6 +847,12 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   await app.press("id:harness-hub-restore");
   await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 15000 });
   await app.waitUntil(() => !app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.texts().includes("引擎不可用 reason=untrusted"), { timeout: 10000 });
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.texts().includes("当前工作方式未通过信任校验，请在偏好设置中完成信任后重新扫描。"), { timeout: 10000 });
+
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
   await app.press("id:settings-back");

@@ -150,53 +150,59 @@ export function HubSettingsView(props: HubSettingsViewProps) {
             {detailMode() ? "当前驱动引擎" : "当前工作方式"}
           </Text>
 
-          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-3 py-2.5">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text
-                testID="settings-engine-name"
-                class="text-(length:--text-copy) font-semibold text-ink"
-              >
-                {props.engineName}
-              </Text>
-              <Text
-                testID="settings-model-summary"
-                class="text-(length:--text-label) text-ink-faint"
-              >
-                {props.modelSummary}
-              </Text>
-            </View>
-            {detailMode() ? (
-            <View
-              testID="settings-catalog-tier"
-              class="shrink-0 rounded-(--radius-full) border border-accent bg-bubble px-2.5 py-0.5"
-            >
-              <Text class="text-(length:--text-label) font-semibold text-accent">
-                {props.catalogTier}
-              </Text>
-            </View>
-            ) : null}
-          </View>
+          {detailMode() ? (
+            <>
+              <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-3 py-2.5">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text
+                    testID="settings-engine-name"
+                    class="text-(length:--text-copy) font-semibold text-ink"
+                  >
+                    {props.engineName}
+                  </Text>
+                  <Text
+                    testID="settings-model-summary"
+                    class="text-(length:--text-label) text-ink-faint"
+                  >
+                    {props.modelSummary}
+                  </Text>
+                </View>
+                <View
+                  testID="settings-catalog-tier"
+                  class="shrink-0 rounded-(--radius-full) border border-accent bg-bubble px-2.5 py-0.5"
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-accent">
+                    {props.catalogTier}
+                  </Text>
+                </View>
+              </View>
 
-          <View class="flex-row flex-wrap gap-2">
-            <Button
-              testID="settings-change-engine"
-              onPress={props.onChangeEngine}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-ink">
-                更换驱动引擎
-              </Text>
-            </Button>
-            <Button
-              testID="settings-open-model"
-              onPress={props.onOpenModel}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-ink">
-                {detailMode() ? "模型与 Provider" : "模型选择"}
-              </Text>
-            </Button>
-          </View>
+              <View class="flex-row flex-wrap gap-2">
+                <Button
+                  testID="settings-change-engine"
+                  onPress={props.onChangeEngine}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    更换驱动引擎
+                  </Text>
+                </Button>
+                <Button
+                  testID="settings-open-model"
+                  onPress={props.onOpenModel}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    模型与 Provider
+                  </Text>
+                </Button>
+              </View>
+            </>
+          ) : (
+            <Text class="text-(length:--text-label) text-ink-dim">
+              已按团队推荐自动安排，无需手动调整。
+            </Text>
+          )}
         </View>
 
         {/* Card 3: Mindcore Cross-platform Multi-process Status */}

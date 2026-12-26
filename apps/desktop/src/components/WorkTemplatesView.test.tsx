@@ -67,15 +67,20 @@ test("renders exactly 4 top-level role cards, policy banner, routing card, and c
   expect(texts).toContain("→ 专家");
   expect(texts).toContain("标准功能");
   expect(texts).toContain("调研与审计");
+  expect(texts).toContain("默认按推荐方式安排，无需手动调整。");
+  expect(texts.join("\n")).not.toContain("引擎");
+  expect(texts.join("\n")).not.toContain("模型");
   expectCleanCopy(texts);
 
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.texts().includes("Foreman (orche)"), { timeout: 10000 });
   expect(app.texts()).toContain("工作安排模板");
   expect(app.shows("id:advanced-roles-list")).toBe(true);
+  expect(app.texts().join("\n")).toContain("引擎");
+  expect(app.texts().join("\n")).toContain("模型");
 });
 
-test("12 canonical leaf roles accordion starts collapsed and expands with override controls", async () => {
+test("12 canonical leaf roles accordion starts collapsed in Layer 1 and expands with override controls in detailMode", async () => {
   const app = await ready();
 
   expect(app.shows("id:advanced-roles-list")).toBe(false);
@@ -83,16 +88,21 @@ test("12 canonical leaf roles accordion starts collapsed and expands with overri
     expanded: false,
   });
   expect(app.texts().join("\n")).toContain(
-    "高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 0 项）",
+    "高级：按专业角色单独安排（12 个席位 · 当前已调整 0 项）",
   );
+  expect(app.texts().join("\n")).not.toContain("引擎");
+  expect(app.texts().join("\n")).not.toContain("模型");
 
-  await app.press("id:toggle-advanced-roles");
+  await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.shows("id:advanced-roles-list"), {
     timeout: 10000,
   });
   expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({
     expanded: true,
   });
+  expect(app.texts().join("\n")).toContain(
+    "高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 0 项）",
+  );
 
   for (const role of CANONICAL_LEAF_ROLES) {
     expect(app.shows(`id:leaf-role-${role}`)).toBe(true);
@@ -228,6 +238,12 @@ test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore
   expect(app.texts()).toContain("暂时未实时同步");
   expect(app.texts()).toContain("窗口安排：主窗口加一个小桌宠");
   expect(app.texts().join("\n")).not.toContain("Mindcore");
+  expect(app.texts().join("\n")).not.toContain("引擎");
+  expect(app.texts().join("\n")).not.toContain("模型");
+  expect(app.shows("id:settings-engine-name")).toBe(false);
+  expect(app.shows("id:settings-model-summary")).toBe(false);
+  expect(app.shows("id:settings-change-engine")).toBe(false);
+  expect(app.shows("id:settings-open-model")).toBe(false);
   expectCleanCopy(app.texts());
 
   // Empty name validation
@@ -260,6 +276,10 @@ test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore
   });
   expect(app.texts()).toContain("驱动与设置");
   expect(app.texts().join("\n")).toContain("Mindcore 0.2.0");
+  expect(app.texts().join("\n")).toContain("引擎");
+  expect(app.texts().join("\n")).toContain("模型");
+  expect(app.shows("id:settings-engine-name")).toBe(true);
+  expect(app.shows("id:settings-model-summary")).toBe(true);
 
   // Action buttons
   await app.press("id:settings-change-engine");

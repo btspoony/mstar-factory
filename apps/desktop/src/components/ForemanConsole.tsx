@@ -165,15 +165,15 @@ function parseWorktreeFiles(statusText: string): readonly string[] {
 function engineAlertDisplayText(raw: string): string {
   const lower = raw.toLowerCase();
   if (lower.includes("missing") || lower.includes("not_installed") || raw.includes("未安装")) {
-    return "驱动引擎未安装或找不到程序，请在偏好设置中重新扫描或更换驱动引擎。";
+    return "当前工作方式未安装或找不到程序，请在偏好设置中重新扫描或重新选择。";
   }
   if (lower.includes("untrusted") || raw.includes("未通过信任")) {
-    return "驱动引擎未通过信任校验，请在偏好设置中完成信任后重新扫描，或更换驱动引擎。";
+    return "当前工作方式未通过信任校验，请在偏好设置中完成信任后重新扫描。";
   }
   if (lower.includes("auth_unavailable") || lower.includes("unauthorized") || raw.includes("登录失效") || raw.includes("凭证")) {
-    return "驱动引擎登录凭证不可用，请在偏好设置中重新登录或更换驱动引擎。";
+    return "当前工作方式的登录状态已失效，请在偏好设置中重新登录或重新选择。";
   }
-  return `${raw}（未附带具体原因代码，可在偏好设置中重新扫描检测。）`;
+  return "当前工作方式暂时不可用，请在偏好设置中重新扫描检测或重新选择。";
 }
 
 const NARROW_BREAKPOINT = 900;
@@ -1286,7 +1286,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const handleSettingsPress = (): void => {
     if (props.hub === null || !hubReady()) {
-      settingsNotice.set("驱动引擎尚未就绪，暂时无法打开设置，请连接成功后再试。");
+      settingsNotice.set("当前工作方式尚未就绪，暂时无法打开设置，请连接成功后再试。");
       return;
     }
     settingsNotice.set(null);
@@ -2102,7 +2102,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           return;
         }
         if (hub === null) {
-          composerStatus.set("当前未连接驱动引擎，无法记录 L2 拍板。");
+          composerStatus.set("当前未连接团队，无法记录拍板。");
           return;
         }
 
@@ -2568,11 +2568,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           class="flex-row items-center gap-2 border-b border-edge bg-surface-raised px-3 py-2"
         >
           <Text class="min-w-0 flex-1 text-(length:--text-label) text-warn">
-            {engineAlertDisplayText(props.engineAlert)}
+            {detailMode() ? props.engineAlert : engineAlertDisplayText(props.engineAlert)}
           </Text>
           <Button
             testID="engine-alert-settings"
-            accessibilityLabel="打开设置处理驱动引擎"
+            accessibilityLabel="打开设置处理当前工作方式"
             onPress={handleSettingsPress}
             class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-1 ${FOCUS_RING}`}
           >
@@ -2605,7 +2605,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </Text>
           ) : (
             <Text class="text-(length:--text-copy) text-ink-dim">
-              正在连接驱动引擎…
+              正在连接团队…
             </Text>
           )}
           <Button
@@ -2735,15 +2735,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               >
                 <Text class="text-(length:--text-label) text-ink">仓库</Text>
               </Button>
-              <Button
-                testID="model-capsule"
-                onPress={openModelDrawer}
-                class={`min-h-8 items-center justify-center rounded-(--radius-full) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-              >
-                <Text class="text-(length:--text-label) text-ink-dim">
-                  {props.modelSummary}
-                </Text>
-              </Button>
+              {detailMode() ? (
+                <Button
+                  testID="model-capsule"
+                  onPress={openModelDrawer}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-full) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) text-ink-dim">
+                    {props.modelSummary}
+                  </Text>
+                </Button>
+              ) : null}
               <Button
                 testID="console-settings"
                 accessibilityLabel="打开设置"

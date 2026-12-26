@@ -7,16 +7,16 @@ import {
   stripMstarIntentBlock,
 } from "./console-state-copy";
 
-test("navTabLabel maps boss and expert labels for all four tabs", () => {
+test("navTabLabel keeps boss labels for all four tabs in both Layer 1 and Layer 2", () => {
   expect(navTabLabel("canvas", false)).toBe("全局看板");
   expect(navTabLabel("templates", false)).toBe("团队分工");
   expect(navTabLabel("list", false)).toBe("列表视图");
   expect(navTabLabel("settings", false)).toBe("偏好设置");
 
-  expect(navTabLabel("canvas", true)).toBe("画布总览");
-  expect(navTabLabel("templates", true)).toBe("工作安排模板");
-  expect(navTabLabel("list", true)).toBe("清单兜底");
-  expect(navTabLabel("settings", true)).toBe("驱动与设置");
+  expect(navTabLabel("canvas", true)).toBe("全局看板");
+  expect(navTabLabel("templates", true)).toBe("团队分工");
+  expect(navTabLabel("list", true)).toBe("列表视图");
+  expect(navTabLabel("settings", true)).toBe("偏好设置");
 });
 
 test("bossRoleLabel maps factory roles and keeps unknown roles verbatim", () => {

@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
-import { SCENE_RENDERERS, registerSceneRenderer, sceneRendererById } from "./SceneRenderer";
+import { SCENE_RENDERERS, actorDisplayTitle, registerSceneRenderer, sceneRendererById } from "./SceneRenderer";
+import type { SceneActorIR } from "./scene-ir-contract";
 
 const ENTRY = "./SceneRenderer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 980, height: 760 } as const;
@@ -41,6 +42,8 @@ const LAYER1_BANNED = [
   "PetCue:",
   "在浏览器打开 MStar View",
   "在 Herdr 中接管",
+  "引擎",
+  "模型",
 ] as const;
 
 const BOSS_COPY_REQUIRED = [
@@ -195,6 +198,29 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
       expect(collapsedBody).not.toContain(banned);
     }
   }
+});
+
+test("actorDisplayTitle falls back to boss role labels in Layer 1 without raw hc addresses", () => {
+  const base: SceneActorIR = {
+    id: "a-1",
+    address: "hc-addr-1",
+    machineId: "local",
+    kind: "managed_subagent",
+    role: "pm",
+    title: "hc-addr-1",
+    statusSummary: "",
+    state: "working",
+    takingOver: false,
+    createdMs: null,
+    updatedMs: null,
+    hasMStarView: false,
+  };
+  expect(actorDisplayTitle({ ...base, title: "看板主线" }, false)).toBe("看板主线");
+  expect(actorDisplayTitle(base, false)).toBe("开发");
+  expect(actorDisplayTitle({ ...base, title: "  " }, false)).toBe("开发");
+  expect(actorDisplayTitle({ ...base, role: "drt" }, false)).toBe("专项");
+  expect(actorDisplayTitle({ ...base, role: "external", kind: "external_hc" }, false)).toBe("外部协作");
+  expect(actorDisplayTitle(base, true)).toBe("hc-addr-1");
 });
 
 test("SceneRenderer actions fire callbacks in both themes", async () => {

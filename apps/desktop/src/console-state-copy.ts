@@ -3,17 +3,17 @@ import type { CanvasNodeStatus } from "./console-state-v3";
 
 export type DetailMode = boolean;
 
-const NAV_LABELS: Readonly<Record<ConsoleViewId, { boss: string; expert: string }>> = {
-  canvas: { boss: "全局看板", expert: "画布总览" },
-  templates: { boss: "团队分工", expert: "工作安排模板" },
-  list: { boss: "列表视图", expert: "清单兜底" },
-  settings: { boss: "偏好设置", expert: "驱动与设置" },
+const NAV_LABELS: Readonly<Record<ConsoleViewId, string>> = {
+  canvas: "全局看板",
+  templates: "团队分工",
+  list: "列表视图",
+  settings: "偏好设置",
 };
 
 export function navTabLabel(id: ConsoleViewId, detailMode: boolean): string {
-  const entry = NAV_LABELS[id];
-  if (entry === undefined) return String(id);
-  return detailMode ? entry.expert : entry.boss;
+  void detailMode;
+  const label = NAV_LABELS[id];
+  return label === undefined ? String(id) : label;
 }
 
 export function bossRoleLabel(rawRole: string, detailMode: boolean): string {

@@ -120,7 +120,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
 
         {!detailMode() ? (
           <Text class="text-(length:--text-label) text-ink-faint">
-            默认按推荐方式安排，无需指定引擎或模型。
+            默认按推荐方式安排，无需手动调整。
           </Text>
         ) : null}
 
@@ -201,7 +201,9 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
               class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-2 ${FOCUS_RING}`}
             >
               <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
-                {`高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`}
+                {detailMode()
+                  ? `高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`
+                  : `高级：按专业角色单独安排（12 个席位 · 当前已调整 ${overrideCount()} 项）`}
               </Text>
               <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
                 {advancedShown() ? "收起 ▴" : "展开 ▾"}
@@ -258,7 +260,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                             class={chipClass(isOverride)}
                           >
                             <Text class={chipTextClass(isOverride)}>
-                              单独指定驱动引擎
+                              {detailMode() ? "单独指定驱动引擎" : "单独指定方式"}
                             </Text>
                           </Button>
                         </View>
@@ -267,7 +269,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                       <View class="gap-1.5">
                         <View class="flex-row flex-wrap items-center gap-1.5">
                           <Text class="text-(length:--text-label) text-ink-faint">
-                            引擎
+                            {detailMode() ? "引擎" : "方式"}
                           </Text>
                           {HARNESS_ENGINE_OPTIONS.map((engine) => {
                             const active = row.harness === engine;
@@ -300,7 +302,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
 
                         <View class="flex-row flex-wrap items-center gap-1.5">
                           <Text class="text-(length:--text-label) text-ink-faint">
-                            模型
+                            {detailMode() ? "模型" : "方案"}
                           </Text>
                           {leafModels.map((model) => {
                             const active = row.model === model;

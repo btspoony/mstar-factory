@@ -9,6 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from "nsh/base";
+import { bossRoleLabel } from "../console-state-copy";
 import { bossMachineName, formatSceneElapsed, petCueFromSceneEvents } from "../console-state-scene";
 import type {
   FactorySceneIR,
@@ -334,6 +335,15 @@ function StatusLegend() {
   );
 }
 
+export function actorDisplayTitle(actor: SceneActorIR, detailMode: boolean): string {
+  const trimmed = actor.title.trim();
+  if (detailMode) return trimmed !== "" ? actor.title : actor.address;
+  if (trimmed === "" || trimmed === actor.address) {
+    return actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, false);
+  }
+  return actor.title;
+}
+
 function machineForActor(actor: SceneActorIR, machines: readonly SceneMachineIR[]): SceneMachineIR {
   const found = machines.find((machine) => machine.id === actor.machineId);
   if (found !== undefined) return found;
@@ -400,7 +410,7 @@ const FACTORY_DASHBOARD: SceneRenderer = {
                           class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
                         >
                           <View class="flex-row flex-wrap items-center justify-between gap-2">
-                            <Text class="text-(length:--text-copy) font-semibold text-ink">{actor.title}</Text>
+                            <Text class="text-(length:--text-copy) font-semibold text-ink">{actorDisplayTitle(actor, detailMode)}</Text>
                             <ActorStatusChip actor={actor} />
                           </View>
                           <View class="flex-row flex-wrap items-center gap-2">
@@ -496,7 +506,7 @@ const PLAIN_LIST: SceneRenderer = {
                 return (
                   <TableRow testID={`scene-actor-${actor.id}`} class="border-b border-edge">
                     <TableCell class="min-w-32 flex-[1.4] gap-1 p-2">
-                      <Text class="text-(length:--text-label) font-semibold text-ink">{actor.title}</Text>
+                      <Text class="text-(length:--text-label) font-semibold text-ink">{actorDisplayTitle(actor, detailMode)}</Text>
                       {detailMode && actor.modelName ? (
                         <Text class="text-(length:--text-label) text-ink-faint">{`模型 ${actor.modelName}`}</Text>
                       ) : null}
