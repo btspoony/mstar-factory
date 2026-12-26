@@ -736,12 +736,17 @@ fn run_capture_timeout_kills_detached_setsid_descendants() {
         "detach-hang.sh",
         r#"#!/bin/sh
 echo $$ > "$1"
-/usr/bin/perl -MPOSIX=setsid -e 'setsid(); open my $out, ">", $ARGV[0] or exit 1; print $out "$$ ", getpgrp(); close $out; exec "/bin/sleep", "30"' "$2" &
+/usr/bin/perl -MPOSIX=setsid -e 'setsid(); open my $out, ">", $ARGV[0] . ".tmp" or exit 1; print $out "$$ ", getpgrp(); close $out; rename($ARGV[0] . ".tmp", $ARGV[0]) or exit 1; exec "/bin/sleep", "30"' "$2" &
+i=0
+while [ ! -s "$2" ] && [ "$i" -lt 30 ]; do
+sleep 0.1
+i=$((i + 1))
+done
 wait
 "#,
     );
     // Generous enough for host scheduling jitter, still far below the 30s sleep.
-    let timeout = Duration::from_millis(2000);
+    let timeout = Duration::from_millis(5000);
     let pid_of = |path: &Path| -> u32 {
         std::fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
@@ -778,7 +783,7 @@ wait
         };
         assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
+            started.elapsed() < Duration::from_secs(8),
             "{label} timeout took {:?}",
             started.elapsed()
         );
@@ -802,11 +807,17 @@ fn wrapper_exit_leaves_detached_orphan_with_bounded_caller() {
         &dir.path,
         "detach-exit.sh",
         r#"#!/bin/sh
-/usr/bin/perl -MPOSIX=setsid -e 'setsid(); open my $out, ">", $ARGV[0] or exit 1; print $out "$$ ", getpgrp(); close $out; exec "/bin/sleep", "30"' "$1" &
+/usr/bin/perl -MPOSIX=setsid -e 'setsid(); open my $out, ">", $ARGV[0] . ".tmp" or exit 1; print $out "$$ ", getpgrp(); close $out; rename($ARGV[0] . ".tmp", $ARGV[0]) or exit 1; exec "/bin/sleep", "30"' "$1" &
+i=0
+while [ ! -s "$1" ] && [ "$i" -lt 30 ]; do
+sleep 0.1
+i=$((i + 1))
+done
 exit 0
 "#,
     );
-    let timeout = Duration::from_millis(1500);
+    // Generous enough for host scheduling jitter, still far below the 30s sleep.
+    let timeout = Duration::from_millis(5000);
     for (label, kind) in [("capture", 0), ("status", 1)] {
         let helper_info_file = dir.path.join(format!("{label}.helper.info"));
         let mut cmd = Command::new(&exiting);
@@ -822,7 +833,7 @@ exit 0
             _ => assert_eq!(result, Ok(()), "{label}"),
         }
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(8),
             "{label} caller was not bounded: {elapsed:?}"
         );
         assert!(
@@ -977,9 +988,25 @@ fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill(
         panic!("view-startup helper did not spawn its server");
     }
     let target_pid = target_pid.unwrap();
-    // The helper is still waiting for the ready line (which never comes); give it time to enter
-    // that wait with the reaper already spawned, then SIGKILL it during startup.
-    std::thread::sleep(Duration::from_millis(250));
+    // The helper is still waiting for the ready line (which never comes); wait until the reaper
+    // is spawned beside the server, then SIGKILL the helper during startup.
+    let helper_pid = child.id();
+    let reaper_ready = wait_for(Duration::from_secs(5), || {
+        let Ok(output) = Command::new("/bin/ps").args(["-axo", "pid=,ppid="]).output() else {
+            return false;
+        };
+        let children = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next()?;
+                fields.next()?.parse::<u32>().ok()
+            })
+            .filter(|&ppid| ppid == helper_pid)
+            .count();
+        children >= 2
+    });
+    assert!(reaper_ready, "view-startup helper never spawned its reaper");
     assert!(
         process_alive(target_pid),
         "view server {target_pid} should be alive during startup"
