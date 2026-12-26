@@ -31,7 +31,7 @@ import {
   type LiveRefQuerySpec,
 } from "./live-ref";
 
-export type OpenUIWarningCode =
+type OpenUIWarningCode =
   | "UNKNOWN_COMPONENT_DROPPED"
   | "COMPONENT_CAP_EXCEEDED"
   | "DEPTH_CAP_EXCEEDED"
@@ -43,7 +43,7 @@ export type OpenUIWarningCode =
   | "FAKE_METRIC_DETECTED"
   | "PARSER_DIAGNOSTIC";
 
-export interface OpenUIWarning {
+interface OpenUIWarning {
   readonly code: OpenUIWarningCode;
   readonly component?: string;
   readonly message: string;
@@ -79,12 +79,12 @@ export interface OpenUIFallbackOutcome {
   readonly warnings: readonly OpenUIWarning[];
 }
 
-export interface OpenUIPlainTextOutcome {
+interface OpenUIPlainTextOutcome {
   readonly kind: "plain_text";
   readonly text: string;
 }
 
-export interface OpenUIRejectedOutcome {
+interface OpenUIRejectedOutcome {
   readonly kind: "rejected";
   readonly code: "OPENUI_AUTHORITY_DENIED";
   readonly message: string;
@@ -96,7 +96,7 @@ export type OpenUIParseOutcome =
   | OpenUIPlainTextOutcome
   | OpenUIRejectedOutcome;
 
-export interface ParseOpenUIReplyInput {
+interface ParseOpenUIReplyInput {
   readonly text: string;
   readonly source: string;
   readonly surfaceId?: string;
@@ -689,7 +689,7 @@ export function parseOpenUIReply(input: ParseOpenUIReplyInput): OpenUIParseOutco
   }
 }
 
-export interface IncrementalOpenUIParser {
+interface IncrementalOpenUIParser {
   push(chunk: string, complete?: boolean): OpenUIParseOutcome;
   set(fullText: string, complete?: boolean): OpenUIParseOutcome;
   reset(): void;
