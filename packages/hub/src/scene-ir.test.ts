@@ -358,15 +358,43 @@ describe("toSceneEventIR", () => {
       machineId: "m1",
       count: 3,
     });
-    expect(full.id).toBe("actor_progressed:1234:a1:a2:f1:m1:3");
+    expect(full.id).toBe('["actor_progressed",1234,"a1","a2","f1","m1",3,null]');
 
     const minimal = toSceneEventIR({ kind: "actor_started", occurredAtMs: 500 });
-    expect(minimal.id).toBe("actor_started:500:-:-:-:-:-");
+    expect(minimal.id).toBe('["actor_started",500,null,null,null,null,null,null]');
 
     const zeroCount = toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 });
-    expect(zeroCount.id).toBe("noise_filtered:0:-:-:-:-:0");
+    expect(zeroCount.id).toBe('["noise_filtered",0,null,null,null,null,0,null]');
     expect(zeroCount.id).toBe(
       toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 }).id,
+    );
+  });
+
+  it("derives distinct ids for differing labels and colon-bearing fields", () => {
+    const base = {
+      kind: "decision_requested" as const,
+      occurredAtMs: 1_234,
+      actorId: "a1",
+      count: 1,
+    };
+    expect(toSceneEventIR({ ...base, label: "Approve" }).id).not.toBe(
+      toSceneEventIR({ ...base, label: "Reject" }).id,
+    );
+    expect(
+      toSceneEventIR({
+        kind: "actor_progressed",
+        occurredAtMs: 1_234,
+        actorId: "a:b",
+        label: "same",
+      }).id,
+    ).not.toBe(
+      toSceneEventIR({
+        kind: "actor_progressed",
+        occurredAtMs: 1_234,
+        actorId: "a",
+        relatedActorId: "b",
+        label: "same",
+      }).id,
     );
   });
 
@@ -378,7 +406,7 @@ describe("toSceneEventIR", () => {
   it("omits undefined optional fields from the emitted object", () => {
     const evt = toSceneEventIR({ kind: "actor_started", occurredAtMs: 10 });
     expect(evt).toEqual({
-      id: "actor_started:10:-:-:-:-:-",
+      id: '["actor_started",10,null,null,null,null,null,null]',
       kind: "actor_started",
       occurredAtMs: 10,
     });

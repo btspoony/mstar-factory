@@ -3993,7 +3993,80 @@ test("event core outbox cursor survives restart and does not re-deliver delivere
   }
 });
 
-test("default Mindcore wiring opens Hub Mind and per-factory Factory Mind through injected bridge", async () => {
+test("event core outbox cursor retries pending cards after markOutboxDelivered fails", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const nowMs = 40_000;
+    let failMark = true;
+    let markAttempts = 0;
+    const connection = {
+      exec: (sql: string) => shared.connection.exec(sql),
+      prepare: (sql: string) => {
+        if (sql.includes("UPDATE hub_outbox") && sql.includes("status = 'delivered'")) {
+          markAttempts += 1;
+          if (failMark) throw new Error("simulated mark failure");
+        }
+        return shared.connection.prepare(sql);
+      },
+      get isTransaction() {
+        return shared.connection.isTransaction;
+      },
+      close: () => shared.connection.close(),
+    };
+    const flaky: LeaseDb = { path: shared.path, connection, close: () => {} };
+    const hub = createHub({
+      openDb: async () => flaky,
+      brain: fakeBrain({ reply: "收到" }).port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+      hcEvents: null,
+      outboxIngest: null,
+      inboxPollMs: 10,
+      outboxPollMs: 10,
+      now: () => nowMs,
+    });
+    const delivered: string[] = [];
+    hub.bus.on("hub.outbox", (event) => {
+      if (event.status === "delivered") delivered.push(event.cardId);
+    });
+    await hub.whenReady();
+    appendOutboxCard(shared, {
+      cardId: "card-retry-1",
+      tier: "L2",
+      conclusion: "Retry after failed mark",
+      body: "Retry after failed mark",
+      now: nowMs,
+    });
+    appendOutboxCard(shared, {
+      cardId: "card-retry-2",
+      tier: "L2",
+      conclusion: "Second retry card",
+      body: "Second retry card",
+      now: nowMs,
+    });
+
+    await waitUntil(() => markAttempts > 0);
+    expect(delivered).toEqual([]);
+    expect(readOutboxFromCursor(shared, 0).map((card) => card.status)).toEqual([
+      "pending",
+      "pending",
+    ]);
+
+    failMark = false;
+    await waitUntil(() => delivered.length === 2);
+    expect(delivered).toEqual(["card-retry-1", "card-retry-2"]);
+    expect(readOutboxFromCursor(shared, 0).map((card) => card.status)).toEqual([
+      "delivered",
+      "delivered",
+    ]);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("default Mindcore wiring creates exact Hub Mind and Factory Mind ids without reusing unrelated minds", async () => {
   const { db } = memoryDb();
   const hubCalls: FakeMindcoreCall[] = [];
   const factoryCalls: FakeMindcoreCall[] = [];
@@ -4009,11 +4082,25 @@ test("default Mindcore wiring opens Hub Mind and per-factory Factory Mind throug
     mindcore: {
       openHub: async (dataDir) => {
         openHubArgs.push(dataDir);
-        return { ok: true, value: fakeMindcoreClient({ calls: hubCalls, handle: hubHandle }) };
+        return {
+          ok: true,
+          value: fakeMindcoreClient({
+            calls: hubCalls,
+            minds: [{ mindId: "unrelated-hub-mind" }],
+            handle: hubHandle,
+          }),
+        };
       },
       openFactory: async (dataDir, factoryIdValue) => {
         openFactoryArgs.push([dataDir, factoryIdValue]);
-        return { ok: true, value: fakeMindcoreClient({ calls: factoryCalls, handle: factoryHandle }) };
+        return {
+          ok: true,
+          value: fakeMindcoreClient({
+            calls: factoryCalls,
+            minds: [{ mindId: "unrelated-factory-mind" }],
+            handle: factoryHandle,
+          }),
+        };
       },
     },
   });
@@ -4045,6 +4132,7 @@ test("default Mindcore wiring opens Hub Mind and per-factory Factory Mind throug
   expect(openFactoryArgs).toEqual([[DATA_DIR, id]]);
   expect(factoryCalls.map((call) => call.method)).toEqual(["listMinds", "createMind", "openMind"]);
   expect(factoryCalls[1]!.args[0]).toEqual({ mindId: `factory:${id}`, label: `Factory Mind ${id}` });
+  expect(factoryCalls[2]!.args).toEqual([`factory:${id}`]);
   expect(hub.factoryMind(id)).toBe(factoryHandle);
   await hub.dispose();
 });

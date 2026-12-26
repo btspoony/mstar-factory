@@ -629,7 +629,7 @@ async function ensureMindHandle(
 ): Promise<MindcoreResult<MindcoreHandlePort>> {
   const listed = await client.listMinds();
   if (!listed.ok) return listed;
-  const existing = listed.value.find((mind) => mind.mindId === mindId) ?? listed.value[0];
+  const existing = listed.value.find((mind) => mind.mindId === mindId);
   let targetMindId = existing?.mindId;
   if (targetMindId === undefined) {
     const created = await client.createMind({ mindId, label });
@@ -1296,8 +1296,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     try {
       const cards = readOutboxFromCursor(handle, outboxCursor, 50);
       for (const card of cards) {
-        outboxCursor = Math.max(outboxCursor, card.seq);
-        if (card.status !== "pending") continue;
+        if (card.status !== "pending") {
+          outboxCursor = Math.max(outboxCursor, card.seq);
+          continue;
+        }
         emitSceneEvent({
           kind: "decision_requested",
           occurredAtMs: now(),
@@ -1305,18 +1307,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           count: 1,
           label: card.conclusion,
         });
-        if (markOutboxDelivered(handle, card.seq, now())) {
-          try {
-            bus.emit({
-              type: "hub.outbox",
-              seq: card.seq,
-              cardId: card.cardId,
-              tier: card.tier,
-              status: "delivered",
-            });
-          } catch (cause) {
-            report("hub outbox emit failed", cause);
-          }
+        if (!markOutboxDelivered(handle, card.seq, now())) continue;
+        outboxCursor = Math.max(outboxCursor, card.seq);
+        try {
+          bus.emit({
+            type: "hub.outbox",
+            seq: card.seq,
+            cardId: card.cardId,
+            tier: card.tier,
+            status: "delivered",
+          });
+        } catch (cause) {
+          report("hub outbox emit failed", cause);
         }
       }
     } catch (cause) {

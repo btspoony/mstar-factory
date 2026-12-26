@@ -181,4 +181,31 @@ describe("repo mounts", () => {
       db.close();
     }
   });
+
+  it("orders exact factory-bound mounts before legacy NULL mounts even when their handles sort later", () => {
+    const db = memoryDb();
+    try {
+      upsertRepoMount(db, { repoHandle: "repo_a", path: "/repos/a", now: 1_000 });
+      upsertRepoMount(db, {
+        repoHandle: "repo_z",
+        path: "/repos/z",
+        factoryId: "factory-1",
+        now: 2_000,
+      });
+      upsertRepoMount(db, {
+        repoHandle: "repo_m",
+        path: "/repos/m",
+        factoryId: "factory-1",
+        now: 3_000,
+      });
+
+      expect(listRepoMounts(db, "factory-1").map((mount) => mount.repoHandle)).toEqual([
+        "repo_m",
+        "repo_z",
+        "repo_a",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });

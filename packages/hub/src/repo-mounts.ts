@@ -92,7 +92,7 @@ export function listRepoMounts(db: LeaseDb, factoryId?: string): readonly Persis
           .prepare(
             `SELECT repo_handle, path, factory_id, updated_at FROM repo_mounts
              WHERE factory_id = ? OR factory_id IS NULL
-             ORDER BY repo_handle ASC`,
+             ORDER BY (factory_id IS NULL) ASC, repo_handle ASC`,
           )
           .all(factoryId) as unknown as RepoMountRow[]);
   return rows.map(toRepoMount);

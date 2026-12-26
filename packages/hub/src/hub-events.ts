@@ -369,7 +369,17 @@ export function upsertTrackedDispatch(
          worker_address = excluded.worker_address`,
     )
     .run(row.dispatchId, row.factoryId, row.worktreeHandle, row.workerAddress, row.createdAt);
-  return row;
+  const persisted = db.connection
+    .prepare(
+      `SELECT dispatch_id, factory_id, worktree_handle, worker_address, created_at
+       FROM hub_tracked_dispatches
+       WHERE dispatch_id = ?`,
+    )
+    .get(row.dispatchId) as unknown as TrackedDispatchDbRow | undefined;
+  if (persisted === undefined) {
+    throw new Error(`hub_tracked_dispatches: failed to read back dispatch ${row.dispatchId}`);
+  }
+  return toTrackedDispatchRow(persisted);
 }
 
 export function listTrackedDispatches(db: LeaseDb): TrackedDispatchRow[] {

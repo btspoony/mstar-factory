@@ -225,9 +225,19 @@ export interface SceneEventInput {
 }
 
 export function toSceneEventIR(input: SceneEventInput): SceneEventIR {
+  // JSON array keeps field boundaries unambiguous when ids or labels contain ":".
   const id =
     input.id ??
-    `${input.kind}:${input.occurredAtMs}:${input.actorId ?? "-"}:${input.relatedActorId ?? "-"}:${input.factoryId ?? "-"}:${input.machineId ?? "-"}:${input.count ?? "-"}`;
+    JSON.stringify([
+      input.kind,
+      input.occurredAtMs,
+      input.actorId ?? null,
+      input.relatedActorId ?? null,
+      input.factoryId ?? null,
+      input.machineId ?? null,
+      input.count ?? null,
+      input.label ?? null,
+    ]);
   return {
     id,
     kind: input.kind,

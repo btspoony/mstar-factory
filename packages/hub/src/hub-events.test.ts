@@ -466,20 +466,21 @@ describe("hub tracked dispatches", () => {
         },
       ]);
 
-      upsertTrackedDispatch(db, {
+      const updated = upsertTrackedDispatch(db, {
         dispatchId: "o1/c1/1",
         factoryId: "factory-1",
         worktreeHandle: "wt-1b",
         workerAddress: null,
         now: 3_000,
       });
-      expect(listTrackedDispatches(db)[0]).toEqual({
+      expect(updated).toEqual({
         dispatchId: "o1/c1/1",
         factoryId: "factory-1",
         worktreeHandle: "wt-1b",
         workerAddress: null,
         createdAt: 1_000,
       });
+      expect(listTrackedDispatches(db)[0]).toEqual(updated);
 
       expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(true);
       expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(false);
