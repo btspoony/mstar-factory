@@ -206,6 +206,13 @@ test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and 
   );
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
+  expect(app.shows("id:worker-panel-open")).toBe(false);
+  const narrowTitle = app.layout("id:console-header-title");
+  expect(narrowTitle).not.toBeNull();
+  expect(narrowTitle!.width).toBeGreaterThan(0);
+  expect(narrowTitle!.height).toBeGreaterThan(10);
+  expect(narrowTitle!.height).toBeLessThan(30);
+  expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
 
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
@@ -462,7 +469,7 @@ test("node brief drawer docks right of SceneRenderer dashboard, Escape closes mo
   expectCleanCopy(app.texts());
 });
 
-test("model drawer, ReadinessHull settings, engine switcher, repo and worker overlays all open and close cleanly", async () => {
+test("model drawer, ReadinessHull settings, engine switcher, repo and node drawer open and close cleanly without legacy Worker button", async () => {
   const app = await openWide();
   expect(app.shows("id:engine-alert")).toBe(true);
 
@@ -494,12 +501,183 @@ test("model drawer, ReadinessHull settings, engine switcher, repo and worker ove
   await app.press("id:repo-panel-close");
   await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
 
-  await createFactoryViaUi(app, "Worker 工厂");
-  await app.press("id:worker-panel-open");
-  await app.waitUntil(() => app.shows("id:worker-row-wk-1"), { timeout: 10000 });
-  await app.press("id:worker-panel-close");
-  await app.waitUntil(() => !app.shows("id:worker-panel"), { timeout: 10000 });
+  expect(app.shows("id:worker-panel-open")).toBe(false);
+  await createFactoryViaUi(app, "节点抽屉替代工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("openUrl exit runs only on click after preview open and reports missing or failing port honestly", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "在线预览出口工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  const logText = () => app.texts("id:exit-port-log").join("");
+  const openUrlCount = () => (logText().match(/开链:/g) ?? []).length;
+  expect(app.enabled("id:brief-open-mstar-view")).toBe(true);
+  expect(openUrlCount()).toBe(0);
+
+  await app.press("id:brief-open-mstar-view");
+  await app.waitUntil(() => openUrlCount() === 1, { timeout: 10000 });
+  const oneLog = logText();
+  expect(oneLog.indexOf("预览桥:")).toBeLessThan(oneLog.indexOf("开链:"));
+  expect(oneLog).toContain("开链:http://127.0.0.1:4321/view/");
+  await app.waitUntil(() => app.texts().includes("已在浏览器打开在线预览"), { timeout: 10000 });
+
+  await app.press("id:harness-openurl-fail");
+  await app.press("id:brief-open-mstar-view");
+  await app.waitUntil(() => openUrlCount() === 2, { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("打开外部链接失败，未获得系统权限"), { timeout: 10000 });
+
+  await app.press("id:harness-no-openurl");
+  await app.press("id:brief-open-mstar-view");
+  await app.waitUntil(() => app.texts().some((item) => item.includes("外部链接打开出口尚未接入")), { timeout: 10000 });
+  expect(openUrlCount()).toBe(2);
+
+  await app.press("id:harness-no-openurl");
+  await app.press("id:harness-openurl-ok");
+  await app.press("id:harness-mstar-fail");
+  await app.press("id:brief-open-mstar-view");
+  await app.waitUntil(() => app.texts().includes("预览服务暂不可用"), { timeout: 10000 });
+  expect(openUrlCount()).toBe(2);
+  await app.press("id:harness-mstar-fail");
+});
+
+test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and handBack resets them", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "亲自接管工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
+  expect(app.texts().join("\n")).toContain("同步态:factory-1:wk-1:on");
+  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(true);
+  await app.waitUntil(() => app.texts().includes("你正在亲自处理"), { timeout: 10000 });
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().join("\n").includes("同步态:factory-1:wk-1:off"), { timeout: 10000 });
+  await app.waitUntil(() => !app.shows("id:scene-actor-handback-factory-1:wk-1"), { timeout: 10000 });
+  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.texts()).toContain("已交还给团队继续处理。");
+  await app.press("id:harness-herdr-ok");
+});
+
+test("node drawer exposes real elapsed files snippet diff and consumes hc observation ports", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "真实节点字段工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.waitUntil(
+    () => /终端数:([1-9]\d*)/.test(app.texts("id:exit-port-log").join("")),
+    { timeout: 10000 },
+  );
+  await app.press("id:brief-tech-toggle");
+  await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
+  const joined = app.texts().join("\n");
+  expect(joined).toContain("src/console-worker.ts");
+  expect(joined).toContain("src/console-worker.test.ts");
+  expect(joined).toContain("正在核对原子写入逻辑");
+  expect(joined).toContain("src/console-worker.ts | 12 +++++++++---");
+  const subtitle = app.texts().find((item) => item.includes("已耗时 ")) ?? "";
+  expect(subtitle).toContain("已耗时");
+  expect(subtitle).not.toContain("已耗时 —");
+});
+
+test("PetCue indicator follows hub bus events and scene event subscription with cleanup", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "桌宠信号工厂");
+  await app.waitUntil(() => app.shows("id:pet-cue-indicator"), { timeout: 10000 });
+  expect(app.texts()).toContain("悠闲待命");
+
+  await app.paste("id:hub-composer-input", { text: "请处理这条告警" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(() => app.texts().includes("想听你的看法"), { timeout: 10000 });
+
+  await app.press("id:harness-scene-hub");
+  await app.waitUntil(() => app.texts().includes("场景工厂"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("订阅:1/0"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => app.shows("id:pet-cue-indicator"), { timeout: 10000 });
+
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(() => app.texts().includes("团队配合中"), { timeout: 10000 });
+  await app.press("id:harness-emit-deliverable");
+  await app.waitUntil(() => app.texts().includes("带回好消息"), { timeout: 10000 });
+
+  await app.press("id:harness-hub-null");
+  await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("订阅:1/1"),
+    { timeout: 10000 },
+  );
+});
+
+test("hub-unready settings buttons show inline notice and engineAlert distinguishes reason", async () => {
+  const app = await openWide();
+  expect(app.texts().some((item) => item.includes("未附带具体原因代码"))).toBe(true);
+
+  await app.press("id:harness-alert-missing");
+  await app.waitUntil(() => app.texts().includes("驱动引擎未安装或找不到程序，请在偏好设置中重新扫描或更换驱动引擎。"), { timeout: 10000 });
+  await app.press("id:harness-alert-untrusted");
+  await app.waitUntil(() => app.texts().includes("驱动引擎未通过信任校验，请在偏好设置中完成信任后重新扫描，或更换驱动引擎。"), { timeout: 10000 });
+
+  await app.press("id:harness-hub-null");
+  await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
+  expect(app.texts()).toContain("驱动引擎尚未就绪，暂时无法打开设置，请连接成功后再试。");
+  expect(app.shows("id:appearance-settings")).toBe(false);
+
+  await app.press("id:engine-alert-settings");
+  await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
+  expect(app.shows("id:appearance-settings")).toBe(false);
+
+  // Hub recovery restores ready console and settings button opens settings normally.
+  await app.press("id:harness-hub-restore");
+  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 15000 });
+  await app.waitUntil(() => !app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
+  await app.press("id:settings-back");
+  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
+});
+
+test("mind view cross-project adopt previews read-only and adopts explicitly through mindcore ports", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "源项目甲");
+  await createFactoryViaUi(app, "源项目乙");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:mind-adopt-section"), { timeout: 10000 });
+  expect(app.texts()).toContain("同步用到其他项目");
+
+  await app.press("id:mind-adopt-source-factory-2");
+  await app.waitUntil(() => app.shows("id:mind-adopt-preview-list"), { timeout: 10000 });
+  expect(app.texts()).toContain("跨项目复用提交前自检约定");
+  expect(app.texts()).toContain("共享发布检查清单");
+  expect(app.texts().join("\n")).not.toContain("采纳条目:");
+  expect(app.texts().join("\n")).toContain("预览源:factory-1->factory-2");
+
+  await app.press("id:mind-adopt-item-rec-sync-1");
+  await app.waitUntil(() => app.texts().join("\n").includes("采纳条目:factory-1:rec-sync-1"), { timeout: 10000 });
+  await app.press("id:mind-adopt-item-ent-sync-2");
+  await app.waitUntil(() => app.texts().join("\n").includes("采纳条目:factory-1:ent-sync-2"), { timeout: 10000 });
+  expect(app.texts()).toContain("已同步一条经验到当前项目");
 });
 
 test("a global alarm with no factory renders a row and its confirm button clears it", async () => {

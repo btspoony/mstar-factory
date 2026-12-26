@@ -57,11 +57,12 @@ test("idle PetDock shows no badge and a press still opens the console", async ()
   await app.waitUntil(() => app.texts().includes("opens:1"), { timeout: 10000 });
 });
 
-test("working PetDock renders no count badge", async () => {
+test("working PetDock renders no count badge and shows separated working badge", async () => {
   const app = await open(ENTRY, PET_SIZE);
   await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  expect(app.count("id:pet-working-badge")).toBe(0);
   await app.press("id:pet-activity-working");
-  await app.wait(100);
+  await app.waitUntil(() => app.shows("id:pet-working-badge"), { timeout: 10000 });
   expect(app.count("id:pet-badge")).toBe(0);
   expect(app.shows("id:pet-worker")).toBe(true);
 });
@@ -94,6 +95,62 @@ test("needs-attention PetDock renders pet-badge with the count and clears it on 
   await app.press("id:pet-activity-idle");
   await app.waitUntil(() => app.count("id:pet-badge") === 0, { timeout: 10000 });
   expect(app.shows("id:pet-badge")).toBe(false);
+});
+
+test("PetDock maps default activity to cue kinds through default skin without changing 64x64", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+
+  const drawText = () => app.texts("id:pet-draw-snapshot").join("");
+  await app.press("id:pet-enable-skin");
+  await app.waitUntil(() => drawText().includes("idle|default|64x64"), { timeout: 10000 });
+
+  await app.press("id:pet-activity-working");
+  await app.waitUntil(() => drawText().includes("working|default|64x64"), { timeout: 10000 });
+
+  await app.press("id:pet-activity-needs-attention");
+  await app.waitUntil(() => drawText().includes("needs_control|default|64x64"), { timeout: 10000 });
+  expect(app.layout("id:pet-worker")).toMatchObject({ width: 64, height: 64, clipped: false });
+});
+
+test("PetDock consumes all 6 PetCue kinds with labels and custom theme", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  await app.press("id:pet-alt-theme");
+
+  const cases = [
+    { id: "pet-cue-idle", kind: "idle", label: "悠闲待命" },
+    { id: "pet-cue-working", kind: "working", label: "忙碌干活" },
+    { id: "pet-cue-collaborating", kind: "collaborating", label: "团队配合中" },
+    { id: "pet-cue-deliverable", kind: "deliverable_ready", label: "带回好消息" },
+    { id: "pet-cue-needs-control", kind: "needs_control", label: "想听你的看法" },
+    { id: "pet-cue-taking-over", kind: "taking_over", label: "你正在亲自处理" },
+  ] as const;
+  for (const item of cases) {
+    await app.press(`id:${item.id}`);
+    await app.waitUntil(() => app.texts("id:pet-cue-label").includes(item.label), { timeout: 10000 });
+    await app.waitUntil(
+      () => app.texts("id:pet-draw-snapshot").join("").includes(`${item.kind}|sentinel|64x64`),
+      { timeout: 10000 },
+    );
+  }
+});
+
+test("working and attention badges coexist at top-left and top-right without overlap", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  await app.press("id:pet-both-badges");
+  await app.waitUntil(() => app.shows("id:pet-badge") && app.shows("id:pet-working-badge"), { timeout: 10000 });
+
+  const attention = app.layout("id:pet-badge");
+  const working = app.layout("id:pet-working-badge");
+  const worker = app.layout("id:pet-worker");
+  expect(attention).not.toBeNull();
+  expect(working).not.toBeNull();
+  expect(worker).toMatchObject({ width: 64, height: 64 });
+  expect(working!.x).toBeLessThan(attention!.x);
+  expect(working!.x + working!.width).toBeLessThanOrEqual(attention!.x);
+  expect(working!.y + working!.height).toBeLessThanOrEqual(attention!.y + attention!.height);
 });
 
 test("PetDock syncs persona name from activity and prop while keeping 64 x 64", async () => {

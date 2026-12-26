@@ -1,5 +1,11 @@
 import { Canvas, Text, View } from "nsh";
-import { WORKER_ART, drawWorker } from "./worker-art";
+import type { PetCue, PetCueKind } from "./scene-ir-contract";
+import {
+  DEFAULT_PET_SKIN_RENDERER,
+  DEFAULT_PET_THEMES,
+  type PetSkinRenderer,
+  type PetThemeConfig,
+} from "./pet-skin";
 
 // Mirrored locally so `probes/pet-overlay` (whose standalone nsh.json does not
 // alias `node:crypto` imported by `console-state-v3.ts`) stays self-contained.
@@ -29,19 +35,29 @@ interface PetDockProps {
   activity?: PetActivity;
   /** Unified persona name synced with HubAssistantPanel; defaults to DEFAULT_ASSISTANT_NAME. */
   assistantName?: string;
+  /** Scene cue override; absent derives idle/working/needs_control from activity. */
+  cue?: PetCue;
+  /** Pluggable skin slot; defaults to the pixel worker skin. */
+  skinRenderer?: PetSkinRenderer;
+  /** Theme palette for the skin; defaults to the original palette. */
+  theme?: PetThemeConfig;
 }
 
 /** The non-activating Pet: the onboarding worker itself is the only visible
  * element, and the same 64 x 64 target natively drags its window or opens the
  * console on a press (the runtime delivers a press that never moved). */
 export function PetDock(props: PetDockProps) {
-  const width = WORKER_ART.right - WORKER_ART.left;
-  const height = WORKER_ART.bottom - WORKER_ART.top;
   const name = () =>
     normalizePetPersonaName(props.assistantName ?? props.activity?.assistantName ?? "") ??
     DEFAULT_ASSISTANT_NAME;
   const isPending = () =>
     props.activity?.mode === "needs-attention" && props.activity.count > 0;
+  const effectiveCueKind = (): PetCueKind => {
+    if (props.cue !== undefined) return props.cue.kind;
+    if (props.activity?.mode === "working") return "working";
+    if (props.activity?.mode === "needs-attention") return "needs_control";
+    return "idle";
+  };
   const accessibilityLabel = () =>
     isPending()
       ? `${name()} · 点击展开总助理并直达待拍板事项`
@@ -70,20 +86,22 @@ export function PetDock(props: PetDockProps) {
         class="h-16 w-16"
         accessibilityValue={accessibilityValue()}
         draw={(cx, size) => {
-          const scale = Math.min(size.width, size.height) / 64;
-          cx.save();
-          cx.translate((size.width - 64 * scale) / 2, (size.height - 64 * scale) / 2);
-          cx.scale(scale, scale);
-          // Center the art in the 64-unit box on whole pixels, so the pixels stay crisp.
-          drawWorker(
+          (props.skinRenderer ?? DEFAULT_PET_SKIN_RENDERER).draw(
             cx,
-            Math.round((64 - width) / 2) - WORKER_ART.left,
-            Math.round((64 - height) / 2) - WORKER_ART.top,
-            props.activity?.mode === "working" || (props.activity?.activeWorkers ?? 0) > 0,
+            size,
+            effectiveCueKind(),
+            props.theme ?? DEFAULT_PET_THEMES[0],
           );
-          cx.restore();
         }}
       />
+      {props.activity?.mode === "working" || (props.activity?.activeWorkers ?? 0) > 0 ? (
+        <View
+          testID="pet-working-badge"
+          accessibilityLabel="正在忙碌"
+          style={{ pointerEvents: "none" }}
+          class="absolute left-0 top-0 h-3 w-3 rounded-(--radius-full) border border-surface bg-accent"
+        />
+      ) : null}
       {isPending() ? (
         <View
           testID="pet-badge"

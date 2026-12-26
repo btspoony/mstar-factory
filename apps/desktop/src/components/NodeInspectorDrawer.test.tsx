@@ -112,12 +112,56 @@ test("detailMode auto-expands technical details and takingOver switches button t
   await app.waitUntil(() => !app.shows("id:brief-tech-body"), { timeout: 10000 });
 
   await app.press("id:harness-toggle-takeover");
-  await app.waitUntil(() => app.texts().includes("交还给团队"), { timeout: 10000 });
-  expect(app.texts().some((t) => t.includes("你正在亲自处理"))).toBe(true);
-  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
+  expect(app.texts()).toContain("交还给团队");
+  await app.press("id:taking-over-hand-back");
   await app.waitUntil(() => app.texts().includes("event:handback:mstar-factory:t3a1"), {
     timeout: 10000,
   });
+  await app.press("id:harness-toggle-takeover");
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.texts().includes("event:herdr:hc://local/mstar-factory/t3a1"), {
+    timeout: 10000,
+  });
+});
+
+test("disables online preview button with honest note when hasMStarView is false", async () => {
+  const app = await ready();
+  expect(app.enabled("id:brief-open-mstar-view")).toBe(true);
+  expect(app.shows("id:brief-mstar-unavailable")).toBe(false);
+
+  await app.press("id:harness-toggle-mstar");
+  await app.waitUntil(() => !app.enabled("id:brief-open-mstar-view"), { timeout: 10000 });
+  expect(app.shows("id:brief-mstar-unavailable")).toBe(true);
+  expect(app.texts()).toContain("当前节点暂无在线预览，暂时无法打开。");
+  await app.press("id:brief-open-mstar-view").catch(() => {});
+  expect(app.texts().some((t) => t.includes("event:mstar-view"))).toBe(false);
+
+  await app.press("id:harness-toggle-mstar");
+  await app.waitUntil(() => app.enabled("id:brief-open-mstar-view"), { timeout: 10000 });
+  expect(app.shows("id:brief-mstar-unavailable")).toBe(false);
+});
+
+test("mind adopt preview lists records read-only and adopts only on explicit click", async () => {
+  const app = await ready();
+  await app.press("id:brief-jump-mind");
+  await app.waitUntil(() => app.shows("id:mind-adopt-section"), { timeout: 10000 });
+  expect(app.texts()).toContain("同步用到其他项目");
+  expect(app.shows("id:mind-adopt-preview-list")).toBe(false);
+
+  await app.press("id:mind-adopt-source-factory-source-b");
+  await app.waitUntil(() => app.shows("id:mind-adopt-preview-list"), { timeout: 10000 });
+  expect(app.texts()).toContain("event:adopt-preview:factory-source-b");
+  expect(app.texts()).toContain("提交前先跑类型检查");
+  expect(app.texts()).toContain("发布前核对变更日志");
+  expect(app.texts().some((t) => t.includes("event:adopt-record") || t.includes("event:adopt-entry"))).toBe(false);
+
+  await app.press("id:mind-adopt-item-rec-1");
+  await app.waitUntil(() => app.texts().includes("event:adopt-record:rec-1"), { timeout: 10000 });
+  await app.press("id:mind-adopt-item-ent-2");
+  await app.waitUntil(() => app.texts().includes("event:adopt-entry:ent-2"), { timeout: 10000 });
 });
 
 test("expanding technical details reveals hc address, files, snippet, and diff", async () => {

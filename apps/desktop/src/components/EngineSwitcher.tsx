@@ -151,7 +151,6 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
   });
 
   const selectRow = (row: SwitcherRow): void => {
-    if (selectedEntry() === row.entry) return;
     selectedEntry.set(row.entry);
     if (row.runtime !== null && activeClient !== null) {
       void probeRuntime(activeClient, generation, row.runtime);

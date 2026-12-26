@@ -66,6 +66,25 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
   expectCleanCopy(app.texts());
 });
 
+test("clicking the already-selected row re-runs runtime probe", async () => {
+  const app = await ready();
+  await app.waitUntil(
+    () => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪",
+    { timeout: 10000 },
+  );
+  const countClaudeProbes = () => {
+    const text = app.texts().find((item) => item.startsWith("applied:")) ?? "";
+    const match = /probes:([^ ]*)/.exec(text);
+    const list = match && match[1].length > 0 ? match[1].split(",") : [];
+    return list.filter((entry) => entry === "claude").length;
+  };
+  await app.waitUntil(() => countClaudeProbes() >= 1, { timeout: 10000 });
+  const before = countClaudeProbes();
+  await app.press("id:engine-switcher-row-claude");
+  await app.waitUntil(() => countClaudeProbes() === before + 1, { timeout: 10000 });
+  expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: true });
+});
+
 test("back cancels without applying, preserves selection and closes the client; rescan rescans", async () => {
   const app = await ready();
   await app.waitUntil(() => stateText(app.texts()).includes("discovers:1"), { timeout: 10000 });

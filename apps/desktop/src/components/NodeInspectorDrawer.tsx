@@ -1,6 +1,10 @@
 import { Scroll, Text, View, effect, keymap, signal } from "nsh";
 import { Button } from "nsh/base";
-import type { MindcoreCandidateItem, MindcoreNodeSnapshot } from "../console-state-ports";
+import type {
+  MindcoreAdoptPreview,
+  MindcoreCandidateItem,
+  MindcoreNodeSnapshot,
+} from "../console-state-ports";
 import type {
   CanvasNodeItem,
   CanvasNodeStatus,
@@ -33,6 +37,12 @@ interface NodeInspectorDrawerProps {
   readonly takingOver?: boolean;
   readonly onHandBack?: (node: CanvasNodeItem) => void;
   readonly onConfirmFocus?: () => void;
+  readonly adoptPreview?: MindcoreAdoptPreview | null;
+  readonly adoptSourceFactoryIds?: readonly string[];
+  readonly onAdoptPreview?: (sourceFactoryId: string) => void;
+  readonly onAdopt?: (
+    item: { readonly recordId?: string; readonly entryId?: string },
+  ) => void;
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -189,6 +199,29 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
     return (
       <View class="gap-3">
+        {isTakingOverNode(node) ? (
+          <View
+            testID="taking-over-banner"
+            class="gap-2 rounded-(--radius-md) border border-accent bg-bubble p-3"
+          >
+            <Text class="text-(length:--text-label) font-semibold text-accent">
+              你正在亲自处理，自动推进已暂停
+            </Text>
+            <Button
+              testID="taking-over-hand-back"
+              onPress={() => {
+                if (props.onHandBack) props.onHandBack(node);
+                else props.onTakeoverHerdr(node);
+              }}
+              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-3 py-1 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-accent">
+                交还给团队
+              </Text>
+            </Button>
+          </View>
+        ) : null}
+
         {/* 1. Identity & status */}
         <View
           testID="brief-identity"
@@ -265,13 +298,22 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </Text>
           <Button
             testID="brief-open-mstar-view"
+            disabled={!node.hasMStarView}
             onPress={() => props.onOpenMStarView(node)}
-            class={`min-h-9 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 ${focusRing}`}
+            class={`min-h-9 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 disabled:opacity-40 ${focusRing}`}
           >
             <Text class="text-(length:--text-label) font-semibold text-primary-ink">
               {detailMode() ? "打开在线预览 · MStar View" : "打开在线预览"}
             </Text>
           </Button>
+          {!node.hasMStarView ? (
+            <Text
+              testID="brief-mstar-unavailable"
+              class="text-(length:--text-label) text-ink-faint"
+            >
+              当前节点暂无在线预览，暂时无法打开。
+            </Text>
+          ) : null}
           <View class="flex-row items-center gap-2">
             <Button
               testID="brief-takeover-herdr"
@@ -542,6 +584,69 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             })}
           </View>
         )}
+      </View>
+
+      {/* Cross-factory preference sync: read-only preview, explicit per-item adopt */}
+      <View
+        testID="mind-adopt-section"
+        class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+      >
+        <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+          同步用到其他项目
+        </Text>
+        <Text class="text-(length:--text-label) text-ink-faint">
+          先预览其他项目已记住的经验，确认后再逐条采纳到当前项目。
+        </Text>
+        {(props.adoptSourceFactoryIds ?? []).length === 0 ? (
+          <Text class="text-(length:--text-label) text-ink-faint">
+            当前暂无其他可同步的项目。
+          </Text>
+        ) : (
+          <View class="flex-row flex-wrap gap-2">
+            {(props.adoptSourceFactoryIds ?? []).map((sourceId) => (
+              <Button
+                testID={`mind-adopt-source-${sourceId}`}
+                onPress={() => props.onAdoptPreview?.(sourceId)}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-ink">
+                  预览 {sourceId} 的经验
+                </Text>
+              </Button>
+            ))}
+          </View>
+        )}
+
+        {props.adoptPreview != null ? (
+          <View testID="mind-adopt-preview-list" class="gap-2 pt-1">
+            <Text class="text-(length:--text-label) text-ink-faint">
+              只读预览（共 {props.adoptPreview.records.length} 条），不会自动写入。
+            </Text>
+            {props.adoptPreview.records.map((record) => (
+              <View
+                testID={`mind-adopt-row-${record.id}`}
+                class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised p-2.5"
+              >
+                <Text class="text-(length:--text-label) text-ink">{record.text}</Text>
+                <Button
+                  testID={`mind-adopt-item-${record.id}`}
+                  onPress={() =>
+                    props.onAdopt?.(
+                      record.kind === "record"
+                        ? { recordId: record.id }
+                        : { entryId: record.id },
+                    )
+                  }
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-2.5 py-1 ${focusRing}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-accent">
+                    采纳这条到当前项目
+                  </Text>
+                </Button>
+              </View>
+            ))}
+          </View>
+        ) : null}
       </View>
     </View>
   );

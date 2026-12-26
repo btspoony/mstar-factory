@@ -1,7 +1,7 @@
 import { Text, View, mount, signal } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
-import type { MindcoreNodeSnapshot } from "../console-state-ports";
+import type { MindcoreAdoptPreview, MindcoreNodeSnapshot } from "../console-state-ports";
 import type { CanvasNodeItem, L2DecisionCardItem } from "../console-state-v3";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 
@@ -117,6 +117,7 @@ const actionNotice = signal<string | null>(null);
 const lastEvent = signal("none");
 const detailMode = signal(false);
 const takingOver = signal(false);
+const adoptPreview = signal<MindcoreAdoptPreview | null>(null);
 
 mount(() => (
   <Window
@@ -171,6 +172,16 @@ mount(() => (
         >
           <Text class="text-(length:--text-label) text-ink">takeover</Text>
         </Button>
+        <Button
+          testID="harness-toggle-mstar"
+          onPress={() => {
+            const current = activeNode();
+            if (current !== null) activeNode.set({ ...current, hasMStarView: !current.hasMStarView });
+          }}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">preview</Text>
+        </Button>
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}
         </Text>
@@ -186,6 +197,25 @@ mount(() => (
           actionNotice={actionNotice()}
           detailMode={detailMode()}
           takingOver={takingOver()}
+          adoptPreview={adoptPreview()}
+          adoptSourceFactoryIds={["factory-source-b"]}
+          onAdoptPreview={(sourceId) => {
+            adoptPreview.set({
+              sourceMindId: `mind:${sourceId}`,
+              records: [
+                { id: "rec-1", kind: "record", text: "提交前先跑类型检查" },
+                { id: "ent-2", kind: "entry", text: "发布前核对变更日志" },
+              ],
+            });
+            lastEvent.set(`adopt-preview:${sourceId}`);
+          }}
+          onAdopt={(item) => {
+            lastEvent.set(
+              item.recordId !== undefined
+                ? `adopt-record:${item.recordId}`
+                : `adopt-entry:${item.entryId ?? "none"}`,
+            );
+          }}
           onHandBack={(node) => {
             actionNotice.set("已交还给团队继续处理");
             lastEvent.set(`handback:${node.id}`);
