@@ -330,9 +330,10 @@ fn semver_floor_and_version_parsing() {
 
 #[test]
 fn error_codes_are_closed_and_redacted() {
-    assert_eq!(Code::ALL.len(), 17);
+    assert_eq!(Code::ALL.len(), 18);
     let names: HashSet<&str> = Code::ALL.iter().map(|code| code.as_str()).collect();
-    assert_eq!(names.len(), 17);
+    assert_eq!(names.len(), 18);
+    assert!(names.contains("TIMEOUT"));
 
     let failure = parse(&error::fail(Code::InvalidInput));
     assert_eq!(failure, json!({"ok": false, "code": "INVALID_INPUT"}));
@@ -465,6 +466,233 @@ fn run_capture_truncates_promptly_when_output_exceeds_bound() {
         "stderr truncation took {:?}",
         started.elapsed()
     );
+}
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    path
+}
+
+#[test]
+fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
+    let dir = TempDir::new("path-enrichment");
+    let home = dir.path.join("home");
+    for rel in [
+        ".local/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        ".local/share/fnm/aliases/default/bin",
+        ".nvm/versions/node/v20.11.0/bin",
+        ".nvm/versions/node/v18.20.0/bin",
+    ] {
+        std::fs::create_dir_all(home.join(rel)).unwrap();
+    }
+    let current = OsStr::new("/usr/bin:/usr/bin:/nonexistent-mstar-dir");
+    let path = build_enriched_path(Some(current), Some(&home), None);
+    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let unique: HashSet<&PathBuf> = entries.iter().collect();
+    assert_eq!(unique.len(), entries.len(), "duplicate PATH entries: {entries:?}");
+    assert!(!entries.contains(&PathBuf::from("/nonexistent-mstar-dir")));
+    assert!(!entries.contains(&home.join(".cargo/bin")));
+    let position = |needle: &Path| {
+        entries
+            .iter()
+            .position(|entry| entry == needle)
+            .unwrap_or_else(|| panic!("missing {}", needle.display()))
+    };
+    let ordered = [
+        PathBuf::from("/usr/bin"),
+        home.join(".local/bin"),
+        home.join(".bun/bin"),
+        home.join(".volta/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".asdf/shims"),
+        home.join(".local/share/fnm/aliases/default/bin"),
+        home.join(".nvm/versions/node/v18.20.0/bin"),
+        home.join(".nvm/versions/node/v20.11.0/bin"),
+    ];
+    for pair in ordered.windows(2) {
+        assert!(
+            position(&pair[0]) < position(&pair[1]),
+            "{} should precede {}",
+            pair[0].display(),
+            pair[1].display()
+        );
+    }
+
+    let custom = dir.path.join("custom-nvm");
+    std::fs::create_dir_all(custom.join("versions/node/v22.0.0/bin")).unwrap();
+    let overridden = build_enriched_path(Some(OsStr::new("/usr/bin")), Some(&home), Some(&custom));
+    let overridden_entries: Vec<PathBuf> = std::env::split_paths(&overridden).collect();
+    assert!(overridden_entries.contains(&custom.join("versions/node/v22.0.0/bin")));
+    assert!(!overridden_entries.contains(&home.join(".nvm/versions/node/v20.11.0/bin")));
+}
+
+#[test]
+fn path_enrichment_clean_path_discovers_installed_tools() {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let nvm = std::env::var_os("NVM_DIR").map(PathBuf::from);
+    let clean = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+    let path = build_enriched_path(Some(clean), home.as_deref(), nvm.as_deref());
+    let resolve = |name: &str| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    };
+    for tool in ["hc", "mstar", "herdr-app", "git"] {
+        let found = resolve(tool)
+            .unwrap_or_else(|| panic!("{tool} not discoverable via {}", path.to_string_lossy()));
+        assert!(found.is_file(), "{tool} resolved to non-file {}", found.display());
+    }
+
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let expected = enriched_path();
+    for (label, cmd) in [
+        ("git", git_command(Path::new("."), &["--version"])),
+        ("hc", hc::command(&["--version"])),
+        ("mstar", mstar_cli::command(&["--version"])),
+    ] {
+        let injected = cmd
+            .get_envs()
+            .find(|(key, _)| key.to_str() == Some("PATH"))
+            .and_then(|(_, value)| value);
+        assert_eq!(injected, Some(expected.as_os_str()), "{label} command PATH");
+    }
+}
+
+#[test]
+fn run_capture_timeout_kills_and_reaps_hung_children() {
+    let dir = TempDir::new("timeout");
+    let script = write_script(
+        &dir.path,
+        "hang.sh",
+        "#!/bin/sh\necho $$ > \"$1\"\nexec /bin/sleep 30\n",
+    );
+    let timeout = Duration::from_millis(1000);
+    for (label, kind) in [("capture", 0), ("capture_with_err", 1), ("status", 2)] {
+        let pid_file = dir.path.join(format!("{label}.pid"));
+        let mut cmd = Command::new(&script);
+        cmd.arg(&pid_file);
+        let started = Instant::now();
+        let result = match kind {
+            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
+            1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
+            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
+        };
+        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{label} timeout took {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap_or_else(|error| panic!("{label} pid file: {error}"))
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!process_alive(pid), "{label} left child {pid} alive");
+    }
+
+    assert_eq!(Code::Timeout.as_str(), "TIMEOUT");
+    let rendered = error::render(Err(Code::Timeout));
+    assert_eq!(rendered, json!({"ok": false, "code": "TIMEOUT"}).to_string());
+}
+
+#[test]
+fn orphan_reap_helper_entry() {
+    let Ok(mode) = std::env::var("FACTORY_EXEC_ORPHAN_MODE") else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var("FACTORY_EXEC_ORPHAN_DIR").unwrap());
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{inherited}", dir.join("bin").display());
+    let pid_file = dir.join("pid").to_string_lossy().to_string();
+    match mode.as_str() {
+        "events" => {
+            *hc::TEST_ENV
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hc::HcEnv {
+                vars: vec![("PATH".into(), path), ("FACTORY_TEST_PIDFILE".into(), pid_file)],
+                remove: vec![],
+            });
+            value_of(events::start_hc_events(&json!({"factoryId": "f1"}).to_string()));
+        }
+        "view" => {
+            *mstar_cli::TEST_ENV
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
+                vars: vec![("PATH".into(), path), ("FACTORY_TEST_PIDFILE".into(), pid_file)],
+            });
+            value_of(mstar_cli::view_serve_start(&json!({"lang": "en"}).to_string()));
+        }
+        other => panic!("unknown orphan mode {other}"),
+    }
+    std::fs::write(dir.join("ready"), b"ready").unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[test]
+fn orphan_reap_kills_long_lived_children_after_parent_sigkill() {
+    let exe = std::env::current_exe().unwrap();
+    let view_script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\necho '{\"version\":1,\"command\":\"view.serve\",\"status\":\"ok\",\"code\":\"view.started\",\"exitCode\":0,\"data\":{\"url\":\"http://127.0.0.1:45678/?token=tok-123\",\"lifetime\":\"connection\"}}'\nexec /bin/sleep 60\n";
+    let events_script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
+    for (mode, name, script) in [
+        ("events", "hc", events_script),
+        ("view", "mstar", view_script),
+    ] {
+        let dir = TempDir::new(&format!("orphan-{mode}"));
+        write_script(&dir.path.join("bin"), name, script);
+        let mut helper = Command::new(&exe);
+        helper
+            .arg("orphan_reap_helper_entry")
+            .arg("--nocapture")
+            .env("FACTORY_EXEC_ORPHAN_MODE", mode)
+            .env("FACTORY_EXEC_ORPHAN_DIR", &dir.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = helper.spawn().unwrap();
+        let pid_file = dir.path.join("pid");
+        let ready = dir.path.join("ready");
+        let mut target_pid = None;
+        let started = wait_for(Duration::from_secs(10), || {
+            if !ready.exists() {
+                return false;
+            }
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    target_pid = Some(pid);
+                    return true;
+                }
+            }
+            false
+        });
+        if !started {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{mode} helper did not start");
+        }
+        let target_pid = target_pid.unwrap();
+        assert!(process_alive(target_pid), "{mode} target {target_pid} should be alive");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let reaped = wait_for(Duration::from_secs(5), || !process_alive(target_pid));
+        if !reaped {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", &target_pid.to_string()])
+                .status();
+        }
+        assert!(reaped, "{mode} grandchild {target_pid} survived parent SIGKILL");
+    }
 }
 
 #[test]
@@ -1289,7 +1517,7 @@ fn scratch_dir() -> PathBuf {
     dir
 }
 
-fn wait_for(timeout: Duration, check: impl Fn() -> bool) -> bool {
+fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     loop {
         if check() {

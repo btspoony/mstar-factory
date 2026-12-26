@@ -90,6 +90,7 @@ pub(crate) struct HcEnv {
 pub(crate) fn command(args: &[&str]) -> Command {
     let mut cmd = Command::new("hc");
     cmd.args(args);
+    crate::apply_enriched_path(&mut cmd);
     #[cfg(test)]
     {
         let guard = TEST_ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -110,6 +111,7 @@ fn run_hc(args: &[&str], limit: usize) -> Result<(bool, Vec<u8>, Vec<u8>), Code>
         Ok(triple) => Ok(triple),
         Err(RunFailure::NotFound) => Err(Code::HcNotInstalled),
         Err(RunFailure::Truncated) => Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => Err(Code::Timeout),
         Err(RunFailure::Failed) => Err(Code::HcUnavailable),
     }
 }
@@ -475,6 +477,7 @@ fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> 
         }
         Err(RunFailure::NotFound) => return Err(Code::HcNotInstalled),
         Err(RunFailure::Truncated) => return Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(RunFailure::Failed) => {}
         Ok((false, _)) => {}
     }
@@ -491,6 +494,7 @@ fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> 
             Ok(true) => capabilities.push(capability),
             Ok(false) => return Err(Code::HcVersionUnsupported),
             Err(RunFailure::NotFound) => return Err(Code::HcNotInstalled),
+            Err(RunFailure::Timeout) => return Err(Code::Timeout),
             Err(_) => return Err(Code::HcUnavailable),
         }
     }

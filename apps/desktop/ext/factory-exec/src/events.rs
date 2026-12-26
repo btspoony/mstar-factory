@@ -60,6 +60,7 @@ impl EventBuffer {
 
 struct Subscription {
     child: Arc<Mutex<Option<Child>>>,
+    reaper: crate::OrphanReaper,
     reader: Option<JoinHandle<()>>,
     buffer: Arc<Mutex<EventBuffer>>,
 }
@@ -75,6 +76,7 @@ impl Subscription {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.reaper.stop();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -235,9 +237,16 @@ pub(crate) fn start_hc_events(request_json: &str) -> Outcome {
             Code::IoFailed
         })?;
 
+    let Some(reaper) = crate::OrphanReaper::spawn(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return Err(Code::IoFailed);
+    };
     let sub_id = format!("ev_{:x}", NEXT_SUB.fetch_add(1, Ordering::Relaxed));
     let sub = Subscription {
         child: Arc::new(Mutex::new(Some(child))),
+        reaper,
         reader: Some(reader),
         buffer,
     };

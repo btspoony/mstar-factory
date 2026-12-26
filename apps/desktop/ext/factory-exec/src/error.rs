@@ -1,6 +1,6 @@
 //! The closed error-code vocabulary of `factory-exec`.
 //!
-//! Every refusal is one of seventeen constant codes. A failure result carries nothing else:
+//! Every refusal is one of eighteen constant codes. A failure result carries nothing else:
 //! no host path, PID, stderr, credential or free-form message is ever serialized.
 
 use serde_json::{json, Value};
@@ -25,12 +25,13 @@ pub enum Code {
     WorkerNotFound,
     IoFailed,
     OutputTruncated,
+    Timeout,
 }
 
 impl Code {
     /// Every code, in contract order.
     #[cfg(test)]
-    pub const ALL: [Code; 17] = [
+    pub const ALL: [Code; 18] = [
         Code::InvalidInput,
         Code::RepoNotAttached,
         Code::RepoInvalid,
@@ -48,6 +49,7 @@ impl Code {
         Code::WorkerNotFound,
         Code::IoFailed,
         Code::OutputTruncated,
+        Code::Timeout,
     ];
 
     /// The wire spelling of this code.
@@ -70,6 +72,7 @@ impl Code {
             Code::WorkerNotFound => "WORKER_NOT_FOUND",
             Code::IoFailed => "IO_FAILED",
             Code::OutputTruncated => "OUTPUT_TRUNCATED",
+            Code::Timeout => "TIMEOUT",
         }
     }
 }

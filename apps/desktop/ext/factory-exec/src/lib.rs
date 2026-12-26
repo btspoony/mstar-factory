@@ -5,17 +5,20 @@
 //! managing the locked A-24 worktrees anchored beside that repository, and driving `hc` workers
 //! with the closed seven-label set. There is no generic `exec`, no shell, no arbitrary file
 //! read or write; every answer is JSON text (`{ ok: true, value } | { ok: false, code }`) and
-//! every failure is one of the closed seventeen codes in [`error`].
+//! every failure is one of the closed eighteen codes in [`error`].
 //!
 //! Every process and disk call runs off the engine thread ([`off_thread`]) so the console keeps
 //! painting.
 
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use serde_json::{Map, Value, json};
@@ -268,6 +271,78 @@ async fn fallback<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     receiver.await.ok()
 }
 
+// --- Path enrichment ---------------------------------------------------------------
+
+fn add_existing_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && dir.is_dir() && seen.insert(dir.clone()) {
+        dirs.push(dir);
+    }
+}
+
+fn add_version_bins(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, root: &Path, leaf: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut versions: Vec<PathBuf> = entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect();
+    versions.sort();
+    for version in versions {
+        add_existing_dir(dirs, seen, version.join(leaf));
+    }
+}
+
+/// Builds the enriched `PATH`: inherited entries first, then existing standard user install
+/// directories in a fixed order, deduplicated. Never runs a shell or reads rc/credential files.
+fn build_enriched_path(current: Option<&OsStr>, home: Option<&Path>, nvm_dir: Option<&Path>) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some(current) = current {
+        for dir in std::env::split_paths(current) {
+            add_existing_dir(&mut dirs, &mut seen, dir);
+        }
+    }
+    for dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] {
+        add_existing_dir(&mut dirs, &mut seen, PathBuf::from(dir));
+    }
+    if let Some(home) = home {
+        for rel in [
+            ".local/bin",
+            ".bun/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".yarn/bin",
+            ".volta/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".local/share/fnm/aliases/default/bin",
+            ".fnm/aliases/default/bin",
+        ] {
+            add_existing_dir(&mut dirs, &mut seen, home.join(rel));
+        }
+        add_version_bins(&mut dirs, &mut seen, &home.join(".local/share/fnm/node-versions"), "installation/bin");
+        add_version_bins(&mut dirs, &mut seen, &home.join(".fnm/node-versions"), "installation/bin");
+    }
+    let nvm = nvm_dir
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join(".nvm")));
+    if let Some(nvm) = nvm {
+        add_version_bins(&mut dirs, &mut seen, &nvm.join("versions/node"), "bin");
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
+}
+
+/// The enriched `PATH` every external command inherits.
+pub(crate) fn enriched_path() -> OsString {
+    let current = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let nvm = std::env::var_os("NVM_DIR").map(PathBuf::from);
+    build_enriched_path(current.as_deref(), home.as_deref(), nvm.as_deref())
+}
+
+/// Applies [`enriched_path`] to one command without touching its argument array.
+pub(crate) fn apply_enriched_path(cmd: &mut Command) {
+    cmd.env("PATH", enriched_path());
+}
+
 // --- Bounded process calls ----------------------------------------------------------
 
 /// Why a bounded subprocess call did not produce a complete answer.
@@ -276,7 +351,11 @@ pub(crate) enum RunFailure {
     NotFound,
     Truncated,
     Failed,
+    Timeout,
 }
+
+/// Hard wall-clock limit for every bounded subprocess call.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shared overflow state of the concurrent pipe readers.
 struct StreamState {
@@ -333,24 +412,31 @@ fn spawn_drain<R: Read + Send + 'static>(
         })
 }
 
-/// Waits for the child while watching the readers; an overflow kills and reaps the child before
-/// joining the readers, so a child blocked on a full pipe can never hang the call.
+fn kill_and_join(child: &mut Child, readers: Vec<JoinHandle<Vec<u8>>>) {
+    let _ = child.kill();
+    let _ = child.wait();
+    for reader in readers {
+        let _ = reader.join();
+    }
+}
+
+/// Waits for the child while watching the readers and a wall-clock deadline; an overflow or a
+/// timeout kills and reaps the child before joining the readers, so a child blocked on a full
+/// pipe or sleeping forever can never hang the call.
 fn wait_bounded(
     mut child: Child,
     state: &StreamState,
     readers: Vec<JoinHandle<Vec<u8>>>,
+    deadline: Instant,
 ) -> Result<(bool, Vec<Vec<u8>>), RunFailure> {
     let overflow = || {
         state.truncated.load(Ordering::Acquire) || state.failed.load(Ordering::Acquire)
     };
     let status = loop {
         if overflow() {
-            let _ = child.kill();
-            let _ = child.wait();
-            for reader in readers {
-                let _ = reader.join();
-            }
-            return Err(if state.truncated.load(Ordering::Acquire) {
+            let truncated = state.truncated.load(Ordering::Acquire);
+            kill_and_join(&mut child, readers);
+            return Err(if truncated {
                 RunFailure::Truncated
             } else {
                 RunFailure::Failed
@@ -358,13 +444,15 @@ fn wait_bounded(
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                for reader in readers {
-                    let _ = reader.join();
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_and_join(&mut child, readers);
+                    return Err(RunFailure::Timeout);
                 }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => {
+                kill_and_join(&mut child, readers);
                 return Err(RunFailure::Failed);
             }
         }
@@ -388,7 +476,16 @@ fn wait_bounded(
 /// Runs `cmd` with no stdin or stderr, capturing at most `limit` bytes of stdout. Answers the
 /// exit success flag beside the captured bytes, so a JSON error printed on a non-zero exit stays
 /// readable; over the bound the child is killed and the call is `Truncated`.
-pub(crate) fn run_capture(mut cmd: Command, limit: usize) -> Result<(bool, Vec<u8>), RunFailure> {
+pub(crate) fn run_capture(cmd: Command, limit: usize) -> Result<(bool, Vec<u8>), RunFailure> {
+    run_capture_with_timeout(cmd, limit, DEFAULT_TIMEOUT)
+}
+
+/// [`run_capture`] with an explicit wall-clock limit.
+pub(crate) fn run_capture_with_timeout(
+    mut cmd: Command,
+    limit: usize,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), RunFailure> {
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
@@ -415,15 +512,25 @@ pub(crate) fn run_capture(mut cmd: Command, limit: usize) -> Result<(bool, Vec<u
             return Err(RunFailure::Failed);
         }
     };
-    let (success, mut outputs) = wait_bounded(child, &state, vec![reader])?;
+    let deadline = Instant::now() + timeout;
+    let (success, mut outputs) = wait_bounded(child, &state, vec![reader], deadline)?;
     Ok((success, outputs.pop().unwrap_or_default()))
 }
 
 /// Like [`run_capture`] but keeps bounded stderr too. `hc` prints its JSON error object on
 /// stderr, so callers that map error kinds need it; the bytes are parsed, never echoed.
 pub(crate) fn run_capture_with_err(
+    cmd: Command,
+    limit: usize,
+) -> Result<(bool, Vec<u8>, Vec<u8>), RunFailure> {
+    run_capture_with_err_timeout(cmd, limit, DEFAULT_TIMEOUT)
+}
+
+/// [`run_capture_with_err`] with an explicit wall-clock limit.
+pub(crate) fn run_capture_with_err_timeout(
     mut cmd: Command,
     limit: usize,
+    timeout: Duration,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), RunFailure> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -460,7 +567,8 @@ pub(crate) fn run_capture_with_err(
             return Err(RunFailure::Failed);
         }
     };
-    let (success, outputs) = wait_bounded(child, &state, vec![stdout_reader, stderr_reader])?;
+    let deadline = Instant::now() + timeout;
+    let (success, outputs) = wait_bounded(child, &state, vec![stdout_reader, stderr_reader], deadline)?;
     let mut outputs = outputs.into_iter();
     Ok((
         success,
@@ -480,18 +588,22 @@ pub(crate) fn run_bounded(cmd: Command, limit: usize) -> Result<Vec<u8>, RunFail
 }
 
 /// Runs `cmd` discarding all output and answers whether it exited zero.
-pub(crate) fn run_status(mut cmd: Command) -> Result<bool, RunFailure> {
+pub(crate) fn run_status(cmd: Command) -> Result<bool, RunFailure> {
+    run_status_with_timeout(cmd, DEFAULT_TIMEOUT)
+}
+
+/// [`run_status`] with an explicit wall-clock limit.
+pub(crate) fn run_status_with_timeout(mut cmd: Command, timeout: Duration) -> Result<bool, RunFailure> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            RunFailure::NotFound
-        } else {
-            RunFailure::Failed
-        }
-    })?;
-    child.wait().map(|status| status.success()).map_err(|_| RunFailure::Failed)
+    let child = spawn_child(&mut cmd)?;
+    let state = StreamState {
+        truncated: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+    };
+    let deadline = Instant::now() + timeout;
+    wait_bounded(child, &state, Vec::new(), deadline).map(|(success, _)| success)
 }
 
 /// Builds a `git -C <repo>` command from an argument array, never a shell.
@@ -499,18 +611,26 @@ pub(crate) fn git_command(repo: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo);
     cmd.args(args);
+    apply_enriched_path(&mut cmd);
     cmd
 }
 
 /// Whether one `git` command exits zero.
 pub(crate) fn git_ok(repo: &Path, args: &[&str]) -> Result<bool, Code> {
-    run_status(git_command(repo, args)).map_err(|_| Code::IoFailed)
+    run_status(git_command(repo, args)).map_err(|failure| {
+        if failure == RunFailure::Timeout {
+            Code::Timeout
+        } else {
+            Code::IoFailed
+        }
+    })
 }
 
 /// Stdout of one `git` command, bounded at 1 MiB for small plumbing answers.
 pub(crate) fn git_text(repo: &Path, args: &[&str]) -> Result<String, Code> {
     match run_bounded(git_command(repo, args), 1024 * 1024) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| Code::IoFailed),
+        Err(RunFailure::Timeout) => Err(Code::Timeout),
         Err(_) => Err(Code::IoFailed),
     }
 }
@@ -520,7 +640,42 @@ pub(crate) fn git_text_limited(repo: &Path, args: &[&str], limit: usize) -> Resu
     match run_bounded(git_command(repo, args), limit) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| Code::IoFailed),
         Err(RunFailure::Truncated) => Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => Err(Code::Timeout),
         Err(_) => Err(Code::IoFailed),
+    }
+}
+
+// --- Parent-exit reaping for long-lived children ------------------------------------
+
+/// A lightweight `/bin/sh` watchdog that kills a long-lived child when this process dies.
+///
+/// The watchdog blocks reading a pipe whose write end only this process holds. Any parent
+/// exit, including `SIGKILL`, closes that end, so the watchdog wakes on EOF and kills the
+/// target. A normal stop kills and reaps the watchdog after the child, so it never fires late.
+pub(crate) struct OrphanReaper {
+    watchdog: Child,
+}
+
+impl OrphanReaper {
+    /// Spawns the watchdog for `target_pid`; `None` when `/bin/sh` cannot be spawned.
+    pub(crate) fn spawn(target_pid: u32) -> Option<OrphanReaper> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "while IFS= read -r _; do :; done; kill -KILL \"$1\" 2>/dev/null",
+            "factory-exec-reaper",
+            &target_pid.to_string(),
+        ]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().ok().map(|watchdog| OrphanReaper { watchdog })
+    }
+
+    /// Kills and reaps the watchdog without letting it fire.
+    pub(crate) fn stop(mut self) {
+        let _ = self.watchdog.kill();
+        let _ = self.watchdog.wait();
     }
 }
 

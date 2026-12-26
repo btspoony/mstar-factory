@@ -1,7 +1,7 @@
 /**
  * Typed desktop adapter over the opaque `factory-exec` NSHM. Every native method answers a
  * JSON envelope `{ ok: true, value } | { ok: false, code }`; malformed output, an unknown code
- * or a rejected call maps to `IO_FAILED`, so callers only ever switch on the closed seventeen
+ * or a rejected call maps to `IO_FAILED`, so callers only ever switch on the closed eighteen
  * codes and never see host paths, PIDs or stderr.
  */
 import { nativeModule } from "nsh";
@@ -27,6 +27,7 @@ export const FACTORY_EXEC_CODES = [
   "WORKER_NOT_FOUND",
   "IO_FAILED",
   "OUTPUT_TRUNCATED",
+  "TIMEOUT",
 ] as const;
 
 export type FactoryExecCode = (typeof FACTORY_EXEC_CODES)[number];
@@ -455,6 +456,7 @@ export interface FactoryExecPort {
   worktreeHead(handle: string): Promise<FactoryExecResult<WorktreeHead>>;
   removeWorktree(request: RemoveWorktreeRequest): Promise<FactoryExecResult<RemovedWorktree>>;
   probeHcVersion(): Promise<FactoryExecResult<HcVersion>>;
+  /** @deprecated Use `runSession` instead; retained for V1 compatibility. */
   runWorker(request: RunWorkerRequest): Promise<FactoryExecResult<WorkerInfo>>;
   sendToWorker(request: SendToWorkerRequest): Promise<FactoryExecResult<SendToWorkerResult>>;
   listWorkers(request: ListWorkersRequest): Promise<FactoryExecResult<WorkerList>>;
@@ -505,6 +507,7 @@ export interface FactoryExecNativeModule {
   worktreeHead(worktreeHandle: string): Promise<string>;
   removeWorktree(requestJson: string): Promise<string>;
   probeHcVersion(): Promise<string>;
+  /** @deprecated Use `runSession` instead; retained for V1 compatibility. */
   runWorker(requestJson: string): Promise<string>;
   sendToWorker(requestJson: string): Promise<string>;
   listWorkers(requestJson: string): Promise<string>;
@@ -604,6 +607,7 @@ export function createFactoryExec(options: FactoryExecOptions = {}): LiveFactory
     worktreeHead: (handle) => call("worktreeHead", handle),
     removeWorktree: (request) => call("removeWorktree", JSON.stringify(request)),
     probeHcVersion: () => call("probeHcVersion"),
+    /** @deprecated Use `runSession` instead; retained for V1 compatibility. */
     runWorker: (request) => call("runWorker", JSON.stringify(request)),
     sendToWorker: (request) => call("sendToWorker", JSON.stringify(request)),
     listWorkers: (request) => call("listWorkers", JSON.stringify(request)),

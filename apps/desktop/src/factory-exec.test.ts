@@ -224,8 +224,9 @@ test("the real factory-exec NSHM probes hc and mounts, verifies and detaches a G
   expect(await port.attachRepo("")).toEqual({ ok: false, code: "INVALID_INPUT" });
 });
 
-test("keeps closed 17 error codes, closed 5 Mindcore env keys, and forwards V2 envelope methods", async () => {
-  expect(FACTORY_EXEC_CODES).toHaveLength(17);
+test("keeps closed 18 error codes, closed 5 Mindcore env keys, and forwards V2 envelope methods", async () => {
+  expect(FACTORY_EXEC_CODES).toHaveLength(18);
+  expect(FACTORY_EXEC_CODES).toContain("TIMEOUT");
   expect(MINDCORE_ENV_KEYS).toEqual([
     "MINDCORE_AUTHORITY_ROOT",
     "MINDCORE_JOURNAL_DIR",
@@ -252,6 +253,28 @@ test("keeps closed 17 error codes, closed 5 Mindcore env keys, and forwards V2 e
       }),
   });
   const port = createFactoryExec({ native: fake.native });
+
+  const timeout = await createFactoryExec({
+    native: fakeNative({
+      verifyRepo: async () => JSON.stringify({ ok: false, code: "TIMEOUT" }),
+    }).native,
+  }).verifyRepo("repo_x");
+  expect(timeout).toEqual({ ok: false, code: "TIMEOUT" });
+
+  const legacy = await port.runWorker({
+    worktreeHandle: WORKTREE.worktreeHandle,
+    workerProfile: "omp",
+    task: "legacy",
+    labels: {
+      factory_id: "f1",
+      order_id: "o1",
+      cell_id: "c1",
+      dispatch_id: "d1",
+      session_role: "worker",
+      attempt_no: "1",
+    },
+  });
+  expect(legacy.ok).toBe(true);
 
   const version = await port.probeHcVersion();
   expect(version.ok).toBe(true);
