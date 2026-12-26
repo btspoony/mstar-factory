@@ -4030,6 +4030,8 @@ test("event core outbox cursor retries pending cards after markOutboxDelivered f
     hub.bus.on("hub.outbox", (event) => {
       if (event.status === "delivered") delivered.push(event.cardId);
     });
+    const sceneEvents: SceneEventIR[] = [];
+    hub.subscribeSceneEvents?.((event) => sceneEvents.push(event));
     await hub.whenReady();
     appendOutboxCard(shared, {
       cardId: "card-retry-1",
@@ -4052,6 +4054,7 @@ test("event core outbox cursor retries pending cards after markOutboxDelivered f
       "pending",
       "pending",
     ]);
+    expect(sceneEvents.filter((event) => event.kind === "decision_requested")).toEqual([]);
 
     failMark = false;
     await waitUntil(() => delivered.length === 2);
@@ -4060,6 +4063,20 @@ test("event core outbox cursor retries pending cards after markOutboxDelivered f
       "delivered",
       "delivered",
     ]);
+    appendOutboxCard(shared, {
+      cardId: "card-retry-3",
+      tier: "L2",
+      conclusion: "Third card after retries",
+      body: "Third card after retries",
+      now: nowMs,
+    });
+    await waitUntil(() => delivered.length === 3);
+    expect(delivered).toEqual(["card-retry-1", "card-retry-2", "card-retry-3"]);
+    expect(
+      sceneEvents
+        .filter((event) => event.kind === "decision_requested")
+        .map((event) => event.label),
+    ).toEqual(["Retry after failed mark", "Second retry card", "Third card after retries"]);
     await hub.dispose();
   } finally {
     db.close();

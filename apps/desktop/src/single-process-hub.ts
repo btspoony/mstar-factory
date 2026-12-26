@@ -1300,6 +1300,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           outboxCursor = Math.max(outboxCursor, card.seq);
           continue;
         }
+        if (!markOutboxDelivered(handle, card.seq, now())) continue;
+        outboxCursor = Math.max(outboxCursor, card.seq);
         emitSceneEvent({
           kind: "decision_requested",
           occurredAtMs: now(),
@@ -1307,8 +1309,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           count: 1,
           label: card.conclusion,
         });
-        if (!markOutboxDelivered(handle, card.seq, now())) continue;
-        outboxCursor = Math.max(outboxCursor, card.seq);
         try {
           bus.emit({
             type: "hub.outbox",
