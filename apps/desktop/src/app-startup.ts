@@ -33,7 +33,21 @@ export interface EngineMonitorResult {
 /** Actionable alert copy for an unavailable saved engine; the console stays mounted. */
 export function engineAlertFor(entry: string, monitor: EngineMonitorResult | null): string | null {
   if (monitor === null || monitor.available) return null;
-  return `已保存的驱动引擎「${agentName(entry)}」当前不可用，请在设置中更换驱动引擎或重新登录。`;
+  const name = agentName(entry);
+  switch (monitor.reason) {
+    case "missing":
+      return `已保存的驱动引擎「${name}」未安装或找不到程序，请在设置中更换驱动引擎。`;
+    case "untrusted":
+      return `已保存的驱动引擎「${name}」未通过信任检查，请在设置中更换驱动引擎或完成信任后重试。`;
+    case "auth_unavailable":
+      return `已保存的驱动引擎「${name}」登录失效，请在设置中重新登录或更换驱动引擎。`;
+    case "probe_failed":
+      return `已保存的驱动引擎「${name}」探测失败，请在设置中更换驱动引擎或稍后重试。`;
+    case "not_agentic":
+      return `已保存的驱动引擎「${name}」不支持所需能力，请在设置中更换驱动引擎。`;
+    default:
+      return `已保存的驱动引擎「${name}」当前不可用，请在设置中更换驱动引擎或重新登录。`;
+  }
 }
 
 export function monitorFromDiscovery(
