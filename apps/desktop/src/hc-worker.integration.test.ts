@@ -20,12 +20,13 @@ import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import { factoryRefusalText, petActivityFor, workerActivityFor } from "./console-state";
 import {
   FACTORY_EXEC_CODES,
+  MINDCORE_ENV_KEYS,
   createFactoryExec,
   type AttachedRepo,
   type CreateWorktreeRequest,
   type FactoryExecPort,
   type FactoryExecResult,
-  type RunWorkerRequest,
+  type RunSessionRequest,
   type WorkerInfo,
   type WorktreeInfo,
 } from "./factory-exec";
@@ -111,7 +112,7 @@ interface FakeExecState {
   readonly observed: { readonly step: string; readonly status: string | undefined; readonly baseHead?: string | undefined }[];
   readonly workers: WorkerSnapshot[];
   head: string;
-  failNextRunWorker: boolean;
+  failNextRunSession: boolean;
 }
 
 function ok<T>(value: T): FactoryExecResult<T> {
@@ -124,7 +125,7 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
     observed: [],
     workers: [],
     head: BASE_HEAD,
-    failNextRunWorker: false,
+    failNextRunSession: false,
   };
   const record = (method: string, ...args: readonly unknown[]): void => {
     state.calls.push({ method, args });
@@ -203,15 +204,6 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
     },
     runWorker: async (request) => {
       record("runWorker", request);
-      state.observed.push({
-        step: "runWorker",
-        status: latestIntentStatus(request.labels.factory_id),
-        baseHead: latestBaseHead(),
-      });
-      if (state.failNextRunWorker) {
-        state.failNextRunWorker = false;
-        return { ok: false, code: "HC_UNAVAILABLE" };
-      }
       const info: WorkerInfo = {
         address: WORKER_ADDRESS,
         name: request.name ?? "mf-worker",
@@ -221,6 +213,38 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
       };
       state.workers.push({ address: info.address, name: info.name, state: info.state, labels: info.labels });
       return ok(info);
+    },
+    runSession: async (request: RunSessionRequest) => {
+      record("runSession", request);
+      state.observed.push({
+        step: "runSession",
+        status: latestIntentStatus(request.labels.factory_id),
+        baseHead: latestBaseHead(),
+      });
+      if (state.failNextRunSession) {
+        state.failNextRunSession = false;
+        return { ok: false, code: "HC_UNAVAILABLE" };
+      }
+      const info: WorkerInfo = {
+        address: WORKER_ADDRESS,
+        name: request.name ?? "mf-orche",
+        profile: request.workerProfile ?? "omp",
+        state: "live",
+        labels: { ...request.labels, owner_app: "mstar-factory" },
+      };
+      state.workers.push({ address: info.address, name: info.name, state: info.state, labels: info.labels });
+      return ok({
+        address: info.address,
+        name: info.name,
+        profile: info.profile,
+        mode: request.templateName ? "template" : "interactive",
+        state: info.state,
+        keep: request.keep ?? true,
+        readyWaitMs: 0,
+        isTemplateRun: request.templateName !== undefined,
+        firstMessageSent: null,
+        labels: info.labels,
+      });
     },
     sendToWorker: async (request) => {
       record("sendToWorker", request);
@@ -268,6 +292,7 @@ test(
       brain: fakeBrain(),
       target: TARGET,
       factoryExec: fake.port,
+      dataDir: "/fixture/data",
     });
     try {
       await mounted(hub);
@@ -297,19 +322,27 @@ test(
 
       expect(fake.state.observed).toEqual([
         { step: "createWorktree", status: "pending" },
-        { step: "runWorker", status: "pending", baseHead: BASE_HEAD },
+        { step: "runSession", status: "pending", baseHead: BASE_HEAD },
       ]);
-      const workerRequest = fake.state.calls.find((call) => call.method === "runWorker")?.args[0] as RunWorkerRequest;
-      expect(workerRequest.labels).toEqual({
+      const sessionRequest = fake.state.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
+      expect(sessionRequest.labels).toEqual({
         factory_id: FACTORY,
         order_id: "o1",
         cell_id: "c1",
         dispatch_id: "o1/c1/1",
-        session_role: "worker",
+        session_role: "orche",
         attempt_no: "1",
       });
-      expect(workerRequest.workerProfile).toBe("omp");
-      expect(workerRequest.task).toBe("Add a badge");
+      expect(sessionRequest.workerProfile).toBe("omp");
+      expect(sessionRequest.keep).toBe(true);
+      expect(sessionRequest.worktreeHandle).toBe(WORKTREE_HANDLE);
+      expect(sessionRequest.task).toBe("Add a badge");
+      expect(sessionRequest.mindcoreEnv).toBeDefined();
+      expect(Object.keys(sessionRequest.mindcoreEnv ?? {})).toEqual([...MINDCORE_ENV_KEYS]);
+      for (const key of MINDCORE_ENV_KEYS) {
+        expect(typeof sessionRequest.mindcoreEnv?.[key]).toBe("string");
+        expect((sessionRequest.mindcoreEnv?.[key] ?? "").length).toBeGreaterThan(0);
+      }
       expect(hub.listIntents(FACTORY)[0]).toMatchObject({
         intentId: "o1/c1/1:dispatch",
         status: "applied",
@@ -317,9 +350,9 @@ test(
       });
       const expectedWorker: WorkerSnapshot = {
         address: WORKER_ADDRESS,
-        name: "mf-worker",
+        name: "mf-orche",
         state: "live",
-        labels: { ...workerRequest.labels, owner_app: "mstar-factory" },
+        labels: { ...sessionRequest.labels, owner_app: "mstar-factory" },
       };
       expect(workerEvents).toEqual([{ factoryId: FACTORY, worker: expectedWorker }]);
       expect(alarmEvents).toEqual([]);
@@ -372,7 +405,7 @@ test(
         await hub.removeWorktree({ worktreeHandle: WORKTREE_HANDLE, expectIdentity: IDENTITY }),
       ).toEqual({ ok: true, value: { removed: true } });
 
-      fake.state.failNextRunWorker = true;
+      fake.state.failNextRunSession = true;
       const failed = await hub.dispatchIntent(
         FACTORY,
         {
