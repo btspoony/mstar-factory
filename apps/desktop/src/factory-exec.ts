@@ -48,7 +48,8 @@ export interface AttachedRepo {
 
 type RehydratedRepo =
   | (AttachedRepo & { readonly status: "active" })
-  | { readonly repoHandle: string; readonly status: "stale" };
+  | { readonly repoHandle: string; readonly status: "stale" }
+  | { readonly repoHandle: string; readonly status: "timeout"; readonly code: "TIMEOUT" };
 
 export interface RepoRehydrateEntry {
   readonly repoHandle: string;

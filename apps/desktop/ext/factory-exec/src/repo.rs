@@ -154,22 +154,34 @@ pub(crate) fn rehydrate(entries_json: &str) -> Outcome {
         let object = entry.as_object().ok_or(Code::InvalidInput)?;
         let repo_handle = field_str(object, "repoHandle")?;
         let mut active = None;
+        let mut timed_out = false;
         if let Some(path) = object.get("path").and_then(Value::as_str) {
             if !path.is_empty() && !path.contains('\0') {
-                if let Ok(info) = validate(Path::new(path)) {
-                    if handle("repo", &info.canon) == repo_handle {
-                        register(repo_handle, info.canon.clone());
-                        active = Some(active_value(repo_handle, &info));
+                match validate(Path::new(path)) {
+                    Ok(info) => {
+                        if handle("repo", &info.canon) == repo_handle {
+                            register(repo_handle, info.canon.clone());
+                            active = Some(active_value(repo_handle, &info));
+                        }
                     }
+                    Err(Code::Timeout) => timed_out = true,
+                    Err(_) => {}
                 }
             }
         }
-        match active {
-            Some(value) => results.push(value),
-            None => {
-                unregister(repo_handle);
-                results.push(json!({ "repoHandle": repo_handle, "status": "stale" }));
-            }
+        if let Some(value) = active {
+            results.push(value);
+        } else if timed_out {
+            // A timed-out probe is not evidence that the repository is stale: keep the live
+            // mount registered and report the closed timeout outcome for this entry.
+            results.push(json!({
+                "repoHandle": repo_handle,
+                "status": "timeout",
+                "code": "TIMEOUT",
+            }));
+        } else {
+            unregister(repo_handle);
+            results.push(json!({ "repoHandle": repo_handle, "status": "stale" }));
         }
     }
     Ok(json!({ "results": results }))

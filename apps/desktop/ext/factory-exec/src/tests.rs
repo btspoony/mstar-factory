@@ -554,16 +554,37 @@ fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
 
 #[test]
 fn path_enrichment_clean_path_discovers_installed_tools() {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let nvm = std::env::var_os("NVM_DIR").map(PathBuf::from);
+    let dir = TempDir::new("path-enrichment-tools");
+    let home = dir.path.join("home");
+    let fixtures = [
+        (".local/bin", "hc"),
+        (".bun/bin", "mstar"),
+        (".local/share/mise/shims", "herdr-app"),
+    ];
+    for (rel, tool) in fixtures {
+        write_script(&home.join(rel), tool, "#!/bin/sh\nexit 0\n");
+    }
     let clean = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
-    let path = build_enriched_path(Some(clean), home.as_deref(), nvm.as_deref());
+    let path = build_enriched_path(Some(clean), Some(&home), None);
+    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
     let resolve = |name: &str| {
-        std::env::split_paths(&path)
+        entries
+            .iter()
             .map(|dir| dir.join(name))
             .find(|candidate| candidate.is_file())
     };
-    for tool in ["hc", "mstar", "herdr-app", "git"] {
+    for (rel, tool) in fixtures {
+        let fixture_dir = home.join(rel);
+        assert!(
+            entries.contains(&fixture_dir),
+            "{tool} fixture dir {} missing from enriched PATH",
+            fixture_dir.display()
+        );
+        assert!(
+            fixture_dir.join(tool).is_file(),
+            "{tool} fixture missing at {}",
+            fixture_dir.join(tool).display()
+        );
         let found = resolve(tool)
             .unwrap_or_else(|| panic!("{tool} not discoverable via {}", path.to_string_lossy()));
         assert!(found.is_file(), "{tool} resolved to non-file {}", found.display());
@@ -704,6 +725,124 @@ fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
         );
         let helper = pid_of(&helper_pid);
         wait_dead(&format!("{label} exit"), helper);
+    }
+}
+
+#[test]
+fn run_capture_timeout_kills_detached_setsid_descendants() {
+    let dir = TempDir::new("timeout-detached");
+    let hanging = write_script(
+        &dir.path,
+        "detach-hang.sh",
+        r#"#!/bin/sh
+echo $$ > "$1"
+/usr/bin/perl -MPOSIX=setsid -e 'setsid(); open my $out, ">", $ARGV[0] or exit 1; print $out "$$ ", getpgrp(); close $out; exec "/bin/sleep", "30"' "$2" &
+wait
+"#,
+    );
+    // Generous enough for host scheduling jitter, still far below the 30s sleep.
+    let timeout = Duration::from_millis(2000);
+    let pid_of = |path: &Path| -> u32 {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let helper_info = |path: &Path| -> (u32, u32) {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("missing helper info {}: {error}", path.display()));
+        let mut parts = text.split_whitespace();
+        let pid = parts.next().unwrap().parse().unwrap();
+        let pgid = parts.next().unwrap().parse().unwrap();
+        (pid, pgid)
+    };
+    let wait_dead = |label: &str, pid: u32| {
+        let gone = wait_for(Duration::from_secs(2), || !process_alive(pid));
+        if !gone {
+            let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        assert!(gone, "{label} left helper {pid} alive");
+    };
+
+    for (label, kind) in [("capture", 0), ("capture_with_err", 1), ("status", 2)] {
+        let wrapper_pid_file = dir.path.join(format!("{label}.wrapper.pid"));
+        let helper_info_file = dir.path.join(format!("{label}.helper.info"));
+        let mut cmd = Command::new(&hanging);
+        cmd.arg(&wrapper_pid_file).arg(&helper_info_file);
+        let started = Instant::now();
+        let result = match kind {
+            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
+            1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
+            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
+        };
+        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{label} timeout took {:?}",
+            started.elapsed()
+        );
+        let wrapper = pid_of(&wrapper_pid_file);
+        let (helper, helper_pgid) = helper_info(&helper_info_file);
+        // The wrapper leads its own process group, so a different pgid proves the helper
+        // detached with setsid and cannot be reached by process-group signalling.
+        assert_ne!(
+            helper_pgid, wrapper,
+            "{label} helper did not leave the wrapper's process group"
+        );
+        assert!(!process_alive(wrapper), "{label} left wrapper {wrapper} alive");
+        wait_dead(&format!("{label} detached helper"), helper);
+    }
+}
+
+#[test]
+fn wrapper_exit_leaves_detached_orphan_with_bounded_caller() {
+    let dir = TempDir::new("timeout-detached-orphan");
+    let exiting = write_script(
+        &dir.path,
+        "detach-exit.sh",
+        r#"#!/bin/sh
+/usr/bin/perl -MPOSIX=setsid -e 'setsid(); open my $out, ">", $ARGV[0] or exit 1; print $out "$$ ", getpgrp(); close $out; exec "/bin/sleep", "30"' "$1" &
+exit 0
+"#,
+    );
+    let timeout = Duration::from_millis(1500);
+    for (label, kind) in [("capture", 0), ("status", 1)] {
+        let helper_info_file = dir.path.join(format!("{label}.helper.info"));
+        let mut cmd = Command::new(&exiting);
+        cmd.arg(&helper_info_file);
+        let started = Instant::now();
+        let result = match kind {
+            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
+            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
+        };
+        let elapsed = started.elapsed();
+        match kind {
+            0 => assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}"),
+            _ => assert_eq!(result, Ok(()), "{label}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "{label} caller was not bounded: {elapsed:?}"
+        );
+        assert!(
+            wait_for(Duration::from_secs(2), || helper_info_file.is_file()),
+            "{label} helper never wrote its pid"
+        );
+        let helper: u32 = std::fs::read_to_string(&helper_info_file)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let alive = process_alive(helper);
+        let _ = Command::new("/bin/kill").args(["-KILL", &helper.to_string()]).status();
+        let gone = wait_for(Duration::from_secs(2), || !process_alive(helper));
+        // Documented OS-level limit: once the wrapper exits on its own, a setsid helper is
+        // reparented and can no longer be attributed safely via the ppid chain.
+        assert!(alive, "{label}: detached orphan was unexpectedly reaped");
+        assert!(gone, "{label}: detached orphan {helper} survived cleanup");
     }
 }
 
@@ -1340,6 +1479,40 @@ fn verify_detach_and_rehydrate() {
     assert_eq!(value_of(repo::verify(&repo_handle))["repoHandle"], repo_handle.as_str());
     assert_eq!(code_of(repo::rehydrate("not json")), "INVALID_INPUT");
     assert_eq!(code_of(repo::rehydrate("{}")), "INVALID_INPUT");
+}
+
+#[test]
+fn rehydrate_preserves_timeout_and_keeps_mount_registered() {
+    let repo = TempRepo::new(true);
+    let attached = value_of(repo::attach(repo.repo.to_str().unwrap()));
+    let repo_handle = attached["repoHandle"].as_str().unwrap().to_string();
+
+    let fake = TempDir::new("rehydrate-timeout");
+    let bin = fake.path.join("bin");
+    write_fake_git(&bin, "exec /bin/sleep 30");
+    let entries = json!([
+        {"repoHandle": repo_handle, "path": repo.repo.to_str().unwrap()},
+    ])
+    .to_string();
+    let rehydrated = {
+        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+        let started = Instant::now();
+        let rehydrated = value_of(repo::rehydrate(&entries));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "rehydrate timeout took {:?}",
+            started.elapsed()
+        );
+        rehydrated
+    };
+    let results = rehydrated["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["repoHandle"], repo_handle.as_str());
+    assert_eq!(results[0]["status"], "timeout");
+    assert_eq!(results[0]["code"], "TIMEOUT");
+    // The timed-out probe is not evidence of staleness: the live mount stays registered.
+    assert_eq!(value_of(repo::verify(&repo_handle)), attached);
 }
 
 #[test]

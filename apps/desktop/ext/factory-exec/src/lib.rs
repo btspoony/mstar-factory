@@ -546,11 +546,72 @@ fn kill_process_group(pid: u32) {
         .status();
 }
 
-/// Kills the child's process group so descendants that inherited its pipes die too, then reaps
-/// the direct child.
+/// Every live descendant of `root`, found by walking the process table's parent links. A
+/// descendant that left the process group with `setsid` stays on that chain until its parent
+/// exits; once orphaned it is reparented and cannot be attributed safely without cgroups/pidfd.
+fn descendant_pids(root: u32) -> Vec<u32> {
+    let ps = if Path::new("/bin/ps").exists() { "/bin/ps" } else { "ps" };
+    let Ok(output) = Command::new(ps)
+        .args(["-axo", "pid=,ppid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut links: Vec<(u32, u32)> = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) {
+            if let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) {
+                links.push((pid, ppid));
+            }
+        }
+    }
+    let mut descendants = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, ppid) in &links {
+            if ppid == parent && pid != root && !descendants.contains(&pid) {
+                descendants.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    descendants
+}
+
+/// Sends `SIGKILL` to each snapshotted descendant in one `kill` invocation.
+fn kill_descendants(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "kill -KILL \"$@\" 2>/dev/null",
+        "factory-exec-kill-descendants",
+    ]);
+    for pid in pids {
+        cmd.arg(pid.to_string());
+    }
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Kills the child's process group and any descendants reachable through the parent chain,
+/// including detached (`setsid`) ones, then reaps the direct child. The descendant snapshot is
+/// taken before the direct child dies because its exit would reparent them.
+// shortcut: a detached helper orphaned by a wrapper that already exited on its own is not tracked (macOS lacks cgroups/pidfd); upgrade if an owned process scope is available.
 fn kill_and_reap(child: &mut Child) {
+    let descendants = descendant_pids(child.id());
     kill_process_group(child.id());
     let _ = child.kill();
+    kill_descendants(&descendants);
     let _ = child.wait();
 }
 
@@ -582,9 +643,9 @@ fn join_readers_bounded(
 }
 
 /// Joins readers after a kill without blocking past a short grace. A descendant that left the
-/// process group (`setsid`) can still hold a pipe, so a reader that does not finish is detached
-/// instead of blocking the caller.
-// shortcut: descendants that leave the process group are not signalled; readers detach after the grace, upgrade if a caller must also terminate escaped descendants.
+/// process group (`setsid`) and became orphaned when its parent exited can still hold a pipe, so
+/// a reader that does not finish is detached instead of blocking the caller.
+// shortcut: an orphaned detached descendant of a wrapper that exited on its own is not signalled; readers detach after the grace, upgrade if an owned process scope is available.
 fn join_readers_after_kill(readers: &mut Vec<JoinHandle<Vec<u8>>>) {
     let grace = Instant::now() + READER_JOIN_GRACE;
     if !matches!(
@@ -640,6 +701,8 @@ fn wait_bounded(
         ReaderOutcome::Panicked => return Err(RunFailure::Failed),
         ReaderOutcome::TimedOut => {
             // The direct child exited, but a descendant still holds its pipes past the deadline.
+            // Only descendants that stayed in its process group can be signalled now; a detached
+            // (`setsid`) helper was reparented when the wrapper exited (documented orphan limit).
             kill_process_group(child.id());
             join_readers_after_kill(&mut readers);
             return Err(RunFailure::Timeout);
