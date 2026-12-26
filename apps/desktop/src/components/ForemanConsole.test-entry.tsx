@@ -1,4 +1,5 @@
-import { View, mount, signal } from "nsh";
+import { Text, View, mount, signal } from "nsh";
+import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
@@ -15,10 +16,47 @@ import { describeModelPreference } from "../model-catalog";
 import { agentName } from "../agents-hub-catalog";
 import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { engineAlertFor } from "../app-startup";
-import { createDefaultV3Ports, type MindcoreNodeSnapshot } from "../console-state-ports";
+import { createDefaultV3Ports, type MindcoreNodeSnapshot, type V3UiPorts } from "../console-state-ports";
 import { DEFAULT_ASSISTANT_NAME, createDefaultWorkTemplateSnapshot } from "../console-state-v3";
+import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
 
-function createFakeHub(): SingleProcessHub {
+let sceneSubTotal = 0;
+let sceneUnsubTotal = 0;
+const sceneSubCount = signal(0);
+const sceneUnsubCount = signal(0);
+const takeoverHubLog = signal<readonly string[]>([]);
+const exitLog = signal<readonly string[]>([]);
+const herdrShouldSucceed = signal(false);
+const openUrlShouldFail = signal(false);
+const omitOpenUrl = signal(false);
+const mstarShouldFail = signal(false);
+const hcListCalls = signal(0);
+const takeoverRefuse = signal(false);
+const takeoverReject = signal(false);
+const externalTerminalEnabled = signal(false);
+const prefixExternalActor = {
+  id: "external:local:term-mid/wk-1",
+  address: "term-mid/wk-1",
+  machineId: "local",
+  kind: "external_hc",
+  role: "external",
+  title: "外部前缀终端",
+  statusSummary: "外部联调中",
+  state: "working",
+  takingOver: false,
+  createdMs: null,
+  updatedMs: null,
+  hasMStarView: false,
+} as const;
+
+const pushExitLog = (entry: string): void => {
+  exitLog.set([...exitLog(), entry].slice(-20));
+};
+
+function createFakeHub(options?: {
+  readonly withSceneEvents?: boolean;
+  readonly withPrefixExternalSnapshot?: boolean;
+}): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
   const conversations = new Map<string, ConversationSnapshot["entries"][number][]>();
@@ -49,7 +87,8 @@ function createFakeHub(): SingleProcessHub {
     return entrySeq;
   };
 
-  return {
+  const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  const hubBase: SingleProcessHub = {
     bus,
     store: null as unknown as SingleProcessHub["store"],
     episodes: null,
@@ -89,13 +128,27 @@ function createFakeHub(): SingleProcessHub {
         return { status: "busy" };
       }
       const humanSequence = pushEntry(factoryId, "human", text);
+      if (text.includes("协议块测试")) {
+        pushEntry(
+          factoryId,
+          "foreman",
+          '已核对当前进展，等你确认方向。\n\n```mstar-intent\n{"action":"dispatch","secret":"CONSOLE_SECRET_INTENT"}\n```',
+        );
+        pushEntry(factoryId, "foreman", '```mstar-intent\n{"action":"reply_only"}\n```');
+        return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
+      }
       if (text.includes("告警")) {
         const global = text.includes("全局");
+        const technical = text.includes("英文技术");
         const at = new Date().toISOString();
         const alarm: ForemanAlarm = {
           alarmId: `alarm-${++alarmCounter}`,
           factoryId: global ? null : factoryId,
-          reason: global ? "重启恢复未完成，需要确认状态" : "模型请求超时，需要确认已恢复",
+          reason: technical
+            ? "wake reclaim unproven: worktree running Foreman"
+            : global
+              ? "重启恢复未完成，需要确认状态"
+              : "模型请求超时，需要确认已恢复",
           createdAt: at,
           acknowledgedAt: null,
         };
@@ -253,7 +306,7 @@ function createFakeHub(): SingleProcessHub {
             ? [
                 {
                   address: "wk-1",
-                  name: "console-worker",
+                  name: "看板主线",
                   state: "working",
                   labels: {
                     factory_id: request.factoryId,
@@ -267,6 +320,8 @@ function createFakeHub(): SingleProcessHub {
                     harness: "Claude Code",
                     model: "claude-sonnet-4",
                     worktree: "feat/console-test",
+                    worktree_handle: "wt_console_wk1",
+                    preview_url: "http://127.0.0.1:4321/preview",
                     summary: "执行联调任务中",
                   },
                 },
@@ -283,6 +338,86 @@ function createFakeHub(): SingleProcessHub {
       updatedAt: "2026-12-26T00:00:00.000Z",
     }),
   };
+  return Object.assign(hubBase, {
+    getHcTerminalDetail: async (address: string) => ({
+      ok: true as const,
+      value: {
+        address,
+        created_ms: Date.now() - 125_000,
+        finished_ms: null,
+        status_ms: null,
+        foreground: null,
+        labels: {},
+        keep: true,
+        title: address,
+      },
+    }),
+    worktreeStatus: async (handle: string) => ({
+      ok: true as const,
+      value: {
+        text: handle === "wt_console_wk1" ? " M src/console-worker.ts\n?? src/console-worker.test.ts" : "",
+      },
+    }),
+    diffSummary: async () => ({
+      ok: true as const,
+      value: { statText: "src/console-worker.ts | 12 +++++++++---" },
+    }),
+    readWorker: async (request: { readonly address: string }) => ({
+      ok: true as const,
+      value: { text: `[${request.address}] 正在核对原子写入逻辑\n[${request.address}] 幂等重放检查通过` },
+    }),
+    setTakingOver: async (actorId: string, takingOver: boolean) => {
+      if (takingOver && takeoverReject()) {
+        throw new Error("simulated hub setTakingOver failure");
+      }
+      if (takingOver && takeoverRefuse()) {
+        return { ok: false as const, code: "IO_FAILED" as const };
+      }
+      takeoverHubLog.set([...takeoverHubLog(), `${actorId}:${takingOver ? "on" : "off"}`]);
+      return { ok: true as const, value: { actorId, takingOver } };
+    },
+    ...(options?.withPrefixExternalSnapshot === true
+      ? {
+          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
+            schemaVersion: 1,
+            generatedAtMs: Date.now(),
+            machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+            factories: [],
+            actors: [prefixExternalActor],
+            decisions: [],
+            memories: [],
+            summary: {
+              activeFactories: 0,
+              runningActors: 1,
+              externalActors: 1,
+              pendingDecisions: 0,
+              takingOverActors: 0,
+              blockedActors: 0,
+              filteredNoiseCount: 0,
+            },
+          }),
+        }
+      : {}),
+    ...(options?.withSceneEvents === true
+      ? {
+          subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
+            sceneListeners.add(listener);
+            sceneSubTotal += 1;
+            const count = sceneSubTotal;
+            queueMicrotask(() => sceneSubCount.set(count));
+            return () => {
+              sceneListeners.delete(listener);
+              sceneUnsubTotal += 1;
+              const nextUnsub = sceneUnsubTotal;
+              queueMicrotask(() => sceneUnsubCount.set(nextUnsub));
+            };
+          },
+          emitTestSceneEvent: (event: SceneEventIR) => {
+            for (const listener of sceneListeners) listener(event);
+          },
+        }
+      : {}),
+  }) as unknown as SingleProcessHub;
 }
 
 const initialMinds: Readonly<Record<string, MindcoreNodeSnapshot>> = {
@@ -330,7 +465,117 @@ const switcherClient: AgentsHubEngineClient = {
   close: async () => {},
 };
 
+const baseTestPorts = createDefaultV3Ports({
+  hub: null,
+  initialTemplates: createDefaultWorkTemplateSnapshot(),
+  initialMinds,
+});
+
+const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
+  const base: V3UiPorts = {
+    ...baseTestPorts,
+    mstarView: {
+      open: async (request) => {
+        pushExitLog(`预览桥:${request.nodeId}`);
+        if (mstarShouldFail()) {
+          return { ok: false, connected: false, persisted: false, message: "预览服务暂不可用" };
+        }
+        return {
+          ok: true,
+          connected: true,
+          persisted: false,
+          url: `http://127.0.0.1:4321/view/${request.factoryId}/${request.nodeId}`,
+          message: "预览链接已就绪",
+        };
+      },
+      recordDecision: (request) => baseTestPorts.mstarView.recordDecision(request),
+    },
+    herdr: {
+      focus: async (request) => {
+        pushExitLog(`聚焦终端:${request.address}`);
+        if (!herdrShouldSucceed()) {
+          return baseTestPorts.herdr.focus(request);
+        }
+        return { ok: true, connected: true, persisted: true, message: "已切换到目标工作现场" };
+      },
+    },
+    mindcore: {
+      ...baseTestPorts.mindcore,
+      adoptPreview: async (targetFactoryId, sourceFactoryId) => {
+        pushExitLog(`预览源:${targetFactoryId}->${sourceFactoryId}`);
+        return {
+          ok: true,
+          connected: true,
+          persisted: false,
+          message: "已读取可同步经验预览",
+          preview: {
+            sourceMindId: `mind:${sourceFactoryId}`,
+            records: [
+              { id: "rec-sync-1", kind: "record", text: "跨项目复用提交前自检约定" },
+              { id: "ent-sync-2", kind: "entry", text: "共享发布检查清单" },
+            ],
+          },
+        };
+      },
+      adopt: async (targetFactoryId, sourceMindId, item) => {
+        const itemId = item.recordId ?? item.entryId ?? "none";
+        pushExitLog(`采纳条目:${targetFactoryId}:${itemId}`);
+        return { ok: true, connected: true, persisted: true, message: "已同步一条经验到当前项目" };
+      },
+    },
+    hcObservation: {
+      listAllHcTerminals: async () => {
+        hcListCalls.set(hcListCalls() + 1);
+        return {
+          ok: true,
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "wk-1", name: "看板主线", state: "running", where: "local" },
+            ...(externalTerminalEnabled()
+              ? [
+                  {
+                    address: "ext-term-1",
+                    name: "外部联调终端",
+                    state: "working",
+                    where: "local",
+                  },
+                ]
+              : []),
+          ],
+          message: "已读取终端观测",
+        };
+      },
+      getHcTerminalDetail: async () => ({ ok: true, createdMs: Date.now() - 125_000, message: "已读取详情" }),
+      listHerdrTemplates: async () => ({
+        ok: true,
+        templates: [{ name: "review-checklist", content: "核对测试与回滚方案" }],
+        message: "已读取接管模板",
+      }),
+    },
+  };
+  if (!withOpenUrl) {
+    const { openUrl: _omitted, ...rest } = base;
+    return rest;
+  }
+  return {
+    ...base,
+    openUrl: {
+      open: async (url) => {
+        pushExitLog(`开链:${url}`);
+        if (openUrlShouldFail()) {
+          return { ok: false, connected: false, persisted: false, message: "打开外部链接失败，未获得系统权限" };
+        }
+        return { ok: true, connected: true, persisted: true, message: "已在浏览器打开在线预览" };
+      },
+    },
+  };
+};
+
+const portsWithOpenUrl = buildTestPorts(true);
+const portsWithoutOpenUrl = buildTestPorts(false);
+
 const liveHub = signal<SingleProcessHub | null>(createFakeHub());
+let savedHub: SingleProcessHub | null = null;
 const settingsOpen = signal(false);
 const consoleEngineName = signal("Claude Code");
 const switcherOpen = signal(false);
@@ -370,11 +615,7 @@ mount(() => (
     <View class="relative h-full w-full">
       <ForemanConsole
         hub={liveHub()}
-        ports={createDefaultV3Ports({
-          hub: liveHub(),
-          initialTemplates: createDefaultWorkTemplateSnapshot(),
-          initialMinds,
-        })}
+        ports={omitOpenUrl() ? portsWithoutOpenUrl : portsWithOpenUrl}
         assistantName={assistantName()}
         onRenameAssistant={(next) => assistantName.set(next)}
         engineName={consoleEngineName()}
@@ -415,6 +656,125 @@ mount(() => (
         }}
         engineSwitcherClient={switcherClient}
       />
+      <Text
+        testID="exit-port-log"
+        style={{ position: "absolute", left: 0, bottom: 22, width: 220, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {`${exitLog().join(" ")} ${takeoverHubLog().map((item) => `同步态:${item}`).join(" ")} 终端数:${hcListCalls()} 订阅:${sceneSubCount()}/${sceneUnsubCount()}`}
+      </Text>
+      <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
+        <Button testID="harness-herdr-ok" onPress={() => herdrShouldSucceed.set(!herdrShouldSucceed())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">接</Text>
+        </Button>
+        <Button
+          testID="harness-takeover-refuse"
+          onPress={() => takeoverRefuse.set(!takeoverRefuse())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">拒</Text>
+        </Button>
+        <Button testID="harness-takeover-reject" onPress={() => takeoverReject.set(!takeoverReject())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">抛</Text>
+        </Button>
+        <Button
+          testID="harness-prefix-external"
+          onPress={() => {
+            const next = createFakeHub({ withPrefixExternalSnapshot: true });
+            void next.createFactory("前缀冲突工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">缀</Text>
+        </Button>
+        <Button
+          testID="harness-external-terminals"
+          onPress={() => {
+            externalTerminalEnabled.set(true);
+            const next = createFakeHub();
+            void next.createFactory("外部观察工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">外</Text>
+        </Button>
+        <Button testID="harness-openurl-fail" onPress={() => openUrlShouldFail.set(true)} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">败</Text>
+        </Button>
+        <Button testID="harness-openurl-ok" onPress={() => openUrlShouldFail.set(false)} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">成</Text>
+        </Button>
+        <Button testID="harness-no-openurl" onPress={() => omitOpenUrl.set(!omitOpenUrl())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">缺</Text>
+        </Button>
+        <Button testID="harness-mstar-fail" onPress={() => mstarShouldFail.set(!mstarShouldFail())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">桥</Text>
+        </Button>
+        <Button
+          testID="harness-hub-null"
+          onPress={() => {
+            if (liveHub() !== null) {
+              savedHub = liveHub();
+              liveHub.set(null);
+            }
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">断</Text>
+        </Button>
+        <Button
+          testID="harness-hub-restore"
+          onPress={() => {
+            if (savedHub !== null) {
+              liveHub.set(savedHub);
+              savedHub = null;
+            }
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">续</Text>
+        </Button>
+        <Button
+          testID="harness-scene-hub"
+          onPress={() => {
+            const next = createFakeHub({ withSceneEvents: true });
+            void next.createFactory("场景工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">景</Text>
+        </Button>
+        <Button
+          testID="harness-emit-collab"
+          onPress={() => {
+            (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({
+              id: `se-collab-${Date.now()}`,
+              kind: "actors_collaborating",
+              occurredAtMs: Date.now(),
+            });
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">协</Text>
+        </Button>
+        <Button
+          testID="harness-emit-deliverable"
+          onPress={() => {
+            (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({
+              id: `se-deliver-${Date.now()}`,
+              kind: "deliverable_ready",
+              occurredAtMs: Date.now(),
+            });
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">喜</Text>
+        </Button>
+        <Button testID="harness-alert-missing" onPress={() => engineAlert.set("引擎不可用 reason=missing")} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">失</Text>
+        </Button>
+        <Button testID="harness-alert-untrusted" onPress={() => engineAlert.set("引擎不可用 reason=untrusted")} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">信</Text>
+        </Button>
+      </View>
       {measuredHeights().includes(560) ? (
         <View
           testID="measure-560-seen"

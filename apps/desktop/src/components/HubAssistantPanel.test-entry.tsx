@@ -1,4 +1,5 @@
 import { View, mount, signal, Text } from "nsh";
+import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import {
   DEFAULT_ASSISTANT_NAME,
@@ -21,19 +22,20 @@ const GATE_EVENTS: readonly HubGateEventLine[] = [
 const L1_MESSAGES: readonly HubAssistantL1Item[] = [
   {
     id: "l1-1",
-    at: "14:22",
+    at: "14:21",
     sender: "pm-main",
     title: "阶段简报",
-    text: "mstar-factory 的 CI 缓存隔离补丁已完成验证。",
+    text: "mstar-factory 的 CI 缓存隔离补丁已完成验证。\n\n```mstar-intent\n{\"v\":1,\"action\":\"dispatch\",\"secret\":\"INTENT_PAYLOAD_SECRET\"}\n```\n可以直接查看结果。",
     deliverable: "ci-cache-report.md",
     factoryId: "mstar-factory",
     targetNodeId: "node-ci-1",
   },
 ];
 
-const INITIAL_L2_CARDS: readonly L2DecisionCardItem[] = [
+const INITIAL_L2_CARDS: readonly (L2DecisionCardItem & { readonly at?: string })[] = [
   {
     id: "card-ci",
+    at: "14:22",
     factoryId: "mstar-factory",
     nodeId: "node-ci-1",
     shortLabel: "CI 缓存交付已就绪",
@@ -55,6 +57,7 @@ const INITIAL_L2_CARDS: readonly L2DecisionCardItem[] = [
   },
   {
     id: "card-perm",
+    at: "14:24",
     factoryId: "mstar-factory",
     nodeId: "node-perm-1",
     shortLabel: "跨目录字体权限阻塞",
@@ -79,7 +82,7 @@ const INITIAL_L2_CARDS: readonly L2DecisionCardItem[] = [
 const INITIAL_USER_MESSAGES: readonly HubAssistantUserItem[] = [
   {
     id: "u-1",
-    at: "14:23",
+    at: "14:20",
     text: "帮我看下当前待处理项",
     factoryId: "mstar-factory",
     sender: "user",
@@ -87,7 +90,7 @@ const INITIAL_USER_MESSAGES: readonly HubAssistantUserItem[] = [
   {
     id: "a-1",
     at: "14:23",
-    text: "已整理 2 张 L2 拍板卡，均无预选默认项。",
+    text: "已整理好 2 件事等你拿主意，都没有预选默认项。\n\n```mstar-intent\n{\"action\":\"reply_only\"}\n```",
     factoryId: "mstar-factory",
     sender: "assistant",
     badge: "已写入 hub_inbox",
@@ -136,13 +139,16 @@ const SEGMENTS: readonly [
 ];
 
 const assistantName = signal(DEFAULT_ASSISTANT_NAME);
-const l2Cards = signal<readonly L2DecisionCardItem[]>(INITIAL_L2_CARDS);
+const l1Messages = signal<readonly HubAssistantL1Item[]>(L1_MESSAGES);
+const l2Cards = signal<readonly (L2DecisionCardItem & { readonly at?: string })[]>(INITIAL_L2_CARDS);
 const userMessages = signal<readonly HubAssistantUserItem[]>(INITIAL_USER_MESSAGES);
 const draft = signal("");
 const contextOpen = signal(false);
 const lastJump = signal("none");
 const settingsOpened = signal(0);
 const lastRenamed = signal("none");
+const detailMode = signal(false);
+const focusComposerSeq = signal(0);
 
 mount(() => (
   <Window
@@ -162,16 +168,78 @@ mount(() => (
         <Text testID="probe-renamed" class="text-(length:--text-label) text-ink-faint">
           {`renamed:${lastRenamed()}`}
         </Text>
+        <Button testID="probe-toggle-detail" onPress={() => detailMode.set(!detailMode())}>
+          <Text class="text-(length:--text-label) text-ink">{detailMode() ? "detail:on" : "detail:off"}</Text>
+        </Button>
+        <Button testID="probe-focus-composer" onPress={() => focusComposerSeq.set(focusComposerSeq() + 1)}>
+          <Text class="text-(length:--text-label) text-ink">focus</Text>
+        </Button>
+        <Button
+          testID="probe-same-minute"
+          onPress={() => {
+            const baseMs = Date.parse("2026-12-26T14:32:00.000Z");
+            l1Messages.set([
+              {
+                id: "l1-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 10_000,
+                sender: "pm-main",
+                text: "同分钟助理简报回复",
+                factoryId: "mstar-factory",
+                targetNodeId: null,
+              },
+            ]);
+            userMessages.set([
+              {
+                id: "u-later-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 20_000,
+                text: "同分钟用户追问消息",
+                factoryId: "mstar-factory",
+                sender: "user",
+              },
+              {
+                id: "u-first-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 5_000,
+                text: "同分钟用户首发消息",
+                factoryId: "mstar-factory",
+                sender: "user",
+              },
+            ]);
+            l2Cards.set([
+              {
+                ...INITIAL_L2_CARDS[0]!,
+                id: "card-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 30_000,
+                title: "同分钟拍板决策卡",
+              },
+              {
+                ...INITIAL_L2_CARDS[1]!,
+                id: "card-untimed",
+                at: "",
+                resolvedAt: null,
+                title: "无时间戳拍板卡",
+              },
+            ]);
+          }}
+        >
+          <Text class="text-(length:--text-label) text-ink">same-minute</Text>
+        </Button>
       </View>
 
       <HubAssistantPanel
         assistantName={assistantName()}
         engineLabel="OMP (oh-my-pi) · 默认"
         gateEvents={GATE_EVENTS}
-        l1Messages={L1_MESSAGES}
+        l1Messages={l1Messages()}
         l2Cards={l2Cards()}
         userMessages={userMessages()}
         draft={draft()}
+        detailMode={detailMode()}
+        focusComposerSeq={focusComposerSeq()}
+        hint={{ kind: "ok", icon: "✓", text: "看板已同步" }}
         highlightedL2Id="card-ci"
         quickChips={["汇报待归并候选"]}
         onRename={(next) => {

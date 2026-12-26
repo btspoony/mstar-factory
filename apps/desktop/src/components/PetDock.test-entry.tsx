@@ -2,6 +2,14 @@ import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button } from "nsh/base";
 import { PetDock, type PetActivity } from "./PetDock";
+import { PET_CUE_LABELS } from "../console-state-scene";
+import type { PetCue, PetCueKind } from "./scene-ir-contract";
+import {
+  DEFAULT_PET_SKIN_RENDERER,
+  DEFAULT_PET_THEMES,
+  type PetSkinRenderer,
+  type PetThemeConfig,
+} from "./pet-skin";
 
 const ACTIVITIES: Record<string, PetActivity> = {
   idle: { mode: "idle", label: "待命", count: 0 },
@@ -25,6 +33,29 @@ const ACTIVITIES: Record<string, PetActivity> = {
 const activity = signal<PetActivity>(ACTIVITIES.idle);
 const assistantName = signal<string | undefined>(undefined);
 const opens = signal(0);
+const cueOverride = signal<PetCue | undefined>(undefined);
+const skinEnabled = signal(false);
+const themeOverride = signal<PetThemeConfig | undefined>(undefined);
+const drawSnapshot = signal("none");
+
+let lastDraw = "none";
+const recordingSkin: PetSkinRenderer = {
+  id: "recording-skin",
+  draw(cx, size, cue, theme) {
+    lastDraw = `${cue}|${theme.id}|${size.width}x${size.height}`;
+    DEFAULT_PET_SKIN_RENDERER.draw(cx, size, cue, theme);
+    queueMicrotask(() => drawSnapshot.set(lastDraw));
+  },
+};
+
+const CUE_BUTTONS: readonly { readonly testID: string; readonly kind: PetCueKind }[] = [
+  { testID: "pet-cue-idle", kind: "idle" },
+  { testID: "pet-cue-working", kind: "working" },
+  { testID: "pet-cue-collaborating", kind: "collaborating" },
+  { testID: "pet-cue-deliverable", kind: "deliverable_ready" },
+  { testID: "pet-cue-needs-control", kind: "needs_control" },
+  { testID: "pet-cue-taking-over", kind: "taking_over" },
+];
 
 mount(() => (
   <Window
@@ -38,10 +69,66 @@ mount(() => (
         onOpenConsole={() => opens.set(opens() + 1)}
         activity={activity()}
         assistantName={assistantName()}
+        cue={cueOverride()}
+        skinRenderer={skinEnabled() ? recordingSkin : undefined}
+        theme={themeOverride()}
       />
-      <Text testID="pet-opens" class="absolute right-0 top-0 text-(length:--text-label) text-ink">
-        {`opens:${opens()}`}
-      </Text>
+      <View
+        style={{ position: "absolute", left: 0, top: 0, opacity: 0, pointerEvents: "none" }}
+      >
+        <Text testID="pet-draw-snapshot">{drawSnapshot()}</Text>
+        <Text testID="pet-opens">{`opens:${opens()}`}</Text>
+      </View>
+      <View class="absolute left-0 right-0 top-4 flex-row justify-between">
+        {CUE_BUTTONS.map((item) => (
+          <Button
+            testID={item.testID}
+            accessibilityLabel={item.kind}
+            onPress={() => {
+              cueOverride.set({ kind: item.kind, label: PET_CUE_LABELS[item.kind] });
+              skinEnabled.set(true);
+            }}
+            class="h-3 w-2 items-center justify-center bg-bubble"
+          >
+            <Text class="text-(length:--text-label) text-ink" />
+          </Button>
+        ))}
+      </View>
+      <View class="absolute bottom-4 left-0 flex-row gap-1">
+        <Button
+          testID="pet-enable-skin"
+          onPress={() => skinEnabled.set(true)}
+          class="h-3 w-4 items-center justify-center bg-bubble"
+        >
+          <Text class="text-(length:--text-label) text-ink">s</Text>
+        </Button>
+        <Button
+          testID="pet-alt-theme"
+          onPress={() => {
+            themeOverride.set(DEFAULT_PET_THEMES[1]);
+            skinEnabled.set(true);
+          }}
+          class="h-3 w-4 items-center justify-center bg-bubble"
+        >
+          <Text class="text-(length:--text-label) text-ink">t</Text>
+        </Button>
+        <Button
+          testID="pet-both-badges"
+          onPress={() => {
+            cueOverride.set(undefined);
+            activity.set({
+              mode: "needs-attention",
+              label: "待我处理",
+              count: 2,
+              activeWorkers: 2,
+              pendingLabel: "2 项待拍板",
+            });
+          }}
+          class="h-3 w-4 items-center justify-center bg-bubble"
+        >
+          <Text class="text-(length:--text-label) text-ink">b</Text>
+        </Button>
+      </View>
       <View class="absolute bottom-0 left-0 right-0 flex-row justify-between">
         <Button
           testID="pet-activity-idle"

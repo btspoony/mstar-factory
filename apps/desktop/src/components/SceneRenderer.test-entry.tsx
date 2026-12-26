@@ -1,0 +1,231 @@
+import { Text, View, mount, signal } from "nsh";
+import type { JSX } from "nsh";
+import { Button } from "nsh/base";
+import { Window } from "nsh/desktop";
+import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
+import {
+  registerSceneRenderer,
+  sceneRendererById,
+  type SceneRenderActions,
+  type SceneRenderer,
+  type SceneRendererId,
+} from "./SceneRenderer";
+
+const NOW = 1_735_193_000_000;
+
+const SAMPLE_IR: FactorySceneIR = {
+  schemaVersion: 1,
+  generatedAtMs: NOW,
+  machines: [
+    { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected", endpointHint: "127.0.0.1:50981" },
+    { id: "local-mini", ownerLabel: "工作室 Mini", rawName: "local-mini", kind: "lan", status: "connected", endpointHint: "100.108.6.56" },
+    { id: "gcp-vps", ownerLabel: "云端主机", rawName: "gcp-vps", kind: "tailscale", status: "connected", endpointHint: "mstar.tailnet.ts.net" },
+  ],
+  factories: [
+    { id: "f-1", name: "一号项目", repoDisplayName: "mstar-factory", activeActorCount: 1, pendingDecisionCount: 1, takingOverCount: 1 },
+  ],
+  actors: [
+    {
+      id: "a-orche",
+      address: "local/hc-orche-1",
+      machineId: "local",
+      factoryId: "f-1",
+      kind: "managed_orche",
+      role: "orche",
+      title: "首页视觉方向打磨",
+      statusSummary: "正在统筹首页视觉方向",
+      state: "working",
+      takingOver: false,
+      createdMs: NOW - 125_000,
+      updatedMs: NOW,
+      branch: "feat/home-visual",
+      engineProfile: "OMP",
+      modelName: "default-high",
+      previewUrl: "http://127.0.0.1:4173/orche",
+      hasMStarView: true,
+      bundleId: "bundle-778",
+      prRef: "PR-42",
+    },
+    {
+      id: "a-worker",
+      address: "local-mini/hc-pm-2",
+      machineId: "local-mini",
+      factoryId: "f-1",
+      parentId: "a-orche",
+      kind: "managed_subagent",
+      role: "pm",
+      title: "移动端配色核对",
+      statusSummary: "有两套配色等你挑一套",
+      state: "waiting_decision",
+      takingOver: false,
+      createdMs: NOW - 65_000,
+      updatedMs: NOW,
+      branch: "feat/color",
+      modelName: "claude-sonnet-4",
+      hasMStarView: false,
+    },
+    {
+      id: "a-taking",
+      address: "gcp-vps/hc-take-3",
+      machineId: "gcp-vps",
+      kind: "external_hc",
+      role: "mgr",
+      title: "夜间巡检报告复核",
+      statusSummary: "你已接管现场",
+      state: "taking_over",
+      takingOver: true,
+      createdMs: null,
+      updatedMs: null,
+      hasMStarView: false,
+    },
+    {
+      id: "a-blocked",
+      address: "local/hc-drt-4",
+      machineId: "local",
+      kind: "managed_subagent",
+      role: "drt",
+      title: "接口文档专项整理",
+      statusSummary: "缺少一份输入文档",
+      state: "blocked",
+      takingOver: false,
+      createdMs: null,
+      updatedMs: null,
+      hasMStarView: false,
+    },
+    {
+      id: "a-done",
+      address: "local/hc-drt-5",
+      machineId: "local",
+      kind: "managed_subagent",
+      role: "drt",
+      title: "图标资源归档",
+      statusSummary: "已全部归档完成",
+      state: "done",
+      takingOver: false,
+      createdMs: null,
+      updatedMs: null,
+      hasMStarView: false,
+    },
+  ],
+  decisions: [
+    {
+      id: "d-1",
+      factoryId: "f-1",
+      actorId: "a-worker",
+      title: "首页主色调选暖色还是冷色？",
+      summary: "两套视觉方向都已出预览，按你的审美挑一个。",
+      options: [
+        { id: "warm", label: "暖色更有活力", impactSummary: "首页按钮与强调色偏暖橙" },
+        { id: "cool", label: "冷色更沉稳", impactSummary: "首页按钮与强调色偏海蓝" },
+      ],
+      createdMs: NOW - 60_000,
+      previewUrl: "http://127.0.0.1:4173/decision",
+      bundleId: "bundle-dec-9",
+      prRef: "PR-99",
+      key: "decision-home-tone",
+      revision: 3,
+    },
+  ],
+  memories: [
+    {
+      scope: "factory",
+      factoryId: "f-1",
+      label: "一号项目记忆库",
+      rev: 12,
+      rememberedCount: 8,
+      pendingCount: 2,
+      notes: ["喜欢简洁排版"],
+      candidates: [
+        { id: "mc-1", scope: "factory", factoryId: "f-1", summary: "偏好留白多一点", kind: "preference", principal: "owner", source: "capture", status: "pending" },
+      ],
+      liveConnected: true,
+    },
+  ],
+  summary: {
+    activeFactories: 1,
+    runningActors: 1,
+    externalActors: 1,
+    pendingDecisions: 1,
+    takingOverActors: 1,
+    blockedActors: 1,
+    filteredNoiseCount: 6,
+  },
+};
+
+const SAMPLE_EVENTS: readonly SceneEventIR[] = [
+  { id: "ev-1", kind: "actor_progressed", occurredAtMs: NOW - 1000, actorId: "a-orche", label: "首页布局已推进" },
+];
+
+const themeId = signal<SceneRendererId>("factory-soft-dashboard");
+const detailMode = signal(false);
+const useCustomTheme = signal(false);
+const actionLog = signal<readonly string[]>([]);
+
+const record = (entry: string) => actionLog.set([...actionLog(), entry]);
+
+const ACTIONS: SceneRenderActions = {
+  onSelectActor: (actorId) => record(`select-actor:${actorId}`),
+  onSelectDecision: (decisionId) => record(`select-decision:${decisionId}`),
+  onSelectMemory: (factoryId) => record(`select-memory:${factoryId}`),
+  onOpenPreview: (url) => record(`preview:${url}`),
+  onTakeOver: (actorId) => record(`takeover:${actorId}`),
+  onHandBack: (actorId) => record(`handback:${actorId}`),
+  onJumpDecision: (decisionId) => record(`jump-decision:${decisionId}`),
+};
+
+const CUSTOM_THEME: SceneRenderer = {
+  id: "custom-pixel-room",
+  label: "像素小屋原型",
+  render(ir, _events, actions, _isDetail): JSX.Element {
+    return (
+      <View testID="scene-custom-theme" class="gap-2 p-3">
+        <Text class="text-ink">{`自定义小屋看到 ${ir.actors.length} 个事项与 ${ir.decisions.length} 件拍板`}</Text>
+        <Button
+          testID="custom-theme-pick"
+          accessibilityLabel="选择首个事项"
+          onPress={() => actions.onSelectActor(ir.actors[0].id)}
+          class="rounded-(--radius-sm) border border-edge px-2 py-1"
+        >
+          <Text class="text-accent">选首个事项</Text>
+        </Button>
+      </View>
+    );
+  },
+};
+
+registerSceneRenderer(CUSTOM_THEME);
+
+mount(() => (
+  <Window
+    id="scene-renderer-test"
+    title="SceneRenderer test"
+    defaultSize={{ width: 980, height: 760 }}
+    minSize={{ width: 720, height: 560 }}
+  >
+    <View class="h-full w-full bg-surface">
+      <View class="flex-row flex-wrap items-center gap-1 border-b border-edge bg-surface-raised px-2 py-1">
+        <Button testID="btn-theme-dashboard" accessibilityLabel="切换到全局看板主题" onPress={() => { useCustomTheme.set(false); themeId.set("factory-soft-dashboard"); }}>
+          <Text class="text-(length:--text-label) text-ink">切看板主题</Text>
+        </Button>
+        <Button testID="btn-theme-list" accessibilityLabel="切换到列表主题" onPress={() => { useCustomTheme.set(false); themeId.set("plain-list"); }}>
+          <Text class="text-(length:--text-label) text-ink">切列表主题</Text>
+        </Button>
+        <Button testID="btn-detail-mode" accessibilityLabel="切换显示详情" onPress={() => detailMode.set(!detailMode())}>
+          <Text class="text-(length:--text-label) text-ink">显示详情</Text>
+        </Button>
+        <Button testID="btn-custom-theme" accessibilityLabel="渲染扩展主题" onPress={() => useCustomTheme.set(true)}>
+          <Text class="text-(length:--text-label) text-ink">扩展主题</Text>
+        </Button>
+      </View>
+      <Text testID="harness-meta" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
+        {`${CUSTOM_THEME.id}:${sceneRendererById(CUSTOM_THEME.id).label}`}
+      </Text>
+      <Text testID="action-log" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
+        {actionLog().join("|") || "none"}
+      </Text>
+      {useCustomTheme()
+        ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())
+        : sceneRendererById(themeId()).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())}
+    </View>
+  </Window>
+));

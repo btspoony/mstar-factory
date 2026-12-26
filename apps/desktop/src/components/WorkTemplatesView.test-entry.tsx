@@ -24,6 +24,7 @@ const changeEngineCount = signal(0);
 const openModelCount = signal(0);
 const openFullCount = signal(0);
 const renamedLog = signal("none");
+const detailMode = signal(false);
 
 mount(() => (
   <Window
@@ -83,6 +84,13 @@ mount(() => (
         <Text class="text-(length:--text-label) text-ink-faint">
           {`renamed:${renamedLog()}`}
         </Text>
+        <Button
+          testID="toggle-detail-mode"
+          onPress={() => detailMode.set(!detailMode())}
+          class="min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">详情开关</Text>
+        </Button>
         <Text class="text-(length:--text-label) text-ink-faint">
           {`engine:${changeEngineCount()}|model:${openModelCount()}|full:${openFullCount()}`}
         </Text>
@@ -92,6 +100,7 @@ mount(() => (
         <WorkTemplatesView
           snapshot={snapshot()}
           saveNotice={saveNotice()}
+          detailMode={detailMode()}
           onChangeRoleCard={(id, patch) => {
             const current = snapshot();
             lastRoleEvent.set(`${id}:${patch.harness ?? ""}:${patch.model ?? ""}`);
@@ -129,6 +138,7 @@ mount(() => (
           catalogTier="catalog · 已就绪"
           modelSummary="当前模型：default-high"
           mindcoreLiveConnected={mindcoreConnected()}
+          detailMode={detailMode()}
           onRenameAssistant={(nextName) => {
             assistantName.set(nextName);
             renamedLog.set(nextName);

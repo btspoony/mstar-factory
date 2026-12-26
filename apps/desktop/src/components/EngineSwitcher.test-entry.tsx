@@ -16,6 +16,7 @@ const cancels = signal(0);
 const closes = signal(0);
 const discovers = signal(0);
 const probed = signal("none");
+const probeCalls = signal<readonly string[]>([]);
 
 const fakeClient: AgentsHubEngineClient = {
   async discover(): Promise<AgentsHubDiscoveryView> {
@@ -50,6 +51,7 @@ const fakeClient: AgentsHubEngineClient = {
   },
   async probeFor(runtime) {
     probed.set(runtime.entry);
+    probeCalls.set([...probeCalls(), runtime.entry]);
     if (runtime.entry === "codex") {
       throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
     }
@@ -77,7 +79,7 @@ mount(() => (
           <Text class="text-(length:--text-label) text-accent">reopen</Text>
         </Button>
         <Text testID="fixture-state" class="text-(length:--text-label) text-ink-dim">
-          {`applied:${applied()} cancels:${cancels()} closes:${closes()} discovers:${discovers()} probed:${probed()}`}
+          {`applied:${applied()} cancels:${cancels()} closes:${closes()} discovers:${discovers()} probed:${probed()} probes:${probeCalls().join(",")}`}
         </Text>
       </View>
       <View class="relative flex-1">

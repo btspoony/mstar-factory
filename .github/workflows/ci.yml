@@ -72,7 +72,9 @@ jobs:
           nsh test src/foreman-console.integration.test.ts
           nsh test src/factory-exec.test.ts
           nsh test src/components/RepoMountPanel.test.tsx
-          nsh test src/components/WorkerPanel.test.tsx
+          nsh test src/console-state-scene.test.ts
+          nsh test src/console-state-copy.test.ts
+          nsh test src/components/SceneRenderer.test.tsx
           nsh test src/hc-worker.integration.test.ts
           nsh test src/mindcore-bridge.test.ts
           nsh test src/hc-events.test.ts

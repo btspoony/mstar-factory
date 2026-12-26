@@ -27,6 +27,7 @@ const lastEvent = signal("none");
 const liveRev = signal(7);
 const surfacePinned = signal(false);
 const surfaceDismissed = signal(false);
+const detailMode = signal(false);
 
 const SAMPLE_CLUSTERS: readonly FactoryClusterItem[] = [
   {
@@ -343,6 +344,9 @@ mount(() => (
         <Button testID="toggle-narrow" onPress={() => narrow.set(!narrow())}>
           <Text class="text-(length:--text-label) text-ink">narrow</Text>
         </Button>
+        <Button testID="toggle-detail-mode" onPress={() => detailMode.set(!detailMode())}>
+          <Text class="text-(length:--text-label) text-ink">detail</Text>
+        </Button>
         <Text testID="last-event" class="text-(length:--text-label) text-accent">
           {lastEvent()}
         </Text>
@@ -357,6 +361,7 @@ mount(() => (
           panX={panX()}
           panY={panY()}
           narrow={narrow()}
+          detailMode={detailMode()}
           dynamicSurfaceContext={SURFACE_CTX}
           petSentinel={{
             bubble: SAMPLE_BUBBLE,
@@ -394,6 +399,7 @@ mount(() => (
           panX={panX()}
           panY={panY()}
           narrow={narrow()}
+          detailMode={detailMode()}
           dynamicSurfaceContext={SURFACE_CTX}
           dynamicSurfaces={dynamicSurfaces()}
           liveSource={liveSource()}
@@ -450,6 +456,7 @@ mount(() => (
         <ListFallbackView
           clusters={SAMPLE_CLUSTERS}
           pendingL2Cards={SAMPLE_L2_CARDS}
+          detailMode={detailMode()}
           onInspectNode={(nodeId, inspectMode) =>
             lastEvent.set(`list-inspect:${inspectMode}:${nodeId}`)
           }

@@ -13,6 +13,7 @@ import {
   TASK_ROUTING_ROWS,
   countLeafRoleOverrides,
 } from "../console-state-v3";
+import { bossRoleLabel } from "../console-state-copy";
 
 interface WorkTemplatesViewProps {
   readonly snapshot: WorkTemplateSnapshot;
@@ -26,7 +27,15 @@ interface WorkTemplatesViewProps {
   ) => void;
   readonly onSave?: () => void;
   readonly saveNotice?: string | null;
+  readonly detailMode?: boolean;
 }
+
+const BOSS_ROLE_NOTES: Readonly<Record<RoleCardId, string>> = {
+  foreman: "帮你统筹各个项目和产线，只把重要进展和需要你拍板的事带过来。",
+  pm: "负责把具体功能和交付任务往前推进。",
+  mgr: "负责独立检查成果质量、核对事实和排查风险。",
+  drt: "处理小修小补、专项评审和定向任务。",
+};
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 
@@ -72,8 +81,12 @@ function chipTextClass(active: boolean, disabled = false): string {
  * and exposes local template markdown files strictly as a collapsed read-only preview.
  */
 export function WorkTemplatesView(props: WorkTemplatesViewProps) {
-  const advancedOpen = signal(false);
+  const advancedOverride = signal<boolean | null>(null);
   const importedOpen = signal(false);
+  const detailMode = () => props.detailMode === true;
+  const advancedShown = () => advancedOverride() ?? detailMode();
+  const bossTitle = (id: RoleCardId) => bossRoleLabel(id, false);
+  const expertTitle = (id: RoleCardId) => (id === "foreman" ? "Foreman (orche)" : id);
 
   const overrideCount = () => countLeafRoleOverrides(props.snapshot.leafRoles);
   const isDirty = () => props.snapshot.dirtyCount > 0;
@@ -92,10 +105,10 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
         <View class="flex-row flex-wrap items-center justify-between gap-2">
           <View class="min-w-0 flex-1 gap-0.5">
             <Text class="text-(length:--text-copy) font-semibold text-ink">
-              {card.title}
+              {detailMode() ? expertTitle(card.id) : bossTitle(card.id)}
             </Text>
             <Text class="text-(length:--text-label) text-ink-faint">
-              {card.note}
+              {detailMode() ? `${bossTitle(card.id)} · ${card.note}` : BOSS_ROLE_NOTES[card.id]}
             </Text>
           </View>
           <View class="shrink-0 rounded-(--radius-full) border border-edge bg-surface px-2.5 py-0.5">
@@ -105,7 +118,14 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </View>
         </View>
 
+        {!detailMode() ? (
+          <Text class="text-(length:--text-label) text-ink-faint">
+            默认按推荐方式安排，无需手动调整。
+          </Text>
+        ) : null}
+
         {/* Engine selector chips */}
+        {detailMode() ? (
         <View class="gap-1.5">
           <Text class="text-(length:--text-label) text-ink-faint">
             驱动引擎
@@ -137,8 +157,10 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
             })}
           </View>
         </View>
+        ) : null}
 
         {/* Model selector chips */}
+        {detailMode() ? (
         <View class="gap-1.5">
           <Text class="text-(length:--text-label) text-ink-faint">
             默认模型
@@ -167,25 +189,28 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
             })}
           </View>
         </View>
+        ) : null}
 
         {/* Collapsed 12-seat expert override accordion inside the drt card */}
         {card.id === "drt" ? (
           <View class="gap-2.5 border-t border-edge pt-3">
             <Button
               testID="toggle-advanced-roles"
-              expanded={advancedOpen()}
-              onPress={() => advancedOpen.set(!advancedOpen())}
+              expanded={advancedShown()}
+              onPress={() => advancedOverride.set(!advancedShown())}
               class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-2 ${FOCUS_RING}`}
             >
               <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
-                {`高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`}
+                {detailMode()
+                  ? `高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`
+                  : `高级：按专业角色单独安排（12 个席位 · 当前已调整 ${overrideCount()} 项）`}
               </Text>
               <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-                {advancedOpen() ? "收起 ▴" : "展开 ▾"}
+                {advancedShown() ? "收起 ▴" : "展开 ▾"}
               </Text>
             </Button>
 
-            {advancedOpen() ? (
+            {advancedShown() ? (
               <View testID="advanced-roles-list" class="gap-2">
                 {props.snapshot.leafRoles.map((row) => {
                   const isOverride = row.mode === "override";
@@ -235,7 +260,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                             class={chipClass(isOverride)}
                           >
                             <Text class={chipTextClass(isOverride)}>
-                              单独指定驱动引擎
+                              {detailMode() ? "单独指定驱动引擎" : "单独指定方式"}
                             </Text>
                           </Button>
                         </View>
@@ -244,7 +269,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                       <View class="gap-1.5">
                         <View class="flex-row flex-wrap items-center gap-1.5">
                           <Text class="text-(length:--text-label) text-ink-faint">
-                            引擎
+                            {detailMode() ? "引擎" : "方式"}
                           </Text>
                           {HARNESS_ENGINE_OPTIONS.map((engine) => {
                             const active = row.harness === engine;
@@ -277,7 +302,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
 
                         <View class="flex-row flex-wrap items-center gap-1.5">
                           <Text class="text-(length:--text-label) text-ink-faint">
-                            模型
+                            {detailMode() ? "模型" : "方案"}
                           </Text>
                           {leafModels.map((model) => {
                             const active = row.model === model;
@@ -328,10 +353,12 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
         <View class="flex-row flex-wrap items-start justify-between gap-3">
           <View class="min-w-0 flex-1 gap-1">
             <Text class="text-(length:--text-heading) font-semibold text-ink">
-              工作安排模板
+              {detailMode() ? "工作安排模板" : "团队分工"}
             </Text>
             <Text class="text-(length:--text-label) text-ink-faint">
-              面向日常使用的 4 个核心角色配置 · 无需关注底层会话参数
+              {detailMode()
+                ? "面向日常使用的 4 个核心角色配置 · 无需关注底层会话参数"
+                : "团队里是谁在负责什么、怎么配合，一眼看清。"}
             </Text>
           </View>
 
@@ -362,7 +389,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
                 class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${FOCUS_RING}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                  保存模板
+                  {detailMode() ? "保存模板" : "保存分工"}
                 </Text>
               </Button>
             ) : null}
@@ -386,7 +413,9 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           class="rounded-(--radius-md) border border-edge bg-surface-raised px-3.5 py-2.5"
         >
           <Text class="text-(length:--text-label) text-ink-dim">
-            会话保持、中断恢复与无守护模式等底层策略由 Factory 按最佳实践自动管理，无需手动设置。
+            {detailMode()
+              ? "会话保持、中断恢复与无守护模式等底层策略由 Factory 按最佳实践自动管理，无需手动设置。"
+              : "会话保持、中断恢复等底层安排由团队自动处理，无需你手动操心。"}
           </Text>
         </View>
 
@@ -423,6 +452,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
         </View>
 
         {/* Default-collapsed read-only local template import preview */}
+        {detailMode() ? (
         <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
           <Button
             testID="toggle-imported-templates"
@@ -457,6 +487,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
             </View>
           ) : null}
         </View>
+        ) : null}
       </View>
     </Scroll>
   );

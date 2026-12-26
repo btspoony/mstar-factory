@@ -84,9 +84,6 @@
     "src/components/RepoMountPanel.tsx",
     "src/components/RepoMountPanel.test.tsx",
     "src/components/RepoMountPanel.test-entry.tsx",
-    "src/components/WorkerPanel.tsx",
-    "src/components/WorkerPanel.test.tsx",
-    "src/components/WorkerPanel.test-entry.tsx",
     "src/components/ModelDrawer.tsx",
     "src/components/ModelDrawer.test.tsx",
     "src/components/ModelDrawer.test-entry.tsx",
@@ -121,7 +118,16 @@
     "src/openui/OpenUISurfaceRenderer.tsx",
     "src/openui/openui.test.ts",
     "probes/**/*.tsx",
-    "probes/factory-soft/fixtures.ts"
+    "probes/factory-soft/fixtures.ts",
+    "src/components/scene-ir-contract.ts",
+    "src/components/SceneRenderer.tsx",
+    "src/components/SceneRenderer.test-entry.tsx",
+    "src/components/SceneRenderer.test.tsx",
+    "src/components/pet-skin.ts",
+    "src/console-state-scene.ts",
+    "src/console-state-scene.test.ts",
+    "src/console-state-copy.ts",
+    "src/console-state-copy.test.ts"
   ],
   "compilerOptions": {
     "resolveJsonModule": true,

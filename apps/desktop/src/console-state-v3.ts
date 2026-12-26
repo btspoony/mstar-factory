@@ -234,11 +234,13 @@ export interface CanvasNodeItem {
   readonly status: CanvasNodeStatus;
   readonly statusText: string;
   readonly elapsed: string;
+  readonly createdMs?: number | null;
   readonly hetero: boolean;
   readonly brief: string;
   readonly l2CardId: string | null;
   readonly hasMStarView: boolean;
   readonly mstarViewLabel: string | null;
+  readonly previewUrl?: string;
   readonly files: readonly string[];
   readonly snippet: string;
   readonly diff: string;
@@ -274,6 +276,7 @@ export interface HubGateEventLine {
 export interface HubL1BriefMessage {
   readonly id: string;
   readonly at: string;
+  readonly sortAtMs?: number;
   readonly sender: string;
   readonly text: string;
   readonly factoryId: string | null;
@@ -283,6 +286,7 @@ export interface HubL1BriefMessage {
 export interface HubUserMessage {
   readonly id: string;
   readonly at: string;
+  readonly sortAtMs?: number;
   readonly text: string;
   readonly factoryId: string | null;
 }
@@ -310,6 +314,8 @@ export interface L2DecisionCardItem {
   readonly selectedOptionId: string | null;
   readonly resolvedOptionId: string | null;
   readonly resolvedAt: string | null;
+  readonly sortAtMs?: number;
+  readonly rawReason?: string;
   readonly synced?: boolean;
   readonly syncNote?: string | null;
   readonly bundle?: string;
@@ -406,6 +412,15 @@ function defaultMindSnapshot(factoryId: string, liveConnected: boolean): Mindcor
   };
 }
 
+export interface CanvasNodeRealDetails {
+  readonly createdMs?: number | null;
+  readonly files?: readonly string[];
+  readonly snippet?: string;
+  readonly diff?: string;
+  readonly hasMStarView?: boolean;
+  readonly previewUrl?: string;
+}
+
 function projectWorkerNode(
   factoryId: string,
   worker: WorkerSnapshot,
@@ -415,6 +430,7 @@ function projectWorkerNode(
   startedAtMs: number | undefined,
   nowMs: number,
   latestAlarmId: string | null,
+  details?: CanvasNodeRealDetails,
 ): CanvasNodeItem {
   const { status, statusText } = workerNodeStatus(worker.state);
   const roleLabel = worker.labels.role ?? (kind === "orche" ? "调度" : "执行");
@@ -422,8 +438,9 @@ function projectWorkerNode(
   const harness = worker.labels.harness ?? worker.labels.engine ?? "未声明";
   const model = worker.labels.model ?? "默认";
   const worktree = worker.labels.worktree ?? worker.labels.branch ?? "未标注";
-  const elapsed = startedAtMs !== undefined && Number.isFinite(startedAtMs)
-    ? formatElapsed(startedAtMs, nowMs)
+  const elapsedStart = details?.createdMs ?? startedAtMs;
+  const elapsed = elapsedStart !== undefined && elapsedStart !== null && Number.isFinite(elapsedStart)
+    ? formatElapsed(elapsedStart, nowMs)
     : "—";
   const hetero = parentHarness !== null && harness !== "未声明" && parentHarness !== "未声明" && harness !== parentHarness;
   const brief = worker.labels.summary ?? (
@@ -446,14 +463,16 @@ function projectWorkerNode(
     status,
     statusText,
     elapsed,
+    createdMs: typeof elapsedStart === "number" && Number.isFinite(elapsedStart) ? elapsedStart : null,
     hetero,
     brief,
     l2CardId: latestAlarmId,
-    hasMStarView: false,
+    hasMStarView: details?.hasMStarView ?? false,
     mstarViewLabel: null,
-    files: [],
-    snippet: "",
-    diff: "",
+    previewUrl: details?.previewUrl,
+    files: details?.files !== undefined ? [...details.files] : [],
+    snippet: details?.snippet ?? "",
+    diff: details?.diff ?? "",
   };
 }
 
@@ -466,6 +485,7 @@ export interface ProjectFactoryClustersInput {
   readonly mindsByFactory?: Readonly<Record<string, MindcoreNodeSnapshot>>;
   readonly repoLabelsByFactory?: Readonly<Record<string, string>>;
   readonly workerStartedAtMs?: Readonly<Record<string, number>>;
+  readonly workerDetailsByAddress?: Readonly<Record<string, CanvasNodeRealDetails>>;
   readonly isMindLive?: (factoryId: string) => boolean;
   readonly nowMs?: number;
 }
@@ -509,6 +529,7 @@ export function projectFactoryClusters(
         input.workerStartedAtMs?.[worker.address],
         nowMs,
         latestAlarmId,
+        input.workerDetailsByAddress?.[worker.address],
       );
       orcheByAddr.set(worker.address, node);
       laneWorkers.set(worker.address, []);
@@ -528,6 +549,7 @@ export function projectFactoryClusters(
           input.workerStartedAtMs?.[worker.address],
           nowMs,
           null,
+          input.workerDetailsByAddress?.[worker.address],
         );
         laneWorkers.get(parentAddr)?.push(node);
       } else {
@@ -553,6 +575,7 @@ export function projectFactoryClusters(
         input.workerStartedAtMs?.[orphan.address],
         nowMs,
         null,
+        input.workerDetailsByAddress?.[orphan.address],
       );
       lanes.push({
         id: `${factory.id}:lane:${orphan.address}`,
@@ -658,7 +681,7 @@ export function projectL2Cards(
       const resolvedOptionId = resolvedEntry !== undefined && options.some((opt) => opt.id === resolvedEntry.optionId)
         ? resolvedEntry.optionId
         : null;
-      const shortLabel = alarm.reason.length > 18 ? `${alarm.reason.slice(0, 18)}…` : alarm.reason;
+      const shortLabel = blocked ? "卡住了，等你拿主意" : "有一件事等你拿主意";
 
       return {
         id: alarm.alarmId,
@@ -667,7 +690,7 @@ export function projectL2Cards(
         shortLabel,
         tone,
         badge: blocked ? "L2 待拍板 · 阻塞升级" : "L2 待拍板 · 告警确认",
-        title: `${factoryName}：${alarm.reason}`,
+        title: `${factoryName}：有一件事等你拿主意`,
         action: "确认如何处理该工厂告警",
         target: factoryName,
         scope: `告警编号 ${alarm.alarmId} · 不自动修改仓库文件`,
@@ -679,6 +702,8 @@ export function projectL2Cards(
         selectedOptionId,
         resolvedOptionId,
         resolvedAt: resolvedOptionId !== null ? (resolvedEntry?.resolvedAt ?? null) : null,
+        sortAtMs: Date.parse(alarm.createdAt),
+        rawReason: alarm.reason,
         synced: resolvedOptionId !== null ? resolvedEntry?.synced === true : false,
         syncNote: resolvedOptionId !== null ? (resolvedEntry?.syncNote ?? null) : null,
       };

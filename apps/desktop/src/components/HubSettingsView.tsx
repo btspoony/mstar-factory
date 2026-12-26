@@ -15,6 +15,7 @@ interface HubSettingsViewProps {
   readonly onOpenModel: () => void;
   readonly onOpenFullSettings: () => void;
   readonly mindcoreLiveConnected?: boolean;
+  readonly detailMode?: boolean;
 }
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -46,6 +47,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
   const nameError = signal<string | null>(null);
   const savedNotice = signal<string | null>(null);
   const nameDraft = () => editingDraft() ?? props.assistantName;
+  const detailMode = () => props.detailMode === true;
 
   const submitRename = () => {
     const normalized = normalizeAssistantName(nameDraft());
@@ -69,10 +71,12 @@ export function HubSettingsView(props: HubSettingsViewProps) {
         {/* Header */}
         <View class="gap-1">
           <Text class="text-(length:--text-heading) font-semibold text-ink">
-            驱动与设置
+            {detailMode() ? "驱动与设置" : "偏好设置"}
           </Text>
           <Text class="text-(length:--text-label) text-ink-faint">
-            仅首次无配置进入引导，后续直达总控台。零凭据托管，不读取或保存任何 API Key。
+            {detailMode()
+              ? "仅首次无配置进入引导，后续直达总控台。零凭据托管，不读取或保存任何 API Key。"
+              : "调整小星名字、助手偏好与团队工作习惯；不保存任何密钥。"}
           </Text>
         </View>
 
@@ -82,10 +86,12 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
         >
           <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-            统一助手与桌宠人设
+            {detailMode() ? "统一助手与桌宠人设" : "助手与桌宠昵称"}
           </Text>
           <Text class="text-(length:--text-copy) text-ink-dim">
-            右侧常驻总助理与左下角 64×64 桌宠是同一个角色，改名会同步更新标题、桌宠气泡与对话发送者标签。
+            {detailMode()
+              ? "右侧常驻总助理与左下角 64×64 桌宠是同一个角色，改名会同步更新标题、桌宠气泡与对话发送者标签。"
+              : `${props.assistantName}和小桌宠是同一个伙伴，改名字后会一起换。`}
           </Text>
 
           <View class="flex-row flex-wrap items-center gap-2">
@@ -141,54 +147,62 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
         >
           <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-            当前驱动引擎
+            {detailMode() ? "当前驱动引擎" : "当前工作方式"}
           </Text>
 
-          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-3 py-2.5">
-            <View class="min-w-0 flex-1 gap-0.5">
-              <Text
-                testID="settings-engine-name"
-                class="text-(length:--text-copy) font-semibold text-ink"
-              >
-                {props.engineName}
-              </Text>
-              <Text
-                testID="settings-model-summary"
-                class="text-(length:--text-label) text-ink-faint"
-              >
-                {props.modelSummary}
-              </Text>
-            </View>
-            <View
-              testID="settings-catalog-tier"
-              class="shrink-0 rounded-(--radius-full) border border-accent bg-bubble px-2.5 py-0.5"
-            >
-              <Text class="text-(length:--text-label) font-semibold text-accent">
-                {props.catalogTier}
-              </Text>
-            </View>
-          </View>
+          {detailMode() ? (
+            <>
+              <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-3 py-2.5">
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text
+                    testID="settings-engine-name"
+                    class="text-(length:--text-copy) font-semibold text-ink"
+                  >
+                    {props.engineName}
+                  </Text>
+                  <Text
+                    testID="settings-model-summary"
+                    class="text-(length:--text-label) text-ink-faint"
+                  >
+                    {props.modelSummary}
+                  </Text>
+                </View>
+                <View
+                  testID="settings-catalog-tier"
+                  class="shrink-0 rounded-(--radius-full) border border-accent bg-bubble px-2.5 py-0.5"
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-accent">
+                    {props.catalogTier}
+                  </Text>
+                </View>
+              </View>
 
-          <View class="flex-row flex-wrap gap-2">
-            <Button
-              testID="settings-change-engine"
-              onPress={props.onChangeEngine}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-ink">
-                更换驱动引擎
-              </Text>
-            </Button>
-            <Button
-              testID="settings-open-model"
-              onPress={props.onOpenModel}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-ink">
-                模型与 Provider
-              </Text>
-            </Button>
-          </View>
+              <View class="flex-row flex-wrap gap-2">
+                <Button
+                  testID="settings-change-engine"
+                  onPress={props.onChangeEngine}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    更换驱动引擎
+                  </Text>
+                </Button>
+                <Button
+                  testID="settings-open-model"
+                  onPress={props.onOpenModel}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    模型与 Provider
+                  </Text>
+                </Button>
+              </View>
+            </>
+          ) : (
+            <Text class="text-(length:--text-label) text-ink-dim">
+              已按团队推荐自动安排，无需手动调整。
+            </Text>
+          )}
         </View>
 
         {/* Card 3: Mindcore Cross-platform Multi-process Status */}
@@ -198,7 +212,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
         >
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-              Mindcore 跨平台多进程状态
+              {detailMode() ? "Mindcore 0.2.0 跨平台多进程状态" : "项目偏好与经验"}
             </Text>
             <View
               testID="settings-mindcore-status"
@@ -213,28 +227,41 @@ export function HubSettingsView(props: HubSettingsViewProps) {
                   props.mindcoreLiveConnected ? "text-positive" : "text-warn"
                 }`}
               >
-                {props.mindcoreLiveConnected
-                  ? "实时连接已就绪"
-                  : "等待连接实时 Mindcore"}
+                {detailMode()
+                  ? props.mindcoreLiveConnected
+                    ? "实时连接已就绪"
+                    : "等待连接实时 Mindcore"
+                  : props.mindcoreLiveConnected
+                    ? "实时同步已就绪"
+                    : "暂时未实时同步"}
               </Text>
             </View>
           </View>
 
-          <View class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface p-3">
-            <StatusRow label="Hub 直连" value="mindcore-nshm（进程内）" />
-            <StatusRow
-              label="并发终端"
-              value="mindcore-mcp (stdio) / mindcore-cli"
-            />
-            <StatusRow label="传输方式" value="零 Unix Socket · 零 daemon" />
-            <StatusRow label="支持平台" value="macOS / Linux / Windows" />
-          </View>
-
-          <View class="rounded-(--radius-sm) border border-positive bg-surface px-3 py-2">
-            <Text class="text-(length:--text-label) text-positive">
-              NSH 桌面端重启不打断正在运行的 hc 终端对同一 Factory Mind 的访问。
-            </Text>
-          </View>
+          {detailMode() ? (
+            <>
+              <View class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface p-3">
+                <StatusRow label="Hub 直连" value="mindcore-nshm（进程内）" />
+                <StatusRow
+                  label="并发终端"
+                  value="mindcore-mcp (stdio) / mindcore-cli · rev 同步"
+                />
+                <StatusRow label="候选写入" value="capture → promote / absorb · adopt 跨项目" />
+                <StatusRow label="支持平台" value="macOS / Linux / Windows" />
+              </View>
+              <View class="rounded-(--radius-sm) border border-positive bg-surface px-3 py-2">
+                <Text class="text-(length:--text-label) text-positive">
+                  NSH 桌面端重启不打断正在运行的 hc 终端对同一 Factory Mind 的访问。
+                </Text>
+              </View>
+            </>
+          ) : (
+            <View class="rounded-(--radius-sm) border border-edge bg-surface p-3">
+              <Text class="text-(length:--text-label) text-ink-dim">
+                项目已经记住的偏好与经验会保留下来；团队调整或重启后也不用重新交代。
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* Card 4: Window Boundary & Full Settings */}
@@ -243,7 +270,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
         >
           <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-            启动与窗口边界
+            {detailMode() ? "启动与窗口边界" : "启动与窗口偏好"}
           </Text>
 
           <View class="gap-2">
@@ -254,7 +281,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
             </View>
             <View class="rounded-(--radius-sm) border border-edge bg-surface px-3 py-2">
               <Text class="text-(length:--text-label) text-ink-dim">
-                两窗口上限：主窗口 + 64×64 桌宠 overlay
+                {detailMode() ? "两窗口上限：主窗口 + 64×64 桌宠 overlay" : "窗口安排：主窗口加一个小桌宠"}
               </Text>
             </View>
           </View>

@@ -1,12 +1,18 @@
 import { Scroll, Text, View, effect, keymap, signal } from "nsh";
 import { Button } from "nsh/base";
-import type { MindcoreCandidateItem, MindcoreNodeSnapshot } from "../console-state-ports";
+import type {
+  MindcoreAdoptPreview,
+  MindcoreCandidateItem,
+  MindcoreNodeSnapshot,
+} from "../console-state-ports";
 import type {
   CanvasNodeItem,
   CanvasNodeStatus,
   L2DecisionCardItem,
 } from "../console-state-v3";
 import { L2DecisionCard } from "./L2DecisionCard";
+import { bossRoleLabel, bossStatusLabel, stripMstarIntentBlock } from "../console-state-copy";
+import { formatSceneElapsed } from "../console-state-scene";
 
 interface NodeInspectorDrawerProps {
   readonly open: boolean;
@@ -28,6 +34,16 @@ interface NodeInspectorDrawerProps {
     action: "promote" | "drop",
   ) => void;
   readonly onAbsorbAll: (factoryId: string) => void;
+  readonly detailMode?: boolean;
+  readonly takingOver?: boolean;
+  readonly onHandBack?: (node: CanvasNodeItem) => void;
+  readonly onConfirmFocus?: () => void;
+  readonly adoptPreview?: MindcoreAdoptPreview | null;
+  readonly adoptSourceFactoryIds?: readonly string[];
+  readonly onAdoptPreview?: (sourceFactoryId: string) => void;
+  readonly onAdopt?: (
+    item: { readonly recordId?: string; readonly entryId?: string },
+  ) => void;
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -77,10 +93,15 @@ function KvRow(props: { readonly label: string; readonly value: string }) {
   );
 }
 
-function candidateBadgeLabel(status: MindcoreCandidateItem["status"]): string {
-  if (status === "pending") return "待归并";
-  if (status === "promoted") return "已 promote";
-  return "已 drop";
+function candidateBadgeLabel(status: MindcoreCandidateItem["status"], detailMode: boolean): string {
+  if (detailMode) {
+    if (status === "pending") return "待归并";
+    if (status === "promoted") return "已 promote";
+    return "已 drop";
+  }
+  if (status === "pending") return "等你点头";
+  if (status === "promoted") return "已记住";
+  return "暂不记录";
 }
 
 function candidateBadgeClasses(status: MindcoreCandidateItem["status"]): {
@@ -103,6 +124,41 @@ function candidateBadgeClasses(status: MindcoreCandidateItem["status"]): {
  */
 export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   const expandedNodeId = signal<string | null>(null);
+  const closedInDetailNodeId = signal<string | null>(null);
+  const detailMode = () => props.detailMode === true;
+  const isTechExpanded = (nodeId: string) =>
+    closedInDetailNodeId() !== nodeId && (detailMode() || expandedNodeId() === nodeId);
+  const isTakingOverNode = (node: CanvasNodeItem) =>
+    props.takingOver === true ||
+    (node as CanvasNodeItem & { readonly takingOver?: boolean }).takingOver === true;
+  const nodeRoleText = (node: CanvasNodeItem) => {
+    const label = bossRoleLabel(node.roleLabel, detailMode());
+    if (!detailMode() && node.kind === "orche" && (node.roleLabel === "调度" || node.roleLabel === "orche")) {
+      return bossRoleLabel("orche", false);
+    }
+    return label;
+  };
+  const toggleTech = (nodeId: string) => {
+    if (isTechExpanded(nodeId)) {
+      expandedNodeId.set(null);
+      closedInDetailNodeId.set(nodeId);
+    } else {
+      closedInDetailNodeId.set(null);
+      expandedNodeId.set(nodeId);
+    }
+  };
+
+  const clockNowMs = signal(Date.now());
+  effect(() => {
+    if (!props.open || props.node?.createdMs == null) return;
+    const timer = setInterval(() => clockNowMs.set(Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+  const nodeElapsed = (node: CanvasNodeItem): string => {
+    if (node.createdMs == null) return node.elapsed;
+    clockNowMs();
+    return formatSceneElapsed(node.createdMs, Date.now());
+  };
 
   const isVisible = () =>
     props.open && (props.node !== null || props.mind !== null);
@@ -123,20 +179,24 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
   const headerTitle = () => {
     if (showMind() && props.mind !== null) {
-      return props.mind.label;
+      return detailMode() ? props.mind.label : "项目偏好与经验";
     }
     if (props.node !== null) {
-      return `${props.node.roleLabel} · ${props.node.title}`;
+      return `${nodeRoleText(props.node)} · ${props.node.title}`;
     }
     return "";
   };
 
   const headerSub = () => {
     if (showMind() && props.mind !== null) {
-      return `Knowledge rev ${props.mind.rev} · ${pendingCount()} 条待归并`;
+      return detailMode()
+        ? `Mindcore 0.2.0 · rev ${props.mind.rev} · ${pendingCount()} 条 capture 待归并`
+        : `已记住 ${props.mind.cognitionCount} 条偏好 · ${pendingCount()} 条新经验等你点头`;
     }
     if (props.node !== null) {
-      return `${props.node.harness} · ${props.node.worktree} · 已运行 ${props.node.elapsed}`;
+      return detailMode()
+        ? `${props.node.harness} · ${props.node.worktree} · ${props.node.addr} · 已运行 ${nodeElapsed(props.node)}`
+        : `${nodeRoleText(props.node)} · 已耗时 ${nodeElapsed(props.node)}`;
     }
     return "";
   };
@@ -152,6 +212,29 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
     return (
       <View class="gap-3">
+        {isTakingOverNode(node) ? (
+          <View
+            testID="taking-over-banner"
+            class="gap-2 rounded-(--radius-md) border border-accent bg-bubble p-3"
+          >
+            <Text class="text-(length:--text-label) font-semibold text-accent">
+              你正在亲自处理，自动推进已暂停
+            </Text>
+            <Button
+              testID="taking-over-hand-back"
+              onPress={() => {
+                if (props.onHandBack) props.onHandBack(node);
+                else props.onTakeoverHerdr(node);
+              }}
+              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-3 py-1 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-accent">
+                交还给团队
+              </Text>
+            </Button>
+          </View>
+        ) : null}
+
         {/* 1. Identity & status */}
         <View
           testID="brief-identity"
@@ -159,7 +242,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         >
           <View class="flex-row items-center justify-between gap-2">
             <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-              身份与运行态
+              当前状态
             </Text>
             <View
               class={`rounded-(--radius-full) border px-2 py-0.5 ${STATUS_PILL_WRAP[node.status]}`}
@@ -167,15 +250,21 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               <Text
                 class={`text-(length:--text-label) font-semibold ${STATUS_PILL_TEXT[node.status]}`}
               >
-                {`${STATUS_SYMBOL[node.status]} ${node.statusText}`}
+                {isTakingOverNode(node)
+                  ? "⏸ 你正在亲自处理"
+                  : `${STATUS_SYMBOL[node.status]} ${bossStatusLabel(node.status, detailMode())}`}
               </Text>
             </View>
           </View>
           <View class="gap-1.5">
-            <KvRow label="角色" value={`${node.roleLabel}（${node.title}）`} />
-            <KvRow label="驱动引擎" value={`${node.harness} · ${node.model}`} />
-            <KvRow label="分支目录" value={node.worktree} />
-            <KvRow label="已运行" value={node.elapsed} />
+            <KvRow label="分工" value={`${nodeRoleText(node)}（${node.title}）`} />
+            {detailMode() ? (
+              <>
+                <KvRow label="驱动引擎" value={`${node.harness} · ${node.model}`} />
+                <KvRow label="分支 / worktree" value={node.worktree} />
+              </>
+            ) : null}
+            <KvRow label="已耗时" value={nodeElapsed(node)} />
           </View>
         </View>
 
@@ -194,7 +283,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             {isBlocked() ? "当前阻塞" : "核心结论"}
           </Text>
           <Text class="text-(length:--text-copy) leading-[22px] text-ink">
-            {node.brief}
+            {stripMstarIntentBlock(node.brief)}
           </Text>
         </View>
 
@@ -204,8 +293,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             <L2DecisionCard
               card={props.l2Card}
               compact
+              detailMode={detailMode()}
               onSelectOption={props.onSelectL2Option}
               onConfirm={props.onConfirmL2}
+              onConfirmFocus={props.onConfirmFocus}
             />
           </View>
         ) : null}
@@ -220,21 +311,41 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </Text>
           <Button
             testID="brief-open-mstar-view"
+            disabled={!node.hasMStarView}
             onPress={() => props.onOpenMStarView(node)}
-            class={`min-h-9 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 ${focusRing}`}
+            class={`min-h-9 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 disabled:opacity-40 ${focusRing}`}
           >
             <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-              在浏览器打开 MStar View
+              {detailMode() ? "打开在线预览 · MStar View" : "打开在线预览"}
             </Text>
           </Button>
+          {!node.hasMStarView ? (
+            <Text
+              testID="brief-mstar-unavailable"
+              class="text-(length:--text-label) text-ink-faint"
+            >
+              当前节点暂无在线预览，暂时无法打开。
+            </Text>
+          ) : null}
           <View class="flex-row items-center gap-2">
             <Button
               testID="brief-takeover-herdr"
-              onPress={() => props.onTakeoverHerdr(node)}
+              onPress={() => {
+                if (isTakingOverNode(node)) {
+                  if (props.onHandBack) props.onHandBack(node);
+                  else props.onTakeoverHerdr(node);
+                } else {
+                  props.onTakeoverHerdr(node);
+                }
+              }}
               class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1.5 ${focusRing}`}
             >
               <Text class="text-(length:--text-label) font-semibold text-ink">
-                在 Herdr 中接管
+                {isTakingOverNode(node)
+                  ? "交还给团队"
+                  : detailMode()
+                    ? "我来亲自接手 · Herdr"
+                    : "我来亲自接手"}
               </Text>
             </Button>
             <Button
@@ -244,7 +355,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1.5 disabled:opacity-40 ${focusRing}`}
             >
               <Text class="text-(length:--text-label) font-semibold text-ink">
-                查看项目心智
+                查看项目记住的偏好
               </Text>
             </Button>
           </View>
@@ -254,23 +365,21 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         <View class="rounded-(--radius-md) border border-edge bg-surface">
           <Button
             testID="brief-tech-toggle"
-            accessibilityState={{ expanded: expandedNodeId() === node.id }}
-            onPress={() =>
-              expandedNodeId.set(
-                expandedNodeId() === node.id ? null : node.id,
-              )
-            }
+            accessibilityState={{ expanded: isTechExpanded(node.id) }}
+            onPress={() => toggleTech(node.id)}
             class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-md) px-3 py-2 text-left ${focusRing}`}
           >
             <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink-dim">
-              展开技术细节（变更文件 / 终端尾行 / hc 地址）
+              {detailMode()
+                ? "展开技术细节（变更文件 / 终端尾行 / hc 地址）"
+                : "展开技术细节"}
             </Text>
             <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-              {expandedNodeId() === node.id ? "▲" : "▼"}
+              {isTechExpanded(node.id) ? "▲" : "▼"}
             </Text>
           </Button>
 
-          {expandedNodeId() === node.id ? (
+          {isTechExpanded(node.id) ? (
             <View
               testID="brief-tech-body"
               class="gap-2 border-t border-edge px-3 py-2.5"
@@ -310,7 +419,17 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
   const renderMindBody = (mind: MindcoreNodeSnapshot) => (
     <View class="gap-3">
+      {!detailMode() ? (
+        <View class="gap-1.5 rounded-(--radius-md) border border-edge bg-surface p-3">
+          <Text class="text-(length:--text-label) font-semibold text-ink-dim">项目偏好与经验</Text>
+          <Text class="text-(length:--text-label) text-ink-dim">
+            团队在工作中总结的新经验会先放在这里等你点头，记住后的偏好会同步到团队，也可以同步用到其他项目。
+          </Text>
+        </View>
+      ) : null}
+
       {/* Multi-process access summary */}
+      {detailMode() ? (
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <View class="flex-row items-center justify-between gap-2">
           <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink-dim">
@@ -343,8 +462,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           <KvRow label="覆盖平台" value="macOS / Linux / Windows" />
         </View>
       </View>
+      ) : null}
 
       {/* Minimal permission matrix */}
+      {detailMode() ? (
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <Text class="text-(length:--text-label) font-semibold text-ink-dim">
           权限矩阵（最小授权隔离）
@@ -366,15 +487,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           ))}
         </View>
       </View>
+      ) : null}
 
       {/* Active Cognition notes */}
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-          {`生效 Cognition 判断（${mind.cognitionCount} 条）`}
+          {detailMode()
+            ? `生效 Cognition 判断（${mind.cognitionCount} 条）`
+            : `已记住的偏好与判断（${mind.cognitionCount} 条）`}
         </Text>
         {mind.cognitionNotes.length === 0 ? (
           <Text class="text-(length:--text-label) text-ink-faint">
-            当前暂无生效 Cognition 判断。
+            {detailMode() ? "当前暂无生效 Cognition 判断。" : "还没有记住的偏好。"}
           </Text>
         ) : (
           <View class="gap-1.5">
@@ -393,12 +517,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
       >
         <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-          {`待归并候选队列（${pendingCount()} 条待归并）`}
+          {detailMode()
+            ? `待归并候选队列（${pendingCount()} 条待归并）`
+            : `新经验等你点头（${pendingCount()} 条待确认）`}
         </Text>
         {mind.candidates.length === 0 ? (
           <View class="rounded-(--radius-sm) border border-positive bg-surface-raised px-2.5 py-2">
             <Text class="text-(length:--text-label) text-positive">
-              当前无待归并 capture 候选。
+              {detailMode() ? "当前无待归并 capture 候选。" : "当前没有等你点头的新经验。"}
             </Text>
           </View>
         ) : (
@@ -420,16 +546,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                       <Text
                         class={`text-(length:--text-label) font-semibold ${badge.text}`}
                       >
-                        {candidateBadgeLabel(cand.status)}
+                        {candidateBadgeLabel(cand.status, detailMode())}
                       </Text>
                     </View>
                   </View>
                   <Text class="text-(length:--text-label) text-ink">
-                    {cand.text}
+                    {stripMstarIntentBlock(cand.text)}
                   </Text>
-                  <Text class="text-(length:--text-label) text-ink-faint">
-                    {`${cand.source} · ${cand.kind}`}
-                  </Text>
+                  {detailMode() ? (
+                    <Text class="text-(length:--text-label) text-ink-faint">
+                      {`${cand.source} · ${cand.kind}`}
+                    </Text>
+                  ) : null}
                   {cand.status === "pending" ? (
                     <View class="flex-row items-center gap-2 pt-0.5">
                       <Button
@@ -444,7 +572,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                         class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-positive bg-surface px-2.5 py-1 ${focusRing}`}
                       >
                         <Text class="text-(length:--text-label) font-semibold text-positive">
-                          Hub 串行 promote
+                          {detailMode() ? "Hub 串行 promote" : "记住这条"}
                         </Text>
                       </Button>
                       <Button
@@ -459,7 +587,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                         class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-danger bg-surface px-2.5 py-1 ${focusRing}`}
                       >
                         <Text class="text-(length:--text-label) font-semibold text-danger">
-                          drop 丢弃
+                          {detailMode() ? "drop 丢弃" : "暂不记录"}
                         </Text>
                       </Button>
                     </View>
@@ -469,6 +597,69 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             })}
           </View>
         )}
+      </View>
+
+      {/* Cross-factory preference sync: read-only preview, explicit per-item adopt */}
+      <View
+        testID="mind-adopt-section"
+        class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+      >
+        <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+          同步用到其他项目
+        </Text>
+        <Text class="text-(length:--text-label) text-ink-faint">
+          先预览其他项目已记住的经验，确认后再逐条采纳到当前项目。
+        </Text>
+        {(props.adoptSourceFactoryIds ?? []).length === 0 ? (
+          <Text class="text-(length:--text-label) text-ink-faint">
+            当前暂无其他可同步的项目。
+          </Text>
+        ) : (
+          <View class="flex-row flex-wrap gap-2">
+            {(props.adoptSourceFactoryIds ?? []).map((sourceId) => (
+              <Button
+                testID={`mind-adopt-source-${sourceId}`}
+                onPress={() => props.onAdoptPreview?.(sourceId)}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-ink">
+                  预览 {sourceId} 的经验
+                </Text>
+              </Button>
+            ))}
+          </View>
+        )}
+
+        {props.adoptPreview != null ? (
+          <View testID="mind-adopt-preview-list" class="gap-2 pt-1">
+            <Text class="text-(length:--text-label) text-ink-faint">
+              只读预览（共 {props.adoptPreview.records.length} 条），不会自动写入。
+            </Text>
+            {props.adoptPreview.records.map((record) => (
+              <View
+                testID={`mind-adopt-row-${record.id}`}
+                class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised p-2.5"
+              >
+                <Text class="text-(length:--text-label) text-ink">{record.text}</Text>
+                <Button
+                  testID={`mind-adopt-item-${record.id}`}
+                  onPress={() =>
+                    props.onAdopt?.(
+                      record.kind === "record"
+                        ? { recordId: record.id }
+                        : { entryId: record.id },
+                    )
+                  }
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-2.5 py-1 ${focusRing}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-accent">
+                    采纳这条到当前项目
+                  </Text>
+                </Button>
+              </View>
+            ))}
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -552,7 +743,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                       showMind() ? "text-accent" : "text-ink-dim"
                     }`}
                   >
-                    {`项目心智（${pendingCount()} 条候选）`}
+                    {detailMode()
+                      ? `项目心智（${pendingCount()} 条候选）`
+                      : `偏好与经验（${pendingCount()}）`}
                   </Text>
                 </Button>
               </View>
@@ -566,7 +759,12 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               class="border-b border-edge bg-bubble px-4 py-2"
             >
               <Text class="text-(length:--text-label) text-accent">
-                {props.actionNotice}
+                {detailMode()
+                  ? props.actionNotice
+                  : stripMstarIntentBlock(props.actionNotice)
+                      .replace(/Herdr/g, "终端")
+                      .replace(/MStar View/g, "在线预览")
+                      .replace(/Mindcore/g, "偏好库")}
               </Text>
             </View>
           ) : null}
@@ -594,7 +792,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                   class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 disabled:opacity-40 ${focusRing}`}
                 >
                   <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                    {`串行 absorb 全部 (${pendingCount()})`}
+                    {detailMode()
+                      ? `串行 absorb 全部 (${pendingCount()})`
+                      : `全部记住（${pendingCount()}）`}
                   </Text>
                 </Button>
                 <Button
