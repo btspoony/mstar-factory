@@ -73,28 +73,29 @@ function engineLabel(): string {
 }
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
 
-// Hosts without a data directory (such as headless runners) persist non-sensitive
-// preferences in key-value storage rather than dropping every write.
-const preferenceDataDir = process.dataDir ?? "/mstar-preference-store";
-const preferenceIo: PreferencesIo | undefined =
-  process.dataDir === null
-    ? {
-        async mkdir() {},
-        async readFile(path) {
-          const value = await Storage.getItem(path);
-          if (value === null) throw new Error("ENOENT");
-          return value;
-        },
-        writeFile: (path, data) => Storage.setItem(path, data),
-        async rename(from, to) {
-          const value = await Storage.getItem(from);
-          if (value === null) throw new Error("ENOENT");
-          await Storage.setItem(to, value);
-          await Storage.removeItem(from);
-        },
-        unlink: (path) => Storage.removeItem(path),
-      }
-    : undefined;
+// Headless test hosts have no data directory (`process.dataDir === null`). Only that
+// branch persists non-sensitive preferences in key-value storage and accepts fixture
+// ports; a production data directory keeps NSH_IO and never reads test fixtures.
+const fixturePortsEnabled = process.dataDir === null;
+const preferenceDataDir = fixturePortsEnabled ? "/mstar-preference-store" : process.dataDir;
+const preferenceIo: PreferencesIo | undefined = fixturePortsEnabled
+  ? {
+      async mkdir() {},
+      async readFile(path) {
+        const value = await Storage.getItem(path);
+        if (value === null) throw new Error("ENOENT");
+        return value;
+      },
+      writeFile: (path, data) => Storage.setItem(path, data),
+      async rename(from, to) {
+        const value = await Storage.getItem(from);
+        if (value === null) throw new Error("ENOENT");
+        await Storage.setItem(to, value);
+        await Storage.removeItem(from);
+      },
+      unlink: (path) => Storage.removeItem(path),
+    }
+  : undefined;
 
 interface AppTestFixture {
   readonly discovery?: AgentsHubDiscoveryView;
@@ -114,6 +115,7 @@ let fixtureClient: AgentsHubEngineClient | null = null;
 let fixtureSceneClaimed = false;
 
 async function loadAppFixture(): Promise<AppTestFixture | null> {
+  if (!fixturePortsEnabled) return null;
   const raw = await Storage.getItem(APP_FIXTURE_STORAGE_KEY);
   if (raw === null) return null;
   try {
@@ -314,11 +316,12 @@ function Shell() {
       if (disposed || renameSeq > 0) return;
       assistantName.set(savedName);
     });
-    void Promise.all([readPreferences(preferenceDataDir, preferenceIo), loadAppFixture()]).then(
+    const fixtureLoad = fixturePortsEnabled ? loadAppFixture() : Promise.resolve(null);
+    void Promise.all([readPreferences(preferenceDataDir, preferenceIo), fixtureLoad]).then(
       ([saved, fixture]) => {
         if (disposed) return;
-        appFixture = fixture;
-        fixtureClient = fixture !== null ? fixtureEngineClient(fixture) : null;
+        appFixture = fixturePortsEnabled ? fixture : null;
+        fixtureClient = appFixture !== null ? fixtureEngineClient(appFixture) : null;
         prefs.set(saved);
         if (saved !== null) {
           appliedEngineId.set(saved.selectedEngineId || null);
@@ -327,7 +330,7 @@ function Shell() {
         const flow = createEngineFlow({
           engines: [
             createAgentsHubEngine({
-              ...(fixtureClient !== null ? { client: fixtureClient } : {}),
+              ...(fixturePortsEnabled && fixtureClient !== null ? { client: fixtureClient } : {}),
               onSetupComplete: (entry) => {
                 const next: StoredPreferences = { selectedEngineId: entry };
                 void writePreferences(preferenceDataDir, next, preferenceIo);
@@ -360,7 +363,7 @@ function Shell() {
     monitorNonce();
     if (engineId === null) return;
     let stale = false;
-    const client = fixtureClient ?? createAgentsHubClient();
+    const client = (fixturePortsEnabled ? fixtureClient : null) ?? createAgentsHubClient();
     void (async () => {
       try {
         const result = await monitorSavedEngine(engineId, client);
@@ -404,7 +407,8 @@ function Shell() {
       if (cancelled) return;
       const hub = currentSingleProcessHub();
       if (hub !== null) {
-        const sceneFixture = !fixtureSceneClaimed && appFixture?.scene ? appFixture.scene : null;
+        const sceneFixture =
+          fixturePortsEnabled && !fixtureSceneClaimed && appFixture?.scene ? appFixture.scene : null;
         if (sceneFixture !== null) fixtureSceneClaimed = true;
         liveHub.set(sceneFixture !== null ? wrapFixtureSceneHub(hub, sceneFixture) : hub);
         return;
@@ -531,7 +535,7 @@ mount(() => (
               switcherOpen.set(false);
               monitorNonce.set(monitorNonce() + 1);
             }}
-            engineSwitcherClient={fixtureClient ?? undefined}
+            engineSwitcherClient={fixturePortsEnabled ? (fixtureClient ?? undefined) : undefined}
             onChangeEngine={() => switcherOpen.set(true)}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
             assistantName={assistantName()}
