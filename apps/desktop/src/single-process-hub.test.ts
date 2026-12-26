@@ -32,8 +32,12 @@ import {
   ensureHubEventSchema,
   L2_MAX_CHARS,
   listInboxEvents,
+  listTrackedDispatches,
   readOutboxFromCursor,
+  upsertTrackedDispatch,
 } from "../../../packages/hub/src/hub-events.ts";
+import type { SceneEventIR } from "../../../packages/hub/src/scene-ir.ts";
+import { ensureRepoMountSchema, upsertRepoMount } from "../../../packages/hub/src/repo-mounts.ts";
 import type {
   MindcoreClientPort,
   MindcoreHandlePort,
@@ -57,6 +61,8 @@ import type {
   AttachedRepo,
   CreateWorktreeRequest,
   FactoryExecPort,
+  FactoryExecResult,
+  HcTerminalDetail,
   RehydrateReposValue,
   RunSessionRequest,
   RunSessionResult,
@@ -178,6 +184,9 @@ function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
       value: runSessionOk(request, "mf-orche"),
     }),
     listHerdrTemplates: async () => ({ ok: true, value: { templates: [] } }),
+    listAllHcTerminals: async () => ({ ok: true, value: { machines: [], terminals: [] } }),
+    getHcTerminalDetail: async () => ({ ok: false, code: "WORKER_NOT_FOUND" }),
+    herdrFocus: async () => ({ ok: false, code: "HERDR_UNAVAILABLE" }),
     sendToWorker: async () => ({ ok: true, value: { sent: true } }),
     listWorkers: async () => ({
       ok: true,
@@ -207,7 +216,10 @@ function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
     get(_target, prop: string) {
       const overridesRecord = overrides as unknown as Record<string, unknown>;
       const defaultsRecord = defaults as unknown as Record<string, unknown>;
-      const impl = overridesRecord[prop] ?? defaultsRecord[prop];
+      const impl = Object.hasOwn(overridesRecord, prop)
+        ? overridesRecord[prop]
+        : defaultsRecord[prop];
+      if (typeof impl !== "function") return undefined;
       return (...args: unknown[]) => {
         calls.push({ method: prop, args });
         return Promise.resolve((impl as (...a: unknown[]) => unknown)(...args));
@@ -4364,4 +4376,695 @@ test("default Mindcore open closes the client when ensuring the Mind fails", asy
   } finally {
     console.error = original;
   }
+});
+
+test("v0.4 optional hub methods exist on the live hub object", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await hub.whenReady();
+  for (const name of [
+    "getSceneSnapshot",
+    "subscribeSceneEvents",
+    "setTakingOver",
+    "sendChiefMessage",
+    "readChiefConversation",
+    "listAllHcTerminals",
+    "getHcTerminalDetail",
+    "herdrFocus",
+    "listHerdrTemplates",
+    "attachRepo",
+    "listMountedRepos",
+  ] as const) {
+    expect(typeof hub[name]).toBe("function");
+  }
+  expect(await hub.listAllHcTerminals?.()).toEqual({
+    ok: true,
+    value: { machines: [], terminals: [] },
+  });
+  expect(await hub.getHcTerminalDetail?.("local/t1")).toEqual({
+    ok: false,
+    code: "WORKER_NOT_FOUND",
+  });
+  expect(await hub.listHerdrTemplates?.()).toEqual({ ok: true, value: { templates: [] } });
+  await hub.dispose();
+});
+
+test("dispatchIntent persists tracked dispatches, dispose retains them and listWorkers removes them after exit", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fakeA = fakeFactoryExec();
+    const hubA = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: fakeA.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    await mounted(hubA);
+    await hubA.attachRepo("/fixture/repo");
+    const outcome = await hubA.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Ship the fix"),
+    );
+    expect(outcome).toMatchObject({ ok: true, dispatched: true });
+    expect(listTrackedDispatches(shared)).toMatchObject([
+      {
+        dispatchId: "o1/c1/1",
+        factoryId: FACTORY,
+        worktreeHandle: WORKTREE_HANDLE,
+        workerAddress: "t7",
+      },
+    ]);
+    await hubA.dispose();
+    expect(listTrackedDispatches(shared)).toHaveLength(1);
+
+    let workers: WorkerSnapshot[] = [];
+    const fakeB = fakeFactoryExec({
+      listWorkers: async () => ({ ok: true, value: { workers } }),
+    });
+    const hubB = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: fakeB.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    await hubB.whenReady();
+    expect(fakeB.calls.find((call) => call.method === "openWorktree")?.args[0]).toEqual({
+      repoHandle: REPO_HANDLE,
+      factoryId: FACTORY,
+      cellId: "c1",
+    });
+    workers = [
+      {
+        address: "t7",
+        name: "mf-worker",
+        state: "finished",
+        labels: { factory_id: FACTORY, dispatch_id: "o1/c1/1", owner_app: "mstar-factory" },
+      },
+    ];
+    expect(await hubB.listWorkers({ factoryId: FACTORY })).toMatchObject({ ok: true });
+    expect(fakeB.calls.filter((call) => call.method === "worktreeHead")).toHaveLength(1);
+    expect(listTrackedDispatches(shared)).toEqual([]);
+    await hubB.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("startup recovery restores live dispatch labels and reopens missing worktrees", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    ensureHubEventSchema(shared);
+    ensureRepoMountSchema(shared);
+    upsertRepoMount(shared, { repoHandle: REPO_HANDLE, path: "/fixture/repo", factoryId: FACTORY, now: 1 });
+    upsertTrackedDispatch(shared, {
+      dispatchId: "o1/c1/1",
+      factoryId: FACTORY,
+      worktreeHandle: "wt_live",
+      now: 100,
+    });
+    upsertTrackedDispatch(shared, {
+      dispatchId: "o2/c2/1",
+      factoryId: FACTORY,
+      worktreeHandle: "wt_old",
+      workerAddress: "old-addr",
+      now: 200,
+    });
+    upsertTrackedDispatch(shared, {
+      dispatchId: "o3/c3/1",
+      factoryId: FACTORY,
+      worktreeHandle: "wt_keep",
+      now: 300,
+    });
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "local/t1", name: "orche-1", state: "live", status: "working" }],
+        },
+      }),
+      getHcTerminalDetail: async (address) =>
+        address === "local/t1"
+          ? {
+              ok: true,
+              value: {
+                address,
+                created_ms: 1,
+                finished_ms: null,
+                status_ms: null,
+                foreground: null,
+                labels: { factory_id: FACTORY, dispatch_id: "o1/c1/1", session_role: "orche" },
+                keep: true,
+                title: null,
+              },
+            }
+          : { ok: false, code: "WORKER_NOT_FOUND" },
+      openWorktree: async (request) =>
+        request.cellId === "c3"
+          ? { ok: false, code: "WORKTREE_NOT_OWNED" }
+          : {
+              ok: true,
+              value: {
+                ...worktreeFor({
+                  repoHandle: request.repoHandle,
+                  factoryId: request.factoryId,
+                  cellId: request.cellId,
+                }),
+                worktreeHandle: "wt_recovered",
+              },
+            },
+    });
+    const hub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    await hub.whenReady();
+    expect(fake.calls.filter((call) => call.method === "openWorktree").map((call) => call.args[0])).toEqual([
+      { repoHandle: REPO_HANDLE, factoryId: FACTORY, cellId: "c2" },
+      { repoHandle: REPO_HANDLE, factoryId: FACTORY, cellId: "c3" },
+    ]);
+    const persisted = listTrackedDispatches(shared);
+    expect(persisted.find((row) => row.dispatchId === "o1/c1/1")?.worktreeHandle).toBe("wt_live");
+    expect(persisted.find((row) => row.dispatchId === "o2/c2/1")?.worktreeHandle).toBe("wt_recovered");
+    expect(persisted.find((row) => row.dispatchId === "o3/c3/1")?.worktreeHandle).toBe("wt_keep");
+
+    await hub.listWorkers({ factoryId: FACTORY });
+    expect(
+      fake.calls.filter((call) => call.method === "worktreeHead").map((call) => call.args[0]),
+    ).toEqual(["wt_live", "wt_recovered"]);
+    expect(listTrackedDispatches(shared).map((row) => row.dispatchId)).toEqual(["o3/c3/1"]);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("setTakingOver pauses L2 auto-nudge and resumes after handback", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const nowMs = 40_000;
+    const brain = fakeBrain({ reply: "收到" });
+    const gate = createAttentionGate({
+      getDb: () => shared,
+      cooldownMs: 0,
+      batchWindowMs: 0,
+      now: () => nowMs,
+    });
+    const hub = createHub({
+      openDb: async () => shared,
+      brain: brain.port,
+      target: TARGET,
+      attentionGate: gate,
+      chiefCwd: "/fixture/chief",
+      hcEvents: null,
+      outboxIngest: null,
+      inboxPollMs: 10,
+      outboxPollMs: 10,
+      now: () => nowMs,
+    });
+    await hub.whenReady();
+    const sceneEvents: SceneEventIR[] = [];
+    hub.subscribeSceneEvents?.((event) => sceneEvents.push(event));
+    expect(await hub.setTakingOver?.(FACTORY, true)).toEqual({
+      ok: true,
+      value: { actorId: FACTORY, takingOver: true },
+    });
+    const first = enqueueInboxEvent(shared, {
+      dedupeKey: "takeover-l2-1",
+      sessionKey: FACTORY,
+      factoryId: FACTORY,
+      source: "worker",
+      eventType: "decision.required",
+      tier: "L2",
+      payload: { summary: "Blocked while taking over" },
+      now: nowMs,
+    });
+    await waitUntil(
+      () =>
+        listInboxEvents(shared, { factoryId: FACTORY }).find(
+          (row) => row.eventId === first.event.eventId,
+        )?.status === "done",
+    );
+    expect(brain.turnStarted()).toBe(0);
+    expect(brain.openCalls()).toEqual([]);
+    expect((await hub.readChiefConversation())?.entries ?? []).toEqual([]);
+    expect(
+      sceneEvents.some(
+        (event) => event.kind === "decision_requested" && event.label === "Blocked while taking over",
+      ),
+    ).toBe(true);
+
+    expect(await hub.setTakingOver?.(FACTORY, false)).toEqual({
+      ok: true,
+      value: { actorId: FACTORY, takingOver: false },
+    });
+    const second = enqueueInboxEvent(shared, {
+      dedupeKey: "takeover-l2-2",
+      sessionKey: FACTORY,
+      factoryId: FACTORY,
+      source: "worker",
+      eventType: "decision.required",
+      tier: "L2",
+      payload: { summary: "Resume report" },
+      now: nowMs,
+    });
+    await waitUntil(
+      () =>
+        listInboxEvents(shared, { factoryId: FACTORY }).find(
+          (row) => row.eventId === second.event.eventId,
+        )?.status === "done",
+    );
+    await waitUntil(() => brain.turnStarted() > 0);
+    expect(brain.prompts().some((prompt) => prompt.includes("Resume report"))).toBe(true);
+    brain.finishTurn();
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("setTakingOver pauses listWorkers head verification until handback", async () => {
+  const { db } = memoryDb();
+  let head = BASE_HEAD;
+  let workers: WorkerSnapshot[] = [];
+  const fake = fakeFactoryExec({
+    worktreeHead: async () => ({ ok: true, value: { head } }),
+    listWorkers: async () => ({ ok: true, value: { workers } }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Ship the fix"),
+  );
+  expect(outcome).toMatchObject({ ok: true, dispatched: true });
+  const headCalls = (): number => fake.calls.filter((call) => call.method === "worktreeHead").length;
+  const before = headCalls();
+  await hub.setTakingOver?.(FACTORY, true);
+  workers = [
+    {
+      address: "t7",
+      name: "mf-worker",
+      state: "finished",
+      labels: { factory_id: FACTORY, dispatch_id: "o1/c1/1", owner_app: "mstar-factory" },
+    },
+  ];
+  await hub.listWorkers({ factoryId: FACTORY });
+  expect(headCalls()).toBe(before);
+  expect(listTrackedDispatches(db)).toHaveLength(1);
+
+  await hub.setTakingOver?.(FACTORY, false);
+  head = MOVED_HEAD;
+  await hub.listWorkers({ factoryId: FACTORY });
+  expect(headCalls()).toBe(before + 1);
+  expect(listTrackedDispatches(db)).toEqual([]);
+  await hub.dispose();
+});
+
+test("herdrFocus marks taking over on focus success and subscribeSceneEvents unsubscribes", async () => {
+  const { db } = memoryDb();
+  const nowMs = 50_000;
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({
+      ok: true,
+      value: {
+        machines: [{ name: "local", state: "connected" }],
+        terminals: [{ address: "local/t1", name: "shell", state: "live", status: "idle" }],
+      },
+    }),
+    getHcTerminalDetail: async (address) => ({
+      ok: true,
+      value: {
+        address,
+        created_ms: 1_700_000_000_000,
+        finished_ms: null,
+        status_ms: null,
+        foreground: null,
+        labels: {},
+        keep: true,
+        title: null,
+      },
+    }),
+    herdrFocus: async (address) => ({ ok: true, value: { focused: true, address } }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    now: () => nowMs,
+    hubMind: null,
+    factoryMindFor: () => null,
+  });
+  await hub.whenReady();
+  const events: SceneEventIR[] = [];
+  const unsubscribe = hub.subscribeSceneEvents?.((event) => events.push(event)) ?? (() => {});
+  const stopThrowing =
+    hub.subscribeSceneEvents?.(() => {
+      throw new Error("listener boom");
+    }) ?? (() => {});
+  expect(await hub.herdrFocus?.("local/t1")).toEqual({
+    ok: true,
+    value: { focused: true, address: "local/t1" },
+  });
+  stopThrowing();
+  expect(events.map((event) => ({ kind: event.kind, actorId: event.actorId, label: event.label }))).toEqual([
+    { kind: "takeover_changed", actorId: "local/t1", label: "你正在亲自处理" },
+  ]);
+  const taking = await hub.getSceneSnapshot?.();
+  expect(taking?.actors).toHaveLength(1);
+  expect(taking?.actors[0]).toMatchObject({
+    id: "local/t1",
+    state: "taking_over",
+    takingOver: true,
+  });
+  expect(await hub.setTakingOver?.("local/t1", false)).toEqual({
+    ok: true,
+    value: { actorId: "local/t1", takingOver: false },
+  });
+  expect(events[1]).toMatchObject({
+    kind: "takeover_changed",
+    actorId: "local/t1",
+    label: "交还给团队",
+  });
+  unsubscribe();
+  await hub.setTakingOver?.("local/t1", true);
+  expect(events).toHaveLength(2);
+  await hub.dispose();
+});
+
+test("herdrFocus failure returns its closed code without marking taking over", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({
+      ok: true,
+      value: {
+        machines: [],
+        terminals: [{ address: "local/t1", name: "shell", state: "live", status: "idle" }],
+      },
+    }),
+    getHcTerminalDetail: async (address) => ({
+      ok: true,
+      value: {
+        address,
+        created_ms: null,
+        finished_ms: null,
+        status_ms: null,
+        foreground: null,
+        labels: {},
+        keep: true,
+        title: null,
+      },
+    }),
+    herdrFocus: async () => ({ ok: false, code: "HERDR_NOT_INSTALLED" }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    hubMind: null,
+    factoryMindFor: () => null,
+  });
+  await hub.whenReady();
+  const events: SceneEventIR[] = [];
+  hub.subscribeSceneEvents?.((event) => events.push(event));
+  expect(await hub.herdrFocus?.("local/t1")).toEqual({ ok: false, code: "HERDR_NOT_INSTALLED" });
+  expect(events).toEqual([]);
+  const snapshot = await hub.getSceneSnapshot?.();
+  expect(snapshot?.actors[0]?.takingOver).toBe(false);
+  expect(snapshot?.actors[0]?.state).toBe("idle");
+  await hub.dispose();
+
+  const second = memoryDb();
+  try {
+    const missing = fakeFactoryExec({
+      herdrFocus: undefined as never,
+      listAllHcTerminals: undefined as never,
+      getHcTerminalDetail: undefined as never,
+      listHerdrTemplates: undefined as never,
+    });
+    const hub2 = createSingleProcessHub({
+      openDb: async () => second.db,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: missing.port,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    await hub2.whenReady();
+    expect(await hub2.herdrFocus?.("local/t1")).toEqual({ ok: false, code: "HERDR_UNAVAILABLE" });
+    expect(await hub2.listAllHcTerminals?.()).toEqual({ ok: false, code: "HC_UNAVAILABLE" });
+    expect(await hub2.getHcTerminalDetail?.("local/t1")).toEqual({
+      ok: false,
+      code: "HC_UNAVAILABLE",
+    });
+    expect(await hub2.listHerdrTemplates?.()).toEqual({ ok: false, code: "HERDR_UNAVAILABLE" });
+    await hub2.dispose();
+  } finally {
+    second.db.close();
+  }
+});
+
+test("getSceneSnapshot maps multi-machine hc terminals, managed vs external actors and zero-preselect decisions", async () => {
+  const { db } = memoryDb();
+  const nowMs = 1_700_000_000_000;
+  let managedFactoryId = "";
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({
+      ok: true,
+      value: {
+        machines: [
+          { name: "local", state: "connected" },
+          { name: "local-mini", state: "connected" },
+          { name: "gcp-vps", state: "offline" },
+        ],
+        terminals: [
+          { address: "local/t1", name: "orche-1", state: "live", status: "working" },
+          { address: "local-mini/t4c", name: "my-shell", state: "live", status: "idle" },
+          { address: "gcp-vps/t9", name: "batch", state: "finished", status: "done" },
+        ],
+      },
+    }),
+    getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => {
+      if (address === "local/t1") {
+        return {
+          ok: true,
+          value: {
+            address,
+            created_ms: 1_700_000_000_000,
+            finished_ms: null,
+            status_ms: 1_700_000_001_000,
+            foreground: null,
+            labels: {
+              factory_id: managedFactoryId,
+              session_role: "orche",
+              "mstar.view": "1",
+              preview_url: "http://localhost:4100/preview",
+              branch: "factory/living/c1",
+            },
+            keep: true,
+            title: "orche-1",
+          },
+        };
+      }
+      if (address === "local-mini/t4c") {
+        return {
+          ok: true,
+          value: {
+            address,
+            created_ms: 1_700_000_002_000,
+            finished_ms: null,
+            status_ms: null,
+            foreground: null,
+            labels: {},
+            keep: false,
+            title: "my-shell",
+          },
+        };
+      }
+      return { ok: false, code: "WORKER_NOT_FOUND" };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    now: () => nowMs,
+    hubMind: null,
+    factoryMindFor: () => null,
+  });
+  await hub.whenReady();
+  const created = await hub.createFactory("Living");
+  expect(created).not.toBeNull();
+  managedFactoryId = created!.id;
+  appendOutboxCard(db, {
+    cardId: "card-1",
+    factoryId: managedFactoryId,
+    tier: "L2",
+    conclusion: "Ship the release?",
+    deliverableRef: "org/repo#42",
+    body: "All checks are green.",
+    options: [
+      { id: "approve", label: "Approve" },
+      { id: "hold", label: "Hold" },
+    ],
+    now: nowMs,
+  });
+  enqueueInboxEvent(db, {
+    dedupeKey: "card-1",
+    sessionKey: "main",
+    factoryId: managedFactoryId,
+    source: "worker",
+    eventType: "decision.required",
+    tier: "L2",
+    payload: { card_id: "card-1", bundleId: "bundle-7" },
+    now: nowMs,
+  });
+  const scene = await hub.getSceneSnapshot?.();
+  expect(scene).toBeDefined();
+  expect(scene!.schemaVersion).toBe(1);
+  expect(scene!.generatedAtMs).toBe(nowMs);
+  expect(scene!.machines.map((machine) => ({ id: machine.id, kind: machine.kind, status: machine.status }))).toEqual([
+    { id: "gcp-vps", kind: "tailscale", status: "offline" },
+    { id: "local", kind: "local", status: "connected" },
+    { id: "local-mini", kind: "lan", status: "connected" },
+  ]);
+  const managed = scene!.actors.find((actor) => actor.id === "local/t1");
+  expect(managed).toMatchObject({
+    kind: "managed_orche",
+    role: "orche",
+    factoryId: managedFactoryId,
+    machineId: "local",
+    title: "orche-1",
+    statusSummary: "working",
+    state: "working",
+    takingOver: false,
+    createdMs: 1_700_000_000_000,
+    updatedMs: 1_700_000_001_000,
+    hasMStarView: true,
+    previewUrl: "http://localhost:4100/preview",
+    branch: "factory/living/c1",
+  });
+  const external = scene!.actors.find((actor) => actor.id === "local-mini/t4c");
+  expect(external).toMatchObject({
+    kind: "external_hc",
+    role: "external",
+    machineId: "local-mini",
+    title: "my-shell",
+    statusSummary: "idle",
+    state: "idle",
+    takingOver: false,
+    createdMs: 1_700_000_002_000,
+    updatedMs: null,
+    hasMStarView: false,
+  });
+  expect(external?.factoryId).toBeUndefined();
+  const failedDetail = scene!.actors.find((actor) => actor.id === "gcp-vps/t9");
+  expect(failedDetail).toMatchObject({
+    kind: "external_hc",
+    state: "done",
+    createdMs: null,
+    updatedMs: null,
+  });
+  const factoryScene = scene!.factories.find((factory) => factory.id === managedFactoryId);
+  expect(factoryScene).toMatchObject({
+    name: "Living",
+    activeActorCount: 1,
+    pendingDecisionCount: 1,
+    takingOverCount: 0,
+  });
+  expect(scene!.decisions).toHaveLength(1);
+  const decision = scene!.decisions[0]!;
+  expect(decision).toMatchObject({
+    id: "card-1",
+    factoryId: managedFactoryId,
+    title: "Ship the release?",
+    summary: "All checks are green.",
+    createdMs: nowMs,
+    prRef: "org/repo#42",
+    bundleId: "bundle-7",
+  });
+  expect(decision.options).toEqual([
+    { id: "approve", label: "Approve" },
+    { id: "hold", label: "Hold" },
+  ]);
+  expect(Object.keys(decision.options[0]!).sort()).toEqual(["id", "label"]);
+  expect(scene!.memories).toEqual([]);
+  expect(scene!.summary).toEqual({
+    activeFactories: 1,
+    runningActors: 1,
+    externalActors: 2,
+    pendingDecisions: 1,
+    takingOverActors: 0,
+    blockedActors: 0,
+    filteredNoiseCount: 0,
+  });
+  await hub.dispose();
+});
+
+test("getSceneSnapshot degrades to an empty valid scene when hc listing fails", async () => {
+  const { db } = memoryDb();
+  const nowMs = 60_000;
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({ ok: false, code: "HC_UNAVAILABLE" }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    now: () => nowMs,
+    hubMind: null,
+    factoryMindFor: () => null,
+  });
+  await hub.whenReady();
+  expect(await hub.listAllHcTerminals?.()).toEqual({ ok: false, code: "HC_UNAVAILABLE" });
+  expect(await hub.getSceneSnapshot?.()).toEqual({
+    schemaVersion: 1,
+    generatedAtMs: nowMs,
+    machines: [],
+    factories: [],
+    actors: [],
+    decisions: [],
+    memories: [],
+    summary: {
+      activeFactories: 0,
+      runningActors: 0,
+      externalActors: 0,
+      pendingDecisions: 0,
+      takingOverActors: 0,
+      blockedActors: 0,
+      filteredNoiseCount: 0,
+    },
+  });
+  await hub.dispose();
 });

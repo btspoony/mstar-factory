@@ -10,6 +10,7 @@ import {
   completeInboxEvent,
   createAttentionGate,
   createSessionScheduler,
+  deleteTrackedDispatch,
   enqueueInboxEvent,
   ensureHubEventSchema,
   failInboxEvent,
@@ -17,9 +18,11 @@ import {
   L2_MAX_CHARS,
   listChiefMessages,
   listInboxEvents,
+  listTrackedDispatches,
   markOutboxDelivered,
   readOutboxFromCursor,
   reclaimExpiredInboxClaims,
+  upsertTrackedDispatch,
   type OutboxOption,
 } from "./hub-events.js";
 
@@ -388,6 +391,64 @@ describe("hub chief messages", () => {
         });
       }
       expect(listChiefMessages(db).map((entry) => entry.role)).toEqual([...roles]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("hub tracked dispatches", () => {
+  it("persists, upserts and deletes tracked dispatch rows", () => {
+    const db = memoryDb();
+    try {
+      upsertTrackedDispatch(db, {
+        dispatchId: "o1/c1/1",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-1",
+        workerAddress: "local/t1",
+        now: 1_000,
+      });
+      upsertTrackedDispatch(db, {
+        dispatchId: "o1/c1/2",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-2",
+        now: 2_000,
+      });
+      expect(listTrackedDispatches(db)).toEqual([
+        {
+          dispatchId: "o1/c1/1",
+          factoryId: "factory-1",
+          worktreeHandle: "wt-1",
+          workerAddress: "local/t1",
+          createdAt: 1_000,
+        },
+        {
+          dispatchId: "o1/c1/2",
+          factoryId: "factory-1",
+          worktreeHandle: "wt-2",
+          workerAddress: null,
+          createdAt: 2_000,
+        },
+      ]);
+
+      upsertTrackedDispatch(db, {
+        dispatchId: "o1/c1/1",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-1b",
+        workerAddress: null,
+        now: 3_000,
+      });
+      expect(listTrackedDispatches(db)[0]).toEqual({
+        dispatchId: "o1/c1/1",
+        factoryId: "factory-1",
+        worktreeHandle: "wt-1b",
+        workerAddress: null,
+        createdAt: 1_000,
+      });
+
+      expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(true);
+      expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(false);
+      expect(listTrackedDispatches(db).map((row) => row.dispatchId)).toEqual(["o1/c1/2"]);
     } finally {
       db.close();
     }

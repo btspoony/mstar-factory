@@ -162,6 +162,14 @@ CREATE TABLE IF NOT EXISTS hub_chief_messages (
   text             TEXT NOT NULL,
   occurred_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS hub_tracked_dispatches (
+  dispatch_id      TEXT PRIMARY KEY,
+  factory_id       TEXT NOT NULL,
+  worktree_handle  TEXT NOT NULL,
+  worker_address   TEXT,
+  created_at       INTEGER NOT NULL
+);
 `;
 
 const INBOX_COLUMNS =
@@ -291,6 +299,83 @@ export function listChiefMessages(db: LeaseDb): ConversationEntry[] {
     role: row.role,
     text: row.text,
   }));
+}
+
+export interface TrackedDispatchRow {
+  readonly dispatchId: string;
+  readonly factoryId: string;
+  readonly worktreeHandle: string;
+  readonly workerAddress: string | null;
+  readonly createdAt: number;
+}
+
+export interface UpsertTrackedDispatchInput {
+  readonly dispatchId: string;
+  readonly factoryId: string;
+  readonly worktreeHandle: string;
+  readonly workerAddress?: string | null;
+  readonly now?: number;
+}
+
+interface TrackedDispatchDbRow {
+  readonly dispatch_id: string;
+  readonly factory_id: string;
+  readonly worktree_handle: string;
+  readonly worker_address: string | null;
+  readonly created_at: number;
+}
+
+function toTrackedDispatchRow(row: TrackedDispatchDbRow): TrackedDispatchRow {
+  return {
+    dispatchId: row.dispatch_id,
+    factoryId: row.factory_id,
+    worktreeHandle: row.worktree_handle,
+    workerAddress: row.worker_address,
+    createdAt: row.created_at,
+  };
+}
+
+export function upsertTrackedDispatch(
+  db: LeaseDb,
+  input: UpsertTrackedDispatchInput,
+): TrackedDispatchRow {
+  const row: TrackedDispatchRow = {
+    dispatchId: input.dispatchId,
+    factoryId: input.factoryId,
+    worktreeHandle: input.worktreeHandle,
+    workerAddress: input.workerAddress ?? null,
+    createdAt: input.now ?? Date.now(),
+  };
+  db.connection
+    .prepare(
+      `INSERT INTO hub_tracked_dispatches
+         (dispatch_id, factory_id, worktree_handle, worker_address, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(dispatch_id) DO UPDATE SET
+         factory_id = excluded.factory_id,
+         worktree_handle = excluded.worktree_handle,
+         worker_address = excluded.worker_address`,
+    )
+    .run(row.dispatchId, row.factoryId, row.worktreeHandle, row.workerAddress, row.createdAt);
+  return row;
+}
+
+export function listTrackedDispatches(db: LeaseDb): TrackedDispatchRow[] {
+  const rows = db.connection
+    .prepare(
+      `SELECT dispatch_id, factory_id, worktree_handle, worker_address, created_at
+       FROM hub_tracked_dispatches
+       ORDER BY created_at ASC, dispatch_id ASC`,
+    )
+    .all() as unknown as TrackedDispatchDbRow[];
+  return rows.map(toTrackedDispatchRow);
+}
+
+export function deleteTrackedDispatch(db: LeaseDb, dispatchId: string): boolean {
+  const result = db.connection
+    .prepare("DELETE FROM hub_tracked_dispatches WHERE dispatch_id = ?")
+    .run(dispatchId);
+  return result.changes > 0;
 }
 
 /** Validates L2 conclusion-first, length cap (Unicode code points), and zero-preselection rules. */
