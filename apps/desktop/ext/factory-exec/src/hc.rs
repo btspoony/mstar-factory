@@ -90,6 +90,7 @@ pub(crate) struct HcEnv {
 pub(crate) fn command(args: &[&str]) -> Command {
     let mut cmd = Command::new("hc");
     cmd.args(args);
+    crate::apply_enriched_path(&mut cmd);
     #[cfg(test)]
     {
         let guard = TEST_ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -110,6 +111,7 @@ fn run_hc(args: &[&str], limit: usize) -> Result<(bool, Vec<u8>, Vec<u8>), Code>
         Ok(triple) => Ok(triple),
         Err(RunFailure::NotFound) => Err(Code::HcNotInstalled),
         Err(RunFailure::Truncated) => Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => Err(Code::Timeout),
         Err(RunFailure::Failed) => Err(Code::HcUnavailable),
     }
 }
@@ -475,6 +477,7 @@ fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> 
         }
         Err(RunFailure::NotFound) => return Err(Code::HcNotInstalled),
         Err(RunFailure::Truncated) => return Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(RunFailure::Failed) => {}
         Ok((false, _)) => {}
     }
@@ -491,6 +494,7 @@ fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> 
             Ok(true) => capabilities.push(capability),
             Ok(false) => return Err(Code::HcVersionUnsupported),
             Err(RunFailure::NotFound) => return Err(Code::HcNotInstalled),
+            Err(RunFailure::Timeout) => return Err(Code::Timeout),
             Err(_) => return Err(Code::HcUnavailable),
         }
     }
@@ -500,16 +504,24 @@ fn probe_capabilities() -> Result<(Vec<&'static str>, Vec<&'static str>), Code> 
         ("get", "terminal.get"),
         ("rm", "terminal.rm"),
     ] {
-        if matches!(crate::run_status(command(&[subcommand, "--help"])), Ok(true)) {
-            optional.push(capability);
-            capabilities.push(capability);
+        match crate::run_status(command(&[subcommand, "--help"])) {
+            Ok(true) => {
+                optional.push(capability);
+                capabilities.push(capability);
+            }
+            Err(RunFailure::Timeout) => return Err(Code::Timeout),
+            _ => {}
         }
     }
-    if let Ok((true, bytes)) = crate::run_capture(command(&["run", "--help"]), 64 * 1024) {
-        if String::from_utf8_lossy(&bytes).contains("--keep") {
-            optional.push("terminal.keep");
-            capabilities.push("terminal.keep");
+    match crate::run_capture(command(&["run", "--help"]), 64 * 1024) {
+        Ok((true, bytes)) => {
+            if String::from_utf8_lossy(&bytes).contains("--keep") {
+                optional.push("terminal.keep");
+                capabilities.push("terminal.keep");
+            }
         }
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
+        _ => {}
     }
     Ok((capabilities, optional))
 }
@@ -520,6 +532,7 @@ pub(crate) fn probe_hc_version() -> Outcome {
     let (success, bytes) = match crate::run_capture(command(&["--version"]), 4096) {
         Ok(pair) => pair,
         Err(RunFailure::NotFound) => return Err(Code::HcNotInstalled),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(_) => return Err(Code::HcUnavailable),
     };
     if !success {
@@ -1004,6 +1017,76 @@ pub(crate) fn list(request_json: &str) -> Outcome {
         workers.push(Value::Object(entry));
     }
     Ok(json!({ "workers": workers }))
+}
+
+/// Fields of one `hc ls --all --json` terminal retained for read-only observation.
+const TERMINAL_FIELDS: [&str; 11] = [
+    "address",
+    "agent",
+    "cwd",
+    "exit_code",
+    "name",
+    "parent",
+    "reason",
+    "state",
+    "status",
+    "turn",
+    "where",
+];
+
+/// Lists every `hc` terminal across machines without label filtering: `{ machines, terminals }`.
+pub(crate) fn list_all_hc_terminals() -> Outcome {
+    let (success, stdout, stderr) = run_hc(&["ls", "--all", "--json"], HC_LIMIT)?;
+    let map = hc_json(success, &stdout, &stderr)?;
+    let machines = match map.get("machines") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => return Err(Code::HcUnavailable),
+    };
+    let raw_terminals = match map.get("terminals") {
+        Some(Value::Array(items)) => items,
+        _ => return Err(Code::HcUnavailable),
+    };
+    let mut terminals = Vec::with_capacity(raw_terminals.len());
+    for terminal in raw_terminals {
+        let Some(object) = terminal.as_object() else {
+            continue;
+        };
+        if !object.get("address").is_some_and(Value::is_string) {
+            continue;
+        }
+        let mut entry = Map::new();
+        for key in TERMINAL_FIELDS {
+            if let Some(value) = object.get(key) {
+                entry.insert(key.to_string(), value.clone());
+            }
+        }
+        terminals.push(Value::Object(entry));
+    }
+    Ok(json!({ "machines": machines, "terminals": terminals }))
+}
+
+/// Reads one terminal's detail by address; every listed field is present, missing as `null`,
+/// and `labels` preserves the full `hc get` labels object (`{}` when absent).
+pub(crate) fn get_hc_terminal_detail(address: &str) -> Outcome {
+    if !crate::is_address(address) {
+        return Err(Code::InvalidInput);
+    }
+    let detail = get(address)?;
+    let field = |key: &str| detail.get(key).cloned().unwrap_or(Value::Null);
+    let labels = match detail.get("labels") {
+        Some(Value::Object(labels)) => Value::Object(labels.clone()),
+        _ => json!({}),
+    };
+    Ok(json!({
+        "address": address,
+        "created_ms": field("created_ms"),
+        "finished_ms": field("finished_ms"),
+        "status_ms": field("status_ms"),
+        "foreground": field("foreground"),
+        "labels": labels,
+        "keep": field("keep"),
+        "title": field("title"),
+    }))
 }
 
 pub(crate) fn clamp_lines(value: Option<&Value>) -> Result<i64, Code> {

@@ -42,6 +42,7 @@ import type {
   AttachedRepo,
   CreateWorktreeRequest,
   FactoryExecPort,
+  RehydrateReposValue,
   RunWorkerRequest,
   WorkerProfile,
   WorktreeInfo,
@@ -2427,6 +2428,115 @@ test("readWorkerReport escapes closing delimiters and reconcileLegacyIntents uni
     ["factory_intent_log", FACTORY, "o1/c1/0", "applied"],
   ]);
   await hub.dispose();
+});
+
+test("startup rehydrateRepos retains persisted mounts on timeout and a later rehydrate restores them", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const firstHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: fakeFactoryExec().port,
+    });
+    await firstHub.whenReady();
+    expect((await firstHub.attachRepo("/fixture/repo")).ok).toBe(true);
+    await firstHub.dispose();
+
+    const timeoutFake = fakeFactoryExec({
+      rehydrateRepos: async () => ({
+        ok: true,
+        value: { results: [{ repoHandle: REPO_HANDLE, status: "timeout", code: "TIMEOUT" }] },
+      }),
+    });
+    const timedOutHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: timeoutFake.port,
+    });
+    await timedOutHub.whenReady();
+    const rowsAfterTimeout = shared.connection
+      .prepare("SELECT repo_handle FROM repo_mounts ORDER BY repo_handle ASC")
+      .all() as unknown as { readonly repo_handle: string }[];
+    expect(rowsAfterTimeout.map((row) => row.repo_handle)).toEqual([REPO_HANDLE]);
+    expect(timedOutHub.listMountedRepos()).toEqual([]);
+    await timedOutHub.dispose();
+
+    const activeFake = fakeFactoryExec({
+      rehydrateRepos: async () => ({
+        ok: true,
+        value: { results: [{ ...ATTACHED_REPO, status: "active" }] },
+      }),
+    });
+    const restoredHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: activeFake.port,
+    });
+    await restoredHub.whenReady();
+    expect(activeFake.calls).toEqual([
+      {
+        method: "rehydrateRepos",
+        args: [[{ repoHandle: REPO_HANDLE, path: "/fixture/repo" }]],
+      },
+    ]);
+    expect(restoredHub.listMountedRepos()).toEqual([{ ...ATTACHED_REPO, status: "active" }]);
+    await restoredHub.dispose();
+  } finally {
+    console.error = original;
+    db.close();
+  }
+});
+
+test("rehydrateRepos retains the in-memory mount and persisted row on timeout", async () => {
+  const { db } = memoryDb();
+  let results: RehydrateReposValue["results"] = [
+    { repoHandle: REPO_HANDLE, status: "timeout", code: "TIMEOUT" },
+  ];
+  const fake = fakeFactoryExec({
+    rehydrateRepos: async () => ({ ok: true, value: { results } }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  try {
+    await hub.whenReady();
+    expect((await hub.attachRepo("/fixture/repo")).ok).toBe(true);
+
+    const timedOut = await hub.rehydrateRepos([{ repoHandle: REPO_HANDLE, path: "/fixture/repo" }]);
+    expect(timedOut).toEqual({
+      ok: true,
+      value: { results: [{ repoHandle: REPO_HANDLE, status: "timeout", code: "TIMEOUT" }] },
+    });
+    expect(hub.listMountedRepos()).toEqual([ATTACHED_REPO]);
+    const rowsAfterTimeout = db.connection
+      .prepare("SELECT repo_handle FROM repo_mounts ORDER BY repo_handle ASC")
+      .all() as unknown as { readonly repo_handle: string }[];
+    expect(rowsAfterTimeout.map((row) => row.repo_handle)).toEqual([REPO_HANDLE]);
+
+    results = [{ ...ATTACHED_REPO, status: "active" }];
+    expect((await hub.rehydrateRepos([{ repoHandle: REPO_HANDLE, path: "/fixture/repo" }])).ok).toBe(true);
+    expect(hub.listMountedRepos()).toEqual([{ ...ATTACHED_REPO, status: "active" }]);
+
+    results = [{ repoHandle: REPO_HANDLE, status: "stale" }];
+    expect((await hub.rehydrateRepos([{ repoHandle: REPO_HANDLE, path: "/fixture/repo" }])).ok).toBe(true);
+    expect(hub.listMountedRepos()).toEqual([]);
+    const rowsAfterStale = db.connection
+      .prepare("SELECT repo_handle FROM repo_mounts")
+      .all() as unknown as { readonly repo_handle: string }[];
+    expect(rowsAfterStale).toEqual([]);
+  } finally {
+    await hub.dispose();
+    db.close();
+  }
 });
 
 test("startup rehydrateRepos deletes stale non-active rows from repo_mounts", async () => {

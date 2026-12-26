@@ -317,6 +317,7 @@ name = "factory-exec"
 version = "0.1.0"
 dependencies = [
  "futures-channel",
+ "libc",
  "notify",
  "nsh-core",
  "serde_json",

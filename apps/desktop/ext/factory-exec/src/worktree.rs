@@ -60,6 +60,15 @@ fn lock_reason(factory_id: &str, cell_id: &str) -> String {
     format!("mstar-factory:{factory_id}/{cell_id}")
 }
 
+/// Maps a git failure to `IO_FAILED` unless the command timed out.
+fn io_failed_unless_timeout(code: Code) -> Code {
+    if code == Code::Timeout {
+        Code::Timeout
+    } else {
+        Code::IoFailed
+    }
+}
+
 /// The lexical anchor and its worktree root, built only from the canonical repository path.
 fn anchor_paths(repo: &Path, factory_id: &str, cell_id: &str) -> Result<(PathBuf, PathBuf), Code> {
     if !crate::is_single_segment(factory_id) || !crate::is_single_segment(cell_id) {
@@ -251,6 +260,7 @@ pub(crate) fn write_charter(anchor: &Path, text: &str) -> Result<(), Code> {
     match crate::git_ok(anchor, &["check-ignore", "-q", ".mstar/runtime/charter.md"]) {
         Ok(true) => {}
         Ok(false) => return Err(Code::GitignoreMissingMstar),
+        Err(Code::Timeout) => return Err(Code::Timeout),
         Err(_) => return Err(Code::IoFailed),
     }
     let mut dir = anchor_canon;
@@ -310,6 +320,7 @@ pub(crate) fn create(request_json: &str) -> Outcome {
     match crate::git_ok(&repo_path, &["check-ignore", "-q", ".mstar/runtime/charter.md"]) {
         Ok(true) => {}
         Ok(false) => return Err(Code::GitignoreMissingMstar),
+        Err(Code::Timeout) => return Err(Code::Timeout),
         Err(_) => return Err(Code::IoFailed),
     }
     let anchor = fenced_create_anchor(&repo_path, factory_id, cell_id)?;
@@ -327,7 +338,7 @@ pub(crate) fn create(request_json: &str) -> Outcome {
             &format!("refs/heads/{branch}"),
         ],
     )
-    .map_err(|_| Code::IoFailed)?;
+    .map_err(io_failed_unless_timeout)?;
     let added = if branch_exists {
         crate::git_ok(
             &repo_path,
@@ -357,7 +368,7 @@ pub(crate) fn create(request_json: &str) -> Outcome {
             ],
         )
     }
-    .map_err(|_| Code::IoFailed)?;
+    .map_err(io_failed_unless_timeout)?;
     if !added {
         return Err(Code::IoFailed);
     }
@@ -505,11 +516,14 @@ pub(crate) fn remove(request_json: &str) -> Outcome {
     if registration.locked.is_some() {
         let _ = crate::git_ok(&repo_path, &["worktree", "unlock", anchor_str]);
     }
-    let removed = crate::git_ok(
+    let removed = match crate::git_ok(
         &repo_path,
         &["worktree", "remove", "--force", "--force", anchor_str],
-    )
-    .unwrap_or(false);
+    ) {
+        Ok(removed) => removed,
+        Err(Code::Timeout) => return Err(Code::Timeout),
+        Err(_) => false,
+    };
     if crate::stat_identity(&anchor).is_some() {
         return Err(Code::WorktreeRemoveFailed);
     }

@@ -1,7 +1,7 @@
 ---
 module: apps/desktop native NSH module boundary
 date: 2026-12-13
-last_updated: 2026-12-25
+last_updated: 2026-12-27
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -10,6 +10,7 @@ applies_when:
   - A native NSH extension resolves app-owned paths or spawns external processes from worker threads
   - A desktop capability probe must fail closed under a cold LaunchServices environment without widening TypeScript grants
   - A host check validates an external Harness's discovery, binding readiness, or subprocess reclamation
+  - Extending factory-exec bounded subprocesses, PATH enrichment, multi-machine hc observation, or Herdr template/focus wrappers
 plan_id: 53-nsh-runtime-proof
 tags:
   - nsh
@@ -24,6 +25,8 @@ related_components:
   - apps/desktop/nsh.lock
   - apps/desktop/ext/mstar-store/src/lib.rs
   - apps/desktop/ext/updater-native/src/lib.rs
+  - apps/desktop/ext/factory-exec/src/lib.rs
+  - apps/desktop/ext/factory-exec/src/herdr.rs
   - apps/desktop/src/agents-hub-engine.ts
   - apps/desktop/src/agents-hub-brain.ts
   - apps/desktop/src/single-process-hub.ts
@@ -53,20 +56,26 @@ This lesson was originally learned in the retired and deleted `apps/desktop/ext/
 4. **Bound child observation with non-blocking reads, and prefer `agents-hub` session reclamation over ad-hoc process management.**
    When native code must run a bounded child command, avoid blocking stdout reader threads joined after `child.wait()`: a background descendant spawned by a shell startup file can inherit stdout and hang `join()` indefinitely even after the shell exits. Set `O_NONBLOCK` on stdout, read under one attempt deadline via `poll()`, stop once the expected frame closes, and send `TERM` → bounded grace → `KILL` + reap to the owned process group on every exit path (normal, timeout, cancel, or replacement).
    For the external brain itself, do not rebuild custom process-group supervision in Factory code: open, drive, cancel, and close `agents-hub` sessions and require `close()` to return `ReclaimProof` with `tree_exit == Gone` on success, failure, cancellation, and timeout alike. A verification session that cannot prove its tree gone fails verification; it is never adopted as a worker process and never leaves Factory holding credentials for it.
+   `factory-exec` applies the same bounded-child contract to every one-shot external command (`git`, `hc`, `mstar`, `herdr-app`): each bounded child runs in its own process group (`process_group(0)`), timeout/overflow paths snapshot ppid-chain descendants with `ps` before killing the direct child and SIGKILL the snapshot, and reader joins are bounded with a short grace. A descendant that calls `setsid` and outlives a wrapper that exits on its own becomes an orphan that process-group signalling cannot attribute; document that OS limit instead of claiming full tree reclamation. Long-lived children (`hc events`, `mstar view serve`) are not bounded one-shot calls: they live in static child tables and arm a parent-death watchdog (`OrphanReaper`, pipe-EOF driven) so an abnormal parent exit reaps them.
 
 5. **Rely on built-in pure-Rust `PathEnrichment` for cold-launch discovery; treat login shell as optional.**
    `agents-hub-nshm` `discover()` resolves through `discover_default()` → `Discovery::run()`, which calls pure-Rust `PathEnrichment::detect(&env.home, &env.env)` by default — independent of the LaunchServices `PATH`. It already covers `/opt/homebrew/{bin,sbin}`, `/usr/local/{bin,sbin}`, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.bun/bin`, `~/.kimi-code/bin`, `~/.asdf/shims`, `~/.local/share/mise/shims`, `VOLTA_HOME/bin`, the fnm default alias, `NVM_DIR` node bin, pnpm, and `~/.yarn/bin`. Therefore `discover({ loginShell: true })` is not a hard prerequisite for Homebrew or nvm discovery. Even when invoked, upstream `Discovery::run_with_login_shell` runs against a temporary `StagingDir` HOME and does not execute the user's `~/.zshrc`.
    Non-standard install roots (Nix profiles, `/etc/paths.d` entries) and multi-binding Harnesses whose `acp` binding is not auto-probed are extension cases: optional `extraDirs` / `loginShell` and `probeForBinding` / `inspectProfileBinding` can be layered in on the additive NSHM API line (upstream PR #76 states that line's NSHM changes are additive and non-breaking) once adopted and confirmed. Version literals stay in the owning manifests (`apps/desktop/nsh.json`, `apps/desktop/nsh.lock`), never in prose or a hand-maintained Node/dsh release lock.
+   `factory-exec` implements its own pure-Rust `build_enriched_path` over the same standard install dirs (Homebrew, `/usr/local`, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.yarn/bin`, nvm/fnm/volta/mise/asdf shims) and applies it to every external command; tests build fixture binaries in a temp directory and select them through a thread-local inherited-PATH / enriched-PATH override (plus a temp-HOME fixture for the pure path-builder test) rather than asserting host-installed tools, because `ubuntu-latest` CI installs none of `hc`, `mstar`, or `herdr-app`.
 
 6. **Report partial observations honestly without synthesizing a verified brain identity.**
    When discovery observes a bare CLI or partial toolchain fact (for example a Node binary on `PATH` without a usable Harness binding), report the observed fact with explicit provenance and a nullable handle — never mint a `runtimeId`-style identity or mark a brain `verified` from a single CLI check. And when a brain check fails, propagate native or driver refusal codes instead of re-deriving composition or directory rules in TypeScript mirror logic.
+
+7. **Preserve raw external labels, reject symlinked anchor ancestors, and migrate every consumer when a result union grows.**
+   Read-only wrappers over external CLI JSON (`hc get`, `hc ls --all --json`) must return the tool's `labels` object as-is rather than filtering through a closed Factory-worker label allowlist: external sessions carry `herdr.space` / `herdr.tab` / `herdr.seen` / `where` topology metadata that Factory consumers need. Template directory readers must check every path component from `HOME` to the leaf directory with `symlink_metadata` (not only the final directory) and reject symlinked ancestors. When a native result union gains a new status variant (for example `timeout` next to `stale`), update every TypeScript consumer in the same change so a transient timeout retains persisted state instead of following the stale deletion branch.
 
 ## Why This Matters
 
 - Reading `nsh_core::data_dir()` off the engine thread fails only in the real packaged runtime while unit tests injecting custom options stay green. This applies to every native NSH module, not just the retired `runtime-probe`.
 - Doubling a fixed subdirectory segment produces a valid-looking `TARGET_MISSING` refusal whose real cause is invisible when native codes are stripped from probe summaries.
 - Swallowing a timed-out or failed version or binding check hides broken Harnesses behind `found` / `null` or misclassifies observation failure as `missing`.
-- Historically, checking only a per-profile Cordis patch file missed `$DSH_HOME/cordis.patch.yml` and pinned patch-row names drifted silently. The deeper lesson is that internal plugin-graph composition is a brittle security boundary: with `agents-hub`, Factory enforces safety at deterministic sinks (single-writer SQLite, external merge gates, `hc` terminal isolation, and `ReclaimProof`) instead of inspecting a Harness's patch rows.
+ - Historically, checking only a per-profile Cordis patch file missed `$DSH_HOME/cordis.patch.yml` and pinned patch-row names drifted silently. The deeper lesson is that internal plugin-graph composition is a brittle security boundary: with `agents-hub`, Factory enforces safety at deterministic sinks (single-writer SQLite, external merge gates, `hc` terminal isolation, and `ReclaimProof`) instead of inspecting a Harness's patch rows.
+ - A closed-label filter or a non-active catch-all branch silently drops Herdr topology data or deletes persisted repo mounts on a transient timeout; an isolated-fixture test is also the only way a clean-PATH discovery check passes on CI hosts without host-installed tools.
 - Gating external brain readiness on a custom Node version lock or on `loginShell: true` would break cold LaunchServices startup or exclude bindings (`native_sdk`, `pi-rpc`) without adding safety.
 
 ## When to Apply

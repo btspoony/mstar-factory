@@ -31,6 +31,7 @@ pub(crate) struct MstarEnv {
 
 struct ViewServer {
     child: Child,
+    reaper: crate::OrphanReaper,
     origin: String,
     token: Option<String>,
 }
@@ -43,6 +44,7 @@ impl ViewServer {
     fn stop(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.reaper.stop();
     }
 }
 
@@ -52,6 +54,7 @@ static SERVERS: LazyLock<Mutex<HashMap<String, ViewServer>>> =
 pub(crate) fn command(args: &[&str]) -> Command {
     let mut cmd = Command::new("mstar");
     cmd.args(args);
+    crate::apply_enriched_path(&mut cmd);
     #[cfg(test)]
     {
         let guard = TEST_ENV
@@ -172,6 +175,7 @@ pub(crate) fn status_snapshot(request_json: &str) -> Outcome {
     let (success, stdout, stderr) = match crate::run_capture_with_err(command(&refs), CLI_LIMIT) {
         Ok(triple) => triple,
         Err(RunFailure::Truncated) => return Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(RunFailure::NotFound | RunFailure::Failed) => return Err(Code::IoFailed),
     };
     if !success {
@@ -224,6 +228,7 @@ pub(crate) fn view_list(request_json: &str) -> Outcome {
     let (success, stdout, _stderr) = match crate::run_capture_with_err(command(&refs), CLI_LIMIT) {
         Ok(triple) => triple,
         Err(RunFailure::Truncated) => return Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(RunFailure::NotFound | RunFailure::Failed) => return Err(Code::IoFailed),
     };
     if !success {
@@ -275,6 +280,7 @@ pub(crate) fn view_decisions(request_json: &str) -> Outcome {
     let (success, stdout, _stderr) = match crate::run_capture_with_err(command(&refs), CLI_LIMIT) {
         Ok(triple) => triple,
         Err(RunFailure::Truncated) => return Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(RunFailure::NotFound | RunFailure::Failed) => return Err(Code::IoFailed),
     };
     if !success {
@@ -416,9 +422,17 @@ pub(crate) fn view_serve_start(request_json: &str) -> Outcome {
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|_| Code::IoFailed)?;
+    // Reap the server as soon as it exists, before the readiness wait, so a parent crash or
+    // quit during startup cannot orphan it.
+    let Some(reaper) = crate::OrphanReaper::spawn(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Code::IoFailed);
+    };
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
+        reaper.stop();
         return Err(Code::IoFailed);
     };
 
@@ -456,6 +470,7 @@ pub(crate) fn view_serve_start(request_json: &str) -> Outcome {
     let Some((origin, token)) = parsed else {
         let _ = child.kill();
         let _ = child.wait();
+        reaper.stop();
         return Err(Code::IoFailed);
     };
 
@@ -467,6 +482,7 @@ pub(crate) fn view_serve_start(request_json: &str) -> Outcome {
         if existing.is_alive() {
             let _ = child.kill();
             let _ = child.wait();
+            reaper.stop();
             return Ok(json!({
                 "serverKey": key,
                 "origin": existing.origin,
@@ -475,10 +491,14 @@ pub(crate) fn view_serve_start(request_json: &str) -> Outcome {
             }));
         }
     }
+    if let Some(stale) = servers.remove(&key) {
+        stale.stop();
+    }
     servers.insert(
         key.clone(),
         ViewServer {
             child,
+            reaper,
             origin: origin.clone(),
             token: token.clone(),
         },
@@ -640,6 +660,7 @@ pub(crate) fn view_decide(request_json: &str) -> Outcome {
     let (success, stdout, _stderr) = match crate::run_capture_with_err(command(&refs), CLI_LIMIT) {
         Ok(triple) => triple,
         Err(RunFailure::Truncated) => return Err(Code::OutputTruncated),
+        Err(RunFailure::Timeout) => return Err(Code::Timeout),
         Err(RunFailure::NotFound | RunFailure::Failed) => return Err(Code::IoFailed),
     };
     if !success {
