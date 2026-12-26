@@ -35,6 +35,7 @@ function nshVersions(file: string): string[] {
     const usesIndent = line.indexOf("uses:");
     let withIndent = -1;
     let childIndent = -1;
+    const blockPins: string[] = [];
     for (let j = i + 1; j < lines.length; j += 1) {
       const next = lines[j] ?? "";
       if (next.trim() === "" || next.trimStart().startsWith("#")) continue;
@@ -51,10 +52,11 @@ function nshVersions(file: string): string[] {
       if (indent !== childIndent) continue;
       const version = /^\s*version:\s*(\S+)\s*(?:#.*)?$/.exec(next);
       if (version?.[1]) {
-        pins.push(version[1]);
-        break;
+        blockPins.push(version[1]);
       }
     }
+    expect(blockPins.length, `${file} install-nsh block #${uses} version pins`).toBe(1);
+    pins.push(blockPins[0]!);
   }
   expect(pins.length, `${file} install-nsh version pins`).toBe(uses);
   return pins;

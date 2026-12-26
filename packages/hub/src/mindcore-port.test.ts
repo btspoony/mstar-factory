@@ -80,6 +80,10 @@ describe("validateKnowledgeReserve", () => {
       expect(Object.is(negZero.value, 0)).toBe(true);
     }
     expect(validateKnowledgeReserve(4096)).toEqual({ ok: true, value: 4096 });
+    expect(validateKnowledgeReserve(Number.MAX_SAFE_INTEGER)).toEqual({
+      ok: true,
+      value: Number.MAX_SAFE_INTEGER,
+    });
   });
 
   it("rejects negative, fractional, unsafe, non-finite, and non-numeric knowledgeReserve values", () => {
@@ -97,6 +101,9 @@ describe("validateKnowledgeReserve", () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.code).toBe("INVALID_INPUT");
+        expect(result.message).toBe(
+          "Mindcore recallContext knowledgeReserve must be a safe integer >= 0.",
+        );
       }
     }
   });
