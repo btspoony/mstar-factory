@@ -18,7 +18,12 @@ import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-con
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import { HANDOFF_MAX_BYTES, type HandoffCompactionRequest } from "../../../packages/hub/src/handoff-header.ts";
-import { WORKER_OUTPUT_CLOSE, WORKER_OUTPUT_OPEN } from "../../../packages/hub/src/foreman-intent.ts";
+import {
+  buildRepairPrompt,
+  INTENT_PROTOCOL_INSTRUCTION,
+  WORKER_OUTPUT_CLOSE,
+  WORKER_OUTPUT_OPEN,
+} from "../../../packages/hub/src/foreman-intent.ts";
 import {
   claimNextInboxEvent,
   enqueueInboxEvent,
@@ -37,6 +42,7 @@ import {
   type MindcoreReasoner,
   type SingleProcessHub,
 } from "./single-process-hub";
+import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { openStore } from "./store-nsh";
 import { MINDCORE_ENV_KEYS } from "./factory-exec";
 import type {
@@ -202,6 +208,19 @@ async function conversationWith(
   return snapshot;
 }
 
+async function chiefConversationWith(
+  hub: SingleProcessHub,
+  count: number,
+): Promise<ConversationSnapshot | null> {
+  let snapshot: ConversationSnapshot | null = null;
+  for (let step = 0; step < 500; step += 1) {
+    snapshot = (await hub.readChiefConversation?.()) ?? null;
+    if (snapshot !== null && snapshot.entries.length >= count && !snapshot.turn.inFlight) return snapshot;
+    await Promise.resolve();
+  }
+  return snapshot;
+}
+
 function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((settlePromise) => {
@@ -240,6 +259,8 @@ function memoryDb(): { readonly db: LeaseDb; readonly closes: () => number } {
 interface FakeBrain {
   readonly port: ExternalBrainPort;
   readonly opened: () => number;
+  readonly closed: () => number;
+  readonly cancelled: () => number;
   readonly turnStarted: () => number;
   readonly openCalls: () => readonly ExternalBrainOpenRequest[];
   readonly prompts: () => readonly string[];
@@ -251,6 +272,7 @@ function fakeBrain(options: {
   readonly pendingTurn?: boolean;
   readonly cancellable?: boolean;
   readonly reply?: string;
+  readonly replies?: readonly string[];
   readonly frames?: readonly ExternalBrainFrame[];
   readonly openFailure?: { readonly code: ExternalBrainRefusalCode; readonly message: string };
   readonly catalog?: ExternalBrainModelCatalog;
@@ -258,8 +280,11 @@ function fakeBrain(options: {
   readonly current?: ExternalBrainModel | null;
 } = {}): FakeBrain & { readonly finishTurn: () => void } {
   let opened = 0;
+  let closed = 0;
+  let cancelled = 0;
   let attempts = 0;
   let started = 0;
+  let turnIndex = 0;
   let finish: () => void = () => {};
   const openCalls: ExternalBrainOpenRequest[] = [];
   const prompts: string[] = [];
@@ -285,7 +310,9 @@ function fakeBrain(options: {
         async turn(prompt, onFrame, signal): Promise<ExternalBrainResult<void>> {
           started += 1;
           prompts.push(prompt);
-          if (options.reply !== undefined) onFrame({ kind: "text", text: options.reply });
+          const reply = options.replies === undefined ? options.reply : options.replies[turnIndex];
+          turnIndex += 1;
+          if (reply !== undefined) onFrame({ kind: "text", text: reply });
           for (const frame of options.frames ?? []) onFrame(frame);
           if (options.pendingTurn === true) {
             const gate = deferred<void>();
@@ -304,8 +331,11 @@ function fakeBrain(options: {
           }
           return { ok: true, value: undefined };
         },
-        cancel() {},
+        cancel() {
+          cancelled += 1;
+        },
         async close() {
+          closed += 1;
           return { pgid: null, treeState: "gone" };
         },
         ...(advertised === undefined ? {} : { advertisedModels: async () => ({ ok: true, value: advertised }) }),
@@ -317,6 +347,8 @@ function fakeBrain(options: {
   return {
     port,
     opened: () => opened,
+    closed: () => closed,
+    cancelled: () => cancelled,
     turnStarted: () => started,
     openCalls: () => openCalls,
     prompts: () => prompts,
@@ -3151,4 +3183,204 @@ test("canvas surfaces return unavailable when unmounted, enforce assistant autho
   } finally {
     db.close();
   }
+});
+
+test("hub chief answers with zero factories, dual-protocol prompt and stripped intent block", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: `进度一切正常。\n${intentText("reply", "main", "进度正常")}` });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    chiefCwd: "/fixture/chief",
+  });
+  await hub.whenReady();
+  expect(hub.listFactories()).toEqual([]);
+
+  const admission = await hub.sendChiefMessage("帮我看下进度");
+  expect(admission).toMatchObject({ status: "admitted", humanSequence: 1 });
+  const snapshot = await chiefConversationWith(hub, 2);
+  expect(snapshot).not.toBeNull();
+  expect(snapshot!.factoryName).toBe("小星");
+  expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+  expect(snapshot!.entries[0]).toMatchObject({ sequence: 1, role: "human", text: "帮我看下进度" });
+  expect(snapshot!.entries[1]!.text).toBe("进度一切正常。");
+  expect(snapshot!.entries[1]!.text).not.toContain("mstar-intent");
+  expect(snapshot!.turn).toEqual({ inFlight: false, humanSequence: 1 });
+  expect(brain.openCalls()).toHaveLength(1);
+  expect(brain.openCalls()[0]).toEqual({ target: TARGET, cwd: "/fixture/chief" });
+  const prompt = brain.prompts()[0]!;
+  expect(prompt).toContain(INTENT_PROTOCOL_INSTRUCTION);
+  expect(prompt).toContain(OPENUI_SYSTEM_PREFIX);
+  expect(prompt).toContain("hc --keep");
+  expect(prompt).toContain("orche");
+  expect(prompt).toContain("zero-preselection");
+  expect(prompt).toContain("Never auto-open URLs");
+  expect(prompt).toContain("用户: 帮我看下进度");
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("hub chief repairs a malformed intent block once with buildRepairPrompt", async () => {
+  const { db } = memoryDb();
+  const invalid = "```mstar-intent\nnot json\n```";
+  const brain = fakeBrain({ replies: [invalid, intentText("reply", "main", "已修复")] });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await hub.whenReady();
+
+  expect((await hub.sendChiefMessage("帮我看看")).status).toBe("admitted");
+  const snapshot = await chiefConversationWith(hub, 2);
+  expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+  expect(snapshot!.entries[1]!.text).toBe("");
+  expect(brain.prompts()).toHaveLength(2);
+  expect(brain.prompts()[1]).toContain(buildRepairPrompt({ ok: false, code: "INTENT_JSON_INVALID" }));
+  expect(hub.listAlarms()).toEqual([]);
+  await settle();
+  expect(brain.prompts()).toHaveLength(2);
+  await hub.dispose();
+});
+
+test("hub chief records an alarm and does not crash when repair is exhausted", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const invalid = "```mstar-intent\nnot json\n```";
+    const brain = fakeBrain({ replies: [invalid, "still no block"] });
+    const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+    await hub.whenReady();
+
+    expect((await hub.sendChiefMessage("试试修复")).status).toBe("admitted");
+    const snapshot = await chiefConversationWith(hub, 2);
+    expect(snapshot!.entries[1]).toMatchObject({ role: "foreman", text: "still no block" });
+    expect(brain.prompts()).toHaveLength(2);
+    expect(hub.listAlarms()).toMatchObject([{ factoryId: null, reason: "INTENT_MISSING" }]);
+    expect(snapshot!.turn.inFlight).toBe(false);
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("hub chief refuses empty text and returns busy while a turn is in flight", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ pendingTurn: true, replies: ["稍等"] });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await hub.whenReady();
+
+  expect(await hub.sendChiefMessage("   ")).toEqual({ status: "refused", reason: "unmeasurable" });
+  expect((await hub.sendChiefMessage("第一句")).status).toBe("admitted");
+  expect(await hub.sendChiefMessage("第二句")).toEqual({ status: "busy" });
+  const during = await hub.readChiefConversation();
+  expect(during!.turn).toEqual({ inFlight: true, humanSequence: 1 });
+  expect(during!.entries.map((entry) => entry.role)).toEqual(["human"]);
+  brain.finishTurn();
+  const after = await chiefConversationWith(hub, 2);
+  expect(after!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+  expect(after!.turn).toEqual({ inFlight: false, humanSequence: 1 });
+  await hub.dispose();
+});
+
+test("hub chief refuses when disposed and when the store is unavailable", async () => {
+  const inert = createSingleProcessHub({ openDb: async () => null, target: TARGET });
+  await inert.whenReady();
+  expect(await inert.readChiefConversation()).toBeNull();
+  expect(await inert.sendChiefMessage("hello")).toEqual({ status: "refused", reason: "unavailable" });
+  await inert.dispose();
+
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "ok" });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await hub.whenReady();
+  await hub.dispose();
+  expect(await hub.sendChiefMessage("still there?")).toEqual({ status: "refused", reason: "hub-stopping" });
+  expect(await hub.readChiefConversation()).toBeNull();
+});
+
+test("hub chief dispatch resolves a factory by name and runs the orchestrator session", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const brain = fakeBrain({ reply: dispatchText("Fixture", "Add a badge") });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/repo");
+  const created = await hub.createFactory("Fixture");
+  expect(created).not.toBeNull();
+  const id = created!.id;
+
+  expect((await hub.sendChiefMessage("给 Fixture 派个活")).status).toBe("admitted");
+  await waitFor(() => fake.calls.some((call) => call.method === "runSession"));
+  const snapshot = await chiefConversationWith(hub, 2);
+  expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+  expect(snapshot!.entries[1]!.text).toBe("");
+  expect(fake.calls.map((call) => call.method)).toEqual([
+    "attachRepo",
+    "createWorktree",
+    "worktreeHead",
+    "listHerdrTemplates",
+    "runSession",
+  ]);
+  expect(hub.listIntents(id)).toMatchObject([
+    {
+      intentId: `${id}/${id}/Fixture/1:dispatch`,
+      action: "dispatch",
+      cellId: "Fixture",
+      status: "applied",
+      receipt: { ok: true, workerAddress: "t7" },
+    },
+  ]);
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("hub chief dispatch with an unmatched target records an alarm without crashing", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const fake = fakeFactoryExec();
+    const brain = fakeBrain({ reply: dispatchText("NoSuchFactory", "Do work") });
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: brain.port,
+      target: TARGET,
+      factoryExec: fake.port,
+      intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+    });
+    await mounted(hub);
+
+    expect((await hub.sendChiefMessage("派活给不存在的工厂")).status).toBe("admitted");
+    await waitFor(() => hub.listAlarms().length === 1);
+    expect(hub.listAlarms()).toMatchObject([{ factoryId: null, reason: "CHIEF_DISPATCH_UNRESOLVED" }]);
+    const snapshot = await chiefConversationWith(hub, 2);
+    expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+    expect(snapshot!.turn.inFlight).toBe(false);
+    expect(fake.calls).toEqual([]);
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("disposing the hub closes the chief session", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "收到" });
+  const hub = createSingleProcessHub({ openDb: async () => db, brain: brain.port, target: TARGET });
+  await hub.whenReady();
+  expect((await hub.sendChiefMessage("你好")).status).toBe("admitted");
+  await chiefConversationWith(hub, 2);
+  expect(brain.opened()).toBe(1);
+  expect(brain.closed()).toBe(0);
+  await hub.dispose();
+  expect(brain.cancelled()).toBe(1);
+  expect(brain.closed()).toBe(1);
+  expect(await hub.readChiefConversation()).toBeNull();
 });

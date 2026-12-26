@@ -16,6 +16,7 @@ import type {
   ExternalBrainModelPreference,
   ExternalBrainPort,
   ExternalBrainResult,
+  ExternalBrainSession,
   ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import {
@@ -44,14 +45,17 @@ import {
 import {
   admitIntent,
   applyIntentReceipt,
+  buildRepairPrompt,
   enforceBaseHeadDelta,
   ensureIntentSchema as ensureIntentTables,
   formatDispatchId,
   formatWorkerReportBlock,
+  INTENT_PROTOCOL_INSTRUCTION,
   intentIdFor,
   listIntents as listIntentRows,
   parseDispatchId,
   parseMstarIntent,
+  planIntentRepair,
   readBaseHead,
   reconcileIntentViews,
   recordBaseHead,
@@ -68,7 +72,11 @@ import {
   type UnifiedIntentView,
   type WorkerReportBlock,
 } from "../../../packages/hub/src/foreman-intent.ts";
-import { projectConversation, type ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
+import {
+  projectConversation,
+  type ConversationEntry,
+  type ConversationSnapshot,
+} from "../../../packages/hub/src/foreman-conversation.ts";
 import {
   createForemanEpisodeService,
   type ForemanEpisodeEvent,
@@ -85,9 +93,11 @@ import {
   type HandoffHeaderRecord,
 } from "../../../packages/hub/src/handoff-header.ts";
 import {
+  appendChiefMessage,
   createAttentionGate,
   createSessionScheduler,
   ensureHubEventSchema,
+  listChiefMessages,
   reclaimExpiredInboxClaims,
   type AttentionGate,
   type SessionScheduler,
@@ -96,6 +106,7 @@ import { resolveMindDirectory, type MindcoreHandlePort } from "../../../packages
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort } from "./agents-hub-brain";
 import { appDataPaths, factoryPaths, type FactoryPaths } from "./app-data";
+import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
 import { openHubStore } from "./store-nsh";
 import {
@@ -223,6 +234,10 @@ interface SingleProcessHubOptions {
   readonly intentContext?: (factoryId: FactoryId, ids: IntentContext) => IntentDispatchContext | null;
   /** Local cell id for turn-driven intents; defaults to "main". */
   readonly intentCellId?: string;
+  /** Working directory for the hub-level chief session; defaults to `appDataPaths(process.dataDir)?.hubState`. */
+  readonly chiefCwd?: string;
+  /** Resolves a chief dispatch intent to a target factory; falls back to matching `cell_id` by id or name. */
+  readonly resolveChiefDispatchTarget?: (intent: ForemanIntent) => FactoryId | null;
   readonly hubMind?: MindcoreHandlePort | null;
   readonly factoryMindFor?: (factoryId: FactoryId) => MindcoreHandlePort | null;
   readonly handoffCompact?: HandoffCompactorFn;
@@ -269,6 +284,8 @@ export interface SingleProcessHub {
   prepareFactory(factoryId: FactoryId): Promise<void>;
   readConversation(factoryId: FactoryId): Promise<ConversationSnapshot | null>;
   sendMessage(factoryId: FactoryId, text: string): Promise<TurnAdmission>;
+  sendChiefMessage?(text: string): Promise<TurnAdmission>;
+  readChiefConversation?(): Promise<ConversationSnapshot | null>;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -364,6 +381,64 @@ const heldRuntime = new Set<LiveSingleProcessHub>();
 /** Module-local suffix so two messages sent in the same millisecond get distinct turn ids. */
 let turnCounter = 0;
 
+/** The hub-level chief assistant's dual-protocol prompt: mstar-intent + OpenUI + v0.4 小星 semantics. */
+export const HUB_CHIEF_SYSTEM_PROMPT = [
+  INTENT_PROTOCOL_INSTRUCTION,
+  "",
+  OPENUI_SYSTEM_PREFIX,
+  "",
+  "你是小星（v0.4）——Hub 级常驻总助理，不隶属于任何工厂，可直接回答进度、协调与决策问题。",
+  "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
+  'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
+  "L2 decision cards are zero-preselection. Never auto-open URLs.",
+].join("\n");
+
+const CHIEF_HISTORY_LIMIT = 20;
+
+function buildChiefPrompt(history: readonly ConversationEntry[], text: string): string {
+  const parts = [HUB_CHIEF_SYSTEM_PROMPT];
+  if (history.length > 0) {
+    parts.push(
+      "",
+      "### Recent chief conversation",
+      ...history.map((entry) => `${entry.role}: ${entry.text}`),
+    );
+  }
+  // T6 hook point: hubMind recallContext is injected here once T6 lands.
+  parts.push("", `用户: ${text}`);
+  return parts.join("\n");
+}
+
+const INTENT_FENCE_OPEN = /^[ \t]*(`{3,})[ \t]*mstar-intent[ \t]*$/;
+const INTENT_FENCE_CLOSE = /^[ \t]*(`{3,})[ \t]*$/;
+
+/** Removes every fenced `mstar-intent` block from the visible reply text. */
+function stripIntentBlocks(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const visible: string[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const open = INTENT_FENCE_OPEN.exec(lines[index] ?? "");
+    if (!open) {
+      visible.push(lines[index] ?? "");
+      index += 1;
+      continue;
+    }
+    const fenceLength = (open[1] ?? "").length;
+    let next = index + 1;
+    let closed = false;
+    for (; next < lines.length; next += 1) {
+      const close = INTENT_FENCE_CLOSE.exec(lines[next] ?? "");
+      if (close && (close[1] ?? "").length >= fenceLength) {
+        closed = true;
+        break;
+      }
+    }
+    index = closed ? next + 1 : lines.length;
+  }
+  return visible.join("\n").trim();
+}
+
 function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const target = options.target;
   if (target === undefined) throw new Error("SINGLE_PROCESS_HUB_TARGET_REQUIRED");
@@ -425,6 +500,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let disposed = false;
   let drained = false;
   let disposePromise: Promise<void> | null = null;
+  let chiefSession: ExternalBrainSession | null = null;
+  let chiefInFlight = false;
+  let chiefTurnCounter = 0;
 
   const report = (label: string, cause: unknown): void => {
     const detail = cause instanceof Error ? cause.message : String(cause);
@@ -457,9 +535,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   };
 
   /** Deterministic local ids for the next turn-driven intent of a factory/cell. */
-  const nextIntentContext = (factoryIdValue: FactoryId): IntentContext => {
+  const nextIntentContext = (factoryIdValue: FactoryId, cellIdOverride?: string): IntentContext => {
     const handle = db;
-    const cellId = options.intentCellId ?? "main";
+    const cellId = cellIdOverride ?? options.intentCellId ?? "main";
     let attempt = 0;
     if (handle !== null) {
       for (const row of listIntentRows(handle, factoryIdValue)) {
@@ -683,6 +761,21 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     disposePromise = (async () => {
       await ready;
       await stopEpisodes();
+      const chief = chiefSession;
+      chiefSession = null;
+      chiefInFlight = false;
+      if (chief !== null) {
+        try {
+          chief.cancel();
+        } catch (cause) {
+          report("chief session cancel failed", cause);
+        }
+        try {
+          await chief.close();
+        } catch (cause) {
+          report("chief session close failed", cause);
+        }
+      }
       if (hcEvents !== null) {
         try {
           await hcEvents.stop();
@@ -1020,6 +1113,134 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  const ensureChiefSession = async (): Promise<ExternalBrainSession | null> => {
+    if (chiefSession !== null) return chiefSession;
+    const brainPort = port;
+    if (brainPort === null) return null;
+    const cwd = options.chiefCwd ?? appDataPaths(process.dataDir)?.hubState ?? null;
+    const opened = await brainPort.openSession({ target, ...(cwd !== null ? { cwd } : {}) });
+    if (!opened.ok) {
+      report("hub chief session open failed", opened.code);
+      return null;
+    }
+    if (disposed) {
+      try {
+        await opened.value.close();
+      } catch (cause) {
+        report("chief session close failed", cause);
+      }
+      return null;
+    }
+    chiefSession = opened.value;
+    return opened.value;
+  };
+
+  const runChiefTurn = async (
+    session: ExternalBrainSession,
+    prompt: string,
+    turnId: string,
+  ): Promise<void> => {
+    try {
+      const collect = async (
+        input: string,
+      ): Promise<{ readonly result: ExternalBrainResult<void>; readonly text: string }> => {
+        let text = "";
+        const result = await session.turn(input, (frame) => {
+          if (frame.kind === "text") text += frame.text;
+        });
+        return { result, text };
+      };
+      const failTurn = (detail: string): void => {
+        if (disposed) return;
+        const handle = db;
+        if (handle === null) return;
+        appendChiefMessage(handle, {
+          role: "turn-failed",
+          text: "",
+          occurredAt: new Date(now()).toISOString(),
+        });
+        report(`hub chief turn ${turnId} failed`, detail);
+      };
+      let turn = await collect(prompt);
+      if (disposed) return;
+      if (!turn.result.ok) {
+        failTurn(turn.result.message);
+        return;
+      }
+      let reply = turn.text;
+      let parsed = parseMstarIntent(reply);
+      let repaired = false;
+      if (!parsed.ok && parsed.code !== "INTENT_MISSING" && planIntentRepair(parsed, 0).needed) {
+        repaired = true;
+        turn = await collect(buildRepairPrompt(parsed));
+        if (disposed) return;
+        if (!turn.result.ok) {
+          failTurn(turn.result.message);
+          return;
+        }
+        reply = turn.text;
+        parsed = parseMstarIntent(reply);
+      }
+      if (disposed) return;
+      const handle = db;
+      if (handle === null) return;
+      const visibleText = stripIntentBlocks(reply);
+      appendChiefMessage(handle, {
+        role: "foreman",
+        text: visibleText,
+        occurredAt: new Date(now()).toISOString(),
+      });
+      if (!parsed.ok) {
+        if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
+        return;
+      }
+      if (parsed.intent.action !== "dispatch") return;
+      const intent = parsed.intent;
+      let resolvedFactory: FactoryId | null = null;
+      try {
+        resolvedFactory = options.resolveChiefDispatchTarget?.(intent) ?? null;
+        if (resolvedFactory === null) {
+          const match = store
+            .listFactories()
+            .find((factory) => factory.id === intent.cellId || factory.name === intent.cellId);
+          resolvedFactory = match?.id ?? null;
+        }
+        if (resolvedFactory === null) {
+          onAlarm("CHIEF_DISPATCH_UNRESOLVED");
+          return;
+        }
+        const context =
+          options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory, intent.cellId)) ?? null;
+        if (context === null) {
+          onAlarm("CHIEF_DISPATCH_UNRESOLVED", resolvedFactory);
+          return;
+        }
+        await dispatchIntent(resolvedFactory, context, reply);
+      } catch (cause) {
+        report("hub chief dispatch failed", cause);
+        onAlarm("IO_FAILED", resolvedFactory ?? undefined);
+      }
+    } catch (cause) {
+      if (!disposed) {
+        const handle = db;
+        if (handle !== null) {
+          try {
+            appendChiefMessage(handle, {
+              role: "turn-failed",
+              text: "",
+              occurredAt: new Date(now()).toISOString(),
+            });
+          } catch {
+            // The failure report below is the durable signal.
+          }
+        }
+        report(`hub chief turn ${turnId} failed`, cause);
+      }
+    } finally {
+      chiefInFlight = false;
+    }
+  };
+
   const verifyWorkerHead = async (
     worktreeHandle: string,
     dispatchId: string,
@@ -1110,6 +1331,67 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       turnCounter += 1;
       const turnId = `${factoryId}:${Date.now()}:${turnCounter}`;
       return turn({ factoryId, turnId, text: trimmed });
+    },
+    sendChiefMessage: async (text) => {
+      const trimmed = text.trim();
+      if (trimmed.length === 0) return { status: "refused", reason: "unmeasurable" };
+      if (disposed) return { status: "refused", reason: "hub-stopping" };
+      await ready;
+      if (disposed) return { status: "refused", reason: "hub-stopping" };
+      const handle = db;
+      if (handle === null || port === null) return { status: "refused", reason: "unavailable" };
+      if (chiefInFlight) return { status: "busy" };
+      chiefInFlight = true;
+      let session: ExternalBrainSession | null = null;
+      try {
+        session = await ensureChiefSession();
+      } catch (cause) {
+        chiefInFlight = false;
+        report("hub chief session open failed", cause);
+        return { status: "refused", reason: "unavailable" };
+      }
+      if (disposed) {
+        chiefInFlight = false;
+        return { status: "refused", reason: "hub-stopping" };
+      }
+      if (session === null) {
+        chiefInFlight = false;
+        return { status: "refused", reason: "unavailable" };
+      }
+      try {
+        chiefTurnCounter += 1;
+        const turnId = `hub_chief:${now()}:${chiefTurnCounter}`;
+        const history = listChiefMessages(handle).slice(-CHIEF_HISTORY_LIMIT);
+        const human = appendChiefMessage(handle, {
+          role: "human",
+          text: trimmed,
+          occurredAt: new Date(now()).toISOString(),
+        });
+        const prompt = buildChiefPrompt(history, trimmed);
+        void runChiefTurn(session, prompt, turnId).catch((cause) => {
+          report(`hub chief turn ${turnId} failed`, cause);
+        });
+        return { status: "admitted", turnId, humanSequence: human.sequence };
+      } catch (cause) {
+        chiefInFlight = false;
+        report("hub chief admission failed", cause);
+        return { status: "refused", reason: "unavailable" };
+      }
+    },
+    readChiefConversation: async () => {
+      await ready;
+      const handle = db;
+      if (handle === null) return null;
+      const entries = listChiefMessages(handle);
+      let humanSequence: number | null = null;
+      for (const entry of entries) {
+        if (entry.role === "human") humanSequence = entry.sequence;
+      }
+      return {
+        factoryName: "小星",
+        entries,
+        turn: { inFlight: chiefInFlight, humanSequence },
+      };
     },
     cancelTurn: async (factoryId) => {
       await episodes?.cancelTurn?.(factoryId);

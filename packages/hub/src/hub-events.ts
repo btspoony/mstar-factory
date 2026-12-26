@@ -5,10 +5,12 @@
 import { randomUUID } from "node:crypto";
 import type { LeaseDb } from "@mstar-factory/node";
 import type { Bus } from "./bus.ts";
+import type { ConversationEntry } from "./foreman-conversation.ts";
 
 export type EventTier = "L0" | "L1" | "L2";
 export type InboxStatus = "pending" | "claimed" | "done" | "dead";
 export type OutboxStatus = "pending" | "delivered" | "acknowledged";
+export type ChiefMessageRole = "human" | "foreman" | "turn-failed";
 
 /** Strict Unicode code-point budget for L2 decision card bodies. */
 export const L2_MAX_CHARS = 450;
@@ -153,6 +155,13 @@ CREATE TABLE IF NOT EXISTS hub_outbox (
 );
 
 CREATE INDEX IF NOT EXISTS hub_outbox_cursor ON hub_outbox(status, seq);
+
+CREATE TABLE IF NOT EXISTS hub_chief_messages (
+  seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+  role             TEXT NOT NULL CHECK (role IN ('human','foreman','turn-failed')),
+  text             TEXT NOT NULL,
+  occurred_at      TEXT NOT NULL
+);
 `;
 
 const INBOX_COLUMNS =
@@ -245,6 +254,43 @@ function runImmediate<T>(db: LeaseDb, fn: () => T): T {
 
 export function ensureHubEventSchema(db: LeaseDb): void {
   db.connection.exec(SCHEMA);
+}
+
+interface ChiefMessageRow {
+  readonly seq: number;
+  readonly role: ChiefMessageRole;
+  readonly text: string;
+  readonly occurred_at: string;
+}
+
+export function appendChiefMessage(
+  db: LeaseDb,
+  input: { readonly role: ChiefMessageRole; readonly text: string; readonly occurredAt: string },
+): ConversationEntry {
+  db.connection
+    .prepare("INSERT INTO hub_chief_messages (role, text, occurred_at) VALUES (?, ?, ?)")
+    .run(input.role, input.text, input.occurredAt);
+  const row = db.connection.prepare("SELECT last_insert_rowid() AS seq").get() as
+    | { readonly seq?: number | bigint }
+    | undefined;
+  return {
+    sequence: Number(row?.seq ?? 0),
+    occurredAt: input.occurredAt,
+    role: input.role,
+    text: input.text,
+  };
+}
+
+export function listChiefMessages(db: LeaseDb): ConversationEntry[] {
+  const rows = db.connection
+    .prepare("SELECT seq, role, text, occurred_at FROM hub_chief_messages ORDER BY seq ASC")
+    .all() as unknown as ChiefMessageRow[];
+  return rows.map((row) => ({
+    sequence: row.seq,
+    occurredAt: row.occurred_at,
+    role: row.role,
+    text: row.text,
+  }));
 }
 
 /** Validates L2 conclusion-first, length cap (Unicode code points), and zero-preselection rules. */

@@ -4,6 +4,7 @@ import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import { createBus } from "./bus.js";
 import {
   acknowledgeOutboxCard,
+  appendChiefMessage,
   appendOutboxCard,
   claimNextInboxEvent,
   completeInboxEvent,
@@ -13,6 +14,7 @@ import {
   ensureHubEventSchema,
   failInboxEvent,
   L2_MAX_CHARS,
+  listChiefMessages,
   listInboxEvents,
   markOutboxDelivered,
   readOutboxFromCursor,
@@ -303,6 +305,69 @@ describe("hub event schema and inbox", () => {
 
       expect(listInboxEvents(db, { factoryId: "factory-1", tier: "L2" })).toHaveLength(1);
       expect(listInboxEvents(db, { limit: 2 })).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("hub chief messages", () => {
+  it("keeps the chief message schema idempotent when ensured twice", () => {
+    const db = memoryDb();
+    try {
+      ensureHubEventSchema(db);
+      ensureHubEventSchema(db);
+      expect(listChiefMessages(db)).toEqual([]);
+      const appended = appendChiefMessage(db, {
+        role: "human",
+        text: "status?",
+        occurredAt: "2026-12-26T00:00:00.000Z",
+      });
+      expect(appended.sequence).toBeGreaterThan(0);
+      expect(listChiefMessages(db)).toEqual([appended]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("appends and lists chief messages in ascending sequence order", () => {
+    const db = memoryDb();
+    try {
+      const first = appendChiefMessage(db, {
+        role: "human",
+        text: "帮我看看进度",
+        occurredAt: "2026-12-26T00:00:01.000Z",
+      });
+      const second = appendChiefMessage(db, {
+        role: "foreman",
+        text: "一切正常",
+        occurredAt: "2026-12-26T00:00:02.000Z",
+      });
+      const third = appendChiefMessage(db, {
+        role: "turn-failed",
+        text: "",
+        occurredAt: "2026-12-26T00:00:03.000Z",
+      });
+      expect(first.sequence).toBeLessThan(second.sequence);
+      expect(second.sequence).toBeLessThan(third.sequence);
+      expect(listChiefMessages(db)).toEqual([first, second, third]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("round-trips every chief message role", () => {
+    const db = memoryDb();
+    try {
+      const roles = ["human", "foreman", "turn-failed"] as const;
+      for (const role of roles) {
+        appendChiefMessage(db, {
+          role,
+          text: `role-${role}`,
+          occurredAt: "2026-12-26T00:00:00.000Z",
+        });
+      }
+      expect(listChiefMessages(db).map((entry) => entry.role)).toEqual([...roles]);
     } finally {
       db.close();
     }
