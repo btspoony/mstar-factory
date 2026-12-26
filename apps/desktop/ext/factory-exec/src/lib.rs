@@ -533,17 +533,8 @@ const READER_JOIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Sends `SIGKILL` to the process group led by `pid`, created by [`spawn_child`].
 fn kill_process_group(pid: u32) {
-    let _ = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "kill -KILL -- \"-$1\" 2>/dev/null",
-            "factory-exec-kill",
-            &pid.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // SAFETY: `kill(2)` takes plain integer arguments and touches no memory.
+    let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
 }
 
 /// Every live descendant of `root`, found by walking the process table's parent links. A
@@ -582,25 +573,12 @@ fn descendant_pids(root: u32) -> Vec<u32> {
     descendants
 }
 
-/// Sends `SIGKILL` to each snapshotted descendant in one `kill` invocation.
+/// Sends `SIGKILL` to each snapshotted descendant.
 fn kill_descendants(pids: &[u32]) {
-    if pids.is_empty() {
-        return;
+    for &pid in pids {
+        // SAFETY: `kill(2)` takes plain integer arguments and touches no memory.
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args([
-        "-c",
-        "kill -KILL \"$@\" 2>/dev/null",
-        "factory-exec-kill-descendants",
-    ]);
-    for pid in pids {
-        cmd.arg(pid.to_string());
-    }
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// Kills the child's process group and any descendants reachable through the parent chain,
