@@ -1326,28 +1326,58 @@ test("createDefaultHandoffCompactor cancels, falls back, and closes on timeout",
   expect(fake.closed()).toBe(1);
 });
 
+const RECALL_CONSTRAINTS = [
+  "C01: never drop factoryId from turn admission",
+  "C02: keep handoff_headers revision monotonic",
+  "C03: cap every header at 4,096 UTF-8 bytes",
+  "C04: preserve file paths like apps/desktop/src/handoff.ts",
+  "C05: keep TODOs for next segment injection",
+  "C06: report failures without leaking host paths",
+  "C07: leave open questions explicit in the header",
+  "C08: decide low reasoning budget for compaction",
+  "C09: never block the active turn on compaction",
+  "C10: close background session after every round",
+] as const;
+
+function recallOf(headerText: string): number {
+  return (
+    RECALL_CONSTRAINTS.filter((constraint) => headerText.includes(constraint)).length /
+    RECALL_CONSTRAINTS.length
+  );
+}
+
+function headerAndTranscript(prompt: string): { readonly header: string; readonly transcript: string } {
+  const headerMarker = "Previous handoff header:\n";
+  const transcriptMarker = "\n\nTranscript:\n";
+  const start = prompt.indexOf(headerMarker);
+  const end = prompt.indexOf(transcriptMarker);
+  if (start < 0 || end < 0 || end < start) return { header: "", transcript: "" };
+  return {
+    header: prompt.slice(start + headerMarker.length, end),
+    transcript: prompt.slice(end + transcriptMarker.length),
+  };
+}
+
+function crossSegmentFake(options: { readonly drop?: readonly string[] } = {}) {
+  return compactionFake({
+    reply: (prompt) => {
+      const round = /Round (\d+) transcript/.exec(prompt)?.[1] ?? "?";
+      const { header, transcript } = headerAndTranscript(prompt);
+      // Echo constraints ONLY from the injected previous header plus the current transcript.
+      const kept = RECALL_CONSTRAINTS.filter(
+        (constraint) =>
+          !(options.drop ?? []).includes(constraint) &&
+          (header.includes(constraint) || transcript.includes(constraint)),
+      );
+      return [{ kind: "text", text: `Round ${round} handoff summary.\n${kept.join("\n")}` }];
+    },
+  });
+}
+
 test("createDefaultHandoffCompactor preserves all constraints across 15 cross-segment rounds", async () => {
-  const constraints = [
-    "C01: never drop factoryId from turn admission",
-    "C02: keep handoff_headers revision monotonic",
-    "C03: cap every header at 4,096 UTF-8 bytes",
-    "C04: preserve file paths like apps/desktop/src/handoff.ts",
-    "C05: keep TODOs for next segment injection",
-    "C06: report failures without leaking host paths",
-    "C07: leave open questions explicit in the header",
-    "C08: decide low reasoning budget for compaction",
-    "C09: never block the active turn on compaction",
-    "C10: close background session after every round",
-  ] as const;
   const db = handoffDb();
   try {
-    const fake = compactionFake({
-      reply: (prompt) => {
-        const round = /Round (\d+) transcript/.exec(prompt)?.[1] ?? "?";
-        const kept = constraints.filter((constraint) => prompt.includes(constraint));
-        return [{ kind: "text", text: `Round ${round} handoff summary.\n${kept.join("\n")}` }];
-      },
-    });
+    const fake = crossSegmentFake();
     const compactor = createHandoffCompactor({
       db,
       compact: createDefaultHandoffCompactor({ brain: fake.port, target: TARGET }),
@@ -1357,11 +1387,19 @@ test("createDefaultHandoffCompactor preserves all constraints across 15 cross-se
     let recall = 0;
     let previousHeaderInjected = 0;
     for (let round = 1; round <= 15; round += 1) {
-      const transcript = [
-        `Round ${round} transcript.`,
-        ...constraints,
-        "TODO: verify header injection on the next segment.",
-      ].join("\n");
+      // Constraints appear ONLY in round 1; later rounds carry fresh material without them.
+      const transcript =
+        round === 1
+          ? [
+              `Round ${round} transcript.`,
+              ...RECALL_CONSTRAINTS,
+              "TODO: verify header injection on the next segment.",
+            ].join("\n")
+          : [
+              `Round ${round} transcript.`,
+              `Fresh status note for round ${round}.`,
+              `TODO: follow up on round ${round} note.`,
+            ].join("\n");
       expect(
         compactor.maybeCompact({
           sessionKey,
@@ -1376,15 +1414,20 @@ test("createDefaultHandoffCompactor preserves all constraints across 15 cross-se
       if (record === null) return;
       expect(record.bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
       expect(record.sourceSequence).toBe(round);
-      const preserved = constraints.filter((constraint) => record.headerText.includes(constraint)).length;
-      recall = preserved / constraints.length;
+      recall = recallOf(record.headerText);
       expect(recall).toBeGreaterThanOrEqual(0.9);
       if (round > 1) {
         const prompt = fake.prompts[fake.prompts.length - 1] ?? "";
-        expect(prompt).toContain(`Previous handoff header:\nRound ${round - 1} handoff summary.`);
+        const { header } = headerAndTranscript(prompt);
+        expect(header).toContain(`Round ${round - 1} handoff summary.`);
+        expect(RECALL_CONSTRAINTS.filter((constraint) => header.includes(constraint))).toHaveLength(10);
         previousHeaderInjected += 1;
       }
     }
+    const final = loadHandoffHeader(db, sessionKey);
+    expect(final).not.toBeNull();
+    expect(recallOf(final!.headerText)).toBeGreaterThanOrEqual(0.9);
+    expect(final!.headerText).not.toContain("Round 1 transcript");
     expect(previousHeaderInjected).toBe(14);
     expect(recall).toBe(1);
     expect(fake.opened()).toBe(15);
@@ -1397,4 +1440,69 @@ test("createDefaultHandoffCompactor preserves all constraints across 15 cross-se
   } finally {
     db.close();
   }
+});
+
+test("15-round recall measurement detects dropped constraints and fails when previousHeader is ignored", async () => {
+  const fullHeader = `Round 15 handoff summary.\n${RECALL_CONSTRAINTS.join("\n")}`;
+  expect(recallOf(fullHeader)).toBe(1);
+  // Losing one constraint is visible; losing two falls below the 0.90 threshold.
+  expect(recallOf(`Round 15 handoff summary.\n${RECALL_CONSTRAINTS.slice(0, 9).join("\n")}`)).toBeLessThan(1);
+  expect(recallOf(`Round 15 handoff summary.\n${RECALL_CONSTRAINTS.slice(0, 8).join("\n")}`)).toBeLessThan(0.9);
+
+  const db = handoffDb();
+  try {
+    const lossy = crossSegmentFake({ drop: [RECALL_CONSTRAINTS[8], RECALL_CONSTRAINTS[9]] });
+    const compactor = createHandoffCompactor({
+      db,
+      compact: createDefaultHandoffCompactor({ brain: lossy.port, target: TARGET }),
+      now: () => 1_000,
+    });
+    const sessionKey = "factory-recall-lossy";
+    for (let round = 1; round <= 15; round += 1) {
+      const transcript =
+        round === 1
+          ? [`Round ${round} transcript.`, ...RECALL_CONSTRAINTS].join("\n")
+          : [`Round ${round} transcript.`, `Fresh status note for round ${round}.`].join("\n");
+      expect(
+        compactor.maybeCompact({
+          sessionKey,
+          projectedBytes: HANDOFF_SOFT_THRESHOLD_BYTES + round,
+          transcript,
+          sourceSequence: round,
+        }),
+      ).toBe(true);
+      await compactor.waitForIdle();
+    }
+    const final = loadHandoffHeader(db, sessionKey);
+    expect(final).not.toBeNull();
+    expect(final!.headerText).not.toContain(RECALL_CONSTRAINTS[9]);
+    expect(recallOf(final!.headerText)).toBeLessThan(0.9);
+  } finally {
+    db.close();
+  }
+});
+
+test("createDefaultHandoffCompactor requests low reasoning effort through the agents-hub brain port contract", async () => {
+  const fake = fakeHub({
+    openSession: async () =>
+      fakeSession({ frames: [{ kind: "text", seq: 1, delta: "COMPACTED-HEADER" }] }).session,
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  const found = await port.discover();
+  expect(found.ok).toBe(true);
+  const compact = createDefaultHandoffCompactor({ brain: port, target: TARGET });
+  const result = await compact({
+    sessionKey: "factory-1",
+    previousHeader: null,
+    transcript: "Round 1 transcript.",
+    maxBytes: 512,
+    reasoningBudget: "low",
+  });
+  expect(result).toBe("COMPACTED-HEADER");
+  expect(fake.calls.listModels).toHaveLength(1);
+  expect(fake.calls.openSession).toHaveLength(1);
+  expect(fake.calls.openSession[0]?.contract).toEqual({
+    profile: "agentic",
+    model: { modelId: "claude-x", provider: "anthropic", reasoningEffort: "low" },
+  });
 });

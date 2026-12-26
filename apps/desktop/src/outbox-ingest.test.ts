@@ -441,3 +441,87 @@ test("deduplicates same-scan duplicate outbox envelopes after flush confirmation
   expect(ingested).toHaveLength(2);
   expect(ingested[1]?.summary).toBe("First");
 });
+
+test("carries top-level bundleId, cardId and prRef through parse and gate ingest (I-000405)", async () => {
+  const parsed = parseOutboxEnvelope(
+    JSON.stringify({
+      eventId: "evt-405",
+      cardId: "card-405",
+      factoryId: "f1",
+      kind: "decision",
+      summary: "Ship v0.5?",
+      bundleId: "bundle-405",
+      prRef: "org/repo#405",
+    }),
+  );
+  expect(parsed.ok).toBe(true);
+  if (!parsed.ok) return;
+  expect(parsed.value).toMatchObject({
+    eventId: "evt-405",
+    cardId: "card-405",
+    bundleId: "bundle-405",
+    prRef: "org/repo#405",
+  });
+
+  const { gate, ingested } = fakeGate();
+  const acked: string[][] = [];
+  const exec = fakeExec({
+    scanOutbox: async () => ({
+      ok: true,
+      value: {
+        files: [
+          {
+            fileName: "decision-405.json",
+            content: JSON.stringify({
+              eventId: "evt-405",
+              cardId: "card-405",
+              factoryId: "f1",
+              kind: "decision",
+              summary: "Ship v0.5?",
+              bundleId: "bundle-405",
+              prRef: "org/repo#405",
+            }),
+            bytes: 180,
+          },
+        ],
+      },
+    }),
+    ackOutbox: async (request) => {
+      acked.push([...request.fileNames]);
+      return { ok: true, value: { acked: request.fileNames } };
+    },
+  });
+  const ingestor = createOutboxIngestor({
+    factoryExec: exec,
+    factoryId: "f1",
+    outboxDir: "/outbox",
+    attentionGate: gate,
+  });
+  const summary = await ingestor.scanOnce();
+  expect(summary).toEqual({
+    scanned: 1,
+    ingested: 1,
+    duplicates: 0,
+    quarantined: 0,
+    failed: 0,
+    acked: 1,
+  });
+  expect(acked).toEqual([["decision-405.json"]]);
+  expect(ingested).toHaveLength(1);
+  expect(ingested[0]).toMatchObject({
+    sessionKey: "f1",
+    factoryId: "f1",
+    cardId: "card-405",
+    deliverableRef: "org/repo#405",
+    bundleId: "bundle-405",
+    eventType: "outbox.decision",
+    explicitTier: "L2",
+    payload: {
+      eventId: "evt-405",
+      cardId: "card-405",
+      kind: "decision",
+      prRef: "org/repo#405",
+      bundleId: "bundle-405",
+    },
+  });
+});
