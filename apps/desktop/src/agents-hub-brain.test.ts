@@ -4,6 +4,7 @@ import type {
   AdaptationView,
   CatalogTier,
   ContractView,
+  DiscoveryOptionsView,
   DiscoveryView,
   FrameView,
   ModelCatalogView,
@@ -14,6 +15,7 @@ import type {
   RefusalCode,
   RuntimeView,
   SessionProfileView,
+  TreeExit,
   TurnOutcomeView,
   TurnRequestView,
 } from "agents-hub";
@@ -23,6 +25,7 @@ import type {
   ExternalBrainReclaimProof,
   ExternalBrainRefusalCode,
   ExternalBrainResult,
+  ExternalBrainTarget,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import {
   createAgentsHubBrainPort,
@@ -43,8 +46,8 @@ function adaptation(
 ): AdaptationView {
   return {
     entry,
-    status: "supported",
-    reason: "ready",
+    status: "ready",
+    reason: "none",
     supportedProfiles: [...supportedProfiles],
     profileBindings: [],
     catalogAvailable: false,
@@ -233,6 +236,7 @@ interface FakeHub {
   readonly hub: AgentsHubBrainHub;
   readonly calls: {
     readonly discover: () => number;
+    readonly discoverOptions: (DiscoveryOptionsView | null | undefined)[];
     readonly probeFor: { runtime: RuntimeView; profile: SessionProfileView }[];
     readonly openSession: { runtime: RuntimeView; contract: ContractView }[];
     readonly listModels: RuntimeView[];
@@ -241,12 +245,14 @@ interface FakeHub {
 
 function fakeHub(options: FakeHubOptions = {}): FakeHub {
   let discoverCount = 0;
+  const discoverOptions: (DiscoveryOptionsView | null | undefined)[] = [];
   const probeCalls: { runtime: RuntimeView; profile: SessionProfileView }[] = [];
   const openCalls: { runtime: RuntimeView; contract: ContractView }[] = [];
   const listCalls: RuntimeView[] = [];
   const hub: AgentsHubBrainHub = {
-    async discover() {
+    async discover(discoverOpts) {
       discoverCount += 1;
+      discoverOptions.push(discoverOpts);
       return options.discovery ? await options.discovery() : agenticDiscovery();
     },
     async probeFor(runtime, profile) {
@@ -269,6 +275,7 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
     hub,
     calls: {
       discover: () => discoverCount,
+      discoverOptions,
       probeFor: probeCalls,
       openSession: openCalls,
       listModels: listCalls,
@@ -966,7 +973,7 @@ test("cancel swallows a rejected cancellation call", async () => {
 });
 
 test("close maps every reclaim proof tree exit without exposing a pid", async () => {
-  const cases: readonly { treeExit: string; expected: ExternalBrainReclaimProof["treeState"] }[] = [
+  const cases: readonly { treeExit: TreeExit | "unknown"; expected: ExternalBrainReclaimProof["treeState"] }[] = [
     { treeExit: "gone", expected: "gone" },
     { treeExit: "zombies_only", expected: "gone" },
     { treeExit: "alive", expected: "alive" },
@@ -974,7 +981,7 @@ test("close maps every reclaim proof tree exit without exposing a pid", async ()
     { treeExit: "unknown", expected: "unverified" },
   ];
   for (const entry of cases) {
-    const created = fakeSession({ proof: proof({ treeExit: entry.treeExit }) });
+    const created = fakeSession({ proof: proof({ treeExit: entry.treeExit as TreeExit }) });
     const { port } = await discovered({ openSession: async () => created.session });
     const opened = await port.openSession({ target: TARGET });
     if (!opened.ok) throw new Error("session did not open");
@@ -991,4 +998,174 @@ test("close maps every reclaim proof tree exit without exposing a pid", async ()
   const opened = await port.openSession({ target: TARGET });
   if (!opened.ok) throw new Error("session did not open");
   expect(await opened.value.close()).toEqual({ pgid: null, treeState: "unverified" });
+});
+
+test("turn maps a plan frame to a status frame preserving plan text", async () => {
+  const planText = "1. Inspect lockfiles\n2. Adapt FrameView::Plan";
+  const frames: FrameView[] = [{ kind: "plan", seq: 1, text: planText }];
+  const created = fakeSession({ frames, outcome: { stop: { reason: "end_turn" } } });
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const seen: ExternalBrainFrame[] = [];
+  expect(await opened.value.turn("plan please", (frame) => seen.push(frame))).toEqual({
+    ok: true,
+    value: undefined,
+  });
+  expect(seen).toEqual([
+    { kind: "status", status: "plan", detail: planText },
+    { kind: "status", status: "end_turn" },
+  ]);
+});
+
+test("discover forwards optional loginShell to the underlying hub", async () => {
+  const fake = fakeHub();
+  const port = createAgentsHubBrainPort(fake.hub);
+
+  expect((await port.discover()).ok).toBe(true);
+  expect((await port.discover({ loginShell: true })).ok).toBe(true);
+  expect((await port.discover({ loginShell: false })).ok).toBe(true);
+  expect((await port.discover({})).ok).toBe(true);
+
+  expect(fake.calls.discoverOptions).toEqual([
+    undefined,
+    { loginShell: true },
+    { loginShell: false },
+    undefined,
+  ]);
+});
+
+test("overlapping discover calls serialize without concurrent runs and return snapshot copies", async () => {
+  type Deferred<T> = {
+    readonly promise: Promise<T>;
+    readonly resolve: (value: T) => void;
+    readonly reject: (reason: unknown) => void;
+  };
+  const defer = <T>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const gates: Deferred<DiscoveryView>[] = [];
+  const callOrder: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fake = fakeHub({
+    discovery: async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const gate = defer<DiscoveryView>();
+      gates.push(gate);
+      try {
+        return await gate.promise;
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  });
+  const baseDiscover = fake.hub.discover;
+  fake.hub.discover = async (opts) => {
+    callOrder.push(
+      opts?.loginShell === undefined ? "default" : opts.loginShell ? "login:true" : "login:false",
+    );
+    return baseDiscover(opts);
+  };
+
+  const port = createAgentsHubBrainPort(fake.hub);
+  const pDefault = port.discover();
+  const pLoginTrue = port.discover({ loginShell: true });
+  const pLoginFalse = port.discover({ loginShell: false });
+
+  // Only the first discover call should have started; both loginShell calls wait.
+  expect(callOrder).toEqual(["default"]);
+  expect(inFlight).toBe(1);
+
+  const makeView = (entry: string, handle: string): DiscoveryView =>
+    discovery({
+      runtimes: [{ handle, entry }],
+      adaptations: [adaptation(entry, ["agentic"])],
+    });
+
+  // Fail the first call: waiting loginShell calls still serialize strictly one at a time.
+  gates[0]!.reject(new Error("transient /secret pid 999"));
+  for (let i = 0; i < 10 && gates.length < 2; i += 1) {
+    await Promise.resolve();
+  }
+  expect(inFlight).toBe(1);
+  expect(gates).toHaveLength(2);
+
+  // While the second (login:true) call is running, a default discover() coalesces onto it.
+  const pCoalesced = port.discover();
+  await Promise.resolve();
+  expect(gates).toHaveLength(2);
+  expect(inFlight).toBe(1);
+
+  gates[1]!.resolve(makeView("claude", HANDLE));
+  for (let i = 0; i < 10 && gates.length < 3; i += 1) {
+    await Promise.resolve();
+  }
+  expect(inFlight).toBe(1);
+  expect(gates).toHaveLength(3);
+
+  gates[2]!.resolve(makeView("codex", OTHER_HANDLE));
+
+  const [rDefault, rLoginTrue, rLoginFalse, rCoalesced] = await Promise.all([
+    pDefault,
+    pLoginTrue,
+    pLoginFalse,
+    pCoalesced,
+  ]);
+  expect(maxInFlight).toBe(1);
+  expect(callOrder).toEqual(["default", "login:true", "login:false"]);
+  expectRefusal(rDefault, "PROBE_FAILED");
+  expect(rLoginTrue.ok).toBe(true);
+  expect(rCoalesced.ok).toBe(true);
+  expect(rLoginFalse).toEqual({
+    ok: true,
+    value: [{ id: "codex", executable: "codex", catalogTier: "unavailable" }],
+  });
+
+  // Coalesced callers receive distinct snapshot copies, and mutating one must not affect the other.
+  if (rLoginTrue.ok && rCoalesced.ok) {
+    expect(rLoginTrue.value).not.toBe(rCoalesced.value);
+    (rLoginTrue.value as ExternalBrainTarget[]).pop();
+    expect(rCoalesced.value).toEqual([
+      { id: "claude", executable: "claude", catalogTier: "unavailable" },
+    ]);
+  }
+  expect(fake.calls.discover()).toBe(3);
+});
+
+test("disposed handle HANDLE_CLOSED refusal maps cleanly without leaking host details", async () => {
+  const leak = {
+    code: "HANDLE_CLOSED",
+    message: "/Users/example/.secret/token pid 98765",
+    promptDispatched: false,
+  };
+  expect(AgentsHub.parseRefusal(leak)).toMatchObject({
+    code: "HANDLE_CLOSED",
+    promptDispatched: false,
+  });
+
+  const closedHub = fakeHub({
+    discovery: async () => {
+      throw leak;
+    },
+  });
+  expectRefusal(await createAgentsHubBrainPort(closedHub.hub).discover(), "PROBE_FAILED");
+
+  const closedSession = fakeSession();
+  closedSession.session.turn = async () => {
+    throw leak;
+  };
+  const { port } = await discovered({ openSession: async () => closedSession.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+  expectRefusal(await opened.value.turn("after dispose", () => {}), "PROVIDER_FAILED");
 });

@@ -66,6 +66,7 @@ import {
   profileSubjectIdFor,
   resolveMindDirectory,
   utf8ByteLength,
+  validateKnowledgeReserve,
   validateMindcoreExtensions,
   type MindcoreAbsorbRequest,
   type MindcoreAccessMode,
@@ -568,6 +569,11 @@ export async function createMindcoreBridge(
         ) {
           return fail("INVALID_INPUT", "Mindcore recallContext maxBytes must be a positive number.");
         }
+        const reserveCheck = validateKnowledgeReserve(request.knowledgeReserve);
+        if (!reserveCheck.ok) {
+          return reserveCheck;
+        }
+        const knowledgeReserve = reserveCheck.value;
         const maxTokens =
           request.maxBytes !== undefined
             ? Math.floor(request.maxBytes)
@@ -590,6 +596,7 @@ export async function createMindcoreBridge(
             },
             // Spike F1 hard rule: Mindcore counts maxTokens in UTF-8 bytes (1:1).
             maxTokens,
+            ...(knowledgeReserve !== undefined ? { knowledgeReserve } : {}),
           });
 
           let records = filterAndRankSuperseded(
@@ -609,7 +616,11 @@ export async function createMindcoreBridge(
           let truncated: boolean | undefined;
 
           // B5 (F3 knowledge starvation fix): verbose memory records can starve pack.knowledge to 0.
-          if (request.includeKnowledgeFallback !== false && pack.knowledge.length === 0) {
+          if (
+            request.includeKnowledgeFallback !== false &&
+            pack.knowledge.length === 0 &&
+            knowledgeReserve !== 0
+          ) {
             const page = await nativeHandle.knowledgeListPage({ limit: 64 });
             const fallbackCandidates = filterAndRankSuperseded(
               page.entries.map(mapKnowledgeEntry),
@@ -624,13 +635,22 @@ export async function createMindcoreBridge(
               const mergedKnowledge: MindcoreKnowledgeEntry[] = [];
               let knowledgeBytes = 0;
 
+              const knowledgeShare =
+                knowledgeReserve !== undefined
+                  ? Math.min(maxTokens, knowledgeReserve)
+                  : Math.floor(maxTokens / 2);
+
               // First try fitting fallback knowledge into remaining budget without trimming records.
+              // When an explicit positive knowledgeReserve exceeds remaining, skip the shortcut so
+              // knowledge fills up to knowledgeShare and records are trimmed to fit.
               const remaining = Math.max(0, maxTokens - usedByRecords);
-              for (const entry of fallbackCandidates) {
-                const entryBytes = measureKnowledgeEntryBytes(entry);
-                if (knowledgeBytes + entryBytes <= remaining) {
-                  mergedKnowledge.push(entry);
-                  knowledgeBytes += entryBytes;
+              if (knowledgeReserve === undefined || remaining >= knowledgeShare) {
+                for (const entry of fallbackCandidates) {
+                  const entryBytes = measureKnowledgeEntryBytes(entry);
+                  if (knowledgeBytes + entryBytes <= remaining) {
+                    mergedKnowledge.push(entry);
+                    knowledgeBytes += entryBytes;
+                  }
                 }
               }
 
@@ -639,9 +659,8 @@ export async function createMindcoreBridge(
                 totalBytes = usedByRecords + knowledgeBytes;
                 if (mergedKnowledge.length < fallbackCandidates.length) truncated = true;
               } else if (records.length > 0) {
-                // Memory records starved knowledge to 0: reserve up to half of maxTokens for active
-                // knowledge so recallContext returns both active knowledge and active memory within maxTokens.
-                const knowledgeShare = Math.floor(maxTokens / 2);
+                // Memory records starved knowledge to 0: reserve up to knowledgeShare (default half
+                // of maxTokens) for active knowledge so recallContext balances both slots within maxTokens.
                 for (const entry of fallbackCandidates) {
                   const entryBytes = measureKnowledgeEntryBytes(entry);
                   if (knowledgeBytes + entryBytes <= knowledgeShare) {
@@ -649,7 +668,7 @@ export async function createMindcoreBridge(
                     knowledgeBytes += entryBytes;
                   }
                 }
-                if (mergedKnowledge.length === 0) {
+                if (mergedKnowledge.length === 0 && knowledgeReserve === undefined && knowledgeShare > 0) {
                   const firstFit = fallbackCandidates.find(
                     (entry) => measureKnowledgeEntryBytes(entry) <= maxTokens,
                   );
