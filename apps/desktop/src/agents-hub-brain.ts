@@ -104,6 +104,8 @@ function mapFrame(frame: FrameView): ExternalBrainFrame {
       };
     case "status":
       return { kind: "status", status: frame.message };
+    case "plan":
+      return { kind: "status", status: "plan", detail: frame.text };
   }
 }
 
@@ -255,13 +257,19 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
     message: MESSAGES.UNSUPPORTED,
   });
 
-  const refreshRuntimes = async (): Promise<void> => {
-    if (refreshing) {
+  const refreshRuntimes = async (input?: { readonly loginShell?: boolean }): Promise<void> => {
+    const hasLoginShell = input?.loginShell !== undefined;
+    if (refreshing && !hasLoginShell) {
       await refreshing;
       return;
     }
+    if (refreshing && hasLoginShell) {
+      await refreshing.catch(() => {});
+    }
     const run = (async () => {
-      const view: DiscoveryView = await hub.discover();
+      const view: DiscoveryView = hasLoginShell
+        ? await hub.discover({ loginShell: input.loginShell })
+        : await hub.discover();
       const catalogTiers = new Map<string, ExternalBrainTarget["catalogTier"]>();
       for (const row of view.adaptations) {
         if (row.supportedProfiles.includes("agentic") && !catalogTiers.has(row.entry)) {
@@ -309,9 +317,9 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
   };
 
   return {
-    async discover() {
+    async discover(input) {
       try {
-        await refreshRuntimes();
+        await refreshRuntimes(input);
       } catch (error) {
         return refusal(error, "probe");
       }

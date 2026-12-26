@@ -23,6 +23,38 @@ function nodeVersions(file: string): string[] {
     .map((match) => match[1] ?? "");
 }
 
+/** Every `install-nsh` `version:` value a workflow pins, so the workflows can be held to one NSH. */
+function nshVersions(file: string): string[] {
+  const lines = readFileSync(join(WORKFLOWS, file), "utf8").split("\n");
+  const pins: string[] = [];
+  let uses = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!/^\s*(?:-\s+)?uses:\s*\.\/\.github\/actions\/install-nsh\b/.test(lines[i] ?? "")) continue;
+    uses += 1;
+    let withIndent = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j] ?? "";
+      if (next.trim() === "" || next.trimStart().startsWith("#")) continue;
+      const indent = next.length - next.trimStart().length;
+      if (withIndent === -1) {
+        if (/^\s*with:\s*$/.test(next)) {
+          withIndent = indent;
+          continue;
+        }
+        break;
+      }
+      if (indent <= withIndent) break;
+      const version = /^\s*version:\s*(\S+)\s*$/.exec(next);
+      if (version?.[1]) {
+        pins.push(version[1]);
+        break;
+      }
+    }
+  }
+  expect(pins.length, `${file} install-nsh version pins`).toBe(uses);
+  return pins;
+}
+
 function stepStart(name: string): number {
   return LINES.findIndex((line) => line === `      - name: ${name}`);
 }
@@ -498,7 +530,14 @@ it("keeps the signing stages in order and pins NSH", () => {
   expect(ciNode.length).toBeGreaterThan(0);
   expect(macosNode.length).toBeGreaterThan(0);
   expect(new Set([...releaseNode, ...ciNode, ...macosNode]).size).toBe(1);
-  expect(text).toContain("version: v0.10.1");
+  const releaseNsh = nshVersions("release.yml");
+  const ciNsh = nshVersions("ci.yml");
+  const macosNsh = nshVersions("macos.yml");
+  expect(releaseNsh.length).toBeGreaterThan(0);
+  expect(ciNsh.length).toBeGreaterThan(0);
+  expect(macosNsh.length).toBeGreaterThan(0);
+  expect(new Set([...releaseNsh, ...ciNsh, ...macosNsh]).size).toBe(1);
+  expect(text).toContain("version: v0.11.0");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
   // Dependencies and the local release tests run before any signing material is unlocked.

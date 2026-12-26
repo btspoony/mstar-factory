@@ -4,6 +4,7 @@ import type {
   AdaptationView,
   CatalogTier,
   ContractView,
+  DiscoveryOptionsView,
   DiscoveryView,
   FrameView,
   ModelCatalogView,
@@ -14,6 +15,7 @@ import type {
   RefusalCode,
   RuntimeView,
   SessionProfileView,
+  TreeExit,
   TurnOutcomeView,
   TurnRequestView,
 } from "agents-hub";
@@ -43,8 +45,8 @@ function adaptation(
 ): AdaptationView {
   return {
     entry,
-    status: "supported",
-    reason: "ready",
+    status: "ready",
+    reason: "none",
     supportedProfiles: [...supportedProfiles],
     profileBindings: [],
     catalogAvailable: false,
@@ -233,6 +235,7 @@ interface FakeHub {
   readonly hub: AgentsHubBrainHub;
   readonly calls: {
     readonly discover: () => number;
+    readonly discoverOptions: (DiscoveryOptionsView | null | undefined)[];
     readonly probeFor: { runtime: RuntimeView; profile: SessionProfileView }[];
     readonly openSession: { runtime: RuntimeView; contract: ContractView }[];
     readonly listModels: RuntimeView[];
@@ -241,12 +244,14 @@ interface FakeHub {
 
 function fakeHub(options: FakeHubOptions = {}): FakeHub {
   let discoverCount = 0;
+  const discoverOptions: (DiscoveryOptionsView | null | undefined)[] = [];
   const probeCalls: { runtime: RuntimeView; profile: SessionProfileView }[] = [];
   const openCalls: { runtime: RuntimeView; contract: ContractView }[] = [];
   const listCalls: RuntimeView[] = [];
   const hub: AgentsHubBrainHub = {
-    async discover() {
+    async discover(discoverOpts) {
       discoverCount += 1;
+      discoverOptions.push(discoverOpts);
       return options.discovery ? await options.discovery() : agenticDiscovery();
     },
     async probeFor(runtime, profile) {
@@ -269,6 +274,7 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
     hub,
     calls: {
       discover: () => discoverCount,
+      discoverOptions,
       probeFor: probeCalls,
       openSession: openCalls,
       listModels: listCalls,
@@ -966,7 +972,7 @@ test("cancel swallows a rejected cancellation call", async () => {
 });
 
 test("close maps every reclaim proof tree exit without exposing a pid", async () => {
-  const cases: readonly { treeExit: string; expected: ExternalBrainReclaimProof["treeState"] }[] = [
+  const cases: readonly { treeExit: TreeExit | "unknown"; expected: ExternalBrainReclaimProof["treeState"] }[] = [
     { treeExit: "gone", expected: "gone" },
     { treeExit: "zombies_only", expected: "gone" },
     { treeExit: "alive", expected: "alive" },
@@ -974,7 +980,7 @@ test("close maps every reclaim proof tree exit without exposing a pid", async ()
     { treeExit: "unknown", expected: "unverified" },
   ];
   for (const entry of cases) {
-    const created = fakeSession({ proof: proof({ treeExit: entry.treeExit }) });
+    const created = fakeSession({ proof: proof({ treeExit: entry.treeExit as TreeExit }) });
     const { port } = await discovered({ openSession: async () => created.session });
     const opened = await port.openSession({ target: TARGET });
     if (!opened.ok) throw new Error("session did not open");
@@ -991,4 +997,68 @@ test("close maps every reclaim proof tree exit without exposing a pid", async ()
   const opened = await port.openSession({ target: TARGET });
   if (!opened.ok) throw new Error("session did not open");
   expect(await opened.value.close()).toEqual({ pgid: null, treeState: "unverified" });
+});
+
+test("turn maps a plan frame to a status frame preserving plan text", async () => {
+  const planText = "1. Inspect lockfiles\n2. Adapt FrameView::Plan";
+  const frames: FrameView[] = [{ kind: "plan", seq: 1, text: planText }];
+  const created = fakeSession({ frames, outcome: { stop: { reason: "end_turn" } } });
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const seen: ExternalBrainFrame[] = [];
+  expect(await opened.value.turn("plan please", (frame) => seen.push(frame))).toEqual({
+    ok: true,
+    value: undefined,
+  });
+  expect(seen).toEqual([
+    { kind: "status", status: "plan", detail: planText },
+    { kind: "status", status: "end_turn" },
+  ]);
+});
+
+test("discover forwards optional loginShell to the underlying hub", async () => {
+  const fake = fakeHub();
+  const port = createAgentsHubBrainPort(fake.hub);
+
+  expect((await port.discover()).ok).toBe(true);
+  expect((await port.discover({ loginShell: true })).ok).toBe(true);
+  expect((await port.discover({ loginShell: false })).ok).toBe(true);
+  expect((await port.discover({})).ok).toBe(true);
+
+  expect(fake.calls.discoverOptions).toEqual([
+    undefined,
+    { loginShell: true },
+    { loginShell: false },
+    undefined,
+  ]);
+});
+
+test("disposed handle HANDLE_CLOSED refusal maps cleanly without leaking host details", async () => {
+  const leak = {
+    code: "HANDLE_CLOSED",
+    message: "/Users/example/.secret/token pid 98765",
+    promptDispatched: false,
+  };
+  expect(AgentsHub.parseRefusal(leak)).toMatchObject({
+    code: "HANDLE_CLOSED",
+    promptDispatched: false,
+  });
+
+  const closedHub = fakeHub({
+    discovery: async () => {
+      throw leak;
+    },
+  });
+  expectRefusal(await createAgentsHubBrainPort(closedHub.hub).discover(), "PROBE_FAILED");
+
+  const closedSession = fakeSession();
+  closedSession.session.turn = async () => {
+    throw leak;
+  };
+  const { port } = await discovered({ openSession: async () => closedSession.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+  expectRefusal(await opened.value.turn("after dispose", () => {}), "PROVIDER_FAILED");
 });
