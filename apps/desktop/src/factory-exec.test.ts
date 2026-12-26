@@ -107,6 +107,41 @@ function fakeNative(overrides: Partial<FactoryExecNativeModule> = {}) {
       }),
     mstarViewServeStop: async () => JSON.stringify({ ok: true, value: { stopped: true, count: 1 } }),
     mstarViewDecide: async () => JSON.stringify({ ok: true, value: { data: { decided: true } } }),
+    listAllHcTerminals: async () =>
+      JSON.stringify({
+        ok: true,
+        value: {
+          machines: [{ name: "local-mini", state: "connected" }],
+          terminals: [
+            {
+              address: "local-mini/t4c",
+              agent: "codex",
+              state: "live",
+              status: "working",
+              turn: 1,
+              where: "local-mini",
+            },
+          ],
+        },
+      }),
+    getHcTerminalDetail: async (address: string) =>
+      JSON.stringify({
+        ok: true,
+        value: {
+          address,
+          created_ms: 1700000000000,
+          finished_ms: null,
+          status_ms: 1700000000001,
+          foreground: { argv: ["codex"], cwd: "/w", name: "codex", pid: 42 },
+          labels: { factory_id: "f1" },
+          keep: true,
+          title: "worker",
+        },
+      }),
+    herdrFocus: async (address: string) =>
+      JSON.stringify({ ok: true, value: { focused: true, address } }),
+    listHerdrTemplates: async () =>
+      JSON.stringify({ ok: true, value: { templates: [{ name: "default.md", content: "# Default" }] } }),
   };
   const native = new Proxy({} as FactoryExecNativeModule, {
     get(_target, prop: string) {
@@ -224,9 +259,11 @@ test("the real factory-exec NSHM probes hc and mounts, verifies and detaches a G
   expect(await port.attachRepo("")).toEqual({ ok: false, code: "INVALID_INPUT" });
 });
 
-test("keeps closed 18 error codes, closed 5 Mindcore env keys, and forwards V2 envelope methods", async () => {
-  expect(FACTORY_EXEC_CODES).toHaveLength(18);
+test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 envelope methods", async () => {
+  expect(FACTORY_EXEC_CODES).toHaveLength(20);
   expect(FACTORY_EXEC_CODES).toContain("TIMEOUT");
+  expect(FACTORY_EXEC_CODES).toContain("HERDR_NOT_INSTALLED");
+  expect(FACTORY_EXEC_CODES).toContain("HERDR_UNAVAILABLE");
   expect(MINDCORE_ENV_KEYS).toEqual([
     "MINDCORE_AUTHORITY_ROOT",
     "MINDCORE_JOURNAL_DIR",
@@ -375,4 +412,54 @@ test("keeps closed 18 error codes, closed 5 Mindcore env keys, and forwards V2 e
       (call) => call.method === "mstarViewServeStop" && call.args[0] === "{}",
     ),
   ).toBe(true);
+
+  const allTerminals = await port.listAllHcTerminals();
+  expect(allTerminals.ok).toBe(true);
+  if (allTerminals.ok) {
+    expect(allTerminals.value.machines).toEqual([{ name: "local-mini", state: "connected" }]);
+    expect(allTerminals.value.terminals[0]?.address).toBe("local-mini/t4c");
+  }
+  const detail = await port.getHcTerminalDetail("local-mini/t4c");
+  expect(detail.ok).toBe(true);
+  if (detail.ok) {
+    expect(detail.value.address).toBe("local-mini/t4c");
+    expect(detail.value.created_ms).toBe(1700000000000);
+    expect(detail.value.finished_ms).toBeNull();
+  }
+  expect(await port.herdrFocus("local-mini/t4c")).toEqual({
+    ok: true,
+    value: { focused: true, address: "local-mini/t4c" },
+  });
+  expect(await port.listHerdrTemplates()).toEqual({
+    ok: true,
+    value: { templates: [{ name: "default.md", content: "# Default" }] },
+  });
+  expect(
+    fake.calls.some(
+      (call) =>
+        call.method === "getHcTerminalDetail" && call.args[0] === "local-mini/t4c",
+    ),
+  ).toBe(true);
+  expect(
+    fake.calls.some(
+      (call) => call.method === "herdrFocus" && call.args[0] === "local-mini/t4c",
+    ),
+  ).toBe(true);
+  expect(
+    fake.calls.some(
+      (call) => call.method === "listAllHcTerminals" && call.args.length === 0,
+    ),
+  ).toBe(true);
+  expect(
+    fake.calls.some(
+      (call) => call.method === "listHerdrTemplates" && call.args.length === 0,
+    ),
+  ).toBe(true);
+
+  const herdrMissing = await createFactoryExec({
+    native: fakeNative({
+      herdrFocus: async () => JSON.stringify({ ok: false, code: "HERDR_NOT_INSTALLED" }),
+    }).native,
+  }).herdrFocus("t7");
+  expect(herdrMissing).toEqual({ ok: false, code: "HERDR_NOT_INSTALLED" });
 });

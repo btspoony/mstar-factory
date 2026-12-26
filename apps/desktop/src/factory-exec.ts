@@ -1,7 +1,7 @@
 /**
  * Typed desktop adapter over the opaque `factory-exec` NSHM. Every native method answers a
  * JSON envelope `{ ok: true, value } | { ok: false, code }`; malformed output, an unknown code
- * or a rejected call maps to `IO_FAILED`, so callers only ever switch on the closed eighteen
+ * or a rejected call maps to `IO_FAILED`, so callers only ever switch on the closed twenty
  * codes and never see host paths, PIDs or stderr.
  */
 import { nativeModule } from "nsh";
@@ -28,6 +28,8 @@ export const FACTORY_EXEC_CODES = [
   "IO_FAILED",
   "OUTPUT_TRUNCATED",
   "TIMEOUT",
+  "HERDR_NOT_INSTALLED",
+  "HERDR_UNAVAILABLE",
 ] as const;
 
 export type FactoryExecCode = (typeof FACTORY_EXEC_CODES)[number];
@@ -116,6 +118,60 @@ export interface HcVersion {
   readonly minVersion: string;
   readonly capabilities: readonly string[];
   readonly optionalCapabilities?: readonly string[];
+}
+
+export interface HcMachine {
+  readonly name: string;
+  readonly state: string;
+}
+
+export interface HcTerminal {
+  readonly address: string;
+  readonly agent?: string | null;
+  readonly cwd?: string | null;
+  readonly exit_code?: number | null;
+  readonly name?: string | null;
+  readonly parent?: string | null;
+  readonly reason?: string | null;
+  readonly state?: string | null;
+  readonly status?: string | null;
+  readonly turn?: number | null;
+  readonly where?: string | null;
+}
+
+export interface AllHcTerminals {
+  readonly machines: readonly HcMachine[];
+  readonly terminals: readonly HcTerminal[];
+}
+
+export interface HcTerminalDetail {
+  readonly address: string;
+  readonly created_ms: number | null;
+  readonly finished_ms: number | null;
+  readonly status_ms: number | null;
+  readonly foreground: {
+    readonly argv?: readonly string[];
+    readonly cwd?: string | null;
+    readonly name?: string | null;
+    readonly pid?: number | null;
+  } | null;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly keep: boolean | null;
+  readonly title: string | null;
+}
+
+export interface HerdrFocusResult {
+  readonly focused: boolean;
+  readonly address: string;
+}
+
+export interface HerdrTemplate {
+  readonly name: string;
+  readonly content: string;
+}
+
+export interface HerdrTemplatesResult {
+  readonly templates: readonly HerdrTemplate[];
 }
 
 const WORKER_PROFILES = ["codex", "claude", "opencode", "dsh", "pi", "omp"] as const;
@@ -490,6 +546,10 @@ export interface FactoryExecPort {
     request?: MstarViewServeStopRequest,
   ): Promise<FactoryExecResult<MstarViewServeStopResult>>;
   mstarViewDecide?(request: MstarViewDecideRequest): Promise<FactoryExecResult<MstarViewDataResult>>;
+  listAllHcTerminals?(): Promise<FactoryExecResult<AllHcTerminals>>;
+  getHcTerminalDetail?(address: string): Promise<FactoryExecResult<HcTerminalDetail>>;
+  herdrFocus?(address: string): Promise<FactoryExecResult<HerdrFocusResult>>;
+  listHerdrTemplates?(): Promise<FactoryExecResult<HerdrTemplatesResult>>;
 }
 
 export type LiveFactoryExecPort = Required<FactoryExecPort>;
@@ -531,6 +591,10 @@ export interface FactoryExecNativeModule {
   mstarViewServeStart(requestJson: string): Promise<string>;
   mstarViewServeStop(requestJson: string): Promise<string>;
   mstarViewDecide(requestJson: string): Promise<string>;
+  listAllHcTerminals(): Promise<string>;
+  getHcTerminalDetail(address: string): Promise<string>;
+  herdrFocus(address: string): Promise<string>;
+  listHerdrTemplates(): Promise<string>;
 }
 
 interface NativeFactoryExecBinding {
@@ -631,5 +695,9 @@ export function createFactoryExec(options: FactoryExecOptions = {}): LiveFactory
     mstarViewServeStart: (request) => call("mstarViewServeStart", JSON.stringify(request ?? {})),
     mstarViewServeStop: (request) => call("mstarViewServeStop", JSON.stringify(request ?? {})),
     mstarViewDecide: (request) => call("mstarViewDecide", JSON.stringify(request)),
+    listAllHcTerminals: () => call("listAllHcTerminals"),
+    getHcTerminalDetail: (address) => call("getHcTerminalDetail", address),
+    herdrFocus: (address) => call("herdrFocus", address),
+    listHerdrTemplates: () => call("listHerdrTemplates"),
   };
 }

@@ -1019,6 +1019,71 @@ pub(crate) fn list(request_json: &str) -> Outcome {
     Ok(json!({ "workers": workers }))
 }
 
+/// Fields of one `hc ls --all --json` terminal retained for read-only observation.
+const TERMINAL_FIELDS: [&str; 11] = [
+    "address",
+    "agent",
+    "cwd",
+    "exit_code",
+    "name",
+    "parent",
+    "reason",
+    "state",
+    "status",
+    "turn",
+    "where",
+];
+
+/// Lists every `hc` terminal across machines without label filtering: `{ machines, terminals }`.
+pub(crate) fn list_all_hc_terminals() -> Outcome {
+    let (success, stdout, stderr) = run_hc(&["ls", "--all", "--json"], HC_LIMIT)?;
+    let map = hc_json(success, &stdout, &stderr)?;
+    let machines = match map.get("machines") {
+        Some(Value::Array(items)) => items.clone(),
+        _ => return Err(Code::HcUnavailable),
+    };
+    let raw_terminals = match map.get("terminals") {
+        Some(Value::Array(items)) => items,
+        _ => return Err(Code::HcUnavailable),
+    };
+    let mut terminals = Vec::with_capacity(raw_terminals.len());
+    for terminal in raw_terminals {
+        let Some(object) = terminal.as_object() else {
+            continue;
+        };
+        if !object.get("address").is_some_and(Value::is_string) {
+            continue;
+        }
+        let mut entry = Map::new();
+        for key in TERMINAL_FIELDS {
+            if let Some(value) = object.get(key) {
+                entry.insert(key.to_string(), value.clone());
+            }
+        }
+        terminals.push(Value::Object(entry));
+    }
+    Ok(json!({ "machines": machines, "terminals": terminals }))
+}
+
+/// Reads one terminal's detail by address; every listed field is present, missing as `null`.
+pub(crate) fn get_hc_terminal_detail(address: &str) -> Outcome {
+    if !crate::is_address(address) {
+        return Err(Code::InvalidInput);
+    }
+    let detail = get(address)?;
+    let field = |key: &str| detail.get(key).cloned().unwrap_or(Value::Null);
+    Ok(json!({
+        "address": address,
+        "created_ms": field("created_ms"),
+        "finished_ms": field("finished_ms"),
+        "status_ms": field("status_ms"),
+        "foreground": field("foreground"),
+        "labels": Value::Object(labels_of(&detail)),
+        "keep": field("keep"),
+        "title": field("title"),
+    }))
+}
+
 pub(crate) fn clamp_lines(value: Option<&Value>) -> Result<i64, Code> {
     match value {
         None | Some(Value::Null) => Ok(0),

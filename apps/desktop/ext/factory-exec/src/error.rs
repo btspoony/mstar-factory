@@ -1,6 +1,6 @@
 //! The closed error-code vocabulary of `factory-exec`.
 //!
-//! Every refusal is one of eighteen constant codes. A failure result carries nothing else:
+//! Every refusal is one of twenty constant codes. A failure result carries nothing else:
 //! no host path, PID, stderr, credential or free-form message is ever serialized.
 
 use serde_json::{json, Value};
@@ -26,12 +26,14 @@ pub enum Code {
     IoFailed,
     OutputTruncated,
     Timeout,
+    HerdrNotInstalled,
+    HerdrUnavailable,
 }
 
 impl Code {
     /// Every code, in contract order.
     #[cfg(test)]
-    pub const ALL: [Code; 18] = [
+    pub const ALL: [Code; 20] = [
         Code::InvalidInput,
         Code::RepoNotAttached,
         Code::RepoInvalid,
@@ -50,6 +52,8 @@ impl Code {
         Code::IoFailed,
         Code::OutputTruncated,
         Code::Timeout,
+        Code::HerdrNotInstalled,
+        Code::HerdrUnavailable,
     ];
 
     /// The wire spelling of this code.
@@ -73,6 +77,8 @@ impl Code {
             Code::IoFailed => "IO_FAILED",
             Code::OutputTruncated => "OUTPUT_TRUNCATED",
             Code::Timeout => "TIMEOUT",
+            Code::HerdrNotInstalled => "HERDR_NOT_INSTALLED",
+            Code::HerdrUnavailable => "HERDR_UNAVAILABLE",
         }
     }
 }

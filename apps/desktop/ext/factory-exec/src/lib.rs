@@ -5,7 +5,7 @@
 //! managing the locked A-24 worktrees anchored beside that repository, and driving `hc` workers
 //! with the closed seven-label set. There is no generic `exec`, no shell, no arbitrary file
 //! read or write; every answer is JSON text (`{ ok: true, value } | { ok: false, code }`) and
-//! every failure is one of the closed eighteen codes in [`error`].
+//! every failure is one of the closed twenty codes in [`error`].
 //!
 //! Every process and disk call runs off the engine thread ([`off_thread`]) so the console keeps
 //! painting.
@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 mod error;
 mod events;
 mod hc;
+mod herdr;
 mod mstar_cli;
 mod repo;
 mod watch;
@@ -157,6 +158,26 @@ impl FactoryExec {
     /// Inspects one worker after verifying its `factory_id` label.
     pub async fn get_worker(request_json: String) -> String {
         off(move || hc::get_worker(&request_json)).await
+    }
+
+    /// Lists every `hc` terminal across machines: `{ machines, terminals }`.
+    pub async fn list_all_hc_terminals() -> String {
+        off(hc::list_all_hc_terminals).await
+    }
+
+    /// Reads one terminal's detail by address: `{ address, created_ms, ... }`.
+    pub async fn get_hc_terminal_detail(address: String) -> String {
+        off(move || hc::get_hc_terminal_detail(&address)).await
+    }
+
+    /// Focuses one terminal in the Herdr window: `{ focused: true, address }`.
+    pub async fn herdr_focus(address: String) -> String {
+        off(move || herdr::herdr_focus(&address)).await
+    }
+
+    /// Lists read-only Markdown templates from `~/.config/herdr-core/templates`: `{ templates }`.
+    pub async fn list_herdr_templates() -> String {
+        off(herdr::list_herdr_templates).await
     }
 
     /// Removes a finished worker after verifying factory, cell and dispatch labels.
@@ -363,8 +384,36 @@ fn inherited_path() -> Option<OsString> {
     std::env::var_os("PATH")
 }
 
+/// Test-only RAII override of the whole enriched `PATH` for the current thread.
+#[cfg(test)]
+pub(crate) struct EnrichedPathOverride(Option<OsString>);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ENRICHED_PATH: std::cell::RefCell<Option<OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl EnrichedPathOverride {
+    pub(crate) fn set(path: OsString) -> EnrichedPathOverride {
+        EnrichedPathOverride(TEST_ENRICHED_PATH.with(|slot| slot.replace(Some(path))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnrichedPathOverride {
+    fn drop(&mut self) {
+        TEST_ENRICHED_PATH.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
 /// The enriched `PATH` every external command inherits.
 pub(crate) fn enriched_path() -> OsString {
+    #[cfg(test)]
+    if let Some(path) = TEST_ENRICHED_PATH.with(|slot| slot.borrow().clone()) {
+        return path;
+    }
     let current = inherited_path();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let nvm = std::env::var_os("NVM_DIR").map(PathBuf::from);
