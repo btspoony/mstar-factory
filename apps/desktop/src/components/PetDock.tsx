@@ -94,7 +94,9 @@ export function PetDock(props: PetDockProps) {
           );
         }}
       />
-      {props.activity?.mode === "working" || (props.activity?.activeWorkers ?? 0) > 0 ? (
+      {(props.cue !== undefined
+        ? effectiveCueKind() === "working" || (props.activity?.activeWorkers ?? 0) > 0
+        : props.activity?.mode === "working" || (props.activity?.activeWorkers ?? 0) > 0) ? (
         <View
           testID="pet-working-badge"
           accessibilityLabel="正在忙碌"

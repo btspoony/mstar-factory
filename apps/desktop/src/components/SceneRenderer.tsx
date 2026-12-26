@@ -20,7 +20,7 @@ import type {
   SceneMemoryIR,
 } from "./scene-ir-contract";
 
-export type SceneRendererId = "factory-soft-dashboard" | "plain-list";
+export type SceneRendererId = "factory-soft-dashboard" | "plain-list" | (string & {});
 
 export interface SceneRenderActions {
   readonly onSelectActor: (actorId: string) => void;
@@ -180,6 +180,9 @@ function ActorExpertLines(props: { readonly actor: SceneActorIR }) {
         <Text class="text-(length:--text-label) text-ink-faint">
           {`bundleId ${actor.bundleId ?? "—"} · prRef ${actor.prRef ?? "—"}`}
         </Text>
+      ) : null}
+      {actor.previewUrl ? (
+        <Text class="text-(length:--text-label) text-ink-faint">{`预览 ${actor.previewUrl}`}</Text>
       ) : null}
       {actor.statusSummary !== "" ? (
         <Text class="text-(length:--text-label) text-ink-faint">{actor.statusSummary}</Text>
@@ -576,8 +579,33 @@ const PLAIN_LIST: SceneRenderer = {
   },
 };
 
-export const SCENE_RENDERERS: readonly SceneRenderer[] = [FACTORY_DASHBOARD, PLAIN_LIST];
+const renderers: SceneRenderer[] = [FACTORY_DASHBOARD, PLAIN_LIST];
+const renderersById = new Map<string, SceneRenderer>(renderers.map((renderer) => [renderer.id, renderer]));
+
+export const SCENE_RENDERERS: readonly SceneRenderer[] = renderers;
+
+export function registerSceneRenderer(renderer: SceneRenderer): () => void {
+  const previous = renderersById.get(renderer.id);
+  const existingIndex = renderers.findIndex((item) => item.id === renderer.id);
+  renderersById.set(renderer.id, renderer);
+  if (existingIndex >= 0) renderers[existingIndex] = renderer;
+  else renderers.push(renderer);
+
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const currentIndex = renderers.findIndex((item) => item.id === renderer.id);
+    if (previous !== undefined) {
+      renderersById.set(renderer.id, previous);
+      if (currentIndex >= 0) renderers[currentIndex] = previous;
+    } else {
+      renderersById.delete(renderer.id);
+      if (currentIndex >= 0) renderers.splice(currentIndex, 1);
+    }
+  };
+}
 
 export function sceneRendererById(id: SceneRendererId): SceneRenderer {
-  return SCENE_RENDERERS.find((renderer) => renderer.id === id) ?? SCENE_RENDERERS[0];
+  return renderersById.get(id) ?? renderers[0];
 }

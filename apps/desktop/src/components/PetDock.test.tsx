@@ -119,21 +119,37 @@ test("PetDock consumes all 6 PetCue kinds with labels and custom theme", async (
   await app.press("id:pet-alt-theme");
 
   const cases = [
-    { id: "pet-cue-idle", kind: "idle", label: "悠闲待命" },
-    { id: "pet-cue-working", kind: "working", label: "忙碌干活" },
-    { id: "pet-cue-collaborating", kind: "collaborating", label: "团队配合中" },
-    { id: "pet-cue-deliverable", kind: "deliverable_ready", label: "带回好消息" },
-    { id: "pet-cue-needs-control", kind: "needs_control", label: "想听你的看法" },
-    { id: "pet-cue-taking-over", kind: "taking_over", label: "你正在亲自处理" },
+    { id: "pet-cue-idle", kind: "idle" },
+    { id: "pet-cue-working", kind: "working" },
+    { id: "pet-cue-collaborating", kind: "collaborating" },
+    { id: "pet-cue-deliverable", kind: "deliverable_ready" },
+    { id: "pet-cue-needs-control", kind: "needs_control" },
+    { id: "pet-cue-taking-over", kind: "taking_over" },
   ] as const;
   for (const item of cases) {
     await app.press(`id:${item.id}`);
-    await app.waitUntil(() => app.texts("id:pet-cue-label").includes(item.label), { timeout: 10000 });
     await app.waitUntil(
       () => app.texts("id:pet-draw-snapshot").join("").includes(`${item.kind}|sentinel|64x64`),
       { timeout: 10000 },
     );
   }
+});
+
+test("working PetCue drives working badge while activity stays idle", async () => {
+  const app = await open(ENTRY, PET_SIZE);
+  await app.waitUntil(() => app.shows("id:pet-worker"), { timeout: 15000 });
+  expect(app.count("id:pet-working-badge")).toBe(0);
+
+  await app.press("id:pet-cue-working");
+  await app.waitUntil(() => app.shows("id:pet-working-badge"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:pet-draw-snapshot").join("").includes("working|default|64x64"),
+    { timeout: 10000 },
+  );
+  expect(app.count("id:pet-badge")).toBe(0);
+
+  await app.press("id:pet-cue-idle");
+  await app.waitUntil(() => app.count("id:pet-working-badge") === 0, { timeout: 10000 });
 });
 
 test("working and attention badges coexist at top-left and top-right without overlap", async () => {

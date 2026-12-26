@@ -376,6 +376,38 @@ test("projectL2Cards excludes global alarms, retains resolved session cards with
   expect(openCard?.syncNote).toBeNull();
 });
 
+test("projectL2Cards keeps technical English reasons out of Layer 1 copy and records exact created ms", () => {
+  const createdAt = "2026-12-26T14:32:05.123Z";
+  const reason = "wake reclaim unproven: worktree running Foreman";
+  const cards = projectL2Cards(
+    [alarm("alarm-tech-1", "f1", reason, createdAt)],
+    {},
+    {},
+    { f1: factory("f1", "一号项目") },
+  );
+  expect(cards).toHaveLength(1);
+  const card = cards[0]!;
+  expect(card.title).toBe("一号项目：有一件事等你拿主意");
+  expect(card.shortLabel).toBe("有一件事等你拿主意");
+  expect(card.sortAtMs).toBe(Date.parse(createdAt));
+  expect(card.rawReason).toBe(reason);
+  const layer1Copy = [card.title, card.shortLabel, card.badge, card.action, card.risk, ...card.options.map((o) => `${o.label} ${o.detail}`)].join("\n");
+  expect(layer1Copy).toContain("确认已知悉并继续观察");
+  expect(layer1Copy).toContain("暂缓并等待人工接管处理");
+  for (const banned of ["running", "worktree", "Foreman", reason]) {
+    expect(layer1Copy).not.toContain(banned);
+  }
+
+  const blocked = projectL2Cards(
+    [alarm("alarm-tech-2", "f1", "block: worktree running Foreman", createdAt)],
+    {},
+    {},
+    { f1: factory("f1", "一号项目") },
+  )[0]!;
+  expect(blocked.shortLabel).toBe("卡住了，等你拿主意");
+  expect(blocked.title).not.toContain("worktree");
+});
+
 test("projectContextSegments uses real handoffHeader when present and reports honestly when absent", () => {
   const header: HandoffHeaderRecord = {
     sessionKey: "factory:f1",
@@ -1028,6 +1060,7 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
         snippet: "const ports = createDefaultV3Ports();",
         diff: "+const ports = createDefaultV3Ports();",
         hasMStarView: true,
+        previewUrl: "http://127.0.0.1:4321/preview",
       },
       t3a3: { createdMs: Number.NaN, hasMStarView: false },
     },
@@ -1038,6 +1071,7 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
   expect(orche?.snippet).toBe("const ports = createDefaultV3Ports();");
   expect(orche?.diff).toBe("+const ports = createDefaultV3Ports();");
   expect(orche?.hasMStarView).toBe(true);
+  expect(orche?.previewUrl).toBe("http://127.0.0.1:4321/preview");
 
   const child = withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a2");
   expect(child?.elapsed).toBe("—");

@@ -322,7 +322,8 @@ test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps 
   await app.press("id:hub-composer-send");
   await app.clear("id:hub-composer-input");
   await showInAssistantStream(app, "l2-card-alarm-1");
-  expect(app.texts().join("\n")).toContain("告警工厂：模型请求超时，需要确认已恢复");
+  expect(app.texts().join("\n")).toContain("告警工厂：有一件事等你拿主意");
+  expect(app.texts().join("\n")).not.toContain("告警工厂：模型请求超时，需要确认已恢复");
   expect(app.texts().some((text) => text.includes("1 项待拍板"))).toBe(true);
 
   await showInAssistantStream(app, "l2-option-alarm-1-acknowledge");
@@ -684,14 +685,60 @@ test("a global alarm with no factory renders a row and its confirm button clears
   const app = await openWide();
   await createFactoryViaUi(app, "全局告警工厂");
 
-  await app.paste("id:hub-composer-input", { text: "触发全局告警" });
+  await app.paste("id:hub-composer-input", { text: "触发全局英文技术告警" });
   await app.press("id:hub-composer-send");
   await app.waitUntil(() => app.shows("id:global-alarm"), { timeout: 10000 });
-  expect(app.texts()).toContain("重启恢复未完成，需要确认状态");
+  expect(app.texts("id:global-alarm").join("\n")).toContain("后台值守发现一处异常，等你确认。");
+  for (const banned of ["running", "worktree", "Foreman", "wake reclaim"]) {
+    expect(app.texts("id:global-alarm").join("\n")).not.toContain(banned);
+  }
   expect(app.shows("id:global-alarm-ack")).toBe(true);
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(
+    () => app.texts("id:global-alarm").join("\n").includes("wake reclaim unproven: worktree running Foreman"),
+    { timeout: 10000 },
+  );
 
   await app.press("id:global-alarm-ack");
   await app.waitUntil(() => !app.shows("id:global-alarm"), { timeout: 10000 });
   expect(app.shows("id:l2-card-alarm-1")).toBe(false);
   expectCleanCopy(app.texts());
+});
+
+test("Layer 1 decision cards and scene decisions hide raw English alarm reason until detailMode", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "英文告警工厂");
+
+  await app.paste("id:hub-composer-input", { text: "请处理这条英文技术告警" });
+  await app.press("id:hub-composer-send");
+  await app.clear("id:hub-composer-input");
+  await showInAssistantStream(app, "l2-card-alarm-1");
+
+  const cardLayer1 = app.texts("id:l2-card-alarm-1").join("\n");
+  expect(cardLayer1).toContain("英文告警工厂：有一件事等你拿主意");
+  const allLayer1 = app.texts().join("\n");
+  for (const banned of ["running", "worktree", "Foreman", "wake reclaim"]) {
+    expect(cardLayer1).not.toContain(banned);
+  }
+  expect(allLayer1).not.toContain("wake reclaim");
+
+  await app.press("id:detail-mode-toggle");
+  await app.scroll("id:hub-assistant-stream", 220);
+  await app.waitUntil(
+    () => app.texts("id:l2-card-alarm-1").join("\n").includes("wake reclaim unproven: worktree running Foreman"),
+    { timeout: 10000 },
+  );
+});
+
+test("fallback scene IR projects worker preview_url label and shows it in Layer 2 expert lines", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "预览回退工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-preview-factory-1:wk-1"), { timeout: 10000 });
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-expert-factory-1:wk-1").join("\n").includes("http://127.0.0.1:4321/preview"),
+    { timeout: 10000 },
+  );
 });

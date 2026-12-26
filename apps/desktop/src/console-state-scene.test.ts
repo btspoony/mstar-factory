@@ -241,6 +241,54 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
   }
 });
 
+test("projectSceneIr keeps technical English alarm reasons out of Layer 1 decisions", () => {
+  const technicalReason = "wake reclaim unproven: worktree running Foreman";
+  const ir = projectSceneIr({
+    ...BASE_INPUT,
+    alarms: [
+      { alarmId: "alarm-tech", factoryId: "f-alpha", reason: technicalReason, createdAt: "2026-12-26T10:05:00.000Z", acknowledgedAt: null },
+      { alarmId: "alarm-global-tech", factoryId: null, reason: technicalReason, createdAt: "2026-12-26T10:06:00.000Z", acknowledgedAt: null },
+    ],
+  });
+  expect(ir.decisions).toHaveLength(2);
+  for (const decision of ir.decisions) {
+    expect(decision.summary).toBe("后台值守发现一处异常，等你确认方向。");
+    expect(decision.options.map((option) => option.label)).toEqual([
+      "确认已知悉并继续观察",
+      "暂缓并等待人工接管处理",
+    ]);
+    const layer1Copy = [decision.title, decision.summary, ...decision.options.map((option) => `${option.label} ${option.impactSummary ?? ""}`)].join("\n");
+    for (const banned of ["running", "worktree", "Foreman", technicalReason]) {
+      expect(layer1Copy).not.toContain(banned);
+    }
+  }
+  expect(ir.decisions.find((decision) => decision.id === "alarm-tech")?.title).toBe("一号项目：有一件事等你拿主意");
+});
+
+test("projectSceneIr maps node previewUrl onto managed actors and marks MStar View available", () => {
+  const node = makeNode({
+    id: "n-preview",
+    kind: "worker",
+    roleLabel: "pm",
+    title: "预览节点",
+    addr: "t-preview",
+    status: "running",
+    hasMStarView: false,
+    previewUrl: "http://127.0.0.1:4321/preview",
+  });
+  const ir = projectSceneIr({
+    ...BASE_INPUT,
+    clusters: [{
+      ...CLUSTER_ALPHA,
+      lanes: [{ id: "lane-preview", orche: node, workers: [] }],
+    }],
+    alarms: [],
+  });
+  const actor = ir.actors.find((item) => item.id === "n-preview");
+  expect(actor?.previewUrl).toBe("http://127.0.0.1:4321/preview");
+  expect(actor?.hasMStarView).toBe(true);
+});
+
 test("bossMachineName maps known machine ids and raw names to Layer 1 owner labels", () => {
   expect(bossMachineName("local", "local")).toBe("本机电脑");
   expect(bossMachineName("local-mini", "local-mini")).toBe("工作室 Mini");

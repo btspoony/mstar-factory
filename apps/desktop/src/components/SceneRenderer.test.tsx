@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
-import type { SceneRenderer, SceneRendererId } from "./SceneRenderer";
-import { SCENE_RENDERERS, sceneRendererById } from "./SceneRenderer";
+import type { SceneRenderer } from "./SceneRenderer";
+import { SCENE_RENDERERS, registerSceneRenderer, sceneRendererById } from "./SceneRenderer";
 
 const ENTRY = "./SceneRenderer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 980, height: 760 } as const;
@@ -82,13 +82,20 @@ test("scene renderer registry exposes both themes and supports extensible regist
   expect(typeof sceneRendererById("factory-soft-dashboard").render).toBe("function");
 
   const extraTheme: SceneRenderer = {
-    id: "phase2-pixel-house" as SceneRendererId,
+    id: "phase2-pixel-house",
     label: "像素小屋",
     render: () => null,
   };
-  const extended: readonly SceneRenderer[] = [...SCENE_RENDERERS, extraTheme];
-  expect(extended.length).toBe(3);
-  expect(extended.find((item) => item.label === "像素小屋")?.label).toBe("像素小屋");
+  const unregister = registerSceneRenderer(extraTheme);
+  try {
+    expect(SCENE_RENDERERS).toContain(extraTheme);
+    expect(SCENE_RENDERERS.length).toBe(3);
+    expect(sceneRendererById("phase2-pixel-house")).toBe(extraTheme);
+  } finally {
+    unregister();
+  }
+  expect(SCENE_RENDERERS.length).toBe(2);
+  expect(SCENE_RENDERERS.map((item) => item.id)).toEqual(["factory-soft-dashboard", "plain-list"]);
 });
 
 test("both SceneRenderer themes render Layer 1 boss copy from the same FactorySceneIR with zero jargon or fake metrics", async () => {

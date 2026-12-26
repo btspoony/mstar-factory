@@ -66,6 +66,27 @@ test("interleaves user, L1 brief, L2 cards and snapshot in one timeline ordered 
   expect(app.shows("id:hub-snapshot-auto-summary")).toBe(true);
 });
 
+test("interleaves same-minute user, L1 and L2 items by sortAtMs and puts untimed L2 after timed items", async () => {
+  const app = await ready();
+  await app.press("id:probe-same-minute");
+  await app.waitUntil(() => app.texts().includes("同分钟拍板决策卡"), { timeout: 10000 });
+  const texts = app.texts();
+  const idxUserFirst = texts.indexOf("同分钟用户首发消息");
+  const idxL1 = texts.indexOf("同分钟助理简报回复");
+  const idxUserLater = texts.indexOf("同分钟用户追问消息");
+  const idxL2 = texts.indexOf("同分钟拍板决策卡");
+  const idxUntimedL2 = texts.indexOf("无时间戳拍板卡");
+
+  for (const idx of [idxUserFirst, idxL1, idxUserLater, idxL2, idxUntimedL2]) {
+    expect(idx).toBeGreaterThanOrEqual(0);
+  }
+  expect(idxUserFirst).toBeLessThan(idxL1);
+  expect(idxL1).toBeLessThan(idxUserLater);
+  expect(idxUserLater).toBeLessThan(idxL2);
+  expect(idxL2).toBeLessThan(idxUntimedL2);
+  expect(app.shows("id:hub-snapshot-auto-summary")).toBe(true);
+});
+
 test("inline rename validates empty input, supports cancel, and saves valid names", async () => {
   const app = await ready();
 

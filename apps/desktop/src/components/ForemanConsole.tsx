@@ -224,6 +224,17 @@ function safeClockTime(iso: string): string {
   return formatClockTime(Number.isNaN(parsed) ? Date.now() : parsed);
 }
 
+function httpPreviewUrlFromLabels(labels: Readonly<Record<string, string>>): string | undefined {
+  const candidate = labels.preview_url ?? labels.previewUrl ?? labels.url;
+  if (!candidate) return undefined;
+  try {
+    const protocol = new URL(candidate).protocol;
+    return protocol === "http:" || protocol === "https:" ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function ForemanConsole(props: ForemanConsoleProps) {
   const factories = signal<readonly Factory[]>([]);
   const conversations = signal<Readonly<Record<string, ConversationSnapshot>>>({});
@@ -471,12 +482,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           }
         }
 
+        const previewUrl = httpPreviewUrlFromLabels(worker.labels);
         nextDetails[address] = {
           ...(createdMs !== undefined ? { createdMs } : {}),
           ...(files !== undefined ? { files } : {}),
           ...(snippet !== undefined ? { snippet } : {}),
           ...(diff !== undefined ? { diff } : {}),
-          hasMStarView: hub.mstarViewBridge != null || Boolean(worker.labels.preview_url),
+          ...(previewUrl !== undefined ? { previewUrl } : {}),
+          hasMStarView: hub.mstarViewBridge != null || previewUrl !== undefined,
         };
       }),
     );
@@ -928,6 +941,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           items.push({
             id: `${factoryId}-${entry.sequence}`,
             at: safeClockTime(entry.occurredAt),
+            sortAtMs: Date.parse(entry.occurredAt),
             sender: factoryName,
             title: `${factoryName} 汇报`,
             text: displayText,
@@ -945,6 +959,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           items.push({
             id: `${factoryId}-${entry.sequence}`,
             at: safeClockTime(entry.occurredAt),
+            sortAtMs: Date.parse(entry.occurredAt),
             sender: factoryName,
             title: `${factoryName} 回复未完成`,
             text: "本轮回复未完成，可继续留言或检查告警。",
@@ -962,9 +977,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           streaming: true,
         });
         const isPinned = pinnedIdSet.has(streamSurfaceId);
+        const nowMs = Date.now();
         items.push({
           id: `${factoryId}-streaming`,
-          at: formatClockTime(Date.now()),
+          at: formatClockTime(nowMs),
+          sortAtMs: nowMs,
           sender: factoryName,
           title: `${factoryName} 生成中`,
           text: stripMstarIntentBlock(draft),
@@ -993,6 +1010,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           items.push({
             id: `${factoryId}-u-${entry.sequence}`,
             at: safeClockTime(entry.occurredAt),
+            sortAtMs: Date.parse(entry.occurredAt),
             text: displayText,
             factoryId,
             sender: "user",
@@ -1038,11 +1056,21 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       const key = `${actor.factoryId}:${actor.address}`;
       const taking = takingMap[actor.id] === true || takingMap[key] === true;
       const createdMs = details[actor.address]?.createdMs;
-      if (!taking && (createdMs === undefined || createdMs === null)) return actor;
+      const previewUrl = details[actor.address]?.previewUrl ?? actor.previewUrl;
+      if (
+        !taking &&
+        (createdMs === undefined || createdMs === null) &&
+        previewUrl === actor.previewUrl
+      ) {
+        return actor;
+      }
       return {
         ...actor,
         ...(taking ? { state: "taking_over" as const, takingOver: true } : {}),
         ...(createdMs !== undefined && createdMs !== null ? { createdMs } : {}),
+        ...(previewUrl !== undefined
+          ? { previewUrl, hasMStarView: true }
+          : {}),
       };
     });
     if (!overlayLocal) return { ...base, actors };
@@ -1067,12 +1095,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const assistantTimeline = (): readonly HubTimelineItem[] => {
     const base: HubTimelineItem[] = [
-      ...userMessages().map((message): HubTimelineItem => ({ kind: "user", at: message.at, message })),
-      ...l1Messages().map((message): HubTimelineItem => ({ kind: "l1", at: message.at, message })),
+      ...userMessages().map(
+        (message): HubTimelineItem => ({ kind: "user", at: message.at, sortAtMs: message.sortAtMs, message }),
+      ),
+      ...l1Messages().map(
+        (message): HubTimelineItem => ({ kind: "l1", at: message.at, sortAtMs: message.sortAtMs, message }),
+      ),
       ...l2Cards().map((card): HubTimelineItem => {
         const alarm = alarms().find((item) => item.alarmId === card.id);
         const at = alarm !== undefined ? safeClockTime(alarm.createdAt) : (card.resolvedAt ?? "");
-        return { kind: "l2", at, card };
+        const parsedMs = alarm !== undefined ? Date.parse(alarm.createdAt) : Number.NaN;
+        const sortAtMs = card.sortAtMs ?? (Number.isFinite(parsedMs) ? parsedMs : undefined);
+        return { kind: "l2", at, sortAtMs, card };
       }),
     ];
     let latestAt = "";
@@ -1086,6 +1120,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       {
         kind: "snapshot",
         at: latestAt || formatClockTime(Date.now()),
+        sortAtMs: Number.POSITIVE_INFINITY,
         id: "global-summary",
         lines: [
           `${ir.summary.runningActors} 条线在推进`,
@@ -1458,18 +1493,21 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const targetFactoryId = selected()?.factoryId ?? factories()[0]?.id ?? null;
     if (hub === null || targetFactoryId === null) {
       localMsgSeq += 1;
+      const nowMs = Date.now();
       localMessages.set([
         ...localMessages(),
         {
           id: `local-owner-${localMsgSeq}`,
-          at: formatClockTime(Date.now()),
+          at: formatClockTime(nowMs),
+          sortAtMs: nowMs,
           text,
           factoryId: null,
           sender: "user",
         },
         {
           id: `local-assistant-${localMsgSeq}`,
-          at: formatClockTime(Date.now()),
+          at: formatClockTime(nowMs),
+          sortAtMs: nowMs,
           text: "请先创建一个工厂后，再下达指令。",
           factoryId: null,
           sender: "assistant",
@@ -2685,9 +2723,16 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               testID="global-alarm"
               class="flex-row items-center justify-between gap-2 border-b border-edge bg-surface-raised px-3 py-2"
             >
-              <Text class="min-w-0 flex-1 text-(length:--text-copy) text-ink">
-                {alarm.reason}
-              </Text>
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class="text-(length:--text-copy) text-ink">
+                  后台值守发现一处异常，等你确认。
+                </Text>
+                {detailMode() ? (
+                  <Text testID={`global-alarm-reason-${alarm.alarmId}`} class="text-(length:--text-label) text-ink-dim">
+                    {alarm.reason}
+                  </Text>
+                ) : null}
+              </View>
               <Button
                 testID="global-alarm-ack"
                 onPress={() => void acknowledgeGlobalAlarm(alarm.alarmId)}

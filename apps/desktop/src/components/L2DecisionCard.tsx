@@ -129,6 +129,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
         <SpecRow label="可逆替代" value={displayText(props.card.reversible)} />
         {detailMode() ? (
           <>
+            {props.card.rawReason ? <SpecRow label="原始原因" value={props.card.rawReason} /> : null}
             {cardWithExtras().bundleId || props.card.bundle ? (
               <SpecRow label="bundleId" value={cardWithExtras().bundleId ?? props.card.bundle ?? ""} />
             ) : null}

@@ -139,7 +139,8 @@ const SEGMENTS: readonly [
 ];
 
 const assistantName = signal(DEFAULT_ASSISTANT_NAME);
-const l2Cards = signal<readonly L2DecisionCardItem[]>(INITIAL_L2_CARDS);
+const l1Messages = signal<readonly HubAssistantL1Item[]>(L1_MESSAGES);
+const l2Cards = signal<readonly (L2DecisionCardItem & { readonly at?: string })[]>(INITIAL_L2_CARDS);
 const userMessages = signal<readonly HubAssistantUserItem[]>(INITIAL_USER_MESSAGES);
 const draft = signal("");
 const contextOpen = signal(false);
@@ -173,13 +174,66 @@ mount(() => (
         <Button testID="probe-focus-composer" onPress={() => focusComposerSeq.set(focusComposerSeq() + 1)}>
           <Text class="text-(length:--text-label) text-ink">focus</Text>
         </Button>
+        <Button
+          testID="probe-same-minute"
+          onPress={() => {
+            const baseMs = Date.parse("2026-12-26T14:32:00.000Z");
+            l1Messages.set([
+              {
+                id: "l1-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 10_000,
+                sender: "pm-main",
+                text: "同分钟助理简报回复",
+                factoryId: "mstar-factory",
+                targetNodeId: null,
+              },
+            ]);
+            userMessages.set([
+              {
+                id: "u-later-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 20_000,
+                text: "同分钟用户追问消息",
+                factoryId: "mstar-factory",
+                sender: "user",
+              },
+              {
+                id: "u-first-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 5_000,
+                text: "同分钟用户首发消息",
+                factoryId: "mstar-factory",
+                sender: "user",
+              },
+            ]);
+            l2Cards.set([
+              {
+                ...INITIAL_L2_CARDS[0]!,
+                id: "card-same-minute",
+                at: "14:32",
+                sortAtMs: baseMs + 30_000,
+                title: "同分钟拍板决策卡",
+              },
+              {
+                ...INITIAL_L2_CARDS[1]!,
+                id: "card-untimed",
+                at: "",
+                resolvedAt: null,
+                title: "无时间戳拍板卡",
+              },
+            ]);
+          }}
+        >
+          <Text class="text-(length:--text-label) text-ink">same-minute</Text>
+        </Button>
       </View>
 
       <HubAssistantPanel
         assistantName={assistantName()}
         engineLabel="OMP (oh-my-pi) · 默认"
         gateEvents={GATE_EVENTS}
-        l1Messages={L1_MESSAGES}
+        l1Messages={l1Messages()}
         l2Cards={l2Cards()}
         userMessages={userMessages()}
         draft={draft()}

@@ -4,7 +4,7 @@ import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
 import {
-  SCENE_RENDERERS,
+  registerSceneRenderer,
   sceneRendererById,
   type SceneRenderActions,
   type SceneRenderer,
@@ -174,7 +174,7 @@ const ACTIONS: SceneRenderActions = {
 };
 
 const CUSTOM_THEME: SceneRenderer = {
-  id: "custom-pixel-room" as SceneRendererId,
+  id: "custom-pixel-room",
   label: "像素小屋原型",
   render(ir, _events, actions, _isDetail): JSX.Element {
     return (
@@ -193,7 +193,7 @@ const CUSTOM_THEME: SceneRenderer = {
   },
 };
 
-const EXTENSIBLE_REGISTRY: readonly SceneRenderer[] = [...SCENE_RENDERERS, CUSTOM_THEME];
+registerSceneRenderer(CUSTOM_THEME);
 
 mount(() => (
   <Window
@@ -218,13 +218,13 @@ mount(() => (
         </Button>
       </View>
       <Text testID="harness-meta" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
-        {`${EXTENSIBLE_REGISTRY.length}:${EXTENSIBLE_REGISTRY.find((item) => item.id === CUSTOM_THEME.id)?.label ?? "missing"}`}
+        {`${CUSTOM_THEME.id}:${sceneRendererById(CUSTOM_THEME.id).label}`}
       </Text>
       <Text testID="action-log" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
         {actionLog().join("|") || "none"}
       </Text>
       {useCustomTheme()
-        ? CUSTOM_THEME.render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())
+        ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())
         : sceneRendererById(themeId()).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())}
     </View>
   </Window>

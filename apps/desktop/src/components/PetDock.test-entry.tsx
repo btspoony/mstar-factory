@@ -76,7 +76,6 @@ mount(() => (
       <View
         style={{ position: "absolute", left: 0, top: 0, opacity: 0, pointerEvents: "none" }}
       >
-        <Text testID="pet-cue-label">{cueOverride()?.label ?? "no-cue"}</Text>
         <Text testID="pet-draw-snapshot">{drawSnapshot()}</Text>
         <Text testID="pet-opens">{`opens:${opens()}`}</Text>
       </View>

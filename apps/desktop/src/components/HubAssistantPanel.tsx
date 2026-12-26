@@ -26,12 +26,13 @@ export interface HubAssistantUserItem extends HubUserMessage {
 }
 
 export type HubTimelineItem =
-  | { readonly kind: "user"; readonly at: string; readonly message: HubAssistantUserItem }
-  | { readonly kind: "l1"; readonly at: string; readonly message: HubAssistantL1Item }
-  | { readonly kind: "l2"; readonly at: string; readonly card: L2DecisionCardItem }
+  | { readonly kind: "user"; readonly at: string; readonly sortAtMs?: number; readonly message: HubAssistantUserItem }
+  | { readonly kind: "l1"; readonly at: string; readonly sortAtMs?: number; readonly message: HubAssistantL1Item }
+  | { readonly kind: "l2"; readonly at: string; readonly sortAtMs?: number; readonly card: L2DecisionCardItem }
   | {
       readonly kind: "snapshot";
       readonly at: string;
+      readonly sortAtMs?: number;
       readonly id: string;
       readonly title?: string;
       readonly text?: string;
@@ -70,16 +71,28 @@ interface HubAssistantPanelProps {
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
 
 function timeSortKey(at: string | undefined): number {
-  if (!at) return -1;
+  if (!at || at.trim() === "") return Number.POSITIVE_INFINITY;
   const clock = /(\d{1,2}):(\d{2})/.exec(at);
   if (clock !== null) return Number(clock[1]) * 60 + Number(clock[2]);
   const parsed = Date.parse(at);
-  return Number.isFinite(parsed) ? Math.floor(parsed / 60000) : -1;
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
+function timelineSortKey(item: HubTimelineItem): number {
+  const exactMs =
+    item.sortAtMs ??
+    (item.kind === "user" || item.kind === "l1"
+      ? item.message.sortAtMs
+      : item.kind === "l2"
+        ? item.card.sortAtMs
+        : undefined);
+  if (exactMs !== undefined && Number.isFinite(exactMs)) return exactMs;
+  return timeSortKey(item.at);
 }
 
 function orderedTimeline(items: readonly HubTimelineItem[]): readonly HubTimelineItem[] {
   return items
-    .map((item, index) => ({ item, index, key: timeSortKey(item.at) }))
+    .map((item, index) => ({ item, index, key: timelineSortKey(item) }))
     .sort((a, b) => (a.key !== b.key ? a.key - b.key : a.index - b.index))
     .map((entry) => entry.item);
 }
@@ -125,13 +138,13 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     const items: HubTimelineItem[] = [
       ...props.userMessages
         .filter((message) => stripMstarIntentBlock(message.text).trim() !== "")
-        .map((message): HubTimelineItem => ({ kind: "user", at: message.at, message })),
+        .map((message): HubTimelineItem => ({ kind: "user", at: message.at, sortAtMs: message.sortAtMs, message })),
       ...props.l1Messages
         .filter((message) => stripMstarIntentBlock(message.text).trim() !== "")
-        .map((message): HubTimelineItem => ({ kind: "l1", at: message.at, message })),
+        .map((message): HubTimelineItem => ({ kind: "l1", at: message.at, sortAtMs: message.sortAtMs, message })),
       ...props.l2Cards.map((card): HubTimelineItem => {
         const rawAt = (card as L2DecisionCardItem & { readonly at?: string }).at ?? card.resolvedAt ?? "";
-        return { kind: "l2", at: rawAt, card };
+        return { kind: "l2", at: rawAt, sortAtMs: card.sortAtMs, card };
       }),
     ];
     const ordered = orderedTimeline(items);
@@ -142,6 +155,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
       {
         kind: "snapshot",
         at: lastAt,
+        sortAtMs: Number.POSITIVE_INFINITY,
         id: "auto-summary",
         lines: [
           `${openCount} 件事等你拿主意`,

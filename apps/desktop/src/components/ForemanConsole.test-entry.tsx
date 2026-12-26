@@ -119,11 +119,16 @@ function createFakeHub(options?: { readonly withSceneEvents?: boolean }): Single
       }
       if (text.includes("告警")) {
         const global = text.includes("全局");
+        const technical = text.includes("英文技术");
         const at = new Date().toISOString();
         const alarm: ForemanAlarm = {
           alarmId: `alarm-${++alarmCounter}`,
           factoryId: global ? null : factoryId,
-          reason: global ? "重启恢复未完成，需要确认状态" : "模型请求超时，需要确认已恢复",
+          reason: technical
+            ? "wake reclaim unproven: worktree running Foreman"
+            : global
+              ? "重启恢复未完成，需要确认状态"
+              : "模型请求超时，需要确认已恢复",
           createdAt: at,
           acknowledgedAt: null,
         };
