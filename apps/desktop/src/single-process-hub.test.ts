@@ -2661,6 +2661,7 @@ function fakeMindcoreClient(
     readonly calls?: FakeMindcoreCall[];
     readonly minds?: readonly MindcoreMindInfo[];
     readonly handle?: MindcoreHandlePort | ((mindId: string) => MindcoreHandlePort);
+    readonly saveProfile?: MindcoreClientPort["saveProfile"];
     readonly onClose?: () => void | Promise<void>;
   } = {},
 ): MindcoreClientPort {
@@ -2693,9 +2694,20 @@ function fakeMindcoreClient(
       calls.push({ method: "listMinds", args: [] });
       return { ok: true, value: minds };
     },
-    async saveProfile() {
-      calls.push({ method: "saveProfile", args: [] });
-      return { ok: false, code: "UNAVAILABLE", message: "unused" };
+    async saveProfile(mindId, input) {
+      calls.push({ method: "saveProfile", args: [mindId, input] });
+      if (options.saveProfile) return options.saveProfile(mindId, input);
+      return {
+        ok: true,
+        value: {
+          name: input.name,
+          tags: [...input.tags],
+          ...(input.description === undefined ? {} : { description: input.description }),
+          aliases: [...input.aliases],
+          profileDigest: `digest:${input.name}`,
+          savedAt: "2026-01-01T00:00:00.000Z",
+        },
+      };
     },
     async openMind(mindId) {
       calls.push({ method: "openMind", args: [mindId] });
@@ -4114,9 +4126,15 @@ test("default Mindcore wiring creates exact Hub Mind and Factory Mind ids withou
   await hub.whenReady();
 
   expect(openHubArgs).toEqual([DATA_DIR]);
-  expect(hubCalls.map((call) => call.method)).toEqual(["listMinds", "createMind", "openMind"]);
+  expect(hubCalls.map((call) => call.method)).toEqual([
+    "listMinds",
+    "createMind",
+    "saveProfile",
+    "openMind",
+  ]);
   expect(hubCalls[1]!.args[0]).toEqual({ mindId: "hub", label: "Hub Mind" });
-  expect(hubCalls[2]!.args).toEqual(["hub"]);
+  expect(hubCalls[2]!.args).toEqual(["hub", { name: "Hub Mind", tags: [], aliases: [] }]);
+  expect(hubCalls[3]!.args).toEqual(["hub"]);
   const hubMind = hub.hubMind();
   expect(hubMind).toBe(hubHandle);
   for (const method of [
@@ -4137,9 +4155,18 @@ test("default Mindcore wiring creates exact Hub Mind and Factory Mind ids withou
   const id = created!.id;
   await waitUntil(() => hub.factoryMind(id) !== null);
   expect(openFactoryArgs).toEqual([[DATA_DIR, id]]);
-  expect(factoryCalls.map((call) => call.method)).toEqual(["listMinds", "createMind", "openMind"]);
+  expect(factoryCalls.map((call) => call.method)).toEqual([
+    "listMinds",
+    "createMind",
+    "saveProfile",
+    "openMind",
+  ]);
   expect(factoryCalls[1]!.args[0]).toEqual({ mindId: `factory:${id}`, label: `Factory Mind ${id}` });
-  expect(factoryCalls[2]!.args).toEqual([`factory:${id}`]);
+  expect(factoryCalls[2]!.args).toEqual([
+    `factory:${id}`,
+    { name: `Factory Mind ${id}`, tags: [], aliases: [] },
+  ]);
+  expect(factoryCalls[3]!.args).toEqual([`factory:${id}`]);
   expect(hub.factoryMind(id)).toBe(factoryHandle);
   await hub.dispose();
 });
@@ -4431,6 +4458,65 @@ test("Mindcore open failures degrade to null without blocking hub mount", async 
     expect(output).toContain("hub mind open failed");
     expect(output).toContain("factory mind open failed");
     await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("default Mindcore wiring saves the profile for existing Minds and propagates saveProfile failure", async () => {
+  const { db } = memoryDb();
+  const existingCalls: FakeMindcoreCall[] = [];
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({
+        ok: true,
+        value: fakeMindcoreClient({
+          calls: existingCalls,
+          minds: [{ mindId: "hub", label: "Hub Mind" }],
+        }),
+      }),
+    },
+  });
+  await hub.whenReady();
+  expect(existingCalls.map((call) => call.method)).toEqual(["listMinds", "saveProfile", "openMind"]);
+  expect(existingCalls[1]!.args).toEqual(["hub", { name: "Hub Mind", tags: [], aliases: [] }]);
+  expect(hub.hubMind()).not.toBeNull();
+  await hub.dispose();
+
+  const { db: failingDb } = memoryDb();
+  const original = console.error;
+  const logged: string[] = [];
+  console.error = (...args: unknown[]) => {
+    logged.push(args.map((arg) => String(arg)).join(" "));
+  };
+  try {
+    let closed = 0;
+    const failingClient: MindcoreClientPort = {
+      ...fakeMindcoreClient({
+        onClose: () => {
+          closed += 1;
+        },
+      }),
+      saveProfile: async () => ({ ok: false, code: "UNAVAILABLE", message: "profile down" }),
+    };
+    const failingHub = createSingleProcessHub({
+      openDb: async () => failingDb,
+      brain: fakeBrain().port,
+      target: TARGET,
+      dataDir: DATA_DIR,
+      mindcore: {
+        openHub: async () => ({ ok: true, value: failingClient }),
+      },
+    });
+    await failingHub.whenReady();
+    expect(failingHub.hubMind()).toBeNull();
+    expect(closed).toBe(1);
+    expect(logged.join("\n")).toContain("hub mind handle open failed");
+    await failingHub.dispose();
   } finally {
     console.error = original;
   }

@@ -636,6 +636,8 @@ async function ensureMindHandle(
     if (!created.ok) return created;
     targetMindId = created.value.mindId;
   }
+  const saved = await client.saveProfile(targetMindId, { name: label, tags: [], aliases: [] });
+  if (!saved.ok) return saved;
   return client.openMind(targetMindId);
 }
 
