@@ -805,7 +805,7 @@ test("PetCue indicator follows hub bus events and scene event subscription with 
 
 test("hub-unready settings buttons show inline notice and engineAlert distinguishes reason", async () => {
   const app = await openWide();
-  expect(app.texts()).toContain("当前工作方式暂时不可用，请在偏好设置中重新扫描检测或重新选择。");
+  expect(app.texts()).toContain("当前工作方式未安装或找不到程序，请在偏好设置中重新扫描或重新选择。");
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:harness-alert-missing");
@@ -928,4 +928,47 @@ test("fallback scene IR projects worker preview_url label and shows it in Layer 
     () => app.texts("id:scene-actor-expert-factory-1:wk-1").join("\n").includes("http://127.0.0.1:4321/preview"),
     { timeout: 10000 },
   );
+});
+
+test("scene snapshot decision bundleId and prRef render in Layer 2 expert details", async () => {
+  const app = await openWide();
+  await app.press("id:harness-scene-decision-hub");
+
+  await app.waitUntil(
+    () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("快照拍板事项"),
+    { timeout: 10000 },
+  );
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(
+    () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundleId bundle-abc"),
+    { timeout: 10000 },
+  );
+
+  const expertBody = app.texts("id:scene-decision-dec-snapshot-1").join("\n");
+  expect(expertBody).toContain("bundleId bundle-abc");
+  expect(expertBody).toContain("prRef #42");
+});
+
+test("fallback projectSceneIr decision never fabricates bundleId or prRef in Layer 2", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "回退拍板工厂");
+  await app.paste("id:hub-composer-input", { text: "请处理这条告警" });
+  await app.press("id:hub-composer-send");
+  await app.clear("id:hub-composer-input");
+
+  await app.waitUntil(
+    () => app.texts("id:scene-decision-alarm-1").join("\n").includes("有一件事等你拿主意"),
+    { timeout: 10000 },
+  );
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(
+    () => app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"),
+    { timeout: 10000 },
+  );
+
+  const decisionBody = app.texts("id:scene-decision-alarm-1").join("\n");
+  expect(decisionBody.includes("bundleId")).toBe(decisionBody.includes("bundleId —"));
+  expect(decisionBody.includes("prRef")).toBe(decisionBody.includes("prRef —"));
+  expect(decisionBody).not.toContain("bundle-abc");
+  expect(decisionBody).not.toContain("#42");
 });

@@ -56,6 +56,7 @@ const pushExitLog = (entry: string): void => {
 function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
   readonly withPrefixExternalSnapshot?: boolean;
+  readonly withDecisionSceneSnapshot?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -398,7 +399,39 @@ function createFakeHub(options?: {
           }),
         }
       : {}),
-    ...(options?.withSceneEvents === true
+    ...(options?.withDecisionSceneSnapshot === true
+      ? {
+          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
+            schemaVersion: 1,
+            generatedAtMs: Date.now(),
+            machines: [],
+            factories: [],
+            actors: [],
+            decisions: [
+              {
+                id: "dec-snapshot-1",
+                title: "快照拍板事项",
+                summary: "来自真实场景快照",
+                options: [{ id: "approve", label: "同意" }],
+                createdMs: Date.now(),
+                bundleId: "bundle-abc",
+                prRef: "#42",
+              },
+            ],
+            memories: [],
+            summary: {
+              activeFactories: 0,
+              runningActors: 0,
+              externalActors: 0,
+              pendingDecisions: 1,
+              takingOverActors: 0,
+              blockedActors: 0,
+              filteredNoiseCount: 0,
+            },
+          }),
+        }
+      : {}),
+    ...(options?.withSceneEvents === true || options?.withDecisionSceneSnapshot === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
             sceneListeners.add(listener);
@@ -741,6 +774,16 @@ mount(() => (
           class="h-4 w-4 items-center justify-center"
         >
           <Text class="text-(length:--text-label) text-ink">景</Text>
+        </Button>
+        <Button
+          testID="harness-scene-decision-hub"
+          onPress={() => {
+            const next = createFakeHub({ withDecisionSceneSnapshot: true });
+            void next.createFactory("快照决策工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">决</Text>
         </Button>
         <Button
           testID="harness-emit-collab"
