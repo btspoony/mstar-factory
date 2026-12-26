@@ -23,13 +23,6 @@ export interface ConsoleActivityRow {
   readonly kind: "text" | "thought" | "tool_call" | "tool_call_update" | "status" | "info";
 }
 
-interface ConsoleSnapshot {
-  readonly foreman: ForemanState;
-  readonly activity: Readonly<Record<string, readonly ConsoleActivityRow[]>>;
-  readonly alarms: readonly ForemanAlarm[];
-  readonly activityOpen: Readonly<Record<string, boolean>>;
-}
-
 interface PetAggregate {
   readonly mode: "idle" | "working" | "needs-attention";
   readonly label: string;

@@ -933,31 +933,3 @@ export function hydratePinnedCanvasSurfaces(
   }
   return items;
 }
-
-/**
- * Parses a Hub chief assistant reply strictly for transient canvas projection.
- * Enforces S6 suppression (`plain_text` returns `null`, zero board spawned) and
- * rejects any non-assistant source.
- */
-export function parseAssistantTransientSurface(input: {
-  readonly text: string;
-  readonly surfaceId: string;
-  readonly streaming: boolean;
-}): HydratedCanvasSurface | null {
-  if (typeof input.text !== "string" || input.text.trim().length === 0) return null;
-  const parsed = parseOpenUIReply({
-    text: input.text,
-    source: "assistant",
-    surfaceId: input.surfaceId,
-    streaming: input.streaming,
-  });
-  if (parsed.kind !== "board" && parsed.kind !== "fallback") {
-    return null;
-  }
-  return {
-    surfaceId: input.surfaceId,
-    outcome: parsed,
-    pinned: false,
-    streaming: input.streaming,
-  };
-}
