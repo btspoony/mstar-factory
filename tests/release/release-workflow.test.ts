@@ -29,22 +29,27 @@ function nshVersions(file: string): string[] {
   const pins: string[] = [];
   let uses = 0;
   for (let i = 0; i < lines.length; i += 1) {
-    if (!/^\s*(?:-\s+)?uses:\s*\.\/\.github\/actions\/install-nsh\b/.test(lines[i] ?? "")) continue;
+    const line = lines[i] ?? "";
+    if (!/^\s*(?:-\s+)?uses:\s*\.\/\.github\/actions\/install-nsh(?:\s|#|$)/.test(line)) continue;
     uses += 1;
+    const usesIndent = line.indexOf("uses:");
     let withIndent = -1;
+    let childIndent = -1;
     for (let j = i + 1; j < lines.length; j += 1) {
       const next = lines[j] ?? "";
       if (next.trim() === "" || next.trimStart().startsWith("#")) continue;
       const indent = next.length - next.trimStart().length;
       if (withIndent === -1) {
-        if (/^\s*with:\s*$/.test(next)) {
+        if (indent < usesIndent) break;
+        if (indent === usesIndent && /^\s*with:\s*(?:#.*)?$/.test(next)) {
           withIndent = indent;
-          continue;
         }
-        break;
+        continue;
       }
       if (indent <= withIndent) break;
-      const version = /^\s*version:\s*(\S+)\s*$/.exec(next);
+      if (childIndent === -1) childIndent = indent;
+      if (indent !== childIndent) continue;
+      const version = /^\s*version:\s*(\S+)\s*(?:#.*)?$/.exec(next);
       if (version?.[1]) {
         pins.push(version[1]);
         break;

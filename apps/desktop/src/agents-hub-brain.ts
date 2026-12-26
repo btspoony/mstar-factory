@@ -259,11 +259,11 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
 
   const refreshRuntimes = async (input?: { readonly loginShell?: boolean }): Promise<void> => {
     const hasLoginShell = input?.loginShell !== undefined;
-    if (refreshing && !hasLoginShell) {
-      await refreshing;
-      return;
-    }
-    if (refreshing && hasLoginShell) {
+    while (refreshing) {
+      if (!hasLoginShell) {
+        await refreshing;
+        return;
+      }
       await refreshing.catch(() => {});
     }
     const run = (async () => {
@@ -297,7 +297,7 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
     try {
       await run;
     } finally {
-      refreshing = null;
+      if (refreshing === run) refreshing = null;
     }
   };
 
@@ -323,7 +323,7 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
       } catch (error) {
         return refusal(error, "probe");
       }
-      return { ok: true, value: targets };
+      return { ok: true, value: [...targets] };
     },
 
     async probe(target) {
