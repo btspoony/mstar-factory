@@ -4,6 +4,7 @@ import type { Factory } from "../../packages/node/src/domain/factory.ts";
 import { engineAlertFor, startupView } from "./src/app-startup";
 import type { PetActivity } from "./src/components/PetDock";
 import { petActivityFor, watchPetActivity, workerActivityFor } from "./src/console-state";
+import { PET_CUE_LABELS, petCueFromSceneEvent } from "./src/console-state-scene";
 import {
   readPreferences,
   writePreferences,
@@ -70,6 +71,54 @@ test("changing the driving engine clears the stored model preference", async () 
 
   expect(await writePreferences(root, { selectedEngineId: "codex" }, io)).toBe(true);
   expect(await readPreferences(root, io)).toEqual({ selectedEngineId: "codex" });
+});
+
+test("missing, corrupt and wrong-shape stored preferences route to onboarding and valid ones to console", async () => {
+  let raw: string | null = null;
+  const io: PreferencesIo = {
+    async mkdir() {},
+    async readFile() {
+      if (raw === null) throw new Error("ENOENT");
+      return raw;
+    },
+    async writeFile(_path, data) {
+      raw = data;
+    },
+    async rename() {},
+    async unlink() {},
+  };
+  const root = "/virtual/prefs";
+
+  expect(await readPreferences(root, io)).toBeNull();
+  expect(startupView(await readPreferences(root, io))).toBe("onboarding");
+
+  for (const bad of ["{not-json", JSON.stringify({ model: { modelId: "m1" } }), JSON.stringify({ selectedEngineId: "" })]) {
+    raw = bad;
+    const loaded = await readPreferences(root, io);
+    expect(loaded).toBeNull();
+    expect(startupView(loaded)).toBe("onboarding");
+  }
+
+  raw = JSON.stringify({ selectedEngineId: "codex", model: { modelId: "gpt-5.2" } });
+  const saved = await readPreferences(root, io);
+  expect(saved).toEqual({ selectedEngineId: "codex", model: { modelId: "gpt-5.2" } });
+  expect(startupView(saved)).toBe("console");
+});
+
+test("PetCue event mapping labels scene cues and preserves fallback on ignored events", () => {
+  const fallback = { kind: "collaborating", label: PET_CUE_LABELS.collaborating } as const;
+  const started = petCueFromSceneEvent(
+    { id: "e1", kind: "actor_started", occurredAtMs: 1, actorId: "actor-1" },
+    fallback,
+  );
+  expect(started).toMatchObject({ kind: "working", label: PET_CUE_LABELS.working, sourceNodeId: "actor-1" });
+  expect(petCueFromSceneEvent({ id: "e2", kind: "deliverable_ready", occurredAtMs: 2 }).label).toBe(
+    PET_CUE_LABELS.deliverable_ready,
+  );
+  expect(petCueFromSceneEvent({ id: "e3", kind: "decision_requested", occurredAtMs: 3 }, fallback).kind).toBe(
+    "needs_control",
+  );
+  expect(petCueFromSceneEvent({ id: "e4", kind: "memory_updated", occurredAtMs: 4 }, fallback)).toEqual(fallback);
 });
 
 test("pet worker aggregate drives working state and keeps open-alarm precedence", () => {
