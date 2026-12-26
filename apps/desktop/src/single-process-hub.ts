@@ -92,10 +92,10 @@ import {
   type AttentionGate,
   type SessionScheduler,
 } from "../../../packages/hub/src/hub-events.ts";
-import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
+import { resolveMindDirectory, type MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort } from "./agents-hub-brain";
-import { factoryPaths, type FactoryPaths } from "./app-data";
+import { appDataPaths, factoryPaths, type FactoryPaths } from "./app-data";
 import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
 import { openHubStore } from "./store-nsh";
 import {
@@ -125,7 +125,6 @@ import {
   type SendToWorkerRequest,
   type SendToWorkerResult,
   type WorkerKill,
-  type WorkerLabels,
   type WorkerList,
   type WorkerProfile,
   type WorktreeHead,
@@ -147,6 +146,13 @@ import {
   type OutboxIngestor,
   type OutboxIngestorOptions,
 } from "./outbox-ingest";
+import {
+  buildMultiOrcheLaunchSpecs,
+  DEFAULT_WORK_TEMPLATE,
+  mergeHerdrTemplates,
+  readWorkTemplatesFile,
+  type WorkTemplate,
+} from "./work-templates";
 
 interface MindcoreReasoningRequest {
   readonly kind: "pure_reasoning" | "structured_shot";
@@ -224,6 +230,19 @@ interface SingleProcessHubOptions {
   readonly hcEvents?: Omit<HcEventConsumerOptions, "factoryExec" | "attentionGate" | "now"> | null;
   readonly outboxIngest?: Omit<OutboxIngestorOptions, "factoryExec" | "attentionGate" | "now"> | null;
   readonly mstarView?: Omit<MstarViewBridgeOptions, "factoryExec" | "now"> | null;
+  readonly workTemplatesPath?: string;
+  readonly readWorkTemplates?: () => Promise<readonly WorkTemplate[] | null>;
+  readonly dataDir?: string;
+  readonly mindcoreBindingFor?: (
+    factoryId: FactoryId,
+    dispatchId: string,
+  ) => {
+    readonly authorityRoot: string;
+    readonly journalDir: string;
+    readonly tenant: string;
+    readonly mindId: string;
+    readonly principalId: string;
+  } | null;
 }
 
 export interface SingleProcessHub {
@@ -259,11 +278,11 @@ export interface SingleProcessHub {
   // Optional on the interface so existing test fixtures keep compiling; live hubs
   // returned by `createSingleProcessHub` carry every member (see LiveSingleProcessHub).
   ensureIntentSchema?(): void;
-  attachRepo?(path: string): Promise<FactoryExecResult<AttachedRepo>>;
+  attachRepo?(path: string, factoryId?: FactoryId): Promise<FactoryExecResult<AttachedRepo>>;
   rehydrateRepos?(entries: readonly RepoRehydrateEntry[]): Promise<FactoryExecResult<RehydrateReposValue>>;
   verifyRepo?(handle: string): Promise<FactoryExecResult<AttachedRepo>>;
   detachRepo?(handle: string): Promise<FactoryExecResult<{ readonly detached: boolean }>>;
-  listMountedRepos?(): readonly AttachedRepo[];
+  listMountedRepos?(factoryId?: FactoryId): readonly AttachedRepo[];
   createWorktree?(request: CreateWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   openWorktree?(request: OpenWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   worktreeStatus?(handle: string): Promise<FactoryExecResult<WorktreeStatus>>;
@@ -396,6 +415,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         })
       : null;
   const mountedRepos = new Map<string, AttachedRepo>();
+  const repoFactories = new Map<string, string | null>();
   const trackedDispatches = new Map<string, TrackedDispatch>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
   let store: Store = createStore();
@@ -593,14 +613,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             if (!rehydrated.ok) {
               report("repo mount rehydrate failed", rehydrated.code);
             } else {
+              const persistedFactoryByHandle = new Map(
+                persistedMounts.map((mount) => [mount.repoHandle, mount.factoryId] as const),
+              );
               for (const entry of rehydrated.value.results) {
                 if (entry.status === "active") {
                   mountedRepos.set(entry.repoHandle, entry);
+                  repoFactories.set(
+                    entry.repoHandle,
+                    persistedFactoryByHandle.get(entry.repoHandle) ?? null,
+                  );
                 } else if (entry.status === "timeout") {
                   // A timed-out probe is transient, not evidence that the mount is stale.
                   report("repo mount rehydrate timed out", entry.repoHandle);
                 } else {
                   mountedRepos.delete(entry.repoHandle);
+                  repoFactories.delete(entry.repoHandle);
                   deleteRepoMount(opened, entry.repoHandle);
                   report("repo mount stale", entry.repoHandle);
                 }
@@ -771,11 +799,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const requested = context.worktreeRequest;
         let repoHandle = context.repoHandle ?? requested?.repoHandle;
         if (repoHandle === undefined) {
-          // Guessing among several mounted repositories could target the wrong one.
-          if (mountedRepos.size > 1) return fail("INVALID_INPUT");
-          repoHandle = mountedRepos.values().next().value?.repoHandle;
+          const candidates = [...mountedRepos.values()].filter((repo) => {
+            const bound = repoFactories.get(repo.repoHandle);
+            return bound === ctx.factoryId || bound === null || bound === undefined;
+          });
+          if (candidates.length === 0) return fail("REPO_NOT_ATTACHED");
+          // Guessing among several candidate repositories could target the wrong one.
+          if (candidates.length > 1) return fail("INVALID_INPUT");
+          repoHandle = candidates[0]!.repoHandle;
         }
-        if (repoHandle === undefined) return fail("REPO_NOT_ATTACHED");
         const baseRef = context.baseRef ?? requested?.baseRef;
         const charterText = context.charterText ?? requested?.charterText;
         const worktree = await factoryExec.createWorktree({
@@ -799,42 +831,122 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           baseHead: head.value.head,
           now: now(),
         });
-        const labels: WorkerLabels = {
-          factory_id: ctx.factoryId,
-          order_id: ctx.orderId,
-          cell_id: ctx.cellId,
-          dispatch_id: ctx.dispatchId,
-          session_role: "worker",
-          attempt_no: String(ctx.attemptNo),
-        };
-        const worker = await factoryExec.runWorker({
-          worktreeHandle: created.worktreeHandle,
-          workerProfile: context.workerProfile,
-          task: intent.task,
-          labels,
-          ...(context.workerName !== undefined ? { name: context.workerName } : {}),
-        });
-        if (!worker.ok) {
+        const worktreeHandle = created.worktreeHandle;
+        const storedTemplates =
+          (options.readWorkTemplates
+            ? await options.readWorkTemplates()
+            : await readWorkTemplatesFile(
+                options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
+              )) ?? [];
+        let templates: readonly WorkTemplate[] = storedTemplates;
+        if (factoryExec.listHerdrTemplates !== undefined) {
+          try {
+            const herdr = await factoryExec.listHerdrTemplates();
+            if (herdr.ok) templates = mergeHerdrTemplates(storedTemplates, herdr.value.templates);
+          } catch {
+            // Herdr template listing is best-effort; stored templates remain usable.
+          }
+        }
+        if (templates.length === 0) templates = [DEFAULT_WORK_TEMPLATE];
+        const template =
+          templates.find((item) => item.templateName === undefined) ?? DEFAULT_WORK_TEMPLATE;
+
+        let binding: {
+          readonly authorityRoot: string;
+          readonly journalDir: string;
+          readonly tenant: string;
+          readonly mindId: string;
+          readonly principalId: string;
+        } | null;
+        if (options.mindcoreBindingFor !== undefined) {
+          binding = options.mindcoreBindingFor(ctx.factoryId as FactoryId, ctx.dispatchId);
+        } else {
+          const dataDir = options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
+          if (dataDir === null) {
+            await cleanup();
+            return fail("INVALID_INPUT");
+          }
+          const dirs = resolveMindDirectory(dataDir, { kind: "factory", factoryId: ctx.factoryId });
+          if (!dirs.ok) {
+            await cleanup();
+            return fail("INVALID_INPUT");
+          }
+          const mindId =
+            resolveFactoryMind(ctx.factoryId as FactoryId)?.mindId ?? `factory:${ctx.factoryId}`;
+          binding = {
+            authorityRoot: dirs.value.mindDir,
+            journalDir: dirs.value.journalDir,
+            tenant: "mstar-factory",
+            mindId,
+            principalId: `factory:${ctx.factoryId}:${ctx.dispatchId}`,
+          };
+        }
+        if (binding === null) {
           await cleanup();
-          return fail(worker.code);
+          return fail("INVALID_INPUT");
+        }
+
+        const built = buildMultiOrcheLaunchSpecs({
+          factoryId: ctx.factoryId,
+          template,
+          mindcore: {
+            authorityRoot: binding.authorityRoot,
+            journalDir: binding.journalDir,
+            tenant: binding.tenant,
+            mindId: binding.mindId,
+          },
+          instances: [
+            {
+              ...(context.workerName !== undefined ? { name: context.workerName } : {}),
+              principalId: binding.principalId,
+              orderId: ctx.orderId,
+              cellId: ctx.cellId,
+              dispatchId: ctx.dispatchId,
+              attemptNo: ctx.attemptNo,
+              task: intent.task,
+              repoHandle,
+              worktreeHandle,
+            },
+          ],
+        });
+        if (!built.ok) {
+          await cleanup();
+          return fail("INVALID_INPUT");
+        }
+        const runSession = factoryExec.runSession;
+        if (runSession === undefined) {
+          await cleanup();
+          return fail("IO_FAILED");
+        }
+        let workerResult: RunSessionResult | null = null;
+        for (const spec of built.specs) {
+          const session = await runSession(spec);
+          if (!session.ok) {
+            await cleanup();
+            return fail(session.code);
+          }
+          trackedDispatches.set(ctx.dispatchId, {
+            factoryId: ctx.factoryId,
+            dispatchId: ctx.dispatchId,
+            worktreeHandle,
+            workerAddress: session.value.address,
+          });
+          const snapshot: WorkerSnapshot = {
+            address: session.value.address,
+            ...(session.value.name.length > 0 ? { name: session.value.name } : {}),
+            state: session.value.state,
+            labels: session.value.labels,
+          };
+          bus.emit({ type: "foreman.worker", factoryId: ctx.factoryId, worker: snapshot });
+          workerResult = session.value;
+        }
+        if (workerResult === null) {
+          await cleanup();
+          return fail("IO_FAILED");
         }
         // A worker owns the worktree from here; reclaim removes it, not this failure path.
-        const worktreeHandle = created.worktreeHandle;
         created = null;
-        trackedDispatches.set(ctx.dispatchId, {
-          factoryId: ctx.factoryId,
-          dispatchId: ctx.dispatchId,
-          worktreeHandle,
-          workerAddress: worker.value.address,
-        });
-        const snapshot: WorkerSnapshot = {
-          address: worker.value.address,
-          ...(worker.value.name.length > 0 ? { name: worker.value.name } : {}),
-          state: worker.value.state,
-          labels: worker.value.labels,
-        };
-        bus.emit({ type: "foreman.worker", factoryId: ctx.factoryId, worker: snapshot });
-        return { ok: true, workerAddress: worker.value.address };
+        return { ok: true, workerAddress: workerResult.address };
       } catch {
         await cleanup();
         return fail("IO_FAILED");
@@ -1038,13 +1150,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const handle = db;
       if (handle !== null) ensureIntentTables(handle);
     },
-    attachRepo: async (path) => {
+    attachRepo: async (path, factoryIdValue) => {
       const result = await factoryExec.attachRepo(path);
       if (result.ok) {
         mountedRepos.set(result.value.repoHandle, result.value);
+        repoFactories.set(result.value.repoHandle, factoryIdValue ?? null);
         const handle = db;
         if (handle !== null) {
-          upsertRepoMount(handle, { repoHandle: result.value.repoHandle, path, now: now() });
+          upsertRepoMount(handle, {
+            repoHandle: result.value.repoHandle,
+            path,
+            factoryId: factoryIdValue ?? null,
+            now: now(),
+          });
         }
       }
       return result;
@@ -1054,9 +1172,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (result.ok) {
         const handle = db;
         const pathByHandle = new Map<string, string>();
+        const factoryByHandle = new Map<string, string | null>();
         if (handle !== null) {
           for (const row of listRepoMounts(handle)) {
             pathByHandle.set(row.repoHandle, row.path);
+            factoryByHandle.set(row.repoHandle, row.factoryId);
           }
         }
         for (const entry of entries) {
@@ -1065,12 +1185,24 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         for (const entry of result.value.results) {
           if (entry.status === "active") {
             mountedRepos.set(entry.repoHandle, entry);
+            const boundFactory = factoryByHandle.get(entry.repoHandle);
+            if (boundFactory !== undefined) {
+              repoFactories.set(entry.repoHandle, boundFactory);
+            } else if (!repoFactories.has(entry.repoHandle)) {
+              repoFactories.set(entry.repoHandle, null);
+            }
             const path = pathByHandle.get(entry.repoHandle);
             if (handle !== null && path !== undefined) {
-              upsertRepoMount(handle, { repoHandle: entry.repoHandle, path, now: now() });
+              upsertRepoMount(handle, {
+                repoHandle: entry.repoHandle,
+                path,
+                factoryId: repoFactories.get(entry.repoHandle) ?? null,
+                now: now(),
+              });
             }
           } else if (entry.status === "stale") {
             mountedRepos.delete(entry.repoHandle);
+            repoFactories.delete(entry.repoHandle);
             if (handle !== null) deleteRepoMount(handle, entry.repoHandle);
           }
           // timeout: retain the persisted row and any existing in-memory mount for a later retry.
@@ -1083,17 +1215,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (result.ok) {
         mountedRepos.set(result.value.repoHandle, result.value);
         const storeHandle = db;
-        if (storeHandle !== null) {
-          const existing = listRepoMounts(storeHandle).find(
-            (entry) => entry.repoHandle === result.value.repoHandle,
-          );
-          if (existing !== undefined) {
-            upsertRepoMount(storeHandle, {
-              repoHandle: result.value.repoHandle,
-              path: existing.path,
-              now: now(),
-            });
-          }
+        const existing =
+          storeHandle === null
+            ? undefined
+            : listRepoMounts(storeHandle).find(
+                (entry) => entry.repoHandle === result.value.repoHandle,
+              );
+        if (!repoFactories.has(result.value.repoHandle)) {
+          repoFactories.set(result.value.repoHandle, existing?.factoryId ?? null);
+        }
+        if (storeHandle !== null && existing !== undefined) {
+          upsertRepoMount(storeHandle, {
+            repoHandle: result.value.repoHandle,
+            path: existing.path,
+            factoryId: repoFactories.get(result.value.repoHandle) ?? null,
+            now: now(),
+          });
         }
       }
       return result;
@@ -1102,12 +1239,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const result = await factoryExec.detachRepo(handle);
       if (result.ok) {
         mountedRepos.delete(handle);
+        repoFactories.delete(handle);
         const storeHandle = db;
         if (storeHandle !== null) deleteRepoMount(storeHandle, handle);
       }
       return result;
     },
-    listMountedRepos: () => [...mountedRepos.values()],
+    listMountedRepos: (factoryIdValue) => {
+      const repos = [...mountedRepos.values()];
+      if (factoryIdValue === undefined) return repos;
+      return repos.filter((repo) => {
+        const bound = repoFactories.get(repo.repoHandle);
+        return bound === factoryIdValue || bound === null || bound === undefined;
+      });
+    },
     createWorktree: (request) => factoryExec.createWorktree(request),
     openWorktree: (request) => factoryExec.openWorktree(request),
     worktreeStatus: (handle) => factoryExec.worktreeStatus(handle),

@@ -7,7 +7,11 @@ import {
   CANONICAL_LEAF_ROLES,
   CORE_ROLE_CARD_DEFS,
   DEFAULT_LEAF_ROLE_MODE,
+  DEFAULT_WORK_TEMPLATE,
+  mergeHerdrTemplates,
   parseHerdrTemplateMarkdown,
+  parseStoredWorkTemplates,
+  readWorkTemplatesFile,
   resolveSessionPolicy,
   TASK_ROUTE_MAP,
   toWorkTemplateUiDto,
@@ -135,6 +139,138 @@ test("validateTemplateEngines checks AGENT_CATALOG and optional live availabilit
   const missingRes = validateTemplateEngines(SAMPLE_TEMPLATE, ["codex", "claude"]);
   expect(missingRes.ok).toBe(false);
   expect(missingRes.unavailable).toEqual(["opencode", "omp"]);
+});
+
+test("DEFAULT_WORK_TEMPLATE exposes the canonical four-card omp fallback", () => {
+  expect(DEFAULT_WORK_TEMPLATE).toEqual({
+    id: "default",
+    name: "默认工作安排",
+    defaultEngine: "omp",
+    roleEngines: { foreman: "omp", pm: "omp", mgr: "omp", drt: "omp" },
+    leafRoleMode: "inherit-plugin",
+  });
+});
+
+test("parseStoredWorkTemplates parses a valid envelope and rejects malformed input", () => {
+  const raw = JSON.stringify({
+    version: 1,
+    dto: {
+      id: "team-a",
+      name: "Team A",
+      cards: [
+        { id: "foreman", label: "工头", engine: "claude" },
+        { id: "pm", label: "研发", engine: "codex" },
+        { id: "unknown", label: "?", engine: "omp" },
+        { id: "mgr", label: "管理", engine: "bogus" },
+      ],
+      leafRoleMode: "override",
+      leafRoles: [
+        { role: "verifier", engine: "codex" },
+        { role: "verifier", engine: "not-an-engine" },
+        { role: "not-a-role", engine: "omp" },
+      ],
+    },
+  });
+  const parsed = parseStoredWorkTemplates(raw);
+  expect(parsed).toHaveLength(1);
+  expect(parsed[0]).toEqual({
+    id: "team-a",
+    name: "Team A",
+    defaultEngine: "claude",
+    roleEngines: { foreman: "claude", pm: "codex" },
+    leafRoleMode: "override",
+    leafOverrides: { verifier: "codex" },
+  });
+
+  const defaults = parseStoredWorkTemplates(
+    JSON.stringify({ version: 1, dto: { cards: [], leafRoles: [] } }),
+  );
+  expect(defaults).toEqual([
+    {
+      id: "stored",
+      name: "工作安排",
+      defaultEngine: "omp",
+      roleEngines: {},
+      leafRoleMode: "inherit-plugin",
+    },
+  ]);
+
+  expect(parseStoredWorkTemplates("not json")).toEqual([]);
+  expect(parseStoredWorkTemplates(JSON.stringify({ version: 1 }))).toEqual([]);
+  expect(parseStoredWorkTemplates(JSON.stringify({ version: 1, dto: {} }))).toEqual([]);
+});
+
+test("readWorkTemplatesFile returns [] for missing paths and parses injected content", async () => {
+  expect(
+    await readWorkTemplatesFile("/missing/work-templates.json", {
+      readFile: async () => {
+        throw new Error("ENOENT");
+      },
+    }),
+  ).toEqual([]);
+
+  const parsed = await readWorkTemplatesFile("/virtual/work-templates.json", {
+    readFile: async () =>
+      JSON.stringify({
+        version: 1,
+        dto: { name: "Injected", cards: [{ id: "foreman", engine: "omp" }], leafRoles: [] },
+      }),
+  });
+  expect(parsed).toHaveLength(1);
+  expect(parsed[0]?.name).toBe("Injected");
+  expect(parsed[0]?.defaultEngine).toBe("omp");
+});
+
+test("mergeHerdrTemplates parses front matter, skips duplicates and empty content", () => {
+  const base: WorkTemplate[] = [
+    {
+      id: "stored",
+      name: "Stored Team",
+      defaultEngine: "claude",
+      roleEngines: { foreman: "claude", pm: "codex" },
+      leafRoleMode: "inherit-plugin",
+    },
+  ];
+  const merged = mergeHerdrTemplates(base, [
+    {
+      name: "ignored.md",
+      content: "",
+    },
+    {
+      name: "mstar-foreman.md",
+      content: [
+        "---",
+        "name: mstar-foreman",
+        "profile: codex",
+        "---",
+        "# Foreman",
+        "Coordinate delivery.",
+      ].join("\n"),
+    },
+    {
+      name: "mstar-foreman-copy.md",
+      content: ["---", "name: mstar-foreman", "profile: omp", "---", "# Duplicate"].join("\n"),
+    },
+    {
+      name: "no-profile.md",
+      content: ["---", "name: no-profile", "profile: unknown-engine", "---", "# Body"].join("\n"),
+    },
+  ]);
+
+  expect(merged.map((template) => template.id)).toEqual([
+    "stored",
+    "herdr:mstar-foreman",
+    "herdr:no-profile",
+  ]);
+  expect(merged[1]).toEqual({
+    id: "herdr:mstar-foreman",
+    name: "mstar-foreman",
+    templateName: "mstar-foreman",
+    defaultEngine: "codex",
+    roleEngines: { foreman: "codex", pm: "codex" },
+    leafRoleMode: "inherit-plugin",
+  });
+  expect(merged[2]?.defaultEngine).toBe("claude");
 });
 
 test("buildMultiOrcheLaunchSpecs binds concurrent orchestrators to one mindId with unique principalIds", () => {

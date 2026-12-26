@@ -13,6 +13,7 @@ test("every app-owned path is one subpath of the host data directory", () => {
     updates: `${ROOT}/updates`,
     factories: `${ROOT}/factories`,
     preferences: `${ROOT}/preferences.json`,
+    workTemplates: `${ROOT}/work-templates.json`,
   });
 });
 
@@ -22,11 +23,13 @@ test("factory paths stay under the factories root for a single valid id segment"
     root,
     workspace: `${root}/workspace`,
     mind: `${root}/mind`,
+    outbox: `${root}/outbox`,
   });
   expect(factoryPaths(`${ROOT}/`, "F1")).toEqual({
     root: `${ROOT}/factories/F1`,
     workspace: `${ROOT}/factories/F1/workspace`,
     mind: `${ROOT}/factories/F1/mind`,
+    outbox: `${ROOT}/factories/F1/outbox`,
   });
 });
 

@@ -2,8 +2,10 @@
  * Work templates, canonical 4-card role model, 12 specialist leaf role overrides,
  * Mindcore 5-key env binding, Herdr markdown template parser, and multi-orche launcher.
  */
+import { readFile } from "fs/promises";
 import { AGENT_CATALOG, agentByEntry } from "./agents-hub-catalog";
 import {
+  isWorkerProfile,
   MINDCORE_ENV_KEYS,
   type MindcoreEnvKey,
   type RunSessionRequest,
@@ -72,6 +74,14 @@ export interface WorkTemplate {
   readonly leafOverrides?: Readonly<Partial<Record<CanonicalLeafRole, WorkerProfile>>>;
   readonly routeOverrides?: Readonly<Partial<Record<TaskRouteKey, readonly ("pm" | "mgr" | "drt")[]>>>;
 }
+
+export const DEFAULT_WORK_TEMPLATE: WorkTemplate = {
+  id: "default",
+  name: "默认工作安排",
+  defaultEngine: "omp",
+  roleEngines: { foreman: "omp", pm: "omp", mgr: "omp", drt: "omp" },
+  leafRoleMode: "inherit-plugin",
+};
 
 export interface WorkTemplateUiDto {
   readonly id: string;
@@ -271,6 +281,139 @@ export function parseHerdrTemplateMarkdown(
   };
 }
 
+function isCoreRoleCardId(value: unknown): value is CoreRoleCardId {
+  return typeof value === "string" && CORE_ROLE_CARDS.some((card) => card === value);
+}
+
+function isCanonicalLeafRole(value: unknown): value is CanonicalLeafRole {
+  return typeof value === "string" && CANONICAL_LEAF_ROLES.some((role) => role === value);
+}
+
+/** Parses the persisted `work-templates.json` envelope; malformed input yields no templates. */
+export function parseStoredWorkTemplates(raw: string): WorkTemplate[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed) || !("dto" in parsed)) {
+    return [];
+  }
+  const dto = parsed.dto;
+  if (
+    typeof dto !== "object" ||
+    dto === null ||
+    Array.isArray(dto) ||
+    !("cards" in dto) ||
+    !Array.isArray(dto.cards)
+  ) {
+    return [];
+  }
+
+  const cards: readonly unknown[] = dto.cards;
+  const roleEngines: Partial<Record<CoreRoleCardId, WorkerProfile>> = {};
+  for (const card of cards) {
+    if (
+      typeof card !== "object" ||
+      card === null ||
+      Array.isArray(card) ||
+      !("id" in card) ||
+      !("engine" in card)
+    ) {
+      continue;
+    }
+    const cardId: unknown = card.id;
+    const cardEngine: unknown = card.engine;
+    if (!isCoreRoleCardId(cardId) || !isWorkerProfile(cardEngine)) continue;
+    roleEngines[cardId] = cardEngine;
+  }
+
+  const leafOverrides: Partial<Record<CanonicalLeafRole, WorkerProfile>> = {};
+  let overrideCount = 0;
+  const leafRoles: readonly unknown[] =
+    "leafRoles" in dto && Array.isArray(dto.leafRoles) ? dto.leafRoles : [];
+  for (const leaf of leafRoles) {
+    if (
+      typeof leaf !== "object" ||
+      leaf === null ||
+      Array.isArray(leaf) ||
+      !("role" in leaf) ||
+      !("engine" in leaf)
+    ) {
+      continue;
+    }
+    const leafRole: unknown = leaf.role;
+    const leafEngine: unknown = leaf.engine;
+    if (!isCanonicalLeafRole(leafRole) || !isWorkerProfile(leafEngine)) continue;
+    leafOverrides[leafRole] = leafEngine;
+    overrideCount += 1;
+  }
+
+  const defaultEngine: WorkerProfile = roleEngines.foreman ?? roleEngines.pm ?? "omp";
+  const rawId = "id" in dto ? dto.id : undefined;
+  const rawName = "name" in dto ? dto.name : undefined;
+  const id = typeof rawId === "string" && rawId.trim().length > 0 ? rawId : "stored";
+  const name = typeof rawName === "string" && rawName.trim().length > 0 ? rawName : "工作安排";
+  return [
+    {
+      id,
+      name,
+      defaultEngine,
+      roleEngines,
+      leafRoleMode: overrideCount > 0 ? "override" : "inherit-plugin",
+      ...(overrideCount > 0 ? { leafOverrides } : {}),
+    },
+  ];
+}
+
+/** Reads and parses a work-templates file; a missing or unreadable file yields no templates. */
+export async function readWorkTemplatesFile(
+  path: string,
+  io?: { readFile(path: string, encoding: "utf8"): Promise<string> },
+): Promise<WorkTemplate[]> {
+  const reader = io ?? {
+    readFile: (filePath: string, encoding: "utf8") => readFile(filePath, encoding),
+  };
+  try {
+    return parseStoredWorkTemplates(await reader.readFile(path, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+/** Appends parsed Herdr markdown templates after the base templates, skipping duplicate ids/names. */
+export function mergeHerdrTemplates(
+  base: readonly WorkTemplate[],
+  herdr: readonly { readonly name: string; readonly content: string }[],
+): WorkTemplate[] {
+  const merged: WorkTemplate[] = [...base];
+  const seenIds = new Set(merged.map((item) => item.id));
+  const seenNames = new Set(merged.map((item) => item.name));
+  const fallbackEngine = base[0]?.defaultEngine ?? "omp";
+  for (const entry of herdr) {
+    if (entry.content.trim().length === 0) continue;
+    const parsed = parseHerdrTemplateMarkdown(entry.name, entry.content);
+    const name = parsed.name;
+    const id = `herdr:${name}`;
+    if (seenIds.has(id) || seenNames.has(name)) continue;
+    const defaultEngine: WorkerProfile = isWorkerProfile(parsed.profile)
+      ? parsed.profile
+      : fallbackEngine;
+    merged.push({
+      id,
+      name,
+      templateName: name,
+      defaultEngine,
+      roleEngines: { ...(base[0]?.roleEngines ?? {}), foreman: defaultEngine },
+      leafRoleMode: "inherit-plugin",
+    });
+    seenIds.add(id);
+    seenNames.add(name);
+  }
+  return merged;
+}
+
 interface EngineValidationEntry {
   readonly role: string;
   readonly engine: string;
@@ -344,7 +487,7 @@ interface MultiOrcheInstanceInput {
   readonly orderId: string;
   readonly cellId: string;
   readonly dispatchId: string;
-  readonly attemptNo?: number;
+  readonly attemptNo?: number | string;
   readonly task: string;
   readonly repoHandle?: string;
   readonly worktreeHandle?: string;
