@@ -83,8 +83,9 @@ test("every update state says what is happening in Chinese, with no raw refusal"
     expect(text).not.toContain(":");
   }
   const text = [...lines, ...loginCopy].join("\n");
-  expect(text).not.toMatch(/ERR_|WITHDRAW_|HUB_|PENDING_|I-\d{3,}|UPDATER_|the bundle|\/tmp|update|rollback|Host|Not migrated/i);
-  expect(loginCopy.join("\n")).not.toMatch(/unavailable|pending|Hub/i);
+  expect(text).not.toMatch(
+    /ERR_|WITHDRAW_|HUB_|PENDING_|I-\d{3,}|UPDATER_|unavailable|pending|Hub|the bundle|\/tmp|update|rollback|Host|Not migrated/i,
+  );
 });
 
 test("an idle state that kept the downloaded update restarts instead of checking again", () => {

@@ -5737,6 +5737,7 @@ test("default Mindcore wiring saves existing profiles and closes the client when
   };
   try {
     for (const failure of ["saveProfile", "listMinds"] as const) {
+      logged.length = 0;
       const { db: failingDb } = memoryDb();
       let closed = 0;
       const failingClient: MindcoreClientPort = {
