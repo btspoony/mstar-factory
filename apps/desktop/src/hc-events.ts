@@ -14,6 +14,9 @@ import type { FactoryExecCode, FactoryExecPort, FactoryExecResult } from "./fact
 export const CODEX_READINESS_WAIT_MS = 10_000;
 export const DEFAULT_READINESS_WAIT_MS = 2_000;
 export const DEFAULT_HC_EVENTS_POLL_MS = 250;
+export const RESOLVED_FACTORY_CACHE_LIMIT = 256;
+/** Misses expire so a terminal registered or relabeled after its first event can be resolved again. */
+export const NEGATIVE_CACHE_TTL_MS = 3_000;
 
 const SHELL_NAMES = new Set([
   "zsh",
@@ -367,54 +370,88 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
   let readinessTimeouts = 0;
 
   const pendingReadiness = new Map<string, PendingReadinessEntry>();
-  const resolvedFactoryByAddress = new Map<string, string>();
+  const resolvedFactoryByAddress = new Map<
+    string,
+    { readonly value: string | null; readonly expiresAt: number | null }
+  >();
 
   const sessionKey = options.factoryId ?? "default";
 
-  const lookupFactory = async (address: string): Promise<string | null> => {
+  // Positive hits stay cached; negative hits (including resolver failures) expire after
+  // NEGATIVE_CACHE_TTL_MS so a transient miss cannot misroute later events forever.
+  const cacheResolvedFactory = (address: string, value: string | null): void => {
+    resolvedFactoryByAddress.set(address, {
+      value,
+      expiresAt: value === null ? now() + NEGATIVE_CACHE_TTL_MS : null,
+    });
+    if (resolvedFactoryByAddress.size > RESOLVED_FACTORY_CACHE_LIMIT) {
+      const oldest = resolvedFactoryByAddress.keys().next().value;
+      if (oldest !== undefined) resolvedFactoryByAddress.delete(oldest);
+    }
+  };
+
+  const cachedFactory = (address: string): string | null | undefined => {
+    const entry = resolvedFactoryByAddress.get(address);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt !== null && now() >= entry.expiresAt) {
+      resolvedFactoryByAddress.delete(address);
+      return undefined;
+    }
+    return entry.value;
+  };
+
+  const lookupFactory = async (address: string, force = false): Promise<string | null> => {
     if (options.factoryId !== undefined) return options.factoryId;
     if (address.length === 0 || address === "unknown") return null;
-    const cached = resolvedFactoryByAddress.get(address);
-    if (cached !== undefined) return cached;
+    const cached = cachedFactory(address);
+    if (cached !== undefined && !(force && cached === null)) return cached;
     const resolver = options.resolveFactoryForAddress;
     if (resolver === undefined) return null;
     try {
       const resolved = await resolver(address);
       if (typeof resolved === "string" && resolved.length > 0) {
-        resolvedFactoryByAddress.set(address, resolved);
+        cacheResolvedFactory(address, resolved);
         return resolved;
       }
+      cacheResolvedFactory(address, null);
     } catch {
       // An unresolved address keeps the session-scoped fallback key.
+      cacheResolvedFactory(address, null);
     }
     return null;
   };
 
-  const lookupFactorySync = (address: string): string | null => {
+  const lookupFactorySync = (address: string, force = false): string | null => {
     if (options.factoryId !== undefined) return options.factoryId;
     if (address.length === 0 || address === "unknown") return null;
-    const cached = resolvedFactoryByAddress.get(address);
-    if (cached !== undefined) return cached;
+    const cached = cachedFactory(address);
+    if (cached !== undefined && !(force && cached === null)) return cached;
     const resolver = options.resolveFactoryForAddress;
     if (resolver === undefined) return null;
     try {
       const resolved = resolver(address);
       if (typeof resolved === "string" && resolved.length > 0) {
-        resolvedFactoryByAddress.set(address, resolved);
+        cacheResolvedFactory(address, resolved);
         return resolved;
       }
       if (resolved instanceof Promise) {
         void resolved.then(
           (value) => {
-            if (typeof value === "string" && value.length > 0) {
-              resolvedFactoryByAddress.set(address, value);
-            }
+            cacheResolvedFactory(
+              address,
+              typeof value === "string" && value.length > 0 ? value : null,
+            );
           },
-          () => undefined,
+          () => {
+            cacheResolvedFactory(address, null);
+          },
         );
+        return null;
       }
+      cacheResolvedFactory(address, null);
     } catch {
       // Fall through to the session-scoped key.
+      cacheResolvedFactory(address, null);
     }
     return null;
   };
@@ -422,7 +459,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
   const resolvePendingReadinessFactories = async (): Promise<void> => {
     if (options.factoryId !== undefined || options.resolveFactoryForAddress === undefined) return;
     for (const address of pendingReadiness.keys()) {
-      await lookupFactory(address);
+      await lookupFactory(address, true);
     }
   };
 

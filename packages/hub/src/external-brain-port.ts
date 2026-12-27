@@ -14,6 +14,10 @@ export const EXTERNAL_BRAIN_REFUSAL_CODES = [
   "PROBE_FAILED",
   "PROVIDER_FAILED",
   "INVALID_REQUEST",
+  "RATE_LIMITED",
+  "QUOTA_EXCEEDED",
+  "MODEL_NOT_FOUND",
+  "CONTEXT_OVERFLOW",
 ] as const;
 
 export type ExternalBrainRefusalCode = (typeof EXTERNAL_BRAIN_REFUSAL_CODES)[number];
@@ -21,7 +25,13 @@ export type ExternalBrainRefusalCode = (typeof EXTERNAL_BRAIN_REFUSAL_CODES)[num
 /** The result union every port operation returns. */
 export type ExternalBrainResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly code: ExternalBrainRefusalCode; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: ExternalBrainRefusalCode;
+      readonly message: string;
+      readonly promptDispatched?: boolean;
+      readonly retryable?: boolean;
+    };
 
 /** How a runtime can list its models, as reported by the host adaptation. */
 export type ExternalBrainCatalogTier = "catalog" | "default_only" | "session_advertised" | "unavailable";
@@ -74,6 +84,10 @@ export interface ExternalBrainUsage {
   readonly cacheReadTokens: number | null;
   readonly cacheWriteTokens: number | null;
   readonly outputTokens: number | null;
+  readonly reasoningTokens: number | null;
+  readonly costUsd: number | null;
+  readonly contextWindowUsed: number | null;
+  readonly contextWindowSize: number | null;
 }
 
 interface ExternalBrainFrameBase {
@@ -96,6 +110,9 @@ export type ExternalBrainFrame =
       readonly callId: string;
       readonly status: "pending" | "running" | "completed" | "failed";
       readonly output?: unknown;
+      readonly isError?: boolean;
+      readonly exitCode?: number;
+      readonly diff?: string;
     })
   | (ExternalBrainFrameBase & { readonly kind: "status"; readonly status: string; readonly detail?: string });
 
@@ -130,6 +147,10 @@ export interface ExternalBrainSession {
   advertisedModels?(): Promise<ExternalBrainResult<readonly ExternalBrainModel[]>>;
   /** The model an open session currently uses, when the runtime reports one. */
   currentModel?(): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
+  /** Delivers a mid-turn steering prompt to the active turn. */
+  steer?(prompt: string): Promise<ExternalBrainResult<{ readonly sent: boolean }>>;
+  /** The native resume token when the driver exposes one; `null` when absent. */
+  resumeToken?(): string | null;
 }
 
 export interface ExternalBrainPort {

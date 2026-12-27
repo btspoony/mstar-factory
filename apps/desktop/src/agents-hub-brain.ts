@@ -16,6 +16,7 @@ import type {
   RefusalCode,
   RuntimeView,
   Session,
+  UsageView,
 } from "agents-hub";
 import type {
   ExternalBrainFrame,
@@ -41,7 +42,7 @@ import { utf8ByteLength } from "../../../packages/hub/src/mindcore-port.ts";
 /** The session surface this adapter needs from an `agents-hub` session. */
 export type AgentsHubBrainSession = Pick<
   Session,
-  "turn" | "cancel" | "close" | "advertisedModels" | "currentModel"
+  "turn" | "cancel" | "close" | "advertisedModels" | "currentModel" | "resumeToken" | "steer"
 >;
 
 /** The hub surface this adapter needs from an `agents-hub` boundary. */
@@ -70,6 +71,26 @@ const MESSAGES: Readonly<Record<ExternalBrainRefusalCode, string>> = {
   PROBE_FAILED: "The external harness probe failed.",
   PROVIDER_FAILED: "The external harness provider failed.",
   INVALID_REQUEST: "The external harness request is invalid.",
+  RATE_LIMITED: "The external harness is rate limited.",
+  QUOTA_EXCEEDED: "The external harness quota is exceeded.",
+  MODEL_NOT_FOUND: "The external harness model was not found.",
+  CONTEXT_OVERFLOW: "The external harness context window overflowed.",
+};
+
+/** Whether a caller may retry a refusal with the same request. */
+const RETRYABLE: Readonly<Record<ExternalBrainRefusalCode, boolean>> = {
+  RATE_LIMITED: true,
+  TIMEOUT: true,
+  PROVIDER_FAILED: true,
+  QUOTA_EXCEEDED: false,
+  MODEL_NOT_FOUND: false,
+  CONTEXT_OVERFLOW: false,
+  HOST_AUTH_UNAVAILABLE: false,
+  UNSUPPORTED: false,
+  CANCELLED: false,
+  NOT_INSTALLED: false,
+  PROBE_FAILED: false,
+  INVALID_REQUEST: false,
 };
 
 /** Refusal codes with a direct meaning in the port vocabulary. */
@@ -83,6 +104,10 @@ const DIRECT_REFUSALS: Partial<Record<RefusalCode, ExternalBrainRefusalCode>> = 
   UNKNOWN_RUNTIME: "UNSUPPORTED",
   UNTRUSTED_FILE: "UNSUPPORTED",
   INVALID_INPUT: "UNSUPPORTED",
+  RATE_LIMITED: "RATE_LIMITED",
+  QUOTA_EXCEEDED: "QUOTA_EXCEEDED",
+  MODEL_NOT_FOUND: "MODEL_NOT_FOUND",
+  CONTEXT_OVERFLOW: "CONTEXT_OVERFLOW",
 };
 
 function refusal(error: unknown, mode: RefusalMode): ExternalBrainResult<never> {
@@ -90,7 +115,15 @@ function refusal(error: unknown, mode: RefusalMode): ExternalBrainResult<never> 
   const fallback: ExternalBrainRefusalCode =
     mode === "turn" ? "PROVIDER_FAILED" : "PROBE_FAILED";
   const code = parsed ? (DIRECT_REFUSALS[parsed.code] ?? fallback) : fallback;
-  return { ok: false, code, message: MESSAGES[code] };
+  const promptDispatched =
+    parsed !== null && typeof parsed.promptDispatched === "boolean" ? parsed.promptDispatched : undefined;
+  return {
+    ok: false,
+    code,
+    message: MESSAGES[code],
+    ...(promptDispatched !== undefined ? { promptDispatched } : {}),
+    retryable: RETRYABLE[code],
+  };
 }
 
 function mapFrame(frame: FrameView): ExternalBrainFrame {
@@ -105,8 +138,11 @@ function mapFrame(frame: FrameView): ExternalBrainFrame {
       return {
         kind: "tool_call_update",
         callId: frame.id,
-        status: "completed",
+        status: frame.status ?? "completed",
         output: frame.output,
+        ...(frame.isError != null ? { isError: frame.isError } : {}),
+        ...(frame.exitCode != null ? { exitCode: frame.exitCode } : {}),
+        ...(frame.diff != null ? { diff: frame.diff } : {}),
       };
     case "status":
       return { kind: "status", status: frame.message };
@@ -146,12 +182,16 @@ function mapCatalog(catalog: ModelCatalogView): ExternalBrainModelCatalog {
   };
 }
 
-function mapUsage(inputTokens: number, outputTokens: number): ExternalBrainUsage {
+function mapUsage(usage: UsageView): ExternalBrainUsage {
   return {
-    inputTokens,
-    cacheReadTokens: null,
-    cacheWriteTokens: null,
-    outputTokens,
+    inputTokens: usage.inputTokens ?? null,
+    cacheReadTokens: usage.cacheReadTokens ?? null,
+    cacheWriteTokens: usage.cacheWriteTokens ?? null,
+    outputTokens: usage.outputTokens ?? null,
+    reasoningTokens: usage.reasoningTokens ?? null,
+    costUsd: usage.costUsd ?? null,
+    contextWindowUsed: usage.contextWindowUsed ?? null,
+    contextWindowSize: usage.contextWindowSize ?? null,
   };
 }
 
@@ -204,7 +244,7 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
             ? {
                 kind: "status",
                 status: outcome.stop.reason,
-                usage: mapUsage(outcome.usage.inputTokens, outcome.usage.outputTokens),
+                usage: mapUsage(outcome.usage),
               }
             : { kind: "status", status: outcome.stop.reason };
           onFrame(trailing);
@@ -243,6 +283,15 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
         return { ok: true, value: model === null ? null : mapModel(model) };
       } catch (error) {
         return refusal(error, "probe");
+      }
+    },
+    resumeToken: () => session.resumeToken() ?? null,
+    async steer(prompt) {
+      try {
+        await session.steer(prompt);
+        return { ok: true, value: { sent: true } };
+      } catch (error) {
+        return refusal(error, "turn");
       }
     },
   };

@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   EXTERNAL_BRAIN_REFUSAL_CODES,
+  type ExternalBrainFrame,
   type ExternalBrainRefusalCode,
   type ExternalBrainResult,
+  type ExternalBrainSession,
+  type ExternalBrainUsage,
 } from "./external-brain-port.ts";
 
 describe("ExternalBrainRefusalCode", () => {
@@ -15,10 +18,15 @@ describe("ExternalBrainRefusalCode", () => {
     PROBE_FAILED: "probe failed",
     PROVIDER_FAILED: "provider failed",
     INVALID_REQUEST: "request is invalid",
+    RATE_LIMITED: "rate limited",
+    QUOTA_EXCEEDED: "quota exceeded",
+    MODEL_NOT_FOUND: "model not found",
+    CONTEXT_OVERFLOW: "context overflow",
   };
 
   it("constructs every refusal code and keeps the runtime list exhaustive", () => {
     expect([...EXTERNAL_BRAIN_REFUSAL_CODES].sort()).toEqual(Object.keys(messages).sort());
+    expect(EXTERNAL_BRAIN_REFUSAL_CODES).toHaveLength(12);
 
     for (const code of EXTERNAL_BRAIN_REFUSAL_CODES) {
       const refusal: ExternalBrainResult<never> = { ok: false, code, message: messages[code] };
@@ -31,5 +39,45 @@ describe("ExternalBrainRefusalCode", () => {
 
     // Record<ExternalBrainRefusalCode, string> above makes a missing or extra code a compile error.
     for (const code of EXTERNAL_BRAIN_REFUSAL_CODES) expect(messages[code].length).toBeGreaterThan(0);
+  });
+
+  it("carries optional promptDispatched and retryable on failure results", () => {
+    expectTypeOf<Extract<ExternalBrainResult<never>, { ok: false }>>().toEqualTypeOf<{
+      readonly ok: false;
+      readonly code: ExternalBrainRefusalCode;
+      readonly message: string;
+      readonly promptDispatched?: boolean;
+      readonly retryable?: boolean;
+    }>();
+  });
+});
+
+describe("ExternalBrain contract extensions", () => {
+  it("keeps all eight usage fields nullable numbers", () => {
+    expectTypeOf<ExternalBrainUsage>().toEqualTypeOf<{
+      readonly inputTokens: number | null;
+      readonly cacheReadTokens: number | null;
+      readonly cacheWriteTokens: number | null;
+      readonly outputTokens: number | null;
+      readonly reasoningTokens: number | null;
+      readonly costUsd: number | null;
+      readonly contextWindowUsed: number | null;
+      readonly contextWindowSize: number | null;
+    }>();
+  });
+
+  it("accepts optional structured tool_call_update fields", () => {
+    expectTypeOf<Extract<ExternalBrainFrame, { kind: "tool_call_update" }>>().toMatchTypeOf<{
+      readonly isError?: boolean;
+      readonly exitCode?: number;
+      readonly diff?: string;
+    }>();
+  });
+
+  it("accepts optional steer and resumeToken on sessions", () => {
+    expectTypeOf<ExternalBrainSession["steer"]>().toEqualTypeOf<
+      ((prompt: string) => Promise<ExternalBrainResult<{ readonly sent: boolean }>>) | undefined
+    >();
+    expectTypeOf<ExternalBrainSession["resumeToken"]>().toEqualTypeOf<(() => string | null) | undefined>();
   });
 });

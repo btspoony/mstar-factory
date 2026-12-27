@@ -306,7 +306,7 @@ test("probe-failed and untrusted recovery name the engine and keep other engines
       return {};
     },
   });
-  const failedJourney = createAgentsHubEngine({ client: failed.client }).create();
+  const failedJourney = createAgentsHubEngine({ client: failed.client, retryDelayMs: 0 }).create();
   failedJourney.start();
   await settle();
   expect(failedJourney.state().choices[0]).toMatchObject({
@@ -473,7 +473,7 @@ test("a blocking lifecycle return rechecks the selected second engine and keeps 
       return {};
     },
   });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
+  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
   journey.start();
   await settle();
   expect(journey.state().title).toBe("驱动引擎已就绪");
@@ -486,7 +486,13 @@ test("a blocking lifecycle return rechecks the selected second engine and keeps 
   journey.setFocused(true);
   expect(journey.state().busy).toBe(true);
   await settle();
-  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "codex"]);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual([
+    "claude",
+    "codex",
+    "codex",
+    "codex",
+    "codex",
+  ]);
   expect(journey.state().selectedEngine).toBe("Codex");
   expect(journey.state().guide?.title).toContain("Codex");
   expect(journey.state().guide?.title).not.toContain("Claude Code");
@@ -782,6 +788,107 @@ test("closing the default client during open closes the hung-open hub once open 
   expect(closes).toBe(1);
 });
 
+test("a transient probe failure retries once after backoff and reaches ready", async () => {
+  let probes = 0;
+  const fake = fakeClient({
+    discover: async () =>
+      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+    probeFor: async () => {
+      probes += 1;
+      if (probes === 1) throw { code: "PROBE_FAILED", message: "fixture transient" };
+      return {};
+    },
+  });
+  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
+  journey.start();
+  await settle();
+  expect(probes).toBe(2);
+  expect(journey.state().choices[0]).toMatchObject({ id: "claude", state: "ready", status: "已就绪" });
+});
+
+test("two transient probe failures stop at two attempts and report probe_failed", async () => {
+  let probes = 0;
+  const fake = fakeClient({
+    discover: async () =>
+      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+    probeFor: async () => {
+      probes += 1;
+      throw { code: "PROBE_FAILED", message: "fixture always failing" };
+    },
+  });
+  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
+  journey.start();
+  await settle();
+  expect(probes).toBe(2);
+  expect(journey.state().choices[0]).toMatchObject({ state: "probe_failed", status: "探测失败" });
+});
+
+test("auth and untrusted probe refusals never retry", async () => {
+  for (const [code, state] of [
+    ["HOST_AUTH_UNAVAILABLE", "auth_unavailable"],
+    ["UNTRUSTED_FILE", "untrusted"],
+  ] as const) {
+    let probes = 0;
+    const fake = fakeClient({
+      discover: async () =>
+        discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+      probeFor: async () => {
+        probes += 1;
+        throw { code, message: "fixture refusal" };
+      },
+    });
+    const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
+    journey.start();
+    await settle();
+    expect(probes).toBe(1);
+    expect(journey.state().choices[0]).toMatchObject({ state });
+  }
+});
+
+test("disposed or stale probe operations abort without retrying", async () => {
+  for (const mode of ["dispose", "reset"] as const) {
+    const gate = holdGate();
+    let probes = 0;
+    const fake = fakeClient({
+      discover: async () =>
+        discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+      probeFor: async () => {
+        probes += 1;
+        await gate.promise;
+        throw { code: "PROBE_FAILED", message: "fixture transient" };
+      },
+    });
+    const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
+    journey.start();
+    await settle();
+    expect(probes).toBe(1);
+    if (mode === "dispose") journey.dispose();
+    else journey.reset();
+    gate.open();
+    await settle();
+    expect(probes).toBe(1);
+  }
+});
+
+test("the default client forwards sanitized discovery failure reason categories", async () => {
+  const openHub = async () =>
+    ({
+      discover: async () => ({
+        runtimes: [],
+        notInstalled: [],
+        untrusted: ["dsh"],
+        probeFailed: ["claude"],
+        probeFailedReasons: [{ entry: "claude", reason: "probe_timeout" }],
+        untrustedReasons: [{ entry: "dsh", reason: "untrusted_executable" }],
+        adaptations: [],
+      }),
+      close: async () => {},
+    }) as unknown as AgentsHub;
+  const view = await createAgentsHubClient(openHub).discover();
+  expect(view.probeFailedReasons).toEqual([{ entry: "claude", reason: "probe_timeout" }]);
+  expect(view.untrustedReasons).toEqual([{ entry: "dsh", reason: "untrusted_executable" }]);
+});
+
 test("HANDLE_CLOSED from a disposed hub or session maps cleanly to probe failure", async () => {
   const closedDiscover = fakeClient({
     discover: async () => {
@@ -802,7 +909,7 @@ test("HANDLE_CLOSED from a disposed hub or session maps cleanly to probe failure
       throw { code: "HANDLE_CLOSED", message: "/Users/example/.secret pid 4242", promptDispatched: false };
     },
   });
-  const probeJourney = createAgentsHubEngine({ client: closedProbe.client }).create();
+  const probeJourney = createAgentsHubEngine({ client: closedProbe.client, retryDelayMs: 0 }).create();
   probeJourney.start();
   await settle();
   expect(probeJourney.state().choices[0]).toMatchObject({ state: "probe_failed", status: "探测失败" });
