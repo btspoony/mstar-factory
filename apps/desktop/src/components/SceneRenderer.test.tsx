@@ -4,13 +4,16 @@ import type { SceneRenderer } from "./SceneRenderer";
 import {
   SCENE_RENDERERS,
   actorDisplayTitle,
+  canvasTopologySpecs,
   formatCanvasTaskElapsed,
   isCrossEnginePair,
+  orderedSceneZones,
   registerSceneRenderer,
   sceneRendererById,
+  visibleZoneExternalActors,
   zoneMemory,
 } from "./SceneRenderer";
-import type { SceneActorIR, SceneMemoryIR } from "./scene-ir-contract";
+import type { FactorySceneIR, SceneActorIR, SceneMemoryIR } from "./scene-ir-contract";
 import theme from "../../theme.json";
 
 const ENTRY = "./SceneRenderer.test-entry.tsx";
@@ -153,6 +156,8 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   expect(Math.abs(remoteCol!.y - primaryCol!.y)).toBeLessThan(2);
 
   expect(app.shows("id:scene-sub-grid-local")).toBe(true);
+  expect(app.shows("id:scene-external-section-gcp-vps")).toBe(true);
+  expect(app.count("id:scene-external-toggle-gcp-vps")).toBe(0);
   const workerA = app.layout("id:scene-actor-a-worker");
   const workerB = app.layout("id:scene-actor-a-blocked");
   expect(workerA).not.toBeNull();
@@ -428,8 +433,102 @@ test("actorDisplayTitle falls back to boss role labels in Layer 1 without raw hc
   expect(actorDisplayTitle(base, false)).toBe("开发");
   expect(actorDisplayTitle({ ...base, title: "  " }, false)).toBe("开发");
   expect(actorDisplayTitle({ ...base, role: "drt" }, false)).toBe("专项");
-  expect(actorDisplayTitle({ ...base, role: "external", kind: "external_hc" }, false)).toBe("外部协作");
+  expect(actorDisplayTitle({ ...base, role: "external", kind: "external_hc" }, false)).toBe("hc-addr-1");
   expect(actorDisplayTitle(base, true)).toBe("hc-addr-1");
+});
+
+test("actorDisplayTitle hides raw mf ids on managed_orche Layer 1 and uses external session names", () => {
+  const base: SceneActorIR = {
+    id: "o-1", address: "local/mf-79f212aceb66ea21", machineId: "local",
+    factoryId: "f-gamma", kind: "managed_orche", role: "orche",
+    title: "mf-79f212aceb66ea21", statusSummary: "", state: "working",
+    takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+  };
+  expect(actorDisplayTitle(base, false, "Gamma 产线")).toBe("Gamma 产线");
+  expect(actorDisplayTitle(base, false)).not.toContain("mf-79f212aceb66ea21");
+  expect(actorDisplayTitle(base, false)).toBe("总管");
+  expect(actorDisplayTitle({ ...base, repoDisplayName: "gamma-repo" }, false)).toBe("gamma-repo 产线");
+  expect(actorDisplayTitle(base, true, "Gamma 产线")).toBe("mf-79f212aceb66ea21");
+  expect(actorDisplayTitle({ ...base, title: "首页视觉方向打磨" }, false, "Gamma 产线")).toBe("首页视觉方向打磨");
+
+  const extBase: SceneActorIR = {
+    ...base, kind: "external_hc", role: "external",
+    title: "外部协作", address: "external:local:ext-term-42",
+  };
+  expect(actorDisplayTitle(extBase, false)).toBe("ext-term-42");
+  expect(actorDisplayTitle({ ...extBase, address: "local/mf-session-9" }, false)).toBe("mf-session-9");
+  expect(actorDisplayTitle({ ...extBase, title: "夜间巡检报告复核" }, false)).toBe("夜间巡检报告复核");
+});
+
+test("canvasTopologySpecs never draws orche-to-external starburst edges or external chains", () => {
+  const makeActor = (id: string, kind: SceneActorIR["kind"], parentId?: string): SceneActorIR => ({
+    id, address: `local/${id}`, machineId: "local", kind,
+    role: kind === "managed_orche" ? "orche" : kind === "external_hc" ? "external" : "pm",
+    title: id, statusSummary: "", state: "working", takingOver: false,
+    createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
+    ...(parentId !== undefined ? { parentId } : {}),
+  });
+  const externals = Array.from({ length: 20 }, (_, i) => makeActor(`ext-${i}`, "external_hc", "o-1"));
+  const ir: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 1000,
+    machines: [
+      { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" },
+      { id: "remote-ext", ownerLabel: "远程外部机", rawName: "remote-ext", kind: "lan", status: "connected" },
+    ],
+    factories: [{ id: "f-1", name: "Gamma 产线", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0 }],
+    actors: [
+      makeActor("o-1", "managed_orche"), makeActor("w-1", "managed_subagent", "o-1"),
+      ...externals,
+      { ...makeActor("re-1", "external_hc"), machineId: "remote-ext" },
+      { ...makeActor("re-2", "external_hc"), machineId: "remote-ext" },
+    ],
+    decisions: [],
+    memories: [{ scope: "hub", label: "hub", rev: 1, rememberedCount: 1, pendingCount: 0, notes: [], candidates: [], liveConnected: true }],
+    summary: { activeFactories: 1, runningActors: 3, externalActors: 22, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+  };
+  const specs = canvasTopologySpecs(ir);
+  expect(specs.some((s) => s.fromKey === "actor:o-1" && s.toKey.startsWith("actor:ext-"))).toBe(false);
+  expect(specs.filter((s) => s.zoneId === "local" && s.target.kind === "external_hc")).toHaveLength(0);
+  expect(specs.some((s) => s.fromKey === "actor:o-1" && s.toKey === "actor:w-1")).toBe(true);
+  // Non-orche external zones never chain external cards to other external cards.
+  expect(specs.every((s) => s.fromKey.startsWith("mem:") || !s.target.kind || s.target.kind !== "external_hc")).toBe(true);
+});
+
+test("visibleZoneExternalActors slices top 3 until expanded", () => {
+  const ext = Array.from({ length: 20 }, (_, i) => ({ id: `e-${i}` } as SceneActorIR));
+  const collapsed = visibleZoneExternalActors(ext, false);
+  expect(collapsed.visible.map((a) => a.id)).toEqual(["e-0", "e-1", "e-2"]);
+  expect(collapsed.hiddenCount).toBe(17);
+  expect(visibleZoneExternalActors(ext, true)).toEqual({ visible: ext, hiddenCount: 0 });
+  expect(visibleZoneExternalActors(ext.slice(0, 3), false).hiddenCount).toBe(0);
+});
+
+test("orderedSceneZones unions actor machineIds and keeps local zone for location filter pills", () => {
+  const baseActor: SceneActorIR = {
+    id: "a-local", address: "local/a-1", machineId: "local", kind: "managed_orche", role: "orche",
+    title: "本机主线", statusSummary: "", state: "working", takingOver: false,
+    createdMs: null, updatedMs: null, hasMStarView: false,
+  };
+  const ir: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 1000,
+    machines: [{ id: "gcp-vps", ownerLabel: "云端主机", rawName: "gcp-vps", kind: "tailscale", status: "connected" }],
+    factories: [],
+    actors: [baseActor, { ...baseActor, id: "a-cloud", machineId: "gcp-vps" }],
+    decisions: [], memories: [],
+    summary: { activeFactories: 0, runningActors: 2, externalActors: 0, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+  };
+  const zones = orderedSceneZones(ir);
+  expect(zones.map((z) => z.machine.id)).toEqual(["local", "gcp-vps"]);
+  expect(zones[0].machine.ownerLabel).toBe("本机电脑");
+});
+
+test("switching away from dashboard with pending edge measure timer cleans up without errors", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.press("id:btn-theme-list");
+  await app.wait(60);
+  expect(app.shows("id:scene-plain-table")).toBe(true);
+  expect(app.shows("id:scene-dashboard")).toBe(false);
 });
 
 test("isCrossEnginePair marks cross-engine workers dashed and same-engine workers solid", () => {

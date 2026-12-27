@@ -131,6 +131,7 @@ import {
   type SceneMachineIR,
   type SceneMachineKind,
   type SceneMachineStatus,
+  type SceneMemoryCandidateIR,
   type SceneMemoryIR,
 } from "../../../packages/hub/src/scene-ir.ts";
 import {
@@ -354,6 +355,11 @@ export interface SingleProcessHub {
   readChiefConversation?(): Promise<ConversationSnapshot | null>;
   cancelChiefTurn?(): Promise<void>;
   setChiefSelectedFactory?(factoryId: FactoryId | null): void;
+  reviewChiefCandidate?(
+    candidateId: string,
+    action: "promote" | "drop",
+  ): Promise<MindcoreResult<{ readonly candidateId: string; readonly status: "promoted" | "dropped" }>>;
+  absorbChiefCandidates?(): Promise<MindcoreResult<{ readonly promoted: number }>>;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -368,6 +374,7 @@ export interface SingleProcessHub {
   verifyRepo?(handle: string): Promise<FactoryExecResult<AttachedRepo>>;
   detachRepo?(handle: string): Promise<FactoryExecResult<{ readonly detached: boolean }>>;
   listMountedRepos?(factoryId?: FactoryId): readonly AttachedRepo[];
+  repoBindingFor?(repoHandle: string): FactoryId | null;
   createWorktree?(request: CreateWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   openWorktree?(request: OpenWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   worktreeStatus?(handle: string): Promise<FactoryExecResult<WorktreeStatus>>;
@@ -605,6 +612,95 @@ function resolveDefaultChiefDispatchTarget(
     (factory) => factory.id === requested || factory.name.trim().toLowerCase() === lowered,
   );
   return match?.id ?? null;
+}
+
+interface HubMindCandidateRow {
+  readonly candidate_id: string;
+  readonly mind_id: string;
+  readonly summary: string;
+  readonly kind: string;
+  readonly principal: string;
+  readonly status: string;
+  readonly created_at: string;
+}
+
+function ensureHubMindCandidateSchema(db: LeaseDb): void {
+  db.connection.exec(`
+CREATE TABLE IF NOT EXISTS hub_mind_candidates (
+  candidate_id TEXT PRIMARY KEY,
+  mind_id      TEXT NOT NULL,
+  summary      TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  principal    TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hub_mind_candidates_pending ON hub_mind_candidates(mind_id, status, created_at);
+`);
+}
+
+function insertHubMindCandidate(
+  db: LeaseDb,
+  input: {
+    readonly candidateId: string;
+    readonly mindId: string;
+    readonly summary: string;
+    readonly kind: string;
+    readonly principal: string;
+    readonly status: "pending" | "promoted" | "dropped";
+    readonly createdAt: string;
+  },
+): void {
+  db.connection
+    .prepare(
+      "INSERT OR REPLACE INTO hub_mind_candidates (candidate_id, mind_id, summary, kind, principal, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      input.candidateId,
+      input.mindId,
+      input.summary,
+      input.kind,
+      input.principal,
+      input.status,
+      input.createdAt,
+    );
+}
+
+function listHubMindCandidates(
+  db: LeaseDb,
+  mindId: string,
+  status?: "pending" | "promoted" | "dropped",
+): HubMindCandidateRow[] {
+  const columns = "candidate_id, mind_id, summary, kind, principal, status, created_at";
+  if (status !== undefined) {
+    return db.connection
+      .prepare(
+        `SELECT ${columns} FROM hub_mind_candidates WHERE mind_id = ? AND status = ? ORDER BY created_at ASC, candidate_id ASC`,
+      )
+      .all(mindId, status) as unknown as HubMindCandidateRow[];
+  }
+  return db.connection
+    .prepare(
+      `SELECT ${columns} FROM hub_mind_candidates WHERE mind_id = ? ORDER BY created_at ASC, candidate_id ASC`,
+    )
+    .all(mindId) as unknown as HubMindCandidateRow[];
+}
+
+function setHubMindCandidateStatus(
+  db: LeaseDb,
+  candidateId: string,
+  status: "promoted" | "dropped",
+): void {
+  db.connection
+    .prepare("UPDATE hub_mind_candidates SET status = ? WHERE candidate_id = ?")
+    .run(status, candidateId);
+}
+
+function extractCapturedCandidateIds(value: unknown): readonly string[] {
+  if (typeof value !== "object" || value === null || !("candidateIds" in value)) return [];
+  const raw = value.candidateIds;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.length > 0);
 }
 
 function formatChiefRecallContext(pack: MindcoreContextPack): string {
@@ -982,9 +1078,80 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         kind: "conversation",
         sourceAnchor: { sourceId: `hub-chief:${turnId}`, start: 0, end: content.length },
       });
-      if (!captured.ok) report("hub chief capture failed", captured.code);
+      if (!captured.ok) {
+        report("hub chief capture failed", captured.code);
+        return;
+      }
+      const candidateIds = extractCapturedCandidateIds(captured.value);
+      const storeHandle = db;
+      if (candidateIds.length > 0 && storeHandle !== null) {
+        const createdAt = new Date(now()).toISOString();
+        const summary = content.slice(0, 200);
+        for (const candidateId of candidateIds) {
+          insertHubMindCandidate(storeHandle, {
+            candidateId,
+            mindId: handle.mindId,
+            summary,
+            kind: "conversation",
+            principal: handle.principalId,
+            status: "pending",
+            createdAt,
+          });
+        }
+      }
     } catch (cause) {
       report("hub chief capture failed", cause);
+    }
+  };
+
+  const reviewChiefCandidate = async (
+    candidateId: string,
+    action: "promote" | "drop",
+  ): Promise<MindcoreResult<{ readonly candidateId: string; readonly status: "promoted" | "dropped" }>> => {
+    const handle = hubMindHandle;
+    if (handle === null) {
+      return { ok: false, code: "UNAVAILABLE", message: "Hub Mind is not connected." };
+    }
+    try {
+      const decision = action === "promote" ? "promote" : "drop";
+      const res = await handle.review({ candidateId, decision });
+      if (!res.ok) return { ok: false, code: res.code, message: res.message };
+      const status = action === "promote" ? "promoted" : "dropped";
+      const storeHandle = db;
+      if (storeHandle !== null) setHubMindCandidateStatus(storeHandle, candidateId, status);
+      return { ok: true, value: { candidateId, status } };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  };
+
+  const absorbChiefCandidates = async (): Promise<MindcoreResult<{ readonly promoted: number }>> => {
+    const handle = hubMindHandle;
+    if (handle === null) {
+      return { ok: false, code: "UNAVAILABLE", message: "Hub Mind is not connected." };
+    }
+    const storeHandle = db;
+    if (storeHandle === null) {
+      return { ok: false, code: "UNAVAILABLE", message: "The Hub store is not mounted." };
+    }
+    try {
+      const pending = listHubMindCandidates(storeHandle, handle.mindId, "pending");
+      for (const row of pending) {
+        const res = await handle.review({ candidateId: row.candidate_id, decision: "promote" });
+        if (!res.ok) return { ok: false, code: res.code, message: res.message };
+        setHubMindCandidateStatus(storeHandle, row.candidate_id, "promoted");
+      }
+      return { ok: true, value: { promoted: pending.length } };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: cause instanceof Error ? cause.message : String(cause),
+      };
     }
   };
 
@@ -1621,6 +1788,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureIntentTables(opened);
       ensureRepoMountSchema(opened);
       ensureHubEventSchema(opened);
+      ensureHubMindCandidateSchema(opened);
       ensureHandoffHeaderSchema(opened);
       ensureCanvasSurfaceSchema(opened);
       reclaimExpiredInboxClaims(opened, now());
@@ -1937,14 +2105,23 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const requested = context.worktreeRequest;
         let repoHandle = context.repoHandle ?? requested?.repoHandle;
         if (repoHandle === undefined) {
-          const candidates = [...mountedRepos.values()].filter((repo) => {
-            const bound = repoFactories.get(repo.repoHandle);
-            return bound === ctx.factoryId || bound === null || bound === undefined;
-          });
-          if (candidates.length === 0) return fail("REPO_NOT_ATTACHED");
-          // Guessing among several candidate repositories could target the wrong one.
-          if (candidates.length > 1) return fail("INVALID_INPUT");
-          repoHandle = candidates[0]!.repoHandle;
+          const mounted = [...mountedRepos.values()];
+          const boundCandidates = mounted.filter(
+            (repo) => repoFactories.get(repo.repoHandle) === ctx.factoryId,
+          );
+          if (boundCandidates.length > 1) return fail("INVALID_INPUT");
+          if (boundCandidates.length === 1) {
+            repoHandle = boundCandidates[0]!.repoHandle;
+          } else {
+            const unboundCandidates = mounted.filter((repo) => {
+              const bound = repoFactories.get(repo.repoHandle);
+              return bound === null || bound === undefined;
+            });
+            if (unboundCandidates.length === 0) return fail("REPO_NOT_ATTACHED");
+            // Guessing among several unbound repositories could target the wrong one.
+            if (unboundCandidates.length > 1) return fail("INVALID_INPUT");
+            repoHandle = unboundCandidates[0]!.repoHandle;
+          }
         }
         const baseRef = context.baseRef ?? requested?.baseRef;
         const charterText = context.charterText ?? requested?.charterText;
@@ -2544,20 +2721,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (mind === null) return;
       try {
         const listed = await mind.listProfileRecords();
-        if (!listed.ok) return;
-        const pending = listed.value.filter((record) => record.status === "pending");
-        const remembered = listed.value.filter((record) => record.status !== "pending");
-        memories.push({
-          scope,
-          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
-          label: mind.mindId,
-          rev: 0,
-          rememberedCount: remembered.length,
-          pendingCount: pending.length,
-          notes: remembered
-            .slice(0, 5)
-            .map((record) => (record.summary ?? record.content).slice(0, 200)),
-          candidates: pending.slice(0, 20).map((record) => ({
+        if (!listed.ok) report("scene snapshot mind read failed", listed.code);
+        const records = listed.ok ? listed.value : [];
+        const pending = records.filter((record) => record.status === "pending");
+        const remembered = records.filter((record) => record.status !== "pending");
+        const candidateMap = new Map<string, SceneMemoryCandidateIR>();
+        for (const record of pending.slice(0, 20)) {
+          candidateMap.set(record.recordId, {
             id: record.recordId,
             scope,
             ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
@@ -2565,8 +2735,36 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             kind: record.kind ?? "memory",
             principal: mind.principalId,
             source: "mindcore",
-            status: "pending" as const,
-          })),
+            status: "pending",
+          });
+        }
+        const localRows = handle === null ? [] : listHubMindCandidates(handle, mind.mindId);
+        for (const row of localRows) {
+          const status =
+            row.status === "promoted" || row.status === "dropped" ? row.status : "pending";
+          candidateMap.set(row.candidate_id, {
+            id: row.candidate_id,
+            scope,
+            ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+            summary: row.summary.slice(0, 200),
+            kind: row.kind,
+            principal: row.principal,
+            source: "mindcore",
+            status,
+          });
+        }
+        const candidates = [...candidateMap.values()].slice(0, 20);
+        memories.push({
+          scope,
+          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+          label: mind.mindId,
+          rev: 0,
+          rememberedCount: remembered.length,
+          pendingCount: candidates.filter((candidate) => candidate.status === "pending").length,
+          notes: remembered
+            .slice(0, 5)
+            .map((record) => (record.summary ?? record.content).slice(0, 200)),
+          candidates,
           liveConnected: true,
         });
       } catch (cause) {
@@ -2862,6 +3060,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         return bound === factoryIdValue || bound === null || bound === undefined;
       });
     },
+    repoBindingFor: (repoHandle) => {
+      const bound = repoFactories.get(repoHandle) ?? null;
+      return bound === null ? null : (bound as FactoryId);
+    },
     createWorktree: (request) => factoryExec.createWorktree(request),
     openWorktree: (request) => factoryExec.openWorktree(request),
     worktreeStatus: (handle) => factoryExec.worktreeStatus(handle),
@@ -3030,6 +3232,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     hubMind: () => hubMindHandle,
     factoryMind: resolveFactoryMind,
+    reviewChiefCandidate,
+    absorbChiefCandidates,
     getSceneSnapshot,
     subscribeSceneEvents: (listener) => {
       sceneListeners.add(listener);

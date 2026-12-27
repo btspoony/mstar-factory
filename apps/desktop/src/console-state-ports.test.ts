@@ -104,6 +104,56 @@ test("hub scope absorbAll reads pending candidate ids from the live handle when 
   expect(absorbed.persisted).toBe(true);
 });
 
+test("hub scope review and absorbAll prefer hub candidate methods when available", async () => {
+  const reviews: unknown[] = [];
+  let absorbCalls = 0;
+  let failReview = false;
+  const fakeHub = {
+    hubMind: () => {
+      throw new Error("handle fallback should not be used");
+    },
+    reviewChiefCandidate: async (candidateId: string, action: string) => {
+      reviews.push({ candidateId, action });
+      if (failReview) return { ok: false as const, code: "UNAVAILABLE" as const, message: "down" };
+      return {
+        ok: true as const,
+        value: { candidateId, status: action === "promote" ? ("promoted" as const) : ("dropped" as const) },
+      };
+    },
+    absorbChiefCandidates: async () => {
+      absorbCalls += 1;
+      return { ok: true as const, value: { promoted: 2 } };
+    },
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({
+    hub: fakeHub,
+    initialMinds: { hub: hubMind() },
+  });
+  const promoted = await ports.mindcore.review("hub", "cand-hub-1", "promote");
+  expect(reviews).toEqual([{ candidateId: "cand-hub-1", action: "promote" }]);
+  expect(promoted.ok).toBe(true);
+  expect(promoted.connected).toBe(true);
+  expect(promoted.persisted).toBe(true);
+  expect(promoted.snapshot?.rev).toBe(2);
+  expect(promoted.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
+    "promoted",
+  );
+
+  const absorbed = await ports.mindcore.absorbAll("hub");
+  expect(absorbCalls).toBe(1);
+  expect(absorbed.ok).toBe(true);
+  expect(absorbed.persisted).toBe(true);
+  expect(absorbed.message).toContain("2");
+  expect(absorbed.snapshot?.candidates.every((item) => item.status === "promoted")).toBe(true);
+
+  failReview = true;
+  const failed = await ports.mindcore.review("hub", "cand-hub-2", "drop");
+  expect(failed.ok).toBe(false);
+  expect(failed.persisted).toBe(false);
+  expect(failed.message).toContain("UNAVAILABLE");
+});
+
 test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {
   const fakeHub = {
     hubMind: () => null,

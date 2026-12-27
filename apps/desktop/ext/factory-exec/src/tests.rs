@@ -561,6 +561,89 @@ fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
 }
 
 #[test]
+fn path_enrichment_places_node_shims_before_homebrew_and_usr_local() {
+    let dir = TempDir::new("path-enrichment-node-shims");
+    let home = dir.path.join("home");
+    for rel in [
+        ".local/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".local/share/mise/shims",
+        ".asdf/shims",
+        ".local/share/fnm/aliases/default/bin",
+        ".local/share/fnm/node-versions/v22.1.0/installation/bin",
+        ".nvm/versions/node/v20.11.0/bin",
+        ".cargo/bin",
+    ] {
+        std::fs::create_dir_all(home.join(rel)).unwrap();
+    }
+    let current = OsStr::new("/usr/bin:/bin");
+    let path = build_enriched_path(Some(current), Some(&home), None);
+    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let position = |needle: &Path| {
+        entries
+            .iter()
+            .position(|entry| entry == needle)
+            .unwrap_or_else(|| panic!("missing {}", needle.display()))
+    };
+    let fnm_alias = home.join(".local/share/fnm/aliases/default/bin");
+    let fnm_node = home.join(".local/share/fnm/node-versions/v22.1.0/installation/bin");
+    let nvm_node = home.join(".nvm/versions/node/v20.11.0/bin");
+    let user_order = [
+        home.join(".local/bin"),
+        home.join(".bun/bin"),
+        home.join(".volta/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".asdf/shims"),
+        fnm_alias,
+        fnm_node,
+        nvm_node,
+        home.join(".cargo/bin"),
+    ];
+    for pair in user_order.windows(2) {
+        assert!(
+            position(&pair[0]) < position(&pair[1]),
+            "{} should precede {}",
+            pair[0].display(),
+            pair[1].display()
+        );
+    }
+    let mut checked_system_dirs = 0;
+    for system in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] {
+        if !Path::new(system).is_dir() {
+            continue;
+        }
+        checked_system_dirs += 1;
+        for shim in &user_order {
+            assert!(
+                position(shim) < position(Path::new(system)),
+                "{} should precede {system}",
+                shim.display()
+            );
+        }
+    }
+    assert!(
+        checked_system_dirs > 0,
+        "expected at least one standard system install directory on this host"
+    );
+
+    std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
+    let sorted = build_enriched_path(Some(current), Some(&home), None);
+    let sorted_entries: Vec<PathBuf> = std::env::split_paths(&sorted).collect();
+    let unique: HashSet<&PathBuf> = sorted_entries.iter().collect();
+    assert_eq!(unique.len(), sorted_entries.len(), "duplicate PATH entries: {sorted_entries:?}");
+    let older = sorted_entries
+        .iter()
+        .position(|entry| entry == &home.join(".nvm/versions/node/v18.20.0/bin"))
+        .unwrap();
+    let newer = sorted_entries
+        .iter()
+        .position(|entry| entry == &home.join(".nvm/versions/node/v20.11.0/bin"))
+        .unwrap();
+    assert!(older < newer, "nvm node version dirs must sort deterministically");
+}
+
+#[test]
 fn path_enrichment_clean_path_discovers_installed_tools() {
     let dir = TempDir::new("path-enrichment-tools");
     let home = dir.path.join("home");

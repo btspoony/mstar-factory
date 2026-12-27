@@ -424,9 +424,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (stale() || props.hub !== hub || snapshot === null) return;
       untracked(() => {
         sceneSnapshot.set(snapshot);
-        const hydrated = hydrateMindsFromScene(snapshot.memories);
-        if (Object.keys(hydrated).length > 0) {
-          mindsByFactory.set({ ...mindsByFactory(), ...hydrated });
+        if (snapshot.memories.length > 0) {
+          mindsByFactory.set(hydrateMindsFromScene(snapshot.memories, mindsByFactory()));
         }
       });
     } catch {
@@ -884,6 +883,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const factoryId = selected()?.factoryId ?? null;
     if (hub === null || typeof hub.setChiefSelectedFactory !== "function") return;
     hub.setChiefSelectedFactory(factoryId === null ? null : (factoryId as FactoryId));
+    return () => {
+      hub.setChiefSelectedFactory?.(null);
+    };
   });
 
   // React to 64x64 Pet overlay clicks: expand Hub Assistant and highlight first pending L2 card.
@@ -3105,6 +3107,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       <RepoMountPanel
         hub={props.hub}
         open={repoOpen()}
+        factories={factories()}
+        selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
         onClose={() => repoOpen.set(false)}
       />
       <ModelDrawer

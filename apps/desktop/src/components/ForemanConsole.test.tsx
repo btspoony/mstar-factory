@@ -1054,6 +1054,7 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
     () => app.texts().join("\n").includes("发布前先跑单测"),
     { timeout: 10000 },
   );
+  await app.waitUntil(() => app.enabled("id:mind-absorb-all"), { timeout: 10000 });
   await app.press("id:cand-promote-cand-hub-1");
   await app.waitUntil(
     () => app.texts().join("\n").includes("已记住的偏好与判断（1 条）"),
@@ -1077,15 +1078,54 @@ test("console keeps the hub chief dispatch target aligned with the selected fact
   await createFactoryViaUi(app, "选择工厂甲");
   await createFactoryViaUi(app, "选择工厂乙");
   await app.waitUntil(
-    () => app.texts("id:exit-port-log").join("").includes("选厂:factory-2"),
+    () => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-2"),
     { timeout: 10000 },
   );
   await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(
-    () => app.texts("id:exit-port-log").join("").includes("选厂:factory-1"),
+    () => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-1"),
     { timeout: 10000 },
   );
+});
+
+test("hub switch resets the previous hub chief selected factory", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "切换工厂甲");
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-1"),
+    { timeout: 10000 },
+  );
+  await app.press("id:harness-scene-hub");
+  await app.waitUntil(
+    () => {
+      const log = app.texts("id:exit-port-log").join("");
+      const selectedIdx = log.lastIndexOf("选厂:hub-1:factory-1");
+      const resetIdx = log.lastIndexOf("选厂:hub-1:none");
+      return selectedIdx >= 0 && resetIdx > selectedIdx;
+    },
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).toContain("场景工厂");
+});
+
+test("repo mount panel defaults binding to the selected factory and shows its name", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "仓库工厂甲");
+  await createFactoryViaUi(app, "仓库工厂乙");
+  await app.press("id:repo-mount-open");
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
+  expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
+  await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  await app.waitUntil(
+    () =>
+      app.texts("id:repo-binding-repo_console").join("").includes("绑定工厂：仓库工厂乙 (factory-2)"),
+    { timeout: 10000 },
+  );
+  await app.press("id:repo-panel-close");
+  await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
 });
 
 test("fallback projectSceneIr decision never fabricates bundleId or prRef in Layer 2", async () => {

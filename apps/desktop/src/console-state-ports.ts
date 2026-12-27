@@ -954,6 +954,55 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       const handle = resolveFactoryMind(factoryId);
       const liveConnected = handle !== null;
       const current = mindState.get(factoryId);
+      const hubReview =
+        factoryId === "hub" && hub !== null && typeof hub.reviewChiefCandidate === "function"
+          ? hub.reviewChiefCandidate.bind(hub)
+          : null;
+      if (hubReview !== null) {
+        const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        try {
+          const res = await hubReview(candidateId, action);
+          if (!res.ok) {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: `实时项目偏好写入失败（${res.code}），本次操作未生效。`,
+              snapshot: currentClone,
+            };
+          }
+          let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          if (current !== undefined) {
+            const next: MindcoreNodeSnapshot = {
+              ...current,
+              rev: action === "promote" ? current.rev + 1 : current.rev,
+              candidates: current.candidates.map((item) =>
+                item.id === candidateId
+                  ? { ...item, status: action === "promote" ? "promoted" : "dropped" }
+                  : { ...item },
+              ),
+              liveConnected: true,
+            };
+            mindState.set(factoryId, next);
+            nextSnapshot = cloneMindSnapshot(next, true);
+          }
+          return {
+            ok: true,
+            connected: true,
+            persisted: true,
+            message: action === "promote" ? "已记住这条偏好并写入项目经验。" : "已暂不记录该候选并写入项目经验。",
+            snapshot: nextSnapshot,
+          };
+        } catch {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "实时项目偏好写入时发生异常，本次操作未生效。",
+            snapshot: currentClone,
+          };
+        }
+      }
       if (handle !== null) {
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
         try {
@@ -1070,6 +1119,53 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         current?.candidates
           .filter((item) => item.status === "pending")
           .map((item) => item.id) ?? [];
+      const hubAbsorb =
+        factoryId === "hub" && hub !== null && typeof hub.absorbChiefCandidates === "function"
+          ? hub.absorbChiefCandidates.bind(hub)
+          : null;
+      if (hubAbsorb !== null) {
+        const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        try {
+          const res = await hubAbsorb();
+          if (!res.ok) {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+              snapshot: currentClone,
+            };
+          }
+          let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          if (current !== undefined) {
+            const next: MindcoreNodeSnapshot = {
+              ...current,
+              rev: current.rev + res.value.promoted,
+              candidates: current.candidates.map((item) =>
+                item.status === "pending" ? { ...item, status: "promoted" } : { ...item },
+              ),
+              liveConnected: true,
+            };
+            mindState.set(factoryId, next);
+            nextSnapshot = cloneMindSnapshot(next, true);
+          }
+          return {
+            ok: true,
+            connected: true,
+            persisted: true,
+            message: `已将 ${res.value.promoted} 条待定经验全部记住并写入项目经验。`,
+            snapshot: nextSnapshot,
+          };
+        } catch {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "实时项目经验归并时发生异常，本次操作未生效。",
+            snapshot: currentClone,
+          };
+        }
+      }
       if (handle !== null) {
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
         try {

@@ -8,7 +8,8 @@ import { ListFallbackView } from "../../src/components/ListFallbackView";
 import { NodeInspectorDrawer } from "../../src/components/NodeInspectorDrawer";
 import { WorkTemplatesView } from "../../src/components/WorkTemplatesView";
 import { sceneRendererById, type SceneRenderActions } from "../../src/components/SceneRenderer";
-import type { FactorySceneIR, SceneActorIR, SceneActorRole } from "../../src/components/scene-ir-contract";
+import { projectSceneIr } from "../../src/console-state-scene";
+import type { FactorySceneIR } from "../../src/components/scene-ir-contract";
 import {
   buildProbeContextSegments,
   buildProbePetBubble,
@@ -71,90 +72,28 @@ const contextSegments = () => {
   );
 };
 
-function probeActorRole(node: { readonly kind: "orche" | "worker"; readonly roleLabel: string }): SceneActorRole {
-  if (node.kind === "orche") return "orche";
-  const label = node.roleLabel.toLowerCase();
-  if (label.includes("pm") || label.includes("研发") || label.includes("开发")) return "pm";
-  if (label.includes("mgr") || label.includes("管理")) return "mgr";
-  return "drt";
-}
-
 function probeSceneIr(): FactorySceneIR {
   const clusters = probe.clusters();
-  const actors: SceneActorIR[] = [];
+  const terminals: { address: string; name: string; where: string }[] = [];
   for (const cluster of clusters) {
     for (const lane of cluster.lanes) {
-      const all = [lane.orche, ...lane.workers];
-      for (const node of all) {
-        actors.push({
-          id: node.id,
-          address: node.addr,
-          machineId: cluster.id,
-          factoryId: cluster.id,
-          ...(node.kind === "worker" ? { parentId: lane.orche.id } : {}),
-          kind: node.kind === "orche" ? "managed_orche" : "managed_subagent",
-          role: probeActorRole(node),
-          title: node.title,
-          statusSummary: node.brief || node.statusText,
-          state:
-            node.status === "attention"
-              ? "waiting_decision"
-              : node.status === "running"
-                ? "working"
-                : node.status,
-          takingOver: false,
-          createdMs: node.createdMs ?? null,
-          updatedMs: null,
-          branch: node.worktree,
-          engineProfile: node.harness,
-          modelName: node.model,
-          ...(node.previewUrl !== undefined ? { previewUrl: node.previewUrl } : {}),
-          hasMStarView: node.hasMStarView,
-        });
+      for (const node of [lane.orche, ...lane.workers]) {
+        terminals.push({ address: node.addr, name: node.title, where: cluster.id });
       }
     }
   }
-  return {
-    schemaVersion: 1,
-    generatedAtMs: Date.now(),
-    machines: clusters.map((cluster) => ({
-      id: cluster.id,
-      ownerLabel: cluster.name,
-      rawName: cluster.name,
-      kind: cluster.featured ? "local" : "lan",
-      status: "connected",
-    })),
-    factories: clusters.map((cluster) => ({
-      id: cluster.id,
-      name: cluster.name,
-      repoDisplayName: cluster.repoLabel,
-      activeActorCount: cluster.activeWorkerCount,
-      pendingDecisionCount: cluster.pendingL2Count,
-      takingOverCount: 0,
-    })),
-    actors,
-    decisions: [],
-    memories: clusters.map((cluster) => ({
-      scope: "factory",
-      factoryId: cluster.id,
-      label: cluster.mind.label,
-      rev: cluster.mind.rev,
-      rememberedCount: cluster.mind.cognitionCount,
-      pendingCount: cluster.mind.candidates.filter((item) => item.status === "pending").length,
-      notes: cluster.mind.cognitionNotes,
-      candidates: [],
-      liveConnected: true,
-    })),
-    summary: {
-      activeFactories: clusters.length,
-      runningActors: actors.filter((actor) => actor.state === "working").length,
-      externalActors: 0,
-      pendingDecisions: probe.l2Cards().filter((card) => card.resolvedOptionId === null).length,
-      takingOverActors: 0,
-      blockedActors: actors.filter((actor) => actor.state === "blocked").length,
-      filteredNoiseCount: probe.gateEvents().length,
-    },
-  };
+  const mindsByFactory: Record<string, (typeof clusters)[number]["mind"]> = {};
+  for (const cluster of clusters) {
+    mindsByFactory[cluster.id] = cluster.mind;
+  }
+  return projectSceneIr({
+    clusters,
+    alarms: [],
+    mindsByFactory,
+    machines: clusters.map((cluster) => ({ name: cluster.id, state: "connected" })),
+    terminals,
+    filteredNoiseCount: probe.gateEvents().length,
+  });
 }
 
 const PROBE_SCENE_ACTIONS: SceneRenderActions = {

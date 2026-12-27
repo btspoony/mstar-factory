@@ -1,12 +1,15 @@
 import { Scroll, Text, View, effect, keymap, signal, untracked } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { AttachedRepo } from "../factory-exec";
+import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { SingleProcessHub } from "../single-process-hub";
 import { factoryRefusalText } from "../console-state";
 
 interface RepoMountPanelProps {
   readonly hub: SingleProcessHub | null;
   readonly open: boolean;
+  readonly factories?: readonly { readonly id: string; readonly name: string }[];
+  readonly selectedFactoryId?: string | null;
   readonly onClose: () => void;
 }
 
@@ -18,6 +21,22 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const repos = signal<readonly AttachedRepo[]>([]);
   const attachError = signal<string | null>(null);
   const rowErrors = signal<Readonly<Record<string, string | undefined>>>({});
+  const chosenFactoryId = signal<string | null | undefined>(undefined);
+
+  const effectiveFactoryId = (): string | null => {
+    const chosen = chosenFactoryId();
+    if (chosen !== undefined) return chosen;
+    return props.selectedFactoryId ?? props.factories?.[0]?.id ?? null;
+  };
+
+  const bindingLabel = (repoHandle: string): string => {
+    const factoryIdValue = props.hub?.repoBindingFor?.(repoHandle) ?? null;
+    if (factoryIdValue === null) return "未绑定工厂";
+    const factory = props.factories?.find((item) => item.id === factoryIdValue);
+    return factory !== undefined
+      ? `绑定工厂：${factory.name} (${factoryIdValue})`
+      : `绑定工厂：${factoryIdValue}`;
+  };
 
   effect(() => {
     if (!props.open) return;
@@ -28,6 +47,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     if (!props.open) return;
     const hub = props.hub;
     untracked(() => {
+      chosenFactoryId.set(undefined);
       attachError.set(null);
       rowErrors.set({});
       repos.set(hub?.listMountedRepos?.() ?? []);
@@ -52,7 +72,11 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       attachError.set(factoryRefusalText("IO_FAILED"));
       return;
     }
-    const result = await hub.attachRepo(value);
+    const factoryId = effectiveFactoryId();
+    const result = await hub.attachRepo(
+      value,
+      factoryId === null ? undefined : (factoryId as FactoryId),
+    );
     if (props.hub !== hub) return;
     if (!result.ok) {
       attachError.set(factoryRefusalText(result.code));
@@ -123,6 +147,46 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
           </View>
 
           <View class="gap-2 border-b border-edge px-4 py-3">
+            <View testID="repo-factory-selector" class="flex-row flex-wrap items-center gap-1.5">
+              <Text class="text-(length:--text-label) text-ink-dim">绑定工厂</Text>
+              {(props.factories ?? []).map((factory) => {
+                const isSelected = effectiveFactoryId() === factory.id;
+                return (
+                  <Button
+                    testID={`repo-bind-factory-${factory.id}`}
+                    accessibilityState={{ selected: isSelected }}
+                    onPress={() => chosenFactoryId.set(factory.id)}
+                    class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
+                      isSelected ? "border-accent bg-bubble" : "border-edge bg-surface"
+                    }`}
+                  >
+                    <Text
+                      class={`text-(length:--text-label) ${
+                        isSelected ? "font-semibold text-accent" : "text-ink-dim"
+                      }`}
+                    >
+                      {factory.name}
+                    </Text>
+                  </Button>
+                );
+              })}
+              <Button
+                testID="repo-bind-factory-none"
+                accessibilityState={{ selected: effectiveFactoryId() === null }}
+                onPress={() => chosenFactoryId.set(null)}
+                class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
+                  effectiveFactoryId() === null ? "border-accent bg-bubble" : "border-edge bg-surface"
+                }`}
+              >
+                <Text
+                  class={`text-(length:--text-label) ${
+                    effectiveFactoryId() === null ? "font-semibold text-accent" : "text-ink-dim"
+                  }`}
+                >
+                  不绑定
+                </Text>
+              </Button>
+            </View>
             <View class="flex-row gap-2">
               <Input
                 testID="repo-path-input"
@@ -166,6 +230,12 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                     <Text class="text-(length:--text-label) text-ink-dim">{repo.defaultBranch}</Text>
                   </View>
                   <Text class="text-(length:--text-label) text-ink-faint">{repo.headCommit}</Text>
+                  <Text
+                    testID={`repo-binding-${repo.repoHandle}`}
+                    class="text-(length:--text-label) text-ink-dim"
+                  >
+                    {bindingLabel(repo.repoHandle)}
+                  </Text>
                   {repo.ignoresMstar ? (
                     <Text testID="repo-gitignore-ok" class="text-(length:--text-label) text-ink-dim">
                       已忽略 .mstar/

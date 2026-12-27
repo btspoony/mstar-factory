@@ -3703,7 +3703,15 @@ test("hub chief default dispatch resolves id/name match or the only factory and 
 
 test("hub chief dispatch targets the UI-selected factory across multiple factories without an injected resolver", async () => {
   const { db } = memoryDb();
-  const fake = fakeFactoryExec();
+  const repoAlpha: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa", displayName: "alpha-repo" };
+  const repoBeta: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_bbbbbbbbbbbbbbbb", displayName: "beta-repo" };
+  const repoUnbound: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_cccccccccccccccc", displayName: "unbound-repo" };
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => ({
+      ok: true,
+      value: path.includes("alpha") ? repoAlpha : path.includes("beta") ? repoBeta : repoUnbound,
+    }),
+  });
   const brain = fakeBrain({
     replies: [
       dispatchText("Alpha", "Selected factory work"),
@@ -3722,11 +3730,13 @@ test("hub chief dispatch targets the UI-selected factory across multiple factori
     chiefCwd: "/fixture/chief",
   });
   await mounted(hub);
-  await hub.attachRepo("/fixture/repo");
   const alpha = await hub.createFactory("Alpha");
   const beta = await hub.createFactory("Beta");
   expect(alpha).not.toBeNull();
   expect(beta).not.toBeNull();
+  await hub.attachRepo("/fixture/alpha", alpha!.id);
+  await hub.attachRepo("/fixture/beta", beta!.id);
+  await hub.attachRepo("/fixture/unbound");
 
   hub.setChiefSelectedFactory?.(beta!.id);
   expect((await hub.sendChiefMessage("交给当前选中的工厂")).status).toBe("admitted");
@@ -3751,6 +3761,120 @@ test("hub chief dispatch targets the UI-selected factory across multiple factori
   expect(hub.listIntents(alpha!.id)).toMatchObject([
     { action: "dispatch", cellId: "main", status: "applied" },
   ]);
+  const worktreeRepos = fake.calls
+    .filter((call) => call.method === "createWorktree")
+    .map((call) => (call.args[0] as { readonly repoHandle: string }).repoHandle);
+  expect(worktreeRepos).toEqual([repoBeta.repoHandle, repoAlpha.repoHandle]);
+  await hub.dispose();
+});
+
+test("dispatchIntent prefers the single factory-bound repo over unbound mounts and refuses three unbound mounts", async () => {
+  const { db } = memoryDb();
+  const repoB: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_bbbbbbbbbbbbbbbb", displayName: "repo-b" };
+  const repoC: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_cccccccccccccccc", displayName: "repo-c" };
+  const repoD: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_dddddddddddddddd", displayName: "repo-d" };
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => ({
+      ok: true,
+      value: path === "/fixture/b" ? repoB : path === "/fixture/c" ? repoC : path === "/fixture/d" ? repoD : ATTACHED_REPO,
+    }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/a", FACTORY);
+  await hub.attachRepo("/fixture/b");
+
+  const bound = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Bound repo wins"),
+  );
+  expect(bound).toMatchObject({ ok: true, dispatched: true });
+  expect(
+    fake.calls
+      .filter((call) => call.method === "createWorktree")
+      .map((call) => (call.args[0] as { readonly repoHandle: string }).repoHandle),
+  ).toEqual([REPO_HANDLE]);
+
+  await hub.attachRepo("/fixture/c");
+  await hub.attachRepo("/fixture/d");
+  const unbound = await hub.dispatchIntent(
+    OTHER_FACTORY,
+    { factoryId: OTHER_FACTORY, orderId: "o2", cellId: "c2", attemptNo: 1, dispatchId: "o2/c2/1", workerProfile: "omp" },
+    dispatchText("c2", "Three unbound repos"),
+  );
+  expect(unbound).toEqual({ ok: false, code: "INVALID_INPUT", intentId: "o2/c2/1:dispatch" });
+  expect(fake.calls.filter((call) => call.method === "createWorktree")).toHaveLength(1);
+  await hub.dispose();
+});
+
+test("three factories with three bound repos dispatch concurrently without INVALID_INPUT", async () => {
+  const { db } = memoryDb();
+  const repoA: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa", displayName: "repo-a" };
+  const repoB: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_bbbbbbbbbbbbbbbb", displayName: "repo-b" };
+  const repoC: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_cccccccccccccccc", displayName: "repo-c" };
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => ({
+      ok: true,
+      value: path === "/fixture/a" ? repoA : path === "/fixture/b" ? repoB : repoC,
+    }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  await mounted(hub);
+  const alpha = await hub.createFactory("Alpha");
+  const beta = await hub.createFactory("Beta");
+  const gamma = await hub.createFactory("Gamma");
+  expect(alpha).not.toBeNull();
+  expect(beta).not.toBeNull();
+  expect(gamma).not.toBeNull();
+  await hub.attachRepo("/fixture/a", alpha!.id);
+  await hub.attachRepo("/fixture/b", beta!.id);
+  await hub.attachRepo("/fixture/c", gamma!.id);
+
+  const ids = [alpha!.id, beta!.id, gamma!.id] as const;
+  const outcomes = await Promise.all(
+    ids.map((factoryIdValue, index) =>
+      hub.dispatchIntent(
+        factoryIdValue,
+        {
+          factoryId: factoryIdValue,
+          orderId: `o${index}`,
+          cellId: `c${index}`,
+          attemptNo: 1,
+          dispatchId: `${factoryIdValue}/o${index}/c${index}/1`,
+          workerProfile: "omp",
+        },
+        dispatchText(`c${index}`, `Concurrent work ${index}`),
+      ),
+    ),
+  );
+  expect(outcomes.map((outcome) => outcome.ok)).toEqual([true, true, true]);
+  for (const outcome of outcomes) expect(outcome).toMatchObject({ ok: true, dispatched: true });
+  const repoByFactory = new Map<string, string>();
+  for (const call of fake.calls) {
+    if (call.method !== "createWorktree") continue;
+    const request = call.args[0] as { readonly factoryId: string; readonly repoHandle: string };
+    repoByFactory.set(request.factoryId, request.repoHandle);
+  }
+  expect(repoByFactory.get(alpha!.id)).toBe(repoA.repoHandle);
+  expect(repoByFactory.get(beta!.id)).toBe(repoB.repoHandle);
+  expect(repoByFactory.get(gamma!.id)).toBe(repoC.repoHandle);
+  expect(hub.listAlarms()).toEqual([]);
   await hub.dispose();
 });
 
@@ -3818,7 +3942,12 @@ test("hub chief capture, promote or absorb, scene memories and recall form the M
     }),
   });
   const brain = fakeBrain({
-    replies: ["好的，我会先跑单测。", "好的，记下提交前检查。", "按约定先跑单测再提交。"],
+    replies: [
+      "好的，我会先跑单测。",
+      "好的，记下提交前检查。",
+      "好的，记录风险。",
+      "按约定先跑单测再提交。",
+    ],
   });
   const hub = createSingleProcessHub({
     openDb: async () => db,
@@ -3830,39 +3959,61 @@ test("hub chief capture, promote or absorb, scene memories and recall form the M
     },
   });
   await hub.whenReady();
-  const handle = hub.hubMind();
-  expect(handle).not.toBeNull();
+  expect(hub.hubMind()).not.toBeNull();
+  const localRows = () =>
+    db.connection
+      .prepare("SELECT candidate_id, mind_id, status FROM hub_mind_candidates ORDER BY candidate_id ASC")
+      .all() as unknown as { readonly candidate_id: string; readonly mind_id: string; readonly status: string }[];
 
   expect((await hub.sendChiefMessage("记住：发布前先跑单测")).status).toBe("admitted");
   await chiefConversationWith(hub, 2);
   expect(pending.size).toBe(1);
-  expect(await handle!.review({ candidateId: "cnd-1", decision: "promote" })).toEqual({
+  expect(localRows()).toEqual([{ candidate_id: "cnd-1", mind_id: "hub", status: "pending" }]);
+  const sceneAfterCapture = await hub.getSceneSnapshot?.();
+  const pendingMemory = sceneAfterCapture?.memories.find((memory) => memory.scope === "hub");
+  expect(pendingMemory?.pendingCount).toBe(1);
+  expect(pendingMemory?.candidates).toMatchObject([
+    { id: "cnd-1", scope: "hub", status: "pending" },
+  ]);
+  expect(pendingMemory?.candidates[0]?.summary).toContain("发布前先跑单测");
+
+  expect(await hub.reviewChiefCandidate?.("cnd-1", "promote")).toEqual({
     ok: true,
-    value: undefined,
+    value: { candidateId: "cnd-1", status: "promoted" },
   });
   expect(records).toHaveLength(1);
   expect(records[0]!.content).toContain("发布前先跑单测");
+  expect(localRows()).toEqual([{ candidate_id: "cnd-1", mind_id: "hub", status: "promoted" }]);
 
   expect((await hub.sendChiefMessage("记住：提交前检查变更")).status).toBe("admitted");
   await chiefConversationWith(hub, 4);
-  expect(pending.size).toBe(1);
-  expect(await handle!.absorb({ candidateIds: ["cnd-2"] })).toEqual({
+  expect((await hub.sendChiefMessage("记住：记录风险")).status).toBe("admitted");
+  await chiefConversationWith(hub, 6);
+  expect(localRows().filter((row) => row.status === "pending")).toHaveLength(2);
+  expect(await hub.absorbChiefCandidates?.()).toEqual({
     ok: true,
-    value: undefined,
+    value: { promoted: 2 },
   });
-  expect(records).toHaveLength(2);
+  expect(records).toHaveLength(3);
+  expect(localRows().every((row) => row.status === "promoted")).toBe(true);
 
   const scene = await hub.getSceneSnapshot?.();
   const hubMemory = scene?.memories.find((memory) => memory.scope === "hub");
-  expect(hubMemory?.rememberedCount).toBe(2);
+  expect(hubMemory?.rememberedCount).toBe(3);
   expect(hubMemory?.pendingCount).toBe(0);
+  expect(hubMemory?.candidates.map((candidate) => candidate.status)).toEqual([
+    "promoted",
+    "promoted",
+    "promoted",
+  ]);
 
   expect((await hub.sendChiefMessage("我们之前约定过什么？")).status).toBe("admitted");
-  await chiefConversationWith(hub, 6);
-  const prompt = brain.prompts()[2]!;
+  await chiefConversationWith(hub, 8);
+  const prompt = brain.prompts()[3]!;
   expect(prompt).toContain("### Hub memory context");
   expect(prompt).toContain("发布前先跑单测");
   expect(prompt).toContain("提交前检查变更");
+  expect(prompt).toContain("记录风险");
   expect(hub.listChiefMessages?.().map((entry) => entry.role)).toEqual([
     "human",
     "foreman",
@@ -3870,7 +4021,48 @@ test("hub chief capture, promote or absorb, scene memories and recall form the M
     "foreman",
     "human",
     "foreman",
+    "human",
+    "foreman",
   ]);
+  await hub.dispose();
+});
+
+test("hub chief candidate review and absorb report engine failure without mutating local status", async () => {
+  const { db } = memoryDb();
+  const mindHandle = fakeMindcoreHandle("hub", {
+    capture: async () => ({ ok: true, value: { candidateIds: ["cnd-fail"] } }),
+    review: async () => ({ ok: false, code: "UNAVAILABLE", message: "review down" }),
+  });
+  const brain = fakeBrain({ reply: "好的。" });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  expect((await hub.sendChiefMessage("记住这条")).status).toBe("admitted");
+  await chiefConversationWith(hub, 2);
+
+  expect(await hub.reviewChiefCandidate?.("cnd-fail", "promote")).toEqual({
+    ok: false,
+    code: "UNAVAILABLE",
+    message: "review down",
+  });
+  expect(await hub.absorbChiefCandidates?.()).toEqual({
+    ok: false,
+    code: "UNAVAILABLE",
+    message: "review down",
+  });
+  const rows = db.connection
+    .prepare("SELECT candidate_id, status FROM hub_mind_candidates")
+    .all() as unknown as { readonly candidate_id: string; readonly status: string }[];
+  expect(rows).toEqual([{ candidate_id: "cnd-fail", status: "pending" }]);
+  const scene = await hub.getSceneSnapshot?.();
+  expect(scene?.memories.find((memory) => memory.scope === "hub")?.pendingCount).toBe(1);
   await hub.dispose();
 });
 

@@ -150,6 +150,8 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
   };
 }
 
+let fakeHubCounter = 0;
+
 function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
   readonly withPrefixExternalSnapshot?: boolean;
@@ -166,7 +168,9 @@ function createFakeHub(options?: {
   let alarmCounter = 0;
   let turnCounter = 0;
   let entrySeq = 0;
+  const hubId = `hub-${++fakeHubCounter}`;
   const mountedRepos: AttachedRepo[] = [];
+  const repoBindings = new Map<string, FactoryId | null>();
   const chiefEntries: ConversationEntry[] = [];
   let chiefInFlight = false;
   let chiefSeq = 0;
@@ -179,6 +183,7 @@ function createFakeHub(options?: {
       readonly principal: string;
       readonly kind: string;
       readonly source: string;
+      status: "pending" | "promoted" | "dropped";
     }[],
     records: [] as string[],
   };
@@ -199,6 +204,7 @@ function createFakeHub(options?: {
         principal: "hub-chief",
         kind: request.kind ?? "conversation",
         source: "mindcore",
+        status: "pending",
       });
       return { ok: true, value: { candidateIds: [id] } };
     },
@@ -206,12 +212,14 @@ function createFakeHub(options?: {
       return {
         ok: true,
         value: [
-          ...hubMindState.candidates.map((candidate) => ({
-            recordId: candidate.id,
-            content: candidate.text,
-            kind: candidate.kind,
-            status: "pending",
-          })),
+          ...hubMindState.candidates
+            .filter((candidate) => candidate.status === "pending")
+            .map((candidate) => ({
+              recordId: candidate.id,
+              content: candidate.text,
+              kind: candidate.kind,
+              status: "pending",
+            })),
           ...hubMindState.records.map((content, index) => ({
             recordId: `rec-hub-${index + 1}`,
             content,
@@ -222,26 +230,27 @@ function createFakeHub(options?: {
       };
     },
     async review(request) {
-      const index = hubMindState.candidates.findIndex(
-        (candidate) => candidate.id === request.candidateId,
+      const candidate = hubMindState.candidates.find(
+        (item) => item.id === request.candidateId,
       );
-      if (index < 0) {
+      if (candidate === undefined) {
         return { ok: false, code: "NOT_FOUND", message: "candidate missing" };
       }
-      const [candidate] = hubMindState.candidates.splice(index, 1);
-      if (request.decision === "promote" && candidate !== undefined) {
+      if (request.decision === "promote") {
+        candidate.status = "promoted";
         hubMindState.records.push(candidate.text);
+      } else {
+        candidate.status = "dropped";
       }
       return { ok: true, value: undefined };
     },
     async absorb(request) {
       const ids = new Set(request?.candidateIds ?? []);
-      for (let index = hubMindState.candidates.length - 1; index >= 0; index -= 1) {
-        const candidate = hubMindState.candidates[index]!;
-        if (ids.size === 0 || ids.has(candidate.id)) {
-          hubMindState.records.push(candidate.text);
-          hubMindState.candidates.splice(index, 1);
-        }
+      for (const candidate of hubMindState.candidates) {
+        if (candidate.status !== "pending") continue;
+        if (ids.size > 0 && !ids.has(candidate.id)) continue;
+        candidate.status = "promoted";
+        hubMindState.records.push(candidate.text);
       }
       return { ok: true, value: undefined };
     },
@@ -459,7 +468,7 @@ function createFakeHub(options?: {
       },
     }),
     setChiefSelectedFactory: (factoryId) => {
-      const label = `选厂:${factoryId ?? "none"}`;
+      const label = `选厂:${hubId}:${factoryId ?? "none"}`;
       queueMicrotask(() => pushExitLog(label));
     },
     cancelChiefTurn: async () => {
@@ -472,6 +481,25 @@ function createFakeHub(options?: {
       bus.emit({ type: "foreman.turn", factoryId: "hub", status: "cancelled" });
     },
     hubMind: () => hubMindHandle,
+    reviewChiefCandidate: async (candidateId, action) => {
+      const res = await hubMindHandle.review({
+        candidateId,
+        decision: action === "promote" ? "promote" : "drop",
+      });
+      if (!res.ok) return { ok: false, code: res.code, message: res.message };
+      const status: "promoted" | "dropped" = action === "promote" ? "promoted" : "dropped";
+      return { ok: true, value: { candidateId, status } };
+    },
+    absorbChiefCandidates: async () => {
+      const pendingIds = hubMindState.candidates
+        .filter((candidate) => candidate.status === "pending")
+        .map((candidate) => candidate.id);
+      for (const candidateId of pendingIds) {
+        const res = await hubMindHandle.review({ candidateId, decision: "promote" });
+        if (!res.ok) return { ok: false, code: res.code, message: res.message };
+      }
+      return { ok: true, value: { promoted: pendingIds.length } };
+    },
     sendMessage: async (factoryId, text) => {
       if (text.includes("模拟拒绝")) {
         return { status: "busy" };
@@ -626,7 +654,7 @@ function createFakeHub(options?: {
         reasoningEfforts: [],
       },
     }),
-    attachRepo: async (path) => {
+    attachRepo: async (path, factoryIdValue) => {
       const repo: AttachedRepo = {
         repoHandle: "repo_console",
         displayName: path.split("/").pop() || "repo",
@@ -635,6 +663,7 @@ function createFakeHub(options?: {
         ignoresMstar: true,
       };
       if (!mountedRepos.some((item) => item.repoHandle === repo.repoHandle)) mountedRepos.push(repo);
+      repoBindings.set(repo.repoHandle, factoryIdValue ?? null);
       return { ok: true, value: repo };
     },
     verifyRepo: async (handle) => {
@@ -644,9 +673,11 @@ function createFakeHub(options?: {
     detachRepo: async (handle) => {
       const index = mountedRepos.findIndex((item) => item.repoHandle === handle);
       if (index >= 0) mountedRepos.splice(index, 1);
+      repoBindings.delete(handle);
       return { ok: true, value: { detached: true } };
     },
     listMountedRepos: () => [...mountedRepos],
+    repoBindingFor: (handle) => repoBindings.get(handle) ?? null,
     listWorkers: async (request) => ({
       ok: true,
       value: {
@@ -776,7 +807,9 @@ function createFakeHub(options?: {
                 label: "mind:hub",
                 rev: hubMindState.records.length + hubMindState.candidates.length,
                 rememberedCount: hubMindState.records.length,
-                pendingCount: hubMindState.candidates.length,
+                pendingCount: hubMindState.candidates.filter(
+                  (candidate) => candidate.status === "pending",
+                ).length,
                 notes: hubMindState.records.slice(0, 5).map((record) => record.slice(0, 200)),
                 candidates: hubMindState.candidates.map((candidate) => ({
                   id: candidate.id,
@@ -785,7 +818,7 @@ function createFakeHub(options?: {
                   kind: candidate.kind,
                   principal: candidate.principal,
                   source: candidate.source,
-                  status: "pending",
+                  status: candidate.status,
                 })),
                 liveConnected: true,
               },

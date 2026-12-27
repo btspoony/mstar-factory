@@ -1,5 +1,5 @@
-import { Canvas, Scroll, Text, View, createAnimatedValue, signal, token } from "nsh";
-import type { JSX, PanEvent, ViewRef } from "nsh";
+import { Canvas, Scroll, Text, View, createAnimatedValue, effect, signal, token } from "nsh";
+import type { JSX, ViewRef } from "nsh";
 import {
   Button,
   Table,
@@ -312,9 +312,34 @@ function StatusLegend() {
   );
 }
 
-export function actorDisplayTitle(actor: SceneActorIR, detailMode: boolean): string {
+const RAW_MF_ID = /^mf-/i;
+
+function externalTerminalFallbackTitle(actor: SceneActorIR): string {
+  const withoutPrefix = actor.address.trim().replace(/^external:/i, "");
+  const parts = withoutPrefix.split("/").map((part) => part.trim()).filter(Boolean);
+  const nonMachineParts = parts.length > 1 ? parts.filter((part) => part.toLowerCase() !== actor.machineId.toLowerCase()) : parts;
+  const last = nonMachineParts[nonMachineParts.length - 1] ?? "";
+  const sessionPart = last.includes(":") ? (last.split(":").pop() ?? "").trim() : last;
+  if (sessionPart !== "") return sessionPart;
+  const branch = actor.branch?.trim() ?? "";
+  if (branch !== "") return branch.split("/").pop() || branch;
+  return "外部终端会话";
+}
+
+export function actorDisplayTitle(actor: SceneActorIR, detailMode: boolean, factoryName?: string): string {
   const trimmed = actor.title.trim();
   if (detailMode) return trimmed !== "" ? actor.title : actor.address;
+  if (actor.kind === "managed_orche" && (trimmed === "" || trimmed === actor.address || RAW_MF_ID.test(trimmed))) {
+    const cleanFactory = factoryName?.trim() ?? "";
+    if (cleanFactory !== "" && !RAW_MF_ID.test(cleanFactory)) return cleanFactory;
+    const repo = actor.repoDisplayName?.trim() ?? "";
+    if (repo !== "" && !RAW_MF_ID.test(repo)) return `${repo} 产线`;
+    return bossRoleLabel(actor.role, false);
+  }
+  if (isExternalHcActor(actor)) {
+    if (trimmed !== "" && trimmed !== actor.address && trimmed !== "外部协作") return trimmed;
+    return externalTerminalFallbackTitle(actor);
+  }
   if (trimmed === "" || trimmed === actor.address) {
     return actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, false);
   }
@@ -340,7 +365,7 @@ const WORLD_MIN_HEIGHT = 760;
 const CANVAS_NARROW_BREAKPOINT = 900;
 const TAKEOVER_BANNER_TEXT = "⏸ 已暂停自动推进，等你处理完再交还给团队";
 
-interface TopologyEdgeSpec {
+export interface TopologyEdgeSpec {
   readonly zoneId: string;
   readonly fromKey: string;
   readonly toKey: string;
@@ -567,6 +592,7 @@ function ZoneMemoryCard(props: {
 
 function P2TaskCard(props: {
   readonly actor: SceneActorIR;
+  readonly factoryName?: string;
   readonly nowMs: number;
   readonly detailMode: boolean;
   readonly selected: boolean;
@@ -579,12 +605,13 @@ function P2TaskCard(props: {
   const elapsed = formatCanvasTaskElapsed(actor, props.nowMs, props.detailMode);
   const summaryText = bossTaskSummary(actor);
   const roleText = actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, props.detailMode);
+  const displayTitle = actorDisplayTitle(actor, props.detailMode, props.factoryName);
 
   return (
     <View testID={`scene-actor-${actor.id}`} ref={props.onRef} onLayout={props.onLayout} class="w-full min-w-0">
       <Button
         testID={`scene-actor-select-${actor.id}`}
-        accessibilityLabel={`查看详情 ${actor.title}`}
+        accessibilityLabel={`查看详情 ${displayTitle}`}
         onPress={props.onSelect}
         class={`w-full rounded-(--radius-md) border px-3.5 py-3 ${FOCUS_RING}`}
         style={{
@@ -599,7 +626,7 @@ function P2TaskCard(props: {
         <View class="w-full min-w-0 gap-2">
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink">
-              {actorDisplayTitle(actor, props.detailMode)}
+              {displayTitle}
             </Text>
             <ActorStatusChip actor={actor} />
           </View>
@@ -658,6 +685,7 @@ function FactoryDashboardCanvas(props: {
   const detailMode = () => props.detailMode;
   const locFilter = signal<string>("all");
   const selectedId = signal<string | null>(null);
+  const expandedExternal = signal<Readonly<Record<string, boolean>>>({});
   const zoom = signal(1);
   const panXAnim = createAnimatedValue(16);
   const panYAnim = createAnimatedValue(16);
@@ -665,6 +693,7 @@ function FactoryDashboardCanvas(props: {
   const vpBox = signal<{ readonly width: number; readonly height: number }>({ width: 0, height: 0 });
   const zoneSizes = signal<Readonly<Record<string, { readonly width: number; readonly height: number }>>>({});
   const edges = signal<readonly MeasuredEdge[]>([]);
+  let disposed = false;
 
   const cardNodes = new Map<string, ViewRef>();
   const zoneNodes = new Map<string, ViewRef>();
@@ -695,33 +724,21 @@ function FactoryDashboardCanvas(props: {
   };
 
   let measureTimer: Parameters<typeof clearTimeout>[0];
+  effect(() => () => {
+    disposed = true;
+    clearTimeout(measureTimer);
+  });
+
   function scheduleEdgesMeasure() {
+    if (disposed) return;
     clearTimeout(measureTimer);
     measureTimer = setTimeout(() => {
+      if (disposed) return;
       void measureEdges();
     }, 16);
   }
 
-  const orderedZones = (): ZoneModel[] => {
-    const all: ZoneModel[] = [];
-    const seen = new Set<string>();
-    for (const machine of ir().machines) {
-      if (seen.has(machine.id)) continue;
-      seen.add(machine.id);
-      all.push({ machine, actors: ir().actors.filter((actor) => actor.machineId === machine.id) });
-    }
-    for (const actor of ir().actors) {
-      if (seen.has(actor.machineId)) continue;
-      seen.add(actor.machineId);
-      all.push({ machine: machineForActor(actor, ir().machines), actors: ir().actors.filter((item) => item.machineId === actor.machineId) });
-    }
-    const primaryIdx = all.findIndex((zone) => zone.machine.kind === "local");
-    const fallbackIdx = primaryIdx >= 0 ? primaryIdx : all.findIndex((zone) => zone.machine.id === "local");
-    const idx = fallbackIdx >= 0 ? fallbackIdx : 0;
-    if (all.length === 0) return [];
-    const primary = all[idx];
-    return [primary, ...all.filter((_, i) => i !== idx)];
-  };
+  const orderedZones = (): ZoneModel[] => buildOrderedZones(ir());
 
   const narrow = () => {
     const width = vpBox().width;
@@ -729,38 +746,10 @@ function FactoryDashboardCanvas(props: {
   };
   const worldWidth = () => (narrow() ? Math.max(320, Math.round(vpBox().width) - 32) : WORLD_WIDTH);
 
-  const topologySpecs = (): TopologyEdgeSpec[] => {
-    const specs: TopologyEdgeSpec[] = [];
-    for (const zone of orderedZones()) {
-      const mem = zoneMemory(zone.actors, ir().memories);
-      const memKey = mem ? `mem:${zone.machine.id}` : null;
-      const root = zone.actors.find(isOrcheActor);
-      if (root) {
-        if (memKey) specs.push({ zoneId: zone.machine.id, fromKey: memKey, toKey: `actor:${root.id}`, target: root, dashed: isDashedTopologyEdge(undefined, root) });
-        for (const worker of zone.actors) {
-          if (worker.id === root.id) continue;
-          const parent = zone.actors.find((item) => item.id === worker.parentId) ?? root;
-          specs.push({
-            zoneId: zone.machine.id,
-            fromKey: `actor:${parent.id}`,
-            toKey: `actor:${worker.id}`,
-            target: worker,
-            dashed: isDashedTopologyEdge(parent, worker),
-          });
-        }
-      } else if (zone.actors.length > 0) {
-        if (memKey) specs.push({ zoneId: zone.machine.id, fromKey: memKey, toKey: `actor:${zone.actors[0].id}`, target: zone.actors[0], dashed: isDashedTopologyEdge(undefined, zone.actors[0]) });
-        for (let i = 1; i < zone.actors.length; i++) {
-          const prev = zone.actors[i - 1];
-          const cur = zone.actors[i];
-          specs.push({ zoneId: zone.machine.id, fromKey: `actor:${prev.id}`, toKey: `actor:${cur.id}`, target: cur, dashed: isDashedTopologyEdge(prev, cur) });
-        }
-      }
-    }
-    return specs;
-  };
+  const topologySpecs = (): TopologyEdgeSpec[] => canvasTopologySpecs(ir());
 
   async function measureEdges() {
+    if (disposed) return;
     const measured: MeasuredEdge[] = [];
     const zoneOrigins = new Map<string, { readonly x: number; readonly y: number }>();
     for (const spec of topologySpecs()) {
@@ -784,7 +773,7 @@ function FactoryDashboardCanvas(props: {
       const ey = tm.pagePosition.y - origin.y;
       measured.push({ ...spec, sx, sy, ex, ey });
     }
-    edges.set(measured);
+    if (!disposed) edges.set(measured);
   }
 
   const setPanBoth = (x: number, y: number) => {
@@ -795,12 +784,12 @@ function FactoryDashboardCanvas(props: {
     panPos.set({ x, y });
   };
 
-  const handlePanEnd = (event: PanEvent) => {
+  const handlePanEnd = () => {
     panXAnim.extractOffset();
     panYAnim.extractOffset();
     void Promise.all([panXAnim.getValue(), panYAnim.getValue()]).then(([x, y]) => {
-      if (event.cancelled) return;
-      panPos.set({ x: Math.round(x), y: Math.round(y) });
+      // Always reflect post-drag pan, including cancelled pans (pan already moved visually).
+      if (!disposed) panPos.set({ x: Math.round(x), y: Math.round(y) });
     });
   };
 
@@ -832,7 +821,13 @@ function FactoryDashboardCanvas(props: {
     const dimmed = locFilter() !== "all" && locFilter() !== zoneId;
     const machineName = bossMachineName(zone.machine.id, zone.machine.rawName || zone.machine.ownerLabel);
     const root = zone.actors.find(isOrcheActor);
-    const workers = root ? zone.actors.filter((actor) => actor.id !== root.id) : zone.actors;
+    const managedWorkers = zone.actors.filter((actor) =>
+      actor.id !== root?.id && !isExternalHcActor(actor)
+    );
+    const externalActors = zone.actors.filter(isExternalHcActor);
+    const extExpanded = expandedExternal()[zoneId] === true;
+    const extSlice = visibleZoneExternalActors(externalActors, extExpanded);
+    const hasManagedSection = root !== undefined || managedWorkers.length > 0;
     const zoneSize = zoneSizes()[zoneId] ?? { width: 560, height: 600 };
 
     const renderCard = (actor: SceneActorIR, inSubGrid: boolean) => (
@@ -841,6 +836,7 @@ function FactoryDashboardCanvas(props: {
       >
         <P2TaskCard
           actor={actor}
+          factoryName={actor.factoryId !== undefined ? ir().factories.find((f) => f.id === actor.factoryId)?.name : undefined}
           nowMs={ir().generatedAtMs}
           detailMode={detailMode()}
           selected={selectedId() === actor.id}
@@ -939,17 +935,41 @@ function FactoryDashboardCanvas(props: {
           ) : null}
           {zone.actors.length === 0 ? (
             <Text class="text-(length:--text-label) text-ink-faint">当前没有进行中的事项。</Text>
-          ) : root ? (
-            <View class="flex-col gap-4">
-              {renderCard(root, false)}
-              {workers.length > 0 ? (
-                <View testID={`scene-sub-grid-${zoneId}`} class="mt-1.5 flex-row flex-wrap items-start gap-3">
-                  {workers.map((worker) => renderCard(worker, true))}
+          ) : (
+            <>
+              {root !== undefined ? (
+                <View class="flex-col gap-4">
+                  {renderCard(root, false)}
+                  {managedWorkers.length > 0 ? (
+                    <View testID={`scene-sub-grid-${zoneId}`} class="mt-1.5 flex-row flex-wrap items-start gap-3">
+                      {managedWorkers.map((worker) => renderCard(worker, true))}
+                    </View>
+                  ) : null}
+                </View>
+              ) : managedWorkers.length > 0 ? (
+                <View class="flex-col gap-4">{managedWorkers.map((worker) => renderCard(worker, false))}</View>
+              ) : null}
+              {externalActors.length > 0 ? (
+                <View
+                  testID={`scene-external-section-${zoneId}`}
+                  class={`flex-col gap-3 ${hasManagedSection ? "mt-4" : ""}`}
+                >
+                  {extSlice.visible.map((actor) => renderCard(actor, false))}
+                  {externalActors.length > 3 ? (
+                    <Button
+                      testID={`scene-external-toggle-${zoneId}`}
+                      accessibilityLabel={extSlice.hiddenCount > 0 ? `展开其余 ${extSlice.hiddenCount} 个外部终端会话` : "收起外部终端会话"}
+                      onPress={() => expandedExternal.set({ ...expandedExternal(), [zoneId]: !extExpanded })}
+                      class={`self-start rounded-(--radius-full) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+                    >
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        {extSlice.hiddenCount > 0 ? `还有 ${extSlice.hiddenCount} 个外部终端会话 · 点击展开` : "收起外部终端会话"}
+                      </Text>
+                    </Button>
+                  ) : null}
                 </View>
               ) : null}
-            </View>
-          ) : (
-            <View class="flex-col gap-4">{workers.map((worker) => renderCard(worker, false))}</View>
+            </>
           )}
         </View>
       </View>
@@ -971,16 +991,17 @@ function FactoryDashboardCanvas(props: {
         >
           <Button
             testID="scene-loc-filter-all"
-            accessibilityLabel={`全部位置 (${ir().machines.length})`}
+            accessibilityLabel={`全部位置 (${orderedZones().length})`}
             accessibilityState={{ selected: locFilter() === "all" }}
             onPress={() => locFilter.set("all")}
             class={`rounded-(--radius-full) border px-2.5 py-1 ${locFilter() === "all" ? "border-accent bg-bubble" : "border-edge bg-surface-raised"}`}
           >
             <Text class={`text-(length:--text-label) ${locFilter() === "all" ? "text-accent" : "text-ink-dim"}`}>
-              {`全部位置 (${ir().machines.length})`}
+              {`全部位置 (${orderedZones().length})`}
             </Text>
           </Button>
-          {ir().machines.map((machine) => {
+          {orderedZones().map((zone) => {
+            const machine = zone.machine;
             const active = () => locFilter() === machine.id;
             const label = bossMachineName(machine.id, machine.rawName || machine.ownerLabel);
             return (
@@ -1122,6 +1143,75 @@ function FactoryDashboardCanvas(props: {
       </View>
     </View>
   );
+}
+
+function buildOrderedZones(ir: FactorySceneIR): ZoneModel[] {
+  const all: ZoneModel[] = [];
+  const seen = new Set<string>();
+  for (const machine of ir.machines) {
+    if (seen.has(machine.id)) continue;
+    seen.add(machine.id);
+    all.push({ machine, actors: ir.actors.filter((actor) => actor.machineId === machine.id) });
+  }
+  for (const actor of ir.actors) {
+    if (seen.has(actor.machineId)) continue;
+    seen.add(actor.machineId);
+    all.push({
+      machine: machineForActor(actor, ir.machines),
+      actors: ir.actors.filter((item) => item.machineId === actor.machineId),
+    });
+  }
+  const primaryIdx = all.findIndex((zone) => zone.machine.kind === "local");
+  const fallbackIdx = primaryIdx >= 0 ? primaryIdx : all.findIndex((zone) => zone.machine.id === "local");
+  const idx = fallbackIdx >= 0 ? fallbackIdx : 0;
+  if (all.length === 0) return [];
+  const primary = all[idx];
+  return [primary, ...all.filter((_, i) => i !== idx)];
+}
+
+export const orderedSceneZones = buildOrderedZones;
+
+export function canvasTopologySpecs(ir: FactorySceneIR): TopologyEdgeSpec[] {
+  const specs: TopologyEdgeSpec[] = [];
+  for (const zone of buildOrderedZones(ir)) {
+    const zoneId = zone.machine.id;
+    const mem = zoneMemory(zone.actors, ir.memories);
+    const memKey = mem ? `mem:${zoneId}` : null;
+    const root = zone.actors.find(isOrcheActor);
+    if (root) {
+      if (memKey) {
+        specs.push({ zoneId, fromKey: memKey, toKey: `actor:${root.id}`, target: root, dashed: isDashedTopologyEdge(undefined, root) });
+      }
+      for (const worker of zone.actors) {
+        // Never fan out from an orche to external_hc sessions; only managed subagent children.
+        if (worker.id === root.id || isExternalHcActor(worker)) continue;
+        const explicitParent = worker.parentId !== undefined
+          ? zone.actors.find((item) => item.id === worker.parentId && !isExternalHcActor(item))
+          : undefined;
+        if (worker.kind !== "managed_subagent" && explicitParent === undefined) continue;
+        const parent = explicitParent ?? root;
+        specs.push({
+          zoneId,
+          fromKey: `actor:${parent.id}`,
+          toKey: `actor:${worker.id}`,
+          target: worker,
+          dashed: isDashedTopologyEdge(parent, worker),
+        });
+      }
+    } else if (zone.actors.length > 0 && memKey) {
+      const first = zone.actors[0];
+      specs.push({ zoneId, fromKey: memKey, toKey: `actor:${first.id}`, target: first, dashed: isDashedTopologyEdge(undefined, first) });
+    }
+  }
+  return specs;
+}
+
+export function visibleZoneExternalActors(
+  externalActors: readonly SceneActorIR[],
+  expanded: boolean,
+): { readonly visible: readonly SceneActorIR[]; readonly hiddenCount: number } {
+  if (expanded || externalActors.length <= 3) return { visible: externalActors, hiddenCount: 0 };
+  return { visible: externalActors.slice(0, 3), hiddenCount: externalActors.length - 3 };
 }
 
 const FACTORY_DASHBOARD: SceneRenderer = {

@@ -4,7 +4,7 @@ import type {
   CanvasNodeStatus,
   FactoryClusterItem,
 } from "./console-state-v3";
-import type { MindcoreNodeSnapshot } from "./console-state-ports";
+import type { MindcoreCandidateItem, MindcoreNodeSnapshot } from "./console-state-ports";
 import type {
   FactorySceneIR,
   PetCue,
@@ -130,11 +130,22 @@ export function formatSceneElapsed(createdMs: number | null | undefined, nowMs: 
   return hours > 0 ? `${String(hours).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-/** Projects scene snapshot memories into console mind snapshots keyed by hub/factory scope. */
+/**
+ * Merges scene snapshot memories into existing console mind snapshots keyed by
+ * hub/factory scope, preserving prior identity metadata and merging candidates by id.
+ */
 export function hydrateMindsFromScene(
   memories: readonly SceneMemoryIR[],
+  existing: Readonly<Record<string, MindcoreNodeSnapshot>> = {},
 ): Readonly<Record<string, MindcoreNodeSnapshot>> {
   const result: Record<string, MindcoreNodeSnapshot> = {};
+  for (const [key, snapshot] of Object.entries(existing)) {
+    result[key] = {
+      ...snapshot,
+      cognitionNotes: [...snapshot.cognitionNotes],
+      candidates: snapshot.candidates.map((candidate) => ({ ...candidate })),
+    };
+  }
   for (const memory of memories) {
     const factoryId =
       memory.scope === "hub"
@@ -142,21 +153,28 @@ export function hydrateMindsFromScene(
         : memory.factoryId !== undefined && memory.factoryId.trim() !== ""
           ? memory.factoryId
           : memory.label;
-    result[factoryId] = {
-      id: `mind:${factoryId}`,
-      factoryId,
-      label: memory.label,
-      rev: memory.rev,
-      cognitionCount: memory.rememberedCount,
-      cognitionNotes: [...memory.notes],
-      candidates: memory.candidates.map((candidate) => ({
+    const prior = result[factoryId];
+    const candidateMap = new Map<string, MindcoreCandidateItem>();
+    for (const candidate of prior?.candidates ?? []) {
+      candidateMap.set(candidate.id, { ...candidate });
+    }
+    for (const candidate of memory.candidates) {
+      candidateMap.set(candidate.id, {
         id: candidate.id,
         principal: candidate.principal,
         source: candidate.source,
         kind: candidate.kind,
         text: candidate.summary,
         status: candidate.status,
-      })),
+      });
+    }
+    result[factoryId] = {
+      ...(prior ?? { id: `mind:${factoryId}`, factoryId }),
+      label: memory.label,
+      rev: memory.rev,
+      cognitionCount: memory.rememberedCount,
+      cognitionNotes: [...memory.notes],
+      candidates: [...candidateMap.values()],
       liveConnected: memory.liveConnected,
     };
   }

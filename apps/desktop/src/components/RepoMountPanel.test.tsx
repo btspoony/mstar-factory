@@ -61,3 +61,43 @@ test("attaches repos, surfaces gitignore warnings, verifies, detaches and closes
   await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
   expect(app.shows("id:repo-path-input")).toBe(false);
 });
+
+test("defaults binding to the selected factory, supports choosing another or none, and shows bound factory names", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
+
+  await fillAndAttach(app, "/tmp/alpha");
+  await app.waitUntil(
+    () => app.texts("id:repo-attach-log").join("").includes("repo_alpha:factory-1"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_alpha").join("").includes("绑定工厂：一号工厂 (factory-1)"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:repo-bind-factory-factory-2");
+  expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
+  await fillAndAttach(app, "/tmp/beta");
+  await app.waitUntil(
+    () => app.texts("id:repo-attach-log").join("").includes("repo_beta:factory-2"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_beta").join("").includes("绑定工厂：二号工厂 (factory-2)"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:repo-bind-factory-none");
+  expect(app.accessibility("id:repo-bind-factory-none")).toMatchObject({ selected: true });
+  await fillAndAttach(app, "/tmp/locked");
+  await app.waitUntil(
+    () => app.texts("id:repo-attach-log").join("").includes("repo_locked:none"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_locked").join("").includes("未绑定工厂"),
+    { timeout: 10000 },
+  );
+});
