@@ -14,35 +14,18 @@ import {
 
 const app = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (path) => readFileSync(join(app, path), "utf8");
+const COMPONENTS = "ReadinessHull PetDock ForemanConsole AppearanceSettings SoftStatusPill SoftAttentionQueue SoftDecisionPrompt SoftActivity SoftComposer ModelDrawer EngineSwitcher RepoMountPanel SceneRenderer WorkbenchRail MemoryPanel NodeInspectorDrawer OnboardingView".split(" ");
 const sources = () => [
   { path: "App.tsx", text: read("App.tsx") },
-  { path: "src/components/ReadinessHull.tsx", text: read("src/components/ReadinessHull.tsx") },
-  { path: "src/components/PetDock.tsx", text: read("src/components/PetDock.tsx") },
-  { path: "src/components/ForemanConsole.tsx", text: read("src/components/ForemanConsole.tsx") },
-  { path: "src/components/AppearanceSettings.tsx", text: read("src/components/AppearanceSettings.tsx") },
-  { path: "src/components/SoftStatusPill.tsx", text: read("src/components/SoftStatusPill.tsx") },
-  { path: "src/components/SoftAttentionQueue.tsx", text: read("src/components/SoftAttentionQueue.tsx") },
-  { path: "src/components/SoftDecisionPrompt.tsx", text: read("src/components/SoftDecisionPrompt.tsx") },
-  { path: "src/components/SoftActivity.tsx", text: read("src/components/SoftActivity.tsx") },
-  { path: "src/components/SoftComposer.tsx", text: read("src/components/SoftComposer.tsx") },
-  { path: "src/components/ModelDrawer.tsx", text: read("src/components/ModelDrawer.tsx") },
-  { path: "src/components/EngineSwitcher.tsx", text: read("src/components/EngineSwitcher.tsx") },
-  { path: "src/components/RepoMountPanel.tsx", text: read("src/components/RepoMountPanel.tsx") },
-  { path: "src/components/SceneRenderer.tsx", text: read("src/components/SceneRenderer.tsx") },
-  { path: "src/components/WorkbenchRail.tsx", text: read("src/components/WorkbenchRail.tsx") },
-  { path: "src/components/MemoryPanel.tsx", text: read("src/components/MemoryPanel.tsx") },
-  { path: "src/components/NodeInspectorDrawer.tsx", text: read("src/components/NodeInspectorDrawer.tsx") },
-  { path: "src/components/OnboardingView.tsx", text: read("src/components/OnboardingView.tsx") },
+  ...COMPONENTS.map((name) => ({ path: `src/components/${name}.tsx`, text: read(`src/components/${name}.tsx`) })),
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));
-const reportWith = ({ config = manifest(), theme = loadTheme(config.theme), designDark = parseDesign(read("../../DESIGN.dark.md")), source = sources() } = {}) =>
-  checkDesignContract({
-    theme,
-    designLight: parseDesign(read("../../DESIGN.md")),
-    designDark,
-    sources: source,
-  });
+const designLight = () => parseDesign(read("../../DESIGN.md"));
+const designDark = () => parseDesign(read("../../DESIGN.dark.md"));
+const hasDifference = (report, fragment) => report.differences.some((difference) => difference.includes(fragment));
+const reportWith = ({ config = manifest(), theme = loadTheme(config.theme), designDark: dark = designDark(), source = sources() } = {}) =>
+  checkDesignContract({ theme, designLight: designLight(), designDark: dark, sources: source });
 
 function checkManifest(config) {
   assert.equal(config.appearance, "dark", "nsh.json appearance must start dark");
@@ -77,7 +60,7 @@ test("the system-only appearance and a different configured theme are checked", 
     theme.cssVars.light.surface = "#000000";
     writeFileSync(alternate, JSON.stringify(theme));
     const report = checkManifest({ ...config, theme: alternate });
-    assert.ok(report.differences.some((difference) => difference.includes("theme light surface is #000000")));
+    assert.ok(hasDifference(report, "theme light surface is #000000"));
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -110,39 +93,26 @@ test("rendered Hub and update-error badges meet normal-text contrast in both the
 });
 
 test("a drifted value, an unknown token and a raw color are differences", () => {
-  const theme = JSON.parse(read("theme.json"));
+  const theme = loadTheme("theme.json");
   theme.cssVars.dark.surface = "#000000";
   const hull = sources()[1].text.replace(/text-positive/g, "text-carbon-drift");
   const report = reportWith({
     theme,
     source: [{ path: "src/components/ReadinessHull.tsx", text: `${hull}\n// #ffffff` }],
   });
-  assert.ok(report.differences.some((difference) => difference.includes("theme dark surface is #000000")));
-  assert.ok(report.differences.some((difference) => difference.includes("unmatched color utility text-carbon-drift")));
-  assert.ok(report.differences.some((difference) => difference.includes("raw color #ffffff")));
+  assert.ok(hasDifference(report, "theme dark surface is #000000"));
+  assert.ok(hasDifference(report, "unmatched color utility text-carbon-drift"));
+  assert.ok(hasDifference(report, "raw color #ffffff"));
 });
 
 test("the Obsidian Carbon dark palette and paired light tokens match OD-D", () => {
   const expectedDark = {
-    "canvas-bg": "#090a0d",
-    "chrome-bg": "#0d0e12",
-    surface: "#121318",
-    "surface-raised": "#171920",
-    "surface-hover": "#1f222b",
-    "code-bg": "#0e1015",
-    edge: "#22252d",
-    "edge-strong": "#313540",
-    ink: "#f2f4f7",
-    "ink-dim": "#b4b9c4",
-    "ink-faint": "#767c8a",
-    accent: "#a9d5ff",
-    "primary-ink": "#0c1829",
-    "zone-bg": "rgba(16,17,22,0.88)",
-    "zone-local": "rgba(20,22,28,0.94)",
-    warn: "#ffcb93",
-    danger: "#ff9c9c",
-    focus: "#ffcb91",
-    positive: "#90e1c5",
+    "canvas-bg": "#090a0d", "chrome-bg": "#0d0e12", surface: "#121318",
+    "surface-raised": "#171920", "surface-hover": "#1f222b", "code-bg": "#0e1015",
+    edge: "#22252d", "edge-strong": "#313540", ink: "#f2f4f7",
+    "ink-dim": "#b4b9c4", "ink-faint": "#767c8a", accent: "#a9d5ff",
+    "primary-ink": "#0c1829", "zone-bg": "rgba(16,17,22,0.88)", "zone-local": "rgba(20,22,28,0.94)",
+    warn: "#ffcb93", danger: "#ff9c9c", focus: "#ffcb91", positive: "#90e1c5",
   };
   const theme = loadTheme(manifest().theme);
   for (const [token, value] of Object.entries(expectedDark)) {
@@ -152,11 +122,11 @@ test("the Obsidian Carbon dark palette and paired light tokens match OD-D", () =
   for (const appearance of ["light", "dark"]) {
     assert.deepEqual(Object.keys(theme.cssVars[appearance]).sort(), expectedTokens);
   }
-  const designLight = parseDesign(read("../../DESIGN.md"));
-  const designDark = parseDesign(read("../../DESIGN.dark.md"));
+  const light = designLight();
+  const dark = designDark();
   for (const token of COLOR_TOKENS) {
-    assert.equal(designDark.colors[token], theme.cssVars.dark[token], `DESIGN.dark ${token}`);
-    assert.equal(designLight.colors[token], theme.cssVars.light[token], `DESIGN.md ${token}`);
+    assert.equal(dark.colors[token], theme.cssVars.dark[token], `DESIGN.dark ${token}`);
+    assert.equal(light.colors[token], theme.cssVars.light[token], `DESIGN.md ${token}`);
   }
 });
 
@@ -165,17 +135,13 @@ test("new Obsidian Carbon tokens reject drift in theme.json and either DESIGN fi
   theme.cssVars.dark["surface-hover"] = "#223950";
   theme.cssVars.light["code-bg"] = "#11243d";
   const themeDrift = reportWith({ theme });
-  assert.ok(themeDrift.differences.some((difference) => difference.includes("theme dark surface-hover is #223950")));
-  assert.ok(themeDrift.differences.some((difference) => difference.includes("theme light code-bg is #11243d")));
+  assert.ok(hasDifference(themeDrift, "theme dark surface-hover is #223950"));
+  assert.ok(hasDifference(themeDrift, "theme light code-bg is #11243d"));
 
-  const designDark = parseDesign(read("../../DESIGN.dark.md"));
-  designDark.colors["zone-bg"] = "rgba(0,0,0,0.5)";
-  const darkDocDrift = reportWith({ designDark });
-  assert.ok(
-    darkDocDrift.differences.some((difference) =>
-      difference.includes("theme dark zone-bg is rgba(16,17,22,0.88), DESIGN zone-bg is rgba(0,0,0,0.5)"),
-    ),
-  );
+  const dark = designDark();
+  dark.colors["zone-bg"] = "rgba(0,0,0,0.5)";
+  const darkDocDrift = reportWith({ designDark: dark });
+  assert.ok(hasDifference(darkDocDrift, "theme dark zone-bg is rgba(16,17,22,0.88), DESIGN zone-bg is rgba(0,0,0,0.5)"));
 });
 
 test("new Obsidian Carbon color utilities and CSS variables are recognized", () => {
@@ -190,52 +156,50 @@ test("new Obsidian Carbon color utilities and CSS variables are recognized", () 
   const unknownVar = reportWith({
     source: [...sources(), { path: "src/components/BadVar.tsx", text: `${base}\n// var(--blue-wash)\n` }],
   });
-  assert.ok(unknownVar.differences.some((difference) => difference.includes("unknown runtime token --blue-wash")));
+  assert.ok(hasDifference(unknownVar, "unknown runtime token --blue-wash"));
 });
 
 test("an unmatched color utility is rejected while non-color utilities pass", () => {
   const hull = sources()[1].text.replace('class="flex-1', 'class="bg-red-500 text-sm ring-2 bg-cover flex-1');
   const report = reportWith({ source: [{ path: "src/components/ReadinessHull.tsx", text: hull }] });
-  assert.ok(report.differences.some((difference) => difference.includes("unmatched color utility bg-red-500")));
-  assert.ok(!report.differences.some((difference) => difference.includes("text-sm")));
-  assert.ok(!report.differences.some((difference) => difference.includes("ring-2")));
-  assert.ok(!report.differences.some((difference) => difference.includes("bg-cover")));
+  assert.ok(hasDifference(report, "unmatched color utility bg-red-500"));
+  assert.ok(!hasDifference(report, "text-sm"));
+  assert.ok(!hasDifference(report, "ring-2"));
+  assert.ok(!hasDifference(report, "bg-cover"));
 });
 
 test("token() calls count as color usage and unused color tokens fail closed", () => {
   const report = reportWith({
     source: [{ path: "src/components/TokenConsumer.tsx", text: `token("zone-bg") token('accent')` }],
   });
-  assert.ok(!report.differences.some((difference) => difference.includes("--zone-bg is not used")));
-  assert.ok(!report.differences.some((difference) => difference.includes("--accent is not used")));
-  assert.ok(report.differences.some((difference) => difference.includes("--canvas-bg is not used")));
+  assert.ok(!hasDifference(report, "--zone-bg is not used"));
+  assert.ok(!hasDifference(report, "--accent is not used"));
+  assert.ok(hasDifference(report, "--canvas-bg is not used"));
 });
 
 test("a color present in one appearance only is a difference in both directions", () => {
-  const theme = JSON.parse(read("theme.json"));
+  const theme = loadTheme("theme.json");
   theme.cssVars.dark.surface = "#17181c";
   theme.cssVars.dark.extra = "#123456";
   const extra = reportWith({ theme });
-  assert.ok(extra.differences.some((difference) => difference.includes("theme dark color extra")));
-  assert.ok(extra.differences.some((difference) => difference.includes("theme light is missing color extra")));
+  assert.ok(hasDifference(extra, "theme dark color extra"));
+  assert.ok(hasDifference(extra, "theme light is missing color extra"));
 
   delete theme.cssVars.dark.ink;
   const missing = reportWith({ theme });
-  assert.ok(missing.differences.some((difference) => difference.includes("theme dark is missing color ink")));
+  assert.ok(hasDifference(missing, "theme dark is missing color ink"));
 });
 
 test("an extra color in DESIGN.dark.md alone is a difference", () => {
-  const designDark = parseDesign(read("../../DESIGN.dark.md"));
-  designDark.colors.extra = "#123456";
-  const report = reportWith({ designDark });
-  assert.ok(
-    report.differences.some((difference) => difference.includes("DESIGN.dark.md color extra has no runtime token")),
-  );
+  const dark = designDark();
+  dark.colors.extra = "#123456";
+  const report = reportWith({ designDark: dark });
+  assert.ok(hasDifference(report, "DESIGN.dark.md color extra has no runtime token"));
 });
 
 test("a scalar missing from DESIGN.dark.md is a difference", () => {
-  const designDark = parseDesign(read("../../DESIGN.dark.md"));
-  delete designDark.rounded.sm;
-  const report = reportWith({ designDark });
-  assert.ok(report.differences.some((difference) => difference.includes("DESIGN.dark.md token rounded.sm is missing")));
+  const dark = designDark();
+  delete dark.rounded.sm;
+  const report = reportWith({ designDark: dark });
+  assert.ok(hasDifference(report, "DESIGN.dark.md token rounded.sm is missing"));
 });

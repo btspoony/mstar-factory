@@ -16,6 +16,8 @@ const WORKFLOWS = fileURLToPath(new URL("../../.github/workflows/", import.meta.
 const WORKFLOW = join(WORKFLOWS, "release.yml");
 const LINES = readFileSync(WORKFLOW, "utf8").split("\n");
 const STEP = /^      - (?:name|uses): /;
+const WORKFLOW_FILES = ["release.yml", "ci.yml", "macos.yml"];
+const APP = "apps/desktop/.nsh/out/Morning Star Factory.app";
 
 /** Every `node-version:` value a workflow sets up, so the workflows can be held to one Node. */
 function nodeVersions(file: string): string[] {
@@ -87,6 +89,16 @@ function runOf(name: string): string {
   return body.join("\n");
 }
 
+const RUN_GATE = runOf("Read and check the release version");
+const RUN_VERIFY = runOf("Verify the signed manifest with the release public key");
+const RUN_PUBLISH = runOf("Publish the release assets");
+const RUN_CLEANUP = runOf("Remove the temporary credentials and keychain");
+const RUN_SECRETS = runOf("Fail closed on missing secrets");
+const RUN_PACKAGE = runOf("Package, sign, notarize, staple and assess the app");
+const RUN_BUNDLE = runOf("Check packaged bundle compliance");
+const RUN_ARCHIVE = runOf("Archive the stapled app");
+const RUN_MANIFEST = runOf("Generate the signed manifest and the differential patch");
+
 interface Result {
   status: number | null;
   stdout: string;
@@ -126,6 +138,14 @@ function fixture(): Fixture {
       });
     },
   };
+}
+
+function withFixture<R>(f: Fixture, fn: (f: Fixture) => R): R {
+  try {
+    return fn(f);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
 }
 
 function writeApp(root: string, version: string, lock: string = version): void {
@@ -170,38 +190,16 @@ interface GateCase {
 it("fails closed on a failed release lookup and enforces strict semver", () => {
   const cases: GateCase[] = [
     { name: "first release", tag: "v0.1.0", version: "0.1.0", tags: "", exit: 0 },
-    {
-      name: "newer than the previous release",
-      tag: "v0.2.1",
-      version: "0.2.1",
-      tags: "v0.2.0\nv0.1.0",
-      exit: 0,
-      prev: "v0.2.0",
-    },
+    { name: "newer than the previous release", tag: "v0.2.1", version: "0.2.1", tags: "v0.2.0\nv0.1.0", exit: 0, prev: "v0.2.0" },
     { name: "lookup failure is not a first release", tag: "v0.2.1", version: "0.2.1", tags: "", lookupStatus: 1, exit: 1 },
     { name: "retries the current tag", tag: "v0.2.0", version: "0.2.0", tags: "v0.2.0", exit: 0 },
     { name: "older than the previous release", tag: "v0.1.5", version: "0.1.5", tags: "v0.2.0", exit: 1 },
     // The embedded release lock names the version the signed app displays: a tag and manifest
     // that agree with each other but not the lock must stop before packaging.
-    {
-      name: "a stale release lock",
-      tag: "v0.2.1",
-      version: "0.2.1",
-      lock: "0.2.0",
-      tags: "v0.2.0",
-      exit: 1,
-    },
+    { name: "a stale release lock", tag: "v0.2.1", version: "0.2.1", lock: "0.2.0", tags: "v0.2.0", exit: 1 },
     // A higher draft is not a release: the published tag stays the patch base, and the run is
     // not refused against a version nobody can download.
-    {
-      name: "a higher draft is not the patch base",
-      tag: "v0.2.1",
-      version: "0.2.1",
-      tags: "v0.9.0\nv0.2.0",
-      publishedTags: "v0.2.0",
-      exit: 0,
-      prev: "v0.2.0",
-    },
+    { name: "a higher draft is not the patch base", tag: "v0.2.1", version: "0.2.1", tags: "v0.9.0\nv0.2.0", publishedTags: "v0.2.0", exit: 0, prev: "v0.2.0" },
     { name: "older than a newer published release on retry", tag: "v0.2.0", version: "0.2.0", tags: "v0.3.0\nv0.2.0", exit: 1 },
     { name: "non-semver tag", tag: "v1.2", version: "1.2", tags: "v0.2.0", exit: 1 },
     { name: "leading zero in the core version", tag: "v01.2.0", version: "01.2.0", tags: "v0.2.0", exit: 1 },
@@ -209,21 +207,13 @@ it("fails closed on a failed release lookup and enforces strict semver", () => {
     { name: "leading zero in a numeric prerelease identifier", tag: "v0.2.1-rc.01", version: "0.2.1-rc.01", tags: "v0.2.0", exit: 1 },
     { name: "prerelease of an older core", tag: "v0.2.0-rc.1", version: "0.2.0-rc.1", tags: "v0.2.0", exit: 1 },
     { name: "release newer than its prerelease", tag: "v0.2.0", version: "0.2.0", tags: "v0.2.0-rc.1", exit: 0, prev: "v0.2.0-rc.1" },
-    {
-      name: "numeric prerelease identifiers order numerically",
-      tag: "v0.2.1-rc.10",
-      version: "0.2.1-rc.10",
-      tags: "v0.2.1-rc.2",
-      exit: 0,
-      prev: "v0.2.1-rc.2",
-    },
+    { name: "numeric prerelease identifiers order numerically", tag: "v0.2.1-rc.10", version: "0.2.1-rc.10", tags: "v0.2.1-rc.2", exit: 0, prev: "v0.2.1-rc.2" },
   ];
   for (const testCase of cases) {
-    const f = fixture();
-    try {
+    withFixture(fixture(), (f) => {
       writeApp(f.root, testCase.version, testCase.lock);
       f.stub("gh", GH_LIST_STUB);
-      const result = f.run(runOf("Read and check the release version"), {
+      const result = f.run(RUN_GATE, {
         GITHUB_REF_NAME: testCase.tag,
         GH_LOG: join(f.root, "gh.log"),
         GH_TAGS: testCase.tags,
@@ -243,9 +233,7 @@ it("fails closed on a failed release lookup and enforces strict semver", () => {
         }
       }
       if (testCase.lookupStatus === 1) expect(result.stdout).toContain("Could not list releases");
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
+    });
   }
 }, 60_000);
 
@@ -265,40 +253,34 @@ function rawPublicKey(): { publicKey: Buffer; privateKey: KeyObject } {
 }
 
 it("verifies the manifest with the app's configured public key", () => {
-  const f = fixture();
-  try {
+  withFixture(fixture(), (f) => {
     const pair = rawPublicKey();
     const manifest = Buffer.from(JSON.stringify({ id: "dev.42ch.mstar-factory", version: "0.2.1" }, null, 2));
     signedManifest(f.root, pair.publicKey, manifest);
     const framed = Buffer.concat([Buffer.from("nsh-updater-manifest\0", "utf8"), manifest]);
     writeFileSync(join(f.root, "release-assets/latest.json.sig"), `${sign(null, framed, pair.privateKey).toString("base64")}\n`);
-    const script = runOf("Verify the signed manifest with the release public key");
 
-    const good = f.run(script);
+    const good = f.run(RUN_VERIFY);
     expect(good.status, good.stderr).toBe(0);
     expect(good.stdout).toContain("verifies with the configured update public key");
 
     // A different valid key must not pass: this is the wrong-secret release the review found.
-    const other = rawPublicKey();
-    signedManifest(f.root, other.publicKey, manifest);
-    const wrongKey = f.run(script);
+    signedManifest(f.root, rawPublicKey().publicKey, manifest);
+    const wrongKey = f.run(RUN_VERIFY);
     expect(wrongKey.status).toBe(1);
     expect(wrongKey.stderr).toContain("does not verify");
 
     // The signature must cover these exact manifest bytes.
     signedManifest(f.root, pair.publicKey, Buffer.concat([manifest, Buffer.from("\n")]));
-    expect(f.run(script).status).toBe(1);
+    expect(f.run(RUN_VERIFY).status).toBe(1);
 
     // Clients trust nsh.json, so a committed .pub that disagrees must fail closed. The signature
     // is valid for the .pub here; only the divergence can reject it.
-    const divergent = rawPublicKey();
-    signedManifest(f.root, pair.publicKey, manifest, divergent.publicKey);
-    const disagreement = f.run(script);
+    signedManifest(f.root, pair.publicKey, manifest, rawPublicKey().publicKey);
+    const disagreement = f.run(RUN_VERIFY);
     expect(disagreement.status).toBe(1);
     expect(disagreement.stderr).toContain("differ");
-  } finally {
-    rmSync(f.root, { recursive: true, force: true });
-  }
+  });
 }, 60_000);
 
 /** `gh` for publication: `isDraft`, `assets` and the published tag list come from the
@@ -338,7 +320,8 @@ interface PublishCase {
 }
 
 it("publishes only a stubbed, complete, draft release and refuses a published one", () => {
-  const assets = "app-0.2.1-macos-aarch64.tar.gz\nlatest.json\nlatest.json.sig\napp-0.2.1-macos-aarch64.from-0.2.0.patch";
+  const assetNames = ["app-0.2.1-macos-aarch64.tar.gz", "latest.json", "latest.json.sig", "app-0.2.1-macos-aarch64.from-0.2.0.patch"];
+  const assets = assetNames.join("\n");
   const cases: PublishCase[] = [
     { name: "creates a draft, uploads and verifies, then publishes", state: "absent", exit: 0 },
     { name: "retries a draft in place", state: "draft", draft: "true", exit: 0 },
@@ -346,44 +329,21 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
     { name: "refuses to publish a release missing an asset", state: "absent", assets: "latest.json\nlatest.json.sig", exit: 1 },
     // Two tags landed together under the run-wide concurrency group: the newer one published
     // first, so the older run must not move `latest` back to itself.
-    {
-      name: "refuses to move latest backward after a newer release published",
-      state: "draft",
-      draft: "true",
-      tags: "v0.3.0\nv0.2.1",
-      publishedTags: "v0.3.0\nv0.2.1",
-      exit: 1,
-    },
+    { name: "refuses to move latest backward after a newer release published", state: "draft", draft: "true", tags: "v0.3.0\nv0.2.1", publishedTags: "v0.3.0\nv0.2.1", exit: 1 },
     // A higher draft does not block this tag: only a published release owns `latest`.
-    {
-      name: "ignores a higher draft",
-      state: "draft",
-      draft: "true",
-      tags: "v0.9.0\nv0.2.1",
-      publishedTags: "",
-      exit: 0,
-    },
-    {
-      name: "fails closed when the published set cannot be listed",
-      state: "draft",
-      draft: "true",
-      listStatus: 1,
-      exit: 1,
-    },
+    { name: "ignores a higher draft", state: "draft", draft: "true", tags: "v0.9.0\nv0.2.1", publishedTags: "", exit: 0 },
+    { name: "fails closed when the published set cannot be listed", state: "draft", draft: "true", listStatus: 1, exit: 1 },
   ];
   for (const testCase of cases) {
-    const f = fixture();
-    try {
+    withFixture(fixture(), (f) => {
       const dir = join(f.root, "release-assets");
       mkdirSync(dir);
-      for (const name of ["app-0.2.1-macos-aarch64.tar.gz", "latest.json", "latest.json.sig", "app-0.2.1-macos-aarch64.from-0.2.0.patch"]) {
-        writeFileSync(join(dir, name), "asset");
-      }
+      for (const name of assetNames) writeFileSync(join(dir, name), "asset");
       writeFileSync(join(f.root, "release-notes.md"), "- notes\n");
       f.stub("gh", GH_PUBLISH_STUB);
       writeApp(f.root, "0.2.1");
       // The publish step re-uses the version gate's semver script; produce it as the job does.
-      const gate = f.run(runOf("Read and check the release version"), {
+      const gate = f.run(RUN_GATE, {
         GITHUB_REF_NAME: "v0.2.1",
         GH_LOG: join(f.root, "gate-gh.log"),
         GH_TAGS: "",
@@ -391,7 +351,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
       });
       expect(gate.status, `${testCase.name}: ${gate.stderr}`).toBe(0);
       const log = join(f.root, "gh.log");
-      const result = f.run(runOf("Publish the release assets"), {
+      const result = f.run(RUN_PUBLISH, {
         TAG: "v0.2.1",
         VERSION: "0.2.1",
         ARCHIVE: "app-0.2.1-macos-aarch64.tar.gz",
@@ -424,9 +384,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
         expect(result.stdout).toContain("already published");
       }
       if (testCase.exit === 1) expect(publish).toBe(-1);
-      if (testCase.exit === 1 && testCase.state === "absent") {
-        expect(result.stdout).toContain("did not reach");
-      }
+      if (testCase.exit === 1 && testCase.state === "absent") expect(result.stdout).toContain("did not reach");
       if (testCase.exit === 1 && testCase.state === "draft") {
         // The draft's assets reached it; only the publication gate refused.
         expect(upload).toBeGreaterThanOrEqual(0);
@@ -434,9 +392,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
           testCase.listStatus ? "Could not list published releases" : "is not newer than the published v0.3.0",
         );
       }
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
+    });
   }
 }, 60_000);
 
@@ -446,34 +402,25 @@ it("removes the certificate and keychain even when import never finished", () =>
   expect(importBlock.indexOf('echo "MSTAR_CERT=')).toBeLessThan(importBlock.indexOf("security import"));
   expect(importBlock.indexOf('echo "MSTAR_KEYCHAIN=')).toBeLessThan(importBlock.indexOf("security create-keychain"));
 
-  const cleanup = stepBlock("Remove the temporary credentials and keychain");
-  expect(cleanup.join("\n")).toContain("if: always()");
-  expect(cleanup.join("\n")).toContain("MSTAR_CERT");
-  expect(cleanup.join("\n")).toContain("security delete-keychain");
+  const cleanup = stepBlock("Remove the temporary credentials and keychain").join("\n");
+  for (const fragment of ["if: always()", "MSTAR_CERT", "security delete-keychain"]) expect(cleanup).toContain(fragment);
 
-  const f = fixture();
-  try {
+  withFixture(fixture(), (f) => {
     const cert = join(f.root, "developer-id.p12");
     const keychain = join(f.root, "release.keychain-db");
     const log = join(f.root, "security.log");
     writeFileSync(cert, "certificate");
     writeFileSync(keychain, "keychain");
     f.stub("security", `#!/bin/sh\nprintf '%s\\n' "$*" >> "$SECURITY_LOG"\nexit 0\n`);
-    const result = f.run(runOf("Remove the temporary credentials and keychain"), {
-      MSTAR_CERT: cert,
-      MSTAR_KEYCHAIN: keychain,
-      SECURITY_LOG: log,
-    });
+    const result = f.run(RUN_CLEANUP, { MSTAR_CERT: cert, MSTAR_KEYCHAIN: keychain, SECURITY_LOG: log });
     expect(result.status, result.stderr).toBe(0);
     expect(existsSync(cert)).toBe(false);
     expect(readFileSync(log, "utf8")).toContain(`delete-keychain ${keychain}`);
 
     // No exported paths: cleanup must still succeed rather than fail on an empty argument.
-    const bare = f.run(runOf("Remove the temporary credentials and keychain"), { MSTAR_CERT: "", MSTAR_KEYCHAIN: "" });
+    const bare = f.run(RUN_CLEANUP, { MSTAR_CERT: "", MSTAR_KEYCHAIN: "" });
     expect(bare.status, bare.stderr).toBe(0);
-  } finally {
-    rmSync(f.root, { recursive: true, force: true });
-  }
+  });
 }, 60_000);
 
 it("keeps signing secrets out of the job environment and fails closed without one", () => {
@@ -497,53 +444,41 @@ it("keeps signing secrets out of the job environment and fails closed without on
     expect(jobEnv, `${name} must not be job-wide`).not.toContain(name);
   }
 
-  const f = fixture();
-  try {
-    const script = runOf("Fail closed on missing secrets");
+  withFixture(fixture(), (f) => {
     const complete = {
       MSTAR_UPDATE_SECRET: "secret",
       APPLE_CERTIFICATE_BASE64: "certificate",
       APPLE_CERTIFICATE_PASSWORD: "password",
       APPLE_SIGNING_IDENTITY: "Developer ID Application: Test (TEAMID)",
     };
-    const completeRun = f.run(script, complete);
+    const completeRun = f.run(RUN_SECRETS, complete);
     expect(completeRun.status, completeRun.stderr).toBe(0);
-    const missing = f.run(script, { ...complete, MSTAR_UPDATE_SECRET: "" });
+    const missing = f.run(RUN_SECRETS, { ...complete, MSTAR_UPDATE_SECRET: "" });
     expect(missing.status).toBe(1);
     expect(missing.stdout).toContain("Release needs the MSTAR_UPDATE_SECRET secret");
-  } finally {
-    rmSync(f.root, { recursive: true, force: true });
-  }
+  });
 });
 
 it("fetches the LFS icon and proves the branded Dock icon on the release path", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   // actions/checkout leaves LFS pointers by default, and this icon feeds `nsh package`.
   expect(text).toContain("lfs: true");
-  const run = runOf("Package, sign, notarize, staple and assess the app");
-  expect(run).toContain("file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'");
-  expect(run).toContain('plutil -extract CFBundleIconFile raw "$APP/Contents/Info.plist"');
-  expect(run).toContain('test -f "$APP/Contents/Resources/AppIcon.icns"');
+  expect(RUN_PACKAGE).toContain("file apps/desktop/assets/app-icon.png | grep -q 'PNG image data'");
+  expect(RUN_PACKAGE).toContain('plutil -extract CFBundleIconFile raw "$APP/Contents/Info.plist"');
+  expect(RUN_PACKAGE).toContain('test -f "$APP/Contents/Resources/AppIcon.icns"');
 });
 
 it("keeps the signing stages in order and pins NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');
   // Release runs on the same Node as PR CI; a lone bump in one workflow must fail here.
-  const releaseNode = nodeVersions("release.yml");
-  const ciNode = nodeVersions("ci.yml");
-  const macosNode = nodeVersions("macos.yml");
-  expect(releaseNode.length).toBeGreaterThan(0);
-  expect(ciNode.length).toBeGreaterThan(0);
-  expect(macosNode.length).toBeGreaterThan(0);
-  expect(new Set([...releaseNode, ...ciNode, ...macosNode]).size).toBe(1);
-  const releaseNsh = nshVersions("release.yml");
-  const ciNsh = nshVersions("ci.yml");
-  const macosNsh = nshVersions("macos.yml");
-  expect(releaseNsh.length).toBeGreaterThan(0);
-  expect(ciNsh.length).toBeGreaterThan(0);
-  expect(macosNsh.length).toBeGreaterThan(0);
-  expect(new Set([...releaseNsh, ...ciNsh, ...macosNsh]).size).toBe(1);
+  for (const versions of [nodeVersions, nshVersions]) {
+    const perFile = WORKFLOW_FILES.map((file) => versions(file));
+    for (const [index, pins] of perFile.entries()) {
+      expect(pins.length, `${WORKFLOW_FILES[index]} pins`).toBeGreaterThan(0);
+    }
+    expect(new Set(perFile.flat()).size).toBe(1);
+  }
   expect(text).toContain("version: v0.11.0");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
@@ -568,15 +503,13 @@ it("keeps the signing stages in order and pins NSH", () => {
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });
 
-const APP = "apps/desktop/.nsh/out/Morning Star Factory.app";
-
-function bundleFixture(capabilities: Record<string, unknown> = {
-  application: true,
-  windows: { kinds: ["normal", "overlay"], overlay: true },
-  process: { execute: [], exit: false, env: [] },
-  fs: { read: ["${dataDir}"], write: ["${dataDir}"] },
+const BASE_CAPABILITIES = {
+  application: true, windows: { kinds: ["normal", "overlay"], overlay: true },
+  process: { execute: [], exit: false, env: [] }, fs: { read: ["${dataDir}"], write: ["${dataDir}"] },
   network: { hosts: [], http: [] },
-}): Fixture {
+};
+
+function bundleFixture(capabilities: Record<string, unknown> = BASE_CAPABILITIES): Fixture {
   const f = fixture();
   const app = join(f.root, APP);
   const resources = join(app, "Contents/Resources/nsh");
@@ -607,30 +540,16 @@ it("checks the packaged bundle compliance after packaging and before archiving",
   const archiveStep = stepStart("Archive the stapled app");
   expect(complianceStep).toBeGreaterThan(packageStep);
   expect(complianceStep).toBeLessThan(archiveStep);
-  const run = runOf("Check packaged bundle compliance");
 
-  const compliant = bundleFixture();
-  try {
-    const result = compliant.run(run);
+  withFixture(bundleFixture(), (f) => {
+    const result = f.run(RUN_BUNDLE);
     expect(result.status, result.stderr).toBe(0);
-  } finally {
-    rmSync(compliant.root, { recursive: true, force: true });
-  }
-
-  const widened = bundleFixture({
-    application: true,
-    windows: { kinds: ["normal", "overlay"], overlay: true },
-    process: { execute: [], exit: false, env: [] },
-    fs: { read: ["${dataDir}", "/etc"], write: ["${dataDir}"] },
-    network: { hosts: [], http: [] },
   });
-  try {
-    const result = widened.run(run);
+  withFixture(bundleFixture({ ...BASE_CAPABILITIES, fs: { read: ["${dataDir}", "/etc"], write: ["${dataDir}"] } }), (f) => {
+    const result = f.run(RUN_BUNDLE);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("FAIL capabilities.fs");
-  } finally {
-    rmSync(widened.root, { recursive: true, force: true });
-  }
+  });
 }, 60_000);
 
 /** `uname -m` is stubbed per machine; the archive step must map it to the updater's key. */
@@ -642,10 +561,7 @@ const ARCHIVE_MACHINES = [
 function archiveFixture(machine: string): Fixture {
   const f = fixture();
   mkdirSync(join(f.root, APP), { recursive: true });
-  writeFileSync(
-    join(f.root, "apps/desktop/nsh.json"),
-    JSON.stringify({ name: "Morning Star Factory", version: "0.2.1" }),
-  );
+  writeFileSync(join(f.root, "apps/desktop/nsh.json"), JSON.stringify({ name: "Morning Star Factory", version: "0.2.1" }));
   f.stub("uname", `#!/bin/sh\nprintf '%s\\n' '${machine}'\n`);
   return f;
 }
@@ -658,19 +574,15 @@ function exportedEnv(root: string): Record<string, string> {
 }
 
 it("archives the stapled app under the updater's macos-<arch> key and exports the platform", () => {
-  const script = runOf("Archive the stapled app");
   for (const { machine, arch } of ARCHIVE_MACHINES) {
-    const f = archiveFixture(machine);
-    try {
-      const result = f.run(script, { VERSION: "0.2.1" });
+    withFixture(archiveFixture(machine), (f) => {
+      const result = f.run(RUN_ARCHIVE, { VERSION: "0.2.1" });
       expect(result.status, result.stderr).toBe(0);
       expect(exportedEnv(f.root)).toMatchObject({
         ARCHIVE: `Morning-Star-Factory-0.2.1-macos-${arch}.tar.gz`,
         PLATFORM: `macos-${arch}`,
       });
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
+    });
   }
 }, 60_000);
 
@@ -718,9 +630,28 @@ interface DownloadCase {
   previous: string;
 }
 
+/** Archives the fixture app, then runs the manifest step with the download stubs and given env. */
+function runManifestStep(f: Fixture, env: Record<string, string>): Result {
+  f.stub("gh", GH_DOWNLOAD_STUB);
+  f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
+  f.stub(
+    "nsh",
+    `#!/bin/sh\n${env.NSH_LOG ? `printf '%s\\n' "$*" >> "$NSH_LOG"\n` : ""}printf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`,
+  );
+  const archived = f.run(RUN_ARCHIVE, { VERSION: "0.2.1" });
+  expect(archived.status, archived.stderr).toBe(0);
+  return f.run(RUN_MANIFEST, {
+    ...exportedEnv(f.root),
+    PREV_TAG: "v0.1.0",
+    TAG: "v0.2.0",
+    GITHUB_REPOSITORY: "btspoony/mstar-factory",
+    MSTAR_UPDATE_SECRET: "test-secret",
+    GH_LOG: join(f.root, "gh.log"),
+    ...env,
+  });
+}
+
 it("selects the previous release archive from the asset list and normalizes the legacy arm64 name", () => {
-  const archive = runOf("Archive the stapled app");
-  const manifest = runOf("Generate the signed manifest and the differential patch");
   const cases: DownloadCase[] = [
     {
       name: "aarch64 archive",
@@ -745,89 +676,35 @@ it("selects the previous release archive from the asset list and normalizes the 
     },
   ];
   for (const { name, machine, assets, selected, previous } of cases) {
-    const f = archiveFixture(machine);
-    try {
-      f.stub("gh", GH_DOWNLOAD_STUB);
-      f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
-      f.stub(
-        "nsh",
-        `#!/bin/sh\nprintf '%s\\n' "$*" >> "$NSH_LOG"\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`,
-      );
-      const archived = f.run(archive, { VERSION: "0.2.1" });
-      expect(archived.status, archived.stderr).toBe(0);
-      const result = f.run(manifest, {
-        ...exportedEnv(f.root),
-        PREV_TAG: "v0.1.0",
-        TAG: "v0.2.0",
-        GITHUB_REPOSITORY: "btspoony/mstar-factory",
-        MSTAR_UPDATE_SECRET: "test-secret",
-        GH_LOG: join(f.root, "gh.log"),
-        GH_ASSETS: assets,
-        NSH_LOG: join(f.root, "nsh.log"),
-      });
+    withFixture(archiveFixture(machine), (f) => {
+      const result = runManifestStep(f, { GH_ASSETS: assets, NSH_LOG: join(f.root, "nsh.log") });
       expect(result.status, `${name}: ${result.stderr}`).toBe(0);
       const calls = readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n");
       expect(calls, name).toEqual([
         "release view v0.1.0 --json assets --jq .assets[].name",
         `release download v0.1.0 --pattern ${selected} --dir previous`,
       ]);
-      expect(readFileSync(join(f.root, "nsh.log"), "utf8"), name).toContain(
-        `--previous previous/${previous}`,
-      );
+      expect(readFileSync(join(f.root, "nsh.log"), "utf8"), name).toContain(`--previous previous/${previous}`);
       expect(existsSync(join(f.root, "previous", selected)), name).toBe(selected === previous);
-    } finally {
-      rmSync(f.root, { recursive: true, force: true });
-    }
+    });
   }
 }, 60_000);
 
 it("fails the manifest step when no previous release archive matches any pattern", () => {
-  const archive = runOf("Archive the stapled app");
-  const manifest = runOf("Generate the signed manifest and the differential patch");
-  const f = archiveFixture("arm64");
-  try {
-    f.stub("gh", GH_DOWNLOAD_STUB);
-    f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
-    f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
-    const archived = f.run(archive, { VERSION: "0.2.1" });
-    expect(archived.status, archived.stderr).toBe(0);
-    const result = f.run(manifest, {
-      ...exportedEnv(f.root),
-      PREV_TAG: "v0.1.0",
-      TAG: "v0.2.0",
-      GITHUB_REPOSITORY: "btspoony/mstar-factory",
-      MSTAR_UPDATE_SECRET: "test-secret",
-      GH_LOG: join(f.root, "gh.log"),
-      GH_ASSETS: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz latest.json",
-    });
+  withFixture(archiveFixture("arm64"), (f) => {
+    const result = runManifestStep(f, { GH_ASSETS: "Morning-Star-Factory-0.1.0-macos-x86_64.tar.gz latest.json" });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("::error::");
     expect(result.stderr).toContain("v0.1.0");
     expect(result.stderr).toContain("*-macos-aarch64.tar.gz");
     expect(result.stderr).toContain("*-macos-arm64.tar.gz");
     expect(readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n")).toHaveLength(1);
-  } finally {
-    rmSync(f.root, { recursive: true, force: true });
-  }
+  });
 }, 60_000);
 
 it("reports the captured gh error when the previous release assets cannot be listed", () => {
-  const archive = runOf("Archive the stapled app");
-  const manifest = runOf("Generate the signed manifest and the differential patch");
-  const f = archiveFixture("arm64");
-  try {
-    f.stub("gh", GH_DOWNLOAD_STUB);
-    f.stub("git", `#!/bin/sh\nprintf '%s\\n' "- a change"\n`);
-    f.stub("nsh", `#!/bin/sh\nprintf '{}' > release-assets/latest.json\nprintf 'sig' > release-assets/latest.json.sig\n`);
-    const archived = f.run(archive, { VERSION: "0.2.1" });
-    expect(archived.status, archived.stderr).toBe(0);
-    const result = f.run(manifest, {
-      ...exportedEnv(f.root),
-      PREV_TAG: "v0.1.0",
-      TAG: "v0.2.0",
-      GITHUB_REPOSITORY: "btspoony/mstar-factory",
-      MSTAR_UPDATE_SECRET: "test-secret",
-      GH_LOG: join(f.root, "gh.log"),
+  withFixture(archiveFixture("arm64"), (f) => {
+    const result = runManifestStep(f, {
       GH_ASSETS: "Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz latest.json",
       GH_VIEW_ERROR: "HTTP 503: Service Unavailable",
     });
@@ -836,7 +713,5 @@ it("reports the captured gh error when the previous release assets cannot be lis
     expect(result.stderr).toContain("HTTP 503: Service Unavailable");
     expect(result.stderr).not.toContain("No previous release archive");
     expect(readFileSync(join(f.root, "gh.log"), "utf8").trim().split("\n")).toHaveLength(1);
-  } finally {
-    rmSync(f.root, { recursive: true, force: true });
-  }
+  });
 }, 60_000);

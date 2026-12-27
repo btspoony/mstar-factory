@@ -71,19 +71,8 @@ it("signs latest.json and writes a patch from the previous archive locally", () 
 
     const app = join(root, "app");
     mkdirSync(app);
-    writeFileSync(
-      join(app, "nsh.json"),
-      JSON.stringify(
-        {
-          name: "Morning Star Factory",
-          id: "dev.42ch.mstar-factory",
-          version: "0.2.0",
-          updater: { github: "btspoony/mstar-factory", publicKey },
-        },
-        null,
-        2,
-      ),
-    );
+    const entry = { name: "Morning Star Factory", id: "dev.42ch.mstar-factory", version: "0.2.0", updater: { github: "btspoony/mstar-factory", publicKey } };
+    writeFileSync(join(app, "nsh.json"), JSON.stringify(entry, null, 2));
     writeFileSync(join(app, "App.tsx"), "export default function App() {\n  return null;\n}\n");
 
     const assets = join(root, "assets");
@@ -94,44 +83,35 @@ it("signs latest.json and writes a patch from the previous archive locally", () 
     writeFileSync(notes, "What changed in 0.2.0.\n");
 
     const out = join(root, "out");
-    nsh([
-      "update-manifest",
-      current,
-      "--previous",
-      previous,
-      "--key",
-      join(keys, "test.secret"),
-      "--notes",
-      notes,
-      "--entry",
-      app,
-      "--base-url",
-      BASE_URL,
-      "-o",
-      out,
-    ]);
+    nsh(["update-manifest", current, "--previous", previous, "--key", join(keys, "test.secret"), "--notes", notes, "--entry", app, "--base-url", BASE_URL, "-o", out]);
 
     const manifestPath = join(out, "latest.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Manifest;
-    expect(manifest.id).toBe("dev.42ch.mstar-factory");
-    expect(manifest.version).toBe("0.2.0");
-    expect(manifest.notes).toBe("What changed in 0.2.0.\n");
+    expect(manifest).toMatchObject({
+      id: "dev.42ch.mstar-factory",
+      version: "0.2.0",
+      notes: "What changed in 0.2.0.\n",
+    });
 
     // Only the archive's platform key exists; a `uname -m` name would break updater lookup.
     expect(Object.keys(manifest.platforms)).toEqual([PLATFORM]);
     const platform = manifest.platforms[PLATFORM];
     if (!platform) throw new Error(`latest.json has no ${PLATFORM} platform`);
-    expect(platform.url).toBe(`${BASE_URL}/Morning-Star-Factory-0.2.0-${PLATFORM}.tar.gz`);
-    expect(platform.sha256).toBe(sha256(current));
-    expect(platform.size).toBe(statSync(current).size);
+    expect(platform).toMatchObject({
+      url: `${BASE_URL}/Morning-Star-Factory-0.2.0-${PLATFORM}.tar.gz`,
+      sha256: sha256(current),
+      size: statSync(current).size,
+    });
 
     const patch = join(out, `Morning-Star-Factory-0.2.0-${PLATFORM}.from-0.1.0.patch`);
     const [delta] = platform.deltas;
     if (!delta) throw new Error("latest.json offers no delta");
-    expect(delta.from).toBe("0.1.0");
-    expect(delta.url).toBe(`${BASE_URL}/${basename(patch)}`);
-    expect(delta.sha256).toBe(sha256(patch));
-    expect(delta.size).toBe(statSync(patch).size);
+    expect(delta).toMatchObject({
+      from: "0.1.0",
+      url: `${BASE_URL}/${basename(patch)}`,
+      sha256: sha256(patch),
+      size: statSync(patch).size,
+    });
     // Both digests describe the patched trees, not the archive files: base is the installed
     // 0.1.0 tree and result the 0.2.0 tree the patch yields.
     expect(delta.base).toMatch(/^[0-9a-f]{64}$/);
