@@ -295,6 +295,21 @@ test("projectSceneIr memory projection uses resolved map key when snapshot facto
   }
 });
 
+test("projectSceneIr projects hub-keyed mind snapshots as hub-scope memories", () => {
+  const ir = projectSceneIr({
+    ...BASE_INPUT,
+    mindsByFactory: {
+      hub: { ...makeMind("hub", 13), factoryId: "hub" },
+    },
+  });
+  const memory = ir.memories.find((item) => item.rev === 13);
+  expect(memory?.scope).toBe("hub");
+  expect(memory?.factoryId).toBeUndefined();
+  for (const candidate of memory?.candidates ?? []) {
+    expect(candidate.scope).toBe("hub");
+  }
+});
+
 test("hydrateMindsFromScene maps hub and factory memories into console mind snapshots", () => {
   const hydrated = hydrateMindsFromScene([
     {

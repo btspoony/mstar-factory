@@ -610,8 +610,8 @@ test("takeover rolls back local taking_over state and shows notice when hub setT
     { timeout: 10000 },
   );
   expect(app.shows("id:taking-over-banner")).toBe(false);
-  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
-  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.count("id:scene-actor-handback-factory-1:wk-1")).toBe(0);
+  expect(app.count("id:scene-actor-takeover-factory-1:wk-1")).toBe(0);
   expect(app.texts("id:inspector-action-notice").join("\n")).toContain("接管状态未获同步确认，已恢复团队自动处理。");
   expect(app.texts("id:hub-composer-status").join("\n")).toContain("接管状态未获同步确认，已恢复团队自动处理。");
   expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
@@ -635,8 +635,8 @@ test("takeover rolls back local taking_over state and shows notice when hub setT
     { timeout: 10000 },
   );
   expect(app.shows("id:taking-over-banner")).toBe(false);
-  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
-  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.count("id:scene-actor-handback-factory-1:wk-1")).toBe(0);
+  expect(app.count("id:scene-actor-takeover-factory-1:wk-1")).toBe(0);
   expect(app.texts("id:inspector-action-notice").join("\n")).toContain("接管同步发生异常，已恢复团队自动处理，请稍后重试。");
   expect(app.texts("id:hub-composer-status").join("\n")).toContain("接管同步发生异常，已恢复团队自动处理，请稍后重试。");
   expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
@@ -650,31 +650,31 @@ test("external_hc takeover and handback clear every written key when factoryId i
   await app.press("id:harness-herdr-ok");
   await app.press("id:harness-external-terminals");
   const externalId = "external:local:ext-term-1";
-  await app.waitUntil(() => app.shows(`id:scene-actor-takeover-${externalId}`), { timeout: 10000 });
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+  expect(app.count(`id:scene-actor-takeover-${externalId}`)).toBe(0);
 
-  await app.press(`id:scene-actor-takeover-${externalId}`);
-  await app.waitUntil(() => app.shows(`id:scene-actor-handback-${externalId}`), { timeout: 10000 });
+  // Whole p2 Canvas card click opens the inspector drawer; actions live in the drawer.
   await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
-
-  await app.press("id:taking-over-hand-back");
   await app.waitUntil(
-    () => !app.shows("id:taking-over-banner") && !app.shows(`id:scene-actor-handback-${externalId}`),
+    () => app.texts().includes("⏸ 已暂停自动推进，等你处理完再交还给团队"),
     { timeout: 10000 },
   );
-  expect(app.shows(`id:scene-actor-takeover-${externalId}`)).toBe(true);
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts()).toContain("已交还给团队继续处理。");
+  expect(app.texts()).not.toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
 
   await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
-  expect(app.shows(`id:scene-actor-handback-${externalId}`)).toBe(true);
   await app.press("id:brief-takeover-herdr");
-  await app.waitUntil(
-    () => !app.shows("id:taking-over-banner") && !app.shows(`id:scene-actor-handback-${externalId}`),
-    { timeout: 10000 },
-  );
-  expect(app.shows(`id:scene-actor-takeover-${externalId}`)).toBe(true);
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts()).toContain("已交还给团队继续处理。");
+  expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
   await app.press("id:harness-herdr-ok");
 });
 
@@ -707,7 +707,7 @@ test("external brief drawer renders honest unknown elapsed and absent optional f
   };
 
   await app.waitUntil(() => drawerElapsed() === "—", { timeout: 10000 });
-  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).toContain("已耗时 —");
+  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).toContain("—");
   await app.press("id:detail-mode-toggle");
   expect(drawerElapsed()).toBe("—");
   expect(app.texts()).toContain("未提供");
@@ -726,14 +726,15 @@ test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and han
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
   expect(app.texts().join("\n")).toContain("同步态:factory-1:wk-1:on");
-  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(true);
-  await app.waitUntil(() => app.texts().includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts().includes("⏸ 已暂停自动推进，等你处理完再交还给团队"),
+    { timeout: 10000 },
+  );
 
   await app.press("id:taking-over-hand-back");
   await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
   await app.waitUntil(() => app.texts().join("\n").includes("同步态:factory-1:wk-1:off"), { timeout: 10000 });
-  await app.waitUntil(() => !app.shows("id:scene-actor-handback-factory-1:wk-1"), { timeout: 10000 });
-  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.texts()).not.toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
   expect(app.texts()).toContain("已交还给团队继续处理。");
   await app.press("id:harness-herdr-ok");
 });
@@ -910,7 +911,8 @@ test("Layer 1 decision cards and scene decisions hide raw English alarm reason u
 test("fallback scene IR projects worker preview_url label and shows it in Layer 2 expert lines", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "预览回退工厂");
-  await app.waitUntil(() => app.shows("id:scene-actor-preview-factory-1:wk-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  expect(app.count("id:scene-actor-preview-factory-1:wk-1")).toBe(0);
 
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(
@@ -1113,4 +1115,52 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
   expect(decisionBody.includes("prRef")).toBe(decisionBody.includes("prRef —"));
   expect(decisionBody).not.toContain("bundle-abc");
   expect(decisionBody).not.toContain("#42");
+});
+
+test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline and captures PNG", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1600,
+    height: 1000,
+    storage: { "mstar.p2.fullConsoleCapture": "1" },
+  });
+  await app.setViewport(1600, 1000);
+  await app.waitUntil(
+    () => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"),
+    { timeout: 15000 },
+  );
+  await app.waitUntil(
+    () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:p2-orche>actor:p2-color(d)"),
+    { timeout: 10000 },
+  );
+  for (const machineId of ["local", "local-mini", "gcp-vps"]) {
+    expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
+  }
+  for (const memoryId of ["scene-memory-factory-1", "scene-memory-factory-2", "scene-memory-hub-gcp-vps"]) {
+    expect(app.shows(`id:${memoryId}`)).toBe(true);
+  }
+  expect(app.texts()).toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
+  expect(app.texts().join("\n")).toContain("移动端配色核对");
+  expect(app.texts().join("\n")).toContain("已进行 2 分钟");
+  // Cross-engine dashed and external dashed edges rendered by per-zone native Canvas layers.
+  expect(app.accessibility("id:scene-topology-edges-local")?.value ?? "").toContain("actor:p2-orche>actor:p2-color(d)");
+  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("actor:p2-taking(d)");
+  // Clean p2 task cards without inline action buttons.
+  expect(app.count("id:scene-actor-takeover-p2-color")).toBe(0);
+  expect(app.count("id:scene-actor-preview-p2-orche")).toBe(0);
+  expect(app.count("id:scene-decision-jump-d-full-1")).toBe(0);
+
+  // Right resident chief panel shows seeded chief timeline and pending L2 decision card.
+  await app.waitUntil(() => app.shows("id:l2-card-alarm-1"), { timeout: 10000 });
+  expect(app.texts("id:hub-assistant-panel").join("\n")).toContain("跨引擎复核也在并行推进");
+  expect(app.texts("id:hub-assistant-panel").join("\n")).toContain("夜间巡检已标为你正在亲自处理");
+
+  const outPath = process.env["MSTAR_FULL_CONSOLE_PNG_PATH"] ?? ".nsh/test/p2-console-full.png";
+  try {
+    const bytes = await app.screenshot(outPath);
+    expect(bytes.byteLength).toBeGreaterThan(1000);
+    expect(Array.from(bytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+  } catch (error) {
+    if (!String(error).includes("needs a real platform")) throw error;
+  }
 });

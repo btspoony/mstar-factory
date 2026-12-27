@@ -314,9 +314,10 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
     .sort((a, b) => (a.factoryId || a.mind.id).localeCompare(b.factoryId || b.mind.id))
     .map(({ mind, factoryId }) => {
       const pendingCount = mind.candidates.filter((candidate) => candidate.status === "pending").length;
+      const isHubScope = factoryId === "hub" || mind.id === "mind:hub" || mind.factoryId === "hub";
       return {
-        scope: "factory" as const,
-        factoryId,
+        scope: (isHubScope ? "hub" : "factory") as SceneMemoryIR["scope"],
+        factoryId: isHubScope ? undefined : factoryId,
         label: mind.label,
         rev: mind.rev,
         rememberedCount: mind.cognitionCount,
@@ -324,8 +325,8 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
         notes: mind.cognitionNotes,
         candidates: mind.candidates.map((candidate) => ({
           id: candidate.id,
-          scope: "factory" as const,
-          factoryId,
+          scope: (isHubScope ? "hub" : "factory") as SceneMemoryIR["candidates"][number]["scope"],
+          factoryId: isHubScope ? undefined : factoryId,
           summary: candidate.text,
           kind: candidate.kind,
           principal: candidate.principal,

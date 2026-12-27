@@ -341,6 +341,7 @@ const CANVAS_NARROW_BREAKPOINT = 900;
 const TAKEOVER_BANNER_TEXT = "⏸ 已暂停自动推进，等你处理完再交还给团队";
 
 interface TopologyEdgeSpec {
+  readonly zoneId: string;
   readonly fromKey: string;
   readonly toKey: string;
   readonly target: SceneActorIR;
@@ -447,19 +448,44 @@ function zoneRoleChip(machine: SceneMachineIR, isPrimary: boolean): string {
   return "工作室主机";
 }
 
-function zoneMemory(
+export function zoneMemory(
   zoneActors: readonly SceneActorIR[],
   memories: readonly SceneMemoryIR[],
 ): { memory: SceneMemoryIR; index: number } | null {
   const factoryIds = zoneActors
     .map((actor) => actor.factoryId)
-    .filter((id): id is string => typeof id === "string" && id.length > 0);
+    .filter((id): id is string => typeof id === "string" && id.length > 0 && id !== "hub");
   for (const factoryId of factoryIds) {
-    const idx = memories.findIndex((item) => item.scope === "factory" && item.factoryId === factoryId);
+    const idx = memories.findIndex(
+      (item) => item.scope === "factory" && item.factoryId === factoryId && item.factoryId !== "hub",
+    );
     if (idx >= 0) return { memory: memories[idx], index: idx };
   }
-  const hubIdx = memories.findIndex((item) => item.scope === "hub" || !item.factoryId);
+  const hubIdx = memories.findIndex(
+    (item) => item.scope === "hub" || !item.factoryId || item.factoryId === "hub",
+  );
   return hubIdx >= 0 ? { memory: memories[hubIdx], index: hubIdx } : null;
+}
+
+export function formatCanvasTaskElapsed(
+  actor: Pick<SceneActorIR, "state" | "createdMs">,
+  nowMs: number,
+  detailMode: boolean,
+): string {
+  if (actor.createdMs === null || !Number.isFinite(actor.createdMs) || nowMs < actor.createdMs) return "—";
+  const seconds = Math.floor((nowMs - actor.createdMs) / 1000);
+  const prefix = actor.state === "done" ? "耗时 " : "已进行 ";
+  if (detailMode) {
+    const h = String(Math.floor(seconds / 3600)).padStart(2, "0");
+    const m = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
+    const s = String(seconds % 60).padStart(2, "0");
+    return `${prefix}${h}:${m}:${s}`;
+  }
+  const mins = Math.max(1, Math.floor(seconds / 60));
+  if (mins < 60) return `${prefix}${mins} 分钟`;
+  const hours = Math.floor(mins / 60);
+  const rest = mins % 60;
+  return `${prefix}${hours} 小时${rest > 0 ? ` ${rest} 分` : ""}`;
 }
 
 function MonoChip(props: { readonly label: string }) {
@@ -544,23 +570,23 @@ function P2TaskCard(props: {
   readonly nowMs: number;
   readonly detailMode: boolean;
   readonly selected: boolean;
-  readonly decision?: SceneDecisionIR;
-  readonly actions: SceneRenderActions;
   readonly onSelect: () => void;
   readonly onRef: (node: ViewRef | null) => void;
   readonly onLayout: () => void;
 }) {
   const actor = props.actor;
   const takingOver = actor.takingOver || actor.state === "taking_over";
-  const elapsed = formatSceneElapsed(actor.createdMs, props.nowMs);
+  const elapsed = formatCanvasTaskElapsed(actor, props.nowMs, props.detailMode);
   const summaryText = bossTaskSummary(actor);
   const roleText = actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, props.detailMode);
 
   return (
-    <View testID={`scene-actor-${actor.id}`} ref={props.onRef} onLayout={props.onLayout} class="min-w-0">
-      <View
-        testID={`scene-actor-card-${actor.id}`}
-        class="w-full gap-2 rounded-(--radius-md) border px-3.5 py-3"
+    <View testID={`scene-actor-${actor.id}`} ref={props.onRef} onLayout={props.onLayout} class="w-full min-w-0">
+      <Button
+        testID={`scene-actor-select-${actor.id}`}
+        accessibilityLabel={`查看详情 ${actor.title}`}
+        onPress={props.onSelect}
+        class={`w-full rounded-(--radius-md) border px-3.5 py-3 ${FOCUS_RING}`}
         style={{
           backgroundColor: props.selected ? token("bubble") : token("surface-raised"),
           borderColor: taskCardBorderColor(actor, props.selected),
@@ -570,122 +596,54 @@ function P2TaskCard(props: {
             : undefined,
         }}
       >
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Text class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink">
-            {actorDisplayTitle(actor, props.detailMode)}
-          </Text>
-          <ActorStatusChip actor={actor} />
-        </View>
-        {summaryText !== "" ? (
-          <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">{summaryText}</Text>
-        ) : null}
-        {takingOver ? (
-          <View
-            testID={`scene-actor-takeover-banner-${actor.id}`}
-            class="rounded-(--radius-sm) border px-2.5 py-1"
-            style={{
-              borderColor: token("focus"),
-              backgroundColor: withAlpha(token("focus"), 0.14),
-            }}
-          >
-            <Text class="text-(length:--text-label) font-semibold" style={{ color: token("focus") }}>{TAKEOVER_BANNER_TEXT}</Text>
-          </View>
-        ) : null}
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <View class="flex-row flex-wrap items-center gap-1.5">
-            <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
-              <Text class="text-(length:--text-label) text-ink-dim">{roleText}</Text>
-            </View>
-            <Text class="text-(length:--text-label) text-ink-faint">
-              {elapsed === "—" ? "已耗时 —" : `已耗时 ${elapsed}`}
+        <View class="w-full min-w-0 gap-2">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink">
+              {actorDisplayTitle(actor, props.detailMode)}
             </Text>
+            <ActorStatusChip actor={actor} />
           </View>
-          <Button
-            testID={`scene-actor-select-${actor.id}`}
-            accessibilityLabel={`查看详情 ${actor.title}`}
-            onPress={props.onSelect}
-            class="min-h-7 items-center justify-center rounded-(--radius-sm) px-1.5 py-0.5"
-          >
-            <Text class="text-(length:--text-label) font-semibold text-accent">查看详情 ▸</Text>
-          </Button>
-        </View>
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          {actor.previewUrl ? (
-            <Button
-              testID={`scene-actor-preview-${actor.id}`}
-              accessibilityLabel={`打开在线预览 ${actor.title}`}
-              onPress={() => props.actions.onOpenPreview(actor.previewUrl!)}
-              class={BUTTON_ACCENT}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-accent">打开在线预览</Text>
-            </Button>
+          {summaryText !== "" ? (
+            <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">{summaryText}</Text>
           ) : null}
           {takingOver ? (
-            <Button
-              testID={`scene-actor-handback-${actor.id}`}
-              accessibilityLabel={`交还给团队 ${actor.title}`}
-              onPress={() => props.actions.onHandBack(actor.id)}
-              class={BUTTON_ACCENT}
+            <View
+              testID={`scene-actor-takeover-banner-${actor.id}`}
+              class="rounded-(--radius-sm) border px-2.5 py-1"
+              style={{
+                borderColor: token("focus"),
+                backgroundColor: withAlpha(token("focus"), 0.14),
+              }}
             >
-              <Text class="text-(length:--text-label) font-semibold text-accent">交还给团队</Text>
-            </Button>
-          ) : (
-            <Button
-              testID={`scene-actor-takeover-${actor.id}`}
-              accessibilityLabel={`我来亲自接手 ${actor.title}`}
-              onPress={() => props.actions.onTakeOver(actor.id)}
-              class={BUTTON_WARN}
+              <Text class="text-(length:--text-label) font-semibold" style={{ color: token("focus") }}>{TAKEOVER_BANNER_TEXT}</Text>
+            </View>
+          ) : null}
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row flex-wrap items-center gap-1.5">
+              <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
+                <Text class="text-(length:--text-label) text-ink-dim">{roleText}</Text>
+              </View>
+              <Text class="text-(length:--text-label) text-ink-faint">{elapsed}</Text>
+            </View>
+            <Text class="text-(length:--text-label) font-semibold text-accent">查看详情 ▸</Text>
+          </View>
+          {props.detailMode ? (
+            <View
+              testID={`scene-actor-expert-${actor.id}`}
+              class="mt-1 flex-row flex-wrap items-center gap-1.5 border-t border-dashed border-edge pt-1.5"
             >
-              <Text class="text-(length:--text-label) font-semibold text-warn">我来亲自接手</Text>
-            </Button>
-          )}
-          {props.decision ? (
-            <>
-              <Button
-                testID={`scene-decision-jump-${props.decision.id}`}
-                accessibilityLabel={`去拍板 ${props.decision.title}`}
-                onPress={() => props.actions.onJumpDecision(props.decision!.id)}
-                class={BUTTON_WARN}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-warn">去拍板</Text>
-              </Button>
-              <Button
-                testID={`scene-decision-select-${props.decision.id}`}
-                accessibilityLabel={`查看拍板 ${props.decision.title}`}
-                onPress={() => props.actions.onSelectDecision(props.decision!.id)}
-                class={BUTTON_NEUTRAL}
-              >
-                <Text class="text-(length:--text-label) text-ink-dim">查看拍板</Text>
-              </Button>
-              {props.decision.previewUrl ? (
-                <Button
-                  testID={`scene-decision-preview-${props.decision.id}`}
-                  accessibilityLabel={`打开在线预览 ${props.decision.title}`}
-                  onPress={() => props.actions.onOpenPreview(props.decision!.previewUrl!)}
-                  class={BUTTON_ACCENT}
-                >
-                  <Text class="text-(length:--text-label) font-semibold text-accent">打开在线预览</Text>
-                </Button>
-              ) : null}
-            </>
+              <MonoChip label={actor.kind === "managed_orche" ? "Foreman · orchestr" : actor.role} />
+              <MonoChip label={actor.engineProfile ?? "—"} />
+              <MonoChip label={actor.branch ?? "—"} />
+              <MonoChip label={actor.address} />
+              {actor.modelName ? <MonoChip label={actor.modelName} /> : null}
+              {actor.previewUrl ? <MonoChip label={actor.previewUrl} /> : null}
+              {actor.bundleId ? <MonoChip label={`bundleId ${actor.bundleId}`} /> : null}
+              {actor.prRef ? <MonoChip label={`prRef ${actor.prRef}`} /> : null}
+            </View>
           ) : null}
         </View>
-        {props.detailMode ? (
-          <View
-            testID={`scene-actor-expert-${actor.id}`}
-            class="mt-1 flex-row flex-wrap items-center gap-1.5 border-t border-dashed border-edge pt-1.5"
-          >
-            <MonoChip label={actor.kind === "managed_orche" ? "Foreman · orchestr" : actor.role} />
-            <MonoChip label={actor.engineProfile ?? "—"} />
-            <MonoChip label={actor.branch ?? "—"} />
-            <MonoChip label={actor.address} />
-            {actor.modelName ? <MonoChip label={actor.modelName} /> : null}
-            {actor.previewUrl ? <MonoChip label={actor.previewUrl} /> : null}
-            {actor.bundleId ? <MonoChip label={`bundleId ${actor.bundleId}`} /> : null}
-            {actor.prRef ? <MonoChip label={`prRef ${actor.prRef}`} /> : null}
-          </View>
-        ) : null}
-      </View>
+      </Button>
     </View>
   );
 }
@@ -705,11 +663,11 @@ function FactoryDashboardCanvas(props: {
   const panYAnim = createAnimatedValue(16);
   const panPos = signal<{ readonly x: number; readonly y: number }>({ x: 16, y: 16 });
   const vpBox = signal<{ readonly width: number; readonly height: number }>({ width: 0, height: 0 });
-  const worldBox = signal<{ readonly width: number; readonly height: number }>({ width: WORLD_WIDTH, height: WORLD_MIN_HEIGHT });
+  const zoneSizes = signal<Readonly<Record<string, { readonly width: number; readonly height: number }>>>({});
   const edges = signal<readonly MeasuredEdge[]>([]);
 
-  let worldNode: ViewRef | null = null;
   const cardNodes = new Map<string, ViewRef>();
+  const zoneNodes = new Map<string, ViewRef>();
   const refCallbacks = new Map<string, (node: ViewRef | null) => void>();
   const cardRef = (key: string) => {
     let cb = refCallbacks.get(key);
@@ -720,6 +678,18 @@ function FactoryDashboardCanvas(props: {
         scheduleEdgesMeasure();
       };
       refCallbacks.set(key, cb);
+    }
+    return cb;
+  };
+  const zoneRef = (zoneId: string) => {
+    let cb = refCallbacks.get(`zone:${zoneId}`);
+    if (!cb) {
+      cb = (node) => {
+        if (node) zoneNodes.set(zoneId, node);
+        else zoneNodes.delete(zoneId);
+        scheduleEdgesMeasure();
+      };
+      refCallbacks.set(`zone:${zoneId}`, cb);
     }
     return cb;
   };
@@ -766,11 +736,12 @@ function FactoryDashboardCanvas(props: {
       const memKey = mem ? `mem:${zone.machine.id}` : null;
       const root = zone.actors.find(isOrcheActor);
       if (root) {
-        if (memKey) specs.push({ fromKey: memKey, toKey: `actor:${root.id}`, target: root, dashed: isDashedTopologyEdge(undefined, root) });
+        if (memKey) specs.push({ zoneId: zone.machine.id, fromKey: memKey, toKey: `actor:${root.id}`, target: root, dashed: isDashedTopologyEdge(undefined, root) });
         for (const worker of zone.actors) {
           if (worker.id === root.id) continue;
           const parent = zone.actors.find((item) => item.id === worker.parentId) ?? root;
           specs.push({
+            zoneId: zone.machine.id,
             fromKey: `actor:${parent.id}`,
             toKey: `actor:${worker.id}`,
             target: worker,
@@ -778,11 +749,11 @@ function FactoryDashboardCanvas(props: {
           });
         }
       } else if (zone.actors.length > 0) {
-        if (memKey) specs.push({ fromKey: memKey, toKey: `actor:${zone.actors[0].id}`, target: zone.actors[0], dashed: isDashedTopologyEdge(undefined, zone.actors[0]) });
+        if (memKey) specs.push({ zoneId: zone.machine.id, fromKey: memKey, toKey: `actor:${zone.actors[0].id}`, target: zone.actors[0], dashed: isDashedTopologyEdge(undefined, zone.actors[0]) });
         for (let i = 1; i < zone.actors.length; i++) {
           const prev = zone.actors[i - 1];
           const cur = zone.actors[i];
-          specs.push({ fromKey: `actor:${prev.id}`, toKey: `actor:${cur.id}`, target: cur, dashed: isDashedTopologyEdge(prev, cur) });
+          specs.push({ zoneId: zone.machine.id, fromKey: `actor:${prev.id}`, toKey: `actor:${cur.id}`, target: cur, dashed: isDashedTopologyEdge(prev, cur) });
         }
       }
     }
@@ -790,22 +761,27 @@ function FactoryDashboardCanvas(props: {
   };
 
   async function measureEdges() {
-    const world = worldNode;
-    if (!world) return;
-    const wm = await world.measure();
-    if (!wm) return;
     const measured: MeasuredEdge[] = [];
+    const zoneOrigins = new Map<string, { readonly x: number; readonly y: number }>();
     for (const spec of topologySpecs()) {
       const fromRef = cardNodes.get(spec.fromKey);
       const toRef = cardNodes.get(spec.toKey);
-      if (!fromRef || !toRef) continue;
+      const zoneNode = zoneNodes.get(spec.zoneId);
+      if (!fromRef || !toRef || !zoneNode) continue;
+      let origin = zoneOrigins.get(spec.zoneId);
+      if (origin === undefined) {
+        const zm = await zoneNode.measure();
+        if (!zm) continue;
+        origin = { x: zm.pagePosition.x, y: zm.pagePosition.y };
+        zoneOrigins.set(spec.zoneId, origin);
+      }
       const fm = await fromRef.measure();
       const tm = await toRef.measure();
       if (!fm || !tm) continue;
-      const sx = fm.pagePosition.x - wm.pagePosition.x + fm.bounds.size.width / 2;
-      const sy = fm.pagePosition.y - wm.pagePosition.y + fm.bounds.size.height;
-      const ex = tm.pagePosition.x - wm.pagePosition.x + tm.bounds.size.width / 2;
-      const ey = tm.pagePosition.y - wm.pagePosition.y;
+      const sx = fm.pagePosition.x - origin.x + fm.bounds.size.width / 2;
+      const sy = fm.pagePosition.y - origin.y + fm.bounds.size.height;
+      const ex = tm.pagePosition.x - origin.x + tm.bounds.size.width / 2;
+      const ey = tm.pagePosition.y - origin.y;
       measured.push({ ...spec, sx, sy, ex, ey });
     }
     edges.set(measured);
@@ -844,8 +820,8 @@ function FactoryDashboardCanvas(props: {
     scheduleEdgesMeasure();
   };
 
-  const edgeSummary = () => {
-    const list = edges();
+  const edgeSummary = (zoneId: string) => {
+    const list = edges().filter((item) => item.zoneId === zoneId);
     const dashed = list.filter((item) => item.dashed).length;
     return `${list.length} edges; ${dashed} dashed; ${list.map((item) => `${item.fromKey}>${item.toKey}${item.dashed ? "(d)" : "(s)"}`).join(",")}`;
   };
@@ -857,8 +833,7 @@ function FactoryDashboardCanvas(props: {
     const machineName = bossMachineName(zone.machine.id, zone.machine.rawName || zone.machine.ownerLabel);
     const root = zone.actors.find(isOrcheActor);
     const workers = root ? zone.actors.filter((actor) => actor.id !== root.id) : zone.actors;
-    const pendingDecisionFor = (actorId: string) =>
-      ir().decisions.find((item) => item.actorId === actorId);
+    const zoneSize = zoneSizes()[zoneId] ?? { width: 560, height: 600 };
 
     const renderCard = (actor: SceneActorIR, inSubGrid: boolean) => (
       <View
@@ -869,8 +844,6 @@ function FactoryDashboardCanvas(props: {
           nowMs={ir().generatedAtMs}
           detailMode={detailMode()}
           selected={selectedId() === actor.id}
-          decision={pendingDecisionFor(actor.id)}
-          actions={actions()}
           onSelect={() => {
             selectedId.set(actor.id);
             actions().onSelectActor(actor.id);
@@ -884,6 +857,16 @@ function FactoryDashboardCanvas(props: {
     return (
       <View
         testID={`scene-zone-${zoneId}`}
+        ref={zoneRef(zoneId)}
+        onLayout={(event) => {
+          const { width, height } = event.bounds.size;
+          if (!Number.isFinite(width) || width <= 0) return;
+          const prev = zoneSizes()[zoneId];
+          if (!prev || prev.width !== width || prev.height !== height) {
+            zoneSizes.set({ ...zoneSizes(), [zoneId]: { width, height } });
+          }
+          scheduleEdgesMeasure();
+        }}
         accessibilityLabel={`${machineName}工作区`}
         class={`rounded-(--radius-lg) border p-4 ${isPrimary ? "border-accent" : "border-edge"}`}
         style={{
@@ -893,50 +876,82 @@ function FactoryDashboardCanvas(props: {
           borderColor: isPrimary ? withAlpha(token("accent"), 0.42) : token("edge"),
         }}
       >
-        <View class="mb-3 flex-row flex-wrap items-center justify-between gap-2">
-          <View class="flex-row flex-wrap items-center gap-2">
-            <View testID={`scene-online-dot-${zoneId}`} class="h-2 w-2 rounded-(--radius-full) bg-positive" />
-            <Text class="text-(length:--text-heading) font-semibold text-ink">{machineName}</Text>
-            {detailMode() ? (
-              <View testID={`scene-zone-expert-${zoneId}`} class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
-                <Text class="text-(length:--text-label) text-ink-dim">
-                  {zone.machine.endpointHint ? `${zone.machine.rawName} · ${zone.machine.endpointHint}` : zone.machine.rawName}
-                </Text>
-              </View>
-            ) : null}
+        <Canvas
+          testID={`scene-topology-edges-${zoneId}`}
+          accessibilityLabel={`拓扑贝塞尔连线 ${machineName}`}
+          accessibilityValue={{ text: edgeSummary(zoneId) }}
+          class="absolute left-0 top-0"
+          style={{ width: Math.max(1, zoneSize.width), height: Math.max(1, zoneSize.height), pointerEvents: "none", zIndex: 1 }}
+          draw={(cx) => {
+            const list = edges().filter((item) => item.zoneId === zoneId);
+            if (list.length === 0) return;
+            cx.save();
+            cx.lineWidth = 1.6;
+            cx.globalAlpha = 0.65;
+            // Pass 1: solid managed links; Pass 2: isolated dashed links for macOS dash state safety.
+            for (let pass = 0; pass < 2; pass++) {
+              for (const edge of list) {
+                if ((pass === 1) !== edge.dashed) continue;
+                const my = (edge.sy + edge.ey) / 2;
+                cx.save();
+                cx.strokeStyle = edgeColorForActor(edge.target);
+                cx.setLineDash(edge.dashed ? [4, 4] : []);
+                cx.beginPath();
+                cx.moveTo(edge.sx, edge.sy);
+                cx.bezierCurveTo(edge.sx, my, edge.ex, my, edge.ex, edge.ey);
+                cx.stroke();
+                cx.restore();
+              }
+            }
+            cx.restore();
+          }}
+        />
+        <View testID={`scene-zone-content-${zoneId}`} class="flex-col" style={{ width: "100%", zIndex: 2 }}>
+          <View class="mb-3 flex-row flex-wrap items-center justify-between gap-2">
+            <View class="flex-row flex-wrap items-center gap-2">
+              <View testID={`scene-online-dot-${zoneId}`} class="h-2 w-2 rounded-(--radius-full) bg-positive" />
+              <Text class="text-(length:--text-heading) font-semibold text-ink">{machineName}</Text>
+              {detailMode() ? (
+                <View testID={`scene-zone-expert-${zoneId}`} class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
+                  <Text class="text-(length:--text-label) text-ink-dim">
+                    {zone.machine.endpointHint ? `${zone.machine.rawName} · ${zone.machine.endpointHint}` : zone.machine.rawName}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <View class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
+              <Text class="text-(length:--text-label) text-ink-dim">{zoneRoleChip(zone.machine, isPrimary)}</Text>
+            </View>
           </View>
-          <View class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
-            <Text class="text-(length:--text-label) text-ink-dim">{zoneRoleChip(zone.machine, isPrimary)}</Text>
-          </View>
+          {mem ? (
+            <ZoneMemoryCard
+              memory={mem.memory}
+              zoneId={zoneId}
+              selected={selectedId() === `mem:${zoneId}`}
+              detailMode={detailMode()}
+              onPress={() => {
+                selectedId.set(`mem:${zoneId}`);
+                actions().onSelectMemory(mem.memory.factoryId ?? "hub");
+              }}
+              onRef={cardRef(`mem:${zoneId}`)}
+              onLayout={scheduleEdgesMeasure}
+            />
+          ) : null}
+          {zone.actors.length === 0 ? (
+            <Text class="text-(length:--text-label) text-ink-faint">当前没有进行中的事项。</Text>
+          ) : root ? (
+            <View class="flex-col gap-4">
+              {renderCard(root, false)}
+              {workers.length > 0 ? (
+                <View testID={`scene-sub-grid-${zoneId}`} class="mt-1.5 flex-row flex-wrap items-start gap-3">
+                  {workers.map((worker) => renderCard(worker, true))}
+                </View>
+              ) : null}
+            </View>
+          ) : (
+            <View class="flex-col gap-4">{workers.map((worker) => renderCard(worker, false))}</View>
+          )}
         </View>
-        {mem ? (
-          <ZoneMemoryCard
-            memory={mem.memory}
-            zoneId={zoneId}
-            selected={selectedId() === `mem:${zoneId}`}
-            detailMode={detailMode()}
-            onPress={() => {
-              selectedId.set(`mem:${zoneId}`);
-              actions().onSelectMemory(mem.memory.factoryId ?? "hub");
-            }}
-            onRef={cardRef(`mem:${zoneId}`)}
-            onLayout={scheduleEdgesMeasure}
-          />
-        ) : null}
-        {zone.actors.length === 0 ? (
-          <Text class="text-(length:--text-label) text-ink-faint">当前没有进行中的事项。</Text>
-        ) : root ? (
-          <View class="flex-col gap-4">
-            {renderCard(root, false)}
-            {workers.length > 0 ? (
-              <View testID={`scene-sub-grid-${zoneId}`} class="mt-1.5 flex-row flex-wrap items-start gap-3">
-                {workers.map((worker) => renderCard(worker, true))}
-              </View>
-            ) : null}
-          </View>
-        ) : (
-          <View class="flex-col gap-4">{workers.map((worker) => renderCard(worker, false))}</View>
-        )}
       </View>
     );
   };
@@ -1063,14 +1078,6 @@ function FactoryDashboardCanvas(props: {
 
         <View
           testID="scene-canvas-world"
-          ref={(node) => { worldNode = node; }}
-          onLayout={(event) => {
-            const { width, height } = event.bounds.size;
-            if (Number.isFinite(width) && width > 0) {
-              worldBox.set({ width, height });
-              scheduleEdgesMeasure();
-            }
-          }}
           class="absolute left-0 top-0"
           style={{
             width: worldWidth(),
@@ -1084,43 +1091,11 @@ function FactoryDashboardCanvas(props: {
             transformOrigin: "0 0",
           }}
         >
-          <Canvas
-            testID="scene-topology-edges"
-            accessibilityLabel="拓扑贝塞尔连线"
-            accessibilityValue={{ text: edgeSummary() }}
-            class="absolute left-0 top-0"
-            style={{ width: worldBox().width, height: worldBox().height, pointerEvents: "none", zIndex: 1 }}
-            draw={(cx) => {
-              const list = edges();
-              if (list.length === 0) return;
-              cx.save();
-              cx.lineWidth = 1.6;
-              cx.globalAlpha = 0.5;
-              // Pass 1: solid managed links; Pass 2: isolated dashed links for macOS dash state safety.
-              for (let pass = 0; pass < 2; pass++) {
-                for (const edge of list) {
-                  if ((pass === 1) !== edge.dashed) continue;
-                  const my = (edge.sy + edge.ey) / 2;
-                  cx.save();
-                  cx.strokeStyle = edgeColorForActor(edge.target);
-                  cx.setLineDash(edge.dashed ? [4, 4] : []);
-                  cx.beginPath();
-                  cx.moveTo(edge.sx, edge.sy);
-                  cx.bezierCurveTo(edge.sx, my, edge.ex, my, edge.ex, edge.ey);
-                  cx.stroke();
-                  cx.restore();
-                }
-              }
-              cx.restore();
-            }}
-          />
-
           {orderedZones().length > 0 ? (
             <View
               testID="scene-zones-grid"
               accessibilityLabel={narrow() ? "空间分区 单列" : "空间分区 双列"}
               class={narrow() ? "flex-col items-start gap-5" : "flex-row items-start gap-5"}
-              style={{ zIndex: 2 }}
             >
               <View testID="scene-primary-col" style={narrow() ? { width: "100%" } : { width: 600 }}>
                 {renderZone(orderedZones()[0], true)}

@@ -4,11 +4,13 @@ import type { SceneRenderer } from "./SceneRenderer";
 import {
   SCENE_RENDERERS,
   actorDisplayTitle,
+  formatCanvasTaskElapsed,
   isCrossEnginePair,
   registerSceneRenderer,
   sceneRendererById,
+  zoneMemory,
 } from "./SceneRenderer";
-import type { SceneActorIR } from "./scene-ir-contract";
+import type { SceneActorIR, SceneMemoryIR } from "./scene-ir-contract";
 import theme from "../../theme.json";
 
 const ENTRY = "./SceneRenderer.test-entry.tsx";
@@ -68,9 +70,6 @@ const BOSS_COPY_REQUIRED = [
   "已完成",
   "你正在亲自处理",
   "项目偏好与经验",
-  "打开在线预览",
-  "我来亲自接手",
-  "交还给团队",
 ] as const;
 
 const SHARED_TITLES = [
@@ -121,7 +120,7 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.waitUntil(
-    () => (app.accessibility("id:scene-topology-edges")?.value ?? "").includes("mem:local>actor:a-orche"),
+    () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("mem:local>actor:a-orche"),
     { timeout: 10000 },
   );
 
@@ -167,28 +166,38 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   }
   expect(app.texts().filter((text) => text === "项目偏好与经验")).toHaveLength(3);
 
-  // Native Canvas bezier edges: solid managed + dashed cross-engine.
-  const edgeBox = app.layout("id:scene-topology-edges");
+  // Per-zone native Canvas bezier edges live inside each zone above background/below cards.
+  const edgeBox = app.layout("id:scene-topology-edges-local");
   expect(edgeBox).not.toBeNull();
-  expect(edgeBox!.width).toBeGreaterThanOrEqual(1180);
-  const edgeSummary = app.accessibility("id:scene-topology-edges")?.value ?? "";
+  expect(edgeBox!.width).toBeGreaterThan(300);
+  expect(edgeBox!.height).toBeGreaterThan(200);
+  const edgeSummary = app.accessibility("id:scene-topology-edges-local")?.value ?? "";
   expect(edgeSummary).toContain("mem:local>actor:a-orche(s)");
   expect(edgeSummary).toContain("actor:a-orche>actor:a-worker(d)");
   expect(edgeSummary).toContain("actor:a-orche>actor:a-blocked(s)");
+  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("mem:gcp-vps>actor:a-taking(d)");
 
-  // Task cards, TAKING_OVER banner, external hc dashed border, floating legend.
+  const zoneNode = findLayoutNode(app.layoutTree(), "scene-zone-local");
+  expect(zoneNode).not.toBeNull();
+  const localEdgeIdx = zoneNode!.children.findIndex((node) => node.testID === "scene-topology-edges-local");
+  const localContentIdx = zoneNode!.children.findIndex((node) => node.testID === "scene-zone-content-local");
+  expect(localEdgeIdx).toBeGreaterThanOrEqual(0);
+  expect(localContentIdx).toBeGreaterThan(localEdgeIdx);
+
+  // Clean p2 task cards: no inline action buttons; whole card is the select button.
   expect(app.texts()).toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
   expect(app.shows("id:scene-actor-takeover-banner-a-taking")).toBe(true);
   expect(app.shows("id:scene-actor-takeover-banner-a-orche")).toBe(false);
   expect(app.shows("id:scene-actor-select-a-taking")).toBe(true);
   expect(app.texts()).toContain("查看详情 ▸");
-  expect(app.texts()).toContain("已耗时 02:05");
+  expect(app.texts()).toContain("已进行 2 分钟");
+  expect(app.texts()).toContain("耗时 3 分钟");
 
-  const externalStyle = app.viewStyle("id:scene-actor-card-a-taking");
+  const externalStyle = app.viewStyle("id:scene-actor-select-a-taking");
   expect(externalStyle?.borderColors?.[0]?.toLowerCase()).toBe(
     hex8(theme.cssVars.dark["edge-strong"]).toLowerCase(),
   );
-  const managedStyle = app.viewStyle("id:scene-actor-card-a-orche");
+  const managedStyle = app.viewStyle("id:scene-actor-select-a-orche");
   expect(managedStyle?.borderColors?.[0]?.toLowerCase()).toBe(
     hex8(theme.cssVars.dark.edge).toLowerCase(),
   );
@@ -205,7 +214,16 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   const body = app.texts().join("\n");
   expect(body).not.toContain("此刻全局速览");
   expect(body).not.toContain("首页主色调选暖色还是冷色？");
-  expect(app.shows("id:scene-decision-jump-d-1")).toBe(true);
+  for (const inlineId of [
+    "scene-decision-jump-d-1",
+    "scene-decision-select-d-1",
+    "scene-decision-preview-d-1",
+    "scene-actor-preview-a-orche",
+    "scene-actor-takeover-a-worker",
+    "scene-actor-handback-a-taking",
+  ]) {
+    expect(app.count(`id:${inlineId}`)).toBe(0);
+  }
 });
 
 test("toolbar filters dim non-selected zones and zoom/fit/reset/pan/wheel controls update the transform", async () => {
@@ -291,7 +309,7 @@ test("both SceneRenderer themes render Layer 1 boss copy without jargon or fake 
       expect(headers).toContain("02:05");
     } else {
       expect(app.shows("id:scene-plain-table")).toBe(false);
-      expect(app.texts().join("\n")).toContain("已耗时 02:05");
+      expect(app.texts().join("\n")).toContain("已进行 2 分钟");
     }
 
     const body = app.texts().join("\n");
@@ -305,8 +323,14 @@ test("both SceneRenderer themes render Layer 1 boss copy without jargon or fake 
       expect(body).toContain("此刻全局速览");
       expect(body).toContain("首页主色调选暖色还是冷色？");
       expect(body).toContain("已记住 8 条偏好 · 2 条新经验等你点头");
+      for (const actionLabel of ["打开在线预览", "我来亲自接手", "交还给团队"]) {
+        expect(body).toContain(actionLabel);
+      }
     } else {
       expect(body).toContain("已记住 8 条你的偏好 · 2 条新经验等你点头");
+      for (const removedAction of ["打开在线预览", "我来亲自接手", "交还给团队"]) {
+        expect(app.texts()).not.toContain(removedAction);
+      }
     }
     for (const banned of LAYER1_BANNED) {
       expect(body).not.toContain(banned);
@@ -363,6 +387,7 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
       expect(app.shows("id:scene-actor-expert-a-orche")).toBe(true);
       expect(app.shows("id:scene-zone-expert-local")).toBe(true);
       expect(expertBody).toContain("pm");
+      expect(expertBody).toContain("已进行 00:02:05");
     }
 
     await app.press("id:btn-detail-mode");
@@ -373,6 +398,9 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
     }
     for (const banned of LAYER1_BANNED) {
       expect(collapsedBody).not.toContain(banned);
+    }
+    if (themeMode === "dashboard") {
+      expect(collapsedBody).toContain("已进行 2 分钟");
     }
   }
 });
@@ -421,7 +449,35 @@ test("isCrossEnginePair marks cross-engine workers dashed and same-engine worker
   expect(isCrossEnginePair(undefined, { ...base, id: "w-3", engineProfile: "Codex" })).toBe(false);
 });
 
-test("SceneRenderer actions fire callbacks in both themes", async () => {
+test("formatCanvasTaskElapsed renders strict p2 boss/expert clocks and honest unknown placeholder", () => {
+  const base = { state: "working" as const, createdMs: 10_000 };
+  expect(formatCanvasTaskElapsed(base, 135_000, false)).toBe("已进行 2 分钟");
+  expect(formatCanvasTaskElapsed({ ...base, state: "done" }, 210_000, false)).toBe("耗时 3 分钟");
+  expect(formatCanvasTaskElapsed(base, 10_000 + 5_400_000, false)).toBe("已进行 1 小时 30 分");
+  expect(formatCanvasTaskElapsed(base, 10_000 + 45_000, false)).toBe("已进行 1 分钟");
+  expect(formatCanvasTaskElapsed(base, 135_000, true)).toBe("已进行 00:02:05");
+  expect(formatCanvasTaskElapsed({ ...base, state: "done" }, 210_000, true)).toBe("耗时 00:03:20");
+  expect(formatCanvasTaskElapsed({ ...base, createdMs: null }, 135_000, false)).toBe("—");
+  expect(formatCanvasTaskElapsed({ ...base, createdMs: null }, 135_000, true)).toBe("—");
+  expect(formatCanvasTaskElapsed({ ...base, createdMs: 200_000 }, 135_000, false)).toBe("—");
+});
+
+test("zoneMemory binds factory memory first and falls back to hub memory including legacy factoryId hub", () => {
+  const hubBase = {
+    label: "hub", rev: 1, rememberedCount: 3, pendingCount: 1, notes: [], candidates: [], liveConnected: true,
+  } as const;
+  const hubLegacy: SceneMemoryIR = { ...hubBase, scope: "factory", factoryId: "hub" };
+  const hubScoped: SceneMemoryIR = { ...hubBase, scope: "hub", factoryId: undefined };
+  const f1Mem: SceneMemoryIR = { ...hubBase, scope: "factory", factoryId: "f-1", label: "f1", rev: 9 };
+  const localActors = [{ factoryId: "f-1" } as SceneActorIR];
+
+  expect(zoneMemory(localActors, [hubScoped, f1Mem])?.memory).toBe(f1Mem);
+  expect(zoneMemory(localActors, [hubLegacy, f1Mem])?.memory).toBe(f1Mem);
+  expect(zoneMemory(localActors, [hubLegacy])?.memory).toBe(hubLegacy);
+  expect(zoneMemory(localActors, [hubScoped])?.memory).toBe(hubScoped);
+});
+
+test("SceneRenderer actions fire callbacks cleanly in both themes", async () => {
   for (const themeMode of ["dashboard", "list"] as const) {
     const app = await open(ENTRY, DESKTOP);
     await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
@@ -430,20 +486,35 @@ test("SceneRenderer actions fire callbacks in both themes", async () => {
       await app.waitUntil(() => app.shows("id:scene-plain-table"), { timeout: 10000 });
     }
 
-    const steps: readonly [string, string][] = [
-      ["scene-actor-select-a-orche", "select-actor:a-orche"],
-      ["scene-actor-takeover-a-worker", "takeover:a-worker"],
-      ["scene-actor-handback-a-taking", "handback:a-taking"],
-      ["scene-actor-preview-a-orche", "preview:http://127.0.0.1:4173/orche"],
-      ["scene-decision-select-d-1", "select-decision:d-1"],
-      ["scene-decision-jump-d-1", "jump-decision:d-1"],
-      ["scene-decision-preview-d-1", "preview:http://127.0.0.1:4173/decision"],
-      ["scene-memory-select-f-1", "select-memory:f-1"],
-    ];
+    const steps: readonly [string, string][] =
+      themeMode === "dashboard"
+        ? [
+            ["scene-actor-select-a-orche", "select-actor:a-orche"],
+            ["scene-actor-select-a-worker", "select-actor:a-worker"],
+            ["scene-actor-select-a-taking", "select-actor:a-taking"],
+            ["scene-memory-select-f-1", "select-memory:f-1"],
+          ]
+        : [
+            ["scene-actor-select-a-orche", "select-actor:a-orche"],
+            ["scene-actor-takeover-a-worker", "takeover:a-worker"],
+            ["scene-actor-handback-a-taking", "handback:a-taking"],
+            ["scene-actor-preview-a-orche", "preview:http://127.0.0.1:4173/orche"],
+            ["scene-decision-select-d-1", "select-decision:d-1"],
+            ["scene-decision-jump-d-1", "jump-decision:d-1"],
+            ["scene-decision-preview-d-1", "preview:http://127.0.0.1:4173/decision"],
+            ["scene-memory-select-f-1", "select-memory:f-1"],
+          ];
     for (const [buttonId, expectedEntry] of steps) {
       await app.press(`id:${buttonId}`);
       await app.waitUntil(() => app.texts().join("\n").includes(expectedEntry), { timeout: 10000 });
       expect(app.texts().join("\n")).toContain(expectedEntry);
+    }
+    if (themeMode === "dashboard") {
+      const log = app.texts("id:action-log").join(" ");
+      expect(log).not.toContain("takeover:");
+      expect(log).not.toContain("handback:");
+      expect(log).not.toContain("preview:");
+      expect(log).not.toContain("jump-decision:");
     }
   }
 });
@@ -463,7 +534,7 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   await app.setViewport(1440, 960);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.waitUntil(
-    () => (app.accessibility("id:scene-topology-edges")?.value ?? "").includes("actor:a-orche>actor:a-worker(d)"),
+    () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:a-orche>actor:a-worker(d)"),
     { timeout: 10000 },
   );
 
@@ -495,29 +566,35 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   expect(app.texts("id:scene-actor-a-verify").join("\n")).toContain("已完成");
 
   // Cross-engine worker edge and external hc edge are dashed; same-engine managed stays solid.
-  const edgesValue = app.accessibility("id:scene-topology-edges")?.value ?? "";
-  expect(edgesValue).toContain("actor:a-orche>actor:a-blocked(s)");
-  expect(edgesValue).toContain("actor:a-orche>actor:a-verify(s)");
-  expect(edgesValue).toContain("actor:a-orche>actor:a-worker(d)");
-  expect(edgesValue).toContain("mem:gcp-vps>actor:a-taking(d)");
+  const localEdges = app.accessibility("id:scene-topology-edges-local")?.value ?? "";
+  expect(localEdges).toContain("actor:a-orche>actor:a-blocked(s)");
+  expect(localEdges).toContain("actor:a-orche>actor:a-verify(s)");
+  expect(localEdges).toContain("actor:a-orche>actor:a-worker(d)");
+  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("mem:gcp-vps>actor:a-taking(d)");
 
-  // Paint order matches p2 stacking: topology edges (zIndex 1) behind zones-grid (zIndex 2).
-  const worldLayout = findLayoutNode(app.layoutTree(), "scene-canvas-world");
-  expect(worldLayout).not.toBeNull();
-  const edgeIndex = worldLayout!.children.findIndex((node) => node.testID === "scene-topology-edges");
-  const zonesIndex = worldLayout!.children.findIndex((node) => node.testID === "scene-zones-grid");
+  // Per-zone layering: edge Canvas (zIndex 1) sits below zone content wrapper (zIndex 2),
+  // while zone background stays on the parent zone View behind all children.
+  const zoneLayout = findLayoutNode(app.layoutTree(), "scene-zone-local");
+  expect(zoneLayout).not.toBeNull();
+  const edgeIndex = zoneLayout!.children.findIndex((node) => node.testID === "scene-topology-edges-local");
+  const contentIndex = zoneLayout!.children.findIndex((node) => node.testID === "scene-zone-content-local");
   expect(edgeIndex).toBeGreaterThanOrEqual(0);
-  expect(zonesIndex).toBeGreaterThan(edgeIndex);
+  expect(contentIndex).toBeGreaterThan(edgeIndex);
+  expect(app.viewStyle("id:scene-zone-local")?.backgroundColor).toBeTruthy();
   const remoteColBox = app.layout("id:scene-remote-col")!;
   const externalBox = app.layout("id:scene-actor-a-taking")!;
   expect(externalBox.x).toBeGreaterThanOrEqual(remoteColBox.x);
   expect(externalBox.x + externalBox.width).toBeLessThanOrEqual(remoteColBox.x + remoteColBox.width + 1);
 
-  // Pending L2 jump, TAKING_OVER banner, fixed NOW elapsed copy, floating legend.
-  expect(app.shows("id:scene-decision-jump-d-1")).toBe(true);
+  // Clean p2 cards: pending L2 via status pill, no inline buttons, TAKING_OVER banner, p2 elapsed.
+  expect(app.count("id:scene-decision-jump-d-1")).toBe(0);
+  expect(app.count("id:scene-actor-takeover-a-worker")).toBe(0);
+  expect(app.count("id:scene-actor-handback-a-taking")).toBe(0);
+  expect(app.count("id:scene-actor-preview-a-orche")).toBe(0);
+  expect(app.texts().join("\n")).toContain("等你拿主意");
   expect(app.shows("id:scene-actor-takeover-banner-a-taking")).toBe(true);
   expect(app.texts("id:scene-actor-takeover-banner-a-taking").join("\n")).toContain("已暂停自动推进");
-  expect(app.texts()).toContain("已耗时 02:05");
+  expect(app.texts()).toContain("已进行 2 分钟");
   expect(app.shows("id:scene-status-legend")).toBe(true);
 
   const outPath = process.env["MSTAR_P2_PNG_PATH"] ?? ".nsh/test/p2-canvas.png";

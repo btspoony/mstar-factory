@@ -41,7 +41,7 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   expect(texts).toContain("项目偏好与经验");
   expect(texts).toContain("已记住 2 条你的偏好 · 3 条新经验等你点头");
   expect(texts).not.toContain("3 条待归并候选 (capture)");
-  expect(app.accessibility("id:scene-topology-edges")?.value ?? "").toContain("actor:orche-1>actor:w-qc2(d)");
+  expect(app.accessibility("id:scene-topology-edges-mstar-factory")?.value ?? "").toContain("actor:orche-1>actor:w-qc2(d)");
   expect(texts).toContain("小星");
   expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
   expect(texts.join("\n")).not.toContain("(t5d8) (t5d8)");

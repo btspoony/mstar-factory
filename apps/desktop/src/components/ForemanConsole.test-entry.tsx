@@ -1,4 +1,4 @@
-import { Text, View, mount, signal } from "nsh";
+import { Storage, Text, View, mount, signal } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
@@ -57,11 +57,105 @@ const pushExitLog = (entry: string): void => {
   exitLog.set([...exitLog(), entry].slice(-20));
 };
 
+const P2_CONSOLE_NOW = 1_735_193_000_000;
+
+function buildFullP2ConsoleSceneIR(): FactorySceneIR {
+  return {
+    schemaVersion: 1,
+    generatedAtMs: P2_CONSOLE_NOW,
+    machines: [
+      { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected", endpointHint: "127.0.0.1:50981" },
+      { id: "local-mini", ownerLabel: "工作室 Mini", rawName: "local-mini", kind: "lan", status: "connected", endpointHint: "100.108.6.56" },
+      { id: "gcp-vps", ownerLabel: "云端主机", rawName: "gcp-vps", kind: "tailscale", status: "connected", endpointHint: "mstar.tailnet.ts.net" },
+    ],
+    factories: [
+      { id: "factory-1", name: "一号项目", repoDisplayName: "mstar-factory", activeActorCount: 3, pendingDecisionCount: 1, takingOverCount: 0 },
+      { id: "factory-2", name: "二号项目", repoDisplayName: "mstar-factory-preview", activeActorCount: 2, pendingDecisionCount: 0, takingOverCount: 0 },
+    ],
+    actors: [
+      {
+        id: "p2-orche", address: "local/hc-orche-1", machineId: "local", factoryId: "factory-1",
+        kind: "managed_orche", role: "orche", title: "首页视觉方向统筹", statusSummary: "正在统筹首页视觉与三处产线进展",
+        state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 125_000, updatedMs: P2_CONSOLE_NOW,
+        branch: "feat/home-visual", engineProfile: "OMP", modelName: "default-high", hasMStarView: true,
+      },
+      {
+        id: "p2-color", address: "local/hc-pm-2", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
+        kind: "managed_subagent", role: "pm", title: "移动端配色核对", statusSummary: "两套配色方案已出，等你挑一套",
+        state: "waiting_decision", takingOver: false, createdMs: P2_CONSOLE_NOW - 238_500, updatedMs: P2_CONSOLE_NOW,
+        branch: "feat/color", engineProfile: "Codex", modelName: "claude-sonnet-4", hasMStarView: false,
+      },
+      {
+        id: "p2-dark", address: "local/hc-drt-3", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
+        kind: "managed_subagent", role: "drt", title: "深色配色一致性检查", statusSummary: "正在核对深色主题对比度",
+        state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 195_000, updatedMs: P2_CONSOLE_NOW,
+        branch: "feat/dark-colors", engineProfile: "OMP", hasMStarView: false,
+      },
+      {
+        id: "p2-review", address: "local/hc-mgr-4", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
+        kind: "managed_subagent", role: "mgr", title: "跨引擎复核报告", statusSummary: "安全与边界复核已完成",
+        state: "done", takingOver: false, createdMs: P2_CONSOLE_NOW - 495_000, updatedMs: P2_CONSOLE_NOW,
+        branch: "feat/review", engineProfile: "OMP", hasMStarView: false,
+      },
+      {
+        id: "p2-mini-visual", address: "local-mini/hc-pm-5", machineId: "local-mini", factoryId: "factory-2",
+        kind: "managed_subagent", role: "pm", title: "远程预览联调", statusSummary: "正在验证局域网预览与回退",
+        state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 150_000, updatedMs: P2_CONSOLE_NOW,
+        branch: "feat/preview", engineProfile: "OMP", hasMStarView: false,
+      },
+      {
+        id: "p2-mini-bench", address: "local-mini/hc-drt-6", machineId: "local-mini", factoryId: "factory-2",
+        kind: "managed_subagent", role: "drt", title: "预览基准耗时核对", statusSummary: "正在核对预览打开耗时",
+        state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 95_000, updatedMs: P2_CONSOLE_NOW,
+        branch: "feat/bench", engineProfile: "OMP", hasMStarView: false,
+      },
+      {
+        id: "p2-taking", address: "gcp-vps/hc-take-7", machineId: "gcp-vps",
+        kind: "external_hc", role: "external", title: "夜间巡检报告复核", statusSummary: "你已接管现场",
+        state: "taking_over", takingOver: true, createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
+      },
+    ],
+    decisions: [
+      {
+        id: "d-full-1", factoryId: "factory-1", actorId: "p2-color",
+        title: "移动端配色选暖色还是冷色？", summary: "两套视觉方向都已出预览，按你的审美挑一个。",
+        options: [{ id: "warm", label: "暖色更有活力" }, { id: "cool", label: "冷色更沉稳" }],
+        createdMs: P2_CONSOLE_NOW - 60_000,
+      },
+    ],
+    memories: [
+      {
+        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.2.0", rev: 12,
+        rememberedCount: 8, pendingCount: 2, notes: ["喜欢简洁排版"], liveConnected: true,
+        candidates: [
+          { id: "mc-full-1", scope: "factory", factoryId: "factory-1", summary: "偏好留白多一点", kind: "preference", principal: "owner", source: "capture", status: "pending" },
+        ],
+      },
+      {
+        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.2.0", rev: 7,
+        rememberedCount: 5, pendingCount: 1, notes: ["先给结论和效果"], liveConnected: true,
+        candidates: [
+          { id: "mc-full-2", scope: "factory", factoryId: "factory-2", summary: "预览链接优先给局域网直连", kind: "preference", principal: "owner", source: "capture", status: "pending" },
+        ],
+      },
+      {
+        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.2.0", rev: 4,
+        rememberedCount: 16, pendingCount: 0, notes: ["只展示真实已耗时"], candidates: [], liveConnected: true,
+      },
+    ],
+    summary: {
+      activeFactories: 2, runningActors: 4, externalActors: 1, pendingDecisions: 1,
+      takingOverActors: 1, blockedActors: 0, filteredNoiseCount: 6,
+    },
+  };
+}
+
 function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
   readonly withPrefixExternalSnapshot?: boolean;
   readonly withDecisionSceneSnapshot?: boolean;
   readonly withMindSnapshot?: boolean;
+  readonly withFullP2Console?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -210,6 +304,32 @@ function createFakeHub(options?: {
   };
 
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  if (options?.withFullP2Console === true) {
+    factories.push(
+      { id: "factory-1" as FactoryId, name: "一号项目", charterPath: null, runState: "running" },
+      { id: "factory-2" as FactoryId, name: "二号项目", charterPath: null, runState: "running" },
+    );
+    factoryCounter = 2;
+    const seedChief: readonly (readonly ["human" | "foreman", string, string])[] = [
+      ["human", "2026-12-26T22:28:00.000Z", "帮我把首页视觉和移动端配色推进一下，跨引擎复核也别落下。"],
+      ["foreman", "2026-12-26T22:28:20.000Z", "已安排总管统筹首页视觉，开发核对移动端配色，跨引擎复核也在并行推进。"],
+      ["human", "2026-12-26T22:30:00.000Z", "需要你拿主意的标出来，夜间巡检我先亲自看看。"],
+      ["foreman", "2026-12-26T22:30:15.000Z", "收到：移动端配色等你拍板，夜间巡检已标为你正在亲自处理，其余事项平稳推进。"],
+    ];
+    for (const [role, occurredAt, text] of seedChief) {
+      chiefEntries.push({ sequence: ++chiefSeq, occurredAt, role, text });
+    }
+    alarms = [
+      {
+        alarmId: "alarm-1",
+        factoryId: "factory-1",
+        reason: "移动端配色方向有两套方案，等你确认后再推进",
+        createdAt: "2026-12-26T22:31:00.000Z",
+        acknowledgedAt: null,
+      },
+    ];
+  }
+
   const hubBase: SingleProcessHub = {
     bus,
     store: null as unknown as SingleProcessHub["store"],
@@ -714,6 +834,11 @@ function createFakeHub(options?: {
           }),
         }
       : {}),
+    ...(options?.withFullP2Console === true
+      ? {
+          getSceneSnapshot: async (): Promise<FactorySceneIR> => buildFullP2ConsoleSceneIR(),
+        }
+      : {}),
     ...(options?.withSceneEvents === true || options?.withDecisionSceneSnapshot === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
@@ -938,11 +1063,16 @@ const updaterState = signal<UpdaterState>({
   recoveryReason: null,
 });
 
-mount(() => (
+function mountConsole(fullCapture: boolean) {
+  if (fullCapture) {
+    liveHub.set(createFakeHub({ withFullP2Console: true }));
+    engineAlert.set(null);
+  }
+  mount(() => (
   <Window
     id="console"
     title="ForemanConsole test"
-    defaultSize={{ width: 1360, height: 860 }}
+    defaultSize={fullCapture ? { width: 1600, height: 1000 } : { width: 1360, height: 860 }}
     minSize={{ width: 720, height: 560 }}
   >
     <View class="relative h-full w-full">
@@ -996,6 +1126,7 @@ mount(() => (
       >
         {`${exitLog().join(" ")} ${takeoverHubLog().map((item) => `同步态:${item}`).join(" ")} 终端数:${hcListCalls()} 订阅:${sceneSubCount()}/${sceneUnsubCount()}`}
       </Text>
+      {fullCapture ? null : (
       <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
         <Button testID="harness-herdr-ok" onPress={() => herdrShouldSucceed.set(!herdrShouldSucceed())} class="h-4 w-4 items-center justify-center">
           <Text class="text-(length:--text-label) text-ink">接</Text>
@@ -1128,6 +1259,7 @@ mount(() => (
           <Text class="text-(length:--text-label) text-ink">信</Text>
         </Button>
       </View>
+      )}
       {measuredHeights().includes(560) ? (
         <View
           testID="measure-560-seen"
@@ -1137,4 +1269,9 @@ mount(() => (
       ) : null}
     </View>
   </Window>
-));
+  ));
+}
+
+Storage.getItem("mstar.p2.fullConsoleCapture")
+  .then((value) => mountConsole(value === "1"))
+  .catch(() => mountConsole(false));
