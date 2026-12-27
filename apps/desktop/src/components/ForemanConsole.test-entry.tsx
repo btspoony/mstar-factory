@@ -946,7 +946,9 @@ function createFakeHub(options?: {
           getSceneSnapshot: async (): Promise<FactorySceneIR> => buildFullP2ConsoleSceneIR(),
         }
       : {}),
-    ...(options?.withSceneEvents === true || options?.withDecisionSceneSnapshot === true
+    ...(options?.withSceneEvents === true ||
+    options?.withDecisionSceneSnapshot === true ||
+    options?.withTakeoverSnapshot === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
             sceneListeners.add(listener);

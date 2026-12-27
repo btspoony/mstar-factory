@@ -764,6 +764,10 @@ test("stale or failed scene snapshot refresh does not hide an active taking-over
     () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
     { timeout: 10000 },
   );
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("交还请求已发送，等待场景刷新确认。"),
+    { timeout: 10000 },
+  );
   expect(app.shows("id:taking-over-banner")).toBe(true);
 
   await app.press("id:harness-takeover-snapshot-stale");
@@ -776,11 +780,17 @@ test("stale or failed scene snapshot refresh does not hide an active taking-over
   expect(app.shows("id:taking-over-banner")).toBe(true);
 
   await app.press("id:harness-takeover-snapshot-fail");
-  await app.press("id:taking-over-hand-back");
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("已交还给团队继续处理。"),
+    { timeout: 10000 },
+  );
   await app.waitUntil(
     () => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
     { timeout: 10000 },
   );
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts().join("\n")).not.toContain("交还请求已发送，等待场景刷新确认。");
   await app.press("id:harness-herdr-ok");
 });
 

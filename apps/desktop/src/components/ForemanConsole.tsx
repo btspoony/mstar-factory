@@ -267,6 +267,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   >([]);
   const herdrTemplates = signal<readonly { readonly name: string; readonly content: string }[]>([]);
   const takingOverByActorId = signal<Readonly<Record<string, boolean>>>({});
+  const pendingHandbackConfirm = signal<
+    readonly { readonly actorId: string; readonly keys: readonly string[] }[]
+  >([]);
   const petCue = signal<PetCue>({ kind: "idle", label: PET_CUE_LABELS.idle });
   const adoptPreviewState = signal<MindcoreAdoptPreview | null>(null);
   const settingsNotice = signal<string | null>(null);
@@ -427,6 +430,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (snapshot.memories.length > 0) {
           mindsByFactory.set(hydrateMindsFromScene(snapshot.memories, mindsByFactory()));
         }
+        reconcilePendingHandbacks(snapshot);
       });
       return true;
     } catch {
@@ -676,6 +680,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       hcTerminals.set([]);
       herdrTemplates.set([]);
       takingOverByActorId.set({});
+      pendingHandbackConfirm.set([]);
       adoptPreviewState.set(null);
       settingsNotice.set(null);
       petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
@@ -1375,11 +1380,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     actorId: string,
     keys: Iterable<string>,
     expected: boolean,
+    snapshot: FactorySceneIR | null = sceneSnapshot(),
   ): boolean => {
     const keySet = new Set(keys);
-    const cached = sceneSnapshot();
-    if (cached === null) return false;
-    const actor = cached.actors.find(
+    if (snapshot === null) return false;
+    const actor = snapshot.actors.find(
       (item) =>
         item.id === actorId ||
         keySet.has(item.id) ||
@@ -1388,6 +1393,34 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (actor === undefined) return !expected;
     const takingOver = actor.takingOver || actor.state === "taking_over";
     return expected ? takingOver : !takingOver;
+  };
+
+  const reconcilePendingHandbacks = (snapshot: FactorySceneIR): void => {
+    const pending = pendingHandbackConfirm();
+    if (pending.length === 0) return;
+    const remaining: { readonly actorId: string; readonly keys: readonly string[] }[] = [];
+    const clearedKeys = new Set<string>();
+    let clearedAny = false;
+    for (const entry of pending) {
+      if (snapshotReflectsActorTakingOver(entry.actorId, entry.keys, false, snapshot)) {
+        for (const key of entry.keys) clearedKeys.add(key);
+        clearedAny = true;
+      } else {
+        remaining.push(entry);
+      }
+    }
+    if (!clearedAny) return;
+    pendingHandbackConfirm.set(remaining);
+    if (clearedKeys.size > 0) {
+      const next = { ...takingOverByActorId() };
+      for (const key of clearedKeys) delete next[key];
+      takingOverByActorId.set(next);
+    }
+    if (remaining.length === 0) {
+      petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      inspectorActionNotice.set("已交还给团队继续处理。");
+      composerStatus.set("已交还给团队继续处理。");
+    }
   };
 
   const isNodeTakingOver = (node: CanvasNodeItem | null): boolean => {
@@ -2016,6 +2049,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         takingOverByActorId.set(next);
       }
     }
+    pendingHandbackConfirm.set(
+      pendingHandbackConfirm().filter((entry) => entry.actorId !== actorId),
+    );
     petCue.set({ kind: "taking_over", label: PET_CUE_LABELS.taking_over });
     if (!inspectorOpen() || activeView() !== "canvas") {
       composerStatus.set(`${res.message} 你正在亲自处理，自动推进已暂停。`);
@@ -2074,10 +2110,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       const next = { ...takingOverByActorId() };
       for (const key of keys) delete next[key];
       takingOverByActorId.set(next);
+      pendingHandbackConfirm.set(
+        pendingHandbackConfirm().filter((entry) => entry.actorId !== actorId),
+      );
       petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
       inspectorActionNotice.set("已交还给团队继续处理。");
       composerStatus.set("已交还给团队继续处理。");
     } else {
+      pendingHandbackConfirm.set([
+        ...pendingHandbackConfirm().filter((entry) => entry.actorId !== actorId),
+        { actorId, keys: [...keys] },
+      ]);
       inspectorActionNotice.set("交还请求已发送，等待场景刷新确认。");
       composerStatus.set("交还请求已发送，等待场景刷新确认。");
     }
