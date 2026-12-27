@@ -501,6 +501,7 @@ test("formatElapsed, clampZoom, buildGateEventLines, and findForbiddenUiCopy beh
   expect(findForbiddenUiCopy("Foreman 脑 来自 designme.dev")).toEqual([
     "Foreman 脑",
     "designme.dev",
+    "DesignMe",
   ]);
 });
 

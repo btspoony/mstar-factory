@@ -60,7 +60,7 @@ export const NAV_TABS: readonly {
   readonly label: string;
 }[] = [
   { id: "canvas", label: "画布总览" },
-  { id: "templates", label: "工作安排模板" },
+  { id: "team", label: "工作安排模板" },
   { id: "list", label: "清单兜底" },
   { id: "settings", label: "驱动与设置" },
 ];
@@ -850,7 +850,7 @@ export function createProbeStore() {
     }
     if (next === "s3") {
       viewport.set("wide");
-      activeView.set("templates");
+      activeView.set("team");
       hubOpen.set(true);
       closeInspector();
       highlightedL2Id.set(null);

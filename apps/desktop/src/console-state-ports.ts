@@ -33,7 +33,7 @@ import {
   type WorkTemplateUiDto,
 } from "./work-templates";
 
-export type ConsoleViewId = "canvas" | "templates" | "list" | "settings";
+export type ConsoleViewId = "canvas" | "repos" | "memory" | "team" | "list" | "settings";
 
 export type RoleCardId = CoreRoleCardId;
 

@@ -3,20 +3,26 @@ version: 0.1.0
 name: "Factory Soft"
 description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Light theme; every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
 colors:
-  background-100: "#ffffff"
-  background-200: "#f4f7fb"
-  background-300: "#e0efff"
-  gray-400: "#dbe3ef"
-  gray-500: "#c3cfdf"
-  gray-800: "#536784"
-  gray-900: "#344966"
-  gray-1000: "#11243d"
-  blue-700: "#15599c"
-  amber-700: "#93470b"
-  red-700: "#b3261e"
+  canvas-bg: "#f4f6fa"
+  chrome-bg: "#eceff5"
+  surface: "#ffffff"
+  surface-raised: "#f4f7fb"
+  surface-hover: "#e8edf5"
+  code-bg: "#eef2f7"
+  bubble: "#e0efff"
+  edge: "#dbe3ef"
+  edge-strong: "#c3cfdf"
+  ink-faint: "#536784"
+  ink-dim: "#344966"
+  ink: "#11243d"
+  accent: "#15599c"
+  warn: "#93470b"
+  danger: "#b3261e"
   focus: "#a04c0a"
   positive: "#09664b"
   primary-ink: "#ffffff"
+  zone-bg: "rgba(244,246,250,0.88)"
+  zone-local: "rgba(255,255,255,0.94)"
 
 typography:
   copy-15:
@@ -95,45 +101,55 @@ Token values are defined in the frontmatter `colors:` map. Controls consume sema
 
 | Design role | Color token |
 |---|---|
-| panel surface | `background-100` |
-| raised card | `background-200` |
-| selected / bubble | `background-300` |
-| border | `gray-400` |
-| strong border | `gray-500` |
-| quiet metadata | `gray-800` |
-| secondary text | `gray-900` |
-| primary text | `gray-1000` |
-| primary action | `blue-700` |
-| text on primary | `primary-ink` |
+| spatial canvas backdrop | `canvas-bg` |
+| top bar / left rail / status bar | `chrome-bg` |
+| dock / drawer / module surface | `surface` |
+| node card / panel / button | `surface-raised` |
+| neutral hover surface | `surface-hover` |
+| code and diff block | `code-bg` |
+| selected badge / bubble | `bubble` |
+| hairline border | `edge` |
+| strong border | `edge-strong` |
+| quiet metadata | `ink-faint` |
+| secondary text | `ink-dim` |
+| primary text | `ink` |
+| highlight-only theme blue | `accent` |
+| warning | `warn` |
+| negative / error | `danger` |
 | focus ring | `focus` |
-| warning | `amber-700` |
 | positive | `positive` |
-| negative | `red-700` |
+| text on accent fill | `primary-ink` |
+| machine zone surface | `zone-bg` |
+| local machine zone surface | `zone-local` |
 
-`background-100` is the panel surface, `background-200` the raised card and composer surface and
-`background-300` the selected or bubble surface. `gray-400` and `gray-500` are the two border weights.
-`gray-800` is quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is the
-single accent and primary action fill; `primary-ink` is its text. `focus` is the focus ring. `amber-700`
-is warning, `positive` success and `red-700` failure.
+The family uses Obsidian Carbon semantic token names in both themes (`OD-D`). In dark, `accent` is
+restricted to highlight focus and never washes backgrounds; in light the same discipline holds with
+`accent` darkened for contrast on white. `bubble` is retained for existing selected badges and chips.
 
-Light-theme decisions (the dark file carries the approved dark values):
+Light-theme decisions (the dark file carries the approved Obsidian Carbon values):
 
 | Token | Approved dark | Light decision | Reason |
 |---|---|---|---|
-| `background-100` | `#171b25` | `#ffffff` | white page and panel surface |
-| `background-200` | `#202632` | `#f4f7fb` | one neutral step above the page |
-| `background-300` | `#223950` | `#e0efff` | selected control and bubble surface |
-| `gray-400` | `#2e323b` | `#dbe3ef` | default border weight on light surfaces |
-| `gray-500` | `#454c5c` | `#c3cfdf` | stronger border weight on light surfaces |
-| `gray-800` | `#a5b2c8` | `#536784` | quiet metadata that keeps contrast on white |
-| `gray-900` | `#c4cede` | `#344966` | secondary text at body contrast |
-| `gray-1000` | `#f4f7fb` | `#11243d` | primary text, the inverted dark value |
-| `blue-700` | `#a9d5ff` | `#15599c` | the Soft accent darkened for white backgrounds |
-| `primary-ink` | `#11243d` | `#ffffff` | text on the primary action fill |
-| `focus` | `#ffcb91` | `#a04c0a` | warm focus ring readable on both surfaces |
-| `amber-700` | `#ffcb93` | `#93470b` | warning text readable on white |
+| `canvas-bg` | `#090a0d` | `#f4f6fa` | neutral canvas field, distinct from chrome |
+| `chrome-bg` | `#0d0e12` | `#eceff5` | window rail, top bar and status bar chrome |
+| `surface` | `#121318` | `#ffffff` | primary panel, dock and module surface |
+| `surface-raised` | `#171920` | `#f4f7fb` | cards, panels and controls on the page surface |
+| `surface-hover` | `#1f222b` | `#e8edf5` | neutral hover fill with no blue cast |
+| `code-bg` | `#0e1015` | `#eef2f7` | code and diff block background |
+| `bubble` | `#1b1f29` | `#e0efff` | selected badge and chip surface |
+| `edge` | `#22252d` | `#dbe3ef` | default border weight |
+| `edge-strong` | `#313540` | `#c3cfdf` | stronger border weight |
+| `ink-faint` | `#767c8a` | `#536784` | quiet metadata that keeps contrast |
+| `ink-dim` | `#b4b9c4` | `#344966` | secondary text at body contrast |
+| `ink` | `#f2f4f7` | `#11243d` | primary text |
+| `accent` | `#a9d5ff` | `#15599c` | theme blue darkened for white surfaces |
+| `warn` | `#ffcb93` | `#93470b` | warning text readable on white |
+| `danger` | `#ff9c9c` | `#b3261e` | failure text readable on white |
+| `focus` | `#ffcb91` | `#a04c0a` | warm focus ring readable on both themes |
 | `positive` | `#90e1c5` | `#09664b` | success text readable on white |
-| `red-700` | `#ff9c9c` | `#b3261e` | failure text readable on white |
+| `primary-ink` | `#0c1829` | `#ffffff` | text on the primary action fill |
+| `zone-bg` | `rgba(16,17,22,0.88)` | `rgba(244,246,250,0.88)` | recessed machine zone surface |
+| `zone-local` | `rgba(20,22,28,0.94)` | `rgba(255,255,255,0.94)` | recessed local machine zone surface |
 
 ## Typography
 
@@ -237,7 +253,7 @@ no cards in cards, no extra dividers or routine title subtitles, accent on rough
 spacing on whole multiples of `spacing.base`, and secondary actions revealed with their context.
 
 Interaction states come from the Soft language: a control has a resting surface, an `edge` border,
-a `focus` ring at `:focus-visible`, a selected state on `background-300` with `blue-700` text, and a
+a `focus` ring at `:focus-visible`, a selected state on `bubble` with `accent` text, and a
 disabled state whose text stays readable and whose press does nothing. Color never carries state
 alone; the label or status text says it.
 
@@ -286,7 +302,7 @@ work; no live tool result, background install or login is claimed.
 
 ## Do's and Don'ts
 
-- Use `gray-1000` for primary text and `gray-900` for secondary text.
+- Use `ink` for primary text and `ink-dim` for secondary text.
 - Keep the accent for the human voice and the single most important action in view.
 - Show a focus ring at `:focus-visible`; never remove focus without moving it deliberately.
 - Use the frontmatter tokens instead of setting colors, sizes or radii by hand.

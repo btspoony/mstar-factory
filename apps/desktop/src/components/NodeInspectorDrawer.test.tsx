@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 820 } as const;
@@ -16,6 +17,10 @@ function expectCleanCopy(texts: readonly string[]) {
   for (const word of FORBIDDEN_COPY) {
     expect(joined.toLowerCase()).not.toContain(word.toLowerCase());
   }
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
 }
 
 async function ready() {
@@ -41,7 +46,7 @@ test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and
   const app = await ready();
   const texts = app.texts();
 
-  expect(texts).toContain("研发主管 · inbox 原子落盘");
+  expect(texts).toContain("研发主管 · inbox 原子写入");
   expect(texts).toContain("研发主管 · 已耗时 12:34");
   expect(texts).not.toContain("在 Herdr 中接管");
   expect(texts).not.toContain("在浏览器打开 MStar View");
@@ -206,7 +211,7 @@ test("mind mode uses boss preference copy by default and expert Mindcore fields 
   expect(joined).toContain("零 Unix Socket · 零 daemon");
   expect(joined).toContain("recall");
   expect(joined).toContain("knowledge_write");
-  expect(joined).toContain("判断 #1：hub_inbox 采用 tmp + rename 原子落盘保证幂等。");
+  expect(joined).toContain("判断 #1：hub_inbox 采用 tmp + rename 原子写入保证幂等。");
   expect(app.shows("id:cand-row-cand-1")).toBe(true);
   expect(app.shows("id:cand-promote-cand-3")).toBe(false);
   expectCleanCopy(app.texts());
@@ -223,6 +228,174 @@ test("mind mode uses boss preference copy by default and expert Mindcore fields 
   });
   expect(app.enabled("id:mind-absorb-all")).toBe(false);
   expect(app.texts().join("\n")).toContain("rev 5 · 0 条 capture 待归并");
+});
+
+test("0.5.0 brief shows currentStep, steer send/failure notices and Layer 1 rate-limit recovery", async () => {
+  const app = await ready();
+  expect(app.shows("id:steer-section")).toBe(true);
+  expect(app.texts()).toContain("正在补齐幂等重放单测");
+
+  await app.paste("id:steer-input", { text: "先补深色对比" });
+  expect(app.enabled("id:steer-send")).toBe(true);
+  await app.press("id:steer-send");
+  await app.waitUntil(() => app.texts().includes("已发送补充指示"), { timeout: 10000 });
+  expect(app.value("id:steer-input")).toBe("");
+  expect(app.texts("id:probe-steer-target").join("")).toBe("hc://local/mstar-factory/t3a1");
+
+  await app.press("id:harness-actor-empty-address");
+  await app.paste("id:steer-input", { text: "空地址回退" });
+  await app.press("id:steer-send");
+  await app.waitUntil(() => app.value("id:steer-input") === "", { timeout: 10000 });
+  expect(app.texts("id:probe-steer-target").join("")).toBe("hc://local/mstar-factory/t3a1");
+
+  await app.press("id:harness-toggle-steer-fail");
+  await app.paste("id:steer-input", { text: "再试一次" });
+  await app.press("id:steer-send");
+  await app.waitUntil(
+    () => app.texts("id:steer-notice").join(" ").includes("补充指示发送失败（TIMEOUT）"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:steer-input")).toBe("再试一次");
+  await app.press("id:harness-toggle-steer-fail");
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:refusal-banner"), { timeout: 10000 });
+  expect(app.texts()).toContain("服务繁忙，进度已保留。");
+  expect(app.shows("id:refusal-code")).toBe(false);
+
+  await app.press("id:refusal-retry");
+  await app.waitUntil(() => !app.shows("id:refusal-banner"), { timeout: 10000 });
+  expect(app.texts().some((item) => item.includes("event:refusal-retry"))).toBe(true);
+
+  await app.press("id:harness-inject-refusal");
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.shows("id:refusal-code"), { timeout: 10000 });
+  expect(app.texts("id:refusal-code")).toContain("RATE_LIMITED");
+  expect(app.texts("id:refusal-banner").join("\n")).toContain("可安全重试");
+});
+
+test("refusal banner maps codes to truthful Layer 1 copy and honors retryable and handler availability", async () => {
+  const app = await ready();
+
+  await app.press("id:harness-inject-refusal-quota");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("额度已用完，进度已保留。"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:refusal-banner").join("\n")).not.toContain("服务繁忙，进度已保留。");
+  expect(app.shows("id:refusal-retry")).toBe(true);
+
+  await app.press("id:harness-inject-refusal-model");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("当前模型不可用，请切换模型后重试。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-retry")).toBe(false);
+  expect(app.texts("id:refusal-guidance").join("")).toContain("请调整后重新发送。");
+  await app.press("id:refusal-dismiss");
+  await app.waitUntil(() => !app.shows("id:refusal-banner"), { timeout: 10000 });
+
+  await app.press("id:harness-inject-refusal-overflow");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("上下文已满，请精简后继续。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-retry")).toBe(true);
+
+  await app.press("id:harness-inject-refusal-other");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("本次请求未完成，进度已保留。"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-toggle-refusal-handler");
+  await app.press("id:harness-inject-refusal-quota");
+  await app.waitUntil(
+    () => app.texts("id:refusal-guidance").join("").includes("请重新发送上一条消息。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-retry")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
+test("refusal banner hides retry when retry availability reports no remembered prompt", async () => {
+  const app = await ready();
+  await app.press("id:harness-toggle-refusal-availability");
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:refusal-banner"), { timeout: 10000 });
+  expect(app.shows("id:refusal-retry")).toBe(false);
+  expect(app.texts("id:refusal-guidance").join("")).toContain("请重新发送上一条消息。");
+  expectCleanCopy(app.texts());
+});
+
+test("refusal retry clears the notice only after an admitted retry", async () => {
+  const app = await ready();
+  await app.press("id:harness-inject-refusal-overflow");
+  await app.waitUntil(() => app.shows("id:refusal-retry"), { timeout: 10000 });
+
+  await app.press("id:harness-toggle-refusal-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(() => app.shows("id:refusal-retry-error"), { timeout: 10000 });
+  expect(app.shows("id:refusal-banner")).toBe(true);
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+  expect(app.texts("id:refusal-retry-error").join("")).toContain("请重新发送上一条消息。");
+
+  await app.press("id:harness-toggle-refusal-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(() => !app.shows("id:refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:1 live:0");
+  expect(app.texts()).toContain("event:refusal-retry");
+  expectCleanCopy(app.texts());
+});
+
+test("detailMode renders tool_call_update diff and honest UsageView with copyable resumeToken", async () => {
+  const app = await ready();
+  expect(app.shows("id:tool-call-update-section")).toBe(false);
+  expect(app.shows("id:usage-view-section")).toBe(false);
+
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.shows("id:usage-view-section"), { timeout: 10000 });
+  expect(app.shows("id:tool-call-update-section")).toBe(true);
+  expect(app.shows("id:tool-call-diff-tc-1")).toBe(false);
+
+  await app.press("id:tool-call-toggle-tc-1");
+  await app.waitUntil(() => app.shows("id:tool-call-diff-tc-1"), { timeout: 10000 });
+  const texts = app.texts();
+  expect(texts).toContain("Edit");
+  expect(texts).toContain("completed");
+  expect(texts).toContain("exit 0");
+  expect(texts).toContain("- const old = 0;");
+  expect(texts).toContain("+ const next = 1;");
+
+  expect(app.texts("id:usage-context-pct")).toEqual(["32%"]);
+  expect(app.shows("id:usage-context-bar")).toBe(true);
+  expect(texts).toContain("$0.42");
+  expect(texts).toContain("inputTokens");
+  expect(texts).toContain("cacheWriteTokens");
+  expect(texts).toContain("reasoningTokens");
+  expect(texts).toContain("hc://local/mstar-factory/t3a1");
+  expect(texts).toContain("feat/inbox-atomic");
+
+  await app.press("id:resume-token-copy");
+  await app.waitUntil(
+    () => {
+      const label = app.texts("id:resume-token-copy").join(" ");
+      return label.includes("已复制") || label.includes("已请求复制，请确认");
+    },
+    { timeout: 10000 },
+  );
+});
+
+test("missing usage values and resumeToken render — without fabricating numbers", async () => {
+  const app = await ready();
+  await app.press("id:harness-null-usage");
+  await app.press("id:harness-toggle-detail");
+  await app.waitUntil(() => app.shows("id:usage-view-section"), { timeout: 10000 });
+  expect(app.texts("id:usage-context-pct")).toEqual(["—"]);
+  expect(app.shows("id:usage-context-bar")).toBe(false);
+  expect(app.shows("id:resume-token-empty")).toBe(true);
+  expect(app.shows("id:resume-token-copy")).toBe(false);
+  expect(app.texts().filter((item) => item === "—").length).toBeGreaterThanOrEqual(7);
 });
 
 test("mind-only mode hides mode tabs and absorbAll invokes callback with factoryId", async () => {

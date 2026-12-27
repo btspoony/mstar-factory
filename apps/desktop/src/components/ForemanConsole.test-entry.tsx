@@ -22,7 +22,7 @@ import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { engineAlertFor } from "../app-startup";
 import { createDefaultV3Ports, type MindcoreNodeSnapshot, type V3UiPorts } from "../console-state-ports";
 import { DEFAULT_ASSISTANT_NAME, createDefaultWorkTemplateSnapshot } from "../console-state-v3";
-import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
+import type { FactorySceneIR, SceneEventIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
 
 let sceneSubTotal = 0;
 let sceneUnsubTotal = 0;
@@ -38,6 +38,12 @@ const openUrlShouldFail = signal(false);
 const omitOpenUrl = signal(false);
 const mstarShouldFail = signal(false);
 const hcListCalls = signal(0);
+const latestRefusal = signal<SceneRefusalNoticeIR | null>(null);
+const clearedRefusalCount = signal(0);
+const consoleSendLog = signal<readonly string[]>([]);
+const consoleSendFail = signal(false);
+const refusalSteerMode = signal<"none" | "chief" | "actor">("none");
+const refusalSteerLog = signal<readonly string[]>([]);
 const takeoverRefuse = signal(false);
 const takeoverReject = signal(false);
 const externalTerminalEnabled = signal(false);
@@ -154,6 +160,17 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
 }
 
 let fakeHubCounter = 0;
+
+const fakeSteerChief = async (text: string) => {
+  refusalSteerLog.set([...refusalSteerLog(), `chief:${text}`]);
+  return { status: "admitted" as const, turnId: "steer-chief-1", humanSequence: 1 };
+};
+
+const fakeSteerActor = async (actorId: string, text: string) => {
+  refusalSteerLog.set([...refusalSteerLog(), `actor:${actorId}:${text}`]);
+  if (actorId !== "wk-1") return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+  return { ok: true as const, value: { sent: true } };
+};
 
 function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
@@ -380,6 +397,8 @@ function createFakeHub(options?: {
       };
     },
     sendChiefMessage: async (text) => {
+      consoleSendLog.set([...consoleSendLog(), text]);
+      if (consoleSendFail()) return { status: "busy" };
       if (text.includes("模拟拒绝")) return { status: "busy" };
       pushChief("human", text);
       chiefLastHuman = text;
@@ -733,7 +752,7 @@ function createFakeHub(options?: {
       updatedAt: "2026-12-26T00:00:00.000Z",
     }),
   };
-  return Object.assign(hubBase, {
+  const hub = Object.assign(hubBase, {
     getHcTerminalDetail: async (address: string) => ({
       ok: true as const,
       value: {
@@ -771,6 +790,11 @@ function createFakeHub(options?: {
       snapshotTakingOver = takingOver;
       takeoverHubLog.set([...takeoverHubLog(), `${actorId}:${takingOver ? "on" : "off"}`]);
       return { ok: true as const, value: { actorId, takingOver } };
+    },
+    getLatestRefusal: () => latestRefusal(),
+    clearLatestRefusal: () => {
+      clearedRefusalCount.set(clearedRefusalCount() + 1);
+      latestRefusal.set(null);
     },
     ...(options?.withTakeoverSnapshot === true
       ? {
@@ -967,7 +991,20 @@ function createFakeHub(options?: {
           },
         }
       : {}),
-  }) as unknown as SingleProcessHub;
+  });
+  Object.defineProperties(hub, {
+    steerChief: {
+      configurable: true,
+      enumerable: true,
+      get: () => (refusalSteerMode() === "chief" ? fakeSteerChief : undefined),
+    },
+    steerActor: {
+      configurable: true,
+      enumerable: true,
+      get: () => (refusalSteerMode() === "actor" ? fakeSteerActor : undefined),
+    },
+  });
+  return hub as unknown as SingleProcessHub;
 }
 
 const initialMinds: Readonly<Record<string, MindcoreNodeSnapshot>> = {
@@ -1235,6 +1272,27 @@ function mountConsole(fullCapture: boolean) {
       >
         {`${exitLog().join(" ")} ${takeoverHubLog().map((item) => `同步态:${item}`).join(" ")} 终端数:${hcListCalls()} 订阅:${sceneSubCount()}/${sceneUnsubCount()} 快照:${takeoverSnapshotCalls()}`}
       </Text>
+      <Text
+        testID="probe-refusal-state"
+        style={{ position: "absolute", left: 0, bottom: 0, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {`cleared:${clearedRefusalCount()} live:${latestRefusal() === null ? 0 : 1}`}
+      </Text>
+      <Text
+        testID="probe-console-send-log"
+        style={{ position: "absolute", left: 240, bottom: 0, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {`${consoleSendLog().length}|${consoleSendLog().join(",")}`}
+      </Text>
+      <Text
+        testID="probe-steer-log"
+        style={{ position: "absolute", left: 480, bottom: 0, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {`${refusalSteerLog().length}|${refusalSteerLog().join(",")}`}
+      </Text>
       {fullCapture ? null : (
       <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
         <Button testID="harness-herdr-ok" onPress={() => herdrShouldSucceed.set(!herdrShouldSucceed())} class="h-4 w-4 items-center justify-center">
@@ -1390,6 +1448,55 @@ function mountConsole(fullCapture: boolean) {
         </Button>
         <Button testID="harness-alert-untrusted" onPress={() => engineAlert.set("引擎不可用 reason=untrusted")} class="h-4 w-4 items-center justify-center">
           <Text class="text-(length:--text-label) text-ink">信</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal"
+          onPress={() =>
+            latestRefusal.set({
+              code: "RATE_LIMITED",
+              retryable: true,
+              message: "上游服务限流，可稍后重试",
+            })
+          }
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">限</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-dispatched"
+          onPress={() =>
+            latestRefusal.set({
+              code: "RATE_LIMITED",
+              retryable: true,
+              promptDispatched: true,
+              message: "上游限流但提示已派发",
+            })
+          }
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">派</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-nonretryable-rl"
+          onPress={() =>
+            latestRefusal.set({
+              code: "RATE_LIMITED",
+              retryable: false,
+              message: "上游限流暂不可自动重试",
+            })
+          }
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">停</Text>
+        </Button>
+        <Button testID="harness-console-fail" onPress={() => consoleSendFail.set(!consoleSendFail())} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">败</Text>
+        </Button>
+        <Button testID="harness-steer-chief" onPress={() => refusalSteerMode.set("chief")} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">主</Text>
+        </Button>
+        <Button testID="harness-steer-actor" onPress={() => refusalSteerMode.set("actor")} class="h-4 w-4 items-center justify-center">
+          <Text class="text-(length:--text-label) text-ink">员</Text>
         </Button>
       </View>
       )}

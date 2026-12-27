@@ -1,7 +1,7 @@
 import { Text, View } from "nsh";
 import type { ForemanStatus } from "../foreman-presentation";
 
-// Adapted from DesignMe Soft status pill, pinned at commit
+// Adapted from Soft status pill, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/status-pill.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 // Motion and the shimmer are not reproduced, so reduced motion needs no branch.

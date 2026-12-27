@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -55,6 +56,10 @@ const LAYER1_BANNED = [
 function expectCleanCopy(texts: readonly string[]) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
 }
 
 function expectLayer1NoJargon(texts: readonly string[]) {
@@ -66,7 +71,7 @@ function expectLayer1NoJargon(texts: readonly string[]) {
 
 async function openWide() {
   const app = await open(ENTRY, WIDE);
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), {
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), {
     timeout: 15000,
   });
   return app;
@@ -74,9 +79,10 @@ async function openWide() {
 
 async function openNarrow() {
   const app = await open(ENTRY, NARROW);
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:narrow-banner"), {
-    timeout: 15000,
-  });
+  await app.waitUntil(
+    () => app.shows("id:workbench-topbar") && app.shows("id:workbench-rail") && app.shows("id:scene-dashboard"),
+    { timeout: 15000 },
+  );
   return app;
 }
 
@@ -96,30 +102,37 @@ async function createFactoryViaUi(app: App, name: string) {
   await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
   await app.paste("id:new-factory-input", { text: name });
   await app.press("id:new-factory-create");
-  await app.waitUntil(() => app.texts().includes(name) && !app.shows("id:new-factory-input"), {
+  await app.waitUntil(() => !app.shows("id:new-factory-input") && !app.shows("id:scene-empty"), {
     timeout: 10000,
   });
 }
 
-test("Layout 3a wide renders SceneRenderer dashboard and collapsible Hub Assistant with Layer 1 copy", async () => {
+test("workbench shell renders slim topbar, 56px rail, canvas stage, collapsible dock and status bar", async () => {
   const app = await openWide();
   const root = app.layout("id:foreman-console");
   expect(root?.width).toBe(1360);
   expect(root?.height).toBe(860);
   expect(app.shows("id:measure-560-seen")).toBe(false);
-  expect(app.shows("id:narrow-banner")).toBe(false);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.layout("id:workbench-topbar")?.height).toBe(42);
+  expect(app.layout("id:workbench-rail")?.width).toBe(56);
+  expect(app.layout("id:workbench-statusbar")?.height).toBe(27);
+  expect(app.shows("id:assistant-dock")).toBe(true);
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(true);
   expect(app.shows("id:scene-empty")).toBe(true);
-  expect(app.shows("id:scene-pet-bubble")).toBe(true);
+  expect(app.shows("id:scene-pet-bubble")).toBe(false);
+  expect(app.shows("id:scene-factory-strip")).toBe(false);
+  expect(app.shows("id:scene-footer-bar")).toBe(false);
   expect(app.shows("id:toggle-hub-btn")).toBe(true);
   expect(app.shows("id:detail-mode-toggle")).toBe(true);
-  expect(app.shows("id:model-capsule")).toBe(false);
-  expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
+  expect(app.shows("id:new-factory")).toBe(true);
+  expect(app.shows("id:nav-tab-canvas")).toBe(false);
+  expect(app.texts()).toContain("全局画布");
+  expect(app.texts()).toContain("+ 新建产线");
   expect(app.texts()).toContain("小星");
-  for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
-    expect(app.texts()).toContain(label);
-  }
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  expect(app.texts("id:workbench-statusbar").join("\n")).toContain("值守中");
   expectLayer1NoJargon(app.texts());
   expectCleanCopy(app.texts());
 
@@ -131,10 +144,12 @@ test("Layout 3a wide renders SceneRenderer dashboard and collapsible Hub Assista
 
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => !app.shows("id:hub-assistant-panel"), { timeout: 10000 });
-  expect(app.texts()).toContain("展开 小星");
+  expect(app.shows("id:assistant-dock")).toBe(false);
+  expect(app.accessibility("id:toggle-hub-btn")?.label).toBe("展开 小星");
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
-  expect(app.texts()).toContain("收起 小星");
+  expect(app.shows("id:assistant-dock")).toBe(true);
+  expect(app.accessibility("id:toggle-hub-btn")?.label).toBe("收起 小星");
 
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
@@ -157,7 +172,6 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   expect(app.texts()).toContain("本机电脑");
   expect(app.texts()).toContain("看板主线");
   expect(app.texts()).not.toContain("hc 地址");
-  expect(app.shows("id:model-capsule")).toBe(false);
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:detail-mode-toggle");
@@ -166,23 +180,20 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
     selected: true,
     expanded: true,
   });
-  expect(app.shows("id:model-capsule")).toBe(true);
-  for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
-    expect(app.texts()).toContain(label);
-  }
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   const expertBody = app.texts().join("\n");
   for (const expert of ["rev ", "capture", "Cognition"]) {
     expect(expertBody).toContain(expert);
   }
 
-  await app.press("id:nav-tab-templates");
+  await app.press("id:rail-item-team");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.texts()).toContain("Foreman (orche)");
   expect(app.shows("id:advanced-roles-list")).toBe(true);
   expect(app.texts().join("\n")).toContain("驱动引擎");
   expect(app.texts().join("\n")).toContain("默认模型");
 
-  await app.press("id:nav-tab-canvas");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => !app.shows("id:scene-actor-expert-factory-1:wk-1"), { timeout: 10000 });
@@ -190,19 +201,21 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
     selected: false,
     expanded: false,
   });
-  expect(app.shows("id:model-capsule")).toBe(false);
   expect(app.texts().join("\n")).not.toContain("0 Token");
   expectLayer1NoJargon(app.texts());
 });
 
-test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and Hub Assistant", async () => {
+test("narrow 720 x 560 keeps 56px rail without overflow and switches stage and Hub Assistant", async () => {
   const app = await openNarrow();
   const root = app.layout("id:foreman-console");
   expect(root?.width).toBe(720);
   expect(root?.height).toBe(560);
-  expect(app.texts()).toContain(
-    "窄屏模式：已折叠为单主区，可切换全局看板 / 团队分工 / 列表视图 / 偏好设置 / 小星。",
-  );
+  expect(app.layout("id:workbench-rail")?.width).toBe(56);
+  for (const id of ["workbench-topbar", "workbench-body", "workbench-statusbar"]) {
+    const box = app.layout(`id:${id}`);
+    expect(box).not.toBeNull();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(720);
+  }
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
   expect(app.shows("id:worker-panel-open")).toBe(false);
@@ -211,26 +224,28 @@ test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and 
   expect(narrowTitle!.width).toBeGreaterThan(0);
   expect(narrowTitle!.height).toBeGreaterThan(10);
   expect(narrowTitle!.height).toBeLessThan(30);
-  expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
 
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
   expect(app.shows("id:scene-dashboard")).toBe(false);
+  expect(app.layout("id:workbench-rail")?.width).toBe(56);
 
-  await app.press("id:nav-tab-templates");
+  await app.press("id:rail-item-team");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
+  expect(app.texts("id:console-header-title")).toEqual(["团队分工"]);
   expectCleanCopy(app.texts());
 });
 
-test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert roles collapsed by default", async () => {
+test("module rail routes team, list, memory, settings and canvas views with boss copy", async () => {
   const app = await openWide();
   expect(app.shows("id:scene-dashboard")).toBe(true);
-  expect(app.texts()).toContain("团队分工");
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
 
   expectLayer1NoJargon(app.texts());
 
-  await app.press("id:nav-tab-templates");
+  await app.press("id:rail-item-team");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.shows("id:role-card-foreman")).toBe(true);
   expect(app.shows("id:role-card-pm")).toBe(true);
@@ -248,13 +263,28 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => !app.shows("id:advanced-roles-list"), { timeout: 10000 });
 
-  await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
-  expect(app.shows("id:scene-plain-table")).toBe(true);
-  expect(app.texts()).toContain("列表视图");
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
+  expect(app.shows("id:list-fallback-table")).toBe(true);
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
   expectLayer1NoJargon(app.texts());
 
-  await app.press("id:nav-tab-settings");
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repos-module-view") && app.shows("id:repo-mount-panel"), {
+    timeout: 10000,
+  });
+  expect(app.texts("id:console-header-title")).toEqual(["项目与仓库"]);
+  expect(app.shows("id:repo-path-input")).toBe(true);
+
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-module-view"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
+  expect(app.enabled("id:memory-keep-all")).toBe(false);
+  expect(app.texts()).toContain("待确认候选");
+  expect(app.texts()).toContain("已生效偏好");
+  expectLayer1NoJargon(app.texts());
+
+  await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.shows("id:settings-persona-card")).toBe(true);
   expect(app.shows("id:settings-engine-card")).toBe(true);
@@ -268,7 +298,6 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
 
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => app.shows("id:settings-engine-name"), { timeout: 10000 });
-  expect(app.shows("id:model-capsule")).toBe(true);
   expect(app.shows("id:settings-model-summary")).toBe(true);
   expect(app.texts().join("\n")).toContain("更换驱动引擎");
   expect(app.texts().join("\n")).toContain("模型与 Provider");
@@ -277,7 +306,7 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   await app.waitUntil(() => !app.shows("id:settings-engine-name"), { timeout: 10000 });
   expectLayer1NoJargon(app.texts());
 
-  await app.press("id:nav-tab-canvas");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   expectLayer1NoJargon(app.texts());
 });
@@ -303,19 +332,25 @@ test("create factory flow updates SceneRenderer actors and memory card, and memo
   await app.press("id:new-factory-create");
   await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
   expect(app.shows("id:scene-empty")).toBe(false);
-  expect(app.texts()).toContain("首个工厂");
   expect(app.texts()).toContain("项目偏好与经验");
 
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
-  expect(app.shows("id:mind-candidates")).toBe(true);
+  expect(app.shows("id:memory-panel-drawer")).toBe(true);
+  expect(app.shows("id:mind-candidates")).toBe(false);
+  expect(app.shows("id:memory-scope-all")).toBe(false);
+  expect(app.shows("id:memory-scope-factory-1")).toBe(true);
+  expect(app.texts("id:memory-scope-factory-1")).toContain("首个工厂");
+  expect(app.shows("id:memory-pending-section")).toBe(true);
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   expect(app.texts()).toContain("项目偏好与经验");
-  await app.press("id:mind-footer-close");
+  await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   expectCleanCopy(app.texts());
 });
 
-test("inline rename in Hub Assistant syncs toggle button, Pet sentinel bubble, and settings tab", async () => {
+test("inline rename in Hub Assistant syncs toggle button, rail Pet popover, and settings tab", async () => {
   const app = await openWide();
   await app.press("id:assistant-rename-trigger");
   await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
@@ -324,13 +359,19 @@ test("inline rename in Hub Assistant syncs toggle button, Pet sentinel bubble, a
   await app.press("id:assistant-rename-save");
   await app.waitUntil(
     () =>
-      app.texts().includes("收起 阿明") &&
-      app.texts().some((text) => text.startsWith("阿明：")),
+      app.accessibility("id:toggle-hub-btn")?.label === "收起 阿明" &&
+      app.texts().includes("阿明"),
     { timeout: 10000 },
   );
-  expect(app.texts()).toContain("阿明");
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(
+    () => app.shows("id:pet-popover") && app.texts("id:pet-popover").join("\n").includes("阿明"),
+    { timeout: 10000 },
+  );
+  await app.press("id:pet-popover-close");
+  await app.waitUntil(() => !app.shows("id:pet-popover"), { timeout: 10000 });
 
-  await app.press("id:nav-tab-settings");
+  await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("阿明");
   expectCleanCopy(app.texts());
@@ -346,7 +387,7 @@ test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps 
   await showInAssistantStream(app, "l2-card-alarm-1");
   expect(app.texts().join("\n")).toContain("告警工厂：有一件事等你拿主意");
   expect(app.texts().join("\n")).not.toContain("告警工厂：模型请求超时，需要确认已恢复");
-  expect(app.texts().some((text) => text.includes("1 项待拍板"))).toBe(true);
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
 
   await showInAssistantStream(app, "l2-option-alarm-1-acknowledge");
   expect(app.enabled("id:l2-confirm-alarm-1")).toBe(false);
@@ -366,7 +407,8 @@ test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps 
   expect(recordText).toContain("本次选择已记录在当前会话");
   expect(recordText).not.toContain("已记录至 owner-decisions.md");
   expect(recordText).not.toContain("MStar View");
-  expect(app.shows("id:scene-pet-bubble")).toBe(true);
+  expect(app.shows("id:scene-pet-bubble")).toBe(false);
+  expect(app.shows("id:rail-item-pet")).toBe(true);
   expectCleanCopy(app.texts());
 });
 
@@ -450,10 +492,12 @@ test("rejected cancelTurn surfaces failure notice and keeps stop button availabl
   expectCleanCopy(app.texts());
 });
 
-test("node brief drawer docks right of SceneRenderer dashboard, Escape closes modal before drawer, and Mind tab uses boss copy", async () => {
+test("node brief drawer slides over canvas right edge without leaving canvas, Escape closes modal before drawer, and Mind tab uses boss copy", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "抽屉工厂");
   await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  const stageBefore = app.layout("id:scene-stage-pane");
+  expect(stageBefore).not.toBeNull();
 
   await app.press("id:scene-actor-select-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
@@ -468,8 +512,10 @@ test("node brief drawer docks right of SceneRenderer dashboard, Escape closes mo
   const drawerBox = app.layout("id:node-inspector-drawer");
   expect(canvasBox).not.toBeNull();
   expect(drawerBox).not.toBeNull();
-  expect(drawerBox!.x).toBeGreaterThanOrEqual(canvasBox!.x + canvasBox!.width - 2);
-  expect(Math.abs(drawerBox!.y - canvasBox!.y)).toBeLessThanOrEqual(2);
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  expect(canvasBox!.width).toBe(stageBefore!.width);
+  expect(drawerBox!.x).toBeGreaterThan(canvasBox!.x);
+  expect(drawerBox!.x + drawerBox!.width).toBeLessThanOrEqual(canvasBox!.x + canvasBox!.width + 2);
   expect(drawerBox!.width).toBeGreaterThanOrEqual(350);
 
   await app.press("id:assistant-context-pill");
@@ -496,17 +542,17 @@ test("node brief drawer docks right of SceneRenderer dashboard, Escape closes mo
 test("model drawer, ReadinessHull settings, engine switcher, repo and node drawer open and close cleanly without legacy Worker button", async () => {
   const app = await openWide();
   expect(app.shows("id:engine-alert")).toBe(true);
-  expect(app.shows("id:model-capsule")).toBe(false);
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.shows("id:model-capsule"), { timeout: 10000 });
-  await app.press("id:model-capsule");
+  await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:settings-open-model"), { timeout: 10000 });
+  await app.press("id:settings-open-model");
   await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:model-option-openai-gpt-5.2-mini"), { timeout: 10000 });
   await app.press("id:model-option-openai-gpt-5.2-mini");
   await app.press("id:model-drawer-done");
   await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
-  expect(app.texts()).toContain("Claude Code · gpt-5.2-mini");
+  expect(app.texts("id:settings-model-summary")).toEqual(["Claude Code · gpt-5.2-mini"]);
 
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
@@ -518,13 +564,13 @@ test("model drawer, ReadinessHull settings, engine switcher, repo and node drawe
   await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
   expect(app.texts()).toContain("DeepSeek Harness · 默认模型");
   await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
-  if (app.shows("id:model-capsule")) {
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 10000 });
+  if (app.accessibility("id:detail-mode-toggle")?.expanded) {
     await app.press("id:detail-mode-toggle");
-    await app.waitUntil(() => !app.shows("id:model-capsule"), { timeout: 10000 });
+    await app.waitUntil(() => !app.accessibility("id:detail-mode-toggle")?.expanded, { timeout: 10000 });
   }
 
-  await app.press("id:repo-mount-open");
+  await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
   await app.press("id:repo-attach");
@@ -693,7 +739,7 @@ test("external actor detail click prefers Scene IR actor over fuzzy managed addr
 test("external brief drawer renders honest unknown elapsed and absent optional fields neutrally", async () => {
   const t0 = 1_800_000_000_000;
   const app = await open(ENTRY, { ...WIDE, clock: { time: t0 } });
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.press("id:harness-external-terminals");
   const externalId = "external:local:ext-term-1";
   await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
@@ -842,23 +888,24 @@ test("node drawer exposes real elapsed files snippet diff and consumes hc observ
   expect(subtitle).not.toContain("已耗时 —");
 });
 
-test("PetCue indicator follows hub bus events and scene event subscription with cleanup", async () => {
+test("PetCue state lives in the rail Pet popover and follows hub bus events and scene subscription", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "桌宠信号工厂");
-  await app.waitUntil(() => app.shows("id:pet-cue-indicator"), { timeout: 10000 });
-  expect(app.texts()).toContain("悠闲待命");
+  expect(app.shows("id:scene-footer-bar")).toBe(false);
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.texts("id:pet-popover").join("\n")).toContain("悠闲待命");
 
   await app.paste("id:hub-composer-input", { text: "请处理这条告警" });
   await app.press("id:hub-composer-send");
-  await app.waitUntil(() => app.texts().includes("想听你的看法"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:pet-popover").join("\n").includes("想听你的看法"), { timeout: 10000 });
 
   await app.press("id:harness-scene-hub");
-  await app.waitUntil(() => app.texts().includes("场景工厂"), { timeout: 10000 });
   await app.waitUntil(
     () => app.texts("id:exit-port-log").join("").includes("订阅:1/0"),
     { timeout: 10000 },
   );
-  await app.waitUntil(() => app.shows("id:pet-cue-indicator"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
 
   await app.press("id:harness-emit-collab");
   await app.waitUntil(() => app.texts().includes("团队配合中"), { timeout: 10000 });
@@ -887,7 +934,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
 
   await app.press("id:harness-hub-null");
   await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
-  expect(app.texts()).toContain("正在连接团队…");
+  expect(app.texts()).toContain("正在连接团队……");
   expectLayer1NoJargon(app.texts());
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
@@ -901,7 +948,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
 
   // Hub recovery restores ready console and settings button opens settings normally.
   await app.press("id:harness-hub-restore");
-  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 15000 });
   await app.waitUntil(() => !app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
 
   await app.press("id:detail-mode-toggle");
@@ -912,15 +959,17 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
   await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 10000 });
 });
 
-test("mind view cross-project adopt previews read-only and adopts explicitly through mindcore ports", async () => {
+test("node mind tab cross-project adopt previews read-only and adopts explicitly through mindcore ports", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "源项目甲");
   await createFactoryViaUi(app, "源项目乙");
-  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
-  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:inspector-tab-mind"), { timeout: 10000 });
+  await app.press("id:inspector-tab-mind");
   await app.waitUntil(() => app.shows("id:mind-adopt-section"), { timeout: 10000 });
   expect(app.texts()).toContain("同步用到其他项目");
 
@@ -1001,30 +1050,24 @@ test("fallback scene IR projects worker preview_url label and shows it in Layer 
   );
 });
 
-test("scene snapshot decision bundleId and prRef render in Layer 2 expert details", async () => {
+test("scene snapshot decision counts on rail badge and status bar without fabricating fields in list module", async () => {
   const app = await openWide();
   await app.press("id:harness-scene-decision-hub");
 
-  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
-  // p2 View 1 has no DecisionCard list dump; decision expert fields stay in the list surface.
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 10000 });
+  expect(app.texts("id:rail-badge-canvas")).toEqual(["1"]);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
   expect(app.count("id:scene-decision-section")).toBe(0);
   expect(app.count("id:scene-decision-dec-snapshot-1")).toBe(0);
 
-  await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
   await app.press("id:detail-mode-toggle");
-  for (let i = 0; i < 6 && !app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundle-abc"); i++) {
-    await app.scroll("id:scene-plain-list", 400);
-  }
-  await app.waitUntil(
-    () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundleId bundle-abc"),
-    { timeout: 10000 },
-  );
-
-  const expertBody = app.texts("id:scene-decision-dec-snapshot-1").join("\n");
-  expect(expertBody).toContain("快照拍板事项");
-  expect(expertBody).toContain("bundleId bundle-abc");
-  expect(expertBody).toContain("prRef #42");
+  expect(app.texts("id:statusbar-quiet").join("")).toContain("值守中 · 静默");
+  const listBody = app.texts("id:list-module-view").join("\n");
+  expect(listBody).not.toContain("bundle-abc");
+  expect(listBody).not.toContain("#42");
 });
 
 test("zero-factory composer sends to resident chief and refreshes timeline when the turn completes", async () => {
@@ -1080,7 +1123,7 @@ test("chief messages render chronologically and intent-only or failed turns use 
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
   await app.waitUntil(
-    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    () => app.texts().some((text) => text.includes("已收到，正在安排……")),
     { timeout: 10000 },
   );
   const fallbackText = app.texts().join("\n");
@@ -1107,14 +1150,14 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
   await app.waitUntil(
-    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    () => app.texts().some((text) => text.includes("已收到，正在安排……")),
     { timeout: 10000 },
   );
   await app.waitUntil(
-    () => app.texts().join("\n").includes("✓ 全部已记住"),
+    () => app.texts().includes("0 条新经验待点头"),
     { timeout: 10000 },
   );
-  expect(app.texts().join("\n")).not.toContain("新经验等你点头");
+  expect(app.shows("id:rail-badge-memory")).toBe(false);
 
   await app.paste("id:hub-composer-input", { text: "记住：发布前先跑单测" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
@@ -1124,33 +1167,133 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
     { timeout: 10000 },
   );
   await app.waitUntil(
-    () => app.texts().join("\n").includes("1 条新经验等你点头"),
+    () => app.texts("id:rail-badge-memory")[0] === "1",
     { timeout: 10000 },
   );
 
   await app.press("id:scene-memory-select-hub-local");
-  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   await app.waitUntil(
-    () => app.texts().join("\n").includes("发布前先跑单测"),
+    () => app.texts("id:memory-pending-section").join("\n").includes("发布前先跑单测"),
     { timeout: 10000 },
   );
-  await app.waitUntil(() => app.enabled("id:mind-absorb-all"), { timeout: 10000 });
-  await app.press("id:cand-promote-cand-hub-1");
+  await app.waitUntil(() => app.enabled("id:memory-keep-all"), { timeout: 10000 });
+  await app.press("id:memory-promote-cand-hub-1");
   await app.waitUntil(
-    () => app.texts().join("\n").includes("已记住的偏好与判断（1 条）"),
+    () => app.texts("id:memory-kept-section").join("\n").includes("发布前先跑单测"),
     { timeout: 10000 },
   );
+  expect(app.shows("id:memory-candidate-cand-hub-1")).toBe(false);
 
   await app.paste("id:hub-composer-input", { text: "记住：提交前检查变更" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
-  await app.waitUntil(() => app.enabled("id:mind-absorb-all"), { timeout: 10000 });
-  await app.press("id:mind-absorb-all");
+  await app.waitUntil(() => app.enabled("id:memory-keep-all"), { timeout: 10000 });
+  await app.press("id:memory-keep-all");
   await app.waitUntil(
-    () => app.texts().join("\n").includes("已记住的偏好与判断（2 条）"),
+    () => app.texts("id:memory-kept-section").join("\n").includes("提交前检查变更") &&
+      app.texts("id:memory-kept-section").join("\n").includes("发布前先跑单测"),
     { timeout: 10000 },
   );
-  expect(app.texts().join("\n")).toContain("已记住 2 条你的偏好");
+  await app.waitUntil(() => !app.enabled("id:memory-keep-all"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+});
+
+test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom context, and list inspect still works", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "驻留画布工厂");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  expect(app.shows("id:scene-factory-strip")).toBe(false);
+  expect(app.shows("id:scene-footer-bar")).toBe(false);
+
+  await app.wheel("id:scene-canvas-viewport", { y: -100 });
+  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] !== "100%", { timeout: 10000 });
+  const zoomAfterWheel = app.texts("id:statusbar-zoom")[0];
+  const dashboardBefore = app.layout("id:scene-dashboard");
+  expect(dashboardBefore).not.toBeNull();
+
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  expect(app.shows("id:scene-dashboard")).toBe(true);
+  expect(app.shows("id:memory-scope-all")).toBe(false);
+  expect(app.layout("id:scene-dashboard")?.width).toBe(dashboardBefore!.width);
+  expect(app.texts("id:statusbar-zoom")[0]).toBe(zoomAfterWheel);
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.shows("id:brief-identity")).toBe(true);
+  expect(app.shows("id:memory-panel-drawer")).toBe(false);
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  expect(app.texts("id:statusbar-zoom")[0]).toBe(zoomAfterWheel);
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
+  await app.press("id:list-inspect-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:brief-identity"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
+  await app.press("id:list-mind-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
+  expect(app.shows("id:node-inspector-drawer")).toBe(true);
+  expectCleanCopy(app.texts());
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:scene-reset-canvas");
+  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === "100%", { timeout: 10000 });
+  await app.press("id:scene-zoom-in");
+  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === "112%", { timeout: 10000 });
+  await app.press("id:scene-fit-canvas");
+  await app.waitUntil(
+    () => app.texts("id:statusbar-zoom")[0] === app.texts("id:scene-zoom-readout")[0],
+    { timeout: 10000 },
+  );
+});
+
+test("reconcilePendingHandbacks keeps a non-taking-over petCue while clearing pending handback", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("交还请求已发送，等待场景刷新确认。"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.texts("id:pet-popover-cue")).toEqual(["你正在亲自处理"]);
+
+  // Fresh snapshot now confirms the handback while a collaboration event moves petCue off taking_over.
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("已交还给团队继续处理。"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:pet-popover-cue")).toEqual(["团队配合中"]);
+  expect(app.texts("id:hub-composer-status").join("\n")).toContain("已交还给团队继续处理。");
+
+  await app.press("id:pet-popover-close");
+  await app.press("id:harness-herdr-ok");
 });
 
 test("console keeps the hub chief dispatch target aligned with the selected factory", async () => {
@@ -1186,14 +1329,16 @@ test("hub switch resets the previous hub chief selected factory", async () => {
     },
     { timeout: 10000 },
   );
-  expect(app.texts().join("\n")).toContain("场景工厂");
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
+  expect(app.texts("id:memory-scope-factory-1")).toContain("场景工厂");
 });
 
 test("repo mount panel defaults binding to the selected factory and shows its name", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "仓库工厂甲");
   await createFactoryViaUi(app, "仓库工厂乙");
-  await app.press("id:repo-mount-open");
+  await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
   await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
@@ -1219,20 +1364,19 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
   expect(app.count("id:scene-decision-section")).toBe(0);
   expect(app.count("id:scene-decision-alarm-1")).toBe(0);
 
-  await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
-  await app.press("id:detail-mode-toggle");
-  for (let i = 0; i < 6 && !app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"); i++) {
-    await app.scroll("id:scene-plain-list", 400);
-  }
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-pending-l2"), { timeout: 10000 });
   await app.waitUntil(
-    () => app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"),
+    () => app.texts("id:list-pending-l2").join("\n").includes("回退拍板工厂：有一件事等你拿主意"),
     { timeout: 10000 },
   );
-
-  const decisionBody = app.texts("id:scene-decision-alarm-1").join("\n");
-  expect(decisionBody.includes("bundleId")).toBe(decisionBody.includes("bundleId —"));
-  expect(decisionBody.includes("prRef")).toBe(decisionBody.includes("prRef —"));
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(
+    () => app.shows("id:list-module-view") && app.texts("id:statusbar-quiet").join("").includes("静默"),
+    { timeout: 10000 },
+  );
+  const decisionBody = app.texts("id:list-module-view").join("\n");
+  expect(app.shows("id:list-jump-l2-alarm-1")).toBe(true);
   expect(decisionBody).not.toContain("bundle-abc");
   expect(decisionBody).not.toContain("#42");
 });
@@ -1246,7 +1390,7 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   });
   await app.setViewport(1600, 1000);
   await app.waitUntil(
-    () => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"),
+    () => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"),
     { timeout: 15000 },
   );
   await app.waitUntil(
@@ -1283,4 +1427,174 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   } catch (error) {
     if (!String(error).includes("needs a real platform")) throw error;
   }
+});
+
+test("stage refusal banner renders RATE_LIMITED recovery bar and retries remembered prompt", async () => {
+  const app = await openWide();
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-summary").join("")).toContain("服务繁忙，进度已保留。");
+  expect(app.shows("id:stage-refusal-detail")).toBe(false);
+  expect(app.texts("id:stage-refusal-banner").join("")).not.toContain("RATE_LIMITED");
+  expect(app.shows("id:stage-refusal-retry")).toBe(false);
+  expect(app.texts("id:stage-refusal-guidance").join("")).toContain("请重新发送上一条消息。");
+  expectCleanCopy(app.texts());
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.shows("id:stage-refusal-detail"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-detail").join("")).toContain("RATE_LIMITED");
+  expect(app.texts("id:stage-refusal-detail").join("")).toContain("可安全重试");
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-detail"), { timeout: 10000 });
+
+  await app.press("id:stage-refusal-dismiss");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "先核对限流恢复" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-console-send-log").join("").startsWith("1|"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:hub-composer-input")).toBe("");
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-banner").join("")).toContain("服务繁忙，进度已保留。");
+  expect(app.texts("id:stage-refusal-banner").join("")).toContain("收起");
+
+  await app.press("id:stage-refusal-retry");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("2|先核对限流恢复,先核对限流恢复");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:1 live:0");
+  expectCleanCopy(app.texts());
+});
+
+test("stage refusal banner omits retry for non-retryable notices and keeps banner on failed retry", async () => {
+  const app = await openWide();
+
+  await app.press("id:harness-inject-refusal-nonretryable-rl");
+  await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-summary").join("")).toBe("服务繁忙，进度已保留。");
+  expect(app.shows("id:stage-refusal-retry")).toBe(false);
+  expect(app.texts("id:stage-refusal-guidance").join("")).toContain("请调整后重新发送。");
+
+  await app.press("id:stage-refusal-dismiss");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "重试目标指令" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-console-send-log").join("").startsWith("1|"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-console-fail");
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry"), { timeout: 10000 });
+  await app.press("id:stage-refusal-retry");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry-error"), { timeout: 10000 });
+  expect(app.shows("id:stage-refusal-banner")).toBe(true);
+  expect(app.shows("id:stage-refusal-retry")).toBe(true);
+  expect(app.texts("id:stage-refusal-retry-error").join("")).toBe("重试未完成，请稍后重试。");
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("2|重试目标指令,重试目标指令");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+  expectCleanCopy(app.texts());
+});
+
+async function expectDispatchedRefusalRetryKeepsBanner(steerButtonId: string | null) {
+  const app = await openWide();
+  if (steerButtonId !== null) await app.press(steerButtonId);
+
+  await app.paste("id:hub-composer-input", { text: "已派发原始任务" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-console-send-log").join("").startsWith("1|"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-inject-refusal-dispatched");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry"), { timeout: 10000 });
+  await app.press("id:stage-refusal-retry");
+  await app.waitUntil(
+    () => app.shows("id:stage-refusal-retry-error") && app.enabled("id:stage-refusal-retry"),
+    { timeout: 10000 },
+  );
+
+  expect(app.shows("id:stage-refusal-banner")).toBe(true);
+  expect(app.texts("id:stage-refusal-retry-error").join("")).toBe("重试未完成，请稍后重试。");
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("1|已派发原始任务");
+  expect(app.texts("id:probe-steer-log").join("")).toBe("0|");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+  expectCleanCopy(app.texts());
+}
+
+test("promptDispatched refusal with steerChief present never re-injects prompt or fakes success", async () => {
+  await expectDispatchedRefusalRetryKeepsBanner("id:harness-steer-chief");
+});
+
+test("promptDispatched refusal with steerActor only never mis-addresses factory id or clears banner", async () => {
+  await expectDispatchedRefusalRetryKeepsBanner("id:harness-steer-actor");
+});
+
+test("promptDispatched refusal without steer methods keeps banner and zero clears", async () => {
+  await expectDispatchedRefusalRetryKeepsBanner(null);
+});
+
+test("drawer retry through real console retry wiring clears hub refusal exactly once on success only", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "抽屉重试工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "抽屉限流恢复指令" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () =>
+      app.texts("id:probe-console-send-log").join("").startsWith("1|") &&
+      app.value("id:hub-composer-input") === "",
+    { timeout: 10000 },
+  );
+
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:harness-steer-actor");
+  await app.paste("id:steer-input", { text: "抽屉补充指示" });
+  await app.press("id:steer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-steer-log").join("").includes("actor:wk-1:"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:probe-steer-log").join("")).toBe("1|actor:wk-1:抽屉补充指示");
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(
+    () => app.shows("id:refusal-retry") && app.shows("id:stage-refusal-retry"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-console-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(
+    () => app.shows("id:refusal-retry-error") && app.enabled("id:refusal-retry"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-banner")).toBe(true);
+  expect(app.shows("id:stage-refusal-banner")).toBe(true);
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+
+  await app.press("id:harness-console-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(
+    () =>
+      !app.shows("id:refusal-banner") &&
+      app.texts("id:probe-refusal-state").join("").includes("cleared:1 live:0"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:stage-refusal-banner")).toBe(false);
+  expect(app.texts("id:probe-console-send-log").join("")).toBe(
+    "3|抽屉限流恢复指令,抽屉限流恢复指令,抽屉限流恢复指令",
+  );
+  expectCleanCopy(app.texts());
 });

@@ -3,7 +3,9 @@ import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type { MindcoreAdoptPreview, MindcoreNodeSnapshot } from "../console-state-ports";
 import type { CanvasNodeItem, L2DecisionCardItem } from "../console-state-v3";
+import type { SingleProcessHub } from "../single-process-hub";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
+import type { SceneActorIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
 
 const SAMPLE_NODE: CanvasNodeItem = {
   id: "mstar-factory:t3a1",
@@ -11,7 +13,7 @@ const SAMPLE_NODE: CanvasNodeItem = {
   parentId: "mind:mstar-factory",
   kind: "orche",
   roleLabel: "研发主管",
-  title: "inbox 原子落盘",
+  title: "inbox 原子写入",
   addr: "hc://local/mstar-factory/t3a1",
   harness: "OMP (oh-my-pi)",
   model: "reasoning-pro",
@@ -21,7 +23,7 @@ const SAMPLE_NODE: CanvasNodeItem = {
   elapsed: "12:34",
   hetero: false,
   brief:
-    "已完成 inbox 原子落盘接口草案，研发席位正在补齐幂等重放单测。\n安全审查同步核对 Windows 覆盖语义，当前无阻塞。",
+    "已完成 inbox 原子写入接口草案，研发席位正在补齐幂等重放单测。\n安全审查同步核对 Windows 覆盖语义，当前无阻塞。",
   l2CardId: "card-ci",
   hasMStarView: true,
   mstarViewLabel: "CI 审查工作台",
@@ -54,7 +56,7 @@ const INITIAL_MIND: MindcoreNodeSnapshot = {
   rev: 4,
   cognitionCount: 2,
   cognitionNotes: [
-    "判断 #1：hub_inbox 采用 tmp + rename 原子落盘保证幂等。",
+    "判断 #1：hub_inbox 采用 tmp + rename 原子写入保证幂等。",
     "判断 #2：knowledge_write 仅允许 Hub 串行提交。",
   ],
   candidates: [
@@ -118,6 +120,78 @@ const lastEvent = signal("none");
 const detailMode = signal(false);
 const takingOver = signal(false);
 const adoptPreview = signal<MindcoreAdoptPreview | null>(null);
+const steerShouldFail = signal(false);
+const refusal = signal<SceneRefusalNoticeIR | null>(null);
+const refusalShouldFail = signal(false);
+const refusalWithHandler = signal(true);
+const refusalRetryAvailable = signal(true);
+const clearedRefusalCount = signal(0);
+
+const SAMPLE_ACTOR: SceneActorIR = {
+  id: SAMPLE_NODE.id,
+  address: SAMPLE_NODE.addr,
+  machineId: "local",
+  factoryId: SAMPLE_NODE.factoryId,
+  kind: "managed_orche",
+  role: "orche",
+  title: SAMPLE_NODE.title,
+  statusSummary: SAMPLE_NODE.statusText,
+  state: "working",
+  takingOver: false,
+  createdMs: Date.now() - 754_000,
+  updatedMs: Date.now(),
+  branch: "feat/inbox-atomic",
+  hasMStarView: true,
+  currentStep: "正在补齐幂等重放单测",
+  resumeToken: "rt-inbox-42",
+  usage: {
+    inputTokens: 12000,
+    outputTokens: 3400,
+    cacheReadTokens: 48000,
+    cacheWriteTokens: 1200,
+    reasoningTokens: 800,
+    costUsd: 0.42,
+    contextWindowUsed: 64000,
+    contextWindowSize: 200000,
+  },
+  recentToolCalls: [
+    {
+      id: "tc-1",
+      name: "Edit",
+      status: "completed",
+      exitCode: 0,
+      diff: "@@ -1 +1 @@\n- const old = 0;\n+ const next = 1;",
+    },
+    {
+      id: "tc-2",
+      name: "Bash",
+      status: "running",
+      diff: "+ nsh test inbox",
+    },
+  ],
+};
+
+const activeActor = signal<SceneActorIR>(SAMPLE_ACTOR);
+const actorEmptyAddress = signal(false);
+const steerTarget = signal("");
+
+const getLatestRefusal = () => refusal();
+const clearLatestRefusal = () => {
+  clearedRefusalCount.set(clearedRefusalCount() + 1);
+  refusal.set(null);
+};
+
+const fakeHub = {
+  steerActor: async (actorId: string, _prompt: string) => {
+    steerTarget.set(actorId);
+    if (actorId !== SAMPLE_NODE.addr) return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+    return steerShouldFail()
+      ? { ok: false as const, code: "TIMEOUT" as const }
+      : { ok: true as const, value: { sent: true } };
+  },
+  getLatestRefusal,
+  clearLatestRefusal,
+} as unknown as SingleProcessHub;
 
 mount(() => (
   <Window
@@ -182,6 +256,134 @@ mount(() => (
         >
           <Text class="text-(length:--text-label) text-ink">preview</Text>
         </Button>
+        <Button
+          testID="harness-toggle-steer-fail"
+          onPress={() => steerShouldFail.set(!steerShouldFail())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">steer-fail</Text>
+        </Button>
+        <Button
+          testID="harness-actor-empty-address"
+          onPress={() => actorEmptyAddress.set(!actorEmptyAddress())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">empty-addr</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal"
+          onPress={() =>
+            refusal.set({
+              code: "RATE_LIMITED",
+              retryable: true,
+              message: "上游服务限流，可稍后重试",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-quota"
+          onPress={() =>
+            refusal.set({
+              code: "QUOTA_EXCEEDED",
+              retryable: true,
+              message: "上游额度已用完",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">quota</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-model"
+          onPress={() =>
+            refusal.set({
+              code: "MODEL_NOT_FOUND",
+              retryable: false,
+              message: "所选模型不存在或已下线",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">model</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-overflow"
+          onPress={() =>
+            refusal.set({
+              code: "CONTEXT_OVERFLOW",
+              retryable: true,
+              message: "上下文长度超出模型窗口",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">overflow</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-other"
+          onPress={() =>
+            refusal.set({
+              code: "PROVIDER_FAILED",
+              retryable: true,
+              message: "上游连接异常",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">other-refusal</Text>
+        </Button>
+        <Button
+          testID="harness-toggle-refusal-fail"
+          onPress={() => refusalShouldFail.set(!refusalShouldFail())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal-fail</Text>
+        </Button>
+        <Button
+          testID="harness-toggle-refusal-handler"
+          onPress={() => refusalWithHandler.set(!refusalWithHandler())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal-handler</Text>
+        </Button>
+        <Button
+          testID="harness-toggle-refusal-availability"
+          onPress={() => refusalRetryAvailable.set(!refusalRetryAvailable())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal-avail</Text>
+        </Button>
+        <Text testID="probe-refusal-state" class="text-(length:--text-label) text-ink-faint">
+          {`cleared:${clearedRefusalCount()} live:${refusal() === null ? 0 : 1}`}
+        </Text>
+        <Text testID="probe-steer-target" class="text-(length:--text-label) text-ink-faint">
+          {steerTarget()}
+        </Text>
+        <Button
+          testID="harness-null-usage"
+          onPress={() =>
+            activeActor.set({
+              ...SAMPLE_ACTOR,
+              resumeToken: undefined,
+              usage: {
+                inputTokens: null,
+                outputTokens: null,
+                cacheReadTokens: null,
+                cacheWriteTokens: null,
+                reasoningTokens: null,
+                costUsd: null,
+                contextWindowUsed: null,
+                contextWindowSize: null,
+              },
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">null-usage</Text>
+        </Button>
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}
         </Text>
@@ -197,6 +399,17 @@ mount(() => (
           actionNotice={actionNotice()}
           detailMode={detailMode()}
           takingOver={takingOver()}
+          hub={fakeHub}
+          actor={actorEmptyAddress() ? { ...activeActor(), address: "" } : activeActor()}
+          refusalRetryAvailable={refusalRetryAvailable()}
+          onRetryRefusal={
+            refusalWithHandler()
+              ? async () => {
+                  lastEvent.set("refusal-retry");
+                  return !refusalShouldFail();
+                }
+              : undefined
+          }
           adoptPreview={adoptPreview()}
           adoptSourceFactoryIds={["factory-source-b"]}
           onAdoptPreview={(sourceId) => {

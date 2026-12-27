@@ -21,23 +21,29 @@ interface DesignDoc {
   readonly rounded: Readonly<Record<string, string>>;
 }
 
-/** DESIGN color name to runtime token. The runtime names avoid Tailwind's own
- * palette, which would otherwise win over a theme token of the same name. */
+/** Semantic color token names shared by DESIGN `colors:` and `cssVars.light`/`dark`.
+ * Names avoid Tailwind's own palette so runtime tokens win over it. */
 export const COLOR_TOKENS = [
-  ["background-100", "surface"],
-  ["background-200", "surface-raised"],
-  ["background-300", "bubble"],
-  ["gray-400", "edge"],
-  ["gray-500", "edge-strong"],
-  ["gray-800", "ink-faint"],
-  ["gray-900", "ink-dim"],
-  ["gray-1000", "ink"],
-  ["blue-700", "accent"],
-  ["primary-ink", "primary-ink"],
-  ["focus", "focus"],
-  ["amber-700", "warn"],
-  ["positive", "positive"],
-  ["red-700", "danger"],
+  "canvas-bg",
+  "chrome-bg",
+  "surface",
+  "surface-raised",
+  "surface-hover",
+  "code-bg",
+  "bubble",
+  "edge",
+  "edge-strong",
+  "ink-faint",
+  "ink-dim",
+  "ink",
+  "accent",
+  "warn",
+  "danger",
+  "focus",
+  "positive",
+  "primary-ink",
+  "zone-bg",
+  "zone-local",
 ] as const;
 
 interface ScalarToken {
@@ -125,25 +131,26 @@ export function checkDesignContract(input: ContractInput): ContractReport {
   const { theme, designLight, designDark } = input;
   const light = theme.cssVars.light ?? {};
   const dark = theme.cssVars.dark ?? {};
-  const runtimeColors: ReadonlySet<string> = new Set(COLOR_TOKENS.map(([, token]) => token));
+  const runtimeColors: ReadonlySet<string> = new Set(COLOR_TOKENS);
+  const scalarTokens: ReadonlySet<string> = new Set(SCALAR_TOKENS.map((spec) => spec.token));
   let colors = 0;
   let values = 0;
 
-  for (const [design, token] of COLOR_TOKENS) {
+  for (const token of COLOR_TOKENS) {
     colors += 1;
     const pairs = [
-      ["light", designLight.colors[design], light[token]],
-      ["dark", designDark.colors[design], dark[token]],
+      ["light", designLight.colors[token], light[token]],
+      ["dark", designDark.colors[token], dark[token]],
     ] as const;
     for (const [appearance, expected, actual] of pairs) {
       if (!expected) {
-        differences.push(`DESIGN${appearance === "light" ? ".md" : ".dark.md"} color ${design} is missing`);
+        differences.push(`DESIGN${appearance === "light" ? ".md" : ".dark.md"} color ${token} is missing`);
         continue;
       }
       values += 1;
       if (String(actual ?? "").toLowerCase() !== expected.toLowerCase()) {
         differences.push(
-          `theme ${appearance} ${token} is ${actual ?? "missing"}, DESIGN ${design} is ${expected}`,
+          `theme ${appearance} ${token} is ${actual ?? "missing"}, DESIGN ${token} is ${expected}`,
         );
       }
     }
@@ -163,7 +170,7 @@ export function checkDesignContract(input: ContractInput): ContractReport {
     ["DESIGN.dark.md", designDark],
   ] as const) {
     for (const name of Object.keys(doc.colors)) {
-      if (!COLOR_TOKENS.some(([design]) => design === name)) {
+      if (!runtimeColors.has(name)) {
         differences.push(`${file} color ${name} has no runtime token`);
       }
     }
@@ -221,16 +228,22 @@ export function checkDesignContract(input: ContractInput): ContractReport {
       }
     }
     for (const match of source.text.matchAll(/--([a-z][a-z0-9-]*)/g)) {
-      if (!SCALAR_TOKENS.some((spec) => spec.token === match[1])) {
+      if (!scalarTokens.has(match[1]) && !runtimeColors.has(match[1])) {
         differences.push(`unknown runtime token --${match[1]} in ${source.path}`);
         continue;
       }
       used.add(match[1]);
       references += 1;
     }
+    for (const match of source.text.matchAll(/\btoken\(\s*["']([a-z][a-z0-9-]*)["']\s*\)/g)) {
+      if (runtimeColors.has(match[1])) {
+        used.add(match[1]);
+        references += 1;
+      }
+    }
   }
-  for (const token of runtimeColors) {
-    if (!used.has(token)) differences.push(`runtime color token ${token} is not named by a class`);
+  for (const color of COLOR_TOKENS) {
+    if (!used.has(color)) differences.push(`runtime color token --${color} is not used`);
   }
   for (const spec of SCALAR_TOKENS) {
     if (!used.has(spec.token)) differences.push(`runtime token --${spec.token} is not named by a class`);

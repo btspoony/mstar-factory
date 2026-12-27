@@ -104,6 +104,7 @@ const SAMPLE_IR: FactorySceneIR = {
       address: "local-mini/hc-drt-5",
       machineId: "local-mini",
       factoryId: "f-2",
+      parentId: "a-orche",
       kind: "managed_subagent",
       role: "drt",
       title: "图标资源归档",
@@ -222,6 +223,7 @@ const ACTIONS: SceneRenderActions = {
   onTakeOver: (actorId) => record(`takeover:${actorId}`),
   onHandBack: (actorId) => record(`handback:${actorId}`),
   onJumpDecision: (decisionId) => record(`jump-decision:${decisionId}`),
+  onZoomChange: (zoomPercent) => record(`zoom:${zoomPercent}`),
 };
 
 const CUSTOM_THEME: SceneRenderer = {

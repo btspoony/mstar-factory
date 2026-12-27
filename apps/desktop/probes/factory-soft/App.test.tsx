@@ -65,7 +65,7 @@ test("a decision needs an explicit choice and one confirmation; acknowledgement 
   await app.waitUntil(() => app.texts().includes("已知悉 · 仍待决定"));
   expect(app.shows("id:decision-question")).toBeTruthy();
   expect(app.shows("id:decision-ack-record")).toBeTruthy();
-  expect(app.texts()).toContain("已记录知悉，仍待你的决定；没有发送回复。");
+  expect(app.texts()).toContain("已记录知悉，等待你确认选择。");
   await app.press("id:factory-row-spoke");
   await app.press("id:factory-row-harness");
   await app.waitUntil(() => app.shows("id:decision-ack-record"));
@@ -149,7 +149,8 @@ test("a refused send keeps the target draft and waits for a manual retry", async
   expect(app.value("id:composer-input")).toBe("先发布核心功能");
   expect(app.count("id:composer-pending")).toBe(0);
   expect(app.enabled("id:composer-send")).toBe(true);
-  expect(app.texts().join("\n")).toContain("未自动重试");
+  expect(app.texts().join("\n")).toContain("选择已保留，请手动重试。");
+  expect(app.texts().join("\n")).toContain("草稿已保留，请手动重试。");
   expect(app.shows("id:decision-refusal")).toBeTruthy();
   expect(app.accessibility("id:decision-option-core-only")).toMatchObject({
     role: "radio",

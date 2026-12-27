@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 760 } as const;
@@ -16,6 +17,10 @@ function expectCleanCopy(texts: readonly string[]) {
   for (const word of FORBIDDEN_COPY) {
     expect(joined.toLowerCase()).not.toContain(word.toLowerCase());
   }
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
   expect(joined).not.toContain("safe-note-tag");
   expect(joined).not.toContain("已整理成大白话");
   expect(joined).not.toContain("mstar-intent");
@@ -32,11 +37,11 @@ test("renders single persistent thread with no New Chat action and Layer 1 boss 
   const app = await ready();
   const texts = app.texts();
   expect(texts).toContain("小星");
-  expect(texts).toContain("一直在岗 · 同一主线");
+  expect(texts).not.toContain("一直在岗 · 同一主线");
   const joined = texts.join("\n");
   expect(joined).not.toContain("新建对话");
   expect(joined.toLowerCase()).not.toContain("new chat");
-  expect(texts).toContain("安静值守中 · 已自动替你挡掉 2 条琐碎播报");
+  expect(texts).toContain("已过滤 2 条播报");
   expect(joined).not.toContain("0 Token");
   expect(joined).not.toContain("0.6E");
   expect(joined).not.toContain("驱动引擎：");
@@ -144,7 +149,7 @@ test("L2DecisionCard enforces zero preselection and boss sync copy, then expert 
     role: "radio",
     checked: "false",
   });
-  expect(app.texts()).toContain("无预选默认项");
+  expect(app.texts()).toContain("等待选择");
 
   await app.press("id:l2-option-card-ci-merge");
   await app.waitUntil(() => app.enabled("id:l2-confirm-card-ci"), { timeout: 10000 });
@@ -224,7 +229,7 @@ test("ContextHandoffModal renders all 4 segments when open and closes via button
 test("composer updates draft, sends messages, and detailMode capsules invoke callbacks", async () => {
   const app = await ready();
   expect(app.enabled("id:hub-composer-send")).toBe(false);
-  expect(app.texts()).toContain("发送给小星");
+  expect(app.texts()).not.toContain("发送给小星");
 
   await app.paste("id:hub-composer-input", { text: "新增一项核查任务" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });

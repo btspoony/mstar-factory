@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./EngineSwitcher.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
@@ -7,6 +8,10 @@ const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
 function expectCleanCopy(texts: readonly string[]) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
 }
 
 function stateText(texts: readonly string[]): string {

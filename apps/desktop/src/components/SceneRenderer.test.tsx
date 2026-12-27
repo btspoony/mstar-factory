@@ -1,10 +1,12 @@
 import { expect, open, test } from "nsh/test";
-import type { LayoutTreeNode } from "nsh/test";
+import type { App, LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
 import {
   SCENE_RENDERERS,
   actorDisplayTitle,
+  canvasFocusLinkSet,
   canvasTopologySpecs,
+  clampDashboardZoom,
   formatCanvasTaskElapsed,
   isCrossEnginePair,
   orderedSceneZones,
@@ -85,6 +87,24 @@ const SHARED_TITLES = [
 
 const hex8 = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
 
+function expectUnclippedVisualColumns(app: App) {
+  const vp = app.layout("id:scene-canvas-viewport");
+  const world = app.layout("id:scene-canvas-world");
+  expect(vp).not.toBeNull();
+  expect(world).not.toBeNull();
+  const match = /zoom (\d+)%; pan (-?\d+),(-?\d+)/.exec(app.accessibility("id:scene-canvas-viewport")?.value ?? "");
+  expect(match).not.toBeNull();
+  const z = Number(match![1]) / 100;
+  const px = Number(match![2]);
+  const rightOf = (node: { readonly x: number; readonly width: number }) =>
+    px + (node.x - world!.x + node.width) * z;
+  for (const id of ["id:scene-remote-col", "id:scene-zone-local-mini", "id:scene-zone-gcp-vps"]) {
+    const node = app.layout(id);
+    expect(node).not.toBeNull();
+    expect(rightOf(node!)).toBeLessThanOrEqual(vp!.width + 0.5);
+  }
+}
+
 function findLayoutNode(nodes: readonly LayoutTreeNode[], testID: string): LayoutTreeNode | null {
   for (const node of nodes) {
     if (node.testID === testID) return node;
@@ -126,10 +146,15 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
     () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("mem:local>actor:a-orche"),
     { timeout: 10000 },
   );
+  await app.waitUntil(
+    () => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("actor:a-orche>actor:a-done"),
+    { timeout: 10000 },
+  );
 
-  // Toolbar: location filter pills and zoom controls.
-  expect(app.shows("id:scene-canvas-toolbar")).toBe(true);
-  expect(app.texts("id:scene-loc-filter-all")).toContain("全部位置 (3)");
+  // Floating HUD: top-left location filter capsule, no old flat toolbar.
+  expect(app.count("id:scene-canvas-toolbar")).toBe(0);
+  expect(app.shows("id:scene-loc-filters")).toBe(true);
+  expect(app.texts("id:scene-loc-filter-all")).toContain("全部 (3)");
   expect(app.texts("id:scene-loc-filter-local")).toContain("本机电脑");
   expect(app.texts("id:scene-loc-filter-local-mini")).toContain("工作室 Mini");
   expect(app.texts("id:scene-loc-filter-gcp-vps")).toContain("云端主机");
@@ -137,13 +162,20 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   for (const id of ["scene-zoom-out", "scene-zoom-in", "scene-fit-canvas", "scene-reset-canvas"]) {
     expect(app.shows(`id:${id}`)).toBe(true);
   }
-  expect(app.texts("id:scene-zoom-readout")).toContain("100%");
+
+  // Initial auto-fit scales and centers the two-column world to the measured viewport.
+  const vpBox = app.layout("id:scene-canvas-viewport");
+  expect(vpBox).not.toBeNull();
+  const initFitScale = Math.min(1.02, Math.max(0.55, Math.min((vpBox!.width - 30) / 1100, (vpBox!.height - 36) / 620)));
+  const initFitZoom = Math.min(1.6, Math.max(0.45, Math.round(initFitScale * 100) / 100));
+  await app.waitUntil(
+    () => app.texts("id:scene-zoom-readout").join("").includes(`${Math.round(initFitZoom * 100)}%`),
+    { timeout: 10000 },
+  );
 
   // Dot-grid Canvas background and transform world.
   const gridBox = app.layout("id:scene-canvas-dot-grid");
-  const vpBox = app.layout("id:scene-canvas-viewport");
   expect(gridBox).not.toBeNull();
-  expect(vpBox).not.toBeNull();
   expect(gridBox!.width).toBeGreaterThan(1000);
   expect(gridBox!.height).toBeGreaterThan(400);
 
@@ -154,6 +186,7 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   expect(remoteCol).not.toBeNull();
   expect(remoteCol!.x).toBeGreaterThan(primaryCol!.x);
   expect(Math.abs(remoteCol!.y - primaryCol!.y)).toBeLessThan(2);
+  expectUnclippedVisualColumns(app);
 
   expect(app.shows("id:scene-sub-grid-local")).toBe(true);
   expect(app.shows("id:scene-external-section-gcp-vps")).toBe(true);
@@ -207,10 +240,36 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
     hex8(theme.cssVars.dark.edge).toLowerCase(),
   );
 
+  const crossSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  expect(crossSummary).toContain("actor:a-orche>actor:a-done(s)");
+
+  // Default-on interactive Mini-map at bottom-left (198x110 Canvas inside glass card).
+  const mmHudBox = app.layout("id:scene-minimap-hud");
+  const mmBox = app.layout("id:scene-minimap");
+  const mmCanvasBox = app.layout("id:scene-minimap-canvas");
+  expect(mmHudBox).not.toBeNull();
+  expect(mmBox).not.toBeNull();
+  expect(mmCanvasBox).not.toBeNull();
+  expect(mmCanvasBox!.width).toBeCloseTo(198, 0);
+  expect(mmCanvasBox!.height).toBeCloseTo(110, 0);
+  expect(Math.abs(mmHudBox!.x - (vpBox!.x + 14))).toBeLessThan(2);
+  expect(app.count("id:scene-minimap-restore")).toBe(0);
+
+  // Recessed zone plates: primary and remote use distinct neutral zone tokens.
+  expect(app.viewStyle("id:scene-zone-local")?.backgroundColor).toBeTruthy();
+  expect(app.viewStyle("id:scene-zone-local")?.backgroundColor).not.toBe(
+    app.viewStyle("id:scene-zone-gcp-vps")?.backgroundColor,
+  );
+
   const legendBox = app.layout("id:scene-status-legend");
   expect(legendBox).not.toBeNull();
   expect(legendBox!.y).toBeGreaterThan(vpBox!.y + vpBox!.height / 2);
   expect(legendBox!.x + legendBox!.width).toBeLessThanOrEqual(vpBox!.x + vpBox!.width + 1);
+  expect(legendBox!.x).toBeGreaterThan(mmHudBox!.x + 198);
+  const legendText = app.texts("id:scene-status-legend").join(" ");
+  for (const label of ["进行中", "等你决定", "亲自处理", "外部会话"]) {
+    expect(legendText).toContain(label);
+  }
 
   // View 1 has no SummaryCard, bottom MemoryCard/DecisionCard list sections, or decision title dump.
   expect(app.count("id:scene-summary-card")).toBe(0);
@@ -231,7 +290,11 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   }
 });
 
-test("toolbar filters dim non-selected zones and zoom/fit/reset/pan/wheel controls update the transform", async () => {
+test("location capsule and zoom/fit/reset/wheel update transform and onZoomChange", async () => {
+  expect(clampDashboardZoom(0.1)).toBe(0.45);
+  expect(clampDashboardZoom(5)).toBe(1.6);
+  expect(clampDashboardZoom(Number.NaN)).toBe(1);
+
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.waitUntil(() => (app.layout("id:scene-remote-col")?.width ?? 0) > 0, { timeout: 10000 });
@@ -239,21 +302,25 @@ test("toolbar filters dim non-selected zones and zoom/fit/reset/pan/wheel contro
   await app.press("id:scene-loc-filter-local-mini");
   expect(app.accessibility("id:scene-loc-filter-local-mini")?.selected).toBe(true);
   expect(app.viewStyle("id:scene-zone-local-mini")?.opacity).toBeCloseTo(1, 5);
-  expect(app.viewStyle("id:scene-zone-local")?.effectiveOpacity).toBeCloseTo(0.28, 5);
-  expect(app.viewStyle("id:scene-zone-gcp-vps")?.effectiveOpacity).toBeCloseTo(0.28, 5);
+  expect(app.viewStyle("id:scene-zone-local")?.effectiveOpacity).toBeCloseTo(0.22, 5);
+  expect(app.viewStyle("id:scene-zone-gcp-vps")?.effectiveOpacity).toBeCloseTo(0.22, 5);
   await app.press("id:scene-loc-filter-all");
   expect(app.viewStyle("id:scene-zone-local")?.opacity).toBeCloseTo(1, 5);
 
+  // Auto-fit keeps both columns visually unclipped when canvas width shrinks to dock-open size (~1030px).
+  await app.setViewport(1030, 960);
+  await app.waitUntil(
+    () => app.accessibility("id:scene-canvas-viewport")?.value?.includes("zoom 91%") === true,
+    { timeout: 5000 },
+  );
+  expect(app.accessibility("id:scene-zones-grid")?.label).toBe("空间分区 双列");
+  expectUnclippedVisualColumns(app);
+  await app.press("id:scene-reset-canvas");
+  expect(app.texts("id:scene-zoom-readout")).toContain("100%");
   await app.press("id:scene-zoom-in");
-  expect(app.texts("id:scene-zoom-readout")).toContain("110%");
+  expect(app.texts("id:scene-zoom-readout")).toContain("112%");
   await app.press("id:scene-zoom-out");
-  await app.press("id:scene-zoom-out");
-  expect(app.texts("id:scene-zoom-readout")).toContain("90%");
-
-  for (let i = 0; i < 8; i++) await app.press("id:scene-zoom-in");
-  expect(app.texts("id:scene-zoom-readout")).toContain("160%");
-  for (let i = 0; i < 12; i++) await app.press("id:scene-zoom-out");
-  expect(app.texts("id:scene-zoom-readout")).toContain("50%");
+  expect(app.texts("id:scene-zoom-readout")).toContain("100%");
 
   await app.press("id:scene-reset-canvas");
   expect(app.texts("id:scene-zoom-readout")).toContain("100%");
@@ -269,14 +336,86 @@ test("toolbar filters dim non-selected zones and zoom/fit/reset/pan/wheel contro
   expect(pannedValue).not.toContain("pan 16,16");
 
   await app.press("id:scene-fit-canvas");
+  const vpLayout = app.layout("id:scene-canvas-viewport")!;
+  const fitScale = Math.min(1.02, Math.max(0.55, Math.min((vpLayout.width - 30) / 1100, (vpLayout.height - 36) / 620)));
+  const fitZoom = Math.min(1.6, Math.max(0.45, Math.round(fitScale * 100) / 100));
+  const fitPan = {
+    x: Math.max(8, Math.round((vpLayout.width - 1100 * fitZoom) / 2)),
+    y: Math.max(8, Math.round((vpLayout.height - 620 * fitZoom) / 2)),
+  };
   await app.waitUntil(
-    () => app.accessibility("id:scene-canvas-viewport")?.value?.includes("pan 130,12") === true,
+    () => app.accessibility("id:scene-canvas-viewport")?.value === `zoom ${Math.round(fitZoom * 100)}%; pan ${fitPan.x},${fitPan.y}`,
     { timeout: 5000 },
   );
 
   await app.press("id:scene-reset-canvas");
   await app.wheel("id:scene-canvas-viewport", { y: -100 });
-  await app.waitUntil(() => app.texts("id:scene-zoom-readout").includes("108%"), { timeout: 5000 });
+  await app.waitUntil(() => app.texts("id:scene-zoom-readout").includes("109%"), { timeout: 5000 });
+
+  // onZoomChange callback reaches caller actions for buttons/wheel/reset.
+  const zoomLog = app.texts("id:action-log").join("\n");
+  expect(zoomLog).toContain("zoom:112");
+  expect(zoomLog).toContain("zoom:109");
+  expect(zoomLog).toContain("zoom:100");
+});
+
+test("Mini-map collapse/restore/jump and hover/selected focus dim update Canvas", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.waitUntil(() => (app.layout("id:scene-remote-col")?.width ?? 0) > 0, { timeout: 10000 });
+
+  // Mini-map collapse / restore and click-to-jump pan.
+  await app.press("id:scene-minimap-collapse");
+  expect(app.count("id:scene-minimap")).toBe(0);
+  expect(app.shows("id:scene-minimap-restore")).toBe(true);
+  expect(app.texts("id:scene-minimap-restore")).toContain("缩略图");
+  await app.press("id:scene-minimap-restore");
+  expect(app.shows("id:scene-minimap")).toBe(true);
+  expect(app.layout("id:scene-minimap-canvas")?.width).toBeCloseTo(198, 0);
+  expect(app.layout("id:scene-minimap-canvas")?.height).toBeCloseTo(110, 0);
+
+  await app.press("id:scene-reset-canvas");
+  await app.press("id:scene-minimap-interactive", { position: { x: 150, y: 25 } });
+  await app.waitUntil(
+    () => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan -128,296",
+    { timeout: 5000 },
+  );
+  await app.press("id:scene-reset-canvas");
+  await app.waitUntil(
+    () => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan 16,16",
+    { timeout: 5000 },
+  );
+
+  // Hover focus dims siblings/unrelated nodes (~0.25) while keeping upstream parent bright.
+  await app.hover("id:scene-zoom-in");
+  await app.hover("id:scene-actor-select-a-worker");
+  await app.waitUntil(
+    () => (app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 1) < 0.5,
+    { timeout: 5000 },
+  );
+  expect(app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+  expect(app.viewStyle("id:scene-actor-a-blocked")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+  expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+
+  await app.hover("id:scene-zoom-in");
+  await app.waitUntil(
+    () => Math.abs((app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 0) - 1) < 0.001,
+    { timeout: 5000 },
+  );
+
+  // Selected card focus: accent border and linked-only dim.
+  await app.press("id:scene-actor-select-a-verify");
+  await app.waitUntil(
+    () => (app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity ?? 1) < 0.5,
+    { timeout: 5000 },
+  );
+  expect(app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle("id:scene-actor-select-a-verify")?.borderColors?.[0]?.toLowerCase()).toBe(
+    hex8(theme.cssVars.dark.accent).toLowerCase(),
+  );
 });
 
 test("p2 zones collapse to a single column below 900px measured viewport width", async () => {
@@ -332,7 +471,8 @@ test("both SceneRenderer themes render Layer 1 boss copy without jargon or fake 
         expect(body).toContain(actionLabel);
       }
     } else {
-      expect(body).toContain("已记住 8 条你的偏好 · 2 条新经验等你点头");
+      expect(body).toContain("2 条待确认");
+      expect(body).toContain("已同步");
       for (const removedAction of ["打开在线预览", "我来亲自接手", "交还给团队"]) {
         expect(app.texts()).not.toContain(removedAction);
       }
@@ -494,6 +634,39 @@ test("canvasTopologySpecs never draws orche-to-external starburst edges or exter
   expect(specs.every((s) => s.fromKey.startsWith("mem:") || !s.target.kind || s.target.kind !== "external_hc")).toBe(true);
 });
 
+test("canvasTopologySpecs routes cross-machine parentId to global cross-zone wires without local fallback", () => {
+  const base: SceneActorIR = {
+    id: "o-local", address: "local/o", machineId: "local", kind: "managed_orche", role: "orche",
+    title: "本机总管", statusSummary: "", state: "working", takingOver: false,
+    createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
+  };
+  const ir: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 1000,
+    machines: [
+      { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" },
+      { id: "mini", ownerLabel: "工作室 Mini", rawName: "local-mini", kind: "lan", status: "connected" },
+    ],
+    factories: [],
+    actors: [
+      base,
+      { ...base, id: "o-mini", machineId: "mini", address: "mini/o" },
+      { ...base, id: "w-remote", machineId: "mini", address: "mini/w", kind: "managed_subagent", role: "pm", parentId: "o-local", engineProfile: "Codex" },
+    ],
+    decisions: [], memories: [],
+    summary: { activeFactories: 0, runningActors: 3, externalActors: 0, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+  };
+  const specs = canvasTopologySpecs(ir);
+  const cross = specs.find((s) => s.crossZone);
+  expect(cross?.fromKey).toBe("actor:o-local");
+  expect(cross?.toKey).toBe("actor:w-remote");
+  expect(cross?.dashed).toBe(true);
+  expect(specs.some((s) => !s.crossZone && s.toKey === "actor:w-remote")).toBe(false);
+
+  const linkedChild = canvasFocusLinkSet(ir.actors, "w-remote");
+  expect([...linkedChild].sort()).toEqual(["o-local", "w-remote"]);
+  expect(canvasFocusLinkSet(ir.actors, null).size).toBe(0);
+});
+
 test("visibleZoneExternalActors slices top 3 until expanded", () => {
   const ext = Array.from({ length: 20 }, (_, i) => ({ id: `e-${i}` } as SceneActorIR));
   const collapsed = visibleZoneExternalActors(ext, false);
@@ -644,7 +817,9 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   // Structural probe: 3 machines, Memory cards, primary orche + 2-col workers, cross-engine
   // and external hc dashed, pending L2 action, TAKING_OVER banner, legend.
   expect(app.accessibility("id:scene-zones-grid")?.label).toBe("空间分区 双列");
-  expect(app.texts("id:scene-loc-filter-all")).toContain("全部位置 (3)");
+  expectUnclippedVisualColumns(app);
+  expect(app.count("id:scene-canvas-toolbar")).toBe(0);
+  expect(app.texts("id:scene-loc-filter-all")).toContain("全部 (3)");
   for (const machineId of ["local", "local-mini", "gcp-vps"]) {
     expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
   }
@@ -699,6 +874,10 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   expect(app.texts("id:scene-actor-takeover-banner-a-taking").join("\n")).toContain("已暂停自动推进");
   expect(app.texts()).toContain("已进行 2 分钟");
   expect(app.shows("id:scene-status-legend")).toBe(true);
+  expect(app.shows("id:scene-minimap")).toBe(true);
+  expect(app.layout("id:scene-minimap-canvas")?.width).toBeCloseTo(198, 0);
+  expect(app.layout("id:scene-minimap-canvas")?.height).toBeCloseTo(110, 0);
+  expect(app.accessibility("id:scene-cross-zone-edges")?.value ?? "").toContain("actor:a-orche>actor:a-done(s)");
 
   const outPath = process.env["MSTAR_P2_PNG_PATH"] ?? ".nsh/test/p2-canvas.png";
   try {

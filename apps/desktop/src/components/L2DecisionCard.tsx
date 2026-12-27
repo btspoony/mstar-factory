@@ -195,7 +195,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
           </View>
 
           <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-(length:--text-label) text-ink-faint">无预选默认项</Text>
+            <Text class="text-(length:--text-label) text-ink-faint">等待选择</Text>
             <Button
               testID={`l2-confirm-${props.card.id}`}
               disabled={props.card.selectedOptionId === null}

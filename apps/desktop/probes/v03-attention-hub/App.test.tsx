@@ -39,7 +39,7 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
 
   const texts = app.texts();
   expect(texts).toContain("项目偏好与经验");
-  expect(texts).toContain("已记住 2 条你的偏好 · 3 条新经验等你点头");
+  expect(texts).toContain("3 条待确认");
   expect(texts).not.toContain("3 条待归并候选 (capture)");
   expect(app.accessibility("id:scene-topology-edges-mstar-factory")?.value ?? "").toContain("actor:orche-1>actor:w-qc2(d)");
   expect(texts).toContain("小星");
@@ -62,7 +62,7 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   expect(app.count("id:zero-llm-gate-log")).toBe(0);
   await app.press("id:zero-llm-gate-pill");
   await app.waitUntil(() => app.shows("id:zero-llm-gate-log"));
-  expect(app.texts()).toContain("安静值守中 · 已自动替你挡掉 6 条琐碎播报");
+  expect(app.texts()).toContain("已过滤 6 条播报");
   const gateLogText = app.texts("id:zero-llm-gate-log").join("\n");
   expect(
     gateLogText.match(/已自动收起一条琐碎状态播报/g) ?? [],

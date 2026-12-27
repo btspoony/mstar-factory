@@ -55,7 +55,7 @@ export function ModelDrawer(props: ModelDrawerProps) {
     if (view.loading) {
       return (
         <Text testID="model-loading" class="py-4 text-(length:--text-copy) text-ink-dim">
-          正在读取模型目录…
+          正在读取模型目录……
         </Text>
       );
     }

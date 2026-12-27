@@ -1,4 +1,4 @@
-import { Scroll, Text, View, effect, signal, untracked, type Accessor } from "nsh";
+import { Canvas, Scroll, Text, View, effect, signal, untracked, type Accessor } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
@@ -37,7 +37,6 @@ import {
 import {
   DEFAULT_ASSISTANT_NAME,
   buildGateEventLines,
-  buildPetBubbleState,
   createDefaultWorkTemplateSnapshot,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
@@ -51,7 +50,7 @@ import {
   type HydratedCanvasSurface,
   type L2ResolvedRecord,
 } from "../console-state-v3";
-import { bossRoleLabel, bossStatusLabel, navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
+import { bossMachineLabel, bossRoleLabel, bossStatusLabel, navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
 import {
   PET_CUE_LABELS,
   actorTakeoverKeys,
@@ -60,7 +59,13 @@ import {
   petCueFromSceneEvent,
   projectSceneIr,
 } from "../console-state-scene";
-import type { PetCue, FactorySceneIR, SceneActorIR, SceneEventIR } from "./scene-ir-contract";
+import type {
+  PetCue,
+  FactorySceneIR,
+  SceneActorIR,
+  SceneEventIR,
+  SceneRefusalNoticeIR,
+} from "./scene-ir-contract";
 import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
@@ -98,10 +103,20 @@ import {
   type HubTimelineItem,
 } from "./HubAssistantPanel";
 import { HubSettingsView } from "./HubSettingsView";
+import { ListFallbackView } from "./ListFallbackView";
+import {
+  MemoryPanel,
+  syncKeptMemoryItem,
+  type MemoryPanelItem,
+  type MemoryPanelProps,
+  type MemoryPanelScope,
+} from "./MemoryPanel";
 import { ModelDrawer } from "./ModelDrawer";
-import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
+import { NodeInspectorDrawer, refusalLayer1Copy } from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
 import { RepoMountPanel } from "./RepoMountPanel";
+import { DEFAULT_PET_SKIN_RENDERER, DEFAULT_PET_THEMES } from "./pet-skin";
+import { WorkbenchRail } from "./WorkbenchRail";
 import { WorkTemplatesView } from "./WorkTemplatesView";
 
 /**
@@ -135,6 +150,7 @@ export interface ForemanConsoleProps {
   readonly onRenameAssistant?: (nextName: string) => void;
   readonly petJumpSeq?: Accessor<number>;
   readonly detailModeDefault?: boolean;
+  readonly refusalNotice?: SceneRefusalNoticeIR | null;
 }
 
 interface SceneHubExtensions {
@@ -147,6 +163,8 @@ interface SceneHubExtensions {
   getHcTerminalDetail?: (
     address: string,
   ) => Promise<{ readonly ok: boolean; readonly value?: { readonly created_ms?: number | null } }>;
+  getLatestRefusal?: () => SceneRefusalNoticeIR | null;
+  clearLatestRefusal?: () => void;
 }
 
 const MAX_DETAIL_WORKERS_PER_LOAD = 24;
@@ -190,14 +208,27 @@ const NARROW_BREAKPOINT = 900;
 const MAX_GATE_EVENTS = 50;
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 const CHIEF_TURN_FACTORY_ID = "hub";
-const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
+const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排……";
+const REFUSAL_RETRY_FAILED_COPY = "重试未完成，请稍后重试。";
 
-const NAV_TABS: readonly { readonly id: ConsoleViewId }[] = [
-  { id: "canvas" },
-  { id: "templates" },
-  { id: "list" },
-  { id: "settings" },
-];
+function isSceneRefusalNotice(value: unknown): value is SceneRefusalNoticeIR {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "code" in value &&
+    typeof value.code === "string" &&
+    "retryable" in value &&
+    typeof value.retryable === "boolean"
+  );
+}
+
+function readHubRefusalNotice(hub: SingleProcessHub | null): SceneRefusalNoticeIR | null {
+  if (hub === null) return null;
+  const getLatestRefusal = (hub as unknown as SceneHubExtensions).getLatestRefusal;
+  if (typeof getLatestRefusal !== "function") return null;
+  const value = getLatestRefusal.call(hub);
+  return isSceneRefusalNotice(value) ? value : null;
+}
 
 const QUICK_CHIPS = [
   "汇报当前产线状态",
@@ -324,6 +355,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const localAssistantName = signal(DEFAULT_ASSISTANT_NAME);
   const activeView = signal<ConsoleViewId>("canvas");
+  const petPopoverOpen = signal(false);
+  const memoryScope = signal<string>("all");
+  const canvasZoomPct = signal(100);
   const detailMode = signal(props.detailModeDefault ?? false);
   const sceneSnapshot = signal<FactorySceneIR | null>(null);
   const hubSceneEvents = signal<readonly SceneEventIR[]>([]);
@@ -332,7 +366,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const hubOpen = signal(true);
   const containerWidth = signal(0);
 
-  const inspectorOpen = signal(false);
+  const drawerMode = signal<"node" | "memory" | null>(null);
   const inspectorMode = signal<"brief" | "mind">("brief");
   const selectedNodeId = signal<string | null>(null);
   const externalInspectedNode = signal<CanvasNodeItem | null>(null);
@@ -342,6 +376,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const contextModalOpen = signal(false);
   const hubDraft = signal("");
   const composerStatus = signal<string | null>(null);
+  const lastDispatchAttempt = signal<{
+    readonly text: string;
+    readonly targetFactoryId: string | null;
+  } | null>(null);
+  const dismissedStageRefusal = signal<SceneRefusalNoticeIR | null>(null);
+  const clearedStageRefusal = signal<SceneRefusalNoticeIR | null>(null);
+  const stageRefusalRetrying = signal(false);
+  const stageRefusalRetryError = signal<{
+    readonly notice: SceneRefusalNoticeIR;
+    readonly message: string;
+  } | null>(null);
 
   const templateSnapshot = signal<WorkTemplateSnapshot>(createDefaultWorkTemplateSnapshot());
   const templateSaveNotice = signal<string | null>(null);
@@ -352,7 +397,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const hubReady = signal(false);
   const hubFailed = signal(false);
   const modelOpen = signal(false);
-  const repoOpen = signal(false);
   const drawerView = signal<ModelDrawerViewState>(
     modelDrawerState({
       tier: props.catalogTier,
@@ -952,17 +996,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       0,
     );
 
-  const blockedClusterCount = () =>
-    clusters().filter((cluster) => cluster.status === "blocked").length;
-
-  const petBubble = () =>
-    buildPetBubbleState({
-      assistantName: assistantName(),
-      pendingL2Cards: pendingL2Cards(),
-      runningCount: runningLaneCount(),
-      blockedCount: blockedClusterCount(),
-    });
-
   const gateEvents = () => {
     const sources: GateEventSource[] = [...gateSources()];
     const hub = props.hub;
@@ -1417,10 +1450,24 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       takingOverByActorId.set(next);
     }
     if (remaining.length === 0) {
-      petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      if (petCue().kind === "taking_over") {
+        petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      }
       inspectorActionNotice.set("已交还给团队继续处理。");
       composerStatus.set("已交还给团队继续处理。");
     }
+  };
+
+  const inspectedActor = (): SceneActorIR | null => {
+    const node = inspectedNode();
+    if (node === null) return null;
+    return (
+      sceneIr().actors.find(
+        (item) =>
+          item.id === node.id ||
+          (item.address === node.addr && item.factoryId === node.factoryId),
+      ) ?? null
+    );
   };
 
   const isNodeTakingOver = (node: CanvasNodeItem | null): boolean => {
@@ -1465,7 +1512,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const openModelDrawer = (): void => {
     const request = ++modelLoadSeq;
-    repoOpen.set(false);
     modelOpen.set(true);
     const hub = props.hub;
     const tier = props.catalogTier;
@@ -1533,11 +1579,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
     if (mode === "mind" && (nodeId === "hub" || nodeId === "mind:hub")) {
-      if (mindsByFactory()["hub"] === undefined) return;
       selectedMindFactoryId.set("hub");
       selectedNodeId.set(null);
+      memoryScope.set("hub");
       inspectorMode.set("mind");
-      inspectorOpen.set(true);
+      drawerMode.set("memory");
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
       return;
@@ -1546,12 +1592,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (mode === "mind") {
       const cluster =
         list.find((item) => item.mind.id === nodeId || item.id === nodeId) ?? null;
-      if (cluster === null) return;
-      selectedMindFactoryId.set(cluster.id);
-      selectedNodeId.set(cluster.lanes[0]?.orche.id ?? null);
+      const scopeKey =
+        cluster?.id ?? (mindsByFactory()[nodeId] !== undefined ? nodeId : null);
+      if (scopeKey === null) return;
+      selectedMindFactoryId.set(scopeKey);
+      selectedNodeId.set(null);
+      memoryScope.set(scopeKey);
       inspectorMode.set("mind");
-      inspectorOpen.set(true);
-      foreman.set(selectFactory(foreman(), cluster.id));
+      drawerMode.set("memory");
+      if (cluster !== null) {
+        foreman.set(selectFactory(foreman(), cluster.id));
+      }
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
       return;
@@ -1563,7 +1614,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           selectedNodeId.set(nodeId);
           selectedMindFactoryId.set(cluster.id);
           inspectorMode.set("brief");
-          inspectorOpen.set(true);
+          drawerMode.set("node");
           foreman.set(selectFactory(foreman(), cluster.id));
           activeView.set("canvas");
           if (isNarrow()) hubOpen.set(false);
@@ -1578,7 +1629,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       selectedMindFactoryId.set(fallbackCluster.id);
       selectedNodeId.set(fallbackCluster.lanes[0]?.orche.id ?? null);
       inspectorMode.set(fallbackCluster.lanes.length > 0 ? "brief" : "mind");
-      inspectorOpen.set(true);
+      drawerMode.set("node");
       foreman.set(selectFactory(foreman(), fallbackCluster.id));
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
@@ -1623,7 +1674,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     selectedMindFactoryId.set(actor.factoryId ?? null);
     inspectorMode.set("brief");
     inspectorActionNotice.set(null);
-    inspectorOpen.set(true);
+    drawerMode.set("node");
     activeView.set("canvas");
     if (isNarrow()) hubOpen.set(false);
   };
@@ -1687,7 +1738,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       focusComposerSeq.set(focusComposerSeq() + 1);
       if (!detailMode()) {
         composerStatus.set("已记录你的拍板，团队会按此继续。");
-      } else if (!synced || !inspectorOpen()) {
+      } else if (!synced || drawerMode() === null) {
         composerStatus.set(
           syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
         );
@@ -1735,6 +1786,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       composerStatus.set("尚未创建工厂，消息仅保留在当前会话");
       return;
     }
+
+    lastDispatchAttempt.set({ text, targetFactoryId });
 
     if (sendChief !== null) {
       untracked(() => chiefTurnInFlight.set(true));
@@ -1803,6 +1856,89 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (props.hub !== hub) return;
       composerStatus.set("发送未完成，请稍后重试");
     }
+  };
+
+  const activeStageRefusalNotice = (): SceneRefusalNoticeIR | null => {
+    const notice = props.refusalNotice ?? readHubRefusalNotice(props.hub);
+    if (notice === null) return null;
+    if (dismissedStageRefusal() === notice || clearedStageRefusal() === notice) return null;
+    return notice;
+  };
+
+  const retryLatestRefusal = async (): Promise<boolean> => {
+    if (stageRefusalRetrying()) return false;
+    const notice = activeStageRefusalNotice();
+    if (notice === null || notice.retryable === false) return false;
+    const last = lastDispatchAttempt();
+    if (last === null || last.text.trim() === "") return false;
+    const hub = props.hub;
+    if (hub === null) return false;
+    const failRetry = (): boolean => {
+      if (!disposed && props.hub === hub) {
+        stageRefusalRetryError.set({ notice, message: REFUSAL_RETRY_FAILED_COPY });
+      }
+      return false;
+    };
+
+    stageRefusalRetrying.set(true);
+    stageRefusalRetryError.set(null);
+    try {
+      if (notice.promptDispatched === true) {
+        // Already-dispatched prompt must not be re-injected via steer; refresh only and report not admitted.
+        await loadSnapshot(hub, isDisposed);
+        await refreshSceneSnapshot(hub, isDisposed);
+        return failRetry();
+      }
+
+      const sendChief =
+        typeof hub.sendChiefMessage === "function" ? hub.sendChiefMessage.bind(hub) : null;
+      let admitted = false;
+      if (sendChief !== null) {
+        const admission = await sendChief(last.text);
+        if (disposed || props.hub !== hub) return false;
+        if (admission.status === "admitted" || admission.status === "duplicate") {
+          admitted = true;
+          hubDraft.set("");
+          composerStatus.set(`已提交给${assistantName()}`);
+        } else {
+          composerStatus.set(
+            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+          );
+        }
+      } else if (last.targetFactoryId !== null) {
+        const admission = await hub.sendMessage(last.targetFactoryId as FactoryId, last.text);
+        if (disposed || props.hub !== hub) return false;
+        if (admission.status === "admitted" || admission.status === "duplicate") {
+          admitted = true;
+          hubDraft.set("");
+          composerStatus.set(`已提交给${assistantName()}`);
+        } else {
+          composerStatus.set(
+            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+          );
+        }
+      }
+      if (!admitted) return failRetry();
+
+      await loadSnapshot(hub, isDisposed);
+      await refreshSceneSnapshot(hub, isDisposed);
+      return true;
+    } catch {
+      composerStatus.set("发送未完成，请稍后重试");
+      return failRetry();
+    } finally {
+      if (!disposed) stageRefusalRetrying.set(false);
+    }
+  };
+
+  const retryStageRefusal = async (): Promise<void> => {
+    const notice = activeStageRefusalNotice();
+    if (notice === null || !(await retryLatestRefusal())) return;
+    const hub = props.hub;
+    if (hub === null) return;
+    const clearLatest = (hub as unknown as SceneHubExtensions).clearLatestRefusal;
+    if (typeof clearLatest === "function") clearLatest.call(hub);
+    clearedStageRefusal.set(notice);
   };
 
   const cancelling = new Map<string, SingleProcessHub>();
@@ -1974,7 +2110,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       const opened = await openPort.open(res.url);
       if (disposed) return;
       inspectorActionNotice.set(opened.message);
-      if (!inspectorOpen()) composerStatus.set(opened.message);
+      if (drawerMode() === null) composerStatus.set(opened.message);
     } catch {
       if (disposed) return;
       inspectorActionNotice.set("打开外部链接时发生异常，链接未打开。");
@@ -1990,7 +2126,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (disposed) return;
     inspectorActionNotice.set(res.message);
     if (!res.ok) {
-      if (activeView() !== "canvas" || !inspectorOpen()) composerStatus.set(res.message);
+      if (activeView() !== "canvas" || drawerMode() === null) composerStatus.set(res.message);
       return;
     }
     const matched = untracked(
@@ -2053,7 +2189,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       pendingHandbackConfirm().filter((entry) => entry.actorId !== actorId),
     );
     petCue.set({ kind: "taking_over", label: PET_CUE_LABELS.taking_over });
-    if (!inspectorOpen() || activeView() !== "canvas") {
+    if (drawerMode() === null || activeView() !== "canvas") {
       composerStatus.set(`${res.message} 你正在亲自处理，自动推进已暂停。`);
     }
   };
@@ -2172,7 +2308,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const res = await activePorts().mindcore.review(factoryId, candidateId, action);
     if (disposed || props.hub !== hub) return;
     inspectorActionNotice.set(res.message);
-    if (res.snapshot !== null) {
+    if (res.snapshot !== null && (res.ok || mindsByFactory()[factoryId] === undefined)) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
     }
     if (hub !== null) await loadSnapshot(hub, isDisposed);
@@ -2187,6 +2323,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
     }
     if (hub !== null) await loadSnapshot(hub, isDisposed);
+  };
+
+  const handleSyncMemoryItem = async (
+    item: MemoryPanelItem,
+    targetScopeId: string,
+  ): Promise<void> => {
+    const res = await syncKeptMemoryItem(
+      activePorts().mindcore,
+      item.scopeId,
+      item.text,
+      targetScopeId,
+    );
+    if (disposed) return;
+    inspectorActionNotice.set(res.message);
+    if (res.ok && props.hub !== null) {
+      await loadSnapshot(props.hub, isDisposed);
+    }
   };
 
   const refreshPinnedSurfaces = (hub: SingleProcessHub): void => {
@@ -2568,7 +2721,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       .then((res) => {
         if (disposed) return;
         composerStatus.set(res.message);
-        if (inspectorOpen()) inspectorActionNotice.set(res.message);
+        if (drawerMode() !== null) inspectorActionNotice.set(res.message);
       })
       .catch(() => {
         if (!disposed) composerStatus.set("打开在线预览失败，请稍后重试。");
@@ -2615,11 +2768,228 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onTakeOver: handleSceneTakeOver,
     onHandBack: handleSceneHandBack,
     onJumpDecision: (decisionId) => jumpToL2(decisionId),
+    onZoomChange: (zoomPercent) => canvasZoomPct.set(zoomPercent),
   });
+
+  const selectModuleView = (view: ConsoleViewId): void => {
+    activeView.set(view);
+    petPopoverOpen.set(false);
+    if (view !== "canvas") canvasZoomPct.set(100);
+    if (isNarrow()) hubOpen.set(false);
+  };
+
+  const renderAssistantPanel = () => (
+    <HubAssistantPanel
+      assistantName={assistantName()}
+      engineLabel={props.engineName}
+      gateEvents={gateEvents()}
+      l1Messages={l1Messages()}
+      l2Cards={l2Cards()}
+      userMessages={userMessages()}
+      draft={hubDraft()}
+      sending={isComposerBusy()}
+      composerStatus={composerStatus() ?? undefined}
+      highlightedL2Id={highlightedL2Id()}
+      quickChips={QUICK_CHIPS}
+      detailMode={detailMode()}
+      focusComposerSeq={focusComposerSeq()}
+      timeline={assistantTimeline()}
+      onRename={renameAssistant}
+      onOpenSettings={() => {
+        activeView.set("settings");
+        if (isNarrow()) hubOpen.set(false);
+      }}
+      onOpenContextModal={() => contextModalOpen.set(true)}
+      onSelectL2Option={selectL2Option}
+      onConfirmL2={(cardId) => void confirmL2(cardId)}
+      onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
+      onJumpSurface={handleJumpSurface}
+      onChangeDraft={(text) => hubDraft.set(text)}
+      onSend={() => void sendHubMessage()}
+      onCancel={activeCancelHandler()}
+      onQuickChip={(chip) => hubDraft.set(chip)}
+    />
+  );
+
+  const memoryMinds = () => Object.values(mindsByFactory());
+  const mindScopeLabel = (mind: MindcoreNodeSnapshot): string => {
+    if (mind.factoryId === "hub") return detailMode() ? mind.label : "全局规则";
+    const factoryName =
+      factories().find((item) => item.id === mind.factoryId)?.name ??
+      clusters().find((item) => item.id === mind.factoryId)?.name;
+    if (factoryName !== undefined) return factoryName;
+    return detailMode() ? mind.label : "项目记忆";
+  };
+
+  const memoryScopes = (): readonly MemoryPanelScope[] => {
+    const scopes: MemoryPanelScope[] = [];
+    const seen = new Set<string>();
+    for (const mind of memoryMinds()) {
+      if (seen.has(mind.factoryId)) continue;
+      seen.add(mind.factoryId);
+      scopes.push({
+        id: mind.factoryId,
+        label: mindScopeLabel(mind),
+        isGlobal: mind.factoryId === "hub",
+      });
+    }
+    for (const factory of factories()) {
+      if (seen.has(factory.id)) continue;
+      seen.add(factory.id);
+      scopes.push({ id: factory.id, label: factory.name, isGlobal: false });
+    }
+    return scopes;
+  };
+
+  const memoryItems = (): readonly MemoryPanelItem[] => {
+    const items: MemoryPanelItem[] = [];
+    for (const mind of memoryMinds()) {
+      const scopeLabel = mindScopeLabel(mind);
+      const isGlobal = mind.factoryId === "hub";
+      for (const cand of mind.candidates) {
+        if (cand.status !== "pending") continue;
+        items.push({
+          id: cand.id,
+          scopeId: mind.factoryId,
+          scopeLabel,
+          text: cand.text,
+          ...(detailMode() ? { meta: cand.source } : {}),
+          status: "pending",
+          isGlobal,
+        });
+      }
+      const notes: string[] = [];
+      for (const note of mind.cognitionNotes) {
+        if (!notes.some((entry) => entry.trim() === note.trim())) notes.push(note);
+      }
+      for (const cand of mind.candidates) {
+        if (cand.status === "promoted" && !notes.some((entry) => entry.trim() === cand.text.trim())) {
+          notes.push(cand.text);
+        }
+      }
+      notes.forEach((note, index) => {
+        items.push({
+          id: `kept-${mind.factoryId}-${index}`,
+          scopeId: mind.factoryId,
+          scopeLabel,
+          text: note,
+          status: "kept",
+          isGlobal,
+        });
+      });
+    }
+    return items;
+  };
+
+  const buildMemoryPanelProps = (inDrawer: boolean): MemoryPanelProps => {
+    const scopes = memoryScopes();
+    const rawScope = memoryScope();
+    const scopeId = inDrawer && rawScope === "all" ? (scopes[0]?.id ?? "all") : rawScope;
+    return {
+      scopeId,
+      scopes,
+      items: memoryItems(),
+      inDrawer,
+      actionNotice: inspectorActionNotice(),
+      onScopeChange: (nextScope) => memoryScope.set(nextScope),
+      onKeep: (item) => void handleReviewCandidate(item.scopeId, item.id, "promote"),
+      onIgnore: (item) => void handleReviewCandidate(item.scopeId, item.id, "drop"),
+      onKeepAll: (targetScope) => {
+        const targets = memoryMinds().filter(
+          (mind) =>
+            (targetScope === "all" || mind.factoryId === targetScope) &&
+            mind.candidates.some((cand) => cand.status === "pending"),
+        );
+        void (async () => {
+          for (const mind of targets) {
+            await handleAbsorbAll(mind.factoryId);
+          }
+        })();
+      },
+      onSync: (item, targetScopeId) => void handleSyncMemoryItem(item, targetScopeId),
+    };
+  };
+
+  const renderMemoryModuleView = () => (
+    <Scroll testID="memory-module-view" class="min-h-0 flex-1 bg-surface">
+      <View class="p-4 pb-10">
+        <MemoryPanel {...buildMemoryPanelProps(false)} />
+      </View>
+    </Scroll>
+  );
+
+  const renderStageRefusalBanner = () => {
+    const notice = activeStageRefusalNotice();
+    if (notice === null) return null;
+    const last = lastDispatchAttempt();
+    const canRetry = notice.retryable && last !== null;
+    const retryError = stageRefusalRetryError();
+    return (
+      <View class="pointer-events-none absolute left-0 right-0 top-3 z-40 flex-row items-start justify-center px-3.5">
+        <View
+          testID="stage-refusal-banner"
+          role="alert"
+          class="pointer-events-auto max-w-[640px] flex-row flex-wrap items-center justify-between gap-2.5 rounded-(--radius-md) border border-warn bg-surface-raised px-3 py-2"
+        >
+          <View class="flex-row items-center gap-2">
+            <View testID="stage-refusal-dot" class="h-2 w-2 shrink-0 rounded-(--radius-full) bg-warn" />
+            <View class="min-w-0 flex-col gap-0.5">
+              <Text testID="stage-refusal-summary" class="text-(length:--text-copy) text-ink">
+                {refusalLayer1Copy(notice.code)}
+              </Text>
+              {detailMode() ? (
+                <Text testID="stage-refusal-detail" class="text-(length:--text-label) text-ink-dim">
+                  {`${notice.code} · ${notice.retryable ? "可安全重试" : "暂不可直接重试"}`}
+                </Text>
+              ) : null}
+            </View>
+          </View>
+          <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
+            {!notice.retryable ? (
+              <Text testID="stage-refusal-guidance" class="text-(length:--text-label) text-ink-dim">
+                请调整后重新发送。
+              </Text>
+            ) : !canRetry ? (
+              <Text testID="stage-refusal-guidance" class="text-(length:--text-label) text-ink-dim">
+                请重新发送上一条消息。
+              </Text>
+            ) : null}
+            {retryError !== null && retryError.notice === notice ? (
+              <Text testID="stage-refusal-retry-error" class="text-(length:--text-label) text-warn">
+                {retryError.message}
+              </Text>
+            ) : null}
+            {canRetry ? (
+              <Button
+                testID="stage-refusal-retry"
+                disabled={stageRefusalRetrying()}
+                onPress={() => void retryStageRefusal()}
+                class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-2.5 py-0.5 disabled:opacity-40 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-warn">
+                  {stageRefusalRetrying() ? "重试中……" : "重试"}
+                </Text>
+              </Button>
+            ) : null}
+            <Button
+              testID="stage-refusal-dismiss"
+              onPress={() => {
+                dismissedStageRefusal.set(notice);
+                stageRefusalRetryError.set(null);
+              }}
+              class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge px-2 py-0.5 ${FOCUS_RING}`}
+            >
+              <Text class="text-(length:--text-label) text-ink-faint">收起</Text>
+            </Button>
+          </View>
+        </View>
+      </View>
+    );
+  };
 
   const renderPrimaryView = () => {
     const view = activeView();
-    if (view === "templates") {
+    if (view === "team") {
       return (
         <WorkTemplatesView
           snapshot={templateSnapshot()}
@@ -2631,10 +3001,36 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         />
       );
     }
+    if (view === "repos") {
+      return (
+        <View testID="repos-module-view" class="relative min-h-0 flex-1 flex-col">
+          <RepoMountPanel
+            hub={props.hub}
+            open={true}
+            factories={factories()}
+            selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
+            onClose={() => selectModuleView("canvas")}
+          />
+        </View>
+      );
+    }
+    if (view === "memory") {
+      return renderMemoryModuleView();
+    }
     if (view === "list") {
       return (
-        <View class="min-h-0 flex-1 flex-col">
-          {sceneRendererById("plain-list").render(sceneIr(), sceneEvents(), sceneActions(), detailMode())}
+        <View testID="list-module-view" class="min-h-0 flex-1 flex-col">
+          <ListFallbackView
+            clusters={clusters()}
+            pendingL2Cards={pendingL2Cards()}
+            narrow={isNarrow()}
+            detailMode={detailMode()}
+            onInspectNode={(nodeId, mode) => openInspector(nodeId, mode)}
+            onTakeover={(address, factoryId, nodeId) =>
+              void handleTakeoverHerdr(address, factoryId, nodeId)
+            }
+            onJumpL2={(cardId) => jumpToL2(cardId)}
+          />
         </View>
       );
     }
@@ -2655,10 +3051,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       );
     }
     const ir = sceneIr();
-    const bubble = petBubble();
     return (
       <View class="relative min-h-0 flex-1 flex-row">
-        <View testID="scene-stage-pane" class="min-w-0 flex-1 flex-col bg-surface">
+        <View testID="scene-stage-pane" class="relative min-w-0 flex-1 flex-col bg-surface">
           {ir.factories.length === 0 ? (
             <View
               testID="scene-empty"
@@ -2676,27 +3071,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               </Button>
             </View>
           ) : null}
-          {ir.factories.length > 0 ? (
-            <View
-              testID="scene-factory-strip"
-              class="flex-row flex-wrap items-center gap-2 px-4 pt-3"
-            >
-              {ir.factories.map((factory) => (
-                <View
-                  testID={`scene-factory-chip-${factory.id}`}
-                  class="flex-row items-center gap-2 rounded-(--radius-full) border border-edge bg-surface-raised px-2.5 py-1"
-                >
-                  <Text class="text-(length:--text-label) font-semibold text-ink">{factory.name}</Text>
-                  <Text class="text-(length:--text-label) text-ink-faint">
-                    {`${factory.activeActorCount} 项在推进`}
-                  </Text>
-                </View>
-              ))}
-            </View>
-          ) : null}
           <View class="min-h-0 flex-1">
             {sceneRendererById("factory-soft-dashboard").render(sceneIr(), sceneEvents(), sceneActions(), detailMode())}
           </View>
+          {renderStageRefusalBanner()}
           {dynamicSurfaces().length > 0 ? (
             <Scroll class="max-h-64 shrink-0 border-t border-edge" contentClass="px-3 pb-3">
               <DynamicSurfaceSlot
@@ -2717,83 +3095,56 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               />
             </Scroll>
           ) : null}
-          <View
-            testID="scene-footer-bar"
-            class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-edge bg-surface-raised px-3 py-1.5"
-          >
-            <Button
-              testID="scene-pet-bubble"
-              accessibilityLabel={bubble.bubbleText}
-              onPress={() => jumpToL2()}
-              class={`min-h-8 max-w-full flex-row items-center gap-2 rounded-(--radius-md) border bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+          {drawerMode() !== null ? (
+            <View
+              class={
+                isNarrow()
+                  ? "absolute left-0 right-0 top-0 bottom-0 z-30 bg-surface"
+                  : "absolute right-2.5 top-2.5 bottom-2.5 z-30 w-[400px]"
+              }
             >
-              {bubble.badgeCount > 0 ? (
-                <View class="min-w-5 items-center justify-center rounded-(--radius-full) bg-warn px-1.5 py-0.5">
-                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                    {String(bubble.badgeCount)}
-                  </Text>
-                </View>
-              ) : null}
-              <Text class="min-w-0 text-(length:--text-label) font-semibold text-ink">
-                {bubble.bubbleText}
-              </Text>
-            </Button>
-            <Text testID="pet-cue-indicator" class="text-(length:--text-label) text-ink-dim">
-              {PET_CUE_LABELS[petCue().kind]}
-            </Text>
-            {detailMode() ? (
-              <Text testID="herdr-template-count" class="text-(length:--text-label) text-ink-faint">
-                {`接管模板源：${herdrTemplates().length} 个`}
-              </Text>
-            ) : null}
-            <Text class="text-(length:--text-label) text-ink-faint">
-              点击节点「查看详情」可打开简报抽屉
-            </Text>
-          </View>
+              <NodeInspectorDrawer
+                open={drawerMode() !== null}
+                mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
+                node={drawerMode() === "memory" ? null : inspectedNode()}
+                mind={inspectedMind()}
+                memoryPanelProps={drawerMode() === "memory" ? buildMemoryPanelProps(true) : undefined}
+                l2Card={drawerMode() === "memory" ? null : inspectedL2Card()}
+                actionNotice={drawerMode() === "memory" ? null : inspectorActionNotice()}
+                escapeDisabled={contextModalOpen()}
+                detailMode={detailMode()}
+                takingOver={isNodeTakingOver(inspectedNode())}
+                hub={props.hub}
+                actor={inspectedActor()}
+                refusalNotice={props.refusalNotice}
+                onRetryRefusal={retryLatestRefusal}
+                refusalRetryAvailable={lastDispatchAttempt() !== null}
+                adoptPreview={adoptPreviewState()}
+                adoptSourceFactoryIds={factories()
+                  .map((factory) => factory.id)
+                  .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
+                onChangeMode={(mode) => inspectorMode.set(mode)}
+                onClose={() => {
+                  externalInspectedNode.set(null);
+                  drawerMode.set(null);
+                }}
+                onOpenMStarView={(node) => void handleOpenMStarView(node)}
+                onTakeoverHerdr={(node) =>
+                  void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
+                }
+                onHandBack={(node) => void performHandBack(node.id)}
+                onAdoptPreview={(sourceId) => void handleAdoptPreview(sourceId)}
+                onAdopt={(item) => void handleAdoptItem(item)}
+                onSelectL2Option={selectL2Option}
+                onConfirmL2={(cardId) => void confirmL2(cardId)}
+                onReviewCandidate={(factoryId, candidateId, action) =>
+                  void handleReviewCandidate(factoryId, candidateId, action)
+                }
+                onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
+              />
+            </View>
+          ) : null}
         </View>
-        {inspectorOpen() && (inspectedNode() !== null || inspectedMind() !== null) ? (
-          <View
-            class={
-              isNarrow()
-                ? "absolute left-0 right-0 top-0 bottom-0 items-end bg-surface"
-                : "h-full w-[400px] shrink-0"
-            }
-          >
-            <NodeInspectorDrawer
-              open={inspectorOpen()}
-              mode={inspectorMode()}
-              node={inspectedNode()}
-              mind={inspectedMind()}
-              l2Card={inspectedL2Card()}
-              actionNotice={inspectorActionNotice()}
-              escapeDisabled={contextModalOpen()}
-              detailMode={detailMode()}
-              takingOver={isNodeTakingOver(inspectedNode())}
-              adoptPreview={adoptPreviewState()}
-              adoptSourceFactoryIds={factories()
-                .map((factory) => factory.id)
-                .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
-              onChangeMode={(mode) => inspectorMode.set(mode)}
-              onClose={() => {
-                externalInspectedNode.set(null);
-                inspectorOpen.set(false);
-              }}
-              onOpenMStarView={(node) => void handleOpenMStarView(node)}
-              onTakeoverHerdr={(node) =>
-                void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
-              }
-              onHandBack={(node) => void performHandBack(node.id)}
-              onAdoptPreview={(sourceId) => void handleAdoptPreview(sourceId)}
-              onAdopt={(item) => void handleAdoptItem(item)}
-              onSelectL2Option={selectL2Option}
-              onConfirmL2={(cardId) => void confirmL2(cardId)}
-              onReviewCandidate={(factoryId, candidateId, action) =>
-                void handleReviewCandidate(factoryId, candidateId, action)
-              }
-              onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
-            />
-          </View>
-        ) : null}
       </View>
     );
   };
@@ -2857,7 +3208,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </Text>
           ) : (
             <Text class="text-(length:--text-copy) text-ink-dim">
-              正在连接团队…
+              正在连接团队……
             </Text>
           )}
           <Button
@@ -2884,146 +3235,89 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onOpenModel={openModelDrawer}
         />
       ) : (
-        <View class="min-h-0 flex-1 flex-col">
-          {/* Layout 3a Top Bar */}
-          <View
-            testID="v3-topbar"
-            class="flex-row flex-wrap items-center justify-between gap-2 border-b border-edge bg-surface-raised px-3 py-2"
-          >
-            <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-              <View class="min-w-0 max-w-full flex-row items-center gap-2">
-                <View class="h-7 w-7 shrink-0 items-center justify-center rounded-(--radius-sm) bg-accent">
-                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                    M★
-                  </Text>
-                </View>
+        <View class="min-h-0 flex-1 flex-col bg-chrome-bg">
+          <View testID="v3-topbar" class="shrink-0">
+            <View
+              testID="workbench-topbar"
+              class="h-[42px] flex-row items-center justify-between gap-2 border-b border-edge bg-chrome-bg px-3"
+            >
+              <View class="min-w-0 flex-1 flex-row items-center gap-2">
                 <Text
                   testID="console-header-title"
                   role="header"
                   style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-                  class="min-w-0 flex-1 truncate text-(length:--text-heading) font-semibold text-ink"
+                  class="shrink-0 text-(length:--text-heading) font-semibold text-ink"
                 >
-                  Mstar Factory · 注意力总控台
+                  {navTabLabel(activeView(), detailMode())}
                 </Text>
-              </View>
-
-              <View
-                role="tablist"
-                accessibilityLabel="主视图切换"
-                class="flex-row flex-wrap items-center gap-1"
-              >
-                {NAV_TABS.map((tab) => {
-                  const isActive = () => activeView() === tab.id && !(isNarrow() && hubOpen());
-                  return (
-                    <Button
-                      testID={`nav-tab-${tab.id}`}
-                      role="tab"
-                      accessibilityState={{ selected: isActive() }}
-                      onPress={() => {
-                        activeView.set(tab.id);
-                        if (isNarrow()) hubOpen.set(false);
-                      }}
-                      class={`min-h-8 items-center justify-center rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING} ${
-                        isActive()
-                          ? "border-accent bg-bubble"
-                          : "border-edge bg-surface"
-                      }`}
-                    >
-                      <Text
-                        class={`text-(length:--text-label) ${
-                          isActive() ? "font-semibold text-accent" : "text-ink-dim"
-                        }`}
-                      >
-                        {navTabLabel(tab.id, detailMode())}
-                      </Text>
-                    </Button>
-                  );
-                })}
-              </View>
-            </View>
-
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <Button
-                testID="detail-mode-toggle"
-                accessibilityLabel="显示详情"
-                expanded={detailMode()}
-                accessibilityState={{
-                  selected: detailMode(),
-                  pressed: detailMode(),
-                  expanded: detailMode(),
-                }}
-                onPress={() => detailMode.set(!detailMode())}
-                class={`min-h-8 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) border px-2.5 py-1 ${FOCUS_RING} ${
-                  detailMode() ? "border-accent bg-bubble" : "border-edge-strong bg-surface"
-                }`}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-ink">显示详情</Text>
-                <Text class="text-(length:--text-label) text-ink-faint">
-                  {detailMode() ? "开" : "关"}
-                </Text>
-              </Button>
-              <Button
-                testID="new-factory"
-                accessibilityLabel="+ 新建工厂"
-                onPress={() => {
-                  newName.set("");
-                  createFailed.set(false);
-                  creating.set(!creating());
-                }}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-ink">
-                  + 新建工厂
-                </Text>
-              </Button>
-              <Button
-                testID="repo-mount-open"
-                accessibilityLabel="打开仓库挂载面板"
-                onPress={() => {
-                  modelOpen.set(false);
-                  repoOpen.set(true);
-                }}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-              >
-                <Text class="text-(length:--text-label) text-ink">仓库</Text>
-              </Button>
-              {detailMode() ? (
-                <Button
-                  testID="model-capsule"
-                  onPress={openModelDrawer}
-                  class={`min-h-8 items-center justify-center rounded-(--radius-full) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+                <Text class="text-(length:--text-label) text-ink-faint">/</Text>
+                <View
+                  testID="workbench-status-summary"
+                  class="flex-row items-center gap-1.5 rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5"
                 >
+                  <View class="h-1.5 w-1.5 rounded-(--radius-full) bg-accent" />
                   <Text class="text-(length:--text-label) text-ink-dim">
-                    {props.modelSummary}
+                    {`${sceneIr().machines.length} 台设备 · ${sceneIr().actors.filter((actor) => actor.state === "working").length} 项进行`}
                   </Text>
-                </Button>
-              ) : null}
-              <Button
-                testID="console-settings"
-                accessibilityLabel="打开设置"
-                onPress={handleSettingsPress}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-              >
-                <Text class="text-(length:--text-label) text-ink">设置</Text>
-              </Button>
-              <Button
-                testID="toggle-hub-btn"
-                accessibilityLabel={hubOpen() ? `收起 ${assistantName()}` : `展开 ${assistantName()}`}
-                onPress={() => hubOpen.set(!hubOpen())}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border px-2.5 py-1 ${FOCUS_RING} ${
-                  hubOpen()
-                    ? "border-accent bg-bubble"
-                    : "border-edge-strong bg-surface"
-                }`}
-              >
-                <Text
-                  class={`text-(length:--text-label) font-semibold ${
-                    hubOpen() ? "text-accent" : "text-ink"
+                </View>
+              </View>
+
+              <View class="shrink-0 flex-row items-center gap-1.5">
+                <Button
+                  testID="detail-mode-toggle"
+                  accessibilityLabel="显示详情"
+                  selected={detailMode()}
+                  expanded={detailMode()}
+                  accessibilityState={{
+                    selected: detailMode(),
+                    pressed: detailMode(),
+                    expanded: detailMode(),
+                  }}
+                  onPress={() => detailMode.set(!detailMode())}
+                  class={`h-7 items-center justify-center rounded-(--radius-sm) border px-2.5 ${FOCUS_RING} ${
+                    detailMode() ? "border-accent bg-surface-hover" : "border-edge-strong bg-surface-raised"
                   }`}
                 >
-                  {hubOpen() ? `收起 ${assistantName()}` : `展开 ${assistantName()}`}
-                </Text>
-              </Button>
+                  <Text class={`text-(length:--text-label) ${detailMode() ? "font-semibold text-accent" : "text-ink-dim"}`}>
+                    显示详情
+                  </Text>
+                </Button>
+                <Button
+                  testID="new-factory"
+                  accessibilityLabel="+ 新建产线"
+                  onPress={() => {
+                    newName.set("");
+                    createFailed.set(false);
+                    creating.set(!creating());
+                  }}
+                  class={`h-7 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-2.5 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                    + 新建产线
+                  </Text>
+                </Button>
+                <Button
+                  testID="toggle-hub-btn"
+                  accessibilityLabel={hubOpen() ? `收起 ${assistantName()}` : `展开 ${assistantName()}`}
+                  selected={hubOpen()}
+                  expanded={hubOpen()}
+                  accessibilityState={{ pressed: hubOpen(), expanded: hubOpen() }}
+                  onPress={() => hubOpen.set(!hubOpen())}
+                  class={`h-7 items-center justify-center rounded-(--radius-sm) border px-2.5 ${FOCUS_RING} ${
+                    hubOpen()
+                      ? "border-accent bg-surface-hover"
+                      : "border-edge-strong bg-surface-raised"
+                  }`}
+                >
+                  <Text
+                    class={`text-(length:--text-label) font-semibold ${
+                      hubOpen() ? "text-accent" : "text-ink"
+                    }`}
+                  >
+                    {assistantName()}
+                  </Text>
+                </Button>
+              </View>
             </View>
           </View>
 
@@ -3100,113 +3394,168 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
           ))}
 
-          {/* Narrow Mode Banner */}
-          {isNarrow() ? (
-            <View
-              testID="narrow-banner"
-              class="border-b border-edge bg-bubble px-3 py-1.5"
-            >
-              <Text class="text-(length:--text-label) text-accent">
-                {detailMode()
-                  ? "窄屏模式：已平滑折叠为单主区，可切换画布 / 模板 / 清单 / 设置 / 总助理。"
-                  : "窄屏模式：已折叠为单主区，可切换全局看板 / 团队分工 / 列表视图 / 偏好设置 / 小星。"}
+          <View testID="workbench-body" class="min-h-0 min-w-0 flex-1 flex-row">
+            <WorkbenchRail
+              active={activeView()}
+              pendingDecisionCount={sceneIr().decisions.length}
+              pendingMemoryCount={memoryMinds().reduce(
+                (sum, mind) => sum + mind.candidates.filter((cand) => cand.status === "pending").length,
+                0,
+              )}
+              onSelect={selectModuleView}
+              onPet={() => petPopoverOpen.set(!petPopoverOpen())}
+              petOpen={petPopoverOpen()}
+            />
+            {isNarrow() && hubOpen() ? (
+              <View testID="assistant-dock" class="min-h-0 min-w-0 flex-1 flex-col border-l border-edge bg-surface">
+                {renderAssistantPanel()}
+              </View>
+            ) : (
+              <>
+                <View testID="module-stage" class="min-h-0 min-w-0 flex-1 flex-col bg-canvas-bg">
+                  {renderPrimaryView()}
+                </View>
+                {hubOpen() ? (
+                  <View
+                    testID="assistant-dock"
+                    class="h-full w-[352px] shrink-0 flex-col border-l border-edge bg-surface"
+                  >
+                    {renderAssistantPanel()}
+                  </View>
+                ) : null}
+              </>
+            )}
+          </View>
+
+          <View
+            testID="workbench-statusbar"
+            class="h-[27px] shrink-0 flex-row items-center justify-between gap-2 border-t border-edge bg-chrome-bg px-3"
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-2.5">
+              {sceneIr().machines.map((machine) => (
+                <View testID={`statusbar-machine-${machine.id}`} class="flex-row items-center gap-1">
+                  <View
+                    class={`h-1.5 w-1.5 rounded-(--radius-full) ${
+                      machine.status === "connected"
+                        ? "bg-positive"
+                        : machine.status === "offline"
+                          ? "bg-danger"
+                          : "bg-warn"
+                    }`}
+                  />
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {bossMachineLabel(machine.rawName, detailMode())}
+                  </Text>
+                </View>
+              ))}
+              <View class="h-3 w-px bg-edge" />
+              <Text testID="statusbar-counts" class="shrink-0 text-(length:--text-label) text-ink-faint">
+                {`活跃 ${sceneIr().actors.filter((actor) => actor.state === "working").length} · 待定 ${sceneIr().decisions.length} · 接管 ${sceneIr().actors.filter((actor) => actor.takingOver || actor.state === "taking_over").length}`}
               </Text>
             </View>
-          ) : null}
-
-          {/* Layout 3a Responsive Body */}
-          {isNarrow() ? (
-            <View class="min-h-0 flex-1 flex-col">
-              {hubOpen() ? (
-                <View class="min-h-0 flex-1">
-                  <HubAssistantPanel
-                    assistantName={assistantName()}
-                    engineLabel={props.engineName}
-                    gateEvents={gateEvents()}
-                    l1Messages={l1Messages()}
-                    l2Cards={l2Cards()}
-                    userMessages={userMessages()}
-                    draft={hubDraft()}
-                    sending={isComposerBusy()}
-                    composerStatus={composerStatus() ?? undefined}
-                    highlightedL2Id={highlightedL2Id()}
-                    quickChips={QUICK_CHIPS}
-                    detailMode={detailMode()}
-                    focusComposerSeq={focusComposerSeq()}
-                    timeline={assistantTimeline()}
-                    onRename={renameAssistant}
-                    onOpenSettings={() => {
-                      activeView.set("settings");
-                      hubOpen.set(false);
-                    }}
-                    onOpenContextModal={() => contextModalOpen.set(true)}
-                    onSelectL2Option={selectL2Option}
-                    onConfirmL2={(cardId) => void confirmL2(cardId)}
-                    onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
-                    onJumpSurface={handleJumpSurface}
-                    onChangeDraft={(text) => hubDraft.set(text)}
-                    onSend={() => void sendHubMessage()}
-                    onCancel={activeCancelHandler()}
-                    onQuickChip={(chip) => hubDraft.set(chip)}
-                  />
-                </View>
-              ) : (
-                <View class="min-h-0 flex-1">{renderPrimaryView()}</View>
-              )}
-            </View>
-          ) : (
-            <View class="min-h-0 flex-1 flex-row">
-              <View class="min-h-0 min-w-0 flex-1 flex-col">
-                {renderPrimaryView()}
-              </View>
-              {hubOpen() ? (
-                <View class="h-full w-[388px] shrink-0">
-                  <HubAssistantPanel
-                    assistantName={assistantName()}
-                    engineLabel={props.engineName}
-                    gateEvents={gateEvents()}
-                    l1Messages={l1Messages()}
-                    l2Cards={l2Cards()}
-                    userMessages={userMessages()}
-                    draft={hubDraft()}
-                    sending={isComposerBusy()}
-                    composerStatus={composerStatus() ?? undefined}
-                    highlightedL2Id={highlightedL2Id()}
-                    quickChips={QUICK_CHIPS}
-                    detailMode={detailMode()}
-                    focusComposerSeq={focusComposerSeq()}
-                    timeline={assistantTimeline()}
-                    onRename={renameAssistant}
-                    onOpenSettings={() => activeView.set("settings")}
-                    onOpenContextModal={() => contextModalOpen.set(true)}
-                    onSelectL2Option={selectL2Option}
-                    onConfirmL2={(cardId) => void confirmL2(cardId)}
-                    onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
-                    onJumpSurface={handleJumpSurface}
-                    onChangeDraft={(text) => hubDraft.set(text)}
-                    onSend={() => void sendHubMessage()}
-                    onCancel={activeCancelHandler()}
-                    onQuickChip={(chip) => hubDraft.set(chip)}
-                  />
-                </View>
+            <View class="shrink-0 flex-row items-center gap-2">
+              <Text testID="statusbar-quiet" class="text-(length:--text-label) text-ink-faint">
+                {detailMode()
+                  ? `值守中 · 静默 ${sceneIr().summary.filteredNoiseCount} 条`
+                  : "值守中"}
+              </Text>
+              {activeView() === "canvas" ? (
+                <>
+                  <View class="h-3 w-px bg-edge" />
+                  <Text testID="statusbar-zoom" class="text-(length:--text-label) text-ink-faint">
+                    {`${canvasZoomPct()}%`}
+                  </Text>
+                </>
               ) : null}
+              <Button
+                testID="console-settings"
+                accessibilityLabel="打开设置"
+                onPress={handleSettingsPress}
+                class={`h-5 items-center justify-center rounded-(--radius-sm) border border-edge px-1.5 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) text-ink-faint">设置</Text>
+              </Button>
             </View>
-          )}
+          </View>
         </View>
       )}
+
+      {petPopoverOpen() ? (
+        <View
+          testID="pet-popover"
+          role="dialog"
+          accessibilityLabel="桌宠状态"
+          class="absolute bottom-[35px] left-[64px] z-50 w-[266px] flex-col gap-2 rounded-(--radius-md) border border-edge-strong bg-surface-raised p-3"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-(length:--text-copy) font-semibold text-ink">桌宠状态</Text>
+            <Button
+              testID="pet-popover-close"
+              accessibilityLabel="关闭桌宠状态"
+              onPress={() => petPopoverOpen.set(false)}
+              class={`h-6 w-6 items-center justify-center rounded-(--radius-sm) ${FOCUS_RING}`}
+            >
+              <Text class="text-(length:--text-copy) text-ink-dim">×</Text>
+            </Button>
+          </View>
+          <View class="flex-row items-center gap-3 rounded-(--radius-sm) border border-edge bg-code-bg p-2">
+            <Canvas
+              accessibilityElementsHidden
+              style={{ width: 48, height: 48 }}
+              draw={(cx, size) =>
+                DEFAULT_PET_SKIN_RENDERER.draw(cx, size, petCue().kind, DEFAULT_PET_THEMES[0])
+              }
+            />
+            <View class="min-w-0 flex-1 gap-1">
+              <Text testID="pet-popover-cue" class="text-(length:--text-copy) font-semibold text-ink">
+                {PET_CUE_LABELS[petCue().kind]}
+              </Text>
+              <Text testID="pet-popover-assistant" class="text-(length:--text-label) text-ink-dim">
+                {assistantName()}
+              </Text>
+              <Text testID="pet-popover-status" class="text-(length:--text-label) text-ink-faint">
+                {`${pendingL2Cards().length} 项待定 · ${runningLaneCount()} 项进行`}
+              </Text>
+            </View>
+          </View>
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Button
+              testID="pet-popover-decisions"
+              disabled={pendingL2Cards().length === 0}
+              onPress={() => {
+                petPopoverOpen.set(false);
+                jumpToL2();
+              }}
+              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border px-2.5 py-1 disabled:opacity-40 ${FOCUS_RING} ${
+                pendingL2Cards().length > 0
+                  ? "border-accent bg-accent"
+                  : "border-edge bg-surface"
+              }`}
+            >
+              <Text class={`text-(length:--text-label) font-semibold ${pendingL2Cards().length > 0 ? "text-primary-ink" : "text-ink-dim"}`}>
+                去拍板
+              </Text>
+            </Button>
+            <Button
+              testID="pet-popover-chat"
+              onPress={() => {
+                petPopoverOpen.set(false);
+                hubOpen.set(true);
+                focusComposerSeq.set(focusComposerSeq() + 1);
+              }}
+              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+            >
+              <Text class="text-(length:--text-label) text-ink">打开对话</Text>
+            </Button>
+          </View>
+        </View>
+      ) : null}
 
       <ContextHandoffModal
         open={contextModalOpen()}
         assistantName={assistantName()}
         segments={contextSegments()}
         onClose={() => contextModalOpen.set(false)}
-      />
-      <RepoMountPanel
-        hub={props.hub}
-        open={repoOpen()}
-        factories={factories()}
-        selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
-        onClose={() => repoOpen.set(false)}
       />
       <ModelDrawer
         open={modelOpen()}

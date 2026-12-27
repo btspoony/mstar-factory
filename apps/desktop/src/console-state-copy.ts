@@ -4,9 +4,11 @@ import type { CanvasNodeStatus } from "./console-state-v3";
 export type DetailMode = boolean;
 
 const NAV_LABELS: Readonly<Record<ConsoleViewId, string>> = {
-  canvas: "全局看板",
-  templates: "团队分工",
-  list: "列表视图",
+  canvas: "全局画布",
+  repos: "项目与仓库",
+  memory: "记忆与经验",
+  team: "团队分工",
+  list: "清单视图",
   settings: "偏好设置",
 };
 
