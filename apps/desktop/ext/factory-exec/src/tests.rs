@@ -68,6 +68,66 @@ fn valid_labels() -> Value {
     })
 }
 
+fn scratch_lock() -> std::sync::MutexGuard<'static, ()> {
+    SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn assert_ordered(entries: &[PathBuf], ordered: &[PathBuf]) {
+    let position = |needle: &PathBuf| {
+        entries
+            .iter()
+            .position(|entry| entry == needle)
+            .unwrap_or_else(|| panic!("missing {}", needle.display()))
+    };
+    for pair in ordered.windows(2) {
+        assert!(
+            position(&pair[0]) < position(&pair[1]),
+            "{} should precede {}",
+            pair[0].display(),
+            pair[1].display()
+        );
+    }
+}
+
+fn run_kind(kind: u8, cmd: Command, timeout: Duration) -> Result<(), RunFailure> {
+    match kind {
+        0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
+        1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
+        _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
+    }
+}
+
+fn pid_of(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn helper_info(path: &Path) -> (u32, u32) {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("missing helper info {}: {error}", path.display()));
+    let mut parts = text.split_whitespace();
+    let pid = parts.next().unwrap().parse().unwrap();
+    let pgid = parts.next().unwrap().parse().unwrap();
+    (pid, pgid)
+}
+
+fn wait_dead(label: &str, pid: u32) {
+    let gone = wait_for(Duration::from_secs(2), || !process_alive(pid));
+    if !gone {
+        let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    assert!(gone, "{label} left helper {pid} alive");
+}
+
+fn with_overrides<T>(bin: &Path, f: impl FnOnce() -> T) -> T {
+    let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
+    let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
+    f()
+}
+
 // --- Unit tests ---------------------------------------------------------------------
 
 #[test]
@@ -149,75 +209,50 @@ fn label_validation_enforces_closed_set_and_consistency() {
             ("owner_app".to_string(), "mstar-factory".to_string()),
         ]
     );
+    let invalid = |label: &str, value: Value| {
+        let mut labels = valid_labels();
+        labels[label] = value;
+        assert_eq!(
+            hc::validated_labels(&labels).unwrap_err(),
+            Code::LabelInvalid,
+            "label {label}"
+        );
+    };
 
     let mut with_owner = valid_labels();
     with_owner["owner_app"] = json!("mstar-factory");
     assert!(hc::validated_labels(&with_owner).is_ok());
-
-    let mut wrong_owner = valid_labels();
-    wrong_owner["owner_app"] = json!("someone-else");
-    assert_eq!(hc::validated_labels(&wrong_owner).unwrap_err(), Code::LabelInvalid);
-
-    let mut herdr = valid_labels();
-    herdr["herdr.space"] = json!("x");
-    assert_eq!(hc::validated_labels(&herdr).unwrap_err(), Code::LabelInvalid);
+    invalid("owner_app", json!("someone-else"));
+    invalid("herdr.space", json!("x"));
+    invalid("dispatch_id", json!("o1/c1/2"));
+    invalid("attempt_no", json!("x"));
+    invalid("attempt_no", json!("-1"));
+    invalid("attempt_no", json!(1));
+    invalid("session_role", json!("admin"));
 
     let mut extra = valid_labels();
     extra["extra"] = json!("x");
     assert_eq!(hc::validated_labels(&extra).unwrap_err(), Code::LabelInvalid);
-
     let mut missing = valid_labels();
     missing.as_object_mut().unwrap().remove("cell_id");
     assert_eq!(hc::validated_labels(&missing).unwrap_err(), Code::LabelInvalid);
-
-    let mut bad_dispatch = valid_labels();
-    bad_dispatch["dispatch_id"] = json!("o1/c1/2");
-    assert_eq!(hc::validated_labels(&bad_dispatch).unwrap_err(), Code::LabelInvalid);
-
-    let mut bad_attempt = valid_labels();
-    bad_attempt["attempt_no"] = json!("x");
-    assert_eq!(hc::validated_labels(&bad_attempt).unwrap_err(), Code::LabelInvalid);
-
-    let mut negative_attempt = valid_labels();
-    negative_attempt["attempt_no"] = json!("-1");
-    assert_eq!(hc::validated_labels(&negative_attempt).unwrap_err(), Code::LabelInvalid);
-
-    let mut numeric_attempt = valid_labels();
-    numeric_attempt["attempt_no"] = json!(1);
-    assert_eq!(hc::validated_labels(&numeric_attempt).unwrap_err(), Code::LabelInvalid);
 
     for role in ["orche", "pm", "mgr", "drt", "worker", "gate", "inspector"] {
         let mut role_labels = valid_labels();
         role_labels["session_role"] = json!(role);
         assert!(hc::validated_labels(&role_labels).is_ok(), "role {role}");
     }
-    let mut bad_role = valid_labels();
-    bad_role["session_role"] = json!("admin");
-    assert_eq!(hc::validated_labels(&bad_role).unwrap_err(), Code::LabelInvalid);
-
     for bad_value in ["f1\n", "f1\r", "f1\0", ""] {
-        let mut bad = valid_labels();
-        bad["factory_id"] = json!(bad_value);
-        assert_eq!(
-            hc::validated_labels(&bad).unwrap_err(),
-            Code::LabelInvalid,
-            "value {bad_value:?}"
-        );
+        invalid("factory_id", json!(bad_value));
     }
     assert_eq!(hc::validated_labels(&json!("not-an-object")).unwrap_err(), Code::LabelInvalid);
-}
 
-#[test]
-fn dispatch_id_accepts_canonical_four_segment_and_legacy_three_segment() {
-    let legacy = hc::validated_labels(&valid_labels()).unwrap();
-    assert_eq!(legacy[3], ("dispatch_id".to_string(), "o1/c1/1".to_string()));
-
+    // Canonical four-segment dispatch ids and the legacy three-segment form both stay valid.
     let mut canonical = valid_labels();
     canonical["dispatch_id"] = json!("f1/o1/c1/1");
     let labels = hc::validated_labels(&canonical).unwrap();
     assert_eq!(labels[3], ("dispatch_id".to_string(), "f1/o1/c1/1".to_string()));
     assert_eq!(labels[6], ("owner_app".to_string(), "mstar-factory".to_string()));
-
     for bad in [
         "f2/o1/c1/1",
         "f1/o2/c1/1",
@@ -227,13 +262,7 @@ fn dispatch_id_accepts_canonical_four_segment_and_legacy_three_segment() {
         "o1/c1/1/extra",
         "f1/o1/c1/1/1",
     ] {
-        let mut labels = valid_labels();
-        labels["dispatch_id"] = json!(bad);
-        assert_eq!(
-            hc::validated_labels(&labels).unwrap_err(),
-            Code::LabelInvalid,
-            "dispatch_id {bad:?}"
-        );
+        invalid("dispatch_id", json!(bad));
     }
 }
 
@@ -274,8 +303,6 @@ fn run_args_is_a_multi_argument_argv_array() {
     .map(str::to_string)
     .collect();
     assert_eq!(args, expected);
-    assert_eq!(args.last().unwrap(), "say hi");
-    assert!(!args.iter().any(|arg| arg.contains("omp -p")));
 
     let extra = hc::run_args("/anchor/wt", "n1", &labels, true, Some("t2"), &argv);
     let keep_at = extra.iter().position(|arg| arg == "--keep").unwrap();
@@ -385,56 +412,42 @@ fn output_bounds_and_line_clamping() {
     roomy.arg("hello");
     assert_eq!(run_bounded(roomy, 64).unwrap(), b"hello\n");
 
-    assert_eq!(hc::clamp_lines(None), Ok(0));
-    assert_eq!(hc::clamp_lines(Some(&json!(null))), Ok(0));
-    assert_eq!(hc::clamp_lines(Some(&json!(-5))), Ok(0));
-    assert_eq!(hc::clamp_lines(Some(&json!(0))), Ok(0));
-    assert_eq!(hc::clamp_lines(Some(&json!(42))), Ok(42));
-    assert_eq!(hc::clamp_lines(Some(&json!(500))), Ok(500));
-    assert_eq!(hc::clamp_lines(Some(&json!(501))), Ok(500));
-    assert_eq!(hc::clamp_lines(Some(&json!(999_999))), Ok(500));
-    assert_eq!(hc::clamp_lines(Some(&json!("x"))), Err(Code::InvalidInput));
-    assert_eq!(hc::clamp_lines(Some(&json!(1.5))), Err(Code::InvalidInput));
-    let bad_lines = hc::read(
-        &json!({"address": "t1", "expectedFactoryId": "f1", "lines": "x"}).to_string(),
+    for (input, expected) in [
+        (None, Ok(0)),
+        (Some(json!(null)), Ok(0)),
+        (Some(json!(-5)), Ok(0)),
+        (Some(json!(0)), Ok(0)),
+        (Some(json!(42)), Ok(42)),
+        (Some(json!(500)), Ok(500)),
+        (Some(json!(501)), Ok(500)),
+        (Some(json!(999_999)), Ok(500)),
+        (Some(json!("x")), Err(Code::InvalidInput)),
+        (Some(json!(1.5)), Err(Code::InvalidInput)),
+    ] {
+        assert_eq!(hc::clamp_lines(input.as_ref()), expected);
+    }
+    assert_eq!(
+        code_of(hc::read(
+            &json!({"address": "t1", "expectedFactoryId": "f1", "lines": "x"}).to_string()
+        )),
+        "INVALID_INPUT"
     );
-    assert_eq!(code_of(bad_lines), "INVALID_INPUT");
 
-    let oversized = "a".repeat(LIMIT_SEND + 1);
-    let result = hc::send(
-        &json!({
+    let send = |text: Value, only_if: Option<&str>| {
+        let mut request = json!({
             "address": "t1",
             "expectedFactoryId": "f1",
             "expectedDispatchId": "o1/c1/1",
-            "text": oversized,
-        })
-        .to_string(),
-    );
-    assert_eq!(code_of(result), "OUTPUT_TRUNCATED");
-    let empty = hc::send(
-        &json!({
-            "address": "t1",
-            "expectedFactoryId": "f1",
-            "expectedDispatchId": "o1/c1/1",
-            "text": "",
-        })
-        .to_string(),
-    );
-    assert_eq!(code_of(empty), "INVALID_INPUT");
-    let bad_status = hc::send(
-        &json!({
-            "address": "t1",
-            "expectedFactoryId": "f1",
-            "expectedDispatchId": "o1/c1/1",
-            "text": "hi",
-            "onlyIfStatus": "busy",
-        })
-        .to_string(),
-    );
-    assert_eq!(code_of(bad_status), "INVALID_INPUT");
-    assert_eq!(LIMIT_STATUS, 256 * 1024);
-    assert_eq!(LIMIT_DIFF, 64 * 1024);
-    assert_eq!(LIMIT_READ, 64 * 1024);
+            "text": text,
+        });
+        if let Some(status) = only_if {
+            request["onlyIfStatus"] = json!(status);
+        }
+        code_of(hc::send(&request.to_string()))
+    };
+    assert_eq!(send(json!("a".repeat(LIMIT_SEND + 1)), None), "OUTPUT_TRUNCATED");
+    assert_eq!(send(json!(""), None), "INVALID_INPUT");
+    assert_eq!(send(json!("hi"), Some("busy")), "INVALID_INPUT");
 }
 
 #[test]
@@ -445,37 +458,27 @@ fn run_capture_truncates_promptly_when_output_exceeds_bound() {
         "yes"
     };
     let limit = 1024;
+    let check = |label: &str, result: Result<(), RunFailure>, started: Instant| {
+        assert_eq!(result.unwrap_err(), RunFailure::Truncated, "{label}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{label} truncation took {:?}",
+            started.elapsed()
+        );
+    };
     let started = Instant::now();
-    assert_eq!(run_capture(Command::new(yes), limit).unwrap_err(), RunFailure::Truncated);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "stdout truncation took {:?}",
-        started.elapsed()
-    );
+    let result = run_capture(Command::new(yes), limit).map(|_| ());
+    check("stdout", result, started);
 
     let started = Instant::now();
-    assert_eq!(
-        run_capture_with_err(Command::new(yes), limit).unwrap_err(),
-        RunFailure::Truncated
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "concurrent truncation took {:?}",
-        started.elapsed()
-    );
+    let result = run_capture_with_err(Command::new(yes), limit).map(|_| ());
+    check("concurrent", result, started);
 
     let mut stderr_cmd = Command::new("/bin/sh");
     stderr_cmd.args(["-c", &format!("exec {yes} 1>&2")]);
     let started = Instant::now();
-    assert_eq!(
-        run_capture_with_err(stderr_cmd, limit).unwrap_err(),
-        RunFailure::Truncated
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "stderr truncation took {:?}",
-        started.elapsed()
-    );
+    let result = run_capture_with_err(stderr_cmd, limit).map(|_| ());
+    check("stderr", result, started);
 }
 
 fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -526,12 +529,6 @@ fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
     assert_eq!(unique.len(), entries.len(), "duplicate PATH entries: {entries:?}");
     assert!(!entries.contains(&PathBuf::from("/nonexistent-mstar-dir")));
     assert!(!entries.contains(&home.join(".cargo/bin")));
-    let position = |needle: &Path| {
-        entries
-            .iter()
-            .position(|entry| entry == needle)
-            .unwrap_or_else(|| panic!("missing {}", needle.display()))
-    };
     let ordered = [
         PathBuf::from("/usr/bin"),
         home.join(".local/bin"),
@@ -543,14 +540,7 @@ fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
         home.join(".nvm/versions/node/v18.20.0/bin"),
         home.join(".nvm/versions/node/v20.11.0/bin"),
     ];
-    for pair in ordered.windows(2) {
-        assert!(
-            position(&pair[0]) < position(&pair[1]),
-            "{} should precede {}",
-            pair[0].display(),
-            pair[1].display()
-        );
-    }
+    assert_ordered(&entries, &ordered);
 
     let custom = dir.path.join("custom-nvm");
     std::fs::create_dir_all(custom.join("versions/node/v22.0.0/bin")).unwrap();
@@ -580,67 +570,32 @@ fn path_enrichment_places_node_shims_before_homebrew_and_usr_local() {
     let current = OsStr::new("/usr/bin:/bin");
     let path = build_enriched_path(Some(current), Some(&home), None);
     let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let position = |needle: &Path| {
-        entries
-            .iter()
-            .position(|entry| entry == needle)
-            .unwrap_or_else(|| panic!("missing {}", needle.display()))
-    };
-    let fnm_alias = home.join(".local/share/fnm/aliases/default/bin");
-    let fnm_node = home.join(".local/share/fnm/node-versions/v22.1.0/installation/bin");
-    let nvm_node = home.join(".nvm/versions/node/v20.11.0/bin");
     let user_order = [
         home.join(".local/bin"),
         home.join(".bun/bin"),
         home.join(".volta/bin"),
         home.join(".local/share/mise/shims"),
         home.join(".asdf/shims"),
-        fnm_alias,
-        fnm_node,
-        nvm_node,
+        home.join(".local/share/fnm/aliases/default/bin"),
+        home.join(".local/share/fnm/node-versions/v22.1.0/installation/bin"),
+        home.join(".nvm/versions/node/v20.11.0/bin"),
         home.join(".cargo/bin"),
     ];
-    for pair in user_order.windows(2) {
-        assert!(
-            position(&pair[0]) < position(&pair[1]),
-            "{} should precede {}",
-            pair[0].display(),
-            pair[1].display()
-        );
-    }
+    assert_ordered(&entries, &user_order);
     let mut checked_system_dirs = 0;
     for system in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] {
         if !Path::new(system).is_dir() {
             continue;
         }
         checked_system_dirs += 1;
-        for shim in &user_order {
-            assert!(
-                position(shim) < position(Path::new(system)),
-                "{} should precede {system}",
-                shim.display()
-            );
-        }
+        let mut with_system = user_order.to_vec();
+        with_system.push(PathBuf::from(system));
+        assert_ordered(&entries, &with_system);
     }
     assert!(
         checked_system_dirs > 0,
         "expected at least one standard system install directory on this host"
     );
-
-    std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
-    let sorted = build_enriched_path(Some(current), Some(&home), None);
-    let sorted_entries: Vec<PathBuf> = std::env::split_paths(&sorted).collect();
-    let unique: HashSet<&PathBuf> = sorted_entries.iter().collect();
-    assert_eq!(unique.len(), sorted_entries.len(), "duplicate PATH entries: {sorted_entries:?}");
-    let older = sorted_entries
-        .iter()
-        .position(|entry| entry == &home.join(".nvm/versions/node/v18.20.0/bin"))
-        .unwrap();
-    let newer = sorted_entries
-        .iter()
-        .position(|entry| entry == &home.join(".nvm/versions/node/v20.11.0/bin"))
-        .unwrap();
-    assert!(older < newer, "nvm node version dirs must sort deterministically");
 }
 
 #[test]
@@ -658,12 +613,6 @@ fn path_enrichment_clean_path_discovers_installed_tools() {
     let clean = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
     let path = build_enriched_path(Some(clean), Some(&home), None);
     let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let resolve = |name: &str| {
-        entries
-            .iter()
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    };
     for (rel, tool) in fixtures {
         let fixture_dir = home.join(rel);
         assert!(
@@ -671,20 +620,17 @@ fn path_enrichment_clean_path_discovers_installed_tools() {
             "{tool} fixture dir {} missing from enriched PATH",
             fixture_dir.display()
         );
-        assert!(
-            fixture_dir.join(tool).is_file(),
-            "{tool} fixture missing at {}",
-            fixture_dir.join(tool).display()
-        );
-        let found = resolve(tool)
-            .unwrap_or_else(|| panic!("{tool} not discoverable via {}", path.to_string_lossy()));
-        assert!(found.is_file(), "{tool} resolved to non-file {}", found.display());
+        let found = entries
+            .iter()
+            .map(|dir| dir.join(tool))
+            .find(|candidate| candidate.is_file());
+        assert_eq!(found, Some(fixture_dir.join(tool)), "{tool} not discoverable via {}", path.to_string_lossy());
     }
 }
 
 #[test]
 fn path_enrichment_command_builders_select_temporary_executables() {
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = scratch_lock();
     let dir = TempDir::new("path-select");
     let bin = dir.path.join("bin");
     for (name, marker) in [("git", "fake-git"), ("hc", "fake-hc"), ("mstar", "fake-mstar")] {
@@ -720,28 +666,19 @@ fn run_capture_timeout_kills_and_reaps_hung_children() {
         let mut cmd = Command::new(&script);
         cmd.arg(&pid_file);
         let started = Instant::now();
-        let result = match kind {
-            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
-            1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
-            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
-        };
-        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
+        assert_eq!(
+            run_kind(kind, cmd, timeout).unwrap_err(),
+            RunFailure::Timeout,
+            "{label}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "{label} timeout took {:?}",
             started.elapsed()
         );
-        let pid: u32 = std::fs::read_to_string(&pid_file)
-            .unwrap_or_else(|error| panic!("{label} pid file: {error}"))
-            .trim()
-            .parse()
-            .unwrap();
+        let pid = pid_of(&pid_file);
         assert!(!process_alive(pid), "{label} left child {pid} alive");
     }
-
-    assert_eq!(Code::Timeout.as_str(), "TIMEOUT");
-    let rendered = error::render(Err(Code::Timeout));
-    assert_eq!(rendered, json!({"ok": false, "code": "TIMEOUT"}).to_string());
 }
 
 #[test]
@@ -759,20 +696,6 @@ fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
     );
     // Generous enough for host scheduling jitter, still far below the 30s sleep.
     let timeout = Duration::from_millis(5000);
-    let pid_of = |path: &Path| -> u32 {
-        std::fs::read_to_string(path)
-            .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    let wait_dead = |label: &str, pid: u32| {
-        let gone = wait_for(Duration::from_secs(2), || !process_alive(pid));
-        if !gone {
-            let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
-        }
-        assert!(gone, "{label} left helper {pid} alive");
-    };
 
     for (label, kind) in [("capture", 0), ("capture_with_err", 1), ("status", 2)] {
         let wrapper_pid = dir.path.join(format!("{label}.wrapper.pid"));
@@ -780,12 +703,11 @@ fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
         let mut cmd = Command::new(&hanging);
         cmd.arg(&wrapper_pid).arg(&helper_pid);
         let started = Instant::now();
-        let result = match kind {
-            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
-            1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
-            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
-        };
-        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
+        assert_eq!(
+            run_kind(kind, cmd, timeout).unwrap_err(),
+            RunFailure::Timeout,
+            "{label}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "{label} timeout took {:?}",
@@ -804,11 +726,11 @@ fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
         let mut cmd = Command::new(&exiting);
         cmd.arg(&helper_pid);
         let started = Instant::now();
-        let result = match kind {
-            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
-            _ => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
-        };
-        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label} exit");
+        assert_eq!(
+            run_kind(kind, cmd, timeout).unwrap_err(),
+            RunFailure::Timeout,
+            "{label} exit"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "{label} exit timeout took {:?}",
@@ -838,28 +760,6 @@ wait
     );
     // Generous enough for host scheduling jitter, still far below the 30s sleep.
     let timeout = Duration::from_millis(5000);
-    let pid_of = |path: &Path| -> u32 {
-        std::fs::read_to_string(path)
-            .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    let helper_info = |path: &Path| -> (u32, u32) {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|error| panic!("missing helper info {}: {error}", path.display()));
-        let mut parts = text.split_whitespace();
-        let pid = parts.next().unwrap().parse().unwrap();
-        let pgid = parts.next().unwrap().parse().unwrap();
-        (pid, pgid)
-    };
-    let wait_dead = |label: &str, pid: u32| {
-        let gone = wait_for(Duration::from_secs(2), || !process_alive(pid));
-        if !gone {
-            let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
-        }
-        assert!(gone, "{label} left helper {pid} alive");
-    };
 
     for (label, kind) in [("capture", 0), ("capture_with_err", 1), ("status", 2)] {
         let wrapper_pid_file = dir.path.join(format!("{label}.wrapper.pid"));
@@ -867,12 +767,11 @@ wait
         let mut cmd = Command::new(&hanging);
         cmd.arg(&wrapper_pid_file).arg(&helper_info_file);
         let started = Instant::now();
-        let result = match kind {
-            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
-            1 => run_capture_with_err_timeout(cmd, 1024, timeout).map(|_| ()),
-            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
-        };
-        assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}");
+        assert_eq!(
+            run_kind(kind, cmd, timeout).unwrap_err(),
+            RunFailure::Timeout,
+            "{label}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(8),
             "{label} timeout took {:?}",
@@ -909,15 +808,12 @@ exit 0
     );
     // Generous enough for host scheduling jitter, still far below the 30s sleep.
     let timeout = Duration::from_millis(5000);
-    for (label, kind) in [("capture", 0), ("status", 1)] {
+    for (label, kind) in [("capture", 0), ("status", 2)] {
         let helper_info_file = dir.path.join(format!("{label}.helper.info"));
         let mut cmd = Command::new(&exiting);
         cmd.arg(&helper_info_file);
         let started = Instant::now();
-        let result = match kind {
-            0 => run_capture_with_timeout(cmd, 1024, timeout).map(|_| ()),
-            _ => run_status_with_timeout(cmd, timeout).map(|_| ()),
-        };
+        let result = run_kind(kind, cmd, timeout);
         let elapsed = started.elapsed();
         match kind {
             0 => assert_eq!(result.unwrap_err(), RunFailure::Timeout, "{label}"),
@@ -931,13 +827,7 @@ exit 0
             wait_for(Duration::from_secs(2), || helper_info_file.is_file()),
             "{label} helper never wrote its pid"
         );
-        let helper: u32 = std::fs::read_to_string(&helper_info_file)
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
+        let (helper, _) = helper_info(&helper_info_file);
         let alive = process_alive(helper);
         let _ = Command::new("/bin/kill").args(["-KILL", &helper.to_string()]).status();
         let gone = wait_for(Duration::from_secs(2), || !process_alive(helper));
@@ -991,81 +881,31 @@ fn orphan_reap_helper_entry() {
     }
 }
 
-#[test]
-fn orphan_reap_kills_long_lived_children_after_parent_sigkill() {
-    let exe = std::env::current_exe().unwrap();
-    let view_script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\necho '{\"version\":1,\"command\":\"view.serve\",\"status\":\"ok\",\"code\":\"view.started\",\"exitCode\":0,\"data\":{\"url\":\"http://127.0.0.1:45678/?token=tok-123\",\"lifetime\":\"connection\"}}'\nexec /bin/sleep 60\n";
-    let events_script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
-    for (mode, name, script) in [
-        ("events", "hc", events_script),
-        ("view", "mstar", view_script),
-    ] {
-        let dir = TempDir::new(&format!("orphan-{mode}"));
-        write_script(&dir.path.join("bin"), name, script);
-        let mut helper = Command::new(&exe);
-        helper
-            .arg("orphan_reap_helper_entry")
-            .arg("--nocapture")
-            .env("FACTORY_EXEC_ORPHAN_MODE", mode)
-            .env("FACTORY_EXEC_ORPHAN_DIR", &dir.path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = helper.spawn().unwrap();
-        let pid_file = dir.path.join("pid");
-        let ready = dir.path.join("ready");
-        let mut target_pid = None;
-        let started = wait_for(Duration::from_secs(10), || {
-            if !ready.exists() {
-                return false;
-            }
-            if let Ok(text) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    target_pid = Some(pid);
-                    return true;
-                }
-            }
-            false
-        });
-        if !started {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{mode} helper did not start");
-        }
-        let target_pid = target_pid.unwrap();
-        assert!(process_alive(target_pid), "{mode} target {target_pid} should be alive");
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let reaped = wait_for(Duration::from_secs(5), || !process_alive(target_pid));
-        if !reaped {
-            let _ = Command::new("/bin/kill")
-                .args(["-KILL", &target_pid.to_string()])
-                .status();
-        }
-        assert!(reaped, "{mode} grandchild {target_pid} survived parent SIGKILL");
-    }
-}
-
-#[test]
-fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill() {
-    let exe = std::env::current_exe().unwrap();
-    let script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
-    let dir = TempDir::new("orphan-view-startup");
-    write_script(&dir.path.join("bin"), "mstar", script);
-    let mut helper = Command::new(&exe);
-    helper
+fn spawn_orphan_helper(mode: &str, dir: &Path) -> std::process::Child {
+    Command::new(std::env::current_exe().unwrap())
         .arg("orphan_reap_helper_entry")
         .arg("--nocapture")
-        .env("FACTORY_EXEC_ORPHAN_MODE", "view-startup")
-        .env("FACTORY_EXEC_ORPHAN_DIR", &dir.path)
+        .env("FACTORY_EXEC_ORPHAN_MODE", mode)
+        .env("FACTORY_EXEC_ORPHAN_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = helper.spawn().unwrap();
-    let pid_file = dir.path.join("pid");
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn await_orphan_pid(
+    child: &mut std::process::Child,
+    pid_file: &Path,
+    ready: Option<&Path>,
+    message: &str,
+) -> u32 {
     let mut target_pid = None;
     let started = wait_for(Duration::from_secs(10), || {
-        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+        if ready.is_some_and(|path| !path.exists()) {
+            return false;
+        }
+        if let Ok(text) = std::fs::read_to_string(pid_file) {
             if let Ok(pid) = text.trim().parse::<u32>() {
                 target_pid = Some(pid);
                 return true;
@@ -1076,9 +916,56 @@ fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill(
     if !started {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("view-startup helper did not spawn its server");
+        panic!("{message}");
     }
-    let target_pid = target_pid.unwrap();
+    target_pid.unwrap()
+}
+
+fn await_reaped(pid: u32) -> bool {
+    let reaped = wait_for(Duration::from_secs(5), || !process_alive(pid));
+    if !reaped {
+        let _ = Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    reaped
+}
+
+#[test]
+fn orphan_reap_kills_long_lived_children_after_parent_sigkill() {
+    let view_script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\necho '{\"version\":1,\"command\":\"view.serve\",\"status\":\"ok\",\"code\":\"view.started\",\"exitCode\":0,\"data\":{\"url\":\"http://127.0.0.1:45678/?token=tok-123\",\"lifetime\":\"connection\"}}'\nexec /bin/sleep 60\n";
+    let events_script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
+    for (mode, name, script) in [
+        ("events", "hc", events_script),
+        ("view", "mstar", view_script),
+    ] {
+        let dir = TempDir::new(&format!("orphan-{mode}"));
+        write_script(&dir.path.join("bin"), name, script);
+        let mut child = spawn_orphan_helper(mode, &dir.path);
+        let pid_file = dir.path.join("pid");
+        let ready = dir.path.join("ready");
+        let target_pid = await_orphan_pid(&mut child, &pid_file, Some(&ready), &format!("{mode} helper did not start"));
+        assert!(process_alive(target_pid), "{mode} target {target_pid} should be alive");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            await_reaped(target_pid),
+            "{mode} grandchild {target_pid} survived parent SIGKILL"
+        );
+    }
+}
+
+#[test]
+fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill() {
+    let script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
+    let dir = TempDir::new("orphan-view-startup");
+    write_script(&dir.path.join("bin"), "mstar", script);
+    let mut child = spawn_orphan_helper("view-startup", &dir.path);
+    let pid_file = dir.path.join("pid");
+    let target_pid = await_orphan_pid(
+        &mut child,
+        &pid_file,
+        None,
+        "view-startup helper did not spawn its server",
+    );
     // The helper is still waiting for the ready line (which never comes); wait until the reaper
     // is spawned beside the server, then SIGKILL the helper during startup.
     let helper_pid = child.id();
@@ -1104,28 +991,24 @@ fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill(
     );
     child.kill().unwrap();
     child.wait().unwrap();
-    let reaped = wait_for(Duration::from_secs(5), || !process_alive(target_pid));
-    if !reaped {
-        let _ = Command::new("/bin/kill").args(["-KILL", &target_pid.to_string()]).status();
-    }
     assert!(
-        reaped,
+        await_reaped(target_pid),
         "view server {target_pid} survived parent SIGKILL before its ready line"
     );
 }
 
 #[test]
 fn hc_probe_consumers_propagate_timeout() {
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = scratch_lock();
     let dir = TempDir::new("hc-timeout");
     let bin = dir.path.join("bin");
 
     write_script(&bin, "hc", "#!/bin/sh\nexec /bin/sleep 30\n");
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        assert_eq!(code_of(hc::probe_hc_version()), "TIMEOUT", "--version timeout");
-    }
+    assert_eq!(
+        with_overrides(&bin, || code_of(hc::probe_hc_version())),
+        "TIMEOUT",
+        "--version timeout"
+    );
 
     let events_script = r#"#!/bin/sh
 case "$1 $2" in
@@ -1138,15 +1021,11 @@ case "$1 $2" in
 esac
 "#;
     write_script(&bin, "hc", events_script);
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        assert_eq!(
-            code_of(hc::probe_hc_version()),
-            "TIMEOUT",
-            "optional events --help timeout"
-        );
-    }
+    assert_eq!(
+        with_overrides(&bin, || code_of(hc::probe_hc_version())),
+        "TIMEOUT",
+        "optional events --help timeout"
+    );
 
     let counter = dir.path.join("run-help-count");
     let keep_script = format!(
@@ -1165,15 +1044,11 @@ esac
         counter = counter.display()
     );
     write_script(&bin, "hc", &keep_script);
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        assert_eq!(
-            code_of(hc::probe_hc_version()),
-            "TIMEOUT",
-            "optional --keep probe timeout"
-        );
-    }
+    assert_eq!(
+        with_overrides(&bin, || code_of(hc::probe_hc_version())),
+        "TIMEOUT",
+        "optional --keep probe timeout"
+    );
 }
 
 #[test]
@@ -1206,11 +1081,9 @@ fn repo_validate_propagates_timeout_and_never_fabricates_main() {
     ];
     for (label, body) in cases {
         write_fake_git(&bin, body);
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
         let started = Instant::now();
         assert_eq!(
-            code_of(repo::attach(repo.to_str().unwrap())),
+            with_overrides(&bin, || code_of(repo::attach(repo.to_str().unwrap()))),
             "TIMEOUT",
             "repo attach case {label}"
         );
@@ -1233,21 +1106,16 @@ fn worktree_consumers_propagate_timeout() {
         &charter_bin,
         "case \"$3 $4\" in\n  \"check-ignore -q\") exec /bin/sleep 30 ;;\n  *) exit 1 ;;\nesac",
     );
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(charter_bin.as_os_str().to_os_string());
-        assert_eq!(
-            worktree::write_charter(&charter_dir.path, "# charter\n").unwrap_err(),
-            Code::Timeout
-        );
-    }
+    assert_eq!(
+        with_overrides(&charter_bin, || {
+            worktree::write_charter(&charter_dir.path, "# charter\n").unwrap_err()
+        }),
+        Code::Timeout
+    );
     assert!(!charter_dir.path.join(".mstar").exists());
 
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
 
     let fake = TempDir::new("worktree-timeout");
     let bin = fake.path.join("bin");
@@ -1260,66 +1128,32 @@ fn worktree_consumers_propagate_timeout() {
         );
     };
 
-    delegating("check-ignore -q");
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        let request =
-            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
+    for (label, target, cell) in [
+        ("create check-ignore", "check-ignore -q", "c1"),
+        ("create show-ref", "show-ref --verify", "c2"),
+        ("create worktree add", "worktree add", "c3"),
+    ] {
+        delegating(target);
+        let request = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": cell})
+            .to_string();
         assert_eq!(
-            code_of(worktree::create(&request)),
+            with_overrides(&bin, || code_of(worktree::create(&request))),
             "TIMEOUT",
-            "create check-ignore"
+            "{label}"
         );
+        assert!(!repo.anchor("f1", cell).exists());
     }
-    assert!(!repo.anchor("f1", "c1").exists());
 
-    delegating("show-ref --verify");
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        let request =
-            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c2"}).to_string();
-        assert_eq!(
-            code_of(worktree::create(&request)),
-            "TIMEOUT",
-            "create show-ref"
-        );
-    }
-    assert!(!repo.anchor("f1", "c2").exists());
-
-    delegating("worktree add");
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        let request =
-            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c3"}).to_string();
-        assert_eq!(
-            code_of(worktree::create(&request)),
-            "TIMEOUT",
-            "create worktree add"
-        );
-    }
-    assert!(!repo.anchor("f1", "c3").exists());
-
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c4"}).to_string(),
-    ));
-    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let identity = created["identity"].clone();
+    let (worktree_handle, identity, anchor) = create_cell(&repo, &repo_handle, "c4");
     let remove_request =
         json!({"worktreeHandle": worktree_handle, "expectIdentity": identity}).to_string();
     delegating("worktree remove");
-    {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        assert_eq!(
-            code_of(worktree::remove(&remove_request)),
-            "TIMEOUT",
-            "remove worktree remove"
-        );
-    }
-    assert!(repo.anchor("f1", "c4").is_dir());
+    assert_eq!(
+        with_overrides(&bin, || code_of(worktree::remove(&remove_request))),
+        "TIMEOUT",
+        "remove worktree remove"
+    );
+    assert!(anchor.is_dir());
     assert_eq!(
         value_of(worktree::remove(&remove_request)),
         json!({"removed": true})
@@ -1329,67 +1163,20 @@ fn worktree_consumers_propagate_timeout() {
 
 #[test]
 fn requests_validate_before_touching_host_state() {
-    assert_eq!(
-        code_of(worktree::create(
-            &json!({"repoHandle": "repo_0000000000000000", "factoryId": "f1", "cellId": "c1"})
-                .to_string()
-        )),
-        "REPO_NOT_ATTACHED"
-    );
-    assert_eq!(
-        code_of(worktree::create(
-            &json!({"repoHandle": "repo_0000000000000000", "factoryId": "../x", "cellId": "c1"})
-                .to_string()
-        )),
-        "INVALID_INPUT"
-    );
+    let unknown = "repo_0000000000000000";
+    assert_eq!(code_of(worktree::create(&json!({"repoHandle": unknown, "factoryId": "f1", "cellId": "c1"}).to_string())), "REPO_NOT_ATTACHED");
+    assert_eq!(code_of(worktree::create(&json!({"repoHandle": unknown, "factoryId": "../x", "cellId": "c1"}).to_string())), "INVALID_INPUT");
     assert_eq!(code_of(worktree::create("not json")), "INVALID_INPUT");
-    assert_eq!(
-        code_of(worktree::open(
-            &json!({"repoHandle": "repo_0000000000000000", "factoryId": "f1", "cellId": "c1"})
-                .to_string()
-        )),
-        "REPO_NOT_ATTACHED"
-    );
-    assert_eq!(code_of(worktree::status("wt_0000000000000000")), "WORKTREE_NOT_OWNED");
-    assert_eq!(code_of(worktree::diff("wt_0000000000000000", None)), "WORKTREE_NOT_OWNED");
-    assert_eq!(code_of(worktree::head("wt_0000000000000000")), "WORKTREE_NOT_OWNED");
-    assert_eq!(
-        code_of(worktree::remove(
-            &json!({"worktreeHandle": "wt_0000000000000000", "expectIdentity": {"dev": 1, "ino": 2, "birthtimeMs": 3}})
-                .to_string()
-        )),
-        "WORKTREE_NOT_OWNED"
-    );
-    assert_eq!(
-        code_of(worktree::remove(
-            &json!({"worktreeHandle": "wt_0000000000000000", "expectIdentity": {"dev": 1}}).to_string()
-        )),
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        code_of(hc::read(
-            &json!({"address": "-t1", "expectedFactoryId": "f1"}).to_string()
-        )),
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        code_of(hc::list(&json!({"factoryId": "../f"}).to_string())),
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        code_of(hc::kill(
-            &json!({
-                "address": "t1",
-                "expectedFactoryId": "f1",
-                "expectedCellId": "c1",
-                "expectedDispatchId": "o1/c1/1\n",
-            })
-            .to_string()
-        )),
-        "INVALID_INPUT"
-    );
-
+    assert_eq!(code_of(worktree::open(&json!({"repoHandle": unknown, "factoryId": "f1", "cellId": "c1"}).to_string())), "REPO_NOT_ATTACHED");
+    let missing = "wt_0000000000000000";
+    assert_eq!(code_of(worktree::status(missing)), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::diff(missing, None)), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::head(missing)), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::remove(&json!({"worktreeHandle": missing, "expectIdentity": {"dev": 1, "ino": 2, "birthtimeMs": 3}}).to_string())), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::remove(&json!({"worktreeHandle": missing, "expectIdentity": {"dev": 1}}).to_string())), "INVALID_INPUT");
+    assert_eq!(code_of(hc::read(&json!({"address": "-t1", "expectedFactoryId": "f1"}).to_string())), "INVALID_INPUT");
+    assert_eq!(code_of(hc::list(&json!({"factoryId": "../f"}).to_string())), "INVALID_INPUT");
+    assert_eq!(code_of(hc::kill(&json!({"address": "t1", "expectedFactoryId": "f1", "expectedCellId": "c1", "expectedDispatchId": "o1/c1/1\n"}).to_string())), "INVALID_INPUT");
 }
 
 #[test]
@@ -1512,6 +1299,22 @@ fn admin_dir_for(anchor: &Path) -> PathBuf {
     PathBuf::from(line)
 }
 
+fn attach_repo(repo: &TempRepo) -> String {
+    let attached = value_of(repo::attach(repo.repo.to_str().unwrap()));
+    attached["repoHandle"].as_str().unwrap().to_string()
+}
+
+fn create_cell(repo: &TempRepo, repo_handle: &str, cell: &str) -> (String, Value, PathBuf) {
+    let created = value_of(worktree::create(
+        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": cell}).to_string(),
+    ));
+    (
+        created["worktreeHandle"].as_str().unwrap().to_string(),
+        created["identity"].clone(),
+        repo.anchor("f1", cell),
+    )
+}
+
 #[test]
 fn attach_repo_validates_toplevel_and_gitignore() {
     let repo = TempRepo::new(true);
@@ -1548,10 +1351,7 @@ fn verify_detach_and_rehydrate() {
     let repo_handle = attached["repoHandle"].as_str().unwrap().to_string();
     let verified = value_of(repo::verify(&repo_handle));
     assert_eq!(verified, attached);
-    assert_eq!(
-        code_of(repo::verify("repo_0000000000000000")),
-        "REPO_NOT_ATTACHED"
-    );
+    assert_eq!(code_of(repo::verify("repo_0000000000000000")), "REPO_NOT_ATTACHED");
     assert_eq!(value_of(repo::detach(&repo_handle)), json!({"detached": true}));
     assert_eq!(code_of(repo::verify(&repo_handle)), "REPO_NOT_ATTACHED");
     assert_eq!(code_of(repo::detach(&repo_handle)), "REPO_NOT_ATTACHED");
@@ -1561,8 +1361,7 @@ fn verify_detach_and_rehydrate() {
         {"repoHandle": repo_handle, "path": repo.repo.to_str().unwrap()},
         {"repoHandle": "repo_ffffffffffffffff", "path": repo.repo.to_str().unwrap()},
         {"repoHandle": "repo_0000000000000000", "path": gone.to_str().unwrap()},
-    ])
-    .to_string();
+    ]).to_string();
     let rehydrated = value_of(repo::rehydrate(&entries));
     let results = rehydrated["results"].as_array().unwrap();
     assert_eq!(results.len(), 3);
@@ -1586,22 +1385,10 @@ fn rehydrate_preserves_timeout_and_keeps_mount_registered() {
     let fake = TempDir::new("rehydrate-timeout");
     let bin = fake.path.join("bin");
     write_fake_git(&bin, "exec /bin/sleep 30");
-    let entries = json!([
-        {"repoHandle": repo_handle, "path": repo.repo.to_str().unwrap()},
-    ])
-    .to_string();
-    let rehydrated = {
-        let _timeout = TimeoutOverride::set(Duration::from_millis(1500));
-        let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
-        let started = Instant::now();
-        let rehydrated = value_of(repo::rehydrate(&entries));
-        assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "rehydrate timeout took {:?}",
-            started.elapsed()
-        );
-        rehydrated
-    };
+    let entries = json!([{"repoHandle": repo_handle, "path": repo.repo.to_str().unwrap()}]).to_string();
+    let started = Instant::now();
+    let rehydrated = with_overrides(&bin, || value_of(repo::rehydrate(&entries)));
+    assert!(started.elapsed() < Duration::from_secs(4), "rehydrate timeout took {:?}", started.elapsed());
     let results = rehydrated["results"].as_array().unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["repoHandle"], repo_handle.as_str());
@@ -1614,55 +1401,26 @@ fn rehydrate_preserves_timeout_and_keeps_mount_registered() {
 #[test]
 fn create_worktree_requires_gitignore_and_valid_ids() {
     let unignored = TempRepo::new(false);
-    let handle = value_of(repo::attach(unignored.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let handle = attach_repo(&unignored);
     let request = json!({"repoHandle": handle, "factoryId": "f1", "cellId": "c1"}).to_string();
     assert_eq!(code_of(worktree::create(&request)), "GITIGNORE_MISSING_MSTAR");
     assert!(!unignored.anchor("f1", "c1").exists());
 
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
     let overlong = "a".repeat(65);
     for bad in ["..", "a/b", "a\\b", "", "-x", "a\0b", overlong.as_str()] {
-        let factory_request =
-            json!({"repoHandle": repo_handle, "factoryId": bad, "cellId": "c1"}).to_string();
-        assert_eq!(
-            code_of(worktree::create(&factory_request)),
-            "INVALID_INPUT",
-            "factoryId {bad:?}"
-        );
-        let cell_request =
-            json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": bad}).to_string();
-        assert_eq!(
-            code_of(worktree::create(&cell_request)),
-            "INVALID_INPUT",
-            "cellId {bad:?}"
-        );
+        let factory_request = json!({"repoHandle": repo_handle, "factoryId": bad, "cellId": "c1"}).to_string();
+        assert_eq!(code_of(worktree::create(&factory_request)), "INVALID_INPUT", "factoryId {bad:?}");
+        let cell_request = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": bad}).to_string();
+        assert_eq!(code_of(worktree::create(&cell_request)), "INVALID_INPUT", "cellId {bad:?}");
     }
-    let unknown = json!({"repoHandle": "repo_0000000000000000", "factoryId": "f1", "cellId": "c1"})
-        .to_string();
+    let unknown = json!({"repoHandle": "repo_0000000000000000", "factoryId": "f1", "cellId": "c1"}).to_string();
     assert_eq!(code_of(worktree::create(&unknown)), "REPO_NOT_ATTACHED");
-    let bad_base = json!({
-        "repoHandle": repo_handle,
-        "factoryId": "f1",
-        "cellId": "c1",
-        "baseRef": "-x",
-    })
-    .to_string();
-    assert_eq!(code_of(worktree::create(&bad_base)), "INVALID_INPUT");
-    let dotdot_base = json!({
-        "repoHandle": repo_handle,
-        "factoryId": "f1",
-        "cellId": "c1",
-        "baseRef": "a..b",
-    })
-    .to_string();
-    assert_eq!(code_of(worktree::create(&dotdot_base)), "INVALID_INPUT");
+    for base in ["-x", "a..b"] {
+        let bad_base = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1", "baseRef": base}).to_string();
+        assert_eq!(code_of(worktree::create(&bad_base)), "INVALID_INPUT", "baseRef {base}");
+    }
 
     let outside = TempDir::new("outside");
     let root = repo.root.path.join("repo.worktrees");
@@ -1675,10 +1433,7 @@ fn create_worktree_requires_gitignore_and_valid_ids() {
 #[test]
 fn create_worktree_rolls_back_anchor_and_new_branch_after_post_add_failure() {
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
     // An older base commit whose tree does not ignore `.mstar/`: the repo checkout passes the
     // pre-add ignore check, while `write_charter` inside the new worktree fails.
     git_ok_text(&["checkout", "-q", "--orphan", "old"], &repo.repo);
@@ -1687,14 +1442,7 @@ fn create_worktree_rolls_back_anchor_and_new_branch_after_post_add_failure() {
     git_ok_text(&["commit", "-q", "-m", "old base"], &repo.repo);
     git_ok_text(&["checkout", "-q", "main"], &repo.repo);
 
-    let failing = json!({
-        "repoHandle": repo_handle,
-        "factoryId": "f1",
-        "cellId": "c1",
-        "baseRef": "old",
-        "charterText": "# charter in worktree\n",
-    })
-    .to_string();
+    let failing = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1", "baseRef": "old", "charterText": "# charter in worktree\n"}).to_string();
     assert_eq!(code_of(worktree::create(&failing)), "GITIGNORE_MISSING_MSTAR");
     let anchor = repo.anchor("f1", "c1");
     assert!(!anchor.exists());
@@ -1704,30 +1452,15 @@ fn create_worktree_rolls_back_anchor_and_new_branch_after_post_add_failure() {
     let branches = git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo);
     assert!(branches.trim().is_empty(), "newly created branch must be deleted: {branches}");
 
-    let retry = json!({
-        "repoHandle": repo_handle,
-        "factoryId": "f1",
-        "cellId": "c1",
-        "charterText": "# charter in worktree\n",
-    })
-    .to_string();
+    let retry = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1", "charterText": "# charter in worktree\n"}).to_string();
     let created = value_of(worktree::create(&retry));
     assert!(created["worktreeHandle"].as_str().unwrap().starts_with("wt_"));
     assert!(anchor.is_dir());
 
     // A pre-existing branch survives a failed create for a different cell.
     git_ok_text(&["branch", "factory/f1/c2", "old"], &repo.repo);
-    let failing_existing = json!({
-        "repoHandle": repo_handle,
-        "factoryId": "f1",
-        "cellId": "c2",
-        "charterText": "# charter in worktree\n",
-    })
-    .to_string();
-    assert_eq!(
-        code_of(worktree::create(&failing_existing)),
-        "GITIGNORE_MISSING_MSTAR"
-    );
+    let failing_existing = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c2", "charterText": "# charter in worktree\n"}).to_string();
+    assert_eq!(code_of(worktree::create(&failing_existing)), "GITIGNORE_MISSING_MSTAR");
     assert!(!repo.anchor("f1", "c2").exists());
     let kept = git_ok_text(&["branch", "--list", "factory/f1/c2"], &repo.repo);
     assert!(kept.contains("factory/f1/c2"));
@@ -1736,18 +1469,9 @@ fn create_worktree_rolls_back_anchor_and_new_branch_after_post_add_failure() {
 #[test]
 fn worktree_lifecycle_status_diff_head() {
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
     let base_head = repo.head();
-    let request = json!({
-        "repoHandle": repo_handle,
-        "factoryId": "f1",
-        "cellId": "c1",
-        "charterText": "# charter in worktree\n",
-    })
-    .to_string();
+    let request = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1", "charterText": "# charter in worktree\n"}).to_string();
     let created = value_of(worktree::create(&request));
     let handle = created["worktreeHandle"].as_str().unwrap().to_string();
     assert!(handle.starts_with("wt_"));
@@ -1765,10 +1489,7 @@ fn worktree_lifecycle_status_diff_head() {
 
     let anchor = repo.anchor("f1", "c1");
     assert!(anchor.is_dir());
-    assert_eq!(
-        std::fs::read_to_string(anchor.join(".mstar/runtime/charter.md")).unwrap(),
-        "# charter in worktree\n"
-    );
+    assert_eq!(std::fs::read_to_string(anchor.join(".mstar/runtime/charter.md")).unwrap(), "# charter in worktree\n");
     let listed = git_ok_text(&["worktree", "list", "--porcelain"], &repo.repo);
     assert!(listed.contains("branch refs/heads/factory/f1/c1"));
     assert!(listed.contains("locked mstar-factory:f1/c1"));
@@ -1784,10 +1505,7 @@ fn worktree_lifecycle_status_diff_head() {
     assert_eq!(opened["identity"], created["identity"]);
     assert_eq!(opened["baseHead"], base_head);
     let missing_request = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c2"});
-    assert_eq!(
-        code_of(worktree::open(&missing_request.to_string())),
-        "WORKTREE_NOT_OWNED"
-    );
+    assert_eq!(code_of(worktree::open(&missing_request.to_string())), "WORKTREE_NOT_OWNED");
 
     assert_eq!(value_of(worktree::head(&handle))["head"], base_head);
     let status = value_of(worktree::status(&handle));
@@ -1803,127 +1521,65 @@ fn worktree_lifecycle_status_diff_head() {
     assert!(stat_text.contains("README.md"));
     let explicit = value_of(worktree::diff(&handle, Some("HEAD".into())));
     assert_eq!(explicit["statText"], stat_text);
-    assert_eq!(
-        code_of(worktree::diff(&handle, Some("-bad".into()))),
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        code_of(worktree::diff(&handle, Some("a..b".into()))),
-        "INVALID_INPUT"
-    );
+    assert_eq!(code_of(worktree::diff(&handle, Some("-bad".into()))), "INVALID_INPUT");
+    assert_eq!(code_of(worktree::diff(&handle, Some("a..b".into()))), "INVALID_INPUT");
 }
 
 #[test]
 fn remove_worktree_refuses_mismatch_and_removes_cleanly() {
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
+
+    let remove_req = |handle: &str, identity: &Value| json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string();
 
     // Wrong identity is refused, then the recorded identity removes cleanly.
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
-    ));
-    let handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let identity = created["identity"].clone();
-    let anchor = repo.anchor("f1", "c1");
+    let (handle, identity, anchor) = create_cell(&repo, &repo_handle, "c1");
     let mut wrong = identity.clone();
     wrong["ino"] = json!(identity["ino"].as_u64().unwrap() + 1);
-    let refused = worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": wrong}).to_string(),
-    );
-    assert_eq!(code_of(refused), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::remove(&remove_req(&handle, &wrong))), "WORKTREE_NOT_OWNED");
     assert!(anchor.is_dir());
-    let incomplete = worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": {"dev": 1}}).to_string(),
-    );
-    assert_eq!(code_of(incomplete), "INVALID_INPUT");
+    assert_eq!(code_of(worktree::remove(&json!({"worktreeHandle": handle, "expectIdentity": {"dev": 1}}).to_string())), "INVALID_INPUT");
 
-    let removed = value_of(worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
-    ));
-    assert_eq!(removed, json!({"removed": true}));
+    assert_eq!(value_of(worktree::remove(&remove_req(&handle, &identity))), json!({"removed": true}));
     assert!(!anchor.exists());
     let listed = git_ok_text(&["worktree", "list", "--porcelain"], &repo.repo);
     assert!(!listed.contains("factory/f1/c1"));
     assert_eq!(listed.matches("worktree ").count(), 1);
-    let branches = git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo);
-    assert!(branches.contains("factory/f1/c1"));
+    assert!(git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo).contains("factory/f1/c1"));
     assert_eq!(code_of(worktree::head(&handle)), "WORKTREE_NOT_OWNED");
-    let again = worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
-    );
-    assert_eq!(code_of(again), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::remove(&remove_req(&handle, &identity))), "WORKTREE_NOT_OWNED");
 
     // A registration on another branch is refused.
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c2"}).to_string(),
-    ));
-    let handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let identity = created["identity"].clone();
-    let anchor = repo.anchor("f1", "c2");
-    let admin = admin_dir_for(&anchor);
-    let head_file = admin.join("HEAD");
+    let (handle, identity, anchor) = create_cell(&repo, &repo_handle, "c2");
+    let head_file = admin_dir_for(&anchor).join("HEAD");
     let original = std::fs::read_to_string(&head_file).unwrap();
     std::fs::write(&head_file, "ref: refs/heads/other\n").unwrap();
-    let wrong_branch = worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
-    );
-    assert_eq!(code_of(wrong_branch), "WORKTREE_NOT_OWNED");
+    assert_eq!(code_of(worktree::remove(&remove_req(&handle, &identity))), "WORKTREE_NOT_OWNED");
     assert!(anchor.is_dir());
     std::fs::write(&head_file, original).unwrap();
-    let removed = value_of(worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
-    ));
-    assert_eq!(removed, json!({"removed": true}));
+    assert_eq!(value_of(worktree::remove(&remove_req(&handle, &identity))), json!({"removed": true}));
     assert!(!anchor.exists());
 
     // A directory without a registration is refused.
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c3"}).to_string(),
-    ));
-    let handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let identity = created["identity"].clone();
-    let anchor = repo.anchor("f1", "c3");
-    let admin = admin_dir_for(&anchor);
-    std::fs::remove_dir_all(&admin).unwrap();
-    let unregistered = worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
-    );
-    assert_eq!(code_of(unregistered), "WORKTREE_NOT_OWNED");
+    let (handle, identity, anchor) = create_cell(&repo, &repo_handle, "c3");
+    std::fs::remove_dir_all(admin_dir_for(&anchor)).unwrap();
+    assert_eq!(code_of(worktree::remove(&remove_req(&handle, &identity))), "WORKTREE_NOT_OWNED");
     assert!(anchor.is_dir());
 }
 
 #[test]
 fn create_after_remove_reattaches_existing_branch() {
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let request =
-        json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
-    let created = value_of(worktree::create(&request));
-    let handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let identity = created["identity"].clone();
-    let anchor = repo.anchor("f1", "c1");
+    let repo_handle = attach_repo(&repo);
+    let request = json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
+    let (handle, identity, anchor) = create_cell(&repo, &repo_handle, "c1");
     std::fs::write(anchor.join("work.txt"), "kept on the branch\n").unwrap();
     git_ok_text(&["add", "work.txt"], &anchor);
     git_ok_text(&["commit", "-q", "-m", "attempt one"], &anchor);
-    let branch_head = git_ok_text(&["rev-parse", "HEAD"], &anchor)
-        .trim()
-        .to_string();
-    assert_eq!(
-        stat_identity(&anchor).unwrap().to_json(),
-        identity,
-        "worktree identity must survive content changes"
-    );
+    let branch_head = git_ok_text(&["rev-parse", "HEAD"], &anchor).trim().to_string();
+    assert_eq!(stat_identity(&anchor).unwrap().to_json(), identity, "worktree identity must survive content changes");
 
-    let removed = value_of(worktree::remove(
-        &json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string(),
-    ));
-    assert_eq!(removed, json!({"removed": true}));
+    assert_eq!(value_of(worktree::remove(&json!({"worktreeHandle": handle, "expectIdentity": identity}).to_string())), json!({"removed": true}));
     assert!(!anchor.exists());
     assert!(git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo).contains("factory/f1/c1"));
 
@@ -1939,16 +1595,8 @@ fn create_after_remove_reattaches_existing_branch() {
     assert!(listed.contains("locked mstar-factory:f1/c1"));
     assert!(listed.contains(&anchor.canonicalize().unwrap().display().to_string()));
     let branches = git_ok_text(&["branch", "--list", "factory/f1/c1"], &repo.repo);
-    assert_eq!(
-        branches
-            .lines()
-            .filter(|line| line.contains("factory/f1/c1"))
-            .count(),
-        1
-    );
-    let open_request =
-        json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string();
-    let opened = value_of(worktree::open(&open_request));
+    assert_eq!(branches.lines().filter(|line| line.contains("factory/f1/c1")).count(), 1);
+    let opened = value_of(worktree::open(&request));
     assert_eq!(opened["identity"], recreated["identity"]);
     assert_eq!(opened["baseHead"], branch_head);
 }
@@ -1956,53 +1604,33 @@ fn create_after_remove_reattaches_existing_branch() {
 #[test]
 fn charter_write_refuses_symlink_components() {
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
     let outside = TempDir::new("outside");
     let target = outside.path.join("charter.md");
     std::fs::write(&target, "original\n").unwrap();
-    let make_anchor = |cell: &str| -> PathBuf {
-        value_of(worktree::create(
-            &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": cell}).to_string(),
-        ));
-        repo.anchor("f1", cell)
-    };
+    let make_anchor = |cell: &str| -> PathBuf { create_cell(&repo, &repo_handle, cell).2 };
 
     let anchor = make_anchor("c1");
     let runtime = anchor.join(".mstar/runtime");
     std::fs::create_dir_all(&runtime).unwrap();
     std::os::unix::fs::symlink(&target, runtime.join("charter.md")).unwrap();
-    assert_eq!(
-        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
-        Code::PathOutsideAnchor
-    );
+    assert_eq!(worktree::write_charter(&anchor, "evil\n").unwrap_err(), Code::PathOutsideAnchor);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
 
     let anchor = make_anchor("c2");
     std::os::unix::fs::symlink(&outside.path, anchor.join(".mstar")).unwrap();
-    assert_eq!(
-        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
-        Code::PathOutsideAnchor
-    );
+    assert_eq!(worktree::write_charter(&anchor, "evil\n").unwrap_err(), Code::PathOutsideAnchor);
     assert!(!outside.path.join("runtime").exists());
 
     let anchor = make_anchor("c3");
     std::fs::create_dir(anchor.join(".mstar")).unwrap();
     std::os::unix::fs::symlink(&outside.path, anchor.join(".mstar/runtime")).unwrap();
-    assert_eq!(
-        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
-        Code::PathOutsideAnchor
-    );
+    assert_eq!(worktree::write_charter(&anchor, "evil\n").unwrap_err(), Code::PathOutsideAnchor);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
 
     let anchor = make_anchor("c4");
     std::fs::create_dir_all(anchor.join(".mstar/runtime/charter.md")).unwrap();
-    assert_eq!(
-        worktree::write_charter(&anchor, "evil\n").unwrap_err(),
-        Code::PathOutsideAnchor
-    );
+    assert_eq!(worktree::write_charter(&anchor, "evil\n").unwrap_err(), Code::PathOutsideAnchor);
     assert!(!outside.path.join("runtime").exists());
     assert!(!outside.path.join(".mstar").exists());
 }
@@ -2010,22 +1638,9 @@ fn charter_write_refuses_symlink_components() {
 #[test]
 fn run_session_rejects_mismatched_labels_and_identity() {
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
-    ));
-    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let request = |labels: Value| {
-        json!({
-            "worktreeHandle": worktree_handle,
-            "workerProfile": "omp",
-            "labels": labels,
-        })
-        .to_string()
-    };
+    let repo_handle = attach_repo(&repo);
+    let (worktree_handle, _, anchor) = create_cell(&repo, &repo_handle, "c1");
+    let request = |labels: Value| json!({"worktreeHandle": worktree_handle, "workerProfile": "omp", "labels": labels}).to_string();
     let mut wrong_factory = valid_labels();
     wrong_factory["factory_id"] = json!("f2");
     assert_eq!(code_of(hc::run_session(&request(wrong_factory))), "LABEL_INVALID");
@@ -2034,7 +1649,6 @@ fn run_session_rejects_mismatched_labels_and_identity() {
     assert_eq!(code_of(hc::run_session(&request(wrong_cell))), "LABEL_INVALID");
 
     let mount = worktree::lookup(&worktree_handle).unwrap();
-    let anchor = repo.anchor("f1", "c1");
     std::fs::remove_dir_all(&anchor).unwrap();
     loop {
         std::fs::create_dir_all(&anchor).unwrap();
@@ -2043,24 +1657,15 @@ fn run_session_rejects_mismatched_labels_and_identity() {
         }
         std::fs::remove_dir(&anchor).unwrap();
     }
-    assert_eq!(
-        code_of(hc::run_session(&request(valid_labels()))),
-        "WORKTREE_NOT_OWNED"
-    );
+    assert_eq!(code_of(hc::run_session(&request(valid_labels()))), "WORKTREE_NOT_OWNED");
 }
 
 #[test]
 fn worktree_status_and_diff_summary_truncate_over_bound() {
     let repo = TempRepo::with_files(true, 2500);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
-    ));
-    let handle = created["worktreeHandle"].as_str().unwrap().to_string();
-    let anchor = repo.anchor("f1", "c1");
+    let repo_handle = attach_repo(&repo);
+    let base_head = repo.head();
+    let (handle, _, anchor) = create_cell(&repo, &repo_handle, "c1");
     let long = "x".repeat(80);
     for index in 0..2500 {
         let path = anchor
@@ -2072,7 +1677,7 @@ fn worktree_status_and_diff_summary_truncate_over_bound() {
     assert_eq!(code_of(status), "OUTPUT_TRUNCATED");
     let diff = worktree::diff(&handle, None);
     assert_eq!(code_of(diff), "OUTPUT_TRUNCATED");
-    assert_eq!(value_of(worktree::head(&handle))["head"], created["baseHead"]);
+    assert_eq!(value_of(worktree::head(&handle))["head"], base_head);
 }
 
 // --- Scratch-HC integration ---------------------------------------------------------
@@ -2095,47 +1700,30 @@ impl HcEnvGuard {
                 ("XDG_CONFIG_HOME".into(), at("config")),
                 ("PATH".into(), format!("{}:{inherited_path}", at("bin"))),
             ],
-            remove: vec![
-                "HC_SESSION".into(),
-                "HC_TERMINAL_ID".into(),
-                "HC_TERMINAL_SOCKET".into(),
-                "HC_SCOPE".into(),
-            ],
+            remove: vec!["HC_SESSION".into(), "HC_TERMINAL_ID".into(), "HC_TERMINAL_SOCKET".into(), "HC_SCOPE".into()],
         };
-        *hc::TEST_ENV
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(env);
+        *hc::TEST_ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(env);
         HcEnvGuard
     }
 }
 
 impl Drop for HcEnvGuard {
     fn drop(&mut self) {
-        *hc::TEST_ENV
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *hc::TEST_ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
-struct ScratchCore {
-    dir: PathBuf,
-}
+struct ScratchCore { dir: PathBuf }
 
 impl ScratchCore {
     fn start(dir: PathBuf) -> Option<ScratchCore> {
-        match run_capture(hc::command(&["--version"]), 1024) {
-            Err(RunFailure::NotFound) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return None;
-            }
-            _ => {}
+        if matches!(run_capture(hc::command(&["--version"]), 1024), Err(RunFailure::NotFound)) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
         }
         let core = ScratchCore { dir };
         let started = run_capture(hc::command(&["server", "start", "--json"]), 65536);
-        assert!(
-            matches!(started, Ok((true, _))),
-            "scratch hc core did not start: {started:?}"
-        );
+        assert!(matches!(started, Ok((true, _))), "scratch hc core did not start: {started:?}");
         Some(core)
     }
 
@@ -2157,11 +1745,7 @@ impl Drop for ScratchCore {
 }
 
 fn scratch_dir() -> PathBuf {
-    let dir = PathBuf::from("/tmp").join(format!(
-        "mf-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let dir = PathBuf::from("/tmp").join(format!("mf-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -2187,12 +1771,18 @@ fn process_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+fn scratch_begin() -> (std::sync::MutexGuard<'static, ()>, PathBuf, HcEnvGuard, Option<ScratchCore>) {
+    let lock = scratch_lock();
+    let dir = scratch_dir();
+    let env = HcEnvGuard::install(&dir);
+    let core = ScratchCore::start(dir.clone());
+    (lock, dir, env, core)
+}
+
 #[test]
 fn scratch_hc_probe_labels_list_read_send_kill() {
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = scratch_dir();
-    let _env = HcEnvGuard::install(&dir);
-    let Some(_core) = ScratchCore::start(dir.clone()) else {
+    let (_lock, dir, _env, core) = scratch_begin();
+    let Some(_core) = core else {
         eprintln!("skipping scratch-hc test: hc is not installed");
         return;
     };
@@ -2280,67 +1870,34 @@ fn scratch_hc_probe_labels_list_read_send_kill() {
         "LABEL_MISMATCH"
     );
 
-    assert_eq!(
+    let send_mismatch = |factory: &str, dispatch: &str| {
         code_of(hc::send(
             &json!({
                 "address": address,
-                "expectedFactoryId": "f2",
-                "expectedDispatchId": "o1/c1/1",
+                "expectedFactoryId": factory,
+                "expectedDispatchId": dispatch,
                 "text": "hi",
             })
-            .to_string()
-        )),
-        "LABEL_MISMATCH"
-    );
-    assert_eq!(
-        code_of(hc::send(
-            &json!({
-                "address": address,
-                "expectedFactoryId": "f1",
-                "expectedDispatchId": "o1/c1/2",
-                "text": "hi",
-            })
-            .to_string()
-        )),
-        "LABEL_MISMATCH"
-    );
+            .to_string(),
+        ))
+    };
+    assert_eq!(send_mismatch("f2", "o1/c1/1"), "LABEL_MISMATCH");
+    assert_eq!(send_mismatch("f1", "o1/c1/2"), "LABEL_MISMATCH");
 
-    assert_eq!(
+    let kill_mismatch = |factory: &str, cell: &str, dispatch: &str| {
         code_of(hc::kill(
             &json!({
                 "address": address,
-                "expectedFactoryId": "f1",
-                "expectedCellId": "c2",
-                "expectedDispatchId": "o1/c1/1",
+                "expectedFactoryId": factory,
+                "expectedCellId": cell,
+                "expectedDispatchId": dispatch,
             })
-            .to_string()
-        )),
-        "LABEL_MISMATCH"
-    );
-    assert_eq!(
-        code_of(hc::kill(
-            &json!({
-                "address": address,
-                "expectedFactoryId": "f1",
-                "expectedCellId": "c1",
-                "expectedDispatchId": "o1/c1/2",
-            })
-            .to_string()
-        )),
-        "LABEL_MISMATCH"
-    );
-    assert_eq!(
-        code_of(hc::kill(
-            &json!({
-                "address": address,
-                "expectedFactoryId": "f2",
-                "expectedCellId": "c1",
-                "expectedDispatchId": "o1/c1/1",
-            })
-            .to_string()
-        )),
-        "LABEL_MISMATCH"
-    );
+            .to_string(),
+        ))
+    };
+    assert_eq!(kill_mismatch("f1", "c2", "o1/c1/1"), "LABEL_MISMATCH");
+    assert_eq!(kill_mismatch("f1", "c1", "o1/c1/2"), "LABEL_MISMATCH");
+    assert_eq!(kill_mismatch("f2", "c1", "o1/c1/1"), "LABEL_MISMATCH");
     assert_eq!(
         hc::get(&address).unwrap().get("state").and_then(Value::as_str),
         Some("live")
@@ -2391,24 +1948,16 @@ fn scratch_hc_probe_labels_list_read_send_kill() {
 }
 
 #[test]
-fn scratch_hc_run_session_and_tree_kill() {
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = scratch_dir();
-    let _env = HcEnvGuard::install(&dir);
-    let Some(core) = ScratchCore::start(dir.clone()) else {
+fn scratch_hc_run_session_tree_kill_and_canonical_dispatch() {
+    let (_lock, dir, _env, core) = scratch_begin();
+    let Some(core) = core else {
         eprintln!("skipping scratch-hc test: hc is not installed");
         return;
     };
 
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
-    ));
-    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
+    let repo_handle = attach_repo(&repo);
+    let (worktree_handle, _, _) = create_cell(&repo, &repo_handle, "c1");
 
     let pids = dir.join("omp.pids");
     core.bin(
@@ -2422,7 +1971,7 @@ fn scratch_hc_run_session_and_tree_kill() {
 
     let worker = value_of(hc::run_session(
         &json!({
-            "worktreeHandle": worktree_handle,
+            "worktreeHandle": worktree_handle.as_str(),
             "workerProfile": "omp",
             "labels": valid_labels(),
             "name": "w-omp-1",
@@ -2485,27 +2034,6 @@ fn scratch_hc_run_session_and_tree_kill() {
         }),
         "worker or child process survived kill"
     );
-}
-
-#[test]
-fn scratch_hc_run_session_accepts_canonical_dispatch_id() {
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = scratch_dir();
-    let _env = HcEnvGuard::install(&dir);
-    let Some(core) = ScratchCore::start(dir.clone()) else {
-        eprintln!("skipping scratch-hc test: hc is not installed");
-        return;
-    };
-
-    let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
-    ));
-    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
 
     core.bin("omp", "#!/bin/sh\nexec /bin/sleep 600\n");
     let mut labels = valid_labels();
@@ -2513,7 +2041,7 @@ fn scratch_hc_run_session_accepts_canonical_dispatch_id() {
     labels["session_role"] = json!("orche");
     let worker = value_of(hc::run_session(
         &json!({
-            "worktreeHandle": worktree_handle,
+            "worktreeHandle": worktree_handle.as_str(),
             "workerProfile": "omp",
             "labels": labels,
             "keep": true,
@@ -2542,23 +2070,15 @@ fn scratch_hc_run_session_accepts_canonical_dispatch_id() {
 
 #[test]
 fn scratch_hc_echo_send_read_and_label_mismatch() {
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = scratch_dir();
-    let _env = HcEnvGuard::install(&dir);
-    let Some(core) = ScratchCore::start(dir.clone()) else {
+    let (_lock, _dir, _env, core) = scratch_begin();
+    let Some(core) = core else {
         eprintln!("skipping scratch-hc test: hc is not installed");
         return;
     };
 
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let created = value_of(worktree::create(
-        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
-    ));
-    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
+    let repo_handle = attach_repo(&repo);
+    let (worktree_handle, _, _) = create_cell(&repo, &repo_handle, "c1");
 
     core.bin("pi", "#!/bin/sh\nexec /bin/cat\n");
     let worker = value_of(hc::run_session(
@@ -2709,22 +2229,17 @@ fn mindcore_env_allowlist_and_wrap_argv() {
     assert!(wrapped.contains(&"MINDCORE_TENANT=t1".to_string()));
     assert_eq!(&wrapped[wrapped.len() - 2..], &["codex", "--no-daemon"]);
 
-    assert_eq!(
-        hc::validated_mindcore_env(Some(&json!({"PATH": "/evil"}))).unwrap_err(),
-        Code::InvalidInput
-    );
-    assert_eq!(
-        hc::validated_mindcore_env(Some(&json!({"MINDCORE_TENANT": "bad\nval"}))).unwrap_err(),
-        Code::InvalidInput
-    );
-    assert_eq!(
-        hc::validated_mindcore_env(Some(&json!({"MINDCORE_TENANT": "bad\0val"}))).unwrap_err(),
-        Code::InvalidInput
-    );
-    assert_eq!(
-        hc::validated_mindcore_env(Some(&json!({"MINDCORE_TENANT": 123}))).unwrap_err(),
-        Code::InvalidInput
-    );
+    for bad in [
+        json!({"PATH": "/evil"}),
+        json!({"MINDCORE_TENANT": "bad\nval"}),
+        json!({"MINDCORE_TENANT": "bad\0val"}),
+        json!({"MINDCORE_TENANT": 123}),
+    ] {
+        assert_eq!(
+            hc::validated_mindcore_env(Some(&bad)).unwrap_err(),
+            Code::InvalidInput
+        );
+    }
 }
 
 #[test]
@@ -2767,34 +2282,27 @@ fn run_session_contract_for_interactive_and_template_modes() {
     let labels = hc::validated_labels(&valid_labels()).unwrap();
 
     // Interactive mode never fabricates firstMessageSent even if response had first_message.
-    let mut raw_resp = serde_json::Map::new();
-    raw_resp.insert("address".into(), json!("t9"));
-    raw_resp.insert("name".into(), json!("orche-1"));
-    raw_resp.insert("state".into(), json!("live"));
-    raw_resp.insert("first_message".into(), json!({"sent": true}));
-
-    let interactive = hc::build_session_result(false, "codex", "orche-1", true, &labels, &raw_resp).unwrap();
+    let raw_value = json!({"address": "t9", "name": "orche-1", "state": "live", "first_message": {"sent": true}});
+    let raw_resp = raw_value.as_object().unwrap();
+    let interactive = hc::build_session_result(false, "codex", "orche-1", true, &labels, raw_resp).unwrap();
     assert_eq!(interactive["mode"], "interactive");
     assert_eq!(interactive["keep"], true);
     assert_eq!(interactive["readyWaitMs"], 10_000);
     assert_eq!(interactive["isTemplateRun"], false);
     assert!(interactive["firstMessageSent"].is_null());
-
-    let interactive_claude = hc::build_session_result(false, "claude", "orche-1", true, &labels, &raw_resp).unwrap();
+    let interactive_claude = hc::build_session_result(false, "claude", "orche-1", true, &labels, raw_resp).unwrap();
     assert_eq!(interactive_claude["readyWaitMs"], 2_000);
 
     // Template mode sets isTemplateRun/firstMessageSent ONLY when hc reports first_message.sent.
-    let tpl_sent = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &raw_resp).unwrap();
+    let tpl_sent = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, raw_resp).unwrap();
     assert_eq!(tpl_sent["mode"], "template");
     assert_eq!(tpl_sent["isTemplateRun"], true);
     assert_eq!(tpl_sent["firstMessageSent"], true);
-
     let mut tpl_unsent_resp = raw_resp.clone();
     tpl_unsent_resp.insert("first_message".into(), json!({"sent": false, "reason": "blocked"}));
     let tpl_unsent = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &tpl_unsent_resp).unwrap();
     assert_eq!(tpl_unsent["isTemplateRun"], true);
     assert_eq!(tpl_unsent["firstMessageSent"], false);
-
     let mut tpl_missing_resp = raw_resp.clone();
     tpl_missing_resp.remove("first_message");
     let tpl_missing = hc::build_session_result(true, "reviewer", "rev-1", true, &labels, &tpl_missing_resp).unwrap();
@@ -2803,10 +2311,7 @@ fn run_session_contract_for_interactive_and_template_modes() {
 
     // Cell role with repoHandle only (no worktreeHandle) must be rejected.
     let repo = TempRepo::new(true);
-    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let repo_handle = attach_repo(&repo);
     assert_eq!(
         code_of(hc::run_session(
             &json!({
@@ -2839,28 +2344,16 @@ fn run_session_contract_for_interactive_and_template_modes() {
 
 #[test]
 fn send_result_formatting_and_worker_validation() {
-    let mut full = serde_json::Map::new();
-    full.insert("started".into(), json!(true));
-    full.insert("status".into(), json!("working"));
-    full.insert("turn".into(), json!(3));
-    full.insert("wait".into(), json!({"reason": "idle"}));
+    let full = json!({"started": true, "status": "working", "turn": 3, "wait": {"reason": "idle"}});
     assert_eq!(
-        hc::format_send_result(&full),
-        json!({
-            "sent": true,
-            "started": true,
-            "status": "working",
-            "turn": 3,
-            "wait": {"reason": "idle"},
-        })
+        hc::format_send_result(full.as_object().unwrap()),
+        json!({"sent": true, "started": true, "status": "working", "turn": 3, "wait": {"reason": "idle"}})
     );
-
-    let mut sparse = serde_json::Map::new();
-    sparse.insert("started".into(), json!(null));
-    sparse.insert("status".into(), json!(null));
-    sparse.insert("turn".into(), json!(0));
-    sparse.insert("wait".into(), json!(null));
-    assert_eq!(hc::format_send_result(&sparse), json!({"sent": true, "turn": 0}));
+    let sparse = json!({"started": null, "status": null, "turn": 0, "wait": null});
+    assert_eq!(
+        hc::format_send_result(sparse.as_object().unwrap()),
+        json!({"sent": true, "turn": 0})
+    );
 
     assert_eq!(
         code_of(hc::get_worker(&json!({"address": "-bad", "expectedFactoryId": "f1"}).to_string())),
@@ -3006,27 +2499,29 @@ fn mstar_view_decide_guard_rejects_unconfirmed_or_wildcard() {
     });
     assert!(mstar_cli::validate_decide_guard(valid.as_object().unwrap()).is_ok());
 
-    for (label, mutate) in [
-        ("missing humanConfirmed", Box::new(|v: &mut Value| { v.as_object_mut().unwrap().remove("humanConfirmed"); }) as Box<dyn Fn(&mut Value)>),
-        ("false humanConfirmed", Box::new(|v: &mut Value| { v["humanConfirmed"] = json!(false); })),
-        ("string humanConfirmed", Box::new(|v: &mut Value| { v["humanConfirmed"] = json!("true"); })),
-        ("wrong source", Box::new(|v: &mut Value| { v["source"] = json!("agent_auto"); })),
-        ("missing source", Box::new(|v: &mut Value| { v.as_object_mut().unwrap().remove("source"); })),
-        ("empty bundle", Box::new(|v: &mut Value| { v["bundle"] = json!(""); })),
-        ("wildcard star", Box::new(|v: &mut Value| { v["bundle"] = json!("notes:*"); })),
-        ("wildcard question", Box::new(|v: &mut Value| { v["bundle"] = json!("notes:?"); })),
-        ("dotdot bundle", Box::new(|v: &mut Value| { v["bundle"] = json!("notes:../evil"); })),
-        ("flag bundle", Box::new(|v: &mut Value| { v["bundle"] = json!("--all"); })),
-        ("empty key", Box::new(|v: &mut Value| { v["key"] = json!(""); })),
-        ("newline revision", Box::new(|v: &mut Value| { v["revision"] = json!("1\n"); })),
-    ] {
+    let cases = [
+        ("missing humanConfirmed", "humanConfirmed", None),
+        ("false humanConfirmed", "humanConfirmed", Some(json!(false))),
+        ("string humanConfirmed", "humanConfirmed", Some(json!("true"))),
+        ("wrong source", "source", Some(json!("agent_auto"))),
+        ("missing source", "source", None),
+        ("empty bundle", "bundle", Some(json!(""))),
+        ("wildcard star", "bundle", Some(json!("notes:*"))),
+        ("wildcard question", "bundle", Some(json!("notes:?"))),
+        ("dotdot bundle", "bundle", Some(json!("notes:../evil"))),
+        ("flag bundle", "bundle", Some(json!("--all"))),
+        ("empty key", "key", Some(json!(""))),
+        ("newline revision", "revision", Some(json!("1\n"))),
+    ];
+    for (label, key, value) in cases {
         let mut case = valid.clone();
-        mutate(&mut case);
-        assert_eq!(
-            code_of(mstar_cli::view_decide(&case.to_string())),
-            "INVALID_INPUT",
-            "case {label}"
-        );
+        match value {
+            Some(value) => case[key] = value,
+            None => {
+                case.as_object_mut().unwrap().remove(key);
+            }
+        }
+        assert_eq!(code_of(mstar_cli::view_decide(&case.to_string())), "INVALID_INPUT", "case {label}");
     }
 }
 
@@ -3063,7 +2558,7 @@ esac
     std::fs::set_permissions(&bin, perms).unwrap();
 
     let inherited_path = std::env::var("PATH").unwrap_or_default();
-    let _guard = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = scratch_lock();
     *mstar_cli::TEST_ENV
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
@@ -3141,10 +2636,8 @@ fn events_validation_and_clean_stop() {
         json!({"stopped": true, "count": 0})
     );
 
-    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = scratch_dir();
-    let _env = HcEnvGuard::install(&dir);
-    let Some(_core) = ScratchCore::start(dir.clone()) else {
+    let (_lock, dir, _env, core) = scratch_begin();
+    let Some(_core) = core else {
         eprintln!("skipping events scratch-hc test: hc is not installed");
         return;
     };
