@@ -1,6 +1,6 @@
 import { Text, View, reduceMotion, signal } from "nsh";
 import { Button, Collapsible } from "nsh/base";
-import { DESIGNME_LICENSE, DESIGNME_SOURCE, STYLE_NAME } from "../appearance";
+import { DESIGNME_LICENSE, STYLE_NAME } from "../appearance";
 
 /** The appearance section of the Hub's Settings: Factory Soft dark is fixed,
  * and the notice ships inside the app so the packaged build carries it. */
@@ -24,11 +24,6 @@ export function AppearanceSettings() {
         </Text>
       </View>
       <View class="gap-2">
-        <Text class="text-(length:--text-copy) font-semibold text-ink">设计来源与许可</Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">改编自 DesignMe Soft。</Text>
-        <Text testID="appearance-source" class="text-(length:--text-label) text-ink-faint">
-          {DESIGNME_SOURCE}
-        </Text>
         <Collapsible
           open={licenseOpen()}
           reveal={!reduceMotion()}

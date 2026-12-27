@@ -333,9 +333,6 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     </View>
   );
 
-  const defaultComposerStatus = () =>
-    detailMode() ? `通过 Foreman 会话发送` : `发送给${props.assistantName}`;
-
   return (
     <View
       testID="hub-assistant-panel"
@@ -389,11 +386,10 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
               >
                 {props.assistantName}
               </Text>
-              <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
-                <Text class="text-(length:--text-label) text-ink-faint">
-                  一直在岗 · 同一主线
-                </Text>
-              </View>
+              <View
+                accessibilityLabel="在线"
+                class="h-1.5 w-1.5 rounded-(--radius-full) bg-positive"
+              />
               <Button
                 testID="assistant-rename-trigger"
                 accessibilityLabel="自定义总助理与桌宠名字"
@@ -418,7 +414,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
           <Text class="min-w-0 flex-1 text-left text-(length:--text-label) text-ink-dim">
             {detailMode()
               ? `零模型门禁 · 0 Token · 0.6E 上下文交接 · 已过滤 ${props.gateEvents.length} 条`
-              : `安静值守中 · 已自动替你挡掉 ${props.gateEvents.length} 条琐碎播报`}
+              : `已过滤 ${props.gateEvents.length} 条播报`}
           </Text>
           <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
             {gateExpanded() ? "收起 ▴" : "▾"}
@@ -487,20 +483,20 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         )}
       </View>
 
-      {/* Independent light hint zone: one compact row, never appended per message */}
-      <View
-        testID="hub-light-hints"
-        class="min-h-6 flex-row items-center gap-2 border-b border-edge bg-surface px-3 py-1"
-      >
-        <Text
-          testID="hub-light-hint-text"
-          class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint"
+      {/* Optional host-provided hint row; omitted when there is no hint */}
+      {props.hint !== undefined ? (
+        <View
+          testID="hub-light-hints"
+          class="min-h-6 flex-row items-center gap-2 border-b border-edge bg-surface px-3 py-1"
         >
-          {props.hint !== undefined
-            ? `${props.hint.icon} ${stripMstarIntentBlock(props.hint.text)}`
-            : "✦ 消息、简报与拍板卡按时间排在这一条线上"}
-        </Text>
-      </View>
+          <Text
+            testID="hub-light-hint-text"
+            class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint"
+          >
+            {`${props.hint.icon} ${stripMstarIntentBlock(props.hint.text)}`}
+          </Text>
+        </View>
+      ) : null}
 
       {/* Single interleaved timeline */}
       <Scroll testID="hub-assistant-stream" class="flex-1" contentClass="gap-3 p-3">
@@ -553,12 +549,12 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
               composerInput = node;
             }}
             testID="hub-composer-input"
-            accessibilityLabel={`对${props.assistantName}下达意图`}
+            accessibilityLabel={`给${props.assistantName}发消息`}
             multiline
             submitBehavior="submit"
             value={props.draft}
             readonly={Boolean(props.sending)}
-            placeholder={`对${props.assistantName}说说你的想法或偏好…`}
+            placeholder={`对${props.assistantName}说说你的想法或偏好……`}
             class="min-h-[44px] w-full px-1 py-1 text-(length:--text-copy) text-ink"
             onChange={(event) => props.onChangeDraft(event.value)}
             onFocus={() => composerFocused.set(true)}
@@ -571,7 +567,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
               testID="hub-composer-status"
               class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint"
             >
-              {props.composerStatus ?? defaultComposerStatus()}
+              {props.composerStatus ?? (detailMode() ? "通过 Foreman 会话发送" : "")}
             </Text>
             <View class="shrink-0 flex-row items-center gap-1.5">
               {props.sending && props.onCancel !== undefined ? (
@@ -594,7 +590,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                  {props.sending ? "发送中…" : "发送"}
+                  {props.sending ? "发送中……" : "发送"}
                 </Text>
               </Button>
             </View>

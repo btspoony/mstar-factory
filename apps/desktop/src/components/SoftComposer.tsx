@@ -2,7 +2,7 @@ import { signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { readOnlyReasonText, type ReadOnlyReason } from "../foreman-presentation";
 
-// Adapted from DesignMe Soft composer, pinned at commit
+// Adapted from Soft composer, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/composer.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
@@ -39,7 +39,7 @@ export function SoftComposer(props: SoftComposerProps) {
           ) : null}
           {props.refusal !== null ? (
             <Text testID="composer-refusal" class="text-(length:--text-label) text-warn">
-              {`发送被拒绝:${props.refusal}。草稿已保留，未自动重试。`}
+              {`发送被拒绝：${props.refusal}。草稿已保留，请手动重试。`}
             </Text>
           ) : null}
           {props.sending ? (
@@ -60,7 +60,7 @@ export function SoftComposer(props: SoftComposerProps) {
                   ? "等待回执后可继续留言"
                   : blocked()
                     ? "当前仅可查看记录"
-                    : "给 Foreman 留言…"
+                    : "给 Foreman 留言……"
               }
               class="min-h-[40px] w-full px-1 py-1 text-(length:--text-copy) text-ink"
               onChange={(event) => props.onChangeDraft(event.value)}

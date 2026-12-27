@@ -29,6 +29,8 @@ const sources = () => [
   { path: "src/components/EngineSwitcher.tsx", text: read("src/components/EngineSwitcher.tsx") },
   { path: "src/components/RepoMountPanel.tsx", text: read("src/components/RepoMountPanel.tsx") },
   { path: "src/components/SceneRenderer.tsx", text: read("src/components/SceneRenderer.tsx") },
+  { path: "src/components/WorkbenchRail.tsx", text: read("src/components/WorkbenchRail.tsx") },
+  { path: "src/components/MemoryPanel.tsx", text: read("src/components/MemoryPanel.tsx") },
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));

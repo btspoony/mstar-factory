@@ -136,10 +136,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
         >
           <View class="flex-row items-center gap-2 border-b border-edge px-4 py-3">
             <View class="min-w-0 flex-1 gap-0.5">
-              <Text class="text-(length:--text-heading) font-semibold text-ink">挂载代码仓库</Text>
-              <Text class="text-(length:--text-label) text-ink-dim">
-                挂载本机 Git 仓库后，工厂可以在独立工作树中运行任务
-              </Text>
+              <Text class="text-(length:--text-heading) font-semibold text-ink">仓库管理</Text>
             </View>
             <Button testID="repo-panel-close" onPress={props.onClose} class={secondaryButton}>
               <Text class="text-(length:--text-label) text-ink">关闭</Text>
@@ -202,7 +199,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                 onPress={() => void attach()}
                 class={`min-h-9 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${focusRing}`}
               >
-                <Text class="text-(length:--text-label) font-semibold text-primary-ink">挂载</Text>
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">挂载仓库</Text>
               </Button>
             </View>
             {attachError() !== null ? (

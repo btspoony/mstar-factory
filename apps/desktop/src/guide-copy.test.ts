@@ -1,5 +1,10 @@
 import { expect, test } from "nsh/test";
-import { copyGuideCommand, type GuideClipboard } from "./guide-copy";
+import {
+  COPIED_LABEL,
+  COPY_UNCONFIRMED_LABEL,
+  copyGuideCommand,
+  type GuideClipboard,
+} from "./guide-copy";
 
 function recorder(result: "written" | "failed" | "requested" = "written") {
   const writes: string[] = [];
@@ -43,4 +48,12 @@ test("a step without a command writes nothing", async () => {
   expect(await copyGuideCommand({}, clipboard)).toBe("missing");
   expect(await copyGuideCommand({ command: "" }, clipboard)).toBe("missing");
   expect(writes).toEqual([]);
+});
+
+test("resume token copy writes the exact token and pairs honest in-place labels", async () => {
+  const { writes, clipboard } = recorder();
+  expect(COPIED_LABEL).toBe("已复制");
+  expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请确认");
+  expect(await copyGuideCommand({ command: "rt-inbox-42" }, clipboard)).toBe("copied");
+  expect(writes).toEqual(["rt-inbox-42"]);
 });

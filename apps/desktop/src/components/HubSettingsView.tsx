@@ -73,11 +73,6 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           <Text class="text-(length:--text-heading) font-semibold text-ink">
             {detailMode() ? "驱动与设置" : "偏好设置"}
           </Text>
-          <Text class="text-(length:--text-label) text-ink-faint">
-            {detailMode()
-              ? "仅首次无配置进入引导，后续直达总控台。零凭据托管，不读取或保存任何 API Key。"
-              : "调整小星名字、助手偏好与团队工作习惯；不保存任何密钥。"}
-          </Text>
         </View>
 
         {/* Card 1: Unified Assistant & Pet Persona */}
@@ -251,7 +246,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
               </View>
               <View class="rounded-(--radius-sm) border border-positive bg-surface px-3 py-2">
                 <Text class="text-(length:--text-label) text-positive">
-                  NSH 桌面端重启不打断正在运行的 hc 终端对同一 Factory Mind 的访问。
+                  NSH 桌面端重启后，正在运行的 hc 终端仍可继续访问同一 Factory Mind。
                 </Text>
               </View>
             </>

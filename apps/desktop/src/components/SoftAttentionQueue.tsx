@@ -10,7 +10,7 @@ import {
 } from "../foreman-presentation";
 import { SoftStatusPill } from "./SoftStatusPill";
 
-// Adapted from DesignMe Soft approval queue, pinned at commit
+// Adapted from Soft approval queue, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/approval-queue.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 

@@ -260,7 +260,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                 <View class="h-[23px] w-[23px] items-center justify-center rounded-full bg-[#223950]">
                   <Text class="text-[14px] font-semibold text-[#92ceff]">…</Text>
                 </View>
-                <Text class="text-[15px] text-[#d5dfec]">正在读取本机已安装的驱动引擎…</Text>
+                <Text class="text-[15px] text-[#d5dfec]">正在读取本机已安装的驱动引擎……</Text>
               </View>
             ) : null}
             {!current().busy && current().choices.length > 0 ? (

@@ -214,10 +214,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
       <View class="gap-4 p-4 pb-20">
         <View class="gap-1">
           <Text class="text-(length:--text-heading) font-semibold text-ink">
-            {detailMode() ? "清单兜底" : "列表视图"}
-          </Text>
-          <Text class="text-(length:--text-label) text-ink-faint">
-            以纯文字清单查看事项、分工与进展，也可以直接拍板或接手处理。
+            清单视图
           </Text>
         </View>
 

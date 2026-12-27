@@ -6,6 +6,7 @@ import {
   navTabLabel,
   stripMstarIntentBlock,
 } from "./console-state-copy";
+import { FORBIDDEN_UI_COPY, findForbiddenUiCopy } from "./console-state-v3";
 
 test("navTabLabel keeps module labels for all six module ids in both Layer 1 and Layer 2", () => {
   const expected: ReadonlyArray<readonly [Parameters<typeof navTabLabel>[0], string]> = [
@@ -80,4 +81,50 @@ test("stripMstarIntentBlock returns text unchanged when no intent block is prese
   const plain = "普通汇报提到 mstar-intent 协议名但没有代码块，原样保留。";
   expect(stripMstarIntentBlock(plain)).toBe(plain);
   expect(stripMstarIntentBlock("")).toBe("");
+});
+
+test("FORBIDDEN_UI_COPY covers legacy, spec-leak and jargon terms without false positives on R-COPY-MINIMAL copy", () => {
+  const requiredTerms = [
+    "Agents Hub",
+    "大脑",
+    "Foreman 脑",
+    "designme.dev",
+    "DesignMe",
+    "记忆抽屉",
+    "留在画布",
+    "未预选",
+    "不会打断",
+    "不中断",
+    "已锁定规范",
+    "Phase 2",
+    "F5",
+    "能力矩阵",
+    "统一时间线",
+    "无缝",
+    "矩阵",
+    "协同",
+    "联动",
+    "兜底",
+    "落盘",
+    "收口",
+    "闭环",
+  ];
+  for (const term of requiredTerms) {
+    expect(FORBIDDEN_UI_COPY as readonly string[]).toContain(term);
+    expect(findForbiddenUiCopy(`示例：${term}`)).toContain(term);
+  }
+  for (const clean of [
+    "服务繁忙，进度已保留。",
+    "补充指示",
+    "已发送补充指示",
+    "全局画布",
+    "项目与仓库",
+    "记忆与经验",
+    "团队分工",
+    "清单视图",
+    "偏好设置",
+    "对小星说说你的想法或偏好……",
+  ]) {
+    expect(findForbiddenUiCopy(clean)).toEqual([]);
+  }
 });

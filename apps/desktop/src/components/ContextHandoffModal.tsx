@@ -59,7 +59,7 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
                   4 段上下文装配与 0.6E 异步交接头
                 </Text>
                 <Text class="text-(length:--text-label) text-ink-faint">
-                  {`无硬截断 · 后台异步软压缩 · 零虚构费用 · ${props.assistantName}`}
+                  {props.assistantName}
                 </Text>
               </View>
               <Button

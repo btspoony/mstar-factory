@@ -15,7 +15,7 @@ import {
   type ReadOnlyReason,
 } from "../foreman-presentation";
 
-// Adapted from DesignMe Soft decision prompt, pinned at commit
+// Adapted from Soft decision prompt, pinned at commit
 // 4af23ba27e97c8df09dd8acde2e8dd5f71e11771 (components/decision-prompt.md).
 // Design language decisions: .agents/adr/implemented/architecture/2026-12-13-factory-soft-design-language.md
 
@@ -27,7 +27,7 @@ interface SoftDecisionPromptProps {
   readonly onConfirm: () => void;
 }
 
-const REFUSAL_RETENTION = "选择已保留，请手动重试；不会自动重发。";
+const REFUSAL_RETENTION = "选择已保留，请手动重试。";
 
 export function SoftDecisionPrompt(props: SoftDecisionPromptProps) {
   const stage = () => decisionStage(props.state, props.factory.factoryId);
@@ -93,7 +93,7 @@ export function SoftDecisionPrompt(props: SoftDecisionPromptProps) {
             已回复 · 等待 Foreman 确认
           </Text>
           <Text class="text-(length:--text-label) text-ink-dim">
-            {`你的选择:${chosen()?.label ?? ""}。尚未收到处理结果。`}
+            {`你的选择：${chosen()?.label ?? ""}。尚未收到处理结果。`}
           </Text>
         </View>
       ) : stage() === "resolved" ? (
@@ -158,7 +158,7 @@ function Body(props: BodyProps) {
       ) : null}
       {props.refusal !== null ? (
         <Text testID="decision-refusal" class="text-(length:--text-label) text-warn">
-          {`发送被拒绝:${props.refusal}。${REFUSAL_RETENTION}`}
+          {`发送被拒绝：${props.refusal}。${REFUSAL_RETENTION}`}
         </Text>
       ) : null}
       <View class="flex-row items-center justify-between gap-2">

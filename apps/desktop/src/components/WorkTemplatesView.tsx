@@ -355,11 +355,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
             <Text class="text-(length:--text-heading) font-semibold text-ink">
               {detailMode() ? "工作安排模板" : "团队分工"}
             </Text>
-            <Text class="text-(length:--text-label) text-ink-faint">
-              {detailMode()
-                ? "面向日常使用的 4 个核心角色配置 · 无需关注底层会话参数"
-                : "团队里是谁在负责什么、怎么配合，一眼看清。"}
-            </Text>
           </View>
 
           <View class="flex-row flex-wrap items-center gap-2">
