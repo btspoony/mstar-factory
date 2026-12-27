@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 820 } as const;
@@ -16,6 +17,10 @@ function expectCleanCopy(texts: readonly string[]) {
   for (const word of FORBIDDEN_COPY) {
     expect(joined.toLowerCase()).not.toContain(word.toLowerCase());
   }
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
 }
 
 async function ready() {
@@ -260,6 +265,70 @@ test("0.5.0 brief shows currentStep, steer send/failure notices and Layer 1 rate
   await app.waitUntil(() => app.shows("id:refusal-code"), { timeout: 10000 });
   expect(app.texts("id:refusal-code")).toContain("RATE_LIMITED");
   expect(app.texts("id:refusal-banner").join("\n")).toContain("可安全重试");
+});
+
+test("refusal banner maps codes to truthful Layer 1 copy and honors retryable and handler availability", async () => {
+  const app = await ready();
+
+  await app.press("id:harness-inject-refusal-quota");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("额度已用完，进度已保留。"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:refusal-banner").join("\n")).not.toContain("服务繁忙，进度已保留。");
+  expect(app.shows("id:refusal-retry")).toBe(true);
+
+  await app.press("id:harness-inject-refusal-model");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("当前模型不可用，请切换模型后重试。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-retry")).toBe(false);
+  expect(app.texts("id:refusal-guidance").join("")).toContain("请调整后重新发送。");
+  await app.press("id:refusal-dismiss");
+  await app.waitUntil(() => !app.shows("id:refusal-banner"), { timeout: 10000 });
+
+  await app.press("id:harness-inject-refusal-overflow");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("上下文已满，请精简后继续。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-retry")).toBe(true);
+
+  await app.press("id:harness-inject-refusal-other");
+  await app.waitUntil(
+    () => app.texts("id:refusal-summary").join("").includes("本次请求未完成，进度已保留。"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-toggle-refusal-handler");
+  await app.press("id:harness-inject-refusal-quota");
+  await app.waitUntil(
+    () => app.texts("id:refusal-guidance").join("").includes("请重新发送上一条消息。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-retry")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
+test("refusal retry clears the notice only after an admitted retry", async () => {
+  const app = await ready();
+  await app.press("id:harness-inject-refusal-overflow");
+  await app.waitUntil(() => app.shows("id:refusal-retry"), { timeout: 10000 });
+
+  await app.press("id:harness-toggle-refusal-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(() => app.shows("id:refusal-retry-error"), { timeout: 10000 });
+  expect(app.shows("id:refusal-banner")).toBe(true);
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+  expect(app.texts("id:refusal-retry-error").join("")).toContain("请重新发送上一条消息。");
+
+  await app.press("id:harness-toggle-refusal-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(() => !app.shows("id:refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:1 live:0");
+  expect(app.texts()).toContain("event:refusal-retry");
+  expectCleanCopy(app.texts());
 });
 
 test("detailMode renders tool_call_update diff and honest UsageView with copyable resumeToken", async () => {

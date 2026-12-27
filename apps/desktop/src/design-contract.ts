@@ -235,9 +235,16 @@ export function checkDesignContract(input: ContractInput): ContractReport {
       used.add(match[1]);
       references += 1;
     }
+    for (const match of source.text.matchAll(/\btoken\(\s*["']([a-z][a-z0-9-]*)["']\s*\)/g)) {
+      if (runtimeColors.has(match[1])) {
+        used.add(match[1]);
+        references += 1;
+      }
+    }
   }
-  // COLOR_TOKENS is a closed whitelist shared with T2-T5 consumers that land after T1;
-  // unknown classes and variables are rejected above, and scalars must still be used.
+  for (const color of COLOR_TOKENS) {
+    if (!used.has(color)) differences.push(`runtime color token --${color} is not used`);
+  }
   for (const spec of SCALAR_TOKENS) {
     if (!used.has(spec.token)) differences.push(`runtime token --${spec.token} is not named by a class`);
   }

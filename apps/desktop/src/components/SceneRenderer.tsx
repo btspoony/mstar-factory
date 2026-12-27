@@ -695,7 +695,7 @@ function ZoneMemoryCard(props: {
         <View class="w-full min-w-0 gap-1.5">
           <View class="w-full flex-row flex-wrap items-center justify-between gap-2">
             <View class="min-w-0 flex-row items-center gap-1.5">
-              <Text accessibilityElementsHidden class="text-(length:--text-label) text-accent">◈</Text>
+              <Text accessibilityElementsHidden class="text-(length:--text-label) text-ink-dim">◈</Text>
               <Text style={{ fontSize: 11.5 }} class="font-medium text-ink-dim">
                 {props.detailMode ? memory.label : "项目偏好与经验"}
               </Text>
@@ -817,7 +817,7 @@ function P2TaskCard(props: {
           ) : null}
           <View class="w-full flex-row flex-wrap items-center justify-between gap-2">
             <Text class={`text-(length:--text-label) text-ink-faint ${props.detailMode ? "font-mono" : ""}`}>{elapsed}</Text>
-            <Text class="text-(length:--text-label) font-semibold text-accent">查看详情 ▸</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">查看详情 ▸</Text>
           </View>
           {props.detailMode ? (
             <View

@@ -122,6 +122,9 @@ const takingOver = signal(false);
 const adoptPreview = signal<MindcoreAdoptPreview | null>(null);
 const steerShouldFail = signal(false);
 const refusal = signal<SceneRefusalNoticeIR | null>(null);
+const refusalShouldFail = signal(false);
+const refusalWithHandler = signal(true);
+const clearedRefusalCount = signal(0);
 
 const SAMPLE_ACTOR: SceneActorIR = {
   id: SAMPLE_NODE.id,
@@ -175,7 +178,10 @@ const fakeHub = {
       ? { ok: false as const, code: "TIMEOUT" as const }
       : { ok: true as const, value: { sent: true } },
   getLatestRefusal: () => refusal(),
-  clearLatestRefusal: () => refusal.set(null),
+  clearLatestRefusal: () => {
+    clearedRefusalCount.set(clearedRefusalCount() + 1);
+    refusal.set(null);
+  },
 } as unknown as SingleProcessHub;
 
 mount(() => (
@@ -262,6 +268,75 @@ mount(() => (
           <Text class="text-(length:--text-label) text-ink">refusal</Text>
         </Button>
         <Button
+          testID="harness-inject-refusal-quota"
+          onPress={() =>
+            refusal.set({
+              code: "QUOTA_EXCEEDED",
+              retryable: true,
+              message: "上游额度已用完",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">quota</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-model"
+          onPress={() =>
+            refusal.set({
+              code: "MODEL_NOT_FOUND",
+              retryable: false,
+              message: "所选模型不存在或已下线",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">model</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-overflow"
+          onPress={() =>
+            refusal.set({
+              code: "CONTEXT_OVERFLOW",
+              retryable: true,
+              message: "上下文长度超出模型窗口",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">overflow</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-other"
+          onPress={() =>
+            refusal.set({
+              code: "UPSTREAM_UNAVAILABLE",
+              retryable: true,
+              message: "上游连接异常",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">other-refusal</Text>
+        </Button>
+        <Button
+          testID="harness-toggle-refusal-fail"
+          onPress={() => refusalShouldFail.set(!refusalShouldFail())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal-fail</Text>
+        </Button>
+        <Button
+          testID="harness-toggle-refusal-handler"
+          onPress={() => refusalWithHandler.set(!refusalWithHandler())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal-handler</Text>
+        </Button>
+        <Text testID="probe-refusal-state" class="text-(length:--text-label) text-ink-faint">
+          {`cleared:${clearedRefusalCount()} live:${refusal() === null ? 0 : 1}`}
+        </Text>
+        <Button
           testID="harness-null-usage"
           onPress={() =>
             activeActor.set({
@@ -300,7 +375,14 @@ mount(() => (
           takingOver={takingOver()}
           hub={fakeHub}
           actor={activeActor()}
-          onRetryRefusal={() => lastEvent.set("refusal-retry")}
+          onRetryRefusal={
+            refusalWithHandler()
+              ? async () => {
+                  lastEvent.set("refusal-retry");
+                  return !refusalShouldFail();
+                }
+              : undefined
+          }
           adoptPreview={adoptPreview()}
           adoptSourceFactoryIds={["factory-source-b"]}
           onAdoptPreview={(sourceId) => {

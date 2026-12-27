@@ -63,7 +63,7 @@ interface NodeInspectorDrawerProps {
   readonly hub?: SingleProcessHub | null;
   readonly actor?: SceneActorIR | null;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
-  readonly onRetryRefusal?: () => void;
+  readonly onRetryRefusal?: () => boolean | Promise<boolean>;
   readonly onAdoptPreview?: (sourceFactoryId: string) => void;
   readonly onAdopt?: (
     item: { readonly recordId?: string; readonly entryId?: string },
@@ -71,6 +71,13 @@ interface NodeInspectorDrawerProps {
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
+
+const REFUSAL_LAYER1_COPY: Readonly<Record<string, string>> = {
+  RATE_LIMITED: "服务繁忙，进度已保留。",
+  QUOTA_EXCEEDED: "额度已用完，进度已保留。",
+  MODEL_NOT_FOUND: "当前模型不可用，请切换模型后重试。",
+  CONTEXT_OVERFLOW: "上下文已满，请精简后继续。",
+};
 
 const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
   running: "●",
@@ -178,6 +185,8 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   const steerNotice = signal<string | null>(null);
   const copyState = signal<{ readonly token: string; readonly label: string } | null>(null);
   const dismissedRefusal = signal<SceneRefusalNoticeIR | null>(null);
+  const refusalRetrying = signal(false);
+  const refusalRetryError = signal<string | null>(null);
 
   const clockNowMs = signal(Date.now());
   effect(() => {
@@ -276,12 +285,26 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     }
   };
 
-  const retryRefusal = (notice: SceneRefusalNoticeIR): void => {
-    const hub = props.hub as (SingleProcessHub & HubDrawerV05Methods) | null | undefined;
-    const clearLatest = hub?.clearLatestRefusal;
-    if (typeof clearLatest === "function") clearLatest.call(hub);
-    dismissedRefusal.set(notice);
-    props.onRetryRefusal?.();
+  const retryRefusal = async (notice: SceneRefusalNoticeIR): Promise<void> => {
+    const onRetry = props.onRetryRefusal;
+    if (!notice.retryable || typeof onRetry !== "function" || refusalRetrying()) return;
+    refusalRetrying.set(true);
+    refusalRetryError.set(null);
+    try {
+      // Only clear the refusal after the caller's real re-dispatch reports admission.
+      if (await onRetry()) {
+        const hub = props.hub as (SingleProcessHub & HubDrawerV05Methods) | null | undefined;
+        const clearLatest = hub?.clearLatestRefusal;
+        if (typeof clearLatest === "function") clearLatest.call(hub);
+        dismissedRefusal.set(notice);
+      } else {
+        refusalRetryError.set("重试未完成，请重新发送上一条消息。");
+      }
+    } catch {
+      refusalRetryError.set("重试未完成，请重新发送上一条消息。");
+    } finally {
+      refusalRetrying.set(false);
+    }
   };
 
   const renderRefusalBanner = () => {
@@ -289,6 +312,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const getLatest = hub?.getLatestRefusal;
     const notice = props.refusalNotice ?? (typeof getLatest === "function" ? getLatest.call(hub) : null);
     if (notice === null || dismissedRefusal() === notice) return null;
+    const canRetry = notice.retryable && typeof props.onRetryRefusal === "function";
     return (
       <View
         testID="refusal-banner"
@@ -305,18 +329,37 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             </Text>
           </View>
         ) : (
-          <Text class="min-w-0 flex-1 text-(length:--text-copy) text-ink">
-            服务繁忙，进度已保留。
+          <Text testID="refusal-summary" class="min-w-0 flex-1 text-(length:--text-copy) text-ink">
+            {REFUSAL_LAYER1_COPY[notice.code] ?? "本次请求未完成，进度已保留。"}
           </Text>
         )}
-        <View class="shrink-0 flex-row items-center gap-1.5">
-          <Button
-            testID="refusal-retry"
-            onPress={() => retryRefusal(notice)}
-            class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-2.5 py-0.5 ${focusRing}`}
-          >
-            <Text class="text-(length:--text-label) font-semibold text-warn">重试</Text>
-          </Button>
+        <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
+          {canRetry ? (
+            <Button
+              testID="refusal-retry"
+              disabled={refusalRetrying()}
+              onPress={() => void retryRefusal(notice)}
+              class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-2.5 py-0.5 disabled:opacity-40 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-warn">
+                {refusalRetrying() ? "重试中……" : "重试"}
+              </Text>
+            </Button>
+          ) : null}
+          {!notice.retryable ? (
+            <Text testID="refusal-guidance" class="text-(length:--text-label) text-ink-dim">
+              请调整后重新发送。
+            </Text>
+          ) : !canRetry ? (
+            <Text testID="refusal-guidance" class="text-(length:--text-label) text-ink-dim">
+              请重新发送上一条消息。
+            </Text>
+          ) : null}
+          {refusalRetryError() !== null ? (
+            <Text testID="refusal-retry-error" class="text-(length:--text-label) text-warn">
+              {refusalRetryError()}
+            </Text>
+          ) : null}
           <Button
             testID="refusal-dismiss"
             onPress={() => dismissedRefusal.set(notice)}

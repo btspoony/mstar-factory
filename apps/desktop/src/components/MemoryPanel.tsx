@@ -171,12 +171,12 @@ export function MemoryPanel(props: MemoryPanelProps) {
           disabled={pendingItems().length === 0}
           onPress={() => props.onKeepAll(effectiveScopeId())}
           class={`min-h-8 items-center justify-center rounded-(--radius-sm) border px-3 py-1 disabled:opacity-40 ${focusRing} ${
-            pendingItems().length === 0 ? "border-edge bg-surface-raised" : "border-accent bg-accent"
+            pendingItems().length === 0 ? "border-edge bg-surface-raised" : "border-positive bg-bubble"
           }`}
         >
           <Text
             class={`text-(length:--text-label) font-semibold ${
-              pendingItems().length === 0 ? "text-ink-dim" : "text-primary-ink"
+              pendingItems().length === 0 ? "text-ink-dim" : "text-positive"
             }`}
           >
             {`全部记住（${pendingItems().length}）`}
@@ -227,9 +227,9 @@ export function MemoryPanel(props: MemoryPanelProps) {
                   <Button
                     testID={`memory-promote-${item.id}`}
                     onPress={() => props.onKeep(item)}
-                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-2.5 py-1 ${focusRing}`}
+                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-positive bg-bubble px-2.5 py-1 ${focusRing}`}
                   >
-                    <Text class="text-(length:--text-label) font-semibold text-primary-ink">记住</Text>
+                    <Text class="text-(length:--text-label) font-semibold text-positive">记住</Text>
                   </Button>
                 </View>
               </View>

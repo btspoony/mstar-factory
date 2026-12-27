@@ -199,7 +199,7 @@ const NARROW_BREAKPOINT = 900;
 const MAX_GATE_EVENTS = 50;
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 const CHIEF_TURN_FACTORY_ID = "hub";
-const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
+const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排……";
 
 const QUICK_CHIPS = [
   "汇报当前产线状态",
@@ -2921,10 +2921,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 takingOver={isNodeTakingOver(inspectedNode())}
                 hub={props.hub}
                 actor={inspectedActor()}
-                onRetryRefusal={() => {
-                  const hub = props.hub;
-                  if (hub !== null) void refreshSceneSnapshot(hub, () => disposed);
-                }}
                 adoptPreview={adoptPreviewState()}
                 adoptSourceFactoryIds={factories()
                   .map((factory) => factory.id)
@@ -3014,7 +3010,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </Text>
           ) : (
             <Text class="text-(length:--text-copy) text-ink-dim">
-              正在连接团队…
+              正在连接团队……
             </Text>
           )}
           <Button

@@ -167,7 +167,7 @@ function Body(props: BodyProps) {
           class="text-(length:--text-label) text-ink-faint"
         >
           {props.acknowledged
-            ? "已记录知悉，仍待你的决定；没有发送回复。"
+            ? "已记录知悉，等待你确认选择。"
             : "选择后需要确认才会回复。"}
         </Text>
         <View class="flex-row items-center gap-2">

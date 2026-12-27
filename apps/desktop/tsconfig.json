@@ -81,6 +81,8 @@
     "src/model-catalog.test.ts",
     "src/components/WorkbenchRail.tsx",
     "src/components/WorkbenchRail.test.tsx",
+    "src/components/MemoryPanel.tsx",
+    "src/components/MemoryPanel.test.tsx",
     "src/components/ForemanConsole.tsx",
     "src/components/ForemanConsole.test.tsx",
     "src/components/ForemanConsole.test-entry.tsx",

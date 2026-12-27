@@ -128,3 +128,56 @@ test("FORBIDDEN_UI_COPY covers legacy, spec-leak and jargon terms without false 
     expect(findForbiddenUiCopy(clean)).toEqual([]);
   }
 });
+
+const LONE_ELLIPSIS = /(?<!…)…(?!…)/;
+const NEGATIVE_SELF_DISCLAIMERS = ["无预选默认项", "没有发送回复", "未发送回复"] as const;
+
+function expectCleanCopy(texts: readonly string[]): void {
+  for (const text of texts) {
+    expect(findForbiddenUiCopy(text)).toEqual([]);
+    expect(LONE_ELLIPSIS.test(text)).toBe(false);
+    for (const phrase of NEGATIVE_SELF_DISCLAIMERS) {
+      expect(text.includes(phrase)).toBe(false);
+    }
+  }
+}
+
+function expectCopyRejected(text: string): void {
+  let rejected = false;
+  try {
+    expectCleanCopy([text]);
+  } catch {
+    rejected = true;
+  }
+  expect(rejected).toBe(true);
+}
+
+test("expectCleanCopy enforces the full FORBIDDEN_UI_COPY, …… ellipsis and positive-copy rules", () => {
+  expectCleanCopy([
+    ...(["canvas", "repos", "memory", "team", "list", "settings"] as const).map((id) =>
+      navTabLabel(id, false),
+    ),
+    "服务繁忙，进度已保留。",
+    "额度已用完，进度已保留。",
+    "当前模型不可用，请切换模型后重试。",
+    "上下文已满，请精简后继续。",
+    "本次请求未完成，进度已保留。",
+    "请重新发送上一条消息。",
+    "请调整后重新发送。",
+    "等待选择",
+    "已记录知悉，等待你确认选择。",
+    "已收到，正在安排……",
+    "正在连接团队……",
+    "正在扫描本机驱动引擎……",
+    "正在读取模型目录……",
+    "正在处理……",
+  ]);
+
+  expect(FORBIDDEN_UI_COPY.length).toBeGreaterThan(20);
+  for (const term of FORBIDDEN_UI_COPY) {
+    expectCopyRejected(`提示：${term}`);
+  }
+  expectCopyRejected("正在处理…");
+  expectCopyRejected("无预选默认项");
+  expectCopyRejected("已记录知悉，仍待你的决定；没有发送回复。");
+});

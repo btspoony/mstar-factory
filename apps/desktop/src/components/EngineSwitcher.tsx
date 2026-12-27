@@ -195,7 +195,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
 
       {phase() === "scanning" ? (
         <Text testID="engine-switcher-scanning" class="px-4 py-4 text-(length:--text-copy) text-ink-dim">
-          正在扫描本机驱动引擎…
+          正在扫描本机驱动引擎……
         </Text>
       ) : phase() === "error" ? (
         <View class="gap-2 px-4 py-4">

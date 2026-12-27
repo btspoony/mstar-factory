@@ -27,10 +27,9 @@ import {
   type GuideCopyResult,
 } from "../guide-copy";
 
-/** Onboarding-scoped surface classes: the approved r3 dark panel, kept out of
- * the conversation-token files the design contract checks. */
-const ONBOARDING_PANEL = "bg-[#0c131f]";
-const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-[#ffcb91]";
+/** Onboarding surface classes built from the shared Obsidian Carbon tokens. */
+const ONBOARDING_PANEL = "bg-surface";
+const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-focus";
 
 const STAGES: readonly { readonly index: 0 | 1; readonly label: string }[] = [
   { index: 0, label: "选择驱动引擎" },
@@ -40,12 +39,12 @@ const STAGES: readonly { readonly index: 0 | 1; readonly label: string }[] = [
 const ENGINE_PILL: Readonly<
   Record<EngineChoiceState, { readonly glyph: string; readonly box: string; readonly text: string }>
 > = {
-  ready: { glyph: "✓", box: "border-[#90e1c5] bg-[#1a2e2b]", text: "text-[#90e1c5]" },
-  pending: { glyph: "○", box: "border-[#5e6c83] bg-[#1a2230]", text: "text-[#99a7be]" },
-  checking: { glyph: "…", box: "border-[#92ceff] bg-[#223950]", text: "text-[#92ceff]" },
-  auth_unavailable: { glyph: "!", box: "border-[#ffcb93] bg-[#423426]", text: "text-[#ffcb93]" },
-  untrusted: { glyph: "■", box: "border-[#ff9c9c] bg-[#33272b]", text: "text-[#ff9c9c]" },
-  probe_failed: { glyph: "×", box: "border-[#ff9c9c] bg-[#33272b]", text: "text-[#ff9c9c]" },
+  ready: { glyph: "✓", box: "border-positive bg-bubble", text: "text-positive" },
+  pending: { glyph: "○", box: "border-edge-strong bg-surface-raised", text: "text-ink-dim" },
+  checking: { glyph: "⋯", box: "border-accent bg-bubble", text: "text-accent" },
+  auth_unavailable: { glyph: "!", box: "border-warn bg-bubble", text: "text-warn" },
+  untrusted: { glyph: "■", box: "border-danger bg-bubble", text: "text-danger" },
+  probe_failed: { glyph: "×", box: "border-danger bg-bubble", text: "text-danger" },
 };
 
 const COPY_ALERT: Readonly<Partial<Record<GuideCopyResult, string>>> = {
@@ -150,20 +149,20 @@ export function OnboardingView(props: OnboardingViewProps) {
   const guideBody = (guide: FactoryGuide) => (
     <View
       testID="onboarding-guide"
-      class="gap-1.5 rounded-[14px] border border-[#2e323b] bg-[#1a2230] px-3.5 py-2.5"
+      class="gap-1.5 rounded-[14px] border border-edge bg-surface-raised px-3.5 py-2.5"
     >
-      <Text class="text-[14px] font-semibold text-[#f4f7fb]">{guide.title}</Text>
+      <Text class="text-[14px] font-semibold text-ink">{guide.title}</Text>
       {guide.steps.map((step, index) => {
         const feedback = step.command === undefined ? null : feedbackOf(index, step.command);
         const alert = feedback === null ? undefined : COPY_ALERT[feedback];
         return (
           <View class="gap-1" testID={`guide-step-${index}`}>
-            <Text class="text-[13px] leading-[1.5] text-[#d5dfec]">{`${index + 1}. ${step.detail}`}</Text>
+            <Text class="text-[13px] leading-[1.5] text-ink-dim">{`${index + 1}. ${step.detail}`}</Text>
             {step.command === undefined ? null : (
               <View class="gap-1">
-                <View class="flex-row items-center gap-2 rounded-[10px] border border-[#2e323b] bg-[#111621] px-3 py-1.5">
+                <View class="flex-row items-center gap-2 rounded-[10px] border border-edge bg-code-bg px-3 py-1.5">
                   <View selectable class="flex-1">
-                    <Text testID={`guide-command-${index}`} class="font-mono text-[13px] text-[#e6effb]">
+                    <Text testID={`guide-command-${index}`} class="font-mono text-[13px] text-ink">
                       {step.command}
                     </Text>
                   </View>
@@ -174,7 +173,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                     onPress={() => copy(step, index)}
                     class={`min-h-[34px] items-center justify-center rounded-[10px] px-2.5 py-1 ${ONBOARDING_FOCUS}`}
                   >
-                    <Text class={`text-[13px] ${feedback === "copied" ? "text-[#90e1c5]" : "text-[#a9d5ff]"}`}>
+                    <Text class={`text-[13px] ${feedback === "copied" ? "text-positive" : "text-ink"}`}>
                       {feedback === "copied" ? COPIED_LABEL : COPY_COMMAND_LABEL}
                     </Text>
                   </Button>
@@ -183,7 +182,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                   <Text
                     testID={`guide-copy-feedback-${index}`}
                     accessibilityLiveRegion="polite"
-                    class={`text-[13px] ${feedback === "failed" ? "text-[#ff9c9c]" : "text-[#ffcb93]"}`}
+                    class={`text-[13px] ${feedback === "failed" ? "text-danger" : "text-warn"}`}
                   >
                     {alert}
                   </Text>
@@ -201,14 +200,14 @@ export function OnboardingView(props: OnboardingViewProps) {
             disabled={guide.action.busy}
             busy={guide.action.busy}
             onPress={guide.action.run}
-            class={`min-h-[44px] self-start items-center justify-center rounded-[12px] bg-[#a9d5ff] px-4 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+            class={`min-h-[44px] self-start items-center justify-center rounded-[12px] bg-accent px-4 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
           >
-            <Text class="text-[14px] font-semibold text-[#11243d]">
-              {guide.action.busy ? "正在处理…" : guide.action.label}
+            <Text class="text-[14px] font-semibold text-primary-ink">
+              {guide.action.busy ? "正在处理……" : guide.action.label}
             </Text>
           </Button>
           {guide.action.failure === null ? null : (
-            <Text testID="guide-action-failure" class="text-[13px] text-[#ff9c9c]">
+            <Text testID="guide-action-failure" class="text-[13px] text-danger">
               {guide.action.failure}
             </Text>
           )}
@@ -234,14 +233,14 @@ export function OnboardingView(props: OnboardingViewProps) {
                       testID={`onboarding-step-${item.index}`}
                       accessibilityLabel={`第 ${item.index + 1} 步 ${item.label}`}
                       accessibilityState={{ selected: active, current: active ? "step" : false }}
-                      class={`h-[21px] w-[21px] items-center justify-center rounded-full ${active || done ? "bg-[#a8d4ff]" : "border border-[#5e6c83]"}`}
+                      class={`h-[21px] w-[21px] items-center justify-center rounded-full ${active || done ? "bg-accent" : "border border-edge-strong"}`}
                     >
-                      <Text class={`text-[12px] font-semibold ${active || done ? "text-[#0b2644]" : "text-[#99a7be]"}`}>
+                      <Text class={`text-[12px] font-semibold ${active || done ? "text-primary-ink" : "text-ink-dim"}`}>
                         {done ? "✓" : String(item.index + 1)}
                       </Text>
                     </View>
                     <Text
-                      class={`text-[13px] ${active ? "font-semibold text-[#bedaff]" : done ? "text-[#bccbdf]" : "text-[#99a7be]"}`}
+                      class={`text-[13px] ${active ? "font-semibold text-ink" : done ? "text-ink-dim" : "text-ink-faint"}`}
                     >
                       {item.label}
                     </Text>
@@ -249,18 +248,18 @@ export function OnboardingView(props: OnboardingViewProps) {
                 );
               })}
             </View>
-            <Text testID="onboarding-title" class="text-[26px] font-semibold leading-[1.3] text-[#f4f7fb]">
+            <Text testID="onboarding-title" class="text-[26px] font-semibold leading-[1.3] text-ink">
               {current().title}
             </Text>
             {current().busy ? (
               <View
                 testID="scanning-row"
-                class="min-h-[48px] flex-row items-center gap-3 rounded-[12px] border border-[#2e323b] bg-[#111621] px-3.5 py-2.5"
+                class="min-h-[48px] flex-row items-center gap-3 rounded-[12px] border border-edge bg-code-bg px-3.5 py-2.5"
               >
-                <View class="h-[23px] w-[23px] items-center justify-center rounded-full bg-[#223950]">
-                  <Text class="text-[14px] font-semibold text-[#92ceff]">…</Text>
+                <View class="h-[23px] w-[23px] items-center justify-center rounded-full bg-bubble">
+                  <Text class="text-[14px] font-semibold text-ink-dim">⋯</Text>
                 </View>
-                <Text class="text-[15px] text-[#d5dfec]">正在读取本机已安装的驱动引擎……</Text>
+                <Text class="text-[15px] text-ink-dim">正在读取本机已安装的驱动引擎……</Text>
               </View>
             ) : null}
             {!current().busy && current().choices.length > 0 ? (
@@ -282,18 +281,18 @@ export function OnboardingView(props: OnboardingViewProps) {
                       onPress={choice.select}
                       class={`min-h-[48px] w-full flex-row items-center gap-3 rounded-[12px] border px-3.5 py-2 ${
                         choice.selected
-                          ? "border-[#a9d5ff] bg-[#223950]"
-                          : "border-[#2e323b] bg-[#111621]"
+                          ? "border-accent bg-bubble"
+                          : "border-edge bg-code-bg"
                       } ${ONBOARDING_FOCUS}`}
                     >
                       <View
                         class={`h-[16px] w-[16px] items-center justify-center rounded-full border ${
-                          choice.selected ? "border-[#a9d5ff] bg-[#a9d5ff]" : "border-[#5e6c83]"
+                          choice.selected ? "border-accent bg-accent" : "border-edge-strong"
                         }`}
                       >
-                        {choice.selected ? <View class="h-[8px] w-[8px] rounded-full bg-[#11243d]" /> : null}
+                        {choice.selected ? <View class="h-[8px] w-[8px] rounded-full bg-primary-ink" /> : null}
                       </View>
-                      <Text class="flex-1 text-[16px] font-semibold text-[#f4f7fb]">{choice.label}</Text>
+                      <Text class="flex-1 text-[16px] font-semibold text-ink">{choice.label}</Text>
                       <View
                         testID={`engine-status-${choice.id}`}
                         class={`flex-row items-center gap-1 rounded-full border px-2 py-0.5 ${pill.box}`}
@@ -311,10 +310,10 @@ export function OnboardingView(props: OnboardingViewProps) {
                 {current().curated.map((item) => (
                   <View
                     testID={`curated-${item.id}`}
-                    class="w-[320px] gap-1 rounded-[12px] border border-[#2e323b] bg-[#111621] px-3 py-2"
+                    class="w-[320px] gap-1 rounded-[12px] border border-edge bg-code-bg px-3 py-2"
                   >
-                    <Text class="text-[15px] font-semibold text-[#f4f7fb]">{item.label}</Text>
-                    <Text class="text-[12.5px] leading-[1.45] text-[#b4bece]">{item.guidance}</Text>
+                    <Text class="text-[15px] font-semibold text-ink">{item.label}</Text>
+                    <Text class="text-[12.5px] leading-[1.45] text-ink-dim">{item.guidance}</Text>
                   </View>
                 ))}
               </View>
@@ -328,15 +327,15 @@ export function OnboardingView(props: OnboardingViewProps) {
                   onPress={() => catalogOpen.set(!catalogOpen())}
                   class={`min-h-[36px] self-start flex-row items-center gap-1 rounded-[10px] px-2 py-1 ${ONBOARDING_FOCUS}`}
                 >
-                  <Text class="text-[13px] font-semibold text-[#a9d5ff]">查看全部 26 个支持列表</Text>
-                  <Text class="text-[12px] text-[#a9d5ff]">{catalogOpen() ? "▴" : "▾"}</Text>
+                  <Text class="text-[13px] font-semibold text-ink-dim">查看全部 26 个支持列表</Text>
+                  <Text class="text-[12px] text-ink-dim">{catalogOpen() ? "▴" : "▾"}</Text>
                 </Button>
                 {catalogOpen() ? (
                   <View
                     testID="catalog-list"
                     role="list"
                     accessibilityLabel="全部 26 个支持的驱动引擎"
-                    class="gap-1 rounded-[12px] border border-[#2e323b] bg-[#111621] p-2"
+                    class="gap-1 rounded-[12px] border border-edge bg-code-bg p-2"
                   >
                     {current().catalog.map((item) => (
                       <View
@@ -345,11 +344,11 @@ export function OnboardingView(props: OnboardingViewProps) {
                         class="flex-row items-start gap-2 rounded-[8px] px-2 py-1"
                       >
                         <View class="flex-1 gap-0.5">
-                          <Text class="text-[13.5px] font-semibold text-[#f4f7fb]">{item.label}</Text>
-                          <Text class="text-[12px] leading-[1.4] text-[#99a7be]">{item.guidance}</Text>
+                          <Text class="text-[13.5px] font-semibold text-ink">{item.label}</Text>
+                          <Text class="text-[12px] leading-[1.4] text-ink-dim">{item.guidance}</Text>
                         </View>
-                        <View class="rounded-full border border-[#454c5c] bg-[#202632] px-2 py-0.5">
-                          <Text class="text-[11.5px] font-semibold text-[#bedaff]">{item.transportLabel}</Text>
+                        <View class="rounded-full border border-edge-strong bg-bubble px-2 py-0.5">
+                          <Text class="text-[11.5px] font-semibold text-ink-dim">{item.transportLabel}</Text>
                         </View>
                       </View>
                     ))}
@@ -374,9 +373,9 @@ export function OnboardingView(props: OnboardingViewProps) {
                 testID={action.label === "停止检查" ? "onboarding-stop" : "onboarding-rescan"}
                 accessibilityLabel={action.label}
                 onPress={action.run}
-                class={`min-h-[44px] items-center justify-center rounded-[12px] border border-[#454c5c] px-4 py-2 ${ONBOARDING_FOCUS}`}
+                class={`min-h-[44px] items-center justify-center rounded-[12px] border border-edge-strong px-4 py-2 ${ONBOARDING_FOCUS}`}
               >
-                <Text class="text-[15px] text-[#ced8e7]">{action.label}</Text>
+                <Text class="text-[15px] text-ink">{action.label}</Text>
               </Button>
             ) : (
               <View class="flex-1" />
@@ -390,9 +389,9 @@ export function OnboardingView(props: OnboardingViewProps) {
                 accessibilityLabel={action.label}
                 disabled={action.enabled === false}
                 onPress={action.run}
-                class={`min-h-[50px] min-w-[160px] items-center justify-center rounded-[12px] bg-[#a9d5ff] px-6 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+                class={`min-h-[50px] min-w-[160px] items-center justify-center rounded-[12px] bg-accent px-6 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
               >
-                <Text class="text-[16px] font-semibold text-[#11243d]">{action.label}</Text>
+                <Text class="text-[16px] font-semibold text-primary-ink">{action.label}</Text>
               </Button>
             ) : null;
           })()}

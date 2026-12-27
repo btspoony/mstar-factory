@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -55,6 +56,10 @@ const LAYER1_BANNED = [
 function expectCleanCopy(texts: readonly string[]) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
 }
 
 function expectLayer1NoJargon(texts: readonly string[]) {
@@ -929,7 +934,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
 
   await app.press("id:harness-hub-null");
   await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
-  expect(app.texts()).toContain("正在连接团队…");
+  expect(app.texts()).toContain("正在连接团队……");
   expectLayer1NoJargon(app.texts());
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
@@ -1118,7 +1123,7 @@ test("chief messages render chronologically and intent-only or failed turns use 
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
   await app.waitUntil(
-    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    () => app.texts().some((text) => text.includes("已收到，正在安排……")),
     { timeout: 10000 },
   );
   const fallbackText = app.texts().join("\n");
@@ -1145,7 +1150,7 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
   await app.waitUntil(
-    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    () => app.texts().some((text) => text.includes("已收到，正在安排……")),
     { timeout: 10000 },
   );
   await app.waitUntil(
@@ -1366,7 +1371,10 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
     { timeout: 10000 },
   );
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.shows("id:settings-engine-name") === false && app.texts("id:statusbar-quiet").join("").includes("静默"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.shows("id:list-module-view") && app.texts("id:statusbar-quiet").join("").includes("静默"),
+    { timeout: 10000 },
+  );
   const decisionBody = app.texts("id:list-module-view").join("\n");
   expect(app.shows("id:list-jump-l2-alarm-1")).toBe(true);
   expect(decisionBody).not.toContain("bundle-abc");

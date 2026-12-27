@@ -31,6 +31,8 @@ const sources = () => [
   { path: "src/components/SceneRenderer.tsx", text: read("src/components/SceneRenderer.tsx") },
   { path: "src/components/WorkbenchRail.tsx", text: read("src/components/WorkbenchRail.tsx") },
   { path: "src/components/MemoryPanel.tsx", text: read("src/components/MemoryPanel.tsx") },
+  { path: "src/components/NodeInspectorDrawer.tsx", text: read("src/components/NodeInspectorDrawer.tsx") },
+  { path: "src/components/OnboardingView.tsx", text: read("src/components/OnboardingView.tsx") },
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));
@@ -198,6 +200,15 @@ test("an unmatched color utility is rejected while non-color utilities pass", ()
   assert.ok(!report.differences.some((difference) => difference.includes("text-sm")));
   assert.ok(!report.differences.some((difference) => difference.includes("ring-2")));
   assert.ok(!report.differences.some((difference) => difference.includes("bg-cover")));
+});
+
+test("token() calls count as color usage and unused color tokens fail closed", () => {
+  const report = reportWith({
+    source: [{ path: "src/components/TokenConsumer.tsx", text: `token("zone-bg") token('accent')` }],
+  });
+  assert.ok(!report.differences.some((difference) => difference.includes("--zone-bg is not used")));
+  assert.ok(!report.differences.some((difference) => difference.includes("--accent is not used")));
+  assert.ok(report.differences.some((difference) => difference.includes("--canvas-bg is not used")));
 });
 
 test("a color present in one appearance only is a difference in both directions", () => {

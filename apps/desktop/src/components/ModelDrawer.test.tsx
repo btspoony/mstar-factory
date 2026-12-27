@@ -1,6 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { ExternalBrainProvider } from "../../../../packages/hub/src/external-brain-port.ts";
 import { modelDrawerState, selectableModel } from "../model-catalog";
+import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./ModelDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
@@ -9,6 +10,10 @@ const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
 function expectCleanCopy(texts: readonly string[]) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
+  expect(joined.includes("无预选默认项")).toBe(false);
+  expect(joined.includes("没有发送回复")).toBe(false);
 }
 
 async function ready() {
@@ -61,7 +66,7 @@ test("catalog tier renders loading and error states instead of blank provider gr
   const app = await ready();
   await app.press("id:scenario-catalog-loading");
   await app.waitUntil(() => app.shows("id:model-loading"), { timeout: 10000 });
-  expect(app.texts()).toContain("正在读取模型目录…");
+  expect(app.texts()).toContain("正在读取模型目录……");
   expect(app.shows("id:model-drawer-real-providers")).toBe(false);
   expect(app.count("role:radio")).toBe(0);
 

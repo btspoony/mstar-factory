@@ -1,10 +1,14 @@
 import { expect, test } from "nsh/test";
 import {
   COPIED_LABEL,
+  COPY_COMMAND_ACCESSIBLE_LABEL,
+  COPY_COMMAND_LABEL,
+  COPY_FAILED_LABEL,
   COPY_UNCONFIRMED_LABEL,
   copyGuideCommand,
   type GuideClipboard,
 } from "./guide-copy";
+import { FORBIDDEN_UI_COPY, findForbiddenUiCopy } from "./console-state-v3";
 
 function recorder(result: "written" | "failed" | "requested" = "written") {
   const writes: string[] = [];
@@ -56,4 +60,22 @@ test("resume token copy writes the exact token and pairs honest in-place labels"
   expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请确认");
   expect(await copyGuideCommand({ command: "rt-inbox-42" }, clipboard)).toBe("copied");
   expect(writes).toEqual(["rt-inbox-42"]);
+});
+
+test("all guide copy labels have zero forbidden-copy hits under FORBIDDEN_UI_COPY", () => {
+  const labels = [
+    COPY_COMMAND_LABEL,
+    COPY_COMMAND_ACCESSIBLE_LABEL,
+    COPIED_LABEL,
+    COPY_UNCONFIRMED_LABEL,
+    COPY_FAILED_LABEL,
+  ];
+  expect(labels.length).toBe(5);
+  for (const label of labels) {
+    expect(findForbiddenUiCopy(label)).toEqual([]);
+    for (const term of FORBIDDEN_UI_COPY) {
+      expect(label.toLowerCase().includes(term.toLowerCase())).toBe(false);
+    }
+    expect(/(?<!…)…(?!…)/.test(label)).toBe(false);
+  }
 });
