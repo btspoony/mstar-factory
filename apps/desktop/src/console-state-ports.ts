@@ -1205,16 +1205,22 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       }
       if (handle !== null) {
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        const applyPromoted = (promotedIds: readonly string[]): MindcoreNodeSnapshot | null => {
+          if (current === undefined) return null;
+          if (promotedIds.length === 0) return currentClone;
+          const promoted = new Set(promotedIds);
+          const next: MindcoreNodeSnapshot = {
+            ...current,
+            rev: current.rev + promotedIds.length,
+            candidates: current.candidates.map((item) =>
+              promoted.has(item.id) ? { ...item, status: "promoted" } : { ...item },
+            ),
+            liveConnected: true,
+          };
+          mindState.set(factoryId, next);
+          return cloneMindSnapshot(next, true);
+        };
         try {
-          if (typeof handle.absorb !== "function") {
-            return {
-              ok: false,
-              connected: true,
-              persisted: false,
-              message: "实时项目偏好接口缺少批量归并能力，本次操作未生效。",
-              snapshot: currentClone,
-            };
-          }
           const listCandidates =
             typeof handle.listCandidates === "function" ? handle.listCandidates.bind(handle) : null;
           if (listCandidates !== null) {
@@ -1250,8 +1256,72 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
                 snapshot: currentClone,
               };
             }
-            pendingIds = listedIds;
-          } else if (pendingIds.length === 0 && typeof handle.listProfileRecords === "function") {
+            if (listedIds.length === 0) {
+              return {
+                ok: true,
+                connected: true,
+                persisted: false,
+                message: "当前没有待归并候选。",
+                snapshot: currentClone,
+              };
+            }
+            if (typeof handle.review !== "function") {
+              return {
+                ok: false,
+                connected: true,
+                persisted: false,
+                message: "实时项目偏好接口缺少审阅能力，本次操作未生效。",
+                snapshot: currentClone,
+              };
+            }
+            const promotedIds: string[] = [];
+            try {
+              for (const candidateId of listedIds) {
+                const res = await handle.review({ candidateId, decision: "promote" });
+                if (!res.ok) {
+                  const partial = promotedIds.length > 0;
+                  return {
+                    ok: false,
+                    connected: true,
+                    persisted: partial,
+                    message: partial
+                      ? `已记住 ${promotedIds.length} 条，其余候选归并失败（${res.code}），请稍后重试。`
+                      : `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+                    snapshot: applyPromoted(promotedIds),
+                  };
+                }
+                promotedIds.push(candidateId);
+              }
+            } catch {
+              const partial = promotedIds.length > 0;
+              return {
+                ok: false,
+                connected: true,
+                persisted: partial,
+                message: partial
+                  ? `已记住 ${promotedIds.length} 条，其余候选归并异常，请稍后重试。`
+                  : "实时项目经验归并时发生异常，本次操作未生效。",
+                snapshot: applyPromoted(promotedIds),
+              };
+            }
+            return {
+              ok: true,
+              connected: true,
+              persisted: true,
+              message: `已将 ${promotedIds.length} 条待定经验全部记住并写入项目经验。`,
+              snapshot: applyPromoted(promotedIds),
+            };
+          }
+          if (typeof handle.absorb !== "function") {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: "实时项目偏好接口缺少批量归并能力，本次操作未生效。",
+              snapshot: currentClone,
+            };
+          }
+          if (pendingIds.length === 0 && typeof handle.listProfileRecords === "function") {
             try {
               const listed = await handle.listProfileRecords();
               if (listed.ok) {
@@ -1273,26 +1343,12 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               snapshot: currentClone,
             };
           }
-          let nextSnapshot: MindcoreNodeSnapshot | null = null;
-          const promotedPendingIds = new Set(pendingIds);
-          if (current !== undefined) {
-            const next: MindcoreNodeSnapshot = {
-              ...current,
-              rev: current.rev + pendingIds.length,
-              candidates: current.candidates.map((item) =>
-                promotedPendingIds.has(item.id) ? { ...item, status: "promoted" } : { ...item },
-              ),
-              liveConnected: true,
-            };
-            mindState.set(factoryId, next);
-            nextSnapshot = cloneMindSnapshot(next, true);
-          }
           return {
             ok: true,
             connected: true,
             persisted: true,
             message: `已将 ${pendingIds.length} 条待定经验全部记住并写入项目经验。`,
-            snapshot: nextSnapshot,
+            snapshot: applyPromoted(pendingIds),
           };
         } catch {
           return {

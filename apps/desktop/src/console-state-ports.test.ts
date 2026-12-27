@@ -297,8 +297,9 @@ test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavail
   );
 });
 
-test("factory scope absorbAll reads pending candidates from native listCandidates across pages", async () => {
+test("factory scope absorbAll promotes pending candidates from native listCandidates across pages", async () => {
   const listCalls: unknown[] = [];
+  const reviewCalls: unknown[] = [];
   const absorbs: unknown[] = [];
   const factoryHandle = {
     mindId: "factory:alpha",
@@ -325,6 +326,10 @@ test("factory scope absorbAll reads pending candidates from native listCandidate
         },
       };
     },
+    async review(request: unknown) {
+      reviewCalls.push(request);
+      return { ok: true as const, value: {} };
+    },
     async absorb(request: unknown) {
       absorbs.push(request);
       return { ok: true as const, value: {} };
@@ -343,11 +348,103 @@ test("factory scope absorbAll reads pending candidates from native listCandidate
     { status: "pending", limit: 100 },
     { status: "pending", limit: 100, cursor: "page-2" },
   ]);
-  expect(absorbs).toEqual([{ candidateIds: ["ext-1", "ext-2"] }]);
+  expect(reviewCalls).toEqual([
+    { candidateId: "ext-1", decision: "promote" },
+    { candidateId: "ext-2", decision: "promote" },
+  ]);
+  expect(absorbs).toEqual([]);
   expect(absorbed.ok).toBe(true);
   expect(absorbed.connected).toBe(true);
   expect(absorbed.persisted).toBe(true);
   expect(absorbed.message).toContain("2");
+});
+
+test("factory scope absorbAll reports native review partial failure truthfully", async () => {
+  const reviewCalls: unknown[] = [];
+  const absorbs: unknown[] = [];
+  const factoryHandle = {
+    mindId: "factory:alpha",
+    principalId: "factory:alpha",
+    async listCandidates() {
+      return {
+        ok: true as const,
+        value: {
+          candidates: [
+            { candidateId: "ext-1", status: "pending" },
+            { candidateId: "ext-2", status: "pending" },
+          ],
+        },
+      };
+    },
+    async review(request: unknown) {
+      reviewCalls.push(request);
+      const candidateId =
+        typeof request === "object" && request !== null && "candidateId" in request
+          ? request.candidateId
+          : undefined;
+      if (candidateId === "ext-2") {
+        return { ok: false as const, code: "UNAVAILABLE" as const, message: "review down" };
+      }
+      return { ok: true as const, value: {} };
+    },
+    async absorb(request: unknown) {
+      absorbs.push(request);
+      return { ok: true as const, value: {} };
+    },
+  };
+  const fakeHub = {
+    factoryMind: () => factoryHandle,
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  const initial: MindcoreNodeSnapshot = {
+    id: "mind:factory-alpha",
+    factoryId: "factory-alpha",
+    label: "factory-alpha",
+    rev: 1,
+    cognitionCount: 0,
+    cognitionNotes: [],
+    candidates: [
+      {
+        id: "ext-1",
+        principal: "factory:alpha",
+        source: "mindcore",
+        kind: "conversation",
+        text: "一",
+        status: "pending",
+      },
+      {
+        id: "ext-2",
+        principal: "factory:alpha",
+        source: "mindcore",
+        kind: "conversation",
+        text: "二",
+        status: "pending",
+      },
+    ],
+    liveConnected: true,
+  };
+
+  const ports = createDefaultV3Ports({
+    hub: fakeHub,
+    initialMinds: { "factory-alpha": initial },
+  });
+  const result = await ports.mindcore.absorbAll("factory-alpha");
+  expect(reviewCalls).toEqual([
+    { candidateId: "ext-1", decision: "promote" },
+    { candidateId: "ext-2", decision: "promote" },
+  ]);
+  expect(absorbs).toEqual([]);
+  expect(result.ok).toBe(false);
+  expect(result.connected).toBe(true);
+  expect(result.persisted).toBe(true);
+  expect(result.message).toContain("已记住 1 条");
+  expect(result.message).toContain("UNAVAILABLE");
+  expect(result.snapshot?.rev).toBe(2);
+  expect(result.snapshot?.candidates.find((item) => item.id === "ext-1")?.status).toBe(
+    "promoted",
+  );
+  expect(result.snapshot?.candidates.find((item) => item.id === "ext-2")?.status).toBe(
+    "pending",
+  );
 });
 
 test("factory scope absorbAll reports native listCandidates failure truthfully", async () => {
