@@ -195,12 +195,32 @@ export function HubSettingsView(props: HubSettingsViewProps) {
             </>
           ) : (
             <Text class="text-(length:--text-label) text-ink-dim">
-              已按团队推荐自动安排，无需手动调整。
+              已按团队推荐安排。
             </Text>
           )}
         </View>
 
-        {/* Card 3: Mindcore Cross-platform Multi-process Status */}
+        {/* Card 3: Obsidian Carbon appearance */}
+        <View
+          testID="settings-appearance-card"
+          class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
+        >
+          <Text class="text-(length:--text-label) font-semibold text-ink-faint">
+            外观
+          </Text>
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-(length:--text-copy) text-ink">曜石黑</Text>
+            <View testID="settings-appearance-swatches" class="flex-row items-center gap-1.5">
+              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-canvas-bg" />
+              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-surface" />
+              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-surface-raised" />
+              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-edge" />
+              <View class="h-4 w-4 rounded-(--radius-full) border border-edge-strong bg-accent" />
+            </View>
+          </View>
+        </View>
+
+        {/* Card 4: Mindcore Cross-platform Multi-process Status */}
         <View
           testID="settings-mindcore-card"
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
@@ -253,7 +273,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           ) : (
             <View class="rounded-(--radius-sm) border border-edge bg-surface p-3">
               <Text class="text-(length:--text-label) text-ink-dim">
-                项目已经记住的偏好与经验会保留下来；团队调整或重启后也不用重新交代。
+                已记住的偏好与经验会一直保留。
               </Text>
             </View>
           )}

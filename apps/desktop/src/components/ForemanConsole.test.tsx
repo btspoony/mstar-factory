@@ -1435,11 +1435,18 @@ test("stage refusal banner renders RATE_LIMITED recovery bar and retries remembe
   await app.press("id:harness-inject-refusal");
   await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
   expect(app.texts("id:stage-refusal-summary").join("")).toContain("服务繁忙，进度已保留。");
-  expect(app.texts("id:stage-refusal-detail").join("")).toContain("RATE_LIMITED");
-  expect(app.texts("id:stage-refusal-detail").join("")).toContain("可安全重试");
+  expect(app.shows("id:stage-refusal-detail")).toBe(false);
+  expect(app.texts("id:stage-refusal-banner").join("")).not.toContain("RATE_LIMITED");
   expect(app.shows("id:stage-refusal-retry")).toBe(false);
   expect(app.texts("id:stage-refusal-guidance").join("")).toContain("请重新发送上一条消息。");
   expectCleanCopy(app.texts());
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.shows("id:stage-refusal-detail"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-detail").join("")).toContain("RATE_LIMITED");
+  expect(app.texts("id:stage-refusal-detail").join("")).toContain("可安全重试");
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-detail"), { timeout: 10000 });
 
   await app.press("id:stage-refusal-dismiss");
   await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });

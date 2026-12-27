@@ -2937,9 +2937,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               <Text testID="stage-refusal-summary" class="text-(length:--text-copy) text-ink">
                 {refusalLayer1Copy(notice.code)}
               </Text>
-              <Text testID="stage-refusal-detail" class="text-(length:--text-label) text-ink-dim">
-                {`${notice.code} · ${notice.retryable ? "可安全重试" : "暂不可直接重试"}`}
-              </Text>
+              {detailMode() ? (
+                <Text testID="stage-refusal-detail" class="text-(length:--text-label) text-ink-dim">
+                  {`${notice.code} · ${notice.retryable ? "可安全重试" : "暂不可直接重试"}`}
+                </Text>
+              ) : null}
             </View>
           </View>
           <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">

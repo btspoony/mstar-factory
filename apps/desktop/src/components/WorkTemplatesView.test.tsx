@@ -231,12 +231,18 @@ test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore
 
   expect(app.shows("id:settings-persona-card")).toBe(true);
   expect(app.shows("id:settings-engine-card")).toBe(true);
+  expect(app.shows("id:settings-appearance-card")).toBe(true);
+  expect(app.shows("id:settings-appearance-swatches")).toBe(true);
   expect(app.shows("id:settings-mindcore-card")).toBe(true);
   expect(app.shows("id:settings-window-card")).toBe(true);
   expect(app.texts()).toContain("偏好设置");
+  expect(app.texts()).toContain("外观");
+  expect(app.texts()).toContain("曜石黑");
   expect(app.texts()).toContain("项目偏好与经验");
   expect(app.texts()).toContain("暂时未实时同步");
   expect(app.texts()).toContain("窗口安排：主窗口加一个小桌宠");
+  expect(app.texts().join("\n")).not.toContain("无需手动调整");
+  expect(app.texts().join("\n")).not.toContain("重新交代");
   expect(app.texts().join("\n")).not.toContain("Mindcore");
   expect(app.texts().join("\n")).not.toContain("引擎");
   expect(app.texts().join("\n")).not.toContain("模型");
