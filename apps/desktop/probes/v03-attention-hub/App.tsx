@@ -1,14 +1,14 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button } from "nsh/base";
-import { CanvasStage } from "../../src/components/CanvasStage";
 import { ContextHandoffModal } from "../../src/components/ContextHandoffModal";
 import { HubAssistantPanel } from "../../src/components/HubAssistantPanel";
 import { HubSettingsView } from "../../src/components/HubSettingsView";
 import { ListFallbackView } from "../../src/components/ListFallbackView";
 import { NodeInspectorDrawer } from "../../src/components/NodeInspectorDrawer";
 import { WorkTemplatesView } from "../../src/components/WorkTemplatesView";
-import type { DynamicSurfaceContext } from "../../src/console-state-ports";
+import { sceneRendererById, type SceneRenderActions } from "../../src/components/SceneRenderer";
+import type { FactorySceneIR, SceneActorIR, SceneActorRole } from "../../src/components/scene-ir-contract";
 import {
   buildProbeContextSegments,
   buildProbePetBubble,
@@ -71,12 +71,104 @@ const contextSegments = () => {
   );
 };
 
-const dynamicSurfaceContext = (): DynamicSurfaceContext => ({
-  view: probe.activeView(),
-  selectedFactoryId: probe.selectedMindFactoryId() ?? "mstar-factory",
-  selectedNodeId: probe.selectedNodeId(),
-  assistantName: probe.assistantName(),
-});
+function probeActorRole(node: { readonly kind: "orche" | "worker"; readonly roleLabel: string }): SceneActorRole {
+  if (node.kind === "orche") return "orche";
+  const label = node.roleLabel.toLowerCase();
+  if (label.includes("pm") || label.includes("研发") || label.includes("开发")) return "pm";
+  if (label.includes("mgr") || label.includes("管理")) return "mgr";
+  return "drt";
+}
+
+function probeSceneIr(): FactorySceneIR {
+  const clusters = probe.clusters();
+  const actors: SceneActorIR[] = [];
+  for (const cluster of clusters) {
+    for (const lane of cluster.lanes) {
+      const all = [lane.orche, ...lane.workers];
+      for (const node of all) {
+        actors.push({
+          id: node.id,
+          address: node.addr,
+          machineId: cluster.id,
+          factoryId: cluster.id,
+          ...(node.kind === "worker" ? { parentId: lane.orche.id } : {}),
+          kind: node.kind === "orche" ? "managed_orche" : "managed_subagent",
+          role: probeActorRole(node),
+          title: node.title,
+          statusSummary: node.brief || node.statusText,
+          state:
+            node.status === "attention"
+              ? "waiting_decision"
+              : node.status === "running"
+                ? "working"
+                : node.status,
+          takingOver: false,
+          createdMs: node.createdMs ?? null,
+          updatedMs: null,
+          branch: node.worktree,
+          engineProfile: node.harness,
+          modelName: node.model,
+          ...(node.previewUrl !== undefined ? { previewUrl: node.previewUrl } : {}),
+          hasMStarView: node.hasMStarView,
+        });
+      }
+    }
+  }
+  return {
+    schemaVersion: 1,
+    generatedAtMs: Date.now(),
+    machines: clusters.map((cluster) => ({
+      id: cluster.id,
+      ownerLabel: cluster.name,
+      rawName: cluster.name,
+      kind: cluster.featured ? "local" : "lan",
+      status: "connected",
+    })),
+    factories: clusters.map((cluster) => ({
+      id: cluster.id,
+      name: cluster.name,
+      repoDisplayName: cluster.repoLabel,
+      activeActorCount: cluster.activeWorkerCount,
+      pendingDecisionCount: cluster.pendingL2Count,
+      takingOverCount: 0,
+    })),
+    actors,
+    decisions: [],
+    memories: clusters.map((cluster) => ({
+      scope: "factory",
+      factoryId: cluster.id,
+      label: cluster.mind.label,
+      rev: cluster.mind.rev,
+      rememberedCount: cluster.mind.cognitionCount,
+      pendingCount: cluster.mind.candidates.filter((item) => item.status === "pending").length,
+      notes: cluster.mind.cognitionNotes,
+      candidates: [],
+      liveConnected: true,
+    })),
+    summary: {
+      activeFactories: clusters.length,
+      runningActors: actors.filter((actor) => actor.state === "working").length,
+      externalActors: 0,
+      pendingDecisions: probe.l2Cards().filter((card) => card.resolvedOptionId === null).length,
+      takingOverActors: 0,
+      blockedActors: actors.filter((actor) => actor.state === "blocked").length,
+      filteredNoiseCount: probe.gateEvents().length,
+    },
+  };
+}
+
+const PROBE_SCENE_ACTIONS: SceneRenderActions = {
+  onSelectActor: (actorId) => probe.openInspector(actorId, "brief"),
+  onSelectDecision: (decisionId) => probe.jumpToL2(decisionId),
+  onSelectMemory: (factoryId) => probe.openInspector(`mind:${factoryId}`, "mind"),
+  onOpenPreview: () => probe.composerStatus.set("预览模式：在线预览请在节点检查器中打开。"),
+  onTakeOver: (actorId) => {
+    const node = findNodeInClusters(probe.clusters(), actorId);
+    if (node !== null) probe.takeoverHerdr(node.addr, node.factoryId, node.id);
+  },
+  onHandBack: (actorId) => probe.openInspector(actorId, "brief"),
+  onJumpDecision: (decisionId) => probe.jumpToL2(decisionId),
+};
 
 function renderPrimaryView() {
   const view = probe.activeView();
@@ -129,25 +221,28 @@ function renderPrimaryView() {
 
   return (
     <View class="relative min-h-0 flex-1 flex-row">
-      <CanvasStage
-        clusters={probe.clusters()}
-        selectedNodeId={probe.selectedNodeId()}
-        selectedMindFactoryId={probe.selectedMindFactoryId()}
-        zoom={probe.canvasZoom()}
-        panX={probe.canvasPanX()}
-        panY={probe.canvasPanY()}
-        onZoomChange={(next) => probe.setZoom(next)}
-        onPanChange={(x, y) => probe.setPan(x, y)}
-        onResetView={() => probe.resetView()}
-        onSelectNode={(nodeId, mode) => probe.openInspector(nodeId, mode)}
-        dynamicSurfaceContext={dynamicSurfaceContext()}
-        petSentinel={{
-          bubble: petBubble(),
-          onOpen: () => probe.jumpToL2(),
-        }}
-        narrow={isNarrow()}
-        appearance="dark"
-      />
+      <View class="min-h-0 min-w-0 flex-1 flex-col">
+        <View class="min-h-0 flex-1">
+          {sceneRendererById("factory-soft-dashboard").render(probeSceneIr(), [], PROBE_SCENE_ACTIONS, false)}
+        </View>
+        <View class="shrink-0 flex-row items-center justify-between gap-2 border-t border-edge bg-surface-raised px-3 py-1.5">
+          <Button
+            testID="canvas-pet-bubble"
+            accessibilityLabel={petBubble().bubbleText}
+            onPress={() => probe.jumpToL2()}
+            class="min-h-9 max-w-[320px] flex-row items-center gap-2 rounded-(--radius-md) border border-edge bg-surface px-3 py-1.5"
+          >
+            {petBubble().badgeCount > 0 ? (
+              <View class="min-w-5 items-center justify-center rounded-(--radius-full) bg-warn px-1.5 py-0.5">
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                  {String(petBubble().badgeCount)}
+                </Text>
+              </View>
+            ) : null}
+            <Text class="text-(length:--text-label) font-semibold text-ink">{petBubble().bubbleText}</Text>
+          </Button>
+        </View>
+      </View>
       {probe.inspectorOpen() ? (
         <View
           class={

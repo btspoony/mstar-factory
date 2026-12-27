@@ -1,4 +1,4 @@
-import { Text, View, mount, signal } from "nsh";
+import { Storage, Text, View, mount, signal } from "nsh";
 import type { JSX } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
@@ -22,7 +22,8 @@ const SAMPLE_IR: FactorySceneIR = {
     { id: "gcp-vps", ownerLabel: "云端主机", rawName: "gcp-vps", kind: "tailscale", status: "connected", endpointHint: "mstar.tailnet.ts.net" },
   ],
   factories: [
-    { id: "f-1", name: "一号项目", repoDisplayName: "mstar-factory", activeActorCount: 1, pendingDecisionCount: 1, takingOverCount: 1 },
+    { id: "f-1", name: "一号项目", repoDisplayName: "mstar-factory", activeActorCount: 2, pendingDecisionCount: 1, takingOverCount: 0 },
+    { id: "f-2", name: "二号项目", repoDisplayName: "mstar-factory-docs", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0 },
   ],
   actors: [
     {
@@ -48,8 +49,8 @@ const SAMPLE_IR: FactorySceneIR = {
     },
     {
       id: "a-worker",
-      address: "local-mini/hc-pm-2",
-      machineId: "local-mini",
+      address: "local/hc-pm-2",
+      machineId: "local",
       factoryId: "f-1",
       parentId: "a-orche",
       kind: "managed_subagent",
@@ -61,6 +62,7 @@ const SAMPLE_IR: FactorySceneIR = {
       createdMs: NOW - 65_000,
       updatedMs: NOW,
       branch: "feat/color",
+      engineProfile: "Codex",
       modelName: "claude-sonnet-4",
       hasMStarView: false,
     },
@@ -69,41 +71,49 @@ const SAMPLE_IR: FactorySceneIR = {
       address: "gcp-vps/hc-take-3",
       machineId: "gcp-vps",
       kind: "external_hc",
-      role: "mgr",
+      role: "external",
       title: "夜间巡检报告复核",
       statusSummary: "你已接管现场",
       state: "taking_over",
       takingOver: true,
       createdMs: null,
       updatedMs: null,
+      engineProfile: "OMP",
       hasMStarView: false,
     },
     {
       id: "a-blocked",
-      address: "local/hc-drt-4",
+      address: "local/hc-mgr-4",
       machineId: "local",
+      factoryId: "f-1",
+      parentId: "a-orche",
       kind: "managed_subagent",
-      role: "drt",
+      role: "mgr",
       title: "接口文档专项整理",
       statusSummary: "缺少一份输入文档",
       state: "blocked",
       takingOver: false,
-      createdMs: null,
-      updatedMs: null,
+      createdMs: NOW - 45_000,
+      updatedMs: NOW,
+      branch: "feat/docs-sync",
+      engineProfile: "OMP",
       hasMStarView: false,
     },
     {
       id: "a-done",
-      address: "local/hc-drt-5",
-      machineId: "local",
+      address: "local-mini/hc-drt-5",
+      machineId: "local-mini",
+      factoryId: "f-2",
       kind: "managed_subagent",
       role: "drt",
       title: "图标资源归档",
       statusSummary: "已全部归档完成",
       state: "done",
       takingOver: false,
-      createdMs: null,
-      updatedMs: null,
+      createdMs: NOW - 200_000,
+      updatedMs: NOW,
+      branch: "feat/icon-archive",
+      engineProfile: "OMP",
       hasMStarView: false,
     },
   ],
@@ -130,7 +140,7 @@ const SAMPLE_IR: FactorySceneIR = {
     {
       scope: "factory",
       factoryId: "f-1",
-      label: "一号项目记忆库",
+      label: "mstar-factory · Mindcore 0.2.0",
       rev: 12,
       rememberedCount: 8,
       pendingCount: 2,
@@ -140,9 +150,32 @@ const SAMPLE_IR: FactorySceneIR = {
       ],
       liveConnected: true,
     },
+    {
+      scope: "factory",
+      factoryId: "f-2",
+      label: "mstar-factory-docs · Mindcore 0.2.0",
+      rev: 7,
+      rememberedCount: 5,
+      pendingCount: 1,
+      notes: ["文档与代码同步更新"],
+      candidates: [
+        { id: "mc-2", scope: "factory", factoryId: "f-2", summary: "接口文档优先写示例", kind: "preference", principal: "owner", source: "capture", status: "pending" },
+      ],
+      liveConnected: true,
+    },
+    {
+      scope: "hub",
+      label: "跨项目共享偏好 · Mindcore 0.2.0",
+      rev: 4,
+      rememberedCount: 16,
+      pendingCount: 0,
+      notes: ["先给结论和效果"],
+      candidates: [],
+      liveConnected: true,
+    },
   ],
   summary: {
-    activeFactories: 1,
+    activeFactories: 2,
     runningActors: 1,
     externalActors: 1,
     pendingDecisions: 1,
@@ -195,13 +228,8 @@ const CUSTOM_THEME: SceneRenderer = {
 
 registerSceneRenderer(CUSTOM_THEME);
 
-mount(() => (
-  <Window
-    id="scene-renderer-test"
-    title="SceneRenderer test"
-    defaultSize={{ width: 980, height: 760 }}
-    minSize={{ width: 720, height: 560 }}
-  >
+function renderHarness() {
+  return (
     <View class="h-full w-full bg-surface">
       <View class="flex-row flex-wrap items-center gap-1 border-b border-edge bg-surface-raised px-2 py-1">
         <Button testID="btn-theme-dashboard" accessibilityLabel="切换到全局看板主题" onPress={() => { useCustomTheme.set(false); themeId.set("factory-soft-dashboard"); }}>
@@ -227,5 +255,26 @@ mount(() => (
         ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())
         : sceneRendererById(themeId()).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())}
     </View>
-  </Window>
-));
+  );
+}
+
+function mountEntry(pureCapture: boolean) {
+  mount(() => (
+    <Window
+      id="scene-renderer-test"
+      title="SceneRenderer test"
+      defaultSize={{ width: 1440, height: 960 }}
+      minSize={{ width: 720, height: 560 }}
+    >
+      {pureCapture ? (
+        <View class="h-full w-full bg-surface">
+          {sceneRendererById("factory-soft-dashboard").render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, false)}
+        </View>
+      ) : renderHarness()}
+    </Window>
+  ));
+}
+
+Storage.getItem("mstar.p2.pureCapture")
+  .then((value) => mountEntry(value === "1"))
+  .catch(() => mountEntry(false));

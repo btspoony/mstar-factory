@@ -83,7 +83,6 @@ jobs:
           nsh test src/mstar-view-bridge.test.ts
           nsh test src/console-state-v3.test.ts
           nsh test src/openui/openui.test.ts
-          nsh test src/components/CanvasStage.test.tsx
           nsh test src/components/DynamicSurfaceSlot.test.tsx
           nsh test src/components/HubAssistantPanel.test.tsx
           nsh test src/components/NodeInspectorDrawer.test.tsx

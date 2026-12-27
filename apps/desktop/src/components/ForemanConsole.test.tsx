@@ -161,7 +161,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.texts().join("\n").includes("hc 地址"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-expert-factory-1:wk-1"), { timeout: 10000 });
   expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
     selected: true,
     expanded: true,
@@ -171,19 +171,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
     expect(app.texts()).toContain(label);
   }
   const expertBody = app.texts().join("\n");
-  for (const expert of [
-    "引擎",
-    "模型",
-    "hc 地址",
-    "分支",
-    "Mindcore 0.2.0",
-    "rev ",
-    "capture",
-    "0 Token",
-    "0.6E",
-    "OpenUI",
-    "PetCue:",
-  ]) {
+  for (const expert of ["rev ", "capture", "Cognition"]) {
     expect(expertBody).toContain(expert);
   }
 
@@ -197,7 +185,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   await app.press("id:nav-tab-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => !app.texts().join("\n").includes("hc 地址"), { timeout: 10000 });
+  await app.waitUntil(() => !app.shows("id:scene-actor-expert-factory-1:wk-1"), { timeout: 10000 });
   expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
     selected: false,
     expanded: false,
@@ -934,17 +922,24 @@ test("scene snapshot decision bundleId and prRef render in Layer 2 expert detail
   const app = await openWide();
   await app.press("id:harness-scene-decision-hub");
 
-  await app.waitUntil(
-    () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("快照拍板事项"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  // p2 View 1 has no DecisionCard list dump; decision expert fields stay in the list surface.
+  expect(app.count("id:scene-decision-section")).toBe(0);
+  expect(app.count("id:scene-decision-dec-snapshot-1")).toBe(0);
+
+  await app.press("id:nav-tab-list");
+  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
+  for (let i = 0; i < 6 && !app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundle-abc"); i++) {
+    await app.scroll("id:scene-plain-list", 400);
+  }
   await app.waitUntil(
     () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundleId bundle-abc"),
     { timeout: 10000 },
   );
 
   const expertBody = app.texts("id:scene-decision-dec-snapshot-1").join("\n");
+  expect(expertBody).toContain("快照拍板事项");
   expect(expertBody).toContain("bundleId bundle-abc");
   expect(expertBody).toContain("prRef #42");
 });
@@ -956,11 +951,16 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
   await app.press("id:hub-composer-send");
   await app.clear("id:hub-composer-input");
 
-  await app.waitUntil(
-    () => app.texts("id:scene-decision-alarm-1").join("\n").includes("有一件事等你拿主意"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  expect(app.count("id:scene-decision-section")).toBe(0);
+  expect(app.count("id:scene-decision-alarm-1")).toBe(0);
+
+  await app.press("id:nav-tab-list");
+  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
+  for (let i = 0; i < 6 && !app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"); i++) {
+    await app.scroll("id:scene-plain-list", 400);
+  }
   await app.waitUntil(
     () => app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"),
     { timeout: 10000 },
