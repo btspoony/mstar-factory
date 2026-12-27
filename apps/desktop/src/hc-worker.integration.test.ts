@@ -1,11 +1,9 @@
 /**
- * Integration coverage for the hc worker control plane:
- * A) the real SingleProcessHub over a fake factory-exec port and in-memory store, and
- * B) the real factory-exec NSHM probe and repository mount when hc is installed.
+ * Integration coverage for the hc worker control plane: the real SingleProcessHub over a fake
+ * factory-exec port and in-memory store. The real factory-exec NSHM probe and repository mount
+ * live in `factory-exec.test.ts`.
  */
 import { expect, test } from "nsh/test";
-import { mkdir, writeFile } from "fs/promises";
-import { resolve } from "path";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
 import { factoryId } from "../../../packages/node/src/domain/ids.ts";
 import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "../../../packages/node/src/workspace/factory-registry.ts";
@@ -22,7 +20,6 @@ import { factoryRefusalText, petActivityFor, workerActivityFor } from "./console
 import {
   FACTORY_EXEC_CODES,
   MINDCORE_ENV_KEYS,
-  createFactoryExec,
   type AttachedRepo,
   type CreateWorktreeRequest,
   type FactoryExecPort,
@@ -144,47 +141,25 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
     return row?.base_head;
   };
   const port: FactoryExecPort = {
-    attachRepo: async (path) => {
-      record("attachRepo", path);
-      return ok(ATTACHED_REPO);
-    },
-    rehydrateRepos: async (entries) => {
-      record("rehydrateRepos", entries);
-      return ok({ results: [] });
-    },
-    verifyRepo: async (handle) => {
-      record("verifyRepo", handle);
-      return ok(ATTACHED_REPO);
-    },
-    detachRepo: async (handle) => {
-      record("detachRepo", handle);
-      return ok({ detached: true });
-    },
+    attachRepo: async () => ok(ATTACHED_REPO),
+    rehydrateRepos: async () => ok({ results: [] }),
+    verifyRepo: async () => ok(ATTACHED_REPO),
+    detachRepo: async () => ok({ detached: true }),
     createWorktree: async (request) => {
-      record("createWorktree", request);
       state.observed.push({ step: "createWorktree", status: latestIntentStatus(request.factoryId) });
       return ok(worktreeFor(request));
     },
-    openWorktree: async (request) => {
-      record("openWorktree", request);
-      return ok(worktreeFor({ repoHandle: request.repoHandle, factoryId: request.factoryId, cellId: request.cellId }));
-    },
-    worktreeStatus: async (handle) => {
-      record("worktreeStatus", handle);
-      return ok({ text: "## factory/factory-1/c1\n M src/demo.ts" });
-    },
+    openWorktree: async (request) =>
+      ok(worktreeFor({ repoHandle: request.repoHandle, factoryId: request.factoryId, cellId: request.cellId })),
+    worktreeStatus: async () => ok({ text: "## factory/factory-1/c1\n M src/demo.ts" }),
     diffSummary: async (handle, baseRef) => {
       record("diffSummary", handle, baseRef);
       return ok({
         statText: ` src/demo.ts | 2 +- (${baseRef ?? "HEAD"})\n 1 file changed, 1 insertion(+), 1 deletion(-)`,
       });
     },
-    worktreeHead: async (handle) => {
-      record("worktreeHead", handle);
-      return ok({ head: state.head });
-    },
+    worktreeHead: async () => ok({ head: state.head }),
     removeWorktree: async (request) => {
-      record("removeWorktree", request);
       if (
         request.worktreeHandle !== WORKTREE_HANDLE ||
         request.expectIdentity.dev !== IDENTITY.dev ||
@@ -195,14 +170,12 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
       }
       return ok({ removed: true });
     },
-    probeHcVersion: async () => {
-      record("probeHcVersion");
-      return ok({
+    probeHcVersion: async () =>
+      ok({
         version: "0.1.23",
         minVersion: "0.1.22",
         capabilities: ["terminal.run", "terminal.list", "terminal.read", "terminal.send", "terminal.kill"],
-      });
-    },
+      }),
     runSession: async (request: RunSessionRequest) => {
       record("runSession", request);
       state.observed.push({
@@ -235,25 +208,18 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
         labels: info.labels,
       });
     },
-    sendToWorker: async (request) => {
-      record("sendToWorker", request);
-      return ok({ sent: true });
-    },
-    listWorkers: async (request) => {
-      record("listWorkers", request);
-      return ok({
+    sendToWorker: async () => ok({ sent: true }),
+    listWorkers: async (request) =>
+      ok({
         workers: state.workers.filter(
           (worker) => worker.labels.factory_id === request.factoryId && worker.labels.owner_app === "mstar-factory",
         ),
-      });
-    },
+      }),
     readWorker: async (request) => {
-      record("readWorker", request);
       if (request.address !== WORKER_ADDRESS) return { ok: false, code: "WORKER_NOT_FOUND" };
       return ok({ text: "worker t7 output: badge added" });
     },
     killWorker: async (request) => {
-      record("killWorker", request);
       const index = state.workers.findIndex((worker) => worker.address === request.address);
       if (index < 0) return { ok: false, code: "WORKER_NOT_FOUND" };
       const worker = state.workers[index]!;
@@ -301,7 +267,6 @@ test(
         dispatchId: formatDispatchId(FACTORY, "o1", "c1", 1),
         workerProfile: "omp",
       } as const;
-      expect(context.dispatchId).toBe("factory-1/o1/c1/1");
       const outcome = await hub.dispatchIntent(FACTORY, context, dispatchText("c1", "Add a badge"));
       expect(outcome).toEqual({
         ok: true,
@@ -436,74 +401,6 @@ test(
       for (const term of FORBIDDEN_COPY) expect(observable).not.toContain(term);
     } finally {
       await hub.dispose();
-    }
-  },
-  30_000,
-);
-
-test(
-  "the real factory-exec NSHM probes hc and mounts, verifies and detaches a Git repository",
-  async () => {
-    const port = createFactoryExec();
-    const version = await port.probeHcVersion();
-    if (!version.ok) {
-      // CI runners have no hc binary; the Rust TempGit/Scratch-HC tests cover that path.
-      expect(version.code).toBe("HC_NOT_INSTALLED");
-      console.log("skipping real NSHM hc integration: hc is not installed");
-      return;
-    }
-    expect(version.value.version).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(version.value.minVersion).toBe("0.1.22");
-    const [major = 0, minor = 0, patch = 0] = version.value.version.split(".").map(Number);
-    expect(major > 0 || minor > 1 || (minor === 1 && patch >= 22)).toBe(true);
-
-    let tempDir: string | null = null;
-    let repoPath = resolve("../..");
-    if (typeof process.run === "function") {
-      const dir = `/tmp/mf-hc-it-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
-      try {
-        await mkdir(dir, { recursive: true });
-        await writeFile(`${dir}/.gitignore`, ".mstar/\n");
-        const git = (args: string[]) => process.run("git", ["-C", dir, ...args]);
-        await git(["init", "-q", "-b", "main"]);
-        await git([
-          "-c",
-          "user.name=fixture",
-          "-c",
-          "user.email=fixture@example.invalid",
-          "commit",
-          "-q",
-          "--allow-empty",
-          "-m",
-          "init",
-        ]);
-        tempDir = dir;
-        repoPath = dir;
-      } catch {
-        // Headless nsh test grants no fs write root or process execution; fall back to the checkout root.
-        tempDir = null;
-      }
-    }
-    try {
-      const attached = await port.attachRepo(repoPath);
-      expect(attached.ok).toBe(true);
-      if (!attached.ok) return;
-      expect(attached.value.repoHandle).toMatch(/^repo_[0-9a-f]{16}$/);
-      expect(attached.value.ignoresMstar).toBe(true);
-      expect(attached.value.headCommit).toMatch(/^[0-9a-f]{40}$/);
-      try {
-        expect(await port.verifyRepo(attached.value.repoHandle)).toEqual({ ok: true, value: attached.value });
-      } finally {
-        expect(await port.detachRepo(attached.value.repoHandle)).toEqual({ ok: true, value: { detached: true } });
-      }
-    } finally {
-      if (tempDir !== null) {
-        try {
-          await process.run("rm", ["-rf", tempDir]);
-        } catch {
-          // Best effort: the temp directory lives under /tmp and is removed when permissions allow.
-        }
-      }
     }
   },
   30_000,

@@ -5,12 +5,19 @@ import {
   createOutboxIngestor,
   DEFAULT_OUTBOX_POLL_MS,
   parseOutboxEnvelope,
+  type OutboxIngestor,
+  type OutboxIngestorOptions,
 } from "./outbox-ingest";
 
 function fakeGate(options: { readonly throwOnEventId?: string; readonly throwOnFlush?: () => boolean; readonly dropL2?: boolean } = {}) {
   const ingested: AttentionEventInput[] = [];
   const queued: AttentionEventInput[] = [];
   let flushCount = 0;
+  const card = (i: AttentionEventInput, tier: "L1" | "L2", at?: number) => ({
+    eventId: i.dedupeKey ?? "e", cardId: i.cardId ?? i.dedupeKey ?? "c", dedupeKey: i.dedupeKey ?? "d",
+    sessionKey: i.sessionKey, factoryId: i.factoryId ?? null, source: i.source, eventType: i.eventType,
+    tier, summary: i.summary ?? "", count: 1, firstAt: at ?? 0, lastAt: at ?? 0,
+  });
   const gate: AttentionGate = {
     ingest(input) {
       if (options.throwOnEventId && input.dedupeKey?.includes(options.throwOnEventId)) {
@@ -32,81 +39,74 @@ function fakeGate(options: { readonly throwOnEventId?: string; readonly throwOnF
       if (options.throwOnFlush?.()) {
         throw new Error("simulated flush crash before hub_inbox commit");
       }
-      const l1Feed = batch
-        .filter((i) => (i.explicitTier ?? "L1") === "L1")
-        .map((i) => ({
-          eventId: i.dedupeKey ?? "e",
-          cardId: i.cardId ?? i.dedupeKey ?? "c",
-          dedupeKey: i.dedupeKey ?? "d",
-          sessionKey: i.sessionKey,
-          factoryId: i.factoryId ?? null,
-          source: i.source,
-          eventType: i.eventType,
-          tier: "L1" as const,
-          summary: i.summary ?? "",
-          count: 1,
-          firstAt: at ?? 0,
-          lastAt: at ?? 0,
-        }));
-      const l2Interrupts = options.dropL2
-        ? []
-        : batch
-            .filter((i) => i.explicitTier === "L2")
-            .map((i) => ({
-              eventId: i.dedupeKey ?? "e",
-              cardId: i.cardId ?? i.dedupeKey ?? "c",
-              dedupeKey: i.dedupeKey ?? "d",
-              sessionKey: i.sessionKey,
-              factoryId: i.factoryId ?? null,
-              source: i.source,
-              eventType: i.eventType,
-              tier: "L2" as const,
-              summary: i.summary ?? "",
-              count: 1,
-              firstAt: at ?? 0,
-              lastAt: at ?? 0,
-            }));
       return {
         flushedAt: at ?? 0,
         l0Projections: [],
-        l1Feed,
-        l2Interrupts,
+        l1Feed: batch
+          .filter((i) => (i.explicitTier ?? "L1") === "L1")
+          .map((i) => card(i, "L1", at)),
+        l2Interrupts: options.dropL2
+          ? []
+          : batch.filter((i) => i.explicitTier === "L2").map((i) => card(i, "L2", at)),
         suppressedCount: 0,
       };
     },
     pendingCount: () => queued.length,
     stats: () => ({
-      received: ingested.length,
-      l0: 0,
-      l1: 0,
-      l2: 0,
-      suppressed: 0,
-      coalesced: 0,
-      modelCalls: 0,
+      received: ingested.length, l0: 0, l1: 0, l2: 0, suppressed: 0, coalesced: 0, modelCalls: 0,
     }),
   };
   return { gate, ingested, getFlushCount: () => flushCount };
 }
 
 function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
+  const failed = async () => ({ ok: false as const, code: "IO_FAILED" as const });
   return {
-    attachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    rehydrateRepos: async () => ({ ok: false, code: "IO_FAILED" }),
-    verifyRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    detachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    createWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    openWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    worktreeStatus: async () => ({ ok: false, code: "IO_FAILED" }),
-    diffSummary: async () => ({ ok: false, code: "IO_FAILED" }),
-    worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
-    removeWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    probeHcVersion: async () => ({ ok: false, code: "IO_FAILED" }),
-    sendToWorker: async () => ({ ok: false, code: "IO_FAILED" }),
-    listWorkers: async () => ({ ok: false, code: "IO_FAILED" }),
-    readWorker: async () => ({ ok: false, code: "IO_FAILED" }),
-    killWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    attachRepo: failed, rehydrateRepos: failed, verifyRepo: failed, detachRepo: failed,
+    createWorktree: failed, openWorktree: failed, worktreeStatus: failed, diffSummary: failed,
+    worktreeHead: failed, removeWorktree: failed, probeHcVersion: failed, sendToWorker: failed,
+    listWorkers: failed, readWorker: failed, killWorker: failed,
     ...overrides,
   };
+}
+
+interface OutboxFile {
+  readonly fileName: string;
+  readonly content: string;
+  readonly bytes: number;
+}
+
+function outboxFile(fileName: string, envelope: Record<string, unknown>, bytes = 80): OutboxFile {
+  return { fileName, content: JSON.stringify(envelope), bytes };
+}
+
+function scanExec(
+  files: () => readonly OutboxFile[],
+  acked: string[][],
+  overrides: Partial<FactoryExecPort> = {},
+): FactoryExecPort {
+  return fakeExec({
+    scanOutbox: async () => ({ ok: true, value: { files: files() } }),
+    ackOutbox: async (req) => {
+      acked.push([...req.fileNames]);
+      return { ok: true, value: { acked: req.fileNames } };
+    },
+    ...overrides,
+  });
+}
+
+function ingestorOn(
+  exec: FactoryExecPort,
+  gate: AttentionGate,
+  extra: Partial<OutboxIngestorOptions> = {},
+): OutboxIngestor {
+  return createOutboxIngestor({
+    factoryExec: exec,
+    factoryId: "f1",
+    outboxDir: "/outbox",
+    attentionGate: gate,
+    ...extra,
+  });
 }
 
 test("parseOutboxEnvelope validates schema, defaults dedupeKey, and extracts nested prRef", () => {
@@ -125,20 +125,14 @@ test("parseOutboxEnvelope validates schema, defaults dedupeKey, and extracts nes
     expect(valid.value.dedupeKey).toBe("outbox:f1:e1");
   }
 
-  expect(parseOutboxEnvelope("not json")).toMatchObject({ ok: false, code: "INVALID_JSON" });
-  expect(
-    parseOutboxEnvelope(JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "unknown", summary: "x" })),
-  ).toMatchObject({ ok: false, code: "INVALID_KIND" });
-  expect(
-    parseOutboxEnvelope(
-      JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "report", summary: "x", tier: "L9" }),
-    ),
-  ).toMatchObject({ ok: false, code: "INVALID_TIER" });
-  expect(
-    parseOutboxEnvelope(
-      JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "report", summary: "x", prRef: "bad\nref" }),
-    ),
-  ).toMatchObject({ ok: false, code: "INVALID_PR_REF" });
+  for (const [raw, code] of [
+    ["not json", "INVALID_JSON"],
+    [JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "unknown", summary: "x" }), "INVALID_KIND"],
+    [JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "report", summary: "x", tier: "L9" }), "INVALID_TIER"],
+    [JSON.stringify({ eventId: "e1", factoryId: "f1", kind: "report", summary: "x", prRef: "bad\nref" }), "INVALID_PR_REF"],
+  ] as const) {
+    expect(parseOutboxEnvelope(raw)).toMatchObject({ ok: false, code });
+  }
 });
 
 test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, and deduplicates", async () => {
@@ -150,46 +144,14 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
   let stoppedWatch = "";
   let cleared = 0;
 
-  let files = [
-    {
-      fileName: "good.json",
-      content: JSON.stringify({
-        eventId: "e1",
-        factoryId: "f1",
-        kind: "report",
-        summary: "Phase done",
-        prRef: "org/repo#7",
-      }),
-      bytes: 100,
-    },
-    {
-      fileName: "bad.json",
-      content: "{broken",
-      bytes: 7,
-    },
-    {
-      fileName: "callback-fail.json",
-      content: JSON.stringify({
-        eventId: "e-cb-fail",
-        factoryId: "f1",
-        kind: "milestone",
-        summary: "Retry me",
-      }),
-      bytes: 80,
-    },
-    {
-      fileName: "gate-crash.json",
-      content: JSON.stringify({
-        eventId: "e-crash",
-        factoryId: "f1",
-        kind: "blocked",
-        summary: "Gate throws",
-      }),
-      bytes: 80,
-    },
+  let files: OutboxFile[] = [
+    outboxFile("good.json", { eventId: "e1", factoryId: "f1", kind: "report", summary: "Phase done", prRef: "org/repo#7" }, 100),
+    { fileName: "bad.json", content: "{broken", bytes: 7 },
+    outboxFile("callback-fail.json", { eventId: "e-cb-fail", factoryId: "f1", kind: "milestone", summary: "Retry me" }),
+    outboxFile("gate-crash.json", { eventId: "e-crash", factoryId: "f1", kind: "blocked", summary: "Gate throws" }),
   ];
 
-  const exec = fakeExec({
+  const exec = scanExec(() => files, ackedBatches, {
     startOutboxWatch: async () => ({
       ok: true,
       value: { watchId: "w_out", kind: "outbox", factoryId: "f1" },
@@ -202,23 +164,14 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
         dropped: 0,
       },
     }),
-    scanOutbox: async () => ({ ok: true, value: { files } }),
-    ackOutbox: async (req) => {
-      ackedBatches.push([...req.fileNames]);
-      return { ok: true, value: { acked: req.fileNames } };
-    },
     stopWatch: async (req) => {
       stoppedWatch = req?.watchId ?? "";
       return { ok: true, value: { stopped: true, count: 1 } };
     },
   });
 
-  const ingestor = createOutboxIngestor({
-    factoryExec: exec,
-    factoryId: "f1",
-    outboxDir: "/outbox",
+  const ingestor = ingestorOn(exec, gate, {
     pollIntervalMs: 9_999, // clamped below 5_000 ms
-    attentionGate: gate,
     onEnvelope: async (envelope) => {
       if (envelope.eventId === "e-cb-fail") return false;
       committed.push(envelope.eventId);
@@ -236,14 +189,7 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
   expect(started.pollIntervalMs).toBeLessThan(5_000);
 
   const summary1 = await ingestor.scanOnce();
-  expect(summary1).toEqual({
-    scanned: 4,
-    ingested: 1,
-    duplicates: 0,
-    quarantined: 1,
-    failed: 2,
-    acked: 1,
-  });
+  expect(summary1).toEqual({ scanned: 4, ingested: 1, duplicates: 0, quarantined: 1, failed: 2, acked: 1 });
   expect(ackedBatches).toEqual([["good.json"]]);
   expect(quarantined).toEqual(["bad.json"]);
   expect(ingested[0]?.deliverableRef).toBe("org/repo#7");
@@ -251,14 +197,7 @@ test("ingestor enforces crash-safety ack invariant, quarantines malformed JSON, 
   // Re-delivering good.json deduplicates cleanly and acks without re-ingesting.
   files = [files[0]!];
   const summary2 = await ingestor.scanOnce();
-  expect(summary2).toEqual({
-    scanned: 1,
-    ingested: 0,
-    duplicates: 1,
-    quarantined: 0,
-    failed: 0,
-    acked: 1,
-  });
+  expect(summary2).toEqual({ scanned: 1, ingested: 0, duplicates: 1, quarantined: 0, failed: 0, acked: 1 });
   expect(committed.filter((id) => id === "e1")).toHaveLength(1);
 
   await ingestor.stop();
@@ -273,55 +212,21 @@ test("leaves files unacked on disk when flush fails before DB commit and retries
   const { gate, getFlushCount } = fakeGate({ throwOnFlush: () => failFlush });
   const ackedBatches: string[][] = [];
   const files = [
-    {
-      fileName: "pending.json",
-      content: JSON.stringify({
-        eventId: "e-retry",
-        factoryId: "f1",
-        kind: "report",
-        summary: "Must survive flush crash",
-      }),
-      bytes: 90,
-    },
+    outboxFile("pending.json", { eventId: "e-retry", factoryId: "f1", kind: "report", summary: "Must survive flush crash" }, 90),
   ];
-  const exec = fakeExec({
-    scanOutbox: async () => ({ ok: true, value: { files } }),
-    ackOutbox: async (req) => {
-      ackedBatches.push([...req.fileNames]);
-      return { ok: true, value: { acked: req.fileNames } };
-    },
-  });
-  const ingestor = createOutboxIngestor({
-    factoryExec: exec,
-    factoryId: "f1",
-    outboxDir: "/outbox",
-    attentionGate: gate,
-  });
+  const exec = scanExec(() => files, ackedBatches);
+  const ingestor = ingestorOn(exec, gate);
 
   // First scan: flush throws -> ZERO acks, file stays on disk, dedupeKey NOT poisoned.
   const first = await ingestor.scanOnce();
-  expect(first).toEqual({
-    scanned: 1,
-    ingested: 0,
-    duplicates: 0,
-    quarantined: 0,
-    failed: 1,
-    acked: 0,
-  });
+  expect(first).toEqual({ scanned: 1, ingested: 0, duplicates: 0, quarantined: 0, failed: 1, acked: 0 });
   expect(ackedBatches).toEqual([]);
   expect(getFlushCount()).toBe(1);
 
   // Second scan: flush succeeds -> now acked once.
   failFlush = false;
   const second = await ingestor.scanOnce();
-  expect(second).toEqual({
-    scanned: 1,
-    ingested: 1,
-    duplicates: 0,
-    quarantined: 0,
-    failed: 0,
-    acked: 1,
-  });
+  expect(second).toEqual({ scanned: 1, ingested: 1, duplicates: 0, quarantined: 0, failed: 0, acked: 1 });
   expect(ackedBatches).toEqual([["pending.json"]]);
   expect(getFlushCount()).toBe(2);
 });
@@ -329,55 +234,16 @@ test("leaves files unacked on disk when flush fails before DB commit and retries
 test("does not ack unconfirmed L2 items dropped by flush and honors persistent isDuplicate", async () => {
   const { gate } = fakeGate({ dropL2: true });
   const ackedBatches: string[][] = [];
-  const exec = fakeExec({
-    scanOutbox: async () => ({
-      ok: true,
-      value: {
-        files: [
-          {
-            fileName: "l2.json",
-            content: JSON.stringify({
-              eventId: "e-l2",
-              factoryId: "f1",
-              kind: "blocked",
-              summary: "Needs human",
-            }),
-            bytes: 80,
-          },
-          {
-            fileName: "seen.json",
-            content: JSON.stringify({
-              eventId: "e-seen",
-              factoryId: "f1",
-              kind: "report",
-              summary: "Already in hub_inbox before restart",
-            }),
-            bytes: 90,
-          },
-        ],
-      },
-    }),
-    ackOutbox: async (req) => {
-      ackedBatches.push([...req.fileNames]);
-      return { ok: true, value: { acked: req.fileNames } };
-    },
-  });
-  const ingestor = createOutboxIngestor({
-    factoryExec: exec,
-    factoryId: "f1",
-    outboxDir: "/outbox",
-    attentionGate: gate,
+  const files = [
+    outboxFile("l2.json", { eventId: "e-l2", factoryId: "f1", kind: "blocked", summary: "Needs human" }),
+    outboxFile("seen.json", { eventId: "e-seen", factoryId: "f1", kind: "report", summary: "Already in hub_inbox before restart" }, 90),
+  ];
+  const exec = scanExec(() => files, ackedBatches);
+  const ingestor = ingestorOn(exec, gate, {
     isDuplicate: (key) => key === "outbox:f1:e-seen",
   });
   const summary = await ingestor.scanOnce();
-  expect(summary).toEqual({
-    scanned: 2,
-    ingested: 0,
-    duplicates: 1,
-    quarantined: 0,
-    failed: 1,
-    acked: 1,
-  });
+  expect(summary).toEqual({ scanned: 2, ingested: 0, duplicates: 1, quarantined: 0, failed: 1, acked: 1 });
   expect(ackedBatches).toEqual([["seen.json"]]);
 });
 
@@ -386,41 +252,15 @@ test("deduplicates same-scan duplicate outbox envelopes after flush confirmation
   const { gate, ingested } = fakeGate({ throwOnFlush: () => failFlush });
   const ackedBatches: string[][] = [];
   const files = [
-    {
-      fileName: "a.json",
-      content: JSON.stringify({ eventId: "e-dup", factoryId: "f1", kind: "report", summary: "First" }),
-      bytes: 70,
-    },
-    {
-      fileName: "b.json",
-      content: JSON.stringify({ eventId: "e-dup", factoryId: "f1", kind: "report", summary: "Second" }),
-      bytes: 71,
-    },
+    outboxFile("a.json", { eventId: "e-dup", factoryId: "f1", kind: "report", summary: "First" }, 70),
+    outboxFile("b.json", { eventId: "e-dup", factoryId: "f1", kind: "report", summary: "Second" }, 71),
   ];
-  const exec = fakeExec({
-    scanOutbox: async () => ({ ok: true, value: { files } }),
-    ackOutbox: async (req) => {
-      ackedBatches.push([...req.fileNames]);
-      return { ok: true, value: { acked: req.fileNames } };
-    },
-  });
-  const ingestor = createOutboxIngestor({
-    factoryExec: exec,
-    factoryId: "f1",
-    outboxDir: "/outbox",
-    attentionGate: gate,
-  });
+  const exec = scanExec(() => files, ackedBatches);
+  const ingestor = ingestorOn(exec, gate);
 
   // Flush failure leaves BOTH files unacked.
   const first = await ingestor.scanOnce();
-  expect(first).toEqual({
-    scanned: 2,
-    ingested: 0,
-    duplicates: 0,
-    quarantined: 0,
-    failed: 2,
-    acked: 0,
-  });
+  expect(first).toEqual({ scanned: 2, ingested: 0, duplicates: 0, quarantined: 0, failed: 2, acked: 0 });
   expect(ackedBatches).toEqual([]);
   expect(ingested).toHaveLength(1);
   expect(ingested[0]?.summary).toBe("First");
@@ -428,14 +268,7 @@ test("deduplicates same-scan duplicate outbox envelopes after flush confirmation
   // Retry succeeds: first is ingested, second is counted as duplicate, both acked.
   failFlush = false;
   const second = await ingestor.scanOnce();
-  expect(second).toEqual({
-    scanned: 2,
-    ingested: 1,
-    duplicates: 1,
-    quarantined: 0,
-    failed: 0,
-    acked: 2,
-  });
+  expect(second).toEqual({ scanned: 2, ingested: 1, duplicates: 1, quarantined: 0, failed: 0, acked: 2 });
   expect(ackedBatches).toEqual([["a.json", "b.json"]]);
   expect(ingested).toHaveLength(2);
   expect(ingested[1]?.summary).toBe("First");
@@ -464,47 +297,25 @@ test("carries top-level bundleId, cardId and prRef through parse and gate ingest
 
   const { gate, ingested } = fakeGate();
   const acked: string[][] = [];
-  const exec = fakeExec({
-    scanOutbox: async () => ({
-      ok: true,
-      value: {
-        files: [
-          {
-            fileName: "decision-405.json",
-            content: JSON.stringify({
-              eventId: "evt-405",
-              cardId: "card-405",
-              factoryId: "f1",
-              kind: "decision",
-              summary: "Ship v0.5?",
-              bundleId: "bundle-405",
-              prRef: "org/repo#405",
-            }),
-            bytes: 180,
-          },
-        ],
+  const files = [
+    outboxFile(
+      "decision-405.json",
+      {
+        eventId: "evt-405",
+        cardId: "card-405",
+        factoryId: "f1",
+        kind: "decision",
+        summary: "Ship v0.5?",
+        bundleId: "bundle-405",
+        prRef: "org/repo#405",
       },
-    }),
-    ackOutbox: async (request) => {
-      acked.push([...request.fileNames]);
-      return { ok: true, value: { acked: request.fileNames } };
-    },
-  });
-  const ingestor = createOutboxIngestor({
-    factoryExec: exec,
-    factoryId: "f1",
-    outboxDir: "/outbox",
-    attentionGate: gate,
-  });
+      180,
+    ),
+  ];
+  const exec = scanExec(() => files, acked);
+  const ingestor = ingestorOn(exec, gate);
   const summary = await ingestor.scanOnce();
-  expect(summary).toEqual({
-    scanned: 1,
-    ingested: 1,
-    duplicates: 0,
-    quarantined: 0,
-    failed: 0,
-    acked: 1,
-  });
+  expect(summary).toEqual({ scanned: 1, ingested: 1, duplicates: 0, quarantined: 0, failed: 0, acked: 1 });
   expect(acked).toEqual([["decision-405.json"]]);
   expect(ingested).toHaveLength(1);
   expect(ingested[0]).toMatchObject({

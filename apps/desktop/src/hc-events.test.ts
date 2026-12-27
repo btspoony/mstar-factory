@@ -23,77 +23,49 @@ function fakeGate() {
       };
     },
     readyToFlush: () => false,
-    flush: () => ({
-      flushedAt: 0,
-      l0Projections: [],
-      l1Feed: [],
-      l2Interrupts: [],
-      suppressedCount: 0,
-    }),
+    flush: () => ({ flushedAt: 0, l0Projections: [], l1Feed: [], l2Interrupts: [], suppressedCount: 0 }),
     pendingCount: () => 0,
     stats: () => ({
-      received: ingested.length,
-      l0: 0,
-      l1: 0,
-      l2: 0,
-      suppressed: 0,
-      coalesced: 0,
-      modelCalls: 0,
+      received: ingested.length, l0: 0, l1: 0, l2: 0, suppressed: 0, coalesced: 0, modelCalls: 0,
     }),
   };
   return { gate, ingested };
 }
 
 function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
+  const failed = async () => ({ ok: false as const, code: "IO_FAILED" as const });
   return {
-    attachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    rehydrateRepos: async () => ({ ok: false, code: "IO_FAILED" }),
-    verifyRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    detachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    createWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    openWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    worktreeStatus: async () => ({ ok: false, code: "IO_FAILED" }),
-    diffSummary: async () => ({ ok: false, code: "IO_FAILED" }),
-    worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
-    removeWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    probeHcVersion: async () => ({ ok: false, code: "IO_FAILED" }),
-    sendToWorker: async () => ({ ok: false, code: "IO_FAILED" }),
-    listWorkers: async () => ({ ok: false, code: "IO_FAILED" }),
-    readWorker: async () => ({ ok: false, code: "IO_FAILED" }),
-    killWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    attachRepo: failed, rehydrateRepos: failed, verifyRepo: failed, detachRepo: failed,
+    createWorktree: failed, openWorktree: failed, worktreeStatus: failed, diffSummary: failed,
+    worktreeHead: failed, removeWorktree: failed, probeHcVersion: failed, sendToWorker: failed,
+    listWorkers: failed, readWorker: failed, killWorker: failed,
     ...overrides,
   };
 }
 
 test("isShellFallbackArgv detects bare login shells and env-wrapped shells", () => {
-  expect(isShellFallbackArgv(["/bin/zsh", "-l"])).toBe(true);
-  expect(isShellFallbackArgv(["-zsh"])).toBe(true);
-  expect(isShellFallbackArgv(["bash"])).toBe(true);
-  expect(isShellFallbackArgv(["sh", "-c"])).toBe(true);
-  expect(isShellFallbackArgv(["fish"])).toBe(true);
-  expect(isShellFallbackArgv(["dash"])).toBe(true);
-  expect(isShellFallbackArgv(["pwsh", "-NoLogo"])).toBe(true);
-  expect(isShellFallbackArgv(["powershell"])).toBe(true);
-  expect(isShellFallbackArgv(["cmd.exe"])).toBe(true);
-  expect(isShellFallbackArgv(["env", "FOO=bar", "/bin/zsh", "-l"])).toBe(true);
-
-  expect(isShellFallbackArgv(["codex", "--no-daemon"])).toBe(false);
-  expect(isShellFallbackArgv(["omp"])).toBe(false);
-  expect(isShellFallbackArgv(["claude"])).toBe(false);
-  expect(isShellFallbackArgv(["env", "MINDCORE_TENANT=t1", "codex", "--no-daemon"])).toBe(false);
-  expect(isShellFallbackArgv([])).toBe(false);
+  const shells = [
+    ["/bin/zsh", "-l"], ["-zsh"], ["bash"], ["sh", "-c"], ["fish"], ["dash"], ["pwsh", "-NoLogo"],
+    ["powershell"], ["cmd.exe"], ["env", "FOO=bar", "/bin/zsh", "-l"],
+  ];
+  const agents = [
+    ["codex", "--no-daemon"], ["omp"], ["claude"], ["env", "MINDCORE_TENANT=t1", "codex", "--no-daemon"], [],
+  ];
+  for (const argv of shells) expect(isShellFallbackArgv(argv)).toBe(true);
+  for (const argv of agents) expect(isShellFallbackArgv(argv)).toBe(false);
 });
 
 test("isTitleSpinnerNoise filters Codex/OMP title and spinner churn without dropping foreground/restarted", () => {
-  expect(isTitleSpinnerNoise({ type: "title", title: "⠋ working" })).toBe(true);
-  expect(isTitleSpinnerNoise({ type: "terminal.title", title: "Codex" })).toBe(true);
-  expect(isTitleSpinnerNoise({ type: "spinner", text: "⠹" })).toBe(true);
-  expect(isTitleSpinnerNoise({ type: "output", text: "\u001b[2K⠋⠙⠹" })).toBe(true);
-
-  expect(isTitleSpinnerNoise({ type: "foreground", address: "t1" })).toBe(false);
-  expect(isTitleSpinnerNoise({ type: "restarted", address: "t1", argv: ["/bin/zsh", "-l"] })).toBe(false);
-  expect(isTitleSpinnerNoise({ type: "idle", address: "t1" })).toBe(false);
-  expect(isTitleSpinnerNoise({ type: "exited", address: "t1" })).toBe(false);
+  const noise = [
+    { type: "title", title: "⠋ working" }, { type: "terminal.title", title: "Codex" },
+    { type: "spinner", text: "⠹" }, { type: "output", text: "\u001b[2K⠋⠙⠹" },
+  ];
+  const significant = [
+    { type: "foreground", address: "t1" }, { type: "restarted", address: "t1", argv: ["/bin/zsh", "-l"] },
+    { type: "idle", address: "t1" }, { type: "exited", address: "t1" },
+  ];
+  for (const event of noise) expect(isTitleSpinnerNoise(event)).toBe(true);
+  for (const event of significant) expect(isTitleSpinnerNoise(event)).toBe(false);
 });
 
 test("verifyInitialDispatch enforces first_message.sent ONLY for template runs", () => {
@@ -204,15 +176,16 @@ test("consumer drops title churn before AttentionGate, handles foreground as L0,
   expect(timeouts).toHaveLength(1);
   expect(timeouts[0]?.requiredWaitMs).toBe(10_000);
 
-  const stats = consumer.stats();
-  expect(stats.totalEvents).toBe(5);
-  expect(stats.titleNoiseFiltered).toBe(2);
-  expect(stats.foregroundSeen).toBe(1);
-  expect(stats.shellFallbacks).toBe(1);
-  expect(stats.forwarded).toBe(1);
-  expect(stats.dropped).toBe(2);
-  expect(stats.readinessTimeouts).toBe(1);
-  expect(stats.modelCalls).toBe(0);
+  expect(consumer.stats()).toMatchObject({
+    totalEvents: 5,
+    titleNoiseFiltered: 2,
+    foregroundSeen: 1,
+    shellFallbacks: 1,
+    forwarded: 1,
+    dropped: 2,
+    readinessTimeouts: 1,
+    modelCalls: 0,
+  });
 
   await consumer.stop();
   await consumer.stop();

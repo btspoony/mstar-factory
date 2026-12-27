@@ -2,8 +2,6 @@ import { expect, test } from "nsh/test";
 import { resolve } from "path";
 import {
   createFactoryExec,
-  FACTORY_EXEC_CODES,
-  MINDCORE_ENV_KEYS,
   type AttachedRepo,
   type CreateWorktreeRequest,
   type FactoryExecNativeModule,
@@ -29,118 +27,87 @@ const WORKTREE: WorktreeInfo = {
   identity: { dev: 1, ino: 2, birthtimeMs: 3 },
 };
 
+const ok = (value: unknown) => JSON.stringify({ ok: true, value });
+
 function fakeNative(overrides: Partial<FactoryExecNativeModule> = {}) {
   const calls: { readonly method: string; readonly args: readonly unknown[] }[] = [];
   const defaults: FactoryExecNativeModule = {
-    attachRepo: async () => JSON.stringify({ ok: true, value: ATTACHED }),
-    rehydrateRepos: async () => JSON.stringify({ ok: true, value: { results: [] } }),
-    verifyRepo: async () => JSON.stringify({ ok: true, value: ATTACHED }),
-    detachRepo: async () => JSON.stringify({ ok: true, value: { detached: true } }),
-    createWorktree: async () => JSON.stringify({ ok: true, value: WORKTREE }),
-    openWorktree: async () => JSON.stringify({ ok: true, value: WORKTREE }),
-    worktreeStatus: async () => JSON.stringify({ ok: true, value: { text: "" } }),
-    diffSummary: async () => JSON.stringify({ ok: true, value: { statText: "" } }),
-    worktreeHead: async () => JSON.stringify({ ok: true, value: { head: BASE_HEAD } }),
-    removeWorktree: async () => JSON.stringify({ ok: true, value: { removed: true } }),
-    probeHcVersion: async () =>
-      JSON.stringify({ ok: true, value: { version: "0.1.23", minVersion: "0.1.22", capabilities: [] } }),
-    sendToWorker: async () => JSON.stringify({ ok: true, value: { sent: true } }),
-    listWorkers: async () => JSON.stringify({ ok: true, value: { workers: [] } }),
-    readWorker: async () => JSON.stringify({ ok: true, value: { text: "" } }),
-    killWorker: async () => JSON.stringify({ ok: true, value: { killed: true, state: "finished" } }),
+    attachRepo: async () => ok(ATTACHED),
+    rehydrateRepos: async () => ok({ results: [] }),
+    verifyRepo: async () => ok(ATTACHED),
+    detachRepo: async () => ok({ detached: true }),
+    createWorktree: async () => ok(WORKTREE),
+    openWorktree: async () => ok(WORKTREE),
+    worktreeStatus: async () => ok({ text: "" }),
+    diffSummary: async () => ok({ statText: "" }),
+    worktreeHead: async () => ok({ head: BASE_HEAD }),
+    removeWorktree: async () => ok({ removed: true }),
+    probeHcVersion: async () => ok({ version: "0.1.23", minVersion: "0.1.22", capabilities: [] }),
+    sendToWorker: async () => ok({ sent: true }),
+    listWorkers: async () => ok({ workers: [] }),
+    readWorker: async () => ok({ text: "" }),
+    killWorker: async () => ok({ killed: true, state: "finished" }),
     runSession: async () =>
-      JSON.stringify({
-        ok: true,
-        value: {
-          address: "t9",
-          name: "mf-orche",
-          profile: "codex",
-          mode: "interactive",
-          state: "live",
-          keep: true,
-          readyWaitMs: 10000,
-          isTemplateRun: false,
-          firstMessageSent: null,
-          labels: { session_role: "orche", owner_app: "mstar-factory" },
-        },
+      ok({
+        address: "t9",
+        name: "mf-orche",
+        profile: "codex",
+        mode: "interactive",
+        state: "live",
+        keep: true,
+        readyWaitMs: 10000,
+        isTemplateRun: false,
+        firstMessageSent: null,
+        labels: { session_role: "orche", owner_app: "mstar-factory" },
       }),
     getWorker: async () =>
-      JSON.stringify({
-        ok: true,
-        value: {
-          address: "t9",
-          name: "mf-orche",
-          state: "live",
-          status: "idle",
-          turn: 1,
-          argv: ["codex", "--no-daemon"],
-          shellFallback: false,
-          labels: {},
-        },
+      ok({
+        address: "t9",
+        name: "mf-orche",
+        state: "live",
+        status: "idle",
+        turn: 1,
+        argv: ["codex", "--no-daemon"],
+        shellFallback: false,
+        labels: {},
       }),
-    rmWorker: async () => JSON.stringify({ ok: true, value: { removed: true } }),
-    startHcEvents: async () => JSON.stringify({ ok: true, value: { subscriptionId: "sub_1", maxBuffer: 64 } }),
-    drainHcEvents: async () =>
-      JSON.stringify({
-        ok: true,
-        value: { subscriptionId: "sub_1", events: [], dropped: 0, closed: false },
-      }),
-    stopHcEvents: async () => JSON.stringify({ ok: true, value: { stopped: true, count: 1 } }),
-    startOutboxWatch: async () =>
-      JSON.stringify({ ok: true, value: { watchId: "w_1", kind: "outbox", factoryId: "f1" } }),
-    startMstarWatch: async () =>
-      JSON.stringify({ ok: true, value: { watchId: "w_2", kind: "mstar", watchedSubdirs: ["notes"] } }),
-    drainWatchEvents: async () =>
-      JSON.stringify({ ok: true, value: { watchId: "w_1", events: [], dropped: 0 } }),
-    stopWatch: async () => JSON.stringify({ ok: true, value: { stopped: true, count: 1 } }),
-    scanOutbox: async () => JSON.stringify({ ok: true, value: { files: [] } }),
-    ackOutbox: async () => JSON.stringify({ ok: true, value: { acked: [] } }),
-    mstarStatusSnapshot: async () =>
-      JSON.stringify({ ok: true, value: { supported: true, fallbackRequired: false, data: { ok: true } } }),
-    mstarViewList: async () => JSON.stringify({ ok: true, value: { data: [] } }),
-    mstarViewDecisions: async () => JSON.stringify({ ok: true, value: { data: [] } }),
+    rmWorker: async () => ok({ removed: true }),
+    startHcEvents: async () => ok({ subscriptionId: "sub_1", maxBuffer: 64 }),
+    drainHcEvents: async () => ok({ subscriptionId: "sub_1", events: [], dropped: 0, closed: false }),
+    stopHcEvents: async () => ok({ stopped: true, count: 1 }),
+    startOutboxWatch: async () => ok({ watchId: "w_1", kind: "outbox", factoryId: "f1" }),
+    startMstarWatch: async () => ok({ watchId: "w_2", kind: "mstar", watchedSubdirs: ["notes"] }),
+    drainWatchEvents: async () => ok({ watchId: "w_1", events: [], dropped: 0 }),
+    stopWatch: async () => ok({ stopped: true, count: 1 }),
+    scanOutbox: async () => ok({ files: [] }),
+    ackOutbox: async () => ok({ acked: [] }),
+    mstarStatusSnapshot: async () => ok({ supported: true, fallbackRequired: false, data: { ok: true } }),
+    mstarViewList: async () => ok({ data: [] }),
+    mstarViewDecisions: async () => ok({ data: [] }),
     mstarViewServeStart: async () =>
-      JSON.stringify({
-        ok: true,
-        value: { serverKey: "srv_1", origin: "http://127.0.0.1:43123", token: "tok_abc", reused: false },
-      }),
-    mstarViewServeStop: async () => JSON.stringify({ ok: true, value: { stopped: true, count: 1 } }),
-    mstarViewDecide: async () => JSON.stringify({ ok: true, value: { data: { decided: true } } }),
+      ok({ serverKey: "srv_1", origin: "http://127.0.0.1:43123", token: "tok_abc", reused: false }),
+    mstarViewServeStop: async () => ok({ stopped: true, count: 1 }),
+    mstarViewDecide: async () => ok({ data: { decided: true } }),
     listAllHcTerminals: async () =>
-      JSON.stringify({
-        ok: true,
-        value: {
-          machines: [{ name: "local-mini", state: "connected" }],
-          terminals: [
-            {
-              address: "local-mini/t4c",
-              agent: "codex",
-              state: "live",
-              status: "working",
-              turn: 1,
-              where: "local-mini",
-            },
-          ],
-        },
+      ok({
+        machines: [{ name: "local-mini", state: "connected" }],
+        terminals: [
+          { address: "local-mini/t4c", agent: "codex", state: "live", status: "working", turn: 1, where: "local-mini" },
+        ],
       }),
     getHcTerminalDetail: async (address: string) =>
-      JSON.stringify({
-        ok: true,
-        value: {
-          address,
-          created_ms: 1700000000000,
-          finished_ms: null,
-          status_ms: 1700000000001,
-          foreground: { argv: ["codex"], cwd: "/w", name: "codex", pid: 42 },
-          labels: { factory_id: "f1" },
-          keep: true,
-          title: "worker",
-        },
+      ok({
+        address,
+        created_ms: 1700000000000,
+        finished_ms: null,
+        status_ms: 1700000000001,
+        foreground: { argv: ["codex"], cwd: "/w", name: "codex", pid: 42 },
+        labels: { factory_id: "f1" },
+        keep: true,
+        title: "worker",
       }),
-    herdrFocus: async (address: string) =>
-      JSON.stringify({ ok: true, value: { focused: true, address } }),
-    listHerdrTemplates: async () =>
-      JSON.stringify({ ok: true, value: { templates: [{ name: "default.md", content: "# Default" }] } }),
+    herdrFocus: async (address: string) => ok({ focused: true, address }),
+    listHerdrTemplates: async () => ok({ templates: [{ name: "default.md", content: "# Default" }] }),
   };
   const native = new Proxy({} as FactoryExecNativeModule, {
     get(_target, prop: string) {
@@ -222,6 +189,8 @@ test("the real factory-exec NSHM probes hc and mounts, verifies and detaches a G
   if (version.ok) {
     expect(version.value.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(version.value.minVersion).toBe("0.1.22");
+    const [major = 0, minor = 0, patch = 0] = version.value.version.split(".").map(Number);
+    expect(major > 0 || minor > 1 || (minor === 1 && patch >= 22)).toBe(true);
     for (const capability of [
       "terminal.run",
       "terminal.list",
@@ -287,19 +256,7 @@ test("the real factory-exec NSHM accepts canonical 4-segment dispatch labels and
   }
 });
 
-test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 envelope methods", async () => {
-  expect(FACTORY_EXEC_CODES).toHaveLength(20);
-  expect(FACTORY_EXEC_CODES).toContain("TIMEOUT");
-  expect(FACTORY_EXEC_CODES).toContain("HERDR_NOT_INSTALLED");
-  expect(FACTORY_EXEC_CODES).toContain("HERDR_UNAVAILABLE");
-  expect(MINDCORE_ENV_KEYS).toEqual([
-    "MINDCORE_AUTHORITY_ROOT",
-    "MINDCORE_JOURNAL_DIR",
-    "MINDCORE_TENANT",
-    "MINDCORE_MIND_ID",
-    "MINDCORE_PRINCIPAL_ID",
-  ]);
-
+test("forwards V2 envelope methods and maps malformed Herdr replies to IO_FAILED", async () => {
   const fake = fakeNative({
     probeHcVersion: async () =>
       JSON.stringify({
@@ -366,67 +323,61 @@ test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 e
   const runSessionCall = fake.calls.find((call) => call.method === "runSession");
   expect(JSON.parse(String(runSessionCall?.args[0])).labels.dispatch_id).toBe("f1/o1/c1/1");
 
-  expect((await port.getWorker({ address: "t9", expectedFactoryId: "f1" })).ok).toBe(true);
-  expect(
-    (
-      await port.rmWorker({
-        address: "t9",
-        expectedFactoryId: "f1",
-        expectedCellId: "c1",
-        expectedDispatchId: "d1",
-      })
-    ).ok,
-  ).toBe(true);
-
   const sub = await port.startHcEvents({ factoryId: "f1", maxBuffer: 64 });
   expect(sub).toEqual({ ok: true, value: { subscriptionId: "sub_1", maxBuffer: 64 } });
   expect((await port.drainHcEvents({ subscriptionId: "sub_1" })).ok).toBe(true);
   expect((await port.stopHcEvents({ subscriptionId: "sub_1" })).ok).toBe(true);
 
-  expect((await port.startOutboxWatch({ factoryId: "f1", outboxDir: "/tmp/outbox" })).ok).toBe(true);
-  expect((await port.startMstarWatch({ repoHandle: ATTACHED.repoHandle })).ok).toBe(true);
-  expect((await port.drainWatchEvents({ watchId: "w_1" })).ok).toBe(true);
-  expect((await port.stopWatch({ watchId: "w_1" })).ok).toBe(true);
-  expect((await port.scanOutbox({ outboxDir: "/tmp/outbox" })).ok).toBe(true);
-  expect((await port.ackOutbox({ outboxDir: "/tmp/outbox", fileNames: ["a.json"] })).ok).toBe(true);
-
-  expect((await port.mstarStatusSnapshot({ repoHandle: ATTACHED.repoHandle })).ok).toBe(true);
-  expect((await port.mstarViewList({ repoHandle: ATTACHED.repoHandle })).ok).toBe(true);
-  expect((await port.mstarViewDecisions({ repoHandle: ATTACHED.repoHandle })).ok).toBe(true);
-  expect((await port.mstarViewServeStart({ repoHandle: ATTACHED.repoHandle, lang: "zh" })).ok).toBe(true);
-  expect((await port.mstarViewServeStop()).ok).toBe(true);
-  expect(
-    (
-      await port.mstarViewDecide({
-        repoHandle: ATTACHED.repoHandle,
-        bundle: "b-1",
-        key: "k-1",
-        revision: 1,
-        action: "approve",
-        humanConfirmed: true,
-        source: "owner_click",
-      })
-    ).ok,
-  ).toBe(true);
-
-  expect(
-    fake.calls.some(
-      (call) =>
-        call.method === "drainHcEvents" &&
-        call.args[0] === JSON.stringify({ subscriptionId: "sub_1" }),
-    ),
-  ).toBe(true);
-  expect(
-    fake.calls.some(
-      (call) =>
-        call.method === "stopWatch" && call.args[0] === JSON.stringify({ watchId: "w_1" }),
-    ),
-  ).toBe(true);
-  expect(
-    fake.calls.some(
-      (call) => call.method === "mstarViewServeStop" && call.args[0] === "{}",
-    ),
-  ).toBe(true);
+  const envelopes: readonly [string, () => Promise<{ ok: boolean }>][] = [
+    ["getWorker", () => port.getWorker({ address: "t9", expectedFactoryId: "f1" })],
+    [
+      "rmWorker",
+      () =>
+        port.rmWorker({
+          address: "t9",
+          expectedFactoryId: "f1",
+          expectedCellId: "c1",
+          expectedDispatchId: "d1",
+        }),
+    ],
+    ["startOutboxWatch", () => port.startOutboxWatch({ factoryId: "f1", outboxDir: "/tmp/outbox" })],
+    ["startMstarWatch", () => port.startMstarWatch({ repoHandle: ATTACHED.repoHandle })],
+    ["drainWatchEvents", () => port.drainWatchEvents({ watchId: "w_1" })],
+    ["stopWatch", () => port.stopWatch({ watchId: "w_1" })],
+    ["scanOutbox", () => port.scanOutbox({ outboxDir: "/tmp/outbox" })],
+    ["ackOutbox", () => port.ackOutbox({ outboxDir: "/tmp/outbox", fileNames: ["a.json"] })],
+    ["mstarStatusSnapshot", () => port.mstarStatusSnapshot({ repoHandle: ATTACHED.repoHandle })],
+    ["mstarViewList", () => port.mstarViewList({ repoHandle: ATTACHED.repoHandle })],
+    ["mstarViewDecisions", () => port.mstarViewDecisions({ repoHandle: ATTACHED.repoHandle })],
+    ["mstarViewServeStart", () => port.mstarViewServeStart({ repoHandle: ATTACHED.repoHandle, lang: "zh" })],
+    ["mstarViewServeStop", () => port.mstarViewServeStop()],
+    [
+      "mstarViewDecide",
+      () =>
+        port.mstarViewDecide({
+          repoHandle: ATTACHED.repoHandle,
+          bundle: "b-1",
+          key: "k-1",
+          revision: 1,
+          action: "approve",
+          humanConfirmed: true,
+          source: "owner_click",
+        }),
+    ],
+  ];
+  for (const [method, invoke] of envelopes) {
+    expect((await invoke()).ok).toBe(true);
+    expect(fake.calls[fake.calls.length - 1]?.method).toBe(method);
+  }
+  for (const [method, payload] of [
+    ["drainHcEvents", { subscriptionId: "sub_1" }],
+    ["stopWatch", { watchId: "w_1" }],
+    ["mstarViewServeStop", {}],
+  ] as const) {
+    expect(
+      fake.calls.some((call) => call.method === method && call.args[0] === JSON.stringify(payload)),
+    ).toBe(true);
+  }
 
   const malformedHerdr = createFactoryExec({
     native: fakeNative({
