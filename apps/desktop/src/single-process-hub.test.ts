@@ -54,6 +54,7 @@ import {
   currentSingleProcessHub,
   holdSingleProcessHub as holdHub,
   hubActivity,
+  wakeCellIdFor,
   type MindcoreReasoner,
   type SingleProcessHub,
 } from "./single-process-hub";
@@ -312,6 +313,7 @@ interface FakeBrain {
   readonly turnStarted: () => number;
   readonly openCalls: () => readonly ExternalBrainOpenRequest[];
   readonly prompts: () => readonly string[];
+  readonly steerPrompts: () => readonly string[];
   readonly finishTurn: () => void;
 }
 
@@ -328,6 +330,16 @@ function fakeBrain(options: {
   readonly advertised?: readonly ExternalBrainModel[];
   readonly current?: ExternalBrainModel | null;
   readonly pendingChiefTurn?: boolean;
+  readonly steer?: ExternalBrainResult<{ readonly sent: boolean }>;
+  readonly omitSteer?: boolean;
+  readonly resumeToken?: string | null;
+  readonly refusalTurns?: readonly {
+    readonly turn: number;
+    readonly code: ExternalBrainRefusalCode;
+    readonly message: string;
+    readonly retryable?: boolean;
+    readonly promptDispatched?: boolean;
+  }[];
 } = {}): FakeBrain & { readonly finishTurn: () => void } {
   let opened = 0;
   let closed = 0;
@@ -338,6 +350,7 @@ function fakeBrain(options: {
   let finish: () => void = () => {};
   const openCalls: ExternalBrainOpenRequest[] = [];
   const prompts: string[] = [];
+  const steerPrompts: string[] = [];
   const catalog = options.catalog;
   const advertised = options.advertised;
   const current = options.current;
@@ -361,14 +374,27 @@ function fakeBrain(options: {
         async turn(prompt, onFrame, signal): Promise<ExternalBrainResult<void>> {
           started += 1;
           prompts.push(prompt);
+          const replyIndex = turnIndex;
+          turnIndex += 1;
+          const refusal = options.refusalTurns?.find((item) => item.turn === replyIndex + 1);
+          if (refusal !== undefined) {
+            return {
+              ok: false,
+              code: refusal.code,
+              message: refusal.message,
+              ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}),
+              ...(refusal.promptDispatched !== undefined
+                ? { promptDispatched: refusal.promptDispatched }
+                : {}),
+            };
+          }
           const compaction = prompt.includes("Summarize the previous handoff header");
           const reply =
             compaction && options.compactReply !== undefined
               ? options.compactReply
               : options.replies === undefined
                 ? options.reply
-                : options.replies[turnIndex];
-          turnIndex += 1;
+                : options.replies[replyIndex];
           if (reply !== undefined) onFrame({ kind: "text", text: reply });
           for (const frame of options.frames ?? []) onFrame(frame);
           const blocksTurn =
@@ -399,6 +425,17 @@ function fakeBrain(options: {
         },
         ...(advertised === undefined ? {} : { advertisedModels: async () => ({ ok: true, value: advertised }) }),
         ...(current === undefined ? {} : { currentModel: async () => ({ ok: true, value: current }) }),
+        ...(options.omitSteer === true
+          ? {}
+          : {
+              async steer(steerPrompt: string): Promise<ExternalBrainResult<{ readonly sent: boolean }>> {
+                steerPrompts.push(steerPrompt);
+                return options.steer ?? { ok: true, value: { sent: true } };
+              },
+            }),
+        ...(options.resumeToken === undefined
+          ? {}
+          : { resumeToken: () => options.resumeToken ?? null }),
       };
       return { ok: true, value: session };
     },
@@ -411,9 +448,361 @@ function fakeBrain(options: {
     turnStarted: () => started,
     openCalls: () => openCalls,
     prompts: () => prompts,
+    steerPrompts: () => steerPrompts,
     finishTurn: () => finish(),
   };
 }
+
+test("wakeCellIdFor appends a deterministic short hash and avoids long-prefix collisions", () => {
+  const base = `evt-${"a".repeat(120)}`;
+  const first = wakeCellIdFor({
+    eventId: `${base}-one`,
+    dedupeKey: `${base}-one`,
+  } as unknown as HubInboxEvent);
+  const second = wakeCellIdFor({
+    eventId: `${base}-two`,
+    dedupeKey: `${base}-two`,
+  } as unknown as HubInboxEvent);
+  expect(first).not.toBe(second);
+  expect(first.length).toBeLessThanOrEqual(80);
+  expect(second.length).toBeLessThanOrEqual(80);
+  expect(first).toMatch(/^event-[A-Za-z0-9._-]+-[0-9a-f]{8}$/);
+  expect(
+    wakeCellIdFor({ eventId: `${base}-one`, dedupeKey: "ignored" } as unknown as HubInboxEvent),
+  ).toBe(first);
+
+  const sharedPrefix = "e".repeat(90);
+  const a = wakeCellIdFor({
+    eventId: `${sharedPrefix}1`,
+    dedupeKey: "a",
+  } as unknown as HubInboxEvent);
+  const b = wakeCellIdFor({
+    eventId: `${sharedPrefix}2`,
+    dedupeKey: "b",
+  } as unknown as HubInboxEvent);
+  expect(a).not.toBe(b);
+});
+
+test("steerActor resolves tracked dispatches by id or address and maps failures to closed codes", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fake = fakeFactoryExec();
+    const hub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    await mounted(hub);
+    await hub.attachRepo("/fixture/repo");
+    const outcome = await hub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Ship the fix"),
+    );
+    expect(outcome).toMatchObject({ ok: true, dispatched: true });
+
+    expect(await hub.steerActor("o1/c1/1", "   ")).toEqual({ ok: false, code: "INVALID_INPUT" });
+    expect(await hub.steerActor("missing", "focus")).toEqual({ ok: false, code: "WORKER_NOT_FOUND" });
+    expect(await hub.steerActor("o1/c1/1", "focus on tests")).toEqual({
+      ok: true,
+      value: { sent: true },
+    });
+    expect(fake.calls.find((call) => call.method === "sendToWorker")?.args[0]).toEqual({
+      address: "t7",
+      expectedFactoryId: FACTORY,
+      expectedDispatchId: "o1/c1/1",
+      text: "focus on tests",
+      onlyIfStatus: "working",
+    });
+    expect(await hub.steerActor("t7", "by address")).toEqual({ ok: true, value: { sent: true } });
+    await hub.dispose();
+
+    const failing = fakeFactoryExec({
+      sendToWorker: async () => ({ ok: false, code: "WORKER_NOT_FOUND" }),
+    });
+    const failingHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: fakeBrain().port,
+      target: TARGET,
+      factoryExec: failing.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    await mounted(failingHub);
+    await failingHub.attachRepo("/fixture/repo");
+    expect(
+      await failingHub.dispatchIntent(
+        FACTORY,
+        { factoryId: FACTORY, orderId: "o2", cellId: "c2", attemptNo: 1, dispatchId: "o2/c2/1", workerProfile: "omp" },
+        dispatchText("c2", "Another task"),
+      ),
+    ).toMatchObject({ ok: true, dispatched: true });
+    expect(await failingHub.steerActor("o2/c2/1", "nudge")).toEqual({
+      ok: false,
+      code: "WORKER_NOT_FOUND",
+    });
+    await failingHub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("steerChief sends prompts, records refusals, and maps no-session or missing steer to IO_FAILED", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const brain = fakeBrain();
+    const hub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: brain.port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+    });
+    await hub.whenReady();
+    expect(await hub.steerChief("   ")).toEqual({ ok: false, code: "INVALID_INPUT" });
+    expect(await hub.steerChief("focus on tests")).toEqual({ ok: true, value: { sent: true } });
+    expect(brain.steerPrompts()).toEqual(["focus on tests"]);
+    expect(hub.getLatestRefusal()).toBeNull();
+    await hub.dispose();
+
+    const refusingBrain = fakeBrain({
+      steer: { ok: false, code: "RATE_LIMITED", message: "slow down", retryable: true, promptDispatched: true },
+    });
+    const refusingHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: refusingBrain.port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+    });
+    await refusingHub.whenReady();
+    expect(await refusingHub.steerChief("more")).toEqual({ ok: false, code: "IO_FAILED" });
+    expect(refusingHub.getLatestRefusal()).toEqual({
+      code: "RATE_LIMITED",
+      retryable: true,
+      promptDispatched: true,
+      message: "slow down",
+    });
+    refusingHub.clearLatestRefusal?.();
+    expect(refusingHub.getLatestRefusal()).toBeNull();
+    await refusingHub.dispose();
+
+    const noSteerBrain = fakeBrain({ omitSteer: true });
+    const noSteerHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: noSteerBrain.port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+    });
+    await noSteerHub.whenReady();
+    expect(await noSteerHub.steerChief("hello")).toEqual({ ok: false, code: "IO_FAILED" });
+    await noSteerHub.dispose();
+
+    const failingOpenBrain = fakeBrain({
+      openFailure: { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" },
+    });
+    const failingOpenHub = createSingleProcessHub({
+      openDb: async () => shared,
+      brain: failingOpenBrain.port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+    });
+    await failingOpenHub.whenReady();
+    expect(await failingOpenHub.steerChief("hello")).toEqual({ ok: false, code: "IO_FAILED" });
+    await failingOpenHub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("chief turn refusals populate the latest refusal notice and successful turns do not clear it", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const brain = fakeBrain({
+      reply: "好的",
+      refusalTurns: [
+        { turn: 1, code: "RATE_LIMITED", message: "rate limited", retryable: true, promptDispatched: false },
+      ],
+    });
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: brain.port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+    });
+    await hub.whenReady();
+    expect(hub.getLatestRefusal()).toBeNull();
+    expect((await hub.sendChiefMessage("第一句")).status).toBe("admitted");
+    const failed = await chiefConversationWith(hub, 2);
+    expect(failed?.entries.map((entry) => entry.role)).toEqual(["human", "turn-failed"]);
+    expect(hub.getLatestRefusal()).toEqual({
+      code: "RATE_LIMITED",
+      retryable: true,
+      promptDispatched: false,
+      message: "rate limited",
+    });
+
+    expect((await hub.sendChiefMessage("第二句")).status).toBe("admitted");
+    const succeeded = await chiefConversationWith(hub, 4);
+    expect(succeeded?.entries.map((entry) => entry.role)).toEqual([
+      "human",
+      "turn-failed",
+      "human",
+      "foreman",
+    ]);
+    expect(hub.getLatestRefusal()).toEqual({
+      code: "RATE_LIMITED",
+      retryable: true,
+      promptDispatched: false,
+      message: "rate limited",
+    });
+    hub.clearLatestRefusal();
+    expect(hub.getLatestRefusal()).toBeNull();
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("scene snapshot projects real actor wire telemetry with honest nulls and omits absent values", async () => {
+  const { db } = memoryDb();
+  const frames: readonly ExternalBrainFrame[] = [
+    { kind: "status", status: "running", detail: "reading files" },
+    { kind: "tool_call", callId: "call-1", name: "read" },
+    { kind: "tool_call_update", callId: "call-1", status: "completed", exitCode: 0 },
+    {
+      kind: "status",
+      status: "completed",
+      usage: {
+        inputTokens: 12,
+        outputTokens: 4,
+        cacheReadTokens: null,
+        cacheWriteTokens: 1,
+        reasoningTokens: null,
+        costUsd: null,
+        contextWindowUsed: 100,
+        contextWindowSize: null,
+      },
+    },
+  ];
+  let managedFactoryId: FactoryId = FACTORY;
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({
+      ok: true,
+      value: {
+        machines: [{ name: "local", state: "connected" }],
+        terminals: [
+          { address: "local/t1", name: "orche-1", state: "live", status: "working" },
+          { address: "local/t2", name: "other", state: "live", status: "idle" },
+        ],
+      },
+    }),
+    getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+      ok: true,
+      value: {
+        address,
+        created_ms: 1,
+        finished_ms: null,
+        status_ms: null,
+        foreground: null,
+        labels: address === "local/t1" ? { factory_id: managedFactoryId, session_role: "orche" } : {},
+        keep: true,
+        title: address === "local/t1" ? "orche-1" : "other",
+      },
+    }),
+  });
+  const brain = fakeBrain({ frames, resumeToken: "resume-1", reply: "done" });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  const created = await hub.createFactory("Telemetry");
+  expect(created).not.toBeNull();
+  managedFactoryId = created!.id;
+  expect((await hub.sendMessage(managedFactoryId, "go")).status).toBe("admitted");
+  await conversationWith(hub, managedFactoryId, 2);
+  const scene = await hub.getSceneSnapshot?.();
+  const managed = scene!.actors.find((actor) => actor.id === "local/t1");
+  expect(managed).toMatchObject({
+    currentStep: "completed",
+    resumeToken: "resume-1",
+    usage: {
+      inputTokens: 12,
+      outputTokens: 4,
+      cacheReadTokens: null,
+      cacheWriteTokens: 1,
+      reasoningTokens: null,
+      costUsd: null,
+      contextWindowUsed: 100,
+      contextWindowSize: null,
+    },
+    recentToolCalls: [{ id: "call-1", name: "read", status: "completed", exitCode: 0 }],
+  });
+  const other = scene!.actors.find((actor) => actor.id === "local/t2");
+  expect(other).toBeDefined();
+  expect("currentStep" in other!).toBe(false);
+  expect("recentToolCalls" in other!).toBe(false);
+  expect("usage" in other!).toBe(false);
+  expect("resumeToken" in other!).toBe(false);
+  await hub.dispose();
+});
+
+test("scene telemetry bounds recentToolCalls to the last 20 calls", async () => {
+  const { db } = memoryDb();
+  const frames: ExternalBrainFrame[] = [];
+  for (let index = 0; index < 25; index += 1) {
+    frames.push({ kind: "tool_call", callId: `call-${index}`, name: `tool-${index}` });
+  }
+  let managedFactoryId: FactoryId = FACTORY;
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({
+      ok: true,
+      value: {
+        machines: [{ name: "local", state: "connected" }],
+        terminals: [{ address: "local/t1", name: "orche-1", state: "live", status: "working" }],
+      },
+    }),
+    getHcTerminalDetail: async (address) => ({
+      ok: true,
+      value: {
+        address,
+        created_ms: 1,
+        finished_ms: null,
+        status_ms: null,
+        foreground: null,
+        labels: { factory_id: managedFactoryId, session_role: "orche" },
+        keep: true,
+        title: "orche-1",
+      },
+    }),
+  });
+  const brain = fakeBrain({ frames, reply: "done" });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  const created = await hub.createFactory("Bounded");
+  managedFactoryId = created!.id;
+  expect((await hub.sendMessage(managedFactoryId, "go")).status).toBe("admitted");
+  await conversationWith(hub, managedFactoryId, 2);
+  const scene = await hub.getSceneSnapshot?.();
+  const calls = scene!.actors.find((actor) => actor.id === "local/t1")?.recentToolCalls ?? [];
+  expect(calls).toHaveLength(20);
+  expect(calls[0]?.id).toBe("call-5");
+  expect(calls[19]?.id).toBe("call-24");
+  await hub.dispose();
+});
 
 test("the pure-domain node alias barrel loads under the headless runner", () => {
   expect(typeof readFactories).toBe("function");
@@ -5505,6 +5894,10 @@ test("v0.4 optional hub methods exist on the live hub object", async () => {
   for (const name of [
     "getSceneSnapshot",
     "subscribeSceneEvents",
+    "steerActor",
+    "steerChief",
+    "getLatestRefusal",
+    "clearLatestRefusal",
     "setTakingOver",
     "sendChiefMessage",
     "readChiefConversation",
@@ -6251,10 +6644,12 @@ test("two L2 inbox events for one factory produce two distinct wake claims and t
         wakeIds().length === 2 &&
         listInboxEvents(shared, { factoryId: id }).every((row) => row.status === "done"),
     );
-    expect(wakeIds()).toEqual([
-      `cell.ready:event-${first.event.eventId}`,
-      `cell.ready:event-${second.event.eventId}`,
-    ]);
+    expect(wakeIds()).toEqual(
+      [
+        `cell.ready:${wakeCellIdFor(first.event)}`,
+        `cell.ready:${wakeCellIdFor(second.event)}`,
+      ].sort(),
+    );
     await waitUntil(
       () =>
         (
@@ -6369,7 +6764,7 @@ test("herdrFocus takeover defers L2 events until handback wakes the resident (I-
       ),
     ).toBe(true);
     expect(entries.some((entry) => entry.role === "human")).toBe(false);
-    expect(wakeIds()).toEqual([`cell.ready:event-${event.event.eventId}`]);
+    expect(wakeIds()).toEqual([`cell.ready:${wakeCellIdFor(event.event)}`]);
     await hub.dispose();
   } finally {
     db.close();
@@ -6588,7 +6983,7 @@ test("global hcEvents managed-terminal L2 event resolves factoryId and wakes the
           .all(FACTORY) as unknown as readonly { readonly wake_id: string }[]
       ).map((item) => item.wake_id);
     await waitUntil(() => wakeIds().length === 1);
-    expect(wakeIds()).toEqual([`cell.ready:event-${row!.eventId}`]);
+    expect(wakeIds()).toEqual([`cell.ready:${wakeCellIdFor(row!)}`]);
     await waitUntil(() => brain.turnStarted() > 0);
     await hub.dispose();
   } finally {

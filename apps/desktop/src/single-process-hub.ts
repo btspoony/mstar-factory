@@ -124,6 +124,7 @@ import {
   type SceneActorIR,
   type SceneActorRole,
   type SceneActorState,
+  type SceneActorUsageIR,
   type SceneDecisionIR,
   type SceneEventIR,
   type SceneEventInput,
@@ -133,6 +134,8 @@ import {
   type SceneMachineStatus,
   type SceneMemoryCandidateIR,
   type SceneMemoryIR,
+  type SceneRefusalNoticeIR,
+  type SceneToolCallIR,
 } from "../../../packages/hub/src/scene-ir.ts";
 import {
   resolveMindDirectory,
@@ -418,6 +421,10 @@ export interface SingleProcessHub {
   factoryMind?(factoryId: FactoryId): MindcoreHandlePort | null;
   getSceneSnapshot?(): Promise<FactorySceneIR>;
   subscribeSceneEvents?(listener: (event: SceneEventIR) => void): () => void;
+  steerActor?(actorId: string, prompt: string): Promise<FactoryExecResult<{ readonly sent: boolean }>>;
+  steerChief?(prompt: string): Promise<FactoryExecResult<{ readonly sent: boolean }>>;
+  getLatestRefusal?(): SceneRefusalNoticeIR | null;
+  clearLatestRefusal?(): void;
   setTakingOver?(
     actorId: string,
     takingOver: boolean,
@@ -442,6 +449,36 @@ interface TrackedDispatch {
   readonly dispatchId: string;
   readonly worktreeHandle: string;
   readonly workerAddress?: string;
+}
+
+interface ActorTelemetryState {
+  currentStep?: string;
+  resumeToken?: string;
+  usage?: SceneActorUsageIR;
+  readonly recentToolCalls: SceneToolCallIR[];
+}
+
+const MAX_RECENT_TOOL_CALLS = 20;
+const MAX_TELEMETRY_KEYS = 64;
+const WAKE_CELL_ID_MAX_LENGTH = 80;
+
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/** Deterministic short hash keeps distinct long event ids on distinct cells. */
+export function wakeCellIdFor(event: HubInboxEvent): CellId {
+  const raw = event.eventId.length > 0 ? event.eventId : event.dedupeKey;
+  const hash = fnv1a32Hex(raw);
+  const sanitized = raw.replace(/[^A-Za-z0-9._-]/g, "-");
+  const maxPrefix = WAKE_CELL_ID_MAX_LENGTH - "event-".length - 1 - hash.length;
+  const prefix = (sanitized.length > 0 ? sanitized : "unknown").slice(0, maxPrefix);
+  return `event-${prefix}-${hash}` as CellId;
 }
 
 const MANAGED_SCENE_ROLES: Readonly<Record<string, true>> = {
@@ -890,6 +927,120 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const inboxPollMs = Math.max(1, options.inboxPollMs ?? 250);
   const outboxPollMs = Math.max(1, options.outboxPollMs ?? 250);
   const trackedDispatches = new Map<string, TrackedDispatch>();
+  const resumeTokenByFrame = new WeakMap<ExternalBrainFrame, string>();
+  const actorTelemetry = new Map<string, ActorTelemetryState>();
+  const telemetryEntry = (key: string): ActorTelemetryState => {
+    const existing = actorTelemetry.get(key);
+    if (existing !== undefined) return existing;
+    if (actorTelemetry.size >= MAX_TELEMETRY_KEYS) {
+      const oldest = actorTelemetry.keys().next().value;
+      if (oldest !== undefined) actorTelemetry.delete(oldest);
+    }
+    const created: ActorTelemetryState = { recentToolCalls: [] };
+    actorTelemetry.set(key, created);
+    return created;
+  };
+  const recordActorFrame = (key: string, frame: ExternalBrainFrame): void => {
+    if (key.length === 0) return;
+    const entry = telemetryEntry(key);
+    if (frame.kind === "status") {
+      const step = nonEmptyText(frame.detail) ?? nonEmptyText(frame.status);
+      if (step !== undefined) entry.currentStep = step;
+    } else if (frame.kind === "tool_call") {
+      const index = entry.recentToolCalls.findIndex((call) => call.id === frame.callId);
+      if (index >= 0) {
+        entry.recentToolCalls[index] = { ...entry.recentToolCalls[index]!, name: frame.name };
+      } else {
+        entry.recentToolCalls.push({ id: frame.callId, name: frame.name, status: "pending" });
+        if (entry.recentToolCalls.length > MAX_RECENT_TOOL_CALLS) entry.recentToolCalls.shift();
+      }
+    } else if (frame.kind === "tool_call_update") {
+      const index = entry.recentToolCalls.findIndex((call) => call.id === frame.callId);
+      const prior = index >= 0 ? entry.recentToolCalls[index] : undefined;
+      const isError = frame.isError !== undefined ? frame.isError : prior?.isError;
+      const exitCode = frame.exitCode !== undefined ? frame.exitCode : prior?.exitCode;
+      const diff = frame.diff !== undefined ? frame.diff : prior?.diff;
+      const next: SceneToolCallIR = {
+        id: frame.callId,
+        name: prior?.name ?? "",
+        status: frame.status,
+        ...(isError !== undefined ? { isError } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(diff !== undefined ? { diff } : {}),
+      };
+      if (index >= 0) entry.recentToolCalls[index] = next;
+      else {
+        entry.recentToolCalls.push(next);
+        if (entry.recentToolCalls.length > MAX_RECENT_TOOL_CALLS) entry.recentToolCalls.shift();
+      }
+    }
+    if (frame.usage !== undefined) {
+      const usage = frame.usage;
+      entry.usage = {
+        inputTokens: usage.inputTokens ?? null,
+        outputTokens: usage.outputTokens ?? null,
+        cacheReadTokens: usage.cacheReadTokens ?? null,
+        cacheWriteTokens: usage.cacheWriteTokens ?? null,
+        reasoningTokens: usage.reasoningTokens ?? null,
+        costUsd: usage.costUsd ?? null,
+        contextWindowUsed: usage.contextWindowUsed ?? null,
+        contextWindowSize: usage.contextWindowSize ?? null,
+      };
+    }
+    const token = resumeTokenByFrame.get(frame);
+    if (typeof token === "string" && token.length > 0) entry.resumeToken = token;
+  };
+  const recordResumeToken = (key: string, token: string | null | undefined): void => {
+    if (key.length === 0 || typeof token !== "string" || token.length === 0) return;
+    telemetryEntry(key).resumeToken = token;
+  };
+  const withActorTelemetry = (actor: SceneActorIR): SceneActorIR => {
+    const entry =
+      (actor.kind === "managed_orche" && actor.factoryId !== undefined
+        ? actorTelemetry.get(actor.factoryId)
+        : undefined) ??
+      actorTelemetry.get(actor.id) ??
+      actorTelemetry.get(actor.address);
+    if (entry === undefined) return actor;
+    const hasFields =
+      entry.currentStep !== undefined ||
+      entry.resumeToken !== undefined ||
+      entry.usage !== undefined ||
+      entry.recentToolCalls.length > 0;
+    if (!hasFields) return actor;
+    return {
+      ...actor,
+      ...(entry.currentStep !== undefined ? { currentStep: entry.currentStep } : {}),
+      ...(entry.resumeToken !== undefined ? { resumeToken: entry.resumeToken } : {}),
+      ...(entry.usage !== undefined ? { usage: entry.usage } : {}),
+      ...(entry.recentToolCalls.length > 0 ? { recentToolCalls: [...entry.recentToolCalls] } : {}),
+    };
+  };
+  const wrapBrainPort = (inner: ExternalBrainPort): ExternalBrainPort => ({
+    ...inner,
+    async openSession(request) {
+      const opened = await inner.openSession(request);
+      if (!opened.ok) return opened;
+      const session = opened.value;
+      return {
+        ok: true,
+        value: {
+          ...session,
+          turn(prompt, onFrame, signal) {
+            return session.turn(
+              prompt,
+              (frame) => {
+                const token = session.resumeToken?.();
+                if (typeof token === "string" && token.length > 0) resumeTokenByFrame.set(frame, token);
+                onFrame(frame);
+              },
+              signal,
+            );
+          },
+        },
+      };
+    },
+  });
   const report = (label: string, cause: unknown): void => {
     const detail = cause instanceof Error ? cause.message : String(cause);
     console.error(redact(`hub: ${label}: ${detail}`));
@@ -963,6 +1114,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let drained = false;
   let disposePromise: Promise<void> | null = null;
   let chiefSession: ExternalBrainSession | null = null;
+  let latestRefusal: SceneRefusalNoticeIR | null = null;
+  const recordRefusal = (refusal: {
+    readonly code: string;
+    readonly message: string;
+    readonly retryable?: boolean;
+    readonly promptDispatched?: boolean;
+  }): void => {
+    latestRefusal = {
+      code: refusal.code,
+      retryable: refusal.retryable ?? false,
+      ...(refusal.promptDispatched !== undefined ? { promptDispatched: refusal.promptDispatched } : {}),
+      message: refusal.message,
+    };
+  };
   let chiefInFlight = false;
   let chiefTurn: Promise<void> | null = null;
   let chiefTurnCounter = 0;
@@ -1370,7 +1535,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       intentRecoveryCutoffMs: hubStartedAt,
       emit,
       onAlarm,
-      onFrame: (event) => bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame }),
+      onFrame: (event) => {
+        recordActorFrame(event.factoryId, event.frame);
+        bus.emit({ type: "foreman.frame", factoryId: event.factoryId, frame: event.frame });
+      },
       onTurnSettled: (event) => {
         bus.emit({ type: "foreman.turn", factoryId: event.factoryId, status: event.status });
         if (event.status === "completed" && event.reply !== undefined && event.reply.length > 0) {
@@ -1462,12 +1630,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     } catch (cause) {
       report("attention gate flush failed", cause);
     }
-  };
-
-  const wakeCellIdFor = (event: HubInboxEvent): CellId => {
-    const raw = event.eventId.length > 0 ? event.eventId : event.dedupeKey;
-    const sanitized = raw.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 80);
-    return `event-${sanitized.length > 0 ? sanitized : "unknown"}` as CellId;
   };
 
   const isTakingOver = (event: HubInboxEvent): boolean => {
@@ -1892,7 +2054,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     try {
       db = opened;
-      port = brainPort;
+      const wrappedPort = wrapBrainPort(brainPort);
+      port = wrappedPort;
       store = createStore(opened);
       ensureForemanAlarmSchema(opened);
       ensureIntentTables(opened);
@@ -1949,7 +2112,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       }
       closeBrain = closer;
-      episodes = episodeService(opened, brainPort);
+      episodes = episodeService(opened, wrappedPort);
     } catch (cause) {
       report("SINGLE_PROCESS_HUB_MOUNT_FAILED: the Hub runtime could not be mounted", cause);
       db = null;
@@ -2479,13 +2642,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         input: string,
       ): Promise<{ readonly result: ExternalBrainResult<void>; readonly text: string }> => {
         let text = "";
+        recordResumeToken(CHIEF_TURN_EVENT_FACTORY_ID, session.resumeToken?.());
         const result = await session.turn(
           input,
           (frame) => {
             if (frame.kind === "text") text += frame.text;
+            recordActorFrame(CHIEF_TURN_EVENT_FACTORY_ID, frame);
           },
           controller.signal,
         );
+        if (!result.ok) recordRefusal(result);
         return { result, text };
       };
       const failTurn = (detail: string): void => {
@@ -2746,7 +2912,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       );
       terminals.forEach((terminal, index) => {
         const takingOver = takingOverKeys.has(terminal.address);
-        actors.push(sceneActorFromTerminal(terminal, details[index] ?? null, takingOver));
+        actors.push(
+          withActorTelemetry(sceneActorFromTerminal(terminal, details[index] ?? null, takingOver)),
+        );
       });
     }
     const decisions: SceneDecisionIR[] = [];
@@ -3357,6 +3525,54 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     reviewChiefCandidate,
     absorbChiefCandidates,
     getSceneSnapshot,
+    steerActor: async (actorId, prompt) => {
+      if (prompt.trim().length === 0) return { ok: false, code: "INVALID_INPUT" };
+      await ready;
+      const tracked =
+        trackedDispatches.get(actorId) ??
+        [...trackedDispatches.values()].find((item) => item.workerAddress === actorId);
+      const address = tracked?.workerAddress;
+      if (tracked === undefined || address === undefined) {
+        return { ok: false, code: "WORKER_NOT_FOUND" };
+      }
+      const result = await factoryExec.sendToWorker({
+        address,
+        expectedFactoryId: tracked.factoryId,
+        expectedDispatchId: tracked.dispatchId,
+        text: prompt,
+        onlyIfStatus: "working",
+      });
+      return result.ok
+        ? { ok: true, value: { sent: result.value.sent } }
+        : { ok: false, code: result.code };
+    },
+    steerChief: async (prompt) => {
+      if (prompt.trim().length === 0) return { ok: false, code: "INVALID_INPUT" };
+      await ready;
+      let session: ExternalBrainSession | null = null;
+      try {
+        session = await ensureChiefSession();
+      } catch (cause) {
+        report("hub chief session open failed", cause);
+        return { ok: false, code: "IO_FAILED" };
+      }
+      if (session === null || session.steer === undefined) return { ok: false, code: "IO_FAILED" };
+      try {
+        const result = await session.steer(prompt);
+        if (!result.ok) {
+          recordRefusal(result);
+          return { ok: false, code: "IO_FAILED" };
+        }
+        return { ok: true, value: { sent: true } };
+      } catch (cause) {
+        report("hub chief steer failed", cause);
+        return { ok: false, code: "IO_FAILED" };
+      }
+    },
+    getLatestRefusal: () => latestRefusal,
+    clearLatestRefusal: () => {
+      latestRefusal = null;
+    },
     subscribeSceneEvents: (listener) => {
       sceneListeners.add(listener);
       return () => {

@@ -92,7 +92,7 @@ describe("hub event schema and inbox", () => {
     }
   });
 
-  it("claims oldest pending event per session atomically and completes only with matching token", () => {
+  it("claims newest pending event per session atomically and completes only with matching token", () => {
     const db = memoryDb();
     try {
       const a1 = enqueueInboxEvent(db, {
@@ -125,19 +125,19 @@ describe("hub event schema and inbox", () => {
 
       const claimed = claimNextInboxEvent(db, { sessionKey: "session-a", now: 3_000, leaseMs: 5_000 });
       expect(claimed).not.toBeNull();
-      expect(claimed?.eventId).toBe(a1.eventId);
+      expect(claimed?.eventId).toBe(a2.eventId);
       expect(claimed?.attempts).toBe(1);
       expect(claimed?.claimExpiresAt).toBe(8_000);
       expect(claimed?.status).toBe("claimed");
 
       // Wrong token cannot complete the claimed row.
-      expect(completeInboxEvent(db, a1.eventId, "wrong-token", 3_500)).toBe(false);
+      expect(completeInboxEvent(db, a2.eventId, "wrong-token", 3_500)).toBe(false);
       // Matching token transitions claimed -> done once.
-      expect(completeInboxEvent(db, a1.eventId, claimed!.claimToken!, 4_000)).toBe(true);
-      expect(completeInboxEvent(db, a1.eventId, claimed!.claimToken!, 4_500)).toBe(false);
+      expect(completeInboxEvent(db, a2.eventId, claimed!.claimToken!, 4_000)).toBe(true);
+      expect(completeInboxEvent(db, a2.eventId, claimed!.claimToken!, 4_500)).toBe(false);
 
       const nextClaimed = claimNextInboxEvent(db, { sessionKey: "session-a", now: 5_000 });
-      expect(nextClaimed?.eventId).toBe(a2.eventId);
+      expect(nextClaimed?.eventId).toBe(a1.eventId);
       expect(listInboxEvents(db, { status: "done", sessionKey: "session-a" })).toHaveLength(1);
       expect(listInboxEvents(db, { status: "pending", sessionKey: "session-b" })).toHaveLength(1);
     } finally {
@@ -244,8 +244,8 @@ describe("hub event schema and inbox", () => {
   it("auto-retires expired exhausted claims inside claimNextInboxEvent", () => {
     const db = memoryDb();
     try {
-      const poison = enqueueInboxEvent(db, {
-        dedupeKey: "poison",
+      const healthy = enqueueInboxEvent(db, {
+        dedupeKey: "healthy",
         sessionKey: "s-1",
         source: "worker",
         eventType: "job",
@@ -253,8 +253,8 @@ describe("hub event schema and inbox", () => {
         payload: null,
         now: 1_000,
       }).event;
-      const healthy = enqueueInboxEvent(db, {
-        dedupeKey: "healthy",
+      const poison = enqueueInboxEvent(db, {
+        dedupeKey: "poison",
         sessionKey: "s-1",
         source: "worker",
         eventType: "job",
@@ -263,6 +263,7 @@ describe("hub event schema and inbox", () => {
         now: 1_100,
       }).event;
 
+      // Newest eligible event (the poison) is claimed first.
       const c1 = claimNextInboxEvent(db, { now: 1_000, leaseMs: 100, maxAttempts: 1 });
       expect(c1?.eventId).toBe(poison.eventId);
 
@@ -362,7 +363,47 @@ describe("hub event schema and inbox", () => {
       });
 
       expect(listInboxEvents(db, { factoryId: "factory-1", tier: "L2" })).toHaveLength(1);
-      expect(listInboxEvents(db, { limit: 2 })).toHaveLength(2);
+      // A limit selects the newest window and keeps chronological order inside it.
+      expect(listInboxEvents(db, { limit: 2 }).map((row) => row.dedupeKey)).toEqual([
+        "f1-l2",
+        "f2-l2",
+      ]);
+      expect(listInboxEvents(db).map((row) => row.dedupeKey)).toEqual([
+        "f1-l1",
+        "f1-l2",
+        "f2-l2",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("claims newest eligible event first and listInboxEvents limit windows the newest rows", () => {
+    const db = memoryDb();
+    try {
+      for (let index = 1; index <= 4; index += 1) {
+        enqueueInboxEvent(db, {
+          dedupeKey: `window-${index}`,
+          sessionKey: "s-1",
+          source: "worker",
+          eventType: "step",
+          tier: "L1",
+          payload: { index },
+          now: index * 1_000,
+        });
+      }
+      const claimed = claimNextInboxEvent(db, { now: 10_000, leaseMs: 5_000 });
+      expect(claimed?.dedupeKey).toBe("window-4");
+      expect(listInboxEvents(db, { limit: 2 }).map((row) => row.dedupeKey)).toEqual([
+        "window-3",
+        "window-4",
+      ]);
+      expect(listInboxEvents(db).map((row) => row.dedupeKey)).toEqual([
+        "window-1",
+        "window-2",
+        "window-3",
+        "window-4",
+      ]);
     } finally {
       db.close();
     }
@@ -633,6 +674,47 @@ describe("hub outbox and L2 invariants", () => {
       ).toEqual({ ok: false, code: "L2_PRESELECTION_FORBIDDEN" });
 
       expect(readOutboxFromCursor(db, 0)).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("reads outbox cards forward from a cursor with an ascending limit and windows unacknowledged cards newest-first", () => {
+    const db = memoryDb();
+    try {
+      for (let index = 1; index <= 5; index += 1) {
+        appendOutboxCard(db, {
+          cardId: `cursor-${index}`,
+          tier: "L2",
+          conclusion: `Decision ${index}`,
+          body: `Body ${index}`,
+          now: index * 1_000,
+        });
+      }
+      const firstPage = readOutboxFromCursor(db, 0, 2);
+      expect(firstPage.map((card) => card.cardId)).toEqual(["cursor-1", "cursor-2"]);
+      const secondPage = readOutboxFromCursor(db, firstPage[1]!.seq, 2);
+      expect(secondPage.map((card) => card.cardId)).toEqual(["cursor-3", "cursor-4"]);
+      const lastPage = readOutboxFromCursor(db, secondPage[1]!.seq, 2);
+      expect(lastPage.map((card) => card.cardId)).toEqual(["cursor-5"]);
+      expect(readOutboxFromCursor(db, lastPage[0]!.seq, 2)).toEqual([]);
+
+      // listUnacknowledgedOutboxCards keeps the latest window, oldest-first within it.
+      expect(listUnacknowledgedOutboxCards(db, 2).map((card) => card.cardId)).toEqual([
+        "cursor-4",
+        "cursor-5",
+      ]);
+      expect(acknowledgeOutboxCard(db, "cursor-5", 6_000)).toBe(true);
+      expect(listUnacknowledgedOutboxCards(db, 2).map((card) => card.cardId)).toEqual([
+        "cursor-3",
+        "cursor-4",
+      ]);
+      expect(listUnacknowledgedOutboxCards(db).map((card) => card.cardId)).toEqual([
+        "cursor-1",
+        "cursor-2",
+        "cursor-3",
+        "cursor-4",
+      ]);
     } finally {
       db.close();
     }

@@ -507,7 +507,7 @@ export function claimNextInboxEvent(
                WHERE (status = 'pending' OR (status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?))
                  AND attempts < ?
                  AND session_key = ?${excludeClause}
-               ORDER BY created_at ASC, rowid ASC
+               ORDER BY created_at DESC, rowid DESC
                LIMIT 1`,
             )
             .get(at, maxAttempts, options.sessionKey, ...excluded) as InboxRow | undefined)
@@ -516,7 +516,7 @@ export function claimNextInboxEvent(
               `SELECT ${INBOX_COLUMNS} FROM hub_inbox
                WHERE (status = 'pending' OR (status = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?))
                  AND attempts < ?${excludeClause}
-               ORDER BY created_at ASC, rowid ASC
+               ORDER BY created_at DESC, rowid DESC
                LIMIT 1`,
             )
             .get(at, maxAttempts, ...excluded) as InboxRow | undefined);
@@ -724,14 +724,17 @@ export function listInboxEvents(
   if (clauses.length > 0) {
     sql += ` WHERE ${clauses.join(" AND ")}`;
   }
-  sql += " ORDER BY created_at ASC, rowid ASC";
+  const limited = filter.limit !== undefined;
+  sql += limited
+    ? " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    : " ORDER BY created_at ASC, rowid ASC";
   if (filter.limit !== undefined) {
-    sql += " LIMIT ?";
     params.push(filter.limit);
   }
 
   const rows = db.connection.prepare(sql).all(...params) as unknown as InboxRow[];
-  return rows.map(toInboxEvent);
+  // A limit selects the newest window; reverse it back to chronological order inside that window.
+  return (limited ? rows.reverse() : rows).map(toInboxEvent);
 }
 
 export function appendOutboxCard(db: LeaseDb, input: AppendOutboxCardInput): AppendOutboxCardResult {

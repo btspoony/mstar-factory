@@ -32,6 +32,8 @@ export interface AgentsHubDiscoveryView {
   readonly notInstalled: readonly string[];
   readonly untrusted: readonly string[];
   readonly probeFailed: readonly string[];
+  readonly probeFailedReasons?: readonly { readonly entry: string; readonly reason: string }[];
+  readonly untrustedReasons?: readonly { readonly entry: string; readonly reason: string }[];
   readonly adaptations: readonly {
     readonly entry: string;
     readonly supportedProfiles: readonly string[];
@@ -51,6 +53,8 @@ interface AgentsHubEngineOptions {
   readonly client?: AgentsHubEngineClient;
   /** Reports the entry the user entered the factory with. */
   readonly onSetupComplete?: (entry: string) => void;
+  /** Backoff before the single retry of a transient probe failure; defaults to 250 ms. */
+  readonly retryDelayMs?: number;
 }
 
 export const AGENTS_HUB_ENGINE_DESCRIPTOR: FactoryEngineDescriptor = {
@@ -171,6 +175,14 @@ export function createAgentsHubClient(
         notInstalled: view.notInstalled,
         untrusted: view.untrusted,
         probeFailed: view.probeFailed,
+        probeFailedReasons: (view.probeFailedReasons ?? []).map((item) => ({
+          entry: item.entry,
+          reason: item.reason,
+        })),
+        untrustedReasons: (view.untrustedReasons ?? []).map((item) => ({
+          entry: item.entry,
+          reason: item.reason,
+        })),
         adaptations: view.adaptations.map((adaptation) => ({
           entry: adaptation.entry,
           supportedProfiles: adaptation.supportedProfiles,
@@ -283,6 +295,9 @@ function recoveryGuide(entry: string, state: EngineState, retry: () => void): Fa
 /** Builds the driving-engine journey; it runs only when the selection flow selects it. */
 export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): FactoryEngine {
   const client = options.client ?? createAgentsHubClient();
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 250);
+  const backoff = (): Promise<void> =>
+    retryDelayMs <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   return {
     descriptor: AGENTS_HUB_ENGINE_DESCRIPTOR,
     create(): FactoryJourney {
@@ -323,17 +338,31 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         notify();
         void (async () => {
           let next: EngineState = "probe_failed";
-          try {
-            await client.probeFor(runtime, "agentic");
-            next = "ready";
-          } catch (error) {
-            const code = refusalCode(error);
-            next =
-              code === "HOST_AUTH_UNAVAILABLE"
-                ? "auth_unavailable"
-                : code === "UNTRUSTED_FILE"
-                  ? "untrusted"
-                  : "probe_failed";
+          for (let attempt = 1; attempt <= 2; attempt += 1) {
+            try {
+              await client.probeFor(runtime, "agentic");
+              next = "ready";
+              break;
+            } catch (error) {
+              const code = refusalCode(error);
+              if (code === "HOST_AUTH_UNAVAILABLE") {
+                next = "auth_unavailable";
+                break;
+              }
+              if (code === "UNTRUSTED_FILE") {
+                next = "untrusted";
+                break;
+              }
+              if (attempt >= 2 || disposed || seq !== operation) {
+                next = "probe_failed";
+                break;
+              }
+              await backoff();
+              if (disposed || seq !== operation) {
+                next = "probe_failed";
+                break;
+              }
+            }
           }
           probeInFlight = false;
           if (disposed) return;

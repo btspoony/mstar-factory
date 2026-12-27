@@ -279,6 +279,44 @@ test("resolveFactoryForAddress attaches factoryId and sessionKey to L2 events fo
   expect(unresolved?.factoryId).toBeUndefined();
 });
 
+test("caches unresolved addresses so repeated events resolve once and evicts the oldest entry past capacity", async () => {
+  const { gate } = fakeGate();
+  const calls = new Map<string, number>();
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec(),
+    attentionGate: gate,
+    resolveFactoryForAddress: (address) => {
+      calls.set(address, (calls.get(address) ?? 0) + 1);
+      if (address === "local/boom") throw new Error("fixture resolver failure");
+      return address === "local/known" ? "factory-7" : null;
+    },
+  });
+  await consumer.processEvents([
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+    { type: "status", address: "local/known", status: "working" },
+    { type: "status", address: "local/known", status: "working" },
+  ]);
+  expect(calls.get("local/unknown")).toBe(1);
+  expect(calls.get("local/boom")).toBe(1);
+  expect(calls.get("local/known")).toBe(1);
+
+  // Fill the bounded cache past capacity, then prove the oldest entry was evicted.
+  const fill = Array.from({ length: 257 }, (_, index) => ({
+    type: "status",
+    address: `local/fill-${index}`,
+    status: "working",
+  }));
+  await consumer.processEvents(fill);
+  expect(calls.get("local/fill-256")).toBe(1);
+  await consumer.processEvents([{ type: "status", address: "local/fill-0", status: "working" }]);
+  expect(calls.get("local/fill-0")).toBe(2);
+  await consumer.processEvents([{ type: "status", address: "local/fill-256", status: "working" }]);
+  expect(calls.get("local/fill-256")).toBe(1);
+});
+
 test("reaps closed hc-events subscription via stopHcEvents instead of dropping its id", async () => {
   const stopped: string[] = [];
   let cleared = 0;
