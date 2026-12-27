@@ -44,24 +44,21 @@ function memoryIo(options: { readonly failWrite?: boolean; readonly failRename?:
   return { io, files, createdDirs, renames, unlinked: () => unlinked };
 }
 
-test("an engine-only preference round-trips through a sibling temp file and rename", async () => {
+test("engine-only and model preferences round-trip through a sibling temp file and rename", async () => {
   const memory = memoryIo();
   expect(await writePreferences(ROOT, { selectedEngineId: "claude" }, memory.io)).toBe(true);
   expect(memory.createdDirs).toEqual([ROOT]);
   expect(memory.renames).toHaveLength(1);
   expect(memory.renames[0].to).toBe(PREFERENCES);
-  expect(memory.renames[0].from).toBe(`${PREFERENCES}.${memory.renames[0].from.slice(PREFERENCES.length + 1)}`);
+  expect(memory.renames[0].from.startsWith(`${PREFERENCES}.`)).toBe(true);
   expect(memory.renames[0].from.endsWith(".tmp")).toBe(true);
   expect([...memory.files.keys()]).toEqual([PREFERENCES]);
   expect(await readPreferences(ROOT, memory.io)).toEqual({ selectedEngineId: "claude" });
-});
 
-test("a model provider and modelId round-trip alongside the engine", async () => {
   const prefs: StoredPreferences = {
     selectedEngineId: "codex",
     model: { provider: "openai", modelId: "gpt-5-codex" },
   };
-  const memory = memoryIo();
   expect(await writePreferences(ROOT, prefs, memory.io)).toBe(true);
   expect(await readPreferences(ROOT, memory.io)).toEqual(prefs);
 });

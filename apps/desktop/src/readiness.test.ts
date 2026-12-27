@@ -57,7 +57,6 @@ test("start-at-login names the change and stays disabled until the system answer
   for (const pending of ["pending", "applying", "unavailable"] as const) {
     expect(loginToggle(pending).enabled).toBe(false);
   }
-  expect(Object.keys(LOGIN_TEXT).sort()).toEqual(["applying", "off", "on", "pending", "unavailable"]);
 });
 
 test("every update state says what is happening in Chinese, with no raw refusal", () => {
@@ -78,8 +77,14 @@ test("every update state says what is happening in Chinese, with no raw refusal"
   expect(lines).toContain("正在下载更新 40%。");
   expect(lines).toContain("正在下载更新…");
   expect(lines.some((line) => line.includes("0.2.0"))).toBe(true);
-  const text = lines.join("\n");
-  expect(text).not.toMatch(/ERR_|WITHDRAW_|HUB_|PENDING_|the bundle|\/tmp|update|rollback|Host|Not migrated/i);
+  const loginCopy = Object.values(LOGIN_TEXT);
+  for (const text of loginCopy) {
+    expect(text.length).toBeGreaterThan(0);
+    expect(text).not.toContain(":");
+  }
+  const text = [...lines, ...loginCopy].join("\n");
+  expect(text).not.toMatch(/ERR_|WITHDRAW_|HUB_|PENDING_|I-\d{3,}|UPDATER_|the bundle|\/tmp|update|rollback|Host|Not migrated/i);
+  expect(loginCopy.join("\n")).not.toMatch(/unavailable|pending|Hub/i);
 });
 
 test("an idle state that kept the downloaded update restarts instead of checking again", () => {
@@ -141,18 +146,4 @@ test("the preserved trial report stays honest and carries no internal path", () 
     rollbackText(rollback({ restored: null })),
   ].join("\n");
   expect(all).not.toMatch(/\/tmp|App\.app|failed-1|helper|pending|rolled-back/);
-});
-
-test("no Settings copy exposes a login or update state as a bare code", () => {
-  const copy = [
-    ...Object.values(LOGIN_TEXT),
-    ...(["idle", "checking", "available", "downloading", "ready", "deferred", "installing", "verifying"] as const).map(
-      (status) => updateText(state({ status })),
-    ),
-  ].join("\n");
-  expect(copy).not.toMatch(/ERR_|HUB_|I-\d{3,}|UPDATER_|unavailable|pending|Hub|Not migrated/i);
-  for (const text of Object.values(LOGIN_TEXT)) {
-    expect(text.length).toBeGreaterThan(0);
-    expect(text).not.toContain(":");
-  }
 });

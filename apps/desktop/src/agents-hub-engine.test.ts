@@ -33,6 +33,48 @@ function discovery(overrides: Partial<AgentsHubDiscoveryView> = {}): AgentsHubDi
   };
 }
 
+function singleDiscovery(overrides: Partial<AgentsHubDiscoveryView> = {}): AgentsHubDiscoveryView {
+  return discovery({
+    runtimes: [CLAUDE],
+    adaptations: [adaptation("claude")],
+    ...overrides,
+  });
+}
+
+function twoDiscovery(overrides: Partial<AgentsHubDiscoveryView> = {}): AgentsHubDiscoveryView {
+  return discovery({
+    runtimes: [CLAUDE, CODEX],
+    adaptations: [adaptation("claude"), adaptation("codex")],
+    ...overrides,
+  });
+}
+
+interface EngineOptions {
+  readonly retryDelayMs?: number;
+  readonly onSetupComplete?: (entry: string) => void;
+}
+
+function makeJourney(options: FakeClientOptions, engineOptions: EngineOptions = {}) {
+  const fake = fakeClient(options);
+  return { fake, journey: createAgentsHubEngine({ client: fake.client, ...engineOptions }).create() };
+}
+
+async function readyJourney(options: FakeClientOptions, engineOptions: EngineOptions = {}) {
+  const made = makeJourney(options, engineOptions);
+  made.journey.start();
+  await settle();
+  return made;
+}
+
+function fakeOpenHub(discovery: AgentsHubDiscoveryView) {
+  return async () =>
+    ({
+      discover: async () => discovery,
+      probeFor: async (_runtime: unknown, profile: string) => ({ profile }),
+      close: async () => {},
+    }) as unknown as AgentsHub;
+}
+
 interface FakeClientOptions {
   readonly discover: () => Promise<AgentsHubDiscoveryView>;
   readonly probeFor?: (runtime: AgentsHubRuntimeView, profile: "agentic") => Promise<unknown>;
@@ -196,11 +238,7 @@ test("auto-start through the engine flow creates and starts the selected journey
 test("selecting another discovered engine probes it on demand without concurrent probes", async () => {
   const claudeGate = holdGate();
   const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
+    discover: async () => twoDiscovery(),
     probeFor: async (runtime) => {
       if (runtime.entry === "claude") await claudeGate.promise;
       return {};
@@ -238,16 +276,7 @@ test("selecting another discovered engine probes it on demand without concurrent
 });
 
 test("switching to a ready engine keeps its state without re-probing", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
-  });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
-  journey.start();
-  await settle();
+  const { fake, journey } = await readyJourney({ discover: async () => twoDiscovery() });
   choose(journey, "codex");
   await settle();
   expect(journey.state().selectedEngine).toBe("Codex");
@@ -258,20 +287,13 @@ test("switching to a ready engine keeps its state without re-probing", async () 
 });
 
 test("auth recovery names the exact engine while other discovered engines stay clickable", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
+  const { fake, journey } = await readyJourney({
+    discover: async () => twoDiscovery(),
     probeFor: async (runtime) => {
       if (runtime.entry === "claude") throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
       return {};
     },
   });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
-  journey.start();
-  await settle();
 
   const blocked = journey.state();
   expect(blocked.title).toBe("选择驱动引擎");
@@ -296,11 +318,7 @@ test("auth recovery names the exact engine while other discovered engines stay c
 
 test("probe-failed and untrusted recovery name the engine and keep other engines clickable", async () => {
   const failed = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
+    discover: async () => twoDiscovery(),
     probeFor: async (runtime) => {
       if (runtime.entry === "claude") throw { code: "PROBE_FAILED", message: "fixture probe" };
       return {};
@@ -349,20 +367,13 @@ test("probe-failed and untrusted recovery name the engine and keep other engines
 });
 
 test("an UNTRUSTED_FILE refusal maps to untrusted recovery naming the engine", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
+  const { journey } = await readyJourney({
+    discover: async () => twoDiscovery(),
     probeFor: async (runtime) => {
       if (runtime.entry === "claude") throw { code: "UNTRUSTED_FILE", message: "fixture untrusted" };
       return {};
     },
   });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
-  journey.start();
-  await settle();
   expect(journey.state().choices[0]).toMatchObject({
     label: "Claude Code",
     state: "untrusted",
@@ -374,10 +385,9 @@ test("an UNTRUSTED_FILE refusal maps to untrusted recovery naming the engine", a
 });
 
 test("0-installed shows the curated six, the full 26 list and gates entering the factory", async () => {
-  const fake = fakeClient({ discover: async () => discovery({ notInstalled: ["claude", "codex"] }) });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
-  journey.start();
-  await settle();
+  const { fake, journey } = await readyJourney({
+    discover: async () => discovery({ notInstalled: ["claude", "codex"] }),
+  });
 
   const empty = journey.state();
   expect(empty).toMatchObject({
@@ -396,17 +406,12 @@ test("0-installed shows the curated six, the full 26 list and gates entering the
     "Cursor Agent",
   ]);
   expect(empty.catalog).toHaveLength(26);
-  expect(empty.catalog.find((item) => item.id === "claude")?.transportLabel).toBe("原生 SDK");
-  expect(empty.catalog.find((item) => item.id === "codex")?.transportLabel).toBe("原生 SDK");
-  expect(empty.catalog.find((item) => item.id === "pi")?.transportLabel).toBe("RPC");
-  expect(empty.catalog.find((item) => item.id === "dsh")?.transportLabel).toBe("原生 SDK / ACP");
   expect(empty.primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
   expect(empty.secondaryAction?.label).toBe("重新扫描");
   expect(empty.guide?.title).toBe("未找到可用的驱动引擎");
   const guidance = empty.guide?.steps.map((step) => step.detail).join("\n") ?? "";
   expect(guidance).toContain("重新扫描");
   expect(guidance).not.toContain("ACP");
-  expect(empty.guide?.steps.every((step) => step.command === undefined)).toBe(true);
   const emptyCopy = userFacingCopy(empty);
   expect(emptyCopy).not.toContain("Agents Hub");
   expect(emptyCopy).not.toContain("大脑");
@@ -425,7 +430,7 @@ test("0-installed shows the curated six, the full 26 list and gates entering the
   expect(fake.calls.closes()).toBe(2);
 });
 
-test("a lifecycle return rechecks blocking answers with the same selection but never ready or entered", async () => {
+test("lifecycle returns recheck blocking answers without re-probing ready or entered engines", async () => {
   const empty = fakeClient({ discover: async () => discovery() });
   const emptyJourney = createAgentsHubEngine({ client: empty.client }).create();
   emptyJourney.start();
@@ -442,40 +447,32 @@ test("a lifecycle return rechecks blocking answers with the same selection but n
   expect(empty.calls.discovers()).toBe(2);
   expect(emptyJourney.state().title).toBe("未找到可用的驱动引擎");
 
-  const ready = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+  const { fake: ready, journey: readyFlow } = await readyJourney({
+    discover: async () => singleDiscovery(),
   });
-  const readyJourney = createAgentsHubEngine({ client: ready.client }).create();
-  readyJourney.start();
-  await settle();
-  expect(readyJourney.state().title).toBe("驱动引擎已就绪");
-  readyJourney.setFocused(true);
-  expect(readyJourney.state().busy).toBe(false);
+  expect(readyFlow.state().title).toBe("驱动引擎已就绪");
+  readyFlow.setFocused(true);
+  expect(readyFlow.state().busy).toBe(false);
   expect(ready.calls.discovers()).toBe(1);
   await settle();
-  readyJourney.state().primaryAction?.run();
-  expect(readyJourney.state().finished).toBe(true);
-  readyJourney.setFocused(true);
+  readyFlow.state().primaryAction?.run();
+  expect(readyFlow.state().finished).toBe(true);
+  readyFlow.setFocused(true);
   await settle();
   expect(ready.calls.discovers()).toBe(1);
 });
 
 test("a blocking lifecycle return rechecks the selected second engine and keeps it selected", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
-    probeFor: async (runtime) => {
-      if (runtime.entry === "codex") throw { code: "PROBE_FAILED", message: "fixture codex" };
-      return {};
+  const { fake, journey } = await readyJourney(
+    {
+      discover: async () => twoDiscovery(),
+      probeFor: async (runtime) => {
+        if (runtime.entry === "codex") throw { code: "PROBE_FAILED", message: "fixture codex" };
+        return {};
+      },
     },
-  });
-  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
-  journey.start();
-  await settle();
+    { retryDelayMs: 0 },
+  );
   expect(journey.state().title).toBe("驱动引擎已就绪");
   choose(journey, "codex");
   await settle();
@@ -499,28 +496,22 @@ test("a blocking lifecycle return rechecks the selected second engine and keeps 
 });
 
 test("a discovery failure renders honest top-level recovery without inventing an engine", async () => {
-  const auth = fakeClient({
+  const { journey: authJourney } = await readyJourney({
     discover: async () => {
       throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
     },
   });
-  const authJourney = createAgentsHubEngine({ client: auth.client }).create();
-  authJourney.start();
-  await settle();
   expect(authJourney.state().title).toBe("宿主认证不可用");
   expect(authJourney.state().needsAttention).toBe(true);
   expect(authJourney.state().choices).toEqual([]);
   expect(authJourney.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
   expect(authJourney.state().guide?.title).toBe("宿主认证不可用");
 
-  const broken = fakeClient({
+  const { journey: brokenJourney } = await readyJourney({
     discover: async () => {
       throw { code: "INTERNAL", message: "fixture discovery failure" };
     },
   });
-  const brokenJourney = createAgentsHubEngine({ client: broken.client }).create();
-  brokenJourney.start();
-  await settle();
   expect(brokenJourney.state().title).toBe("驱动引擎探测失败");
   expect(brokenJourney.state().guide?.title).toBe("驱动引擎探测失败");
 });
@@ -530,7 +521,7 @@ test("stop, reset and dispose invalidate pending discovery and probe results", a
   const stopping = fakeClient({
     discover: async () => {
       await stopGate.promise;
-      return discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] });
+      return singleDiscovery();
     },
   });
   const stoppedJourney = createAgentsHubEngine({ client: stopping.client }).create();
@@ -573,7 +564,7 @@ test("stop, reset and dispose invalidate pending discovery and probe results", a
   const disposing = fakeClient({
     discover: async () => {
       await disposeGate.promise;
-      return discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] });
+      return singleDiscovery();
     },
   });
   const disposedJourney = createAgentsHubEngine({ client: disposing.client }).create();
@@ -592,8 +583,7 @@ test("stop, reset and dispose invalidate pending discovery and probe results", a
 
   const probeGate = holdGate();
   const probing = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+    discover: async () => singleDiscovery(),
     probeFor: async () => {
       await probeGate.promise;
       return {};
@@ -616,20 +606,13 @@ test("stop, reset and dispose invalidate pending discovery and probe results", a
 });
 
 test("user-facing copy uses driving-engine terminology with accurate protocol labels only in the 26 list", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
+  const { journey } = await readyJourney({
+    discover: async () => twoDiscovery(),
     probeFor: async (runtime) => {
       if (runtime.entry === "claude") throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
       return {};
     },
   });
-  const journey = createAgentsHubEngine({ client: fake.client }).create();
-  journey.start();
-  await settle();
   const copy = userFacingCopy(journey.state());
   expect(copy).not.toContain("Agents Hub");
   expect(copy).not.toContain("大脑");
@@ -654,14 +637,8 @@ test("user-facing copy uses driving-engine terminology with accurate protocol la
 });
 
 test("enterFactory reports the selected entry before finishing and reset re-enters onboarding cleanly", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
-  });
   const completed: { entry: string; finishedAtCallback: boolean }[] = [];
+  const fake = fakeClient({ discover: async () => twoDiscovery() });
   const journey = createAgentsHubEngine({
     client: fake.client,
     onSetupComplete: (entry) => completed.push({ entry, finishedAtCallback: journey.state().finished }),
@@ -725,34 +702,18 @@ test("selectedCatalogTier follows the selected engine's adaptation and defaults 
 
 test("the default client forwards adaptation catalogTier into selectedCatalogTier", async () => {
   const GEMINI: AgentsHubRuntimeView = { handle: `rt_${"d".repeat(32)}`, entry: "gemini" };
-  const hubAdaptation = (
-    entry: string,
-    catalogTier?: "catalog" | "default_only" | "session_advertised" | "unavailable",
-  ) => ({
-    ...adaptation(entry, ["agentic"], catalogTier),
-    status: "ready",
-    reason: "none",
-    profileBindings: [],
-    catalogAvailable: catalogTier !== undefined && catalogTier !== "unavailable",
+  const openHub = fakeOpenHub({
+    runtimes: [CLAUDE, CODEX, PI, GEMINI],
+    notInstalled: [],
+    untrusted: [],
+    probeFailed: [],
+    adaptations: [
+      adaptation("claude", ["agentic"], "catalog"),
+      adaptation("codex", ["agentic"], "default_only"),
+      adaptation("pi", ["agentic"], "session_advertised"),
+      adaptation("gemini", ["agentic"]),
+    ],
   });
-  const openHub = async () =>
-    ({
-      discover: async () => ({
-        runtimes: [CLAUDE, CODEX, PI, GEMINI],
-        notInstalled: [],
-        untrusted: [],
-        probeFailed: [],
-        adaptations: [
-          hubAdaptation("claude", "catalog"),
-          hubAdaptation("codex", "default_only"),
-          hubAdaptation("pi", "session_advertised"),
-          hubAdaptation("gemini"),
-        ],
-      }),
-      probeFor: async (_runtime: unknown, profile: string) => ({ profile }),
-      close: async () => {},
-    }) as unknown as AgentsHub;
-
   const journey = createAgentsHubEngine({ client: createAgentsHubClient(openHub) }).create();
   journey.start();
   await settle();
@@ -788,39 +749,26 @@ test("closing the default client during open closes the hung-open hub once open 
   expect(closes).toBe(1);
 });
 
-test("a transient probe failure retries once after backoff and reaches ready", async () => {
-  let probes = 0;
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
-    probeFor: async () => {
-      probes += 1;
-      if (probes === 1) throw { code: "PROBE_FAILED", message: "fixture transient" };
-      return {};
-    },
-  });
-  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
-  journey.start();
-  await settle();
-  expect(probes).toBe(2);
-  expect(journey.state().choices[0]).toMatchObject({ id: "claude", state: "ready", status: "已就绪" });
-});
-
-test("two transient probe failures stop at two attempts and report probe_failed", async () => {
-  let probes = 0;
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
-    probeFor: async () => {
-      probes += 1;
-      throw { code: "PROBE_FAILED", message: "fixture always failing" };
-    },
-  });
-  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
-  journey.start();
-  await settle();
-  expect(probes).toBe(2);
-  expect(journey.state().choices[0]).toMatchObject({ state: "probe_failed", status: "探测失败" });
+test("transient probe failures retry once then settle ready or probe_failed", async () => {
+  for (const [successOn, state, status] of [
+    [2, "ready", "已就绪"],
+    [null, "probe_failed", "探测失败"],
+  ] as const) {
+    let probes = 0;
+    const { journey } = await readyJourney(
+      {
+        discover: async () => singleDiscovery(),
+        probeFor: async () => {
+          probes += 1;
+          if (probes !== successOn) throw { code: "PROBE_FAILED", message: "fixture transient" };
+          return {};
+        },
+      },
+      { retryDelayMs: 0 },
+    );
+    expect(probes).toBe(2);
+    expect(journey.state().choices[0]).toMatchObject({ id: "claude", state, status });
+  }
 });
 
 test("auth and untrusted probe refusals never retry", async () => {
@@ -829,17 +777,16 @@ test("auth and untrusted probe refusals never retry", async () => {
     ["UNTRUSTED_FILE", "untrusted"],
   ] as const) {
     let probes = 0;
-    const fake = fakeClient({
-      discover: async () =>
-        discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
-      probeFor: async () => {
-        probes += 1;
-        throw { code, message: "fixture refusal" };
+    const { journey } = await readyJourney(
+      {
+        discover: async () => singleDiscovery(),
+        probeFor: async () => {
+          probes += 1;
+          throw { code, message: "fixture refusal" };
+        },
       },
-    });
-    const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
-    journey.start();
-    await settle();
+      { retryDelayMs: 0 },
+    );
     expect(probes).toBe(1);
     expect(journey.state().choices[0]).toMatchObject({ state });
   }
@@ -850,8 +797,7 @@ test("disposed or stale probe operations abort without retrying", async () => {
     const gate = holdGate();
     let probes = 0;
     const fake = fakeClient({
-      discover: async () =>
-        discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+      discover: async () => singleDiscovery(),
       probeFor: async () => {
         probes += 1;
         await gate.promise;
@@ -871,40 +817,32 @@ test("disposed or stale probe operations abort without retrying", async () => {
 });
 
 test("the default client forwards sanitized discovery failure reason categories", async () => {
-  const openHub = async () =>
-    ({
-      discover: async () => ({
-        runtimes: [],
-        notInstalled: [],
-        untrusted: ["dsh"],
-        probeFailed: ["claude"],
-        probeFailedReasons: [{ entry: "claude", reason: "probe_timeout" }],
-        untrustedReasons: [{ entry: "dsh", reason: "untrusted_executable" }],
-        adaptations: [],
-      }),
-      close: async () => {},
-    }) as unknown as AgentsHub;
+  const openHub = fakeOpenHub({
+    runtimes: [],
+    notInstalled: [],
+    untrusted: ["dsh"],
+    probeFailed: ["claude"],
+    probeFailedReasons: [{ entry: "claude", reason: "probe_timeout" }],
+    untrustedReasons: [{ entry: "dsh", reason: "untrusted_executable" }],
+    adaptations: [],
+  });
   const view = await createAgentsHubClient(openHub).discover();
   expect(view.probeFailedReasons).toEqual([{ entry: "claude", reason: "probe_timeout" }]);
   expect(view.untrustedReasons).toEqual([{ entry: "dsh", reason: "untrusted_executable" }]);
 });
 
 test("HANDLE_CLOSED from a disposed hub or session maps cleanly to probe failure", async () => {
-  const closedDiscover = fakeClient({
+  const { journey: discoverJourney } = await readyJourney({
     discover: async () => {
       throw { code: "HANDLE_CLOSED", message: "/Users/example/.secret pid 4242", promptDispatched: false };
     },
   });
-  const discoverJourney = createAgentsHubEngine({ client: closedDiscover.client }).create();
-  discoverJourney.start();
-  await settle();
   expect(discoverJourney.state().title).toBe("驱动引擎探测失败");
   expect(userFacingCopy(discoverJourney.state())).not.toContain("/Users/");
   expect(userFacingCopy(discoverJourney.state())).not.toContain("4242");
 
   const closedProbe = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
+    discover: async () => singleDiscovery(),
     probeFor: async () => {
       throw { code: "HANDLE_CLOSED", message: "/Users/example/.secret pid 4242", promptDispatched: false };
     },

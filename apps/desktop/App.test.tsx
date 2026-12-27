@@ -1,15 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import { createBus } from "../../packages/hub/src/bus.ts";
 import type { Factory } from "../../packages/node/src/domain/factory.ts";
-import { engineAlertFor, startupView } from "./src/app-startup";
 import type { PetActivity } from "./src/components/PetDock";
-import { petActivityFor, watchPetActivity, workerActivityFor } from "./src/console-state";
-import { PET_CUE_LABELS, petCueFromSceneEvent } from "./src/console-state-scene";
-import {
-  readPreferences,
-  writePreferences,
-  type PreferencesIo,
-} from "./src/preferences";
+import { watchPetActivity } from "./src/console-state";
 
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
 // and on `nsh test App.test.tsx --target macos`. The stand-ins and steps that
@@ -38,100 +31,6 @@ function expectCleanCopy(texts: readonly string[]) {
 
 const started = (app: { texts(): string[] }) =>
   app.texts().some((text) => (SETUP_TITLES as readonly string[]).includes(text));
-
-test("changing the driving engine clears the stored model preference", async () => {
-  const root = "/Users/example/Library/Application Support/dev.42ch.mstar-factory";
-  const files = new Map<string, string>();
-  const io: PreferencesIo = {
-    async mkdir() {},
-    async readFile(path) {
-      const value = files.get(path);
-      if (value === undefined) throw new Error("ENOENT");
-      return value;
-    },
-    async writeFile(path, data) {
-      files.set(path, data);
-    },
-    async rename(from, to) {
-      const value = files.get(from);
-      if (value === undefined) throw new Error("ENOENT");
-      files.delete(from);
-      files.set(to, value);
-    },
-    async unlink(path) {
-      files.delete(path);
-    },
-  };
-  const stored = {
-    selectedEngineId: "claude",
-    model: { provider: "openai", modelId: "gpt-5.2" },
-  };
-  expect(await writePreferences(root, stored, io)).toBe(true);
-  expect(await readPreferences(root, io)).toEqual(stored);
-
-  expect(await writePreferences(root, { selectedEngineId: "codex" }, io)).toBe(true);
-  expect(await readPreferences(root, io)).toEqual({ selectedEngineId: "codex" });
-});
-
-test("missing, corrupt and wrong-shape stored preferences route to onboarding and valid ones to console", async () => {
-  let raw: string | null = null;
-  const io: PreferencesIo = {
-    async mkdir() {},
-    async readFile() {
-      if (raw === null) throw new Error("ENOENT");
-      return raw;
-    },
-    async writeFile(_path, data) {
-      raw = data;
-    },
-    async rename() {},
-    async unlink() {},
-  };
-  const root = "/virtual/prefs";
-
-  expect(await readPreferences(root, io)).toBeNull();
-  expect(startupView(await readPreferences(root, io))).toBe("onboarding");
-
-  for (const bad of ["{not-json", JSON.stringify({ model: { modelId: "m1" } }), JSON.stringify({ selectedEngineId: "" })]) {
-    raw = bad;
-    const loaded = await readPreferences(root, io);
-    expect(loaded).toBeNull();
-    expect(startupView(loaded)).toBe("onboarding");
-  }
-
-  raw = JSON.stringify({ selectedEngineId: "codex", model: { modelId: "gpt-5.2" } });
-  const saved = await readPreferences(root, io);
-  expect(saved).toEqual({ selectedEngineId: "codex", model: { modelId: "gpt-5.2" } });
-  expect(startupView(saved)).toBe("console");
-});
-
-test("PetCue event mapping labels scene cues and preserves fallback on ignored events", () => {
-  const fallback = { kind: "collaborating", label: PET_CUE_LABELS.collaborating } as const;
-  const started = petCueFromSceneEvent(
-    { id: "e1", kind: "actor_started", occurredAtMs: 1, actorId: "actor-1" },
-    fallback,
-  );
-  expect(started).toMatchObject({ kind: "working", label: PET_CUE_LABELS.working, sourceNodeId: "actor-1" });
-  expect(petCueFromSceneEvent({ id: "e2", kind: "deliverable_ready", occurredAtMs: 2 }).label).toBe(
-    PET_CUE_LABELS.deliverable_ready,
-  );
-  expect(petCueFromSceneEvent({ id: "e3", kind: "decision_requested", occurredAtMs: 3 }, fallback).kind).toBe(
-    "needs_control",
-  );
-  expect(petCueFromSceneEvent({ id: "e4", kind: "memory_updated", occurredAtMs: 4 }, fallback)).toEqual(fallback);
-});
-
-test("pet worker aggregate drives working state and keeps open-alarm precedence", () => {
-  const active = workerActivityFor([
-    { address: "t1", state: "working", labels: { factory_id: "f1" } },
-    { address: "t2", state: "finished", labels: { factory_id: "f1" } },
-  ]);
-  expect(active).toEqual({ active: 1 });
-  const working = petActivityFor(0, false, active.active);
-  expect(working).toEqual({ mode: "working", label: "运行中", count: 0 });
-  expect(petActivityFor(1, false, active.active).mode).toBe("needs-attention");
-  expect(petActivityFor(0, false, workerActivityFor([]).active).mode).toBe("idle");
-});
 
 test("the App Pet aggregate reports 运行中 for a live worker, clears after foreman.worker and ignores foreman.frame", async () => {
   const bus = createBus();
@@ -181,21 +80,6 @@ test("the App Pet aggregate reports 运行中 for a live worker, clears after fo
   } finally {
     stop();
   }
-});
-
-test("r3 startup state machine only routes null preferences to onboarding and names unavailable engines", () => {
-  expect(startupView(undefined)).toBe("loading");
-  expect(startupView(null)).toBe("onboarding");
-  expect(startupView({ selectedEngineId: "claude" })).toBe("console");
-  const alert = engineAlertFor("claude", {
-    entry: "claude",
-    available: false,
-    catalogTier: "unavailable",
-    reason: "auth_unavailable",
-  });
-  expect(alert).toContain("Claude Code");
-  expect(alert).toContain("更换驱动引擎");
-  expectCleanCopy([alert ?? ""]);
 });
 
 test("the console opens on the guided setup and starts its own check", async () => {

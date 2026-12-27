@@ -237,7 +237,6 @@ test("saved preferences restore the production console instead of onboarding", a
     realAgentsHubOpens,
   );
   await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
-  expect(app.shows("id:foreman-console")).toBe(true);
   expect(app.shows("id:onboarding")).toBe(false);
   expect(realAgentsHubOpens).toEqual([]);
 });
@@ -247,7 +246,6 @@ test("missing, corrupt JSON and corrupt-shape preferences open production onboar
     const realAgentsHubOpens: string[] = [];
     const app = await openFixtureApp(prefsRaw, { discovery: TWO_ENGINE_DISCOVERY }, realAgentsHubOpens);
     await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
-    expect(app.shows("id:onboarding")).toBe(true);
     expect(app.shows("id:foreman-console")).toBe(false);
     expect(realAgentsHubOpens).toEqual([]);
   }

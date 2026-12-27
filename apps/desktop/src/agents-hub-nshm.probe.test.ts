@@ -15,7 +15,6 @@ test(
   async () => {
     const cwd = resolve(".");
     const program = resolve("tests/mock-acp.mjs");
-    expect(program.startsWith("/")).toBe(true);
     const hub = await AgentsHub.open({ cwd });
     try {
       const runtime = await hub.registerAcpAgent({ id: "mock-acp", program, argv: [] });

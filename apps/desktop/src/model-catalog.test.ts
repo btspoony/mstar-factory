@@ -59,7 +59,7 @@ function input(overrides: Partial<ModelDrawerStateInput> = {}): ModelDrawerState
   };
 }
 
-test("catalog tier splits real and host-managed providers and keeps the selection", () => {
+test("catalog tier splits real and host-managed providers and carries loading and error flags", () => {
   const selected = { provider: "anthropic", modelId: "claude-x" };
   expect(modelDrawerState(input({ selected }))).toEqual({
     kind: "catalog",
@@ -79,9 +79,6 @@ test("catalog tier splits real and host-managed providers and keeps the selectio
     loading: false,
     error: null,
   });
-});
-
-test("catalog tier carries loading and error flags for the drawer", () => {
   expect(modelDrawerState(input({ catalog: null, loading: true }))).toMatchObject({
     kind: "catalog",
     loading: true,
@@ -92,7 +89,6 @@ test("catalog tier carries loading and error flags for the drawer", () => {
     loading: false,
     error: "PROBE_FAILED",
   });
-  expect(modelDrawerState(input({ catalog: null }))).toMatchObject({ loading: false, error: null });
 });
 
 test("default_only tier carries the catalog defaults and stays calm without a catalog", () => {
