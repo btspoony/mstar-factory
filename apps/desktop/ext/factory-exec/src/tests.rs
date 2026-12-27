@@ -208,6 +208,36 @@ fn label_validation_enforces_closed_set_and_consistency() {
 }
 
 #[test]
+fn dispatch_id_accepts_canonical_four_segment_and_legacy_three_segment() {
+    let legacy = hc::validated_labels(&valid_labels()).unwrap();
+    assert_eq!(legacy[3], ("dispatch_id".to_string(), "o1/c1/1".to_string()));
+
+    let mut canonical = valid_labels();
+    canonical["dispatch_id"] = json!("f1/o1/c1/1");
+    let labels = hc::validated_labels(&canonical).unwrap();
+    assert_eq!(labels[3], ("dispatch_id".to_string(), "f1/o1/c1/1".to_string()));
+    assert_eq!(labels[6], ("owner_app".to_string(), "mstar-factory".to_string()));
+
+    for bad in [
+        "f2/o1/c1/1",
+        "f1/o2/c1/1",
+        "f1/o1/c2/1",
+        "f1/o1/c1/2",
+        "f1/o1/c1",
+        "o1/c1/1/extra",
+        "f1/o1/c1/1/1",
+    ] {
+        let mut labels = valid_labels();
+        labels["dispatch_id"] = json!(bad);
+        assert_eq!(
+            hc::validated_labels(&labels).unwrap_err(),
+            Code::LabelInvalid,
+            "dispatch_id {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn run_args_is_a_multi_argument_argv_array() {
     let labels = hc::validated_labels(&valid_labels()).unwrap();
     let argv = hc::interactive_profile_argv("omp", &["say hi".to_string()]).unwrap();
@@ -2372,6 +2402,59 @@ fn scratch_hc_run_session_and_tree_kill() {
         }),
         "worker or child process survived kill"
     );
+}
+
+#[test]
+fn scratch_hc_run_session_accepts_canonical_dispatch_id() {
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = scratch_dir();
+    let _env = HcEnvGuard::install(&dir);
+    let Some(core) = ScratchCore::start(dir.clone()) else {
+        eprintln!("skipping scratch-hc test: hc is not installed");
+        return;
+    };
+
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = value_of(worktree::create(
+        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
+    ));
+    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
+
+    core.bin("omp", "#!/bin/sh\nexec /bin/sleep 600\n");
+    let mut labels = valid_labels();
+    labels["dispatch_id"] = json!("f1/o1/c1/1");
+    labels["session_role"] = json!("orche");
+    let worker = value_of(hc::run_session(
+        &json!({
+            "worktreeHandle": worktree_handle,
+            "workerProfile": "omp",
+            "labels": labels,
+            "keep": true,
+        })
+        .to_string(),
+    ));
+    assert_eq!(worker["state"], "live");
+    assert_eq!(worker["mode"], "interactive");
+    assert_eq!(worker["keep"], true);
+    assert_eq!(worker["labels"]["dispatch_id"], "f1/o1/c1/1");
+    assert_eq!(worker["labels"]["session_role"], "orche");
+    assert_eq!(worker["labels"]["owner_app"], "mstar-factory");
+
+    let address = worker["address"].as_str().unwrap().to_string();
+    let killed = value_of(hc::kill(
+        &json!({
+            "address": address,
+            "expectedFactoryId": "f1",
+            "expectedCellId": "c1",
+            "expectedDispatchId": "f1/o1/c1/1",
+        })
+        .to_string(),
+    ));
+    assert_eq!(killed, json!({"killed": true, "state": "finished"}));
 }
 
 #[test]

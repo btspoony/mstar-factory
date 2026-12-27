@@ -219,7 +219,9 @@ pub(crate) fn validated_labels(input: &Value) -> Result<Vec<(String, String)>, C
     if attempt_no.parse::<u64>().is_err() {
         return Err(Code::LabelInvalid);
     }
-    if dispatch_id != format!("{order_id}/{cell_id}/{attempt_no}") {
+    if dispatch_id != format!("{factory_id}/{order_id}/{cell_id}/{attempt_no}")
+        && dispatch_id != format!("{order_id}/{cell_id}/{attempt_no}")
+    {
         return Err(Code::LabelInvalid);
     }
     Ok(vec![
