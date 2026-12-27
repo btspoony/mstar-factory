@@ -7,16 +7,19 @@ import {
   stripMstarIntentBlock,
 } from "./console-state-copy";
 
-test("navTabLabel keeps boss labels for all four tabs in both Layer 1 and Layer 2", () => {
-  expect(navTabLabel("canvas", false)).toBe("全局看板");
-  expect(navTabLabel("templates", false)).toBe("团队分工");
-  expect(navTabLabel("list", false)).toBe("列表视图");
-  expect(navTabLabel("settings", false)).toBe("偏好设置");
-
-  expect(navTabLabel("canvas", true)).toBe("全局看板");
-  expect(navTabLabel("templates", true)).toBe("团队分工");
-  expect(navTabLabel("list", true)).toBe("列表视图");
-  expect(navTabLabel("settings", true)).toBe("偏好设置");
+test("navTabLabel keeps module labels for all six module ids in both Layer 1 and Layer 2", () => {
+  const expected: ReadonlyArray<readonly [Parameters<typeof navTabLabel>[0], string]> = [
+    ["canvas", "全局画布"],
+    ["repos", "项目与仓库"],
+    ["memory", "记忆与经验"],
+    ["team", "团队分工"],
+    ["list", "清单视图"],
+    ["settings", "偏好设置"],
+  ];
+  for (const [id, label] of expected) {
+    expect(navTabLabel(id, false)).toBe(label);
+    expect(navTabLabel(id, true)).toBe(label);
+  }
 });
 
 test("bossRoleLabel maps factory roles and keeps unknown roles verbatim", () => {

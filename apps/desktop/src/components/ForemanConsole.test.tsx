@@ -66,7 +66,7 @@ function expectLayer1NoJargon(texts: readonly string[]) {
 
 async function openWide() {
   const app = await open(ENTRY, WIDE);
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), {
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), {
     timeout: 15000,
   });
   return app;
@@ -74,9 +74,10 @@ async function openWide() {
 
 async function openNarrow() {
   const app = await open(ENTRY, NARROW);
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:narrow-banner"), {
-    timeout: 15000,
-  });
+  await app.waitUntil(
+    () => app.shows("id:workbench-topbar") && app.shows("id:workbench-rail") && app.shows("id:scene-dashboard"),
+    { timeout: 15000 },
+  );
   return app;
 }
 
@@ -101,25 +102,30 @@ async function createFactoryViaUi(app: App, name: string) {
   });
 }
 
-test("Layout 3a wide renders SceneRenderer dashboard and collapsible Hub Assistant with Layer 1 copy", async () => {
+test("workbench shell renders slim topbar, 56px rail, canvas stage, collapsible dock and status bar", async () => {
   const app = await openWide();
   const root = app.layout("id:foreman-console");
   expect(root?.width).toBe(1360);
   expect(root?.height).toBe(860);
   expect(app.shows("id:measure-560-seen")).toBe(false);
-  expect(app.shows("id:narrow-banner")).toBe(false);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.layout("id:workbench-topbar")?.height).toBe(42);
+  expect(app.layout("id:workbench-rail")?.width).toBe(56);
+  expect(app.layout("id:workbench-statusbar")?.height).toBe(27);
+  expect(app.shows("id:assistant-dock")).toBe(true);
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(true);
   expect(app.shows("id:scene-empty")).toBe(true);
   expect(app.shows("id:scene-pet-bubble")).toBe(true);
   expect(app.shows("id:toggle-hub-btn")).toBe(true);
   expect(app.shows("id:detail-mode-toggle")).toBe(true);
-  expect(app.shows("id:model-capsule")).toBe(false);
-  expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
+  expect(app.shows("id:new-factory")).toBe(true);
+  expect(app.shows("id:nav-tab-canvas")).toBe(false);
+  expect(app.texts()).toContain("全局画布");
+  expect(app.texts()).toContain("+ 新建产线");
   expect(app.texts()).toContain("小星");
-  for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
-    expect(app.texts()).toContain(label);
-  }
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  expect(app.texts("id:workbench-statusbar").join("\n")).toContain("值守中");
   expectLayer1NoJargon(app.texts());
   expectCleanCopy(app.texts());
 
@@ -131,10 +137,12 @@ test("Layout 3a wide renders SceneRenderer dashboard and collapsible Hub Assista
 
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => !app.shows("id:hub-assistant-panel"), { timeout: 10000 });
-  expect(app.texts()).toContain("展开 小星");
+  expect(app.shows("id:assistant-dock")).toBe(false);
+  expect(app.accessibility("id:toggle-hub-btn")?.label).toBe("展开 小星");
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
-  expect(app.texts()).toContain("收起 小星");
+  expect(app.shows("id:assistant-dock")).toBe(true);
+  expect(app.accessibility("id:toggle-hub-btn")?.label).toBe("收起 小星");
 
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
@@ -157,7 +165,6 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   expect(app.texts()).toContain("本机电脑");
   expect(app.texts()).toContain("看板主线");
   expect(app.texts()).not.toContain("hc 地址");
-  expect(app.shows("id:model-capsule")).toBe(false);
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:detail-mode-toggle");
@@ -166,23 +173,20 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
     selected: true,
     expanded: true,
   });
-  expect(app.shows("id:model-capsule")).toBe(true);
-  for (const label of ["全局看板", "团队分工", "列表视图", "偏好设置"]) {
-    expect(app.texts()).toContain(label);
-  }
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   const expertBody = app.texts().join("\n");
   for (const expert of ["rev ", "capture", "Cognition"]) {
     expect(expertBody).toContain(expert);
   }
 
-  await app.press("id:nav-tab-templates");
+  await app.press("id:rail-item-team");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.texts()).toContain("Foreman (orche)");
   expect(app.shows("id:advanced-roles-list")).toBe(true);
   expect(app.texts().join("\n")).toContain("驱动引擎");
   expect(app.texts().join("\n")).toContain("默认模型");
 
-  await app.press("id:nav-tab-canvas");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => !app.shows("id:scene-actor-expert-factory-1:wk-1"), { timeout: 10000 });
@@ -190,19 +194,21 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
     selected: false,
     expanded: false,
   });
-  expect(app.shows("id:model-capsule")).toBe(false);
   expect(app.texts().join("\n")).not.toContain("0 Token");
   expectLayer1NoJargon(app.texts());
 });
 
-test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and Hub Assistant", async () => {
+test("narrow 720 x 560 keeps 56px rail without overflow and switches stage and Hub Assistant", async () => {
   const app = await openNarrow();
   const root = app.layout("id:foreman-console");
   expect(root?.width).toBe(720);
   expect(root?.height).toBe(560);
-  expect(app.texts()).toContain(
-    "窄屏模式：已折叠为单主区，可切换全局看板 / 团队分工 / 列表视图 / 偏好设置 / 小星。",
-  );
+  expect(app.layout("id:workbench-rail")?.width).toBe(56);
+  for (const id of ["workbench-topbar", "workbench-body", "workbench-statusbar"]) {
+    const box = app.layout(`id:${id}`);
+    expect(box).not.toBeNull();
+    expect(box!.x + box!.width).toBeLessThanOrEqual(720);
+  }
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
   expect(app.shows("id:worker-panel-open")).toBe(false);
@@ -211,26 +217,28 @@ test("narrow 720 x 560 shows banner and cleanly switches single-pane Canvas and 
   expect(narrowTitle!.width).toBeGreaterThan(0);
   expect(narrowTitle!.height).toBeGreaterThan(10);
   expect(narrowTitle!.height).toBeLessThan(30);
-  expect(app.texts()).toContain("Mstar Factory · 注意力总控台");
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
 
   await app.press("id:toggle-hub-btn");
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 10000 });
   expect(app.shows("id:scene-dashboard")).toBe(false);
+  expect(app.layout("id:workbench-rail")?.width).toBe(56);
 
-  await app.press("id:nav-tab-templates");
+  await app.press("id:rail-item-team");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.shows("id:hub-assistant-panel")).toBe(false);
+  expect(app.texts("id:console-header-title")).toEqual(["团队分工"]);
   expectCleanCopy(app.texts());
 });
 
-test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert roles collapsed by default", async () => {
+test("module rail routes team, list, memory, settings and canvas views with boss copy", async () => {
   const app = await openWide();
   expect(app.shows("id:scene-dashboard")).toBe(true);
-  expect(app.texts()).toContain("团队分工");
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
 
   expectLayer1NoJargon(app.texts());
 
-  await app.press("id:nav-tab-templates");
+  await app.press("id:rail-item-team");
   await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
   expect(app.shows("id:role-card-foreman")).toBe(true);
   expect(app.shows("id:role-card-pm")).toBe(true);
@@ -248,13 +256,21 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => !app.shows("id:advanced-roles-list"), { timeout: 10000 });
 
-  await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
-  expect(app.shows("id:scene-plain-table")).toBe(true);
-  expect(app.texts()).toContain("列表视图");
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
+  expect(app.shows("id:list-fallback-table")).toBe(true);
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
   expectLayer1NoJargon(app.texts());
 
-  await app.press("id:nav-tab-settings");
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-module-view"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
+  expect(app.enabled("id:memory-keep-all")).toBe(false);
+  expect(app.texts()).toContain("待确认候选");
+  expect(app.texts()).toContain("已生效偏好");
+  expectLayer1NoJargon(app.texts());
+
+  await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.shows("id:settings-persona-card")).toBe(true);
   expect(app.shows("id:settings-engine-card")).toBe(true);
@@ -268,7 +284,6 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
 
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => app.shows("id:settings-engine-name"), { timeout: 10000 });
-  expect(app.shows("id:model-capsule")).toBe(true);
   expect(app.shows("id:settings-model-summary")).toBe(true);
   expect(app.texts().join("\n")).toContain("更换驱动引擎");
   expect(app.texts().join("\n")).toContain("模型与 Provider");
@@ -277,7 +292,7 @@ test("all 4 tabs work seamlessly in boss copy and Work Templates keeps expert ro
   await app.waitUntil(() => !app.shows("id:settings-engine-name"), { timeout: 10000 });
   expectLayer1NoJargon(app.texts());
 
-  await app.press("id:nav-tab-canvas");
+  await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   expectLayer1NoJargon(app.texts());
 });
@@ -324,13 +339,13 @@ test("inline rename in Hub Assistant syncs toggle button, Pet sentinel bubble, a
   await app.press("id:assistant-rename-save");
   await app.waitUntil(
     () =>
-      app.texts().includes("收起 阿明") &&
+      app.accessibility("id:toggle-hub-btn")?.label === "收起 阿明" &&
+      app.texts().includes("阿明") &&
       app.texts().some((text) => text.startsWith("阿明：")),
     { timeout: 10000 },
   );
-  expect(app.texts()).toContain("阿明");
 
-  await app.press("id:nav-tab-settings");
+  await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("阿明");
   expectCleanCopy(app.texts());
@@ -496,17 +511,17 @@ test("node brief drawer docks right of SceneRenderer dashboard, Escape closes mo
 test("model drawer, ReadinessHull settings, engine switcher, repo and node drawer open and close cleanly without legacy Worker button", async () => {
   const app = await openWide();
   expect(app.shows("id:engine-alert")).toBe(true);
-  expect(app.shows("id:model-capsule")).toBe(false);
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.shows("id:model-capsule"), { timeout: 10000 });
-  await app.press("id:model-capsule");
+  await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:settings-open-model"), { timeout: 10000 });
+  await app.press("id:settings-open-model");
   await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:model-option-openai-gpt-5.2-mini"), { timeout: 10000 });
   await app.press("id:model-option-openai-gpt-5.2-mini");
   await app.press("id:model-drawer-done");
   await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
-  expect(app.texts()).toContain("Claude Code · gpt-5.2-mini");
+  expect(app.texts("id:settings-model-summary")).toEqual(["Claude Code · gpt-5.2-mini"]);
 
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
@@ -518,13 +533,13 @@ test("model drawer, ReadinessHull settings, engine switcher, repo and node drawe
   await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
   expect(app.texts()).toContain("DeepSeek Harness · 默认模型");
   await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
-  if (app.shows("id:model-capsule")) {
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 10000 });
+  if (app.accessibility("id:detail-mode-toggle")?.expanded) {
     await app.press("id:detail-mode-toggle");
-    await app.waitUntil(() => !app.shows("id:model-capsule"), { timeout: 10000 });
+    await app.waitUntil(() => !app.accessibility("id:detail-mode-toggle")?.expanded, { timeout: 10000 });
   }
 
-  await app.press("id:repo-mount-open");
+  await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
   await app.press("id:repo-attach");
@@ -693,7 +708,7 @@ test("external actor detail click prefers Scene IR actor over fuzzy managed addr
 test("external brief drawer renders honest unknown elapsed and absent optional fields neutrally", async () => {
   const t0 = 1_800_000_000_000;
   const app = await open(ENTRY, { ...WIDE, clock: { time: t0 } });
-  await app.waitUntil(() => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.press("id:harness-external-terminals");
   const externalId = "external:local:ext-term-1";
   await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
@@ -901,7 +916,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
 
   // Hub recovery restores ready console and settings button opens settings normally.
   await app.press("id:harness-hub-restore");
-  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 15000 });
   await app.waitUntil(() => !app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
 
   await app.press("id:detail-mode-toggle");
@@ -912,7 +927,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   await app.press("id:console-settings");
   await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
   await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:v3-topbar"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 10000 });
 });
 
 test("mind view cross-project adopt previews read-only and adopts explicitly through mindcore ports", async () => {
@@ -1001,30 +1016,24 @@ test("fallback scene IR projects worker preview_url label and shows it in Layer 
   );
 });
 
-test("scene snapshot decision bundleId and prRef render in Layer 2 expert details", async () => {
+test("scene snapshot decision counts on rail badge and status bar without fabricating fields in list module", async () => {
   const app = await openWide();
   await app.press("id:harness-scene-decision-hub");
 
-  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
-  // p2 View 1 has no DecisionCard list dump; decision expert fields stay in the list surface.
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 10000 });
+  expect(app.texts("id:rail-badge-canvas")).toEqual(["1"]);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
   expect(app.count("id:scene-decision-section")).toBe(0);
   expect(app.count("id:scene-decision-dec-snapshot-1")).toBe(0);
 
-  await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
   await app.press("id:detail-mode-toggle");
-  for (let i = 0; i < 6 && !app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundle-abc"); i++) {
-    await app.scroll("id:scene-plain-list", 400);
-  }
-  await app.waitUntil(
-    () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundleId bundle-abc"),
-    { timeout: 10000 },
-  );
-
-  const expertBody = app.texts("id:scene-decision-dec-snapshot-1").join("\n");
-  expect(expertBody).toContain("快照拍板事项");
-  expect(expertBody).toContain("bundleId bundle-abc");
-  expect(expertBody).toContain("prRef #42");
+  expect(app.texts("id:statusbar-quiet").join("")).toContain("值守中 · 静默");
+  const listBody = app.texts("id:list-module-view").join("\n");
+  expect(listBody).not.toContain("bundle-abc");
+  expect(listBody).not.toContain("#42");
 });
 
 test("zero-factory composer sends to resident chief and refreshes timeline when the turn completes", async () => {
@@ -1193,7 +1202,7 @@ test("repo mount panel defaults binding to the selected factory and shows its na
   const app = await openWide();
   await createFactoryViaUi(app, "仓库工厂甲");
   await createFactoryViaUi(app, "仓库工厂乙");
-  await app.press("id:repo-mount-open");
+  await app.press("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
   await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
@@ -1219,20 +1228,16 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
   expect(app.count("id:scene-decision-section")).toBe(0);
   expect(app.count("id:scene-decision-alarm-1")).toBe(0);
 
-  await app.press("id:nav-tab-list");
-  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
-  await app.press("id:detail-mode-toggle");
-  for (let i = 0; i < 6 && !app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"); i++) {
-    await app.scroll("id:scene-plain-list", 400);
-  }
+  await app.press("id:rail-item-list");
+  await app.waitUntil(() => app.shows("id:list-pending-l2"), { timeout: 10000 });
   await app.waitUntil(
-    () => app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"),
+    () => app.texts("id:list-pending-l2").join("\n").includes("回退拍板工厂：有一件事等你拿主意"),
     { timeout: 10000 },
   );
-
-  const decisionBody = app.texts("id:scene-decision-alarm-1").join("\n");
-  expect(decisionBody.includes("bundleId")).toBe(decisionBody.includes("bundleId —"));
-  expect(decisionBody.includes("prRef")).toBe(decisionBody.includes("prRef —"));
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.shows("id:settings-engine-name") === false && app.texts("id:statusbar-quiet").join("").includes("静默"), { timeout: 10000 });
+  const decisionBody = app.texts("id:list-module-view").join("\n");
+  expect(app.shows("id:list-jump-l2-alarm-1")).toBe(true);
   expect(decisionBody).not.toContain("bundle-abc");
   expect(decisionBody).not.toContain("#42");
 });
@@ -1246,7 +1251,7 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   });
   await app.setViewport(1600, 1000);
   await app.waitUntil(
-    () => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"),
+    () => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"),
     { timeout: 15000 },
   );
   await app.waitUntil(

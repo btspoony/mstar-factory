@@ -111,7 +111,7 @@ const PROBE_SCENE_ACTIONS: SceneRenderActions = {
 
 function renderPrimaryView() {
   const view = probe.activeView();
-  if (view === "templates") {
+  if (view === "team") {
     return (
       <WorkTemplatesView
         snapshot={probe.templateSnapshot()}
