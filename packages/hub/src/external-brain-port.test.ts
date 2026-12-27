@@ -42,13 +42,6 @@ describe("ExternalBrainRefusalCode", () => {
   });
 
   it("carries optional promptDispatched and retryable on failure results", () => {
-    const detailed: ExternalBrainResult<never> = {
-      ok: false,
-      code: "RATE_LIMITED",
-      message: messages.RATE_LIMITED,
-      promptDispatched: true,
-      retryable: true,
-    };
     expectTypeOf<Extract<ExternalBrainResult<never>, { ok: false }>>().toEqualTypeOf<{
       readonly ok: false;
       readonly code: ExternalBrainRefusalCode;
@@ -71,28 +64,9 @@ describe("ExternalBrain contract extensions", () => {
       readonly contextWindowUsed: number | null;
       readonly contextWindowSize: number | null;
     }>();
-    const honest: ExternalBrainUsage = {
-      inputTokens: 10,
-      cacheReadTokens: null,
-      cacheWriteTokens: null,
-      outputTokens: 4,
-      reasoningTokens: null,
-      costUsd: null,
-      contextWindowUsed: null,
-      contextWindowSize: null,
-    };
   });
 
   it("accepts optional structured tool_call_update fields", () => {
-    const frame: ExternalBrainFrame = {
-      kind: "tool_call_update",
-      callId: "call-1",
-      status: "failed",
-      output: "boom",
-      isError: true,
-      exitCode: 2,
-      diff: "@@ -1 +1 @@",
-    };
     expectTypeOf<Extract<ExternalBrainFrame, { kind: "tool_call_update" }>>().toMatchTypeOf<{
       readonly isError?: boolean;
       readonly exitCode?: number;

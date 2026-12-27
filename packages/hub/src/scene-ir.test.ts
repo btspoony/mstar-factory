@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
-import type { ExternalBrainRefusalCode } from "./external-brain-port.js";
+
 import {
   buildFactorySceneIR,
   derivePetCueFromScene,
@@ -257,7 +257,19 @@ describe("scene IR type shape", () => {
       readonly contextWindowSize: number | null;
     }>();
     expectTypeOf<SceneRefusalNoticeIR>().toEqualTypeOf<{
-      readonly code: ExternalBrainRefusalCode;
+      readonly code:
+        | "HOST_AUTH_UNAVAILABLE"
+        | "UNSUPPORTED"
+        | "TIMEOUT"
+        | "CANCELLED"
+        | "NOT_INSTALLED"
+        | "PROBE_FAILED"
+        | "PROVIDER_FAILED"
+        | "INVALID_REQUEST"
+        | "RATE_LIMITED"
+        | "QUOTA_EXCEEDED"
+        | "MODEL_NOT_FOUND"
+        | "CONTEXT_OVERFLOW";
       readonly retryable: boolean;
       readonly promptDispatched?: boolean;
       readonly message: string;
