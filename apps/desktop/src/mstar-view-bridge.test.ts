@@ -217,3 +217,46 @@ test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards 
   expect(ok).toEqual({ ok: true, data: { ok: true } });
   expect(nativeCalls).toBe(1);
 });
+
+test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to mstarViewServeStart", async () => {
+  const startArgs: unknown[] = [];
+  const exec = fakeExec({
+    mstarViewServeStart: async (req) => {
+      startArgs.push(req);
+      return {
+        ok: true,
+        value: {
+          serverKey: "srv_1",
+          origin: "http://127.0.0.1:45555",
+          token: "tok_secret",
+          reused: false,
+        },
+      };
+    },
+    mstarViewServeStop: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+  });
+  const dynamicBridge = createMstarViewBridge({
+    factoryExec: exec,
+    resolveRepoHandle: () => "repo_dynamic",
+  });
+  expect((await dynamicBridge.openNode({ deeplinkPath: "/bundles/b1" })).ok).toBe(true);
+  expect(startArgs[0]).toEqual({ repoHandle: "repo_dynamic", lang: "zh" });
+  await dynamicBridge.dispose();
+
+  startArgs.length = 0;
+  const targetBridge = createMstarViewBridge({
+    factoryExec: exec,
+    repoHandle: "repo_option",
+    resolveRepoHandle: () => "repo_dynamic",
+  });
+  expect(
+    (
+      await targetBridge.openNode({
+        deeplinkPath: "/bundles/b2",
+        repoHandle: "repo_target",
+      })
+    ).ok,
+  ).toBe(true);
+  expect(startArgs[0]).toEqual({ repoHandle: "repo_target", lang: "zh" });
+  await targetBridge.dispose();
+});

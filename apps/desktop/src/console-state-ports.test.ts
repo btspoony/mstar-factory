@@ -122,7 +122,11 @@ test("hub scope review and absorbAll prefer hub candidate methods when available
     },
     absorbChiefCandidates: async () => {
       absorbCalls += 1;
-      return { ok: true as const, value: { promoted: 2 } };
+      return {
+        ok: true as const,
+        promoted: 2,
+        promotedIds: ["cand-hub-1", "cand-hub-2"],
+      };
     },
   } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
 
@@ -152,6 +156,86 @@ test("hub scope review and absorbAll prefer hub candidate methods when available
   expect(failed.ok).toBe(false);
   expect(failed.persisted).toBe(false);
   expect(failed.message).toContain("UNAVAILABLE");
+});
+
+test("hub scope absorbAll updates only promotedIds and reports partial failure truthfully", async () => {
+  const fakeHub = {
+    hubMind: () => {
+      throw new Error("handle fallback should not be used");
+    },
+    absorbChiefCandidates: async () => ({
+      ok: false as const,
+      code: "UNAVAILABLE" as const,
+      message: "second review failed",
+      promoted: 1,
+      promotedIds: ["cand-hub-1"],
+    }),
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({
+    hub: fakeHub,
+    initialMinds: { hub: hubMind() },
+  });
+  const result = await ports.mindcore.absorbAll("hub");
+  expect(result.ok).toBe(false);
+  expect(result.persisted).toBe(true);
+  expect(result.message).toContain("已记住 1 条");
+  expect(result.message).toContain("UNAVAILABLE");
+  expect(result.snapshot?.rev).toBe(2);
+  expect(result.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
+    "promoted",
+  );
+  expect(result.snapshot?.candidates.find((item) => item.id === "cand-hub-2")?.status).toBe(
+    "pending",
+  );
+});
+
+test("mstarView.open passes the target factory mounted repoHandle to bridge.openNode", async () => {
+  const openCalls: unknown[] = [];
+  const repos = [
+    {
+      repoHandle: "repo_alpha",
+      displayName: "alpha",
+      defaultBranch: "main",
+      ignoresMstar: true,
+      headCommit: "aaaaaaaaaaaa",
+    },
+    {
+      repoHandle: "repo_beta",
+      displayName: "beta",
+      defaultBranch: "main",
+      ignoresMstar: true,
+      headCommit: "bbbbbbbbbbbb",
+    },
+  ];
+  const fakeHub = {
+    listMountedRepos: (factoryId?: string) => {
+      if (factoryId === undefined) return repos;
+      if (factoryId === "f-beta") return [repos[1]];
+      if (factoryId === "f-alpha") return [repos[0]];
+      return [];
+    },
+    repoBindingFor: (handle: string) =>
+      handle === "repo_beta" ? "f-beta" : handle === "repo_alpha" ? "f-alpha" : null,
+    mstarViewBridge: {
+      openNode: async (target: unknown) => {
+        openCalls.push(target);
+        return {
+          ok: true as const,
+          serverKey: "srv_1",
+          origin: "http://127.0.0.1:45555",
+          url: "http://127.0.0.1:45555/p/f-beta/n1",
+          reused: false,
+        };
+      },
+    },
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+  expect((await ports.mstarView.open({ factoryId: "f-beta", nodeId: "n1" })).ok).toBe(true);
+  expect(openCalls[0]).toEqual({ deeplinkPath: "/p/f-beta/n1", repoHandle: "repo_beta" });
+  expect((await ports.mstarView.open({ factoryId: "f-other", nodeId: "n2" })).ok).toBe(true);
+  expect(openCalls[1]).toEqual({ deeplinkPath: "/p/f-other/n2", repoHandle: "repo_alpha" });
 });
 
 test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {

@@ -568,6 +568,23 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
     },
   };
 
+  const resolveOpenRepoHandle = (factoryIdValue: string): string | undefined => {
+    if (hub === null) return undefined;
+    try {
+      const factoryRepos = hub.listMountedRepos?.(factoryIdValue as FactoryId) ?? [];
+      const bound = factoryRepos.find(
+        (repo) => hub.repoBindingFor?.(repo.repoHandle) === factoryIdValue,
+      );
+      if (bound !== undefined) return bound.repoHandle;
+      const firstForFactory = factoryRepos[0]?.repoHandle;
+      if (firstForFactory !== undefined && firstForFactory.length > 0) return firstForFactory;
+      const firstMounted = hub.listMountedRepos?.()[0]?.repoHandle;
+      return firstMounted !== undefined && firstMounted.length > 0 ? firstMounted : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   const mstarView: MStarViewUiPort = {
     async open(request) {
       const target = request.label ?? request.nodeId;
@@ -584,9 +601,11 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         const deeplinkPath =
           request.deeplinkPath ??
           `/p/${encodeURIComponent(request.factoryId)}/${encodeURIComponent(request.nodeId)}`;
+        const repoHandle = resolveOpenRepoHandle(request.factoryId);
         const res = await bridge.openNode({
           deeplinkPath,
           ...(request.file !== undefined ? { file: request.file } : {}),
+          ...(repoHandle !== undefined ? { repoHandle } : {}),
         });
         if (!res.ok) {
           return {
@@ -1127,33 +1146,39 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
         try {
           const res = await hubAbsorb();
-          if (!res.ok) {
-            return {
-              ok: false,
-              connected: true,
-              persisted: false,
-              message: `实时项目经验归并失败（${res.code}），本次操作未生效。`,
-              snapshot: currentClone,
-            };
-          }
+          const promotedIds = new Set(res.promotedIds);
           let nextSnapshot: MindcoreNodeSnapshot | null = null;
-          if (current !== undefined) {
+          if (current !== undefined && res.promotedIds.length > 0) {
             const next: MindcoreNodeSnapshot = {
               ...current,
-              rev: current.rev + res.value.promoted,
+              rev: current.rev + res.promotedIds.length,
               candidates: current.candidates.map((item) =>
-                item.status === "pending" ? { ...item, status: "promoted" } : { ...item },
+                promotedIds.has(item.id) ? { ...item, status: "promoted" } : { ...item },
               ),
               liveConnected: true,
             };
             mindState.set(factoryId, next);
             nextSnapshot = cloneMindSnapshot(next, true);
+          } else if (current !== undefined) {
+            nextSnapshot = currentClone;
+          }
+          if (!res.ok) {
+            const partial = res.promotedIds.length > 0;
+            return {
+              ok: false,
+              connected: true,
+              persisted: partial,
+              message: partial
+                ? `已记住 ${res.promotedIds.length} 条，其余候选归并失败（${res.code}），请稍后重试。`
+                : `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+              snapshot: nextSnapshot,
+            };
           }
           return {
             ok: true,
             connected: true,
             persisted: true,
-            message: `已将 ${res.value.promoted} 条待定经验全部记住并写入项目经验。`,
+            message: `已将 ${res.promoted} 条待定经验全部记住并写入项目经验。`,
             snapshot: nextSnapshot,
           };
         } catch {

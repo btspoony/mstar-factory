@@ -139,6 +139,7 @@ import {
   utf8ByteLength,
   type MindcoreClientPort,
   type MindcoreContextPack,
+  type MindcoreErrorCode,
   type MindcoreHandlePort,
   type MindcoreResult,
 } from "../../../packages/hub/src/mindcore-port.ts";
@@ -359,7 +360,7 @@ export interface SingleProcessHub {
     candidateId: string,
     action: "promote" | "drop",
   ): Promise<MindcoreResult<{ readonly candidateId: string; readonly status: "promoted" | "dropped" }>>;
-  absorbChiefCandidates?(): Promise<MindcoreResult<{ readonly promoted: number }>>;
+  absorbChiefCandidates?(): Promise<ChiefAbsorbResult>;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -583,6 +584,7 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
   "你是小星（v0.4）——Hub 级常驻总助理，不隶属于任何工厂，可直接回答进度、协调与决策问题。",
   "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
   "When emitting a dispatch intent, `cell_id` MUST be one of the factory ids or names listed under `### Factories` (never `main`); it selects the target factory, not a worktree cell.",
+  "Mention the target factory name in the task when dispatching so the user-facing intent names the right factory.",
   'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
   "L2 decision cards are zero-preselection. Never auto-open URLs.",
 ].join("\n");
@@ -593,12 +595,48 @@ const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
 const CHIEF_CANCELLED_COPY = "已停止本轮生成，可继续留言。";
 const CHIEF_TURN_EVENT_FACTORY_ID = "hub";
 
-/** Resolves a chief dispatch intent: selected factory, only factory, then id/name match; never guesses. */
+export type ChiefAbsorbResult =
+  | { readonly ok: true; readonly promoted: number; readonly promotedIds: readonly string[] }
+  | {
+      readonly ok: false;
+      readonly code: MindcoreErrorCode;
+      readonly message: string;
+      readonly promoted: number;
+      readonly promotedIds: readonly string[];
+    };
+
+/**
+ * Resolves a chief dispatch intent: exact cell_id match, longest unique factory name/id match
+ * inside the task/user text, selected factory, only factory; ties stay unresolved.
+ */
 function resolveDefaultChiefDispatchTarget(
   intent: ForemanIntent,
   factories: readonly Factory[],
   selectedFactoryId: FactoryId | null,
+  userText: string,
 ): FactoryId | null {
+  const requested = intent.cellId.trim();
+  const lowered = requested.toLowerCase();
+  const cellMatch = factories.find(
+    (factory) => factory.id === requested || factory.name.trim().toLowerCase() === lowered,
+  );
+  if (cellMatch !== undefined) return cellMatch.id;
+  const haystack = `${intent.task ?? ""}\n${userText}`.toLowerCase();
+  const mentions: { readonly id: FactoryId; readonly length: number }[] = [];
+  for (const factory of factories) {
+    const tokens = [factory.name.trim().toLowerCase(), factory.id.trim().toLowerCase()];
+    let best = 0;
+    for (const token of tokens) {
+      if (token.length > best && haystack.includes(token)) best = token.length;
+    }
+    if (best > 0) mentions.push({ id: factory.id, length: best });
+  }
+  if (mentions.length > 0) {
+    mentions.sort((a, b) => b.length - a.length);
+    const top = mentions[0]!;
+    if (mentions.some((item) => item.length === top.length && item.id !== top.id)) return null;
+    return top.id;
+  }
   if (
     selectedFactoryId !== null &&
     factories.some((factory) => factory.id === selectedFactoryId)
@@ -606,12 +644,7 @@ function resolveDefaultChiefDispatchTarget(
     return selectedFactoryId;
   }
   if (factories.length === 1) return factories[0]!.id;
-  const requested = intent.cellId.trim();
-  const lowered = requested.toLowerCase();
-  const match = factories.find(
-    (factory) => factory.id === requested || factory.name.trim().toLowerCase() === lowered,
-  );
-  return match?.id ?? null;
+  return null;
 }
 
 interface HubMindCandidateRow {
@@ -916,14 +949,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const outboxTemplate: OutboxIngestTemplate | null =
     options.outboxIngest === null ? null : (options.outboxIngest ?? {});
   const outboxIngestors = new Map<FactoryId, OutboxIngestor>();
-  const mstarViewBridge: MstarViewBridge | null =
-    options.mstarView != null
-      ? createMstarViewBridge({
-          ...options.mstarView,
-          factoryExec,
-          now,
-        })
-      : null;
   const mountedRepos = new Map<string, AttachedRepo>();
   const repoFactories = new Map<string, string | null>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
@@ -940,6 +965,39 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefTurnCounter = 0;
   let chiefSelectedFactoryId: FactoryId | null = null;
   let chiefAbort: AbortController | null = null;
+  let mstarViewBridge: MstarViewBridge | null = null;
+  const resolveMstarViewRepoHandle = (): string | undefined => {
+    if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
+      return options.mstarView.repoHandle;
+    }
+    if (chiefSelectedFactoryId !== null) {
+      for (const repo of mountedRepos.values()) {
+        if (repoFactories.get(repo.repoHandle) === chiefSelectedFactoryId) {
+          return repo.repoHandle;
+        }
+      }
+    }
+    for (const repo of mountedRepos.values()) {
+      if (typeof repo.repoHandle === "string" && repo.repoHandle.length > 0) {
+        return repo.repoHandle;
+      }
+    }
+    return undefined;
+  };
+  const ensureMstarViewBridge = (): MstarViewBridge | null => {
+    if (options.mstarView == null) return null;
+    if (mstarViewBridge !== null) return mstarViewBridge;
+    const repoHandle = resolveMstarViewRepoHandle();
+    if (repoHandle === undefined) return null;
+    mstarViewBridge = createMstarViewBridge({
+      ...options.mstarView,
+      factoryExec,
+      now,
+      repoHandle,
+      resolveRepoHandle: options.mstarView.resolveRepoHandle ?? resolveMstarViewRepoHandle,
+    });
+    return mstarViewBridge;
+  };
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
   const takingOverKeys = new Set<string>();
   const deferredInboxIds = new Set<string>();
@@ -1129,28 +1187,73 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
-  const absorbChiefCandidates = async (): Promise<MindcoreResult<{ readonly promoted: number }>> => {
+  const absorbChiefCandidates = async (): Promise<ChiefAbsorbResult> => {
     const handle = hubMindHandle;
     if (handle === null) {
-      return { ok: false, code: "UNAVAILABLE", message: "Hub Mind is not connected." };
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Hub Mind is not connected.",
+        promoted: 0,
+        promotedIds: [],
+      };
     }
     const storeHandle = db;
     if (storeHandle === null) {
-      return { ok: false, code: "UNAVAILABLE", message: "The Hub store is not mounted." };
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "The Hub store is not mounted.",
+        promoted: 0,
+        promotedIds: [],
+      };
     }
+    const promotedIds: string[] = [];
     try {
-      const pending = listHubMindCandidates(storeHandle, handle.mindId, "pending");
-      for (const row of pending) {
-        const res = await handle.review({ candidateId: row.candidate_id, decision: "promote" });
-        if (!res.ok) return { ok: false, code: res.code, message: res.message };
-        setHubMindCandidateStatus(storeHandle, row.candidate_id, "promoted");
+      const ids: string[] = [];
+      const seen = new Set<string>();
+      for (const row of listHubMindCandidates(storeHandle, handle.mindId, "pending")) {
+        if (!seen.has(row.candidate_id)) {
+          seen.add(row.candidate_id);
+          ids.push(row.candidate_id);
+        }
       }
-      return { ok: true, value: { promoted: pending.length } };
+      try {
+        const listed = await handle.listProfileRecords();
+        if (listed.ok) {
+          for (const record of listed.value) {
+            if (record.status !== "pending") continue;
+            if (!seen.has(record.recordId)) {
+              seen.add(record.recordId);
+              ids.push(record.recordId);
+            }
+          }
+        }
+      } catch (cause) {
+        report("hub chief absorb list failed", cause);
+      }
+      for (const candidateId of ids) {
+        const res = await handle.review({ candidateId, decision: "promote" });
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: res.code,
+            message: res.message,
+            promoted: promotedIds.length,
+            promotedIds,
+          };
+        }
+        setHubMindCandidateStatus(storeHandle, candidateId, "promoted");
+        promotedIds.push(candidateId);
+      }
+      return { ok: true, promoted: promotedIds.length, promotedIds };
     } catch (cause) {
       return {
         ok: false,
         code: "INTERNAL_ERROR",
         message: cause instanceof Error ? cause.message : String(cause),
+        promoted: promotedIds.length,
+        promotedIds,
       };
     }
   };
@@ -2450,7 +2553,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       try {
         resolvedFactory =
           options.resolveChiefDispatchTarget?.(intent) ??
-          resolveDefaultChiefDispatchTarget(intent, store.listFactories(), chiefSelectedFactoryId);
+          resolveDefaultChiefDispatchTarget(
+            intent,
+            store.listFactories(),
+            chiefSelectedFactoryId,
+            userText,
+          );
         if (resolvedFactory === null) {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
@@ -2753,14 +2861,21 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             status,
           });
         }
-        const candidates = [...candidateMap.values()].slice(0, 20);
+        const allCandidates = [...candidateMap.values()];
+        const pendingCandidates = allCandidates.filter(
+          (candidate) => candidate.status === "pending",
+        );
+        const candidates = [
+          ...pendingCandidates,
+          ...allCandidates.filter((candidate) => candidate.status !== "pending"),
+        ].slice(0, 20);
         memories.push({
           scope,
           ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
           label: mind.mindId,
           rev: 0,
           rememberedCount: remembered.length,
-          pendingCount: candidates.filter((candidate) => candidate.status === "pending").length,
+          pendingCount: pendingCandidates.length,
           notes: remembered
             .slice(0, 5)
             .map((record) => (record.summary ?? record.content).slice(0, 200)),
@@ -2815,7 +2930,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return outboxIngestors.values().next().value ?? null;
     },
     get mstarViewBridge() {
-      return mstarViewBridge;
+      return ensureMstarViewBridge();
     },
     activeWork: () => {
       let total = episodes?.inFlight() ?? 0;

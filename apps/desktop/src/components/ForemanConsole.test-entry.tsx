@@ -494,11 +494,21 @@ function createFakeHub(options?: {
       const pendingIds = hubMindState.candidates
         .filter((candidate) => candidate.status === "pending")
         .map((candidate) => candidate.id);
+      const promotedIds: string[] = [];
       for (const candidateId of pendingIds) {
         const res = await hubMindHandle.review({ candidateId, decision: "promote" });
-        if (!res.ok) return { ok: false, code: res.code, message: res.message };
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: res.code,
+            message: res.message,
+            promoted: promotedIds.length,
+            promotedIds,
+          };
+        }
+        promotedIds.push(candidateId);
       }
-      return { ok: true, value: { promoted: pendingIds.length } };
+      return { ok: true, promoted: promotedIds.length, promotedIds };
     },
     sendMessage: async (factoryId, text) => {
       if (text.includes("模拟拒绝")) {
