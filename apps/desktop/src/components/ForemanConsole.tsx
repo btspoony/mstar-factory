@@ -59,7 +59,13 @@ import {
   petCueFromSceneEvent,
   projectSceneIr,
 } from "../console-state-scene";
-import type { PetCue, FactorySceneIR, SceneActorIR, SceneEventIR } from "./scene-ir-contract";
+import type {
+  PetCue,
+  FactorySceneIR,
+  SceneActorIR,
+  SceneEventIR,
+  SceneRefusalNoticeIR,
+} from "./scene-ir-contract";
 import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
@@ -106,7 +112,7 @@ import {
   type MemoryPanelScope,
 } from "./MemoryPanel";
 import { ModelDrawer } from "./ModelDrawer";
-import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
+import { NodeInspectorDrawer, refusalLayer1Copy } from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
 import { RepoMountPanel } from "./RepoMountPanel";
 import { DEFAULT_PET_SKIN_RENDERER, DEFAULT_PET_THEMES } from "./pet-skin";
@@ -144,6 +150,7 @@ export interface ForemanConsoleProps {
   readonly onRenameAssistant?: (nextName: string) => void;
   readonly petJumpSeq?: Accessor<number>;
   readonly detailModeDefault?: boolean;
+  readonly refusalNotice?: SceneRefusalNoticeIR | null;
 }
 
 interface SceneHubExtensions {
@@ -156,6 +163,10 @@ interface SceneHubExtensions {
   getHcTerminalDetail?: (
     address: string,
   ) => Promise<{ readonly ok: boolean; readonly value?: { readonly created_ms?: number | null } }>;
+  getLatestRefusal?: () => SceneRefusalNoticeIR | null;
+  clearLatestRefusal?: () => void;
+  steerChief?: (text: string) => Promise<unknown>;
+  steerActor?: (actorId: string, text: string) => Promise<unknown>;
 }
 
 const MAX_DETAIL_WORKERS_PER_LOAD = 24;
@@ -200,6 +211,39 @@ const MAX_GATE_EVENTS = 50;
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 const CHIEF_TURN_FACTORY_ID = "hub";
 const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排……";
+const REFUSAL_RETRY_FAILED_COPY = "重试未完成，请稍后重试。";
+
+function isSceneRefusalNotice(value: unknown): value is SceneRefusalNoticeIR {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "code" in value &&
+    typeof value.code === "string" &&
+    "retryable" in value &&
+    typeof value.retryable === "boolean"
+  );
+}
+
+function readHubRefusalNotice(hub: SingleProcessHub | null): SceneRefusalNoticeIR | null {
+  if (hub === null) return null;
+  const getLatestRefusal = (hub as unknown as SceneHubExtensions).getLatestRefusal;
+  if (typeof getLatestRefusal !== "function") return null;
+  const value = getLatestRefusal.call(hub);
+  return isSceneRefusalNotice(value) ? value : null;
+}
+
+function continuationAccepted(result: unknown): boolean {
+  if (result === null || typeof result !== "object") return true;
+  if ("status" in result) {
+    return result.status === "admitted" || result.status === "duplicate";
+  }
+  if ("ok" in result) {
+    if (result.ok !== true) return false;
+    if (!("value" in result) || result.value === null || typeof result.value !== "object") return true;
+    return !("sent" in result.value) || result.value.sent !== false;
+  }
+  return true;
+}
 
 const QUICK_CHIPS = [
   "汇报当前产线状态",
@@ -347,6 +391,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const contextModalOpen = signal(false);
   const hubDraft = signal("");
   const composerStatus = signal<string | null>(null);
+  const lastDispatchAttempt = signal<{
+    readonly text: string;
+    readonly targetFactoryId: string | null;
+  } | null>(null);
+  const dismissedStageRefusal = signal<SceneRefusalNoticeIR | null>(null);
+  const clearedStageRefusal = signal<SceneRefusalNoticeIR | null>(null);
+  const stageRefusalRetrying = signal(false);
+  const stageRefusalRetryError = signal<{
+    readonly notice: SceneRefusalNoticeIR;
+    readonly message: string;
+  } | null>(null);
 
   const templateSnapshot = signal<WorkTemplateSnapshot>(createDefaultWorkTemplateSnapshot());
   const templateSaveNotice = signal<string | null>(null);
@@ -1747,6 +1802,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       return;
     }
 
+    lastDispatchAttempt.set({ text, targetFactoryId });
+
     if (sendChief !== null) {
       untracked(() => chiefTurnInFlight.set(true));
       try {
@@ -1813,6 +1870,107 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       clearWorking();
       if (props.hub !== hub) return;
       composerStatus.set("发送未完成，请稍后重试");
+    }
+  };
+
+  const activeStageRefusalNotice = (): SceneRefusalNoticeIR | null => {
+    const notice = props.refusalNotice ?? readHubRefusalNotice(props.hub);
+    if (notice === null) return null;
+    if (dismissedStageRefusal() === notice || clearedStageRefusal() === notice) return null;
+    return notice;
+  };
+
+  const retryLatestRefusal = async (): Promise<boolean> => {
+    if (stageRefusalRetrying()) return false;
+    const notice = activeStageRefusalNotice();
+    if (notice === null || notice.retryable === false) return false;
+    const last = lastDispatchAttempt();
+    if (last === null || last.text.trim() === "") return false;
+    const hub = props.hub;
+    if (hub === null) return false;
+    const ext = hub as unknown as SceneHubExtensions;
+    const clearHubRefusal = (): void => {
+      const clearLatest = ext.clearLatestRefusal;
+      if (typeof clearLatest === "function") clearLatest.call(hub);
+    };
+    const failRetry = (): boolean => {
+      if (!disposed && props.hub === hub) {
+        stageRefusalRetryError.set({ notice, message: REFUSAL_RETRY_FAILED_COPY });
+      }
+      return false;
+    };
+
+    stageRefusalRetrying.set(true);
+    stageRefusalRetryError.set(null);
+    try {
+      if (notice.promptDispatched === true) {
+        const steerChief = ext.steerChief;
+        const steerActor = ext.steerActor;
+        if (typeof steerChief === "function") {
+          const result = await steerChief.call(hub, last.text);
+          if (disposed || props.hub !== hub || !continuationAccepted(result)) return failRetry();
+          clearHubRefusal();
+          clearedStageRefusal.set(notice);
+          await loadSnapshot(hub, isDisposed);
+          return true;
+        }
+        if (typeof steerActor === "function" && last.targetFactoryId !== null) {
+          const result = await steerActor.call(hub, last.targetFactoryId, last.text);
+          if (disposed || props.hub !== hub || !continuationAccepted(result)) return failRetry();
+          clearHubRefusal();
+          clearedStageRefusal.set(notice);
+          await loadSnapshot(hub, isDisposed);
+          return true;
+        }
+        await loadSnapshot(hub, isDisposed);
+        await refreshSceneSnapshot(hub, isDisposed);
+        if (disposed || props.hub !== hub) return false;
+        // Snapshot refresh only: do not clear hub refusal state or claim a new dispatch.
+        clearedStageRefusal.set(notice);
+        composerStatus.set("已刷新当前进展。");
+        return true;
+      }
+
+      const sendChief =
+        typeof hub.sendChiefMessage === "function" ? hub.sendChiefMessage.bind(hub) : null;
+      let admitted = false;
+      if (sendChief !== null) {
+        const admission = await sendChief(last.text);
+        if (disposed || props.hub !== hub) return false;
+        if (admission.status === "admitted" || admission.status === "duplicate") {
+          admitted = true;
+          hubDraft.set("");
+          composerStatus.set(`已提交给${assistantName()}`);
+        } else {
+          composerStatus.set(
+            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+          );
+        }
+      } else if (last.targetFactoryId !== null) {
+        const admission = await hub.sendMessage(last.targetFactoryId as FactoryId, last.text);
+        if (disposed || props.hub !== hub) return false;
+        if (admission.status === "admitted" || admission.status === "duplicate") {
+          admitted = true;
+          hubDraft.set("");
+          composerStatus.set(`已提交给${assistantName()}`);
+        } else {
+          composerStatus.set(
+            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+          );
+        }
+      }
+      if (!admitted) return failRetry();
+
+      clearHubRefusal();
+      clearedStageRefusal.set(notice);
+      await loadSnapshot(hub, isDisposed);
+      await refreshSceneSnapshot(hub, isDisposed);
+      return true;
+    } catch {
+      composerStatus.set("发送未完成，请稍后重试");
+      return failRetry();
+    } finally {
+      if (!disposed) stageRefusalRetrying.set(false);
     }
   };
 
@@ -2793,6 +2951,73 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     </Scroll>
   );
 
+  const renderStageRefusalBanner = () => {
+    const notice = activeStageRefusalNotice();
+    if (notice === null) return null;
+    const last = lastDispatchAttempt();
+    const canRetry = notice.retryable && last !== null;
+    const retryError = stageRefusalRetryError();
+    return (
+      <View class="pointer-events-none absolute left-0 right-0 top-3 z-40 flex-row items-start justify-center px-3.5">
+        <View
+          testID="stage-refusal-banner"
+          role="alert"
+          class="pointer-events-auto max-w-[640px] flex-row flex-wrap items-center justify-between gap-2.5 rounded-(--radius-md) border border-warn bg-surface-raised px-3 py-2"
+        >
+          <View class="flex-row items-center gap-2">
+            <View testID="stage-refusal-dot" class="h-2 w-2 shrink-0 rounded-(--radius-full) bg-warn" />
+            <View class="min-w-0 flex-col gap-0.5">
+              <Text testID="stage-refusal-summary" class="text-(length:--text-copy) text-ink">
+                {refusalLayer1Copy(notice.code)}
+              </Text>
+              <Text testID="stage-refusal-detail" class="text-(length:--text-label) text-ink-dim">
+                {`${notice.code} · ${notice.retryable ? "可安全重试" : "暂不可直接重试"}`}
+              </Text>
+            </View>
+          </View>
+          <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
+            {!notice.retryable ? (
+              <Text testID="stage-refusal-guidance" class="text-(length:--text-label) text-ink-dim">
+                请调整后重新发送。
+              </Text>
+            ) : !canRetry ? (
+              <Text testID="stage-refusal-guidance" class="text-(length:--text-label) text-ink-dim">
+                请重新发送上一条消息。
+              </Text>
+            ) : null}
+            {retryError !== null && retryError.notice === notice ? (
+              <Text testID="stage-refusal-retry-error" class="text-(length:--text-label) text-warn">
+                {retryError.message}
+              </Text>
+            ) : null}
+            {canRetry ? (
+              <Button
+                testID="stage-refusal-retry"
+                disabled={stageRefusalRetrying()}
+                onPress={() => void retryLatestRefusal()}
+                class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-2.5 py-0.5 disabled:opacity-40 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-warn">
+                  {stageRefusalRetrying() ? "重试中……" : "重试"}
+                </Text>
+              </Button>
+            ) : null}
+            <Button
+              testID="stage-refusal-dismiss"
+              onPress={() => {
+                dismissedStageRefusal.set(notice);
+                stageRefusalRetryError.set(null);
+              }}
+              class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge px-2 py-0.5 ${FOCUS_RING}`}
+            >
+              <Text class="text-(length:--text-label) text-ink-faint">收起</Text>
+            </Button>
+          </View>
+        </View>
+      </View>
+    );
+  };
+
   const renderPrimaryView = () => {
     const view = activeView();
     if (view === "team") {
@@ -2880,6 +3105,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           <View class="min-h-0 flex-1">
             {sceneRendererById("factory-soft-dashboard").render(sceneIr(), sceneEvents(), sceneActions(), detailMode())}
           </View>
+          {renderStageRefusalBanner()}
           {dynamicSurfaces().length > 0 ? (
             <Scroll class="max-h-64 shrink-0 border-t border-edge" contentClass="px-3 pb-3">
               <DynamicSurfaceSlot
@@ -2921,6 +3147,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 takingOver={isNodeTakingOver(inspectedNode())}
                 hub={props.hub}
                 actor={inspectedActor()}
+                refusalNotice={props.refusalNotice}
+                onRetryRefusal={retryLatestRefusal}
+                refusalRetryAvailable={lastDispatchAttempt() !== null}
                 adoptPreview={adoptPreviewState()}
                 adoptSourceFactoryIds={factories()
                   .map((factory) => factory.id)

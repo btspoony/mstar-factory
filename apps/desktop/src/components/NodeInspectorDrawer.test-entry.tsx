@@ -1,9 +1,14 @@
 import { Text, View, mount, signal } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
+import { createBus } from "../../../../packages/hub/src/bus.ts";
+import type { ConversationEntry } from "../../../../packages/hub/src/foreman-conversation.ts";
 import type { MindcoreAdoptPreview, MindcoreNodeSnapshot } from "../console-state-ports";
 import type { CanvasNodeItem, L2DecisionCardItem } from "../console-state-v3";
 import type { SingleProcessHub } from "../single-process-hub";
+import type { LoginState } from "../login";
+import type { UpdaterState } from "../updater";
+import { ForemanConsole } from "./ForemanConsole";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 import type { SceneActorIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
 
@@ -124,7 +129,26 @@ const steerShouldFail = signal(false);
 const refusal = signal<SceneRefusalNoticeIR | null>(null);
 const refusalShouldFail = signal(false);
 const refusalWithHandler = signal(true);
+const refusalRetryAvailable = signal(true);
 const clearedRefusalCount = signal(0);
+const consoleHarnessOpen = signal(false);
+const consoleSendShouldFail = signal(false);
+const consoleSendLog = signal<readonly string[]>([]);
+const consoleSettingsOpen = signal(false);
+const consoleLogin = signal<LoginState>("off");
+const consoleUpdater = signal<UpdaterState>({
+  status: "idle",
+  lock: null,
+  updateVersion: null,
+  received: null,
+  total: null,
+  code: null,
+  reason: null,
+  rollback: null,
+  recovery: null,
+  recoveryCode: null,
+  recoveryReason: null,
+});
 
 const SAMPLE_ACTOR: SceneActorIR = {
   id: SAMPLE_NODE.id,
@@ -172,16 +196,78 @@ const SAMPLE_ACTOR: SceneActorIR = {
 
 const activeActor = signal<SceneActorIR>(SAMPLE_ACTOR);
 
+const getLatestRefusal = () => refusal();
+const clearLatestRefusal = () => {
+  clearedRefusalCount.set(clearedRefusalCount() + 1);
+  refusal.set(null);
+};
+
 const fakeHub = {
   steerActor: async (_actorId: string, _prompt: string) =>
     steerShouldFail()
       ? { ok: false as const, code: "TIMEOUT" as const }
       : { ok: true as const, value: { sent: true } },
-  getLatestRefusal: () => refusal(),
-  clearLatestRefusal: () => {
-    clearedRefusalCount.set(clearedRefusalCount() + 1);
-    refusal.set(null);
-  },
+  getLatestRefusal,
+  clearLatestRefusal,
+} as unknown as SingleProcessHub;
+
+const consoleBus = createBus();
+const consoleChiefEntries: ConversationEntry[] = [];
+let consoleTurnSeq = 0;
+const sendConsoleChief = async (text: string) => {
+  consoleSendLog.set([...consoleSendLog(), text]);
+  if (consoleSendShouldFail()) return { status: "busy" as const };
+  consoleTurnSeq += 1;
+  consoleChiefEntries.push({
+    sequence: consoleTurnSeq,
+    occurredAt: new Date(Date.now() + consoleTurnSeq).toISOString(),
+    role: "human",
+    text,
+  });
+  return { status: "admitted" as const, turnId: `console-chief-${consoleTurnSeq}`, humanSequence: consoleTurnSeq };
+};
+const consoleHub = {
+  bus: consoleBus,
+  store: null,
+  episodes: null,
+  reasoner: null,
+  activeWork: () => 0,
+  whenReady: async () => {},
+  turnActive: () => false,
+  drain: async () => {},
+  resume: async () => {},
+  dispose: async () => {},
+  listFactories: () => [],
+  createFactory: async () => null,
+  prepareFactory: async () => {},
+  readConversation: async () => null,
+  sendMessage: async (_factoryId: string, text: string) => sendConsoleChief(text),
+  sendChiefMessage: sendConsoleChief,
+  listChiefMessages: () => [...consoleChiefEntries],
+  readChiefConversation: async () => ({
+    factoryName: "小星",
+    entries: [...consoleChiefEntries],
+    turn: { inFlight: false, humanSequence: null },
+  }),
+  cancelTurn: async () => {},
+  cancelChiefTurn: async () => {},
+  listAlarms: () => [],
+  acknowledgeAlarm: () => false,
+  listModels: async () => ({
+    ok: true as const,
+    value: {
+      providers: [],
+      defaultProvider: null,
+      defaultModel: null,
+      customizable: false,
+      source: "fixture",
+    },
+  }),
+  advertisedModels: async () => ({ ok: true as const, value: [] }),
+  currentModel: async () => ({ ok: true as const, value: null }),
+  listWorkers: async () => ({ ok: true as const, value: { workers: [] } }),
+  getLatestRefusal,
+  clearLatestRefusal,
 } as unknown as SingleProcessHub;
 
 mount(() => (
@@ -333,6 +419,43 @@ mount(() => (
         >
           <Text class="text-(length:--text-label) text-ink">refusal-handler</Text>
         </Button>
+        <Button
+          testID="harness-toggle-refusal-availability"
+          onPress={() => refusalRetryAvailable.set(!refusalRetryAvailable())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">refusal-avail</Text>
+        </Button>
+        <Button
+          testID="harness-inject-refusal-nonretryable-rl"
+          onPress={() =>
+            refusal.set({
+              code: "RATE_LIMITED",
+              retryable: false,
+              message: "上游限流暂不可自动重试",
+            })
+          }
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">rl-blocked</Text>
+        </Button>
+        <Button
+          testID="harness-mount-console"
+          onPress={() => consoleHarnessOpen.set(!consoleHarnessOpen())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">console</Text>
+        </Button>
+        <Button
+          testID="harness-console-fail"
+          onPress={() => consoleSendShouldFail.set(!consoleSendShouldFail())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">console-fail</Text>
+        </Button>
+        <Text testID="probe-console-send-log" class="text-(length:--text-label) text-ink-faint">
+          {`${consoleSendLog().length}|${consoleSendLog().join(",")}`}
+        </Text>
         <Text testID="probe-refusal-state" class="text-(length:--text-label) text-ink-faint">
           {`cleared:${clearedRefusalCount()} live:${refusal() === null ? 0 : 1}`}
         </Text>
@@ -363,6 +486,31 @@ mount(() => (
         </Text>
       </View>
 
+      {consoleHarnessOpen() ? (
+        <View testID="console-harness-root" class="min-h-0 flex-1">
+          <ForemanConsole
+            hub={consoleHub}
+            engineName="OMP"
+            modelSummary="默认模型"
+            settingsOpen={consoleSettingsOpen}
+            onToggleSettings={() => consoleSettingsOpen.set(!consoleSettingsOpen())}
+            catalogTier="catalog"
+            modelSelection={null}
+            onSelectModel={() => {}}
+            login={consoleLogin}
+            onToggleLogin={() => {}}
+            updater={{
+              updater: consoleUpdater,
+              onCheckUpdate: () => {},
+              onDownloadUpdate: () => {},
+              onRestartToUpdate: () => {},
+              onSettleUpdate: () => {},
+              onWithdrawUpdate: () => {},
+            }}
+            onChangeEngine={() => {}}
+          />
+        </View>
+      ) : (
       <View class="min-h-0 flex-1 items-end">
         <NodeInspectorDrawer
           open={open()}
@@ -375,6 +523,7 @@ mount(() => (
           takingOver={takingOver()}
           hub={fakeHub}
           actor={activeActor()}
+          refusalRetryAvailable={refusalRetryAvailable()}
           onRetryRefusal={
             refusalWithHandler()
               ? async () => {
@@ -468,6 +617,7 @@ mount(() => (
           }}
         />
       </View>
+      )}
     </View>
   </Window>
 ));

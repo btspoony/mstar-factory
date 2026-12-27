@@ -1428,3 +1428,83 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
     if (!String(error).includes("needs a real platform")) throw error;
   }
 });
+
+const STAGE_REFUSAL_ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
+
+async function openStageRefusalConsole() {
+  const app = await open(STAGE_REFUSAL_ENTRY, WIDE);
+  await app.waitUntil(() => app.shows("id:harness-mount-console"), { timeout: 15000 });
+  await app.press("id:harness-mount-console");
+  await app.waitUntil(
+    () => app.shows("id:scene-stage-pane") && app.shows("id:hub-composer-input"),
+    { timeout: 15000 },
+  );
+  return app;
+}
+
+test("stage refusal banner renders RATE_LIMITED recovery bar and retries remembered prompt", async () => {
+  const app = await openStageRefusalConsole();
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-summary").join("")).toContain("服务繁忙，进度已保留。");
+  expect(app.texts("id:stage-refusal-detail").join("")).toContain("RATE_LIMITED");
+  expect(app.texts("id:stage-refusal-detail").join("")).toContain("可安全重试");
+  expect(app.shows("id:stage-refusal-retry")).toBe(false);
+  expect(app.texts("id:stage-refusal-guidance").join("")).toContain("请重新发送上一条消息。");
+  expectCleanCopy(app.texts());
+
+  await app.press("id:stage-refusal-dismiss");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "先核对限流恢复" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-console-send-log").join("").startsWith("1|"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:hub-composer-input")).toBe("");
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-banner").join("")).toContain("服务繁忙，进度已保留。");
+  expect(app.texts("id:stage-refusal-banner").join("")).toContain("收起");
+
+  await app.press("id:stage-refusal-retry");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("2|先核对限流恢复,先核对限流恢复");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:1 live:0");
+  expectCleanCopy(app.texts());
+});
+
+test("stage refusal banner omits retry for non-retryable notices and keeps banner on failed retry", async () => {
+  const app = await openStageRefusalConsole();
+
+  await app.press("id:harness-inject-refusal-nonretryable-rl");
+  await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+  expect(app.texts("id:stage-refusal-summary").join("")).toBe("服务繁忙，进度已保留。");
+  expect(app.shows("id:stage-refusal-retry")).toBe(false);
+  expect(app.texts("id:stage-refusal-guidance").join("")).toContain("请调整后重新发送。");
+
+  await app.press("id:stage-refusal-dismiss");
+  await app.waitUntil(() => !app.shows("id:stage-refusal-banner"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "重试目标指令" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-console-send-log").join("").startsWith("1|"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-console-fail");
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry"), { timeout: 10000 });
+  await app.press("id:stage-refusal-retry");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry-error"), { timeout: 10000 });
+  expect(app.shows("id:stage-refusal-banner")).toBe(true);
+  expect(app.shows("id:stage-refusal-retry")).toBe(true);
+  expect(app.texts("id:stage-refusal-retry-error").join("")).toBe("重试未完成，请稍后重试。");
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("2|重试目标指令,重试目标指令");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("live:1");
+  expectCleanCopy(app.texts());
+});

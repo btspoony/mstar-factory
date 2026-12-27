@@ -311,6 +311,16 @@ test("refusal banner maps codes to truthful Layer 1 copy and honors retryable an
   expectCleanCopy(app.texts());
 });
 
+test("refusal banner hides retry when retry availability reports no remembered prompt", async () => {
+  const app = await ready();
+  await app.press("id:harness-toggle-refusal-availability");
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(() => app.shows("id:refusal-banner"), { timeout: 10000 });
+  expect(app.shows("id:refusal-retry")).toBe(false);
+  expect(app.texts("id:refusal-guidance").join("")).toContain("请重新发送上一条消息。");
+  expectCleanCopy(app.texts());
+});
+
 test("refusal retry clears the notice only after an admitted retry", async () => {
   const app = await ready();
   await app.press("id:harness-inject-refusal-overflow");

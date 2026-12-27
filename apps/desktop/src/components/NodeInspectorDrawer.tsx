@@ -64,6 +64,7 @@ interface NodeInspectorDrawerProps {
   readonly actor?: SceneActorIR | null;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
   readonly onRetryRefusal?: () => boolean | Promise<boolean>;
+  readonly refusalRetryAvailable?: boolean;
   readonly onAdoptPreview?: (sourceFactoryId: string) => void;
   readonly onAdopt?: (
     item: { readonly recordId?: string; readonly entryId?: string },
@@ -78,6 +79,10 @@ const REFUSAL_LAYER1_COPY: Readonly<Record<string, string>> = {
   MODEL_NOT_FOUND: "当前模型不可用，请切换模型后重试。",
   CONTEXT_OVERFLOW: "上下文已满，请精简后继续。",
 };
+
+export function refusalLayer1Copy(code: string): string {
+  return REFUSAL_LAYER1_COPY[code] ?? "本次请求未完成，进度已保留。";
+}
 
 const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
   running: "●",
@@ -287,7 +292,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
   const retryRefusal = async (notice: SceneRefusalNoticeIR): Promise<void> => {
     const onRetry = props.onRetryRefusal;
-    if (!notice.retryable || typeof onRetry !== "function" || refusalRetrying()) return;
+    if (
+      !notice.retryable ||
+      typeof onRetry !== "function" ||
+      props.refusalRetryAvailable === false ||
+      refusalRetrying()
+    ) {
+      return;
+    }
     refusalRetrying.set(true);
     refusalRetryError.set(null);
     try {
@@ -312,7 +324,10 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const getLatest = hub?.getLatestRefusal;
     const notice = props.refusalNotice ?? (typeof getLatest === "function" ? getLatest.call(hub) : null);
     if (notice === null || dismissedRefusal() === notice) return null;
-    const canRetry = notice.retryable && typeof props.onRetryRefusal === "function";
+    const canRetry =
+      notice.retryable &&
+      typeof props.onRetryRefusal === "function" &&
+      props.refusalRetryAvailable !== false;
     return (
       <View
         testID="refusal-banner"
@@ -330,7 +345,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         ) : (
           <Text testID="refusal-summary" class="min-w-0 flex-1 text-(length:--text-copy) text-ink">
-            {REFUSAL_LAYER1_COPY[notice.code] ?? "本次请求未完成，进度已保留。"}
+            {refusalLayer1Copy(notice.code)}
           </Text>
         )}
         <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
