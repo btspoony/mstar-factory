@@ -105,17 +105,88 @@ test("rendered Hub and update-error badges meet normal-text contrast in both the
   }
 });
 
-test("a drifted value, an unnamed token and a raw color are differences", () => {
+test("a drifted value, an unknown token and a raw color are differences", () => {
   const theme = JSON.parse(read("theme.json"));
   theme.cssVars.dark.surface = "#000000";
-  const hull = sources()[1].text.replace(/text-accent/g, "text-ink").replace(/ring-accent/g, "ring-ink");
+  const hull = sources()[1].text.replace(/text-positive/g, "text-carbon-drift");
   const report = reportWith({
     theme,
     source: [{ path: "src/components/ReadinessHull.tsx", text: `${hull}\n// #ffffff` }],
   });
   assert.ok(report.differences.some((difference) => difference.includes("theme dark surface is #000000")));
-  assert.ok(report.differences.some((difference) => difference.includes("runtime color token accent")));
+  assert.ok(report.differences.some((difference) => difference.includes("unmatched color utility text-carbon-drift")));
   assert.ok(report.differences.some((difference) => difference.includes("raw color #ffffff")));
+});
+
+test("the Obsidian Carbon dark palette and paired light tokens match OD-D", () => {
+  const expectedDark = {
+    "canvas-bg": "#090a0d",
+    "chrome-bg": "#0d0e12",
+    surface: "#121318",
+    "surface-raised": "#171920",
+    "surface-hover": "#1f222b",
+    "code-bg": "#0e1015",
+    edge: "#22252d",
+    "edge-strong": "#313540",
+    ink: "#f2f4f7",
+    "ink-dim": "#b4b9c4",
+    "ink-faint": "#767c8a",
+    accent: "#a9d5ff",
+    "primary-ink": "#0c1829",
+    "zone-bg": "rgba(16,17,22,0.88)",
+    "zone-local": "rgba(20,22,28,0.94)",
+    warn: "#ffcb93",
+    danger: "#ff9c9c",
+    focus: "#ffcb91",
+    positive: "#90e1c5",
+  };
+  const theme = loadTheme(manifest().theme);
+  for (const [token, value] of Object.entries(expectedDark)) {
+    assert.equal(theme.cssVars.dark[token], value, `dark ${token}`);
+  }
+  const expectedTokens = [...COLOR_TOKENS].sort();
+  for (const appearance of ["light", "dark"]) {
+    assert.deepEqual(Object.keys(theme.cssVars[appearance]).sort(), expectedTokens);
+  }
+  const designLight = parseDesign(read("../../DESIGN.md"));
+  const designDark = parseDesign(read("../../DESIGN.dark.md"));
+  for (const token of COLOR_TOKENS) {
+    assert.equal(designDark.colors[token], theme.cssVars.dark[token], `DESIGN.dark ${token}`);
+    assert.equal(designLight.colors[token], theme.cssVars.light[token], `DESIGN.md ${token}`);
+  }
+});
+
+test("new Obsidian Carbon tokens reject drift in theme.json and either DESIGN file", () => {
+  const theme = loadTheme(manifest().theme);
+  theme.cssVars.dark["surface-hover"] = "#223950";
+  theme.cssVars.light["code-bg"] = "#11243d";
+  const themeDrift = reportWith({ theme });
+  assert.ok(themeDrift.differences.some((difference) => difference.includes("theme dark surface-hover is #223950")));
+  assert.ok(themeDrift.differences.some((difference) => difference.includes("theme light code-bg is #11243d")));
+
+  const designDark = parseDesign(read("../../DESIGN.dark.md"));
+  designDark.colors["zone-bg"] = "rgba(0,0,0,0.5)";
+  const darkDocDrift = reportWith({ designDark });
+  assert.ok(
+    darkDocDrift.differences.some((difference) =>
+      difference.includes("theme dark zone-bg is rgba(16,17,22,0.88), DESIGN zone-bg is rgba(0,0,0,0.5)"),
+    ),
+  );
+});
+
+test("new Obsidian Carbon color utilities and CSS variables are recognized", () => {
+  const base = sources()[1].text;
+  const sample = {
+    path: "src/components/ObsidianConsumer.tsx",
+    text: `${base}\n<View class="bg-canvas-bg bg-chrome-bg bg-code-bg bg-surface-hover text-ink border-edge-strong" style="background: var(--zone-bg); fill: var(--zone-local)" />\n`,
+  };
+  const report = reportWith({ source: [...sources(), sample] });
+  assert.deepEqual(report.differences, []);
+
+  const unknownVar = reportWith({
+    source: [...sources(), { path: "src/components/BadVar.tsx", text: `${base}\n// var(--blue-wash)\n` }],
+  });
+  assert.ok(unknownVar.differences.some((difference) => difference.includes("unknown runtime token --blue-wash")));
 });
 
 test("an unmatched color utility is rejected while non-color utilities pass", () => {
