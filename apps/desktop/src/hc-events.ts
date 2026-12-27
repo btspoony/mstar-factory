@@ -15,6 +15,8 @@ export const CODEX_READINESS_WAIT_MS = 10_000;
 export const DEFAULT_READINESS_WAIT_MS = 2_000;
 export const DEFAULT_HC_EVENTS_POLL_MS = 250;
 export const RESOLVED_FACTORY_CACHE_LIMIT = 256;
+/** Misses expire so a terminal registered or relabeled after its first event can be resolved again. */
+export const NEGATIVE_CACHE_TTL_MS = 3_000;
 
 const SHELL_NAMES = new Set([
   "zsh",
@@ -368,14 +370,20 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
   let readinessTimeouts = 0;
 
   const pendingReadiness = new Map<string, PendingReadinessEntry>();
-  const resolvedFactoryByAddress = new Map<string, string | null>();
+  const resolvedFactoryByAddress = new Map<
+    string,
+    { readonly value: string | null; readonly expiresAt: number | null }
+  >();
 
   const sessionKey = options.factoryId ?? "default";
 
-  // Negative hits are cached too so repeated events for an unknown address resolve once.
+  // Positive hits stay cached; negative hits (including resolver failures) expire after
+  // NEGATIVE_CACHE_TTL_MS so a transient miss cannot misroute later events forever.
   const cacheResolvedFactory = (address: string, value: string | null): void => {
-    if (resolvedFactoryByAddress.has(address)) return;
-    resolvedFactoryByAddress.set(address, value);
+    resolvedFactoryByAddress.set(address, {
+      value,
+      expiresAt: value === null ? now() + NEGATIVE_CACHE_TTL_MS : null,
+    });
     if (resolvedFactoryByAddress.size > RESOLVED_FACTORY_CACHE_LIMIT) {
       const oldest = resolvedFactoryByAddress.keys().next().value;
       if (oldest !== undefined) resolvedFactoryByAddress.delete(oldest);
@@ -383,15 +391,20 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
   };
 
   const cachedFactory = (address: string): string | null | undefined => {
-    if (!resolvedFactoryByAddress.has(address)) return undefined;
-    return resolvedFactoryByAddress.get(address) ?? null;
+    const entry = resolvedFactoryByAddress.get(address);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt !== null && now() >= entry.expiresAt) {
+      resolvedFactoryByAddress.delete(address);
+      return undefined;
+    }
+    return entry.value;
   };
 
-  const lookupFactory = async (address: string): Promise<string | null> => {
+  const lookupFactory = async (address: string, force = false): Promise<string | null> => {
     if (options.factoryId !== undefined) return options.factoryId;
     if (address.length === 0 || address === "unknown") return null;
     const cached = cachedFactory(address);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && !(force && cached === null)) return cached;
     const resolver = options.resolveFactoryForAddress;
     if (resolver === undefined) return null;
     try {
@@ -408,11 +421,11 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
     return null;
   };
 
-  const lookupFactorySync = (address: string): string | null => {
+  const lookupFactorySync = (address: string, force = false): string | null => {
     if (options.factoryId !== undefined) return options.factoryId;
     if (address.length === 0 || address === "unknown") return null;
     const cached = cachedFactory(address);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && !(force && cached === null)) return cached;
     const resolver = options.resolveFactoryForAddress;
     if (resolver === undefined) return null;
     try {
@@ -446,7 +459,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
   const resolvePendingReadinessFactories = async (): Promise<void> => {
     if (options.factoryId !== undefined || options.resolveFactoryForAddress === undefined) return;
     for (const address of pendingReadiness.keys()) {
-      await lookupFactory(address);
+      await lookupFactory(address, true);
     }
   };
 

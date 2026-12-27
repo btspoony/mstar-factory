@@ -333,6 +333,8 @@ function fakeBrain(options: {
   readonly steer?: ExternalBrainResult<{ readonly sent: boolean }>;
   readonly omitSteer?: boolean;
   readonly resumeToken?: string | null;
+  readonly throwResumeToken?: boolean;
+  readonly holdOpen?: () => Promise<void>;
   readonly refusalTurns?: readonly {
     readonly turn: number;
     readonly code: ExternalBrainRefusalCode;
@@ -368,6 +370,7 @@ function fakeBrain(options: {
         return { ok: false, code: options.openFailure.code, message: options.openFailure.message };
       }
       opened += 1;
+      if (options.holdOpen !== undefined) await options.holdOpen();
       const chiefSession = request.cwd === "/fixture/chief";
       const session: ExternalBrainSession = {
         pgid: null,
@@ -433,9 +436,15 @@ function fakeBrain(options: {
                 return options.steer ?? { ok: true, value: { sent: true } };
               },
             }),
-        ...(options.resumeToken === undefined
-          ? {}
-          : { resumeToken: () => options.resumeToken ?? null }),
+        ...(options.throwResumeToken === true
+          ? {
+              resumeToken: (): string | null => {
+                throw new Error("fixture resumeToken failure");
+              },
+            }
+          : options.resumeToken === undefined
+            ? {}
+            : { resumeToken: () => options.resumeToken ?? null }),
       };
       return { ok: true, value: session };
     },
@@ -616,6 +625,114 @@ test("steerChief sends prompts, records refusals, and maps no-session or missing
   } finally {
     db.close();
   }
+});
+
+test("concurrent ensureChiefSession callers share one native session open", async () => {
+  const { db } = memoryDb();
+  const gate = deferred<void>();
+  const brain = fakeBrain({ holdOpen: () => gate.promise });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    chiefCwd: "/fixture/chief",
+  });
+  await hub.whenReady();
+  const first = hub.steerChief("first");
+  const second = hub.steerChief("second");
+  await settle();
+  expect(brain.openCalls()).toHaveLength(1);
+  gate.resolve();
+  expect(await first).toEqual({ ok: true, value: { sent: true } });
+  expect(await second).toEqual({ ok: true, value: { sent: true } });
+  expect(brain.openCalls()).toHaveLength(1);
+  expect(brain.opened()).toBe(1);
+  expect([...brain.steerPrompts()].sort()).toEqual(["first", "second"]);
+  await hub.dispose();
+});
+
+test("a throwing resumeToken or telemetry frame does not fail a chief turn", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const hostileFrame = {
+      kind: "status",
+      get detail(): string {
+        throw new Error("fixture telemetry frame failure");
+      },
+    } as unknown as ExternalBrainFrame;
+    const brain = fakeBrain({
+      reply: "好的",
+      throwResumeToken: true,
+      frames: [hostileFrame],
+    });
+    const hub = createSingleProcessHub({
+      openDb: async () => db,
+      brain: brain.port,
+      target: TARGET,
+      chiefCwd: "/fixture/chief",
+    });
+    await hub.whenReady();
+    expect((await hub.sendChiefMessage("继续")).status).toBe("admitted");
+    const snapshot = await chiefConversationWith(hub, 2);
+    expect(snapshot).not.toBeNull();
+    expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+    expect(snapshot!.entries[1]!.text).toBe("好的");
+    expect(snapshot!.turn.inFlight).toBe(false);
+    expect(hub.getLatestRefusal()).toBeNull();
+    await hub.dispose();
+  } finally {
+    console.error = original;
+  }
+});
+
+test("a throwing resumeToken does not fail a managed factory turn", async () => {
+  const { db } = memoryDb();
+  let managedFactoryId: FactoryId = FACTORY;
+  const fake = fakeFactoryExec({
+    listAllHcTerminals: async () => ({
+      ok: true,
+      value: {
+        machines: [{ name: "local", state: "connected" }],
+        terminals: [{ address: "local/t1", name: "orche-1", state: "live", status: "working" }],
+      },
+    }),
+    getHcTerminalDetail: async (address) => ({
+      ok: true,
+      value: {
+        address,
+        created_ms: 1,
+        finished_ms: null,
+        status_ms: null,
+        foreground: null,
+        labels: { factory_id: managedFactoryId, session_role: "orche" },
+        keep: true,
+        title: "orche-1",
+      },
+    }),
+  });
+  const brain = fakeBrain({
+    frames: [{ kind: "status", status: "working", detail: "thinking" }],
+    reply: "done",
+    throwResumeToken: true,
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+  });
+  await mounted(hub);
+  const created = await hub.createFactory("Resume token failure");
+  expect(created).not.toBeNull();
+  managedFactoryId = created!.id;
+  expect((await hub.sendMessage(managedFactoryId, "go")).status).toBe("admitted");
+  const snapshot = await conversationWith(hub, managedFactoryId, 2);
+  expect(snapshot).not.toBeNull();
+  expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+  expect(snapshot!.entries[1]!.text).toBe("done");
+  await hub.dispose();
 });
 
 test("chief turn refusals populate the latest refusal notice and successful turns do not clear it", async () => {

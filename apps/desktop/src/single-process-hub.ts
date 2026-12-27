@@ -1022,16 +1022,30 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const opened = await inner.openSession(request);
       if (!opened.ok) return opened;
       const session = opened.value;
+      const readResumeToken = (): string | null => {
+        try {
+          return session.resumeToken?.() ?? null;
+        } catch {
+          // Telemetry is observability-only; never abort the turn.
+          return null;
+        }
+      };
       return {
         ok: true,
         value: {
           ...session,
           turn(prompt, onFrame, signal) {
+            const token = readResumeToken();
             return session.turn(
               prompt,
               (frame) => {
-                const token = session.resumeToken?.();
-                if (typeof token === "string" && token.length > 0) resumeTokenByFrame.set(frame, token);
+                if (token !== null && token.length > 0) {
+                  try {
+                    resumeTokenByFrame.set(frame, token);
+                  } catch {
+                    // Telemetry is observability-only; never abort the turn.
+                  }
+                }
                 onFrame(frame);
               },
               signal,
@@ -1114,6 +1128,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let drained = false;
   let disposePromise: Promise<void> | null = null;
   let chiefSession: ExternalBrainSession | null = null;
+  let chiefSessionOpening: Promise<ExternalBrainSession | null> | null = null;
   let latestRefusal: SceneRefusalNoticeIR | null = null;
   const recordRefusal = (refusal: {
     readonly code: string;
@@ -2607,26 +2622,35 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
-  const ensureChiefSession = async (): Promise<ExternalBrainSession | null> => {
-    if (chiefSession !== null) return chiefSession;
+  const ensureChiefSession = (): Promise<ExternalBrainSession | null> => {
+    if (chiefSession !== null) return Promise.resolve(chiefSession);
+    if (chiefSessionOpening !== null) return chiefSessionOpening;
     const brainPort = port;
-    if (brainPort === null) return null;
+    if (brainPort === null) return Promise.resolve(null);
     const cwd = options.chiefCwd ?? appDataPaths(process.dataDir)?.hubState ?? null;
-    const opened = await brainPort.openSession({ target, ...(cwd !== null ? { cwd } : {}) });
-    if (!opened.ok) {
-      report("hub chief session open failed", opened.code);
-      return null;
-    }
-    if (disposed) {
-      try {
-        await opened.value.close();
-      } catch (cause) {
-        report("chief session close failed", cause);
+    const opening = (async (): Promise<ExternalBrainSession | null> => {
+      const opened = await brainPort.openSession({ target, ...(cwd !== null ? { cwd } : {}) });
+      if (!opened.ok) {
+        report("hub chief session open failed", opened.code);
+        return null;
       }
-      return null;
-    }
-    chiefSession = opened.value;
-    return opened.value;
+      if (disposed) {
+        try {
+          await opened.value.close();
+        } catch (cause) {
+          report("chief session close failed", cause);
+        }
+        return null;
+      }
+      chiefSession = opened.value;
+      return opened.value;
+    })();
+    chiefSessionOpening = opening;
+    const clearOpening = (): void => {
+      if (chiefSessionOpening === opening) chiefSessionOpening = null;
+    };
+    void opening.then(clearOpening, clearOpening);
+    return opening;
   };
 
   const runChiefTurn = async (
@@ -2642,12 +2666,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         input: string,
       ): Promise<{ readonly result: ExternalBrainResult<void>; readonly text: string }> => {
         let text = "";
-        recordResumeToken(CHIEF_TURN_EVENT_FACTORY_ID, session.resumeToken?.());
+        try {
+          recordResumeToken(CHIEF_TURN_EVENT_FACTORY_ID, session.resumeToken?.());
+        } catch {
+          // Telemetry is observability-only; never abort the turn.
+        }
         const result = await session.turn(
           input,
           (frame) => {
             if (frame.kind === "text") text += frame.text;
-            recordActorFrame(CHIEF_TURN_EVENT_FACTORY_ID, frame);
+            try {
+              recordActorFrame(CHIEF_TURN_EVENT_FACTORY_ID, frame);
+            } catch {
+              // Telemetry is observability-only; never abort the turn.
+            }
           },
           controller.signal,
         );
