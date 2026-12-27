@@ -3,20 +3,26 @@ version: 0.1.0
 name: "Factory Soft"
 description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Dark theme and carries the approved dark values. The Light theme uses the same token names with different values and lives at /DESIGN.md. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
 colors:
-  background-100: "#171b25"
-  background-200: "#202632"
-  background-300: "#223950"
-  gray-400: "#2e323b"
-  gray-500: "#454c5c"
-  gray-800: "#a5b2c8"
-  gray-900: "#c4cede"
-  gray-1000: "#f4f7fb"
-  blue-700: "#a9d5ff"
-  amber-700: "#ffcb93"
-  red-700: "#ff9c9c"
+  canvas-bg: "#090a0d"
+  chrome-bg: "#0d0e12"
+  surface: "#121318"
+  surface-raised: "#171920"
+  surface-hover: "#1f222b"
+  code-bg: "#0e1015"
+  bubble: "#1b1f29"
+  edge: "#22252d"
+  edge-strong: "#313540"
+  ink-faint: "#767c8a"
+  ink-dim: "#b4b9c4"
+  ink: "#f2f4f7"
+  accent: "#a9d5ff"
+  warn: "#ffcb93"
+  danger: "#ff9c9c"
   focus: "#ffcb91"
   positive: "#90e1c5"
-  primary-ink: "#11243d"
+  primary-ink: "#0c1829"
+  zone-bg: "rgba(16,17,22,0.88)"
+  zone-local: "rgba(20,22,28,0.94)"
 
 typography:
   copy-15:
@@ -86,25 +92,39 @@ Token values are defined in the frontmatter `colors:` map. The design roles map 
 
 | Design role | Value | Color token |
 |---|---|---|
-| panel surface | `#171b25` | `background-100` |
-| raised card | `#202632` | `background-200` |
-| selected / bubble | `#223950` | `background-300` |
-| border | `#2e323b` | `gray-400` |
-| strong border | `#454c5c` | `gray-500` |
-| quiet metadata | `#a5b2c8` | `gray-800` |
-| secondary text | `#c4cede` | `gray-900` |
-| primary text | `#f4f7fb` | `gray-1000` |
-| primary action | `#a9d5ff` | `blue-700` |
-| text on primary | `#11243d` | `primary-ink` |
+| spatial canvas backdrop | `#090a0d` | `canvas-bg` |
+| top bar / left rail / status bar | `#0d0e12` | `chrome-bg` |
+| dock / drawer / module surface | `#121318` | `surface` |
+| node card / panel / button | `#171920` | `surface-raised` |
+| neutral hover surface | `#1f222b` | `surface-hover` |
+| code and diff block | `#0e1015` | `code-bg` |
+| selected badge / bubble | `#1b1f29` | `bubble` |
+| hairline border | `#22252d` | `edge` |
+| strong border | `#313540` | `edge-strong` |
+| quiet metadata | `#767c8a` | `ink-faint` |
+| secondary text | `#b4b9c4` | `ink-dim` |
+| primary text | `#f2f4f7` | `ink` |
+| highlight-only theme blue | `#a9d5ff` | `accent` |
+| warning | `#ffcb93` | `warn` |
+| negative / error | `#ff9c9c` | `danger` |
 | focus ring | `#ffcb91` | `focus` |
-| warning | `#ffcb93` | `amber-700` |
 | positive | `#90e1c5` | `positive` |
-| negative | `#ff9c9c` | `red-700` |
+| text on accent fill | `#0c1829` | `primary-ink` |
+| machine zone surface | `rgba(16,17,22,0.88)` | `zone-bg` |
+| local machine zone surface | `rgba(20,22,28,0.94)` | `zone-local` |
 
-`background-100` is the panel surface, `background-200` the raised card and composer surface and
-`background-300` the selected or bubble surface. `gray-400` and `gray-500` are the two border weights,
-`gray-800` quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is the
-single accent and primary action fill; `primary-ink` is its text. `focus` is the warm focus ring.
+Obsidian Carbon (`OD-D`) replaces the previous blue-grey surfaces with neutral carbon tones:
+`canvas-bg` is the near-black canvas backdrop, `chrome-bg` the window chrome, `surface` the dock,
+drawer and module page surface, and `surface-raised` the node card, panel and button surface.
+`surface-hover` is the only neutral hover fill and `code-bg` the code and diff block fill; `bubble`
+is retained as the neutral selected badge and chip surface so existing status badges keep contrast.
+`edge` and `edge-strong` are the two border weights; `ink-faint`, `ink-dim` and `ink` are the text
+ramp. `zone-bg` and `zone-local` are the recessed translucent neutral machine zone surfaces.
+
+`accent` (`#a9d5ff`) is restricted to highlight focus only: the active rail indicator and icon,
+the primary CTA fill with `primary-ink` text, active or selected connection lines and glow, the
+focused node border and the active location capsule. Blue is never used as a general background,
+grid, hover or inactive zone wash. `warn`, `danger`, `focus` and `positive` keep their semantic roles.
 
 ## Typography
 
