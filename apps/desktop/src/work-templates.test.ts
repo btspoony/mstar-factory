@@ -19,6 +19,8 @@ import {
   type WorkTemplate,
 } from "./work-templates";
 
+const md = (...lines: string[]): string => lines.join("\n");
+
 const SAMPLE_TEMPLATE: WorkTemplate = {
   id: "tpl-default",
   name: "Default Team",
@@ -31,6 +33,13 @@ const SAMPLE_TEMPLATE: WorkTemplate = {
   },
   leafRoleMode: DEFAULT_LEAF_ROLE_MODE,
 };
+
+const MINDCORE = {
+  authorityRoot: "/data/mindcore",
+  journalDir: "/data/mindcore/journal",
+  tenant: "local",
+  mindId: "mind-f1",
+} as const;
 
 test("exports canonical 4-card role model, 12 leaf roles, and task route map", () => {
   expect(CORE_ROLE_CARD_DEFS.map((c) => `${c.id}:${c.sessionRole}:${c.label}`)).toEqual([
@@ -50,8 +59,7 @@ test("exports canonical 4-card role model, 12 leaf roles, and task route map", (
 });
 
 test("resolveSessionPolicy enforces best practices without exposing raw CLI flags in UI DTOs", () => {
-  const codexPolicy = resolveSessionPolicy(SAMPLE_TEMPLATE, "foreman", "codex");
-  expect(codexPolicy).toEqual({
+  expect(resolveSessionPolicy(SAMPLE_TEMPLATE, "foreman", "codex")).toEqual({
     sessionRole: "orche",
     engine: "codex",
     keep: true,
@@ -62,53 +70,37 @@ test("resolveSessionPolicy enforces best practices without exposing raw CLI flag
   });
 
   const claudeTplPolicy = resolveSessionPolicy({ templateName: "team-v1" }, "pm", "claude");
-  expect(claudeTplPolicy.isTemplateRun).toBe(true);
-  expect(claudeTplPolicy.keep).toBe(true);
-  expect(claudeTplPolicy.noDaemon).toBe(false);
-  expect(claudeTplPolicy.extraArgs).toEqual([]);
+  expect(claudeTplPolicy).toMatchObject({
+    isTemplateRun: true,
+    keep: true,
+    noDaemon: false,
+    extraArgs: [],
+  });
 
   const uiDtoJson = JSON.stringify(toWorkTemplateUiDto(SAMPLE_TEMPLATE));
-  expect(uiDtoJson).not.toContain("--keep");
-  expect(uiDtoJson).not.toContain("--no-daemon");
-  expect(uiDtoJson).not.toContain("/skill:");
+  for (const flag of ["--keep", "--no-daemon", "/skill:"]) {
+    expect(uiDtoJson).not.toContain(flag);
+  }
 });
 
 test("buildMindcoreEnv enforces closed 5-key allowlist and rejects unsafe values", () => {
-  const valid = buildMindcoreEnv({
-    authorityRoot: "/data/mindcore",
-    journalDir: "/data/mindcore/journal",
-    tenant: "local",
-    mindId: "mind-f1",
-    principalId: "orche-1",
-  });
+  const base = { ...MINDCORE, principalId: "orche-1" };
+  const valid = buildMindcoreEnv(base);
   expect(valid.ok).toBe(true);
   if (valid.ok) {
     expect(Object.keys(valid.env)).toEqual([...MINDCORE_ENV_KEYS]);
   }
 
-  expect(
-    buildMindcoreEnv({
-      authorityRoot: "/data/mindcore",
-      journalDir: "/data/mindcore/journal",
-      tenant: "local",
-      mindId: "mind-f1",
-      principalId: "",
-    }),
-  ).toMatchObject({ ok: false, code: "INVALID_MINDCORE_ENV" });
-
-  expect(
-    buildMindcoreEnv({
-      authorityRoot: "/data/mindcore\nBAD=1",
-      journalDir: "/data/mindcore/journal",
-      tenant: "local",
-      mindId: "mind-f1",
-      principalId: "orche-1",
-    }),
-  ).toMatchObject({ ok: false, code: "INVALID_MINDCORE_ENV" });
+  for (const patch of [{ principalId: "" }, { authorityRoot: "/data/mindcore\nBAD=1" }]) {
+    expect(buildMindcoreEnv({ ...base, ...patch })).toMatchObject({
+      ok: false,
+      code: "INVALID_MINDCORE_ENV",
+    });
+  }
 });
 
 test("parseHerdrTemplateMarkdown parses front matter and body read-only", () => {
-  const md = [
+  const content = md(
     "---",
     "name: mstar-foreman",
     'description: "Foreman orchestrator template"',
@@ -120,15 +112,16 @@ test("parseHerdrTemplateMarkdown parses front matter and body read-only", () => 
     "---",
     "# System Prompt",
     "Coordinate delivery cleanly.",
-  ].join("\n");
-
-  const parsed = parseHerdrTemplateMarkdown("/Users/u/.config/herdr-core/templates/mstar-foreman.md", md);
-  expect(parsed.name).toBe("mstar-foreman");
-  expect(parsed.description).toBe("Foreman orchestrator template");
-  expect(parsed.profile).toBe("codex");
-  expect(parsed.role).toBe("orche");
+  );
+  const parsed = parseHerdrTemplateMarkdown("/Users/u/.config/herdr-core/templates/mstar-foreman.md", content);
+  expect(parsed).toMatchObject({
+    name: "mstar-foreman",
+    description: "Foreman orchestrator template",
+    profile: "codex",
+    role: "orche",
+    body: "# System Prompt\nCoordinate delivery cleanly.",
+  });
   expect(parsed.frontMatter.tags).toEqual(["v03", "orchestrator"]);
-  expect(parsed.body).toBe("# System Prompt\nCoordinate delivery cleanly.");
 });
 
 test("validateTemplateEngines checks AGENT_CATALOG and optional live availability", () => {
@@ -171,21 +164,18 @@ test("parseStoredWorkTemplates parses a valid envelope and rejects malformed inp
       ],
     },
   });
-  const parsed = parseStoredWorkTemplates(raw);
-  expect(parsed).toHaveLength(1);
-  expect(parsed[0]).toEqual({
-    id: "team-a",
-    name: "Team A",
-    defaultEngine: "claude",
-    roleEngines: { foreman: "claude", pm: "codex" },
-    leafRoleMode: "override",
-    leafOverrides: { verifier: "codex" },
-  });
+  expect(parseStoredWorkTemplates(raw)).toEqual([
+    {
+      id: "team-a",
+      name: "Team A",
+      defaultEngine: "claude",
+      roleEngines: { foreman: "claude", pm: "codex" },
+      leafRoleMode: "override",
+      leafOverrides: { verifier: "codex" },
+    },
+  ]);
 
-  const defaults = parseStoredWorkTemplates(
-    JSON.stringify({ version: 1, dto: { cards: [], leafRoles: [] } }),
-  );
-  expect(defaults).toEqual([
+  expect(parseStoredWorkTemplates(JSON.stringify({ version: 1, dto: { cards: [], leafRoles: [] } }))).toEqual([
     {
       id: "stored",
       name: "工作安排",
@@ -195,9 +185,9 @@ test("parseStoredWorkTemplates parses a valid envelope and rejects malformed inp
     },
   ]);
 
-  expect(parseStoredWorkTemplates("not json")).toEqual([]);
-  expect(parseStoredWorkTemplates(JSON.stringify({ version: 1 }))).toEqual([]);
-  expect(parseStoredWorkTemplates(JSON.stringify({ version: 1, dto: {} }))).toEqual([]);
+  for (const malformed of ["not json", JSON.stringify({ version: 1 }), JSON.stringify({ version: 1, dto: {} })]) {
+    expect(parseStoredWorkTemplates(malformed)).toEqual([]);
+  }
 });
 
 test("readWorkTemplatesFile returns [] for missing paths and parses injected content", async () => {
@@ -217,8 +207,7 @@ test("readWorkTemplatesFile returns [] for missing paths and parses injected con
       }),
   });
   expect(parsed).toHaveLength(1);
-  expect(parsed[0]?.name).toBe("Injected");
-  expect(parsed[0]?.defaultEngine).toBe("omp");
+  expect(parsed[0]).toMatchObject({ name: "Injected", defaultEngine: "omp" });
 });
 
 test("mergeHerdrTemplates parses front matter, skips duplicates and empty content", () => {
@@ -232,28 +221,18 @@ test("mergeHerdrTemplates parses front matter, skips duplicates and empty conten
     },
   ];
   const merged = mergeHerdrTemplates(base, [
-    {
-      name: "ignored.md",
-      content: "",
-    },
+    { name: "ignored.md", content: "" },
     {
       name: "mstar-foreman.md",
-      content: [
-        "---",
-        "name: mstar-foreman",
-        "profile: codex",
-        "---",
-        "# Foreman",
-        "Coordinate delivery.",
-      ].join("\n"),
+      content: md("---", "name: mstar-foreman", "profile: codex", "---", "# Foreman", "Coordinate delivery."),
     },
     {
       name: "mstar-foreman-copy.md",
-      content: ["---", "name: mstar-foreman", "profile: omp", "---", "# Duplicate"].join("\n"),
+      content: md("---", "name: mstar-foreman", "profile: omp", "---", "# Duplicate"),
     },
     {
       name: "no-profile.md",
-      content: ["---", "name: no-profile", "profile: unknown-engine", "---", "# Body"].join("\n"),
+      content: md("---", "name: no-profile", "profile: unknown-engine", "---", "# Body"),
     },
   ]);
 
@@ -277,12 +256,7 @@ test("buildMultiOrcheLaunchSpecs binds concurrent orchestrators to one mindId wi
   const built = buildMultiOrcheLaunchSpecs({
     factoryId: "f1",
     template: SAMPLE_TEMPLATE,
-    mindcore: {
-      authorityRoot: "/data/mindcore",
-      journalDir: "/data/mindcore/journal",
-      tenant: "local",
-      mindId: "mind-f1",
-    },
+    mindcore: MINDCORE,
     instances: [
       {
         name: "orche-a",
@@ -319,29 +293,10 @@ test("buildMultiOrcheLaunchSpecs binds concurrent orchestrators to one mindId wi
   const dup = buildMultiOrcheLaunchSpecs({
     factoryId: "f1",
     template: SAMPLE_TEMPLATE,
-    mindcore: {
-      authorityRoot: "/data/mindcore",
-      journalDir: "/data/mindcore/journal",
-      tenant: "local",
-      mindId: "mind-f1",
-    },
+    mindcore: MINDCORE,
     instances: [
-      {
-        principalId: "same",
-        orderId: "o1",
-        cellId: "c1",
-        dispatchId: "d1",
-        repoHandle: "repo_1",
-        task: "A",
-      },
-      {
-        principalId: "same",
-        orderId: "o1",
-        cellId: "c2",
-        dispatchId: "d2",
-        repoHandle: "repo_1",
-        task: "B",
-      },
+      { principalId: "same", orderId: "o1", cellId: "c1", dispatchId: "d1", repoHandle: "repo_1", task: "A" },
+      { principalId: "same", orderId: "o1", cellId: "c2", dispatchId: "d2", repoHandle: "repo_1", task: "B" },
     ],
   });
   expect(dup).toMatchObject({ ok: false, code: "INVALID_INPUT" });

@@ -1,11 +1,12 @@
 /**
  * End-to-end integration coverage for the live Foreman console:
- * A) the real NSHM agents-hub boundary over the mock ACP agent, and
+ * A) the real NSHM agents-hub model-listing boundary over the mock ACP agent
+ *    (the streaming/cancel/reclaim boundary is owned by `agents-hub-nshm.probe.test.ts`), and
  * B) the real SingleProcessHub over an in-memory store and a fake brain port.
  */
 import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type { FrameView, ModelCatalogView, ReclaimProofView } from "agents-hub";
+import type { ModelCatalogView } from "agents-hub";
 import { resolve } from "path";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
 import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "../../../packages/node/src/workspace/factory-registry.ts";
@@ -26,11 +27,6 @@ import { openStore } from "./store-nsh";
 
 const TARGET_TIMEOUT_MS = 60_000;
 const TARGET = { id: "mock-acp", executable: "mock-acp" } as const;
-
-function expectReclaimed(proof: ReclaimProofView): void {
-  expect(["gone", "zombies_only"]).toContain(proof.treeExit);
-  expect(proof.survivors).toBe(0);
-}
 
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let step = 0; step < 500 && !predicate(); step += 1) await Promise.resolve();
@@ -126,7 +122,7 @@ function fakeBrain(scripts: readonly FakeTurn[]): {
 }
 
 test(
-  "the real agents-hub boundary lists models defensively and streams, cancels and reclaims a workspace session",
+  "the real agents-hub boundary lists models defensively",
   async () => {
     const cwd = resolve(".");
     const program = resolve("tests/mock-acp.mjs");
@@ -134,9 +130,7 @@ test(
     try {
       const runtime = await hub.registerAcpAgent({ id: "mock-acp", program, argv: [] });
       expect(runtime.entry).toBe("mock-acp");
-      const probe = await hub.probeFor(runtime, "agentic");
-      expect(probe.profile).toBe("agentic");
-      expect(probe.driver).toBe("acp");
+      await hub.probeFor(runtime, "agentic");
 
       let catalog: ModelCatalogView | null = null;
       let refusalCode: string | null = null;
@@ -149,46 +143,6 @@ test(
         expect(Array.isArray(catalog.providers)).toBe(true);
       } else {
         expect(refusalCode).not.toBeNull();
-      }
-
-      const session = await hub.openSession(runtime, { profile: "agentic", cwd, timeoutMs: 10_000 });
-      try {
-        const frames: FrameView[] = [];
-        const outcome = await session.turn({ prompt: "hello mock" }, (frame) => {
-          frames.push(frame);
-        });
-        expect(outcome.stop.reason).toBe("end_turn");
-        const texts = frames
-          .filter((frame): frame is Extract<FrameView, { kind: "text" }> => frame.kind === "text")
-          .map((frame) => frame.delta)
-          .join("");
-        const thoughts = frames
-          .filter((frame): frame is Extract<FrameView, { kind: "thought" }> => frame.kind === "thought")
-          .map((frame) => frame.delta)
-          .join("");
-        expect(texts).toContain("Hello from mock-acp.");
-        expect(thoughts).toContain("Thinking about the mock.");
-      } finally {
-        const proof = await session.close();
-        expectReclaimed(proof);
-      }
-
-      const hangRuntime = await hub.registerAcpAgent({
-        id: "mock-acp-hang",
-        program,
-        argv: ["--mode=hang"],
-      });
-      expect(hangRuntime.entry).toBe("mock-acp-hang");
-      const hangSession = await hub.openSession(hangRuntime, { profile: "agentic", cwd, timeoutMs: 10_000 });
-      try {
-        const pending = hangSession.turn({ prompt: "wait for cancel" }, () => {});
-        await Promise.resolve();
-        await hangSession.cancel();
-        const outcome = await pending;
-        expect(outcome.stop.reason).toBe("cancelled");
-      } finally {
-        const proof = await hangSession.close();
-        expectReclaimed(proof);
       }
     } finally {
       await hub.close();
