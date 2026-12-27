@@ -14,6 +14,33 @@ export type SceneActorKind = "managed_orche" | "managed_subagent" | "external_hc
 export type SceneActorRole = "orche" | "pm" | "mgr" | "drt" | "external";
 export type SceneActorState = "idle" | "working" | "waiting_decision" | "blocked" | "done" | "taking_over";
 
+export interface SceneToolCallIR {
+  readonly id: string;
+  readonly name: string;
+  readonly status: "pending" | "running" | "completed" | "failed";
+  readonly isError?: boolean;
+  readonly exitCode?: number;
+  readonly diff?: string;
+}
+
+export interface SceneActorUsageIR {
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cacheReadTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly reasoningTokens: number | null;
+  readonly costUsd: number | null;
+  readonly contextWindowUsed: number | null;
+  readonly contextWindowSize: number | null;
+}
+
+export interface SceneRefusalNoticeIR {
+  readonly code: "RATE_LIMITED" | "QUOTA_EXCEEDED" | "MODEL_NOT_FOUND" | "CONTEXT_OVERFLOW" | string;
+  readonly retryable: boolean;
+  readonly promptDispatched?: boolean;
+  readonly message: string;
+}
+
 export interface SceneActorIR {
   readonly id: string;
   readonly address: string;
@@ -39,6 +66,10 @@ export interface SceneActorIR {
   readonly touchedFiles?: readonly string[];
   readonly diffSummary?: string;
   readonly snippet?: string;
+  readonly currentStep?: string;
+  readonly resumeToken?: string;
+  readonly usage?: SceneActorUsageIR;
+  readonly recentToolCalls?: readonly SceneToolCallIR[];
 }
 
 export interface SceneFactoryIR {
@@ -224,6 +255,9 @@ export interface SceneEventInput {
   readonly label?: string;
 }
 
+// Monotonic suffix keeps default ids unique for same-field events emitted in one batch.
+let sceneEventSequence = 0;
+
 export function toSceneEventIR(input: SceneEventInput): SceneEventIR {
   // JSON array keeps field boundaries unambiguous when ids or labels contain ":".
   const id =
@@ -237,6 +271,7 @@ export function toSceneEventIR(input: SceneEventInput): SceneEventIR {
       input.machineId ?? null,
       input.count ?? null,
       input.label ?? null,
+      sceneEventSequence++,
     ]);
   return {
     id,
