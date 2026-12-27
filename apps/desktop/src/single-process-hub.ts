@@ -627,7 +627,10 @@ function resolveDefaultChiefDispatchTarget(
     const tokens = [factory.name.trim().toLowerCase(), factory.id.trim().toLowerCase()];
     let best = 0;
     for (const token of tokens) {
-      if (token.length > best && haystack.includes(token)) best = token.length;
+      if (token.length < 2 || token.length <= best) continue;
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const boundary = new RegExp(`(^|[^A-Za-z0-9_])${escaped}([^A-Za-z0-9_]|$)`);
+      if (boundary.test(haystack)) best = token.length;
     }
     if (best > 0) mentions.push({ id: factory.id, length: best });
   }
@@ -977,12 +980,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       }
     }
-    for (const repo of mountedRepos.values()) {
-      if (typeof repo.repoHandle === "string" && repo.repoHandle.length > 0) {
-        return repo.repoHandle;
-      }
-    }
-    return undefined;
+    const unbound = [...mountedRepos.values()].filter((repo) => {
+      if (typeof repo.repoHandle !== "string" || repo.repoHandle.length === 0) return false;
+      const binding = repoFactories.get(repo.repoHandle);
+      return binding === null || binding === undefined;
+    });
+    return unbound.length === 1 ? unbound[0]!.repoHandle : undefined;
   };
   const ensureMstarViewBridge = (): MstarViewBridge | null => {
     if (options.mstarView == null) return null;
@@ -1218,19 +1221,23 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           ids.push(row.candidate_id);
         }
       }
-      try {
-        const listed = await handle.listProfileRecords();
-        if (listed.ok) {
-          for (const record of listed.value) {
-            if (record.status !== "pending") continue;
-            if (!seen.has(record.recordId)) {
-              seen.add(record.recordId);
-              ids.push(record.recordId);
-            }
-          }
+      const listed = await handle.listProfileRecords();
+      if (!listed.ok) {
+        report("hub chief absorb list failed", listed.code);
+        return {
+          ok: false,
+          code: listed.code,
+          message: listed.message,
+          promoted: 0,
+          promotedIds: [],
+        };
+      }
+      for (const record of listed.value) {
+        if (record.status !== "pending") continue;
+        if (!seen.has(record.recordId)) {
+          seen.add(record.recordId);
+          ids.push(record.recordId);
         }
-      } catch (cause) {
-        report("hub chief absorb list failed", cause);
       }
       for (const candidateId of ids) {
         const res = await handle.review({ candidateId, decision: "promote" });

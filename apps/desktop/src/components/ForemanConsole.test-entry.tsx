@@ -158,6 +158,7 @@ function createFakeHub(options?: {
   readonly withDecisionSceneSnapshot?: boolean;
   readonly withMindSnapshot?: boolean;
   readonly withFullP2Console?: boolean;
+  readonly withTakeoverSnapshot?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -176,6 +177,7 @@ function createFakeHub(options?: {
   let chiefSeq = 0;
   let chiefLastHuman: string | null = null;
   let mindCandidateSeq = 0;
+  let snapshotTakingOver = false;
   const hubMindState = {
     candidates: [] as {
       readonly id: string;
@@ -763,9 +765,65 @@ function createFakeHub(options?: {
       if (takingOver && takeoverRefuse()) {
         return { ok: false as const, code: "IO_FAILED" as const };
       }
+      snapshotTakingOver = takingOver;
       takeoverHubLog.set([...takeoverHubLog(), `${actorId}:${takingOver ? "on" : "off"}`]);
       return { ok: true as const, value: { actorId, takingOver } };
     },
+    ...(options?.withTakeoverSnapshot === true
+      ? {
+          getSceneSnapshot: async (): Promise<FactorySceneIR> => {
+            const factoryIdValue = factories[0]?.id ?? ("factory-1" as FactoryId);
+            return {
+              schemaVersion: 1,
+              generatedAtMs: Date.now(),
+              machines: [
+                {
+                  id: "local",
+                  ownerLabel: "本机电脑",
+                  rawName: "local",
+                  kind: "local",
+                  status: "connected",
+                },
+              ],
+              factories: factories.map((factory) => ({
+                id: factory.id,
+                name: factory.name,
+                activeActorCount: 1,
+                pendingDecisionCount: 0,
+                takingOverCount: snapshotTakingOver ? 1 : 0,
+              })),
+              actors: [
+                {
+                  id: `${factoryIdValue}:wk-1`,
+                  address: "wk-1",
+                  machineId: "local",
+                  factoryId: factoryIdValue,
+                  kind: "managed_orche",
+                  role: "orche",
+                  title: "看板主线",
+                  statusSummary: "执行联调任务中",
+                  state: snapshotTakingOver ? "taking_over" : "working",
+                  takingOver: snapshotTakingOver,
+                  createdMs: Date.now() - 125_000,
+                  updatedMs: Date.now(),
+                  hasMStarView: true,
+                },
+              ],
+              decisions: [],
+              memories: [],
+              summary: {
+                activeFactories: factories.length,
+                runningActors: snapshotTakingOver ? 0 : 1,
+                externalActors: 0,
+                pendingDecisions: 0,
+                takingOverActors: snapshotTakingOver ? 1 : 0,
+                blockedActors: 0,
+                filteredNoiseCount: 0,
+              },
+            };
+          },
+        }
+      : {}),
     ...(options?.withPrefixExternalSnapshot === true
       ? {
           getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
@@ -1248,6 +1306,16 @@ function mountConsole(fullCapture: boolean) {
           class="h-4 w-4 items-center justify-center"
         >
           <Text class="text-(length:--text-label) text-ink">景</Text>
+        </Button>
+        <Button
+          testID="harness-takeover-snapshot"
+          onPress={() => {
+            const next = createFakeHub({ withTakeoverSnapshot: true });
+            void next.createFactory("接管快照工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">接</Text>
         </Button>
         <Button
           testID="harness-mind-hub"

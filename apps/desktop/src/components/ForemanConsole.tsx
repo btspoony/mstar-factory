@@ -1144,11 +1144,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
     const overlayLocal = Object.keys(takingMap).length > 0;
     const actors = base.actors.map((actor) => {
-      const taking = actorTakeoverKeys(actor).some((key) => takingMap[key] === true);
+      const keysForActor = actorTakeoverKeys(actor);
+      const taking = keysForActor.some((key) => takingMap[key] === true);
+      const cleared =
+        !taking &&
+        keysForActor.some((key) => takingMap[key] === false) &&
+        (actor.takingOver || actor.state === "taking_over");
       const createdMs = details[actor.address]?.createdMs;
       const previewUrl = details[actor.address]?.previewUrl ?? actor.previewUrl;
       if (
         !taking &&
+        !cleared &&
         (createdMs === undefined || createdMs === null) &&
         previewUrl === actor.previewUrl
       ) {
@@ -1156,7 +1162,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       return {
         ...actor,
-        ...(taking ? { state: "taking_over" as const, takingOver: true } : {}),
+        ...(taking
+          ? { state: "taking_over" as const, takingOver: true }
+          : cleared
+            ? {
+                state: actor.state === "taking_over" ? ("working" as const) : actor.state,
+                takingOver: false,
+              }
+            : {}),
         ...(createdMs !== undefined && createdMs !== null ? { createdMs } : {}),
         ...(previewUrl !== undefined
           ? { previewUrl, hasMStarView: true }
@@ -1975,6 +1988,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
     }
     if (disposed) return;
+    if (hub !== null) {
+      await refreshSceneSnapshot(hub, () => disposed);
+      if (disposed) return;
+    }
     petCue.set({ kind: "taking_over", label: PET_CUE_LABELS.taking_over });
     if (!inspectorOpen() || activeView() !== "canvas") {
       composerStatus.set(`${res.message} 你正在亲自处理，自动推进已暂停。`);
@@ -2022,9 +2039,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
     });
     const next = { ...takingOverByActorId() };
-    for (const key of keys) delete next[key];
+    for (const key of keys) next[key] = false;
     takingOverByActorId.set(next);
     petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+    if (hub !== null) {
+      await refreshSceneSnapshot(hub, () => disposed);
+      if (disposed) return;
+    }
     inspectorActionNotice.set("已交还给团队继续处理。");
     composerStatus.set("已交还给团队继续处理。");
   };

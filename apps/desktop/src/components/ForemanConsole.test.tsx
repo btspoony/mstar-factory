@@ -714,6 +714,32 @@ test("external brief drawer renders honest unknown elapsed and absent optional f
   expect(app.texts()).toContain("未提供 · 未提供");
 });
 
+test("takeover and handback refresh the cached scene snapshot so the Canvas card reflects state", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  await app.waitUntil(
+    () => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:scene-actor-factory-1:wk-1").join("\n")).not.toContain("⏸");
+  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
+  await app.press("id:harness-herdr-ok");
+});
+
 test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and handBack resets them", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "亲自接管工厂");

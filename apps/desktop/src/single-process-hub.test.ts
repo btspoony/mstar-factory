@@ -4160,6 +4160,49 @@ test("hub chief dispatch resolves factory mentions from user text, cell_id exact
   await hub.dispose();
 });
 
+test("hub mstarViewBridge falls back to a sole mounted repo only when exactly one exists", async () => {
+  const { db } = memoryDb();
+  const repoAlpha: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa", displayName: "alpha-repo" };
+  const repoBeta: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_bbbbbbbbbbbbbbbb", displayName: "beta-repo" };
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => ({ ok: true, value: path.includes("alpha") ? repoAlpha : repoBeta }),
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake.port,
+    mstarView: {},
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  await mounted(hub);
+  await hub.attachRepo("/fixture/alpha");
+  expect(hub.mstarViewBridge).not.toBeNull();
+  await hub.dispose();
+
+  const { db: db2 } = memoryDb();
+  const fake2 = fakeFactoryExec({
+    attachRepo: async (path) => ({ ok: true, value: path.includes("alpha") ? repoAlpha : repoBeta }),
+  });
+  const multiHub = createSingleProcessHub({
+    openDb: async () => db2,
+    brain: fakeBrain().port,
+    target: TARGET,
+    factoryExec: fake2.port,
+    mstarView: {},
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  await mounted(multiHub);
+  await multiHub.attachRepo("/fixture/alpha", "factory-a" as FactoryId);
+  await multiHub.attachRepo("/fixture/beta", "factory-b" as FactoryId);
+  expect(multiHub.mstarViewBridge).toBeNull();
+  multiHub.setChiefSelectedFactory?.("factory-b" as FactoryId);
+  expect(multiHub.mstarViewBridge).not.toBeNull();
+  await multiHub.dispose();
+});
+
 test("hub mstarViewBridge lazily resolves the selected factory's bound repo and disposes cleanly", async () => {
   const { db } = memoryDb();
   const repoAlpha: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa", displayName: "alpha-repo" };
@@ -4248,6 +4291,108 @@ test("hub chief absorbChiefCandidates reports partial failure truthfully", async
   expect(memory?.pendingCount).toBe(1);
   expect(memory?.candidates.find((item) => item.id === "p-1")?.status).toBe("promoted");
   expect(memory?.candidates.find((item) => item.id === "p-2")?.status).toBe("pending");
+  await hub.dispose();
+});
+
+test("hub chief absorbChiefCandidates fails when listProfileRecords is not ok", async () => {
+  const { db } = memoryDb();
+  const reviewed: string[] = [];
+  const mindHandle = fakeMindcoreHandle("hub", {
+    capture: async () => ({ ok: true, value: { candidateIds: ["local-1"] } }),
+    listProfileRecords: async () => ({
+      ok: false,
+      code: "UNAVAILABLE",
+      message: "list down",
+    }),
+    review: async (request) => {
+      reviewed.push(request.candidateId);
+      return { ok: true, value: undefined };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain({ reply: "好的。" }).port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  expect((await hub.sendChiefMessage("记住一条")).status).toBe("admitted");
+  await chiefConversationWith(hub, 2);
+  expect(await hub.absorbChiefCandidates?.()).toEqual({
+    ok: false,
+    code: "UNAVAILABLE",
+    message: "list down",
+    promoted: 0,
+    promotedIds: [],
+  });
+  expect(reviewed).toEqual([]);
+  const rows = db.connection
+    .prepare("SELECT candidate_id, status FROM hub_mind_candidates")
+    .all() as unknown as { readonly candidate_id: string; readonly status: string }[];
+  expect(rows).toEqual([{ candidate_id: "local-1", status: "pending" }]);
+  await hub.dispose();
+});
+
+test("hub chief dispatch uses boundary-aware factory mention matching", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({
+    replies: [
+      dispatchText("main", "No boundary match"),
+      dispatchText("main", "No substring match"),
+      dispatchText("main", "Longest boundary match"),
+      dispatchText("main", "Exact id match"),
+      dispatchText("main", "Single char ignored"),
+    ],
+  });
+  const fake = fakeFactoryExec();
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: brain.port,
+    target: TARGET,
+    factoryExec: fake.port,
+    intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+    chiefCwd: "/fixture/chief",
+  });
+  await mounted(hub);
+  const alpha = await hub.createFactory("Alpha");
+  const ai = await hub.createFactory("AI");
+  await hub.createFactory("Beta");
+  const alphaLine = await hub.createFactory("Alpha 产线");
+  await hub.createFactory("X");
+  expect(alpha).not.toBeNull();
+  expect(ai).not.toBeNull();
+  expect(alphaLine).not.toBeNull();
+  await hub.attachRepo("/fixture/repo");
+
+  expect((await hub.sendChiefMessage("alphanumeric token only")).status).toBe("admitted");
+  await waitFor(() => hub.listAlarms().length === 1);
+  await chiefConversationWith(hub, 2);
+  expect((await hub.sendChiefMessage("main")).status).toBe("admitted");
+  await waitFor(() => hub.listAlarms().length === 2);
+  await chiefConversationWith(hub, 4);
+  expect((await hub.sendChiefMessage("交给 Alpha 产线 处理")).status).toBe("admitted");
+  await waitFor(() => fake.calls.filter((call) => call.method === "runSession").length === 1);
+  await chiefConversationWith(hub, 6);
+  expect((await hub.sendChiefMessage(`交给 ${alpha!.id} 处理`)).status).toBe("admitted");
+  await waitFor(() => fake.calls.filter((call) => call.method === "runSession").length === 2);
+  await chiefConversationWith(hub, 8);
+  expect((await hub.sendChiefMessage("X")).status).toBe("admitted");
+  await waitFor(() => hub.listAlarms().length === 3);
+  await chiefConversationWith(hub, 10);
+
+  expect(hub.listIntents(alphaLine!.id)).toMatchObject([{ action: "dispatch", status: "applied" }]);
+  expect(hub.listIntents(alpha!.id)).toMatchObject([{ action: "dispatch", status: "applied" }]);
+  expect(hub.listIntents(ai!.id)).toEqual([]);
+  expect(hub.listAlarms()).toMatchObject([
+    { factoryId: null, reason: "CHIEF_DISPATCH_UNRESOLVED" },
+    { factoryId: null, reason: "CHIEF_DISPATCH_UNRESOLVED" },
+    { factoryId: null, reason: "CHIEF_DISPATCH_UNRESOLVED" },
+  ]);
   await hub.dispose();
 });
 

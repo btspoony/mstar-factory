@@ -575,11 +575,13 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       const bound = factoryRepos.find(
         (repo) => hub.repoBindingFor?.(repo.repoHandle) === factoryIdValue,
       );
-      if (bound !== undefined) return bound.repoHandle;
-      const firstForFactory = factoryRepos[0]?.repoHandle;
-      if (firstForFactory !== undefined && firstForFactory.length > 0) return firstForFactory;
-      const firstMounted = hub.listMountedRepos?.()[0]?.repoHandle;
-      return firstMounted !== undefined && firstMounted.length > 0 ? firstMounted : undefined;
+      if (bound !== undefined && bound.repoHandle.length > 0) return bound.repoHandle;
+      const unbound = factoryRepos.filter((repo) => {
+        const binding = hub.repoBindingFor?.(repo.repoHandle);
+        return binding === null || binding === undefined;
+      });
+      if (unbound.length === 1 && unbound[0]!.repoHandle.length > 0) return unbound[0]!.repoHandle;
+      return undefined;
     } catch {
       return undefined;
     }
@@ -602,6 +604,16 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           request.deeplinkPath ??
           `/p/${encodeURIComponent(request.factoryId)}/${encodeURIComponent(request.nodeId)}`;
         const repoHandle = resolveOpenRepoHandle(request.factoryId);
+        const hasRepoBindingInfo =
+          typeof hub?.listMountedRepos === "function" || typeof hub?.repoBindingFor === "function";
+        if (repoHandle === undefined && hasRepoBindingInfo) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `目标工厂未绑定仓库，暂无法打开「${target}」的 MStar View。`,
+          };
+        }
         const res = await bridge.openNode({
           deeplinkPath,
           ...(request.file !== undefined ? { file: request.file } : {}),

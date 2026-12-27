@@ -207,16 +207,30 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
       ignoresMstar: true,
       headCommit: "bbbbbbbbbbbb",
     },
+    {
+      repoHandle: "repo_unbound",
+      displayName: "unbound",
+      defaultBranch: "main",
+      ignoresMstar: true,
+      headCommit: "cccccccccccc",
+    },
   ];
   const fakeHub = {
     listMountedRepos: (factoryId?: string) => {
       if (factoryId === undefined) return repos;
       if (factoryId === "f-beta") return [repos[1]];
       if (factoryId === "f-alpha") return [repos[0]];
+      if (factoryId === "f-unbound") return [repos[2]];
       return [];
     },
     repoBindingFor: (handle: string) =>
-      handle === "repo_beta" ? "f-beta" : handle === "repo_alpha" ? "f-alpha" : null,
+      handle === "repo_beta"
+        ? "f-beta"
+        : handle === "repo_alpha"
+          ? "f-alpha"
+          : handle === "repo_unbound"
+            ? null
+            : null,
     mstarViewBridge: {
       openNode: async (target: unknown) => {
         openCalls.push(target);
@@ -234,8 +248,12 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
   const ports = createDefaultV3Ports({ hub: fakeHub });
   expect((await ports.mstarView.open({ factoryId: "f-beta", nodeId: "n1" })).ok).toBe(true);
   expect(openCalls[0]).toEqual({ deeplinkPath: "/p/f-beta/n1", repoHandle: "repo_beta" });
-  expect((await ports.mstarView.open({ factoryId: "f-other", nodeId: "n2" })).ok).toBe(true);
-  expect(openCalls[1]).toEqual({ deeplinkPath: "/p/f-other/n2", repoHandle: "repo_alpha" });
+  const unbound = await ports.mstarView.open({ factoryId: "f-other", nodeId: "n2" });
+  expect(unbound.ok).toBe(false);
+  expect(unbound.message).toContain("目标工厂未绑定仓库");
+  expect(openCalls).toHaveLength(1);
+  expect((await ports.mstarView.open({ factoryId: "f-unbound", nodeId: "n3" })).ok).toBe(true);
+  expect(openCalls[1]).toEqual({ deeplinkPath: "/p/f-unbound/n3", repoHandle: "repo_unbound" });
 });
 
 test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {
