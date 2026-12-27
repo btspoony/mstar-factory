@@ -37,7 +37,6 @@ import {
 import {
   DEFAULT_ASSISTANT_NAME,
   buildGateEventLines,
-  buildPetBubbleState,
   createDefaultWorkTemplateSnapshot,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
@@ -99,6 +98,13 @@ import {
 } from "./HubAssistantPanel";
 import { HubSettingsView } from "./HubSettingsView";
 import { ListFallbackView } from "./ListFallbackView";
+import {
+  MemoryPanel,
+  syncKeptMemoryItem,
+  type MemoryPanelItem,
+  type MemoryPanelProps,
+  type MemoryPanelScope,
+} from "./MemoryPanel";
 import { ModelDrawer } from "./ModelDrawer";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
@@ -331,7 +337,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const hubOpen = signal(true);
   const containerWidth = signal(0);
 
-  const inspectorOpen = signal(false);
+  const drawerMode = signal<"node" | "memory" | null>(null);
   const inspectorMode = signal<"brief" | "mind">("brief");
   const selectedNodeId = signal<string | null>(null);
   const externalInspectedNode = signal<CanvasNodeItem | null>(null);
@@ -950,17 +956,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       0,
     );
 
-  const blockedClusterCount = () =>
-    clusters().filter((cluster) => cluster.status === "blocked").length;
-
-  const petBubble = () =>
-    buildPetBubbleState({
-      assistantName: assistantName(),
-      pendingL2Cards: pendingL2Cards(),
-      runningCount: runningLaneCount(),
-      blockedCount: blockedClusterCount(),
-    });
-
   const gateEvents = () => {
     const sources: GateEventSource[] = [...gateSources()];
     const hub = props.hub;
@@ -1530,11 +1525,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
     if (mode === "mind" && (nodeId === "hub" || nodeId === "mind:hub")) {
-      if (mindsByFactory()["hub"] === undefined) return;
       selectedMindFactoryId.set("hub");
       selectedNodeId.set(null);
+      memoryScope.set("hub");
       inspectorMode.set("mind");
-      inspectorOpen.set(true);
+      drawerMode.set("memory");
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
       return;
@@ -1543,12 +1538,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (mode === "mind") {
       const cluster =
         list.find((item) => item.mind.id === nodeId || item.id === nodeId) ?? null;
-      if (cluster === null) return;
-      selectedMindFactoryId.set(cluster.id);
-      selectedNodeId.set(cluster.lanes[0]?.orche.id ?? null);
+      const scopeKey =
+        cluster?.id ?? (mindsByFactory()[nodeId] !== undefined ? nodeId : null);
+      if (scopeKey === null) return;
+      selectedMindFactoryId.set(scopeKey);
+      selectedNodeId.set(null);
+      memoryScope.set(scopeKey);
       inspectorMode.set("mind");
-      inspectorOpen.set(true);
-      foreman.set(selectFactory(foreman(), cluster.id));
+      drawerMode.set("memory");
+      if (cluster !== null) {
+        foreman.set(selectFactory(foreman(), cluster.id));
+      }
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
       return;
@@ -1560,7 +1560,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           selectedNodeId.set(nodeId);
           selectedMindFactoryId.set(cluster.id);
           inspectorMode.set("brief");
-          inspectorOpen.set(true);
+          drawerMode.set("node");
           foreman.set(selectFactory(foreman(), cluster.id));
           activeView.set("canvas");
           if (isNarrow()) hubOpen.set(false);
@@ -1575,7 +1575,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       selectedMindFactoryId.set(fallbackCluster.id);
       selectedNodeId.set(fallbackCluster.lanes[0]?.orche.id ?? null);
       inspectorMode.set(fallbackCluster.lanes.length > 0 ? "brief" : "mind");
-      inspectorOpen.set(true);
+      drawerMode.set("node");
       foreman.set(selectFactory(foreman(), fallbackCluster.id));
       activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
@@ -1620,7 +1620,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     selectedMindFactoryId.set(actor.factoryId ?? null);
     inspectorMode.set("brief");
     inspectorActionNotice.set(null);
-    inspectorOpen.set(true);
+    drawerMode.set("node");
     activeView.set("canvas");
     if (isNarrow()) hubOpen.set(false);
   };
@@ -1684,7 +1684,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       focusComposerSeq.set(focusComposerSeq() + 1);
       if (!detailMode()) {
         composerStatus.set("已记录你的拍板，团队会按此继续。");
-      } else if (!synced || !inspectorOpen()) {
+      } else if (!synced || drawerMode() === null) {
         composerStatus.set(
           syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
         );
@@ -1971,7 +1971,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       const opened = await openPort.open(res.url);
       if (disposed) return;
       inspectorActionNotice.set(opened.message);
-      if (!inspectorOpen()) composerStatus.set(opened.message);
+      if (drawerMode() === null) composerStatus.set(opened.message);
     } catch {
       if (disposed) return;
       inspectorActionNotice.set("打开外部链接时发生异常，链接未打开。");
@@ -1987,7 +1987,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (disposed) return;
     inspectorActionNotice.set(res.message);
     if (!res.ok) {
-      if (activeView() !== "canvas" || !inspectorOpen()) composerStatus.set(res.message);
+      if (activeView() !== "canvas" || drawerMode() === null) composerStatus.set(res.message);
       return;
     }
     const matched = untracked(
@@ -2050,7 +2050,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       pendingHandbackConfirm().filter((entry) => entry.actorId !== actorId),
     );
     petCue.set({ kind: "taking_over", label: PET_CUE_LABELS.taking_over });
-    if (!inspectorOpen() || activeView() !== "canvas") {
+    if (drawerMode() === null || activeView() !== "canvas") {
       composerStatus.set(`${res.message} 你正在亲自处理，自动推进已暂停。`);
     }
   };
@@ -2169,7 +2169,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const res = await activePorts().mindcore.review(factoryId, candidateId, action);
     if (disposed || props.hub !== hub) return;
     inspectorActionNotice.set(res.message);
-    if (res.snapshot !== null) {
+    if (res.snapshot !== null && (res.ok || mindsByFactory()[factoryId] === undefined)) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
     }
     if (hub !== null) await loadSnapshot(hub, isDisposed);
@@ -2184,6 +2184,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
     }
     if (hub !== null) await loadSnapshot(hub, isDisposed);
+  };
+
+  const handleSyncMemoryItem = async (
+    item: MemoryPanelItem,
+    targetScopeId: string,
+  ): Promise<void> => {
+    const res = await syncKeptMemoryItem(
+      activePorts().mindcore,
+      item.scopeId,
+      item.text,
+      targetScopeId,
+    );
+    if (disposed) return;
+    inspectorActionNotice.set(res.message);
+    if (res.ok && props.hub !== null) {
+      await loadSnapshot(props.hub, isDisposed);
+    }
   };
 
   const refreshPinnedSurfaces = (hub: SingleProcessHub): void => {
@@ -2565,7 +2582,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       .then((res) => {
         if (disposed) return;
         composerStatus.set(res.message);
-        if (inspectorOpen()) inspectorActionNotice.set(res.message);
+        if (drawerMode() !== null) inspectorActionNotice.set(res.message);
       })
       .catch(() => {
         if (!disposed) composerStatus.set("打开在线预览失败，请稍后重试。");
@@ -2612,6 +2629,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onTakeOver: handleSceneTakeOver,
     onHandBack: handleSceneHandBack,
     onJumpDecision: (decisionId) => jumpToL2(decisionId),
+    onZoomChange: (zoomPercent) => canvasZoomPct.set(zoomPercent),
   });
 
   const selectModuleView = (view: ConsoleViewId): void => {
@@ -2664,138 +2682,102 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return detailMode() ? mind.label : "项目记忆";
   };
 
-  const renderMemoryModuleView = () => {
-    const minds = memoryMinds();
-    const scoped = memoryScope() === "all"
-      ? minds
-      : minds.filter((mind) => mind.factoryId === memoryScope());
-    const pendingItems = scoped.flatMap((mind) =>
-      mind.candidates
-        .filter((cand) => cand.status === "pending")
-        .map((cand) => ({ mind, cand })),
-    );
-    const keptItems = scoped.flatMap((mind) =>
-      mind.cognitionNotes.map((note, index) => ({ mind, note, key: `${mind.factoryId}-${index}` })),
-    );
-    const keepAllScoped = (): void => {
-      const targets = scoped.filter((mind) =>
-        mind.candidates.some((cand) => cand.status === "pending"),
-      );
-      void (async () => {
-        for (const mind of targets) {
-          await handleAbsorbAll(mind.factoryId);
-        }
-      })();
-    };
-    return (
-      <Scroll testID="memory-module-view" class="min-h-0 flex-1 bg-surface">
-        <View class="gap-3 p-4 pb-10">
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row flex-wrap items-center gap-1.5">
-              <Button
-                testID="memory-scope-all"
-                accessibilityState={{ selected: memoryScope() === "all" }}
-                onPress={() => memoryScope.set("all")}
-                class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING} ${
-                  memoryScope() === "all" ? "border-accent bg-surface-raised" : "border-edge bg-surface-raised"
-                }`}
-              >
-                <Text class={`text-(length:--text-label) ${memoryScope() === "all" ? "font-semibold text-accent" : "text-ink-dim"}`}>
-                  全部
-                </Text>
-              </Button>
-              {minds.map((mind) => (
-                <Button
-                  testID={`memory-scope-${mind.factoryId}`}
-                  accessibilityState={{ selected: memoryScope() === mind.factoryId }}
-                  onPress={() => memoryScope.set(mind.factoryId)}
-                  class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING} ${
-                    memoryScope() === mind.factoryId ? "border-accent bg-surface-raised" : "border-edge bg-surface-raised"
-                  }`}
-                >
-                  <Text class={`text-(length:--text-label) ${memoryScope() === mind.factoryId ? "font-semibold text-accent" : "text-ink-dim"}`}>
-                    {mindScopeLabel(mind)}
-                  </Text>
-                </Button>
-              ))}
-            </View>
-            <Button
-              testID="memory-keep-all"
-              disabled={pendingItems.length === 0}
-              onPress={keepAllScoped}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) border px-3 py-1 ${FOCUS_RING} ${
-                pendingItems.length === 0 ? "border-edge bg-surface-raised opacity-40" : "border-accent bg-accent"
-              }`}
-            >
-              <Text class={`text-(length:--text-label) font-semibold ${pendingItems.length === 0 ? "text-ink-dim" : "text-primary-ink"}`}>
-                全部记住
-              </Text>
-            </Button>
-          </View>
-          {inspectorActionNotice() !== null ? (
-            <Text testID="memory-module-notice" class="text-(length:--text-label) text-ink-dim">
-              {inspectorActionNotice()}
-            </Text>
-          ) : null}
-          <View class={`gap-3 ${isNarrow() ? "flex-col" : "flex-row items-start"}`}>
-            <View testID="memory-pending-section" class="min-w-0 flex-1 gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="text-(length:--text-copy) font-semibold text-ink">待确认候选</Text>
-                <Text class="text-(length:--text-label) text-warn">{String(pendingItems.length)}</Text>
-              </View>
-              {pendingItems.length === 0 ? (
-                <Text class="text-(length:--text-label) text-ink-faint">暂无待确认候选。</Text>
-              ) : (
-                pendingItems.map(({ mind, cand }) => (
-                  <View testID={`memory-candidate-${cand.id}`} class="gap-2 rounded-(--radius-sm) border border-edge bg-code-bg p-2.5">
-                    <View class="flex-row items-center justify-between gap-2">
-                      <Text class="text-(length:--text-label) text-ink-faint">{mindScopeLabel(mind)}</Text>
-                      {detailMode() ? (
-                        <Text class="text-(length:--text-label) text-ink-faint">{cand.source}</Text>
-                      ) : null}
-                    </View>
-                    <Text class="text-(length:--text-copy) text-ink">{stripMstarIntentBlock(cand.text)}</Text>
-                    <View class="flex-row items-center justify-end gap-2">
-                      <Button
-                        testID={`memory-drop-${cand.id}`}
-                        onPress={() => void handleReviewCandidate(mind.factoryId, cand.id, "drop")}
-                        class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-                      >
-                        <Text class="text-(length:--text-label) text-ink-dim">忽略</Text>
-                      </Button>
-                      <Button
-                        testID={`memory-promote-${cand.id}`}
-                        onPress={() => void handleReviewCandidate(mind.factoryId, cand.id, "promote")}
-                        class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-2.5 py-1 ${FOCUS_RING}`}
-                      >
-                        <Text class="text-(length:--text-label) font-semibold text-primary-ink">记住</Text>
-                      </Button>
-                    </View>
-                  </View>
-                ))
-              )}
-            </View>
-            <View testID="memory-kept-section" class="min-w-0 flex-1 gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="text-(length:--text-copy) font-semibold text-ink">已生效偏好</Text>
-                <Text class="text-(length:--text-label) text-positive">{String(keptItems.length)}</Text>
-              </View>
-              {keptItems.length === 0 ? (
-                <Text class="text-(length:--text-label) text-ink-faint">暂无已生效偏好。</Text>
-              ) : (
-                keptItems.map(({ mind, note }) => (
-                  <View class="gap-1 rounded-(--radius-sm) border border-edge bg-code-bg p-2.5">
-                    <Text class="text-(length:--text-label) text-ink-faint">{mindScopeLabel(mind)}</Text>
-                    <Text class="text-(length:--text-label) text-ink-dim">{note}</Text>
-                  </View>
-                ))
-              )}
-            </View>
-          </View>
-        </View>
-      </Scroll>
-    );
+  const memoryScopes = (): readonly MemoryPanelScope[] => {
+    const scopes: MemoryPanelScope[] = [];
+    const seen = new Set<string>();
+    for (const mind of memoryMinds()) {
+      if (seen.has(mind.factoryId)) continue;
+      seen.add(mind.factoryId);
+      scopes.push({
+        id: mind.factoryId,
+        label: mindScopeLabel(mind),
+        isGlobal: mind.factoryId === "hub",
+      });
+    }
+    for (const factory of factories()) {
+      if (seen.has(factory.id)) continue;
+      seen.add(factory.id);
+      scopes.push({ id: factory.id, label: factory.name, isGlobal: false });
+    }
+    return scopes;
   };
+
+  const memoryItems = (): readonly MemoryPanelItem[] => {
+    const items: MemoryPanelItem[] = [];
+    for (const mind of memoryMinds()) {
+      const scopeLabel = mindScopeLabel(mind);
+      const isGlobal = mind.factoryId === "hub";
+      for (const cand of mind.candidates) {
+        if (cand.status !== "pending") continue;
+        items.push({
+          id: cand.id,
+          scopeId: mind.factoryId,
+          scopeLabel,
+          text: cand.text,
+          ...(detailMode() ? { meta: cand.source } : {}),
+          status: "pending",
+          isGlobal,
+        });
+      }
+      const notes: string[] = [];
+      for (const note of mind.cognitionNotes) {
+        if (!notes.some((entry) => entry.trim() === note.trim())) notes.push(note);
+      }
+      for (const cand of mind.candidates) {
+        if (cand.status === "promoted" && !notes.some((entry) => entry.trim() === cand.text.trim())) {
+          notes.push(cand.text);
+        }
+      }
+      notes.forEach((note, index) => {
+        items.push({
+          id: `kept-${mind.factoryId}-${index}`,
+          scopeId: mind.factoryId,
+          scopeLabel,
+          text: note,
+          status: "kept",
+          isGlobal,
+        });
+      });
+    }
+    return items;
+  };
+
+  const buildMemoryPanelProps = (inDrawer: boolean): MemoryPanelProps => {
+    const scopes = memoryScopes();
+    const rawScope = memoryScope();
+    const scopeId = inDrawer && rawScope === "all" ? (scopes[0]?.id ?? "all") : rawScope;
+    return {
+      scopeId,
+      scopes,
+      items: memoryItems(),
+      inDrawer,
+      actionNotice: inspectorActionNotice(),
+      onScopeChange: (nextScope) => memoryScope.set(nextScope),
+      onKeep: (item) => void handleReviewCandidate(item.scopeId, item.id, "promote"),
+      onIgnore: (item) => void handleReviewCandidate(item.scopeId, item.id, "drop"),
+      onKeepAll: (targetScope) => {
+        const targets = memoryMinds().filter(
+          (mind) =>
+            (targetScope === "all" || mind.factoryId === targetScope) &&
+            mind.candidates.some((cand) => cand.status === "pending"),
+        );
+        void (async () => {
+          for (const mind of targets) {
+            await handleAbsorbAll(mind.factoryId);
+          }
+        })();
+      },
+      onSync: (item, targetScopeId) => void handleSyncMemoryItem(item, targetScopeId),
+    };
+  };
+
+  const renderMemoryModuleView = () => (
+    <Scroll testID="memory-module-view" class="min-h-0 flex-1 bg-surface">
+      <View class="p-4 pb-10">
+        <MemoryPanel {...buildMemoryPanelProps(false)} />
+      </View>
+    </Scroll>
+  );
 
   const renderPrimaryView = () => {
     const view = activeView();
@@ -2861,17 +2843,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       );
     }
     const ir = sceneIr();
-    const bubble = petBubble();
     return (
-      <View
-        class="relative min-h-0 flex-1 flex-row"
-        onWheel={(event) => {
-          const current = untracked(() => canvasZoomPct()) / 100;
-          const next = Math.min(1.6, Math.max(0.5, current + (event.delta.y < 0 ? 0.08 : -0.08)));
-          canvasZoomPct.set(Math.round(next * 100));
-        }}
-      >
-        <View testID="scene-stage-pane" class="min-w-0 flex-1 flex-col bg-surface">
+      <View class="relative min-h-0 flex-1 flex-row">
+        <View testID="scene-stage-pane" class="relative min-w-0 flex-1 flex-col bg-surface">
           {ir.factories.length === 0 ? (
             <View
               testID="scene-empty"
@@ -2887,24 +2861,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新建工厂</Text>
               </Button>
-            </View>
-          ) : null}
-          {ir.factories.length > 0 ? (
-            <View
-              testID="scene-factory-strip"
-              class="flex-row flex-wrap items-center gap-2 px-4 pt-3"
-            >
-              {ir.factories.map((factory) => (
-                <View
-                  testID={`scene-factory-chip-${factory.id}`}
-                  class="flex-row items-center gap-2 rounded-(--radius-full) border border-edge bg-surface-raised px-2.5 py-1"
-                >
-                  <Text class="text-(length:--text-label) font-semibold text-ink">{factory.name}</Text>
-                  <Text class="text-(length:--text-label) text-ink-faint">
-                    {`${factory.activeActorCount} 项在推进`}
-                  </Text>
-                </View>
-              ))}
             </View>
           ) : null}
           <View class="min-h-0 flex-1">
@@ -2930,83 +2886,51 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               />
             </Scroll>
           ) : null}
-          <View
-            testID="scene-footer-bar"
-            class="shrink-0 flex-row flex-wrap items-center justify-between gap-2 border-t border-edge bg-surface-raised px-3 py-1.5"
-          >
-            <Button
-              testID="scene-pet-bubble"
-              accessibilityLabel={bubble.bubbleText}
-              onPress={() => jumpToL2()}
-              class={`min-h-8 max-w-full flex-row items-center gap-2 rounded-(--radius-md) border bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+          {drawerMode() !== null ? (
+            <View
+              class={
+                isNarrow()
+                  ? "absolute left-0 right-0 top-0 bottom-0 z-30 bg-surface"
+                  : "absolute right-2.5 top-2.5 bottom-2.5 z-30 w-[400px]"
+              }
             >
-              {bubble.badgeCount > 0 ? (
-                <View class="min-w-5 items-center justify-center rounded-(--radius-full) bg-warn px-1.5 py-0.5">
-                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                    {String(bubble.badgeCount)}
-                  </Text>
-                </View>
-              ) : null}
-              <Text class="min-w-0 text-(length:--text-label) font-semibold text-ink">
-                {bubble.bubbleText}
-              </Text>
-            </Button>
-            <Text testID="pet-cue-indicator" class="text-(length:--text-label) text-ink-dim">
-              {PET_CUE_LABELS[petCue().kind]}
-            </Text>
-            {detailMode() ? (
-              <Text testID="herdr-template-count" class="text-(length:--text-label) text-ink-faint">
-                {`接管模板源：${herdrTemplates().length} 个`}
-              </Text>
-            ) : null}
-            <Text class="text-(length:--text-label) text-ink-faint">
-              点击节点「查看详情」可打开简报抽屉
-            </Text>
-          </View>
+              <NodeInspectorDrawer
+                open={drawerMode() !== null}
+                mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
+                node={drawerMode() === "memory" ? null : inspectedNode()}
+                mind={inspectedMind()}
+                memoryPanelProps={drawerMode() === "memory" ? buildMemoryPanelProps(true) : undefined}
+                l2Card={drawerMode() === "memory" ? null : inspectedL2Card()}
+                actionNotice={drawerMode() === "memory" ? null : inspectorActionNotice()}
+                escapeDisabled={contextModalOpen()}
+                detailMode={detailMode()}
+                takingOver={isNodeTakingOver(inspectedNode())}
+                adoptPreview={adoptPreviewState()}
+                adoptSourceFactoryIds={factories()
+                  .map((factory) => factory.id)
+                  .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
+                onChangeMode={(mode) => inspectorMode.set(mode)}
+                onClose={() => {
+                  externalInspectedNode.set(null);
+                  drawerMode.set(null);
+                }}
+                onOpenMStarView={(node) => void handleOpenMStarView(node)}
+                onTakeoverHerdr={(node) =>
+                  void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
+                }
+                onHandBack={(node) => void performHandBack(node.id)}
+                onAdoptPreview={(sourceId) => void handleAdoptPreview(sourceId)}
+                onAdopt={(item) => void handleAdoptItem(item)}
+                onSelectL2Option={selectL2Option}
+                onConfirmL2={(cardId) => void confirmL2(cardId)}
+                onReviewCandidate={(factoryId, candidateId, action) =>
+                  void handleReviewCandidate(factoryId, candidateId, action)
+                }
+                onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
+              />
+            </View>
+          ) : null}
         </View>
-        {inspectorOpen() && (inspectedNode() !== null || inspectedMind() !== null) ? (
-          <View
-            class={
-              isNarrow()
-                ? "absolute left-0 right-0 top-0 bottom-0 items-end bg-surface"
-                : "h-full w-[400px] shrink-0"
-            }
-          >
-            <NodeInspectorDrawer
-              open={inspectorOpen()}
-              mode={inspectorMode()}
-              node={inspectedNode()}
-              mind={inspectedMind()}
-              l2Card={inspectedL2Card()}
-              actionNotice={inspectorActionNotice()}
-              escapeDisabled={contextModalOpen()}
-              detailMode={detailMode()}
-              takingOver={isNodeTakingOver(inspectedNode())}
-              adoptPreview={adoptPreviewState()}
-              adoptSourceFactoryIds={factories()
-                .map((factory) => factory.id)
-                .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
-              onChangeMode={(mode) => inspectorMode.set(mode)}
-              onClose={() => {
-                externalInspectedNode.set(null);
-                inspectorOpen.set(false);
-              }}
-              onOpenMStarView={(node) => void handleOpenMStarView(node)}
-              onTakeoverHerdr={(node) =>
-                void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
-              }
-              onHandBack={(node) => void performHandBack(node.id)}
-              onAdoptPreview={(sourceId) => void handleAdoptPreview(sourceId)}
-              onAdopt={(item) => void handleAdoptItem(item)}
-              onSelectL2Option={selectL2Option}
-              onConfirmL2={(cardId) => void confirmL2(cardId)}
-              onReviewCandidate={(factoryId, candidateId, action) =>
-                void handleReviewCandidate(factoryId, candidateId, action)
-              }
-              onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
-            />
-          </View>
-        ) : null}
       </View>
     );
   };
@@ -3369,8 +3293,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               }
             />
             <View class="min-w-0 flex-1 gap-1">
-              <Text class="text-(length:--text-copy) font-semibold text-ink">
+              <Text testID="pet-popover-cue" class="text-(length:--text-copy) font-semibold text-ink">
                 {PET_CUE_LABELS[petCue().kind]}
+              </Text>
+              <Text testID="pet-popover-assistant" class="text-(length:--text-label) text-ink-dim">
+                {assistantName()}
               </Text>
               <Text testID="pet-popover-status" class="text-(length:--text-label) text-ink-faint">
                 {`${pendingL2Cards().length} 项待定 · ${runningLaneCount()} 项进行`}

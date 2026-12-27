@@ -67,6 +67,7 @@ jobs:
           nsh test src/console-state-ports.test.ts
           nsh test src/model-catalog.test.ts
           nsh test src/components/ForemanConsole.test.tsx
+          nsh test src/components/MemoryPanel.test.tsx
           nsh test src/components/WorkbenchRail.test.tsx
           nsh test src/components/ModelDrawer.test.tsx
           nsh test src/app-startup.test.ts

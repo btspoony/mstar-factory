@@ -11,6 +11,7 @@ import type {
   L2DecisionCardItem,
 } from "../console-state-v3";
 import { L2DecisionCard } from "./L2DecisionCard";
+import { MemoryPanel, type MemoryPanelProps } from "./MemoryPanel";
 import { bossRoleLabel, bossStatusLabel, stripMstarIntentBlock } from "../console-state-copy";
 import { formatSceneElapsed } from "../console-state-scene";
 
@@ -21,6 +22,7 @@ interface NodeInspectorDrawerProps {
   readonly mind: MindcoreNodeSnapshot | null;
   readonly l2Card: L2DecisionCardItem | null;
   readonly actionNotice?: string | null;
+  readonly memoryPanelProps?: MemoryPanelProps;
   readonly escapeDisabled?: boolean;
   readonly onChangeMode: (mode: "brief" | "mind") => void;
   readonly onClose: () => void;
@@ -150,7 +152,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
   const clockNowMs = signal(Date.now());
   effect(() => {
-    if (!props.open || props.node?.createdMs == null) return;
+    if (!props.open || isMemoryMode() || props.node?.createdMs == null) return;
     const timer = setInterval(() => clockNowMs.set(Date.now()), 1000);
     return () => clearInterval(timer);
   });
@@ -160,11 +162,13 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return formatSceneElapsed(node.createdMs, Date.now());
   };
 
+  const isMemoryMode = () => props.memoryPanelProps !== undefined;
+
   const isVisible = () =>
-    props.open && (props.node !== null || props.mind !== null);
+    props.open && (isMemoryMode() || props.node !== null || props.mind !== null);
 
   const showMind = () =>
-    props.mind !== null && (props.mode === "mind" || props.node === null);
+    !isMemoryMode() && props.mind !== null && (props.mode === "mind" || props.node === null);
 
   const pendingCount = () => {
     const mind = props.mind;
@@ -178,6 +182,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   });
 
   const headerTitle = () => {
+    if (isMemoryMode()) {
+      return "项目偏好与经验";
+    }
     if (showMind() && props.mind !== null) {
       return detailMode() ? props.mind.label : "项目偏好与经验";
     }
@@ -188,6 +195,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   };
 
   const headerSub = () => {
+    if (isMemoryMode() && props.memoryPanelProps !== undefined) {
+      return props.memoryPanelProps.scopes.find((scope) => scope.id === props.memoryPanelProps?.scopeId)?.label ?? "";
+    }
     if (showMind() && props.mind !== null) {
       return detailMode()
         ? `Mindcore 0.2.0 · rev ${props.mind.rev} · ${pendingCount()} 条 capture 待归并`
@@ -671,7 +681,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           testID="node-inspector-drawer"
           role="dialog"
           accessibilityLabel="节点简报与心智检查抽屉"
-          class="h-full w-full max-w-[440px] flex-col border-l border-edge-strong bg-surface-raised"
+          class="h-full w-full max-w-[440px] flex-col rounded-(--radius-md) border border-edge-strong bg-surface-raised"
         >
           {/* Drawer header */}
           <View class="gap-2 border-b border-edge bg-surface px-4 py-3">
@@ -702,7 +712,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               </Button>
             </View>
 
-            {props.node !== null && props.mind !== null ? (
+            {!isMemoryMode() && props.node !== null && props.mind !== null ? (
               <View
                 role="tablist"
                 accessibilityLabel="抽屉内容切换"
@@ -753,7 +763,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
 
           {/* Optional honest action notice */}
-          {props.actionNotice != null && props.actionNotice.trim().length > 0 ? (
+          {!isMemoryMode() && props.actionNotice != null && props.actionNotice.trim().length > 0 ? (
             <View
               testID="inspector-action-notice"
               class="border-b border-edge bg-bubble px-4 py-2"
@@ -770,18 +780,24 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           ) : null}
 
           {/* Scrollable drawer body: separate conditional trees reset scroll to top on tab switch. */}
-          {showMind() && props.mind !== null ? (
+          {props.memoryPanelProps !== undefined ? (
+            <Scroll testID="inspector-scroll-memory" class="flex-1" contentClass="p-3 pb-6">
+              <MemoryPanel {...props.memoryPanelProps} inDrawer={true} />
+            </Scroll>
+          ) : null}
+          {!isMemoryMode() && showMind() && props.mind !== null ? (
             <Scroll testID="inspector-scroll-mind" class="flex-1" contentClass="p-3 pb-6">
               {renderMindBody(props.mind)}
             </Scroll>
           ) : null}
-          {!(showMind() && props.mind !== null) && props.node !== null ? (
+          {!isMemoryMode() && !(showMind() && props.mind !== null) && props.node !== null ? (
             <Scroll testID="inspector-scroll-brief" class="flex-1" contentClass="p-3 pb-6">
               {renderBriefBody(props.node)}
             </Scroll>
           ) : null}
 
           {/* Drawer footer */}
+          {isMemoryMode() ? null : (
           <View class="flex-row items-center gap-2 border-t border-edge bg-surface px-4 py-2.5">
             {showMind() && props.mind !== null ? (
               <>
@@ -808,17 +824,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 </Button>
               </>
             ) : (
-              <Button
-                testID="inspector-footer-close"
-                onPress={props.onClose}
-                class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
-              >
-                <Text class="text-(length:--text-label) text-ink-dim">
-                  收起简报
-                </Text>
-              </Button>
+            <Button
+              testID="inspector-footer-close"
+              onPress={props.onClose}
+              class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) text-ink-dim">
+                收起简报
+              </Text>
+            </Button>
             )}
           </View>
+          )}
         </View>
       ) : null}
     </>
