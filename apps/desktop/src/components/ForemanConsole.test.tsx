@@ -421,9 +421,10 @@ test("clicking composer-cancel during an in-flight turn calls cancelTurn and re-
   await app.press("id:composer-cancel");
   await app.waitUntil(() => !app.shows("id:composer-cancel"), { timeout: 10000 });
   await app.waitUntil(
-    () => app.texts().join("\n").includes("本轮回复未完成"),
+    () => app.texts().join("\n").includes("已停止本轮生成，可继续留言。"),
     { timeout: 10000 },
   );
+  expect(app.texts().join("\n")).not.toContain("本轮回复未完成");
 
   await app.paste("id:hub-composer-input", { text: "取消后继续发送" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
@@ -1020,6 +1021,19 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
   await app.press("id:harness-mind-hub");
   await app.waitUntil(() => app.shows("id:scene-memory-select-hub-local"), { timeout: 10000 });
 
+  await app.paste("id:hub-composer-input", { text: "仅意图回复" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("✓ 全部已记住"),
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).not.toContain("新经验等你点头");
+
   await app.paste("id:hub-composer-input", { text: "记住：发布前先跑单测" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
   await app.press("id:hub-composer-send");
@@ -1054,6 +1068,22 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
     { timeout: 10000 },
   );
   expect(app.texts().join("\n")).toContain("已记住 2 条你的偏好");
+});
+
+test("console keeps the hub chief dispatch target aligned with the selected factory", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "选择工厂甲");
+  await createFactoryViaUi(app, "选择工厂乙");
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("选厂:factory-2"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("选厂:factory-1"),
+    { timeout: 10000 },
+  );
 });
 
 test("fallback projectSceneIr decision never fabricates bundleId or prRef in Layer 2", async () => {

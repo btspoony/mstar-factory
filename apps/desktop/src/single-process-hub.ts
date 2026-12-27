@@ -353,6 +353,7 @@ export interface SingleProcessHub {
   listChiefMessages?(): readonly ConversationEntry[];
   readChiefConversation?(): Promise<ConversationSnapshot | null>;
   cancelChiefTurn?(): Promise<void>;
+  setChiefSelectedFactory?(factoryId: FactoryId | null): void;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -582,20 +583,28 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
 const CHIEF_HISTORY_LIMIT = 20;
 const CHIEF_RECALL_MAX_BYTES = 8_192;
 const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
+const CHIEF_CANCELLED_COPY = "已停止本轮生成，可继续留言。";
 const CHIEF_TURN_EVENT_FACTORY_ID = "hub";
 
-/** Resolves a chief dispatch intent by id/name, else the only factory; never guesses among several. */
+/** Resolves a chief dispatch intent: selected factory, only factory, then id/name match; never guesses. */
 function resolveDefaultChiefDispatchTarget(
   intent: ForemanIntent,
   factories: readonly Factory[],
+  selectedFactoryId: FactoryId | null,
 ): FactoryId | null {
+  if (
+    selectedFactoryId !== null &&
+    factories.some((factory) => factory.id === selectedFactoryId)
+  ) {
+    return selectedFactoryId;
+  }
+  if (factories.length === 1) return factories[0]!.id;
   const requested = intent.cellId.trim();
   const lowered = requested.toLowerCase();
   const match = factories.find(
     (factory) => factory.id === requested || factory.name.trim().toLowerCase() === lowered,
   );
-  if (match !== undefined) return match.id;
-  return factories.length === 1 ? factories[0]!.id : null;
+  return match?.id ?? null;
 }
 
 function formatChiefRecallContext(pack: MindcoreContextPack): string {
@@ -833,6 +842,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefInFlight = false;
   let chiefTurn: Promise<void> | null = null;
   let chiefTurnCounter = 0;
+  let chiefSelectedFactoryId: FactoryId | null = null;
+  let chiefAbort: AbortController | null = null;
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
   const takingOverKeys = new Set<string>();
   const deferredInboxIds = new Set<string>();
@@ -961,6 +972,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     replyText: string,
     turnId: string,
   ): Promise<void> => {
+    if (replyText.trim().length === 0) return;
     const handle = hubMindHandle;
     if (handle === null) return;
     try {
@@ -2172,6 +2184,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     prompt: string,
     turnId: string,
     userText: string,
+    controller: AbortController,
   ): Promise<void> => {
     let outcome: "completed" | "failed" | "cancelled" = "completed";
     try {
@@ -2179,13 +2192,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         input: string,
       ): Promise<{ readonly result: ExternalBrainResult<void>; readonly text: string }> => {
         let text = "";
-        const result = await session.turn(input, (frame) => {
-          if (frame.kind === "text") text += frame.text;
-        });
+        const result = await session.turn(
+          input,
+          (frame) => {
+            if (frame.kind === "text") text += frame.text;
+          },
+          controller.signal,
+        );
         return { result, text };
       };
-      const failTurn = (detail: string, code?: string): void => {
-        outcome = code === "CANCELLED" ? "cancelled" : "failed";
+      const failTurn = (detail: string): void => {
+        outcome = "failed";
         if (disposed) return;
         const handle = db;
         if (handle === null) return;
@@ -2196,10 +2213,25 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         });
         report(`hub chief turn ${turnId} failed`, detail);
       };
+      const stopTurn = (): void => {
+        outcome = "cancelled";
+        if (disposed) return;
+        const handle = db;
+        if (handle === null) return;
+        appendChiefMessage(handle, {
+          role: "foreman",
+          text: CHIEF_CANCELLED_COPY,
+          occurredAt: new Date(now()).toISOString(),
+        });
+      };
       let turn = await collect(prompt);
       if (disposed) return;
+      if (controller.signal.aborted || (!turn.result.ok && turn.result.code === "CANCELLED")) {
+        stopTurn();
+        return;
+      }
       if (!turn.result.ok) {
-        failTurn(turn.result.message, turn.result.code);
+        failTurn(turn.result.message);
         return;
       }
       let reply = turn.text;
@@ -2209,8 +2241,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         repaired = true;
         turn = await collect(buildRepairPrompt(parsed));
         if (disposed) return;
+        if (controller.signal.aborted || (!turn.result.ok && turn.result.code === "CANCELLED")) {
+          stopTurn();
+          return;
+        }
         if (!turn.result.ok) {
-          failTurn(turn.result.message, turn.result.code);
+          failTurn(turn.result.message);
           return;
         }
         reply = turn.text;
@@ -2226,7 +2262,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         text: replyText,
         occurredAt: new Date(now()).toISOString(),
       });
-      await captureChiefReply(userText, replyText, turnId);
+      await captureChiefReply(userText, visibleText, turnId);
       if (!parsed.ok) {
         if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
         return;
@@ -2237,7 +2273,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       try {
         resolvedFactory =
           options.resolveChiefDispatchTarget?.(intent) ??
-          resolveDefaultChiefDispatchTarget(intent, store.listFactories());
+          resolveDefaultChiefDispatchTarget(intent, store.listFactories(), chiefSelectedFactoryId);
         if (resolvedFactory === null) {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
@@ -2283,6 +2319,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
     } finally {
       chiefInFlight = false;
+      if (chiefAbort === controller) chiefAbort = null;
       if (!disposed) emitChiefTurn(outcome);
     }
   };
@@ -2337,7 +2374,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         store.listFactories(),
         mode === "event" ? "事件" : "用户",
       );
-      const turnPromise = runChiefTurn(session, prompt, turnId, trimmed)
+      const controller = new AbortController();
+      chiefAbort = controller;
+      const turnPromise = runChiefTurn(session, prompt, turnId, trimmed, controller)
         .catch((cause) => {
           report(`hub chief turn ${turnId} failed`, cause);
         })
@@ -2659,6 +2698,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       };
     },
     cancelChiefTurn: async () => {
+      const controller = chiefAbort;
+      if (controller !== null) controller.abort();
       const session = chiefSession;
       if (session !== null) {
         try {
@@ -2675,6 +2716,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           report("hub chief cancel failed", cause);
         }
       }
+    },
+    setChiefSelectedFactory: (factoryId) => {
+      chiefSelectedFactoryId = factoryId;
     },
     cancelTurn: async (factoryId) => {
       await episodes?.cancelTurn?.(factoryId);

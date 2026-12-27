@@ -291,7 +291,6 @@ function createFakeHub(options?: {
           "foreman",
           '```mstar-intent\n{"action":"reply_only","secret":"CHIEF_SECRET_INTENT"}\n```',
         );
-        await hubMindHandle.capture({ content: `user: ${text}\nassistant: `, kind: "conversation" });
         return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
       }
       if (text.includes("快答")) {
@@ -339,13 +338,17 @@ function createFakeHub(options?: {
           [...chiefEntries].reverse().find((entry) => entry.role === "human")?.sequence ?? null,
       },
     }),
+    setChiefSelectedFactory: (factoryId) => {
+      const label = `选厂:${factoryId ?? "none"}`;
+      queueMicrotask(() => pushExitLog(label));
+    },
     cancelChiefTurn: async () => {
       if (chiefLastHuman?.includes("取消失败")) {
         throw new Error("simulated cancel failure");
       }
       if (!chiefInFlight) return;
       chiefInFlight = false;
-      pushChief("turn-failed", "");
+      pushChief("foreman", "已停止本轮生成，可继续留言。");
       bus.emit({ type: "foreman.turn", factoryId: "hub", status: "cancelled" });
     },
     hubMind: () => hubMindHandle,

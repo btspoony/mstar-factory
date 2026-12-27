@@ -878,6 +878,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   });
 
+  // Keep the hub chief dispatch target aligned with the factory selected in the console.
+  effect(() => {
+    const hub = props.hub;
+    const factoryId = selected()?.factoryId ?? null;
+    if (hub === null || typeof hub.setChiefSelectedFactory !== "function") return;
+    hub.setChiefSelectedFactory(factoryId === null ? null : (factoryId as FactoryId));
+  });
+
   // React to 64x64 Pet overlay clicks: expand Hub Assistant and highlight first pending L2 card.
   effect(() => {
     const seq = props.petJumpSeq?.() ?? 0;
