@@ -623,7 +623,7 @@ function P2TaskCard(props: {
               <View class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
                 <Text class="text-(length:--text-label) text-ink-dim">{roleText}</Text>
               </View>
-              <Text class="text-(length:--text-label) text-ink-faint">{elapsed}</Text>
+              <Text class={`text-(length:--text-label) text-ink-faint ${props.detailMode ? "font-mono" : ""}`}>{elapsed}</Text>
             </View>
             <Text class="text-(length:--text-label) font-semibold text-accent">查看详情 ▸</Text>
           </View>

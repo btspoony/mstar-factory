@@ -375,6 +375,7 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
       "bundle-778",
       "PR-42",
     ];
+    let dashboardExpertFont: string | null | undefined;
     for (const expected of sharedExpert) {
       expect(expertBody).toContain(expected);
     }
@@ -388,6 +389,8 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
       expect(app.shows("id:scene-zone-expert-local")).toBe(true);
       expect(expertBody).toContain("pm");
       expect(expertBody).toContain("已进行 00:02:05");
+      dashboardExpertFont = app.spanStyle("text:已进行 00:02:05").fontFamily ?? null;
+      expect(dashboardExpertFont).toBeTruthy();
     }
 
     await app.press("id:btn-detail-mode");
@@ -401,6 +404,7 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
     }
     if (themeMode === "dashboard") {
       expect(collapsedBody).toContain("已进行 2 分钟");
+      expect(app.spanStyle("text:已进行 2 分钟").fontFamily ?? null).not.toEqual(dashboardExpertFont);
     }
   }
 });
