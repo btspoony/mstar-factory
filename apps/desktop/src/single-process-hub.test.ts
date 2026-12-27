@@ -5195,13 +5195,25 @@ test("hub chief native listCandidates follows pages and reports partial promote 
   await hub.dispose();
 });
 
-test("hub chief native listCandidates stops after five pages", async () => {
+test("hub chief native listCandidates reports truncation after five pages", async () => {
   const { db } = memoryDb();
-  let calls = 0;
+  const listRequests: unknown[] = [];
+  const reviewed: string[] = [];
   const mindHandle = fakeMindcoreHandle("hub", {
-    listCandidates: async () => {
-      calls += 1;
-      return { ok: true, value: { candidates: [], nextCursor: `cur-${calls}` } };
+    listCandidates: async (request) => {
+      listRequests.push(request);
+      const page = listRequests.length;
+      return {
+        ok: true,
+        value: {
+          candidates: [nativeCandidate(`p-${page}`)],
+          nextCursor: `cur-${page}`,
+        },
+      };
+    },
+    review: async (request) => {
+      reviewed.push(request.candidateId);
+      return { ok: true, value: undefined };
     },
   });
   const hub = createSingleProcessHub({
@@ -5215,11 +5227,61 @@ test("hub chief native listCandidates stops after five pages", async () => {
   });
   await hub.whenReady();
   expect(await hub.absorbChiefCandidates?.()).toEqual({
-    ok: true,
-    promoted: 0,
-    promotedIds: [],
+    ok: false,
+    code: "UNAVAILABLE",
+    message: "待审候选超过单次归并上限（500 条），本次仅归并前 5 条，请稍后重试以继续。",
+    promoted: 5,
+    promotedIds: ["p-1", "p-2", "p-3", "p-4", "p-5"],
   });
-  expect(calls).toBe(5);
+  expect(reviewed).toEqual(["p-1", "p-2", "p-3", "p-4", "p-5"]);
+  expect(listRequests).toEqual([
+    { status: "pending", limit: 100 },
+    { status: "pending", limit: 100, cursor: "cur-1" },
+    { status: "pending", limit: 100, cursor: "cur-2" },
+    { status: "pending", limit: 100, cursor: "cur-3" },
+    { status: "pending", limit: 100, cursor: "cur-4" },
+  ]);
+  await hub.dispose();
+});
+
+test("hub scene snapshot paginates beyond five pages and counts all pending candidates", async () => {
+  const { db } = memoryDb();
+  const totalPages = 6;
+  let calls = 0;
+  const mindHandle = fakeMindcoreHandle("hub", {
+    listCandidates: async () => {
+      calls += 1;
+      return {
+        ok: true,
+        value: {
+          candidates: [nativeCandidate(`cnd-page-${calls}`)],
+          ...(calls < totalPages ? { nextCursor: `cur-${calls}` } : {}),
+        },
+      };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  const scene = await hub.getSceneSnapshot?.();
+  const memory = scene?.memories.find((item) => item.scope === "hub");
+  expect(calls).toBe(6);
+  expect(memory?.pendingCount).toBe(6);
+  expect(memory?.candidates.map((candidate) => candidate.id)).toEqual([
+    "cnd-page-1",
+    "cnd-page-2",
+    "cnd-page-3",
+    "cnd-page-4",
+    "cnd-page-5",
+    "cnd-page-6",
+  ]);
   await hub.dispose();
 });
 

@@ -781,17 +781,29 @@ function extractCapturedCandidateIds(value: unknown): readonly string[] {
 
 const CANDIDATE_LIST_PAGE_LIMIT = 100;
 const CANDIDATE_LIST_MAX_PAGES = 5;
+/** Justified read bound for scene snapshots: 100 pages × 100 = 10,000 candidates. */
+const SCENE_CANDIDATE_MAX_PAGES = 100;
 
-/** Reads up to 5 pages of native candidates; null when the handle is a legacy test double. */
+interface NativeCandidateRead {
+  readonly candidates: readonly MindcoreCandidate[];
+  readonly truncated: boolean;
+}
+
+/**
+ * Reads up to `maxPages` pages of native candidates; `truncated` is true when the page cap stopped
+ * the read while `nextCursor` still advertised more. Null when the handle is a legacy test double.
+ */
 async function readNativeCandidates(
   mind: MindcoreHandlePort,
   status?: MindcoreCandidateStatus,
-): Promise<MindcoreResult<readonly MindcoreCandidate[]> | null> {
+  maxPages = CANDIDATE_LIST_MAX_PAGES,
+): Promise<MindcoreResult<NativeCandidateRead> | null> {
   if (typeof mind.listCandidates !== "function") return null;
   const listCandidates = mind.listCandidates.bind(mind);
   const candidates: MindcoreCandidate[] = [];
   let cursor: string | null | undefined;
-  for (let page = 0; page < CANDIDATE_LIST_MAX_PAGES; page += 1) {
+  let truncated = false;
+  for (let page = 0; page < maxPages; page += 1) {
     const result = await listCandidates({
       ...(status !== undefined ? { status } : {}),
       limit: CANDIDATE_LIST_PAGE_LIMIT,
@@ -802,8 +814,9 @@ async function readNativeCandidates(
     const next = result.value.nextCursor;
     if (typeof next !== "string" || next.length === 0) break;
     cursor = next;
+    if (page === maxPages - 1) truncated = true;
   }
-  return { ok: true, value: candidates };
+  return { ok: true, value: { candidates, truncated } };
 }
 
 function candidateProposedText(proposed: unknown): string {
@@ -1486,7 +1499,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             promotedIds: [],
           };
         }
-        for (const candidate of native.value) {
+        for (const candidate of native.value.candidates) {
           if (candidate.status !== "pending") continue;
           if (!seen.has(candidate.candidateId)) {
             seen.add(candidate.candidateId);
@@ -1541,6 +1554,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
         if (storeHandle !== null) setHubMindCandidateStatus(storeHandle, candidateId, "promoted");
         promotedIds.push(candidateId);
+      }
+      if (native !== null && native.value.truncated) {
+        return {
+          ok: false,
+          code: "UNAVAILABLE",
+          message: `待审候选超过单次归并上限（${CANDIDATE_LIST_PAGE_LIMIT * CANDIDATE_LIST_MAX_PAGES} 条），本次仅归并前 ${promotedIds.length} 条，请稍后重试以继续。`,
+          promoted: promotedIds.length,
+          promotedIds,
+        };
       }
       return { ok: true, promoted: promotedIds.length, promotedIds };
     } catch (cause) {
@@ -3148,11 +3170,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         if (!listed.ok) report("scene snapshot mind read failed", listed.code);
         const records = listed.ok ? listed.value : [];
         const remembered = records.filter((record) => record.status !== "pending");
-        const native = await readNativeCandidates(mind);
+        const native = await readNativeCandidates(mind, undefined, SCENE_CANDIDATE_MAX_PAGES);
         if (native !== null) {
           if (!native.ok) report("scene snapshot mind read failed", native.code);
+          else if (native.value.truncated) {
+            report("scene snapshot mind read truncated", SCENE_CANDIDATE_MAX_PAGES);
+          }
           const nativeCandidates = native.ok
-            ? native.value.map((candidate) =>
+            ? native.value.candidates.map((candidate) =>
                 mapNativeCandidate(candidate, scope, factoryIdValue, mind.principalId),
               )
             : [];

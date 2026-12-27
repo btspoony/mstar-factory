@@ -1228,6 +1228,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             const seenIds = new Set<string>();
             let cursor: string | null | undefined;
             let failureCode: string | null = null;
+            let truncated = false;
             for (let page = 0; page < 5; page += 1) {
               const pageRes = await listCandidates({
                 status: "pending",
@@ -1246,6 +1247,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               const next = pageRes.value.nextCursor;
               if (typeof next !== "string" || next.length === 0) break;
               cursor = next;
+              if (page === 4) truncated = true;
             }
             if (failureCode !== null) {
               return {
@@ -1256,7 +1258,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
                 snapshot: currentClone,
               };
             }
-            if (listedIds.length === 0) {
+            if (listedIds.length === 0 && !truncated) {
               return {
                 ok: true,
                 connected: true,
@@ -1301,6 +1303,15 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
                 message: partial
                   ? `已记住 ${promotedIds.length} 条，其余候选归并异常，请稍后重试。`
                   : "实时项目经验归并时发生异常，本次操作未生效。",
+                snapshot: applyPromoted(promotedIds),
+              };
+            }
+            if (truncated) {
+              return {
+                ok: false,
+                connected: true,
+                persisted: promotedIds.length > 0,
+                message: `已记住 ${promotedIds.length} 条，仍有更多待归并候选未处理，请再次执行以继续归并。`,
                 snapshot: applyPromoted(promotedIds),
               };
             }
