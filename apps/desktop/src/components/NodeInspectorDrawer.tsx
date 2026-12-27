@@ -1,5 +1,5 @@
-import { Scroll, Text, View, effect, keymap, signal } from "nsh";
-import { Button } from "nsh/base";
+import { Clipboard, Scroll, Text, View, effect, keymap, signal } from "nsh";
+import { Button, Input } from "nsh/base";
 import type {
   MindcoreAdoptPreview,
   MindcoreCandidateItem,
@@ -10,10 +10,28 @@ import type {
   CanvasNodeStatus,
   L2DecisionCardItem,
 } from "../console-state-v3";
+import type { FactoryExecResult } from "../factory-exec";
+import type { SingleProcessHub } from "../single-process-hub";
 import { L2DecisionCard } from "./L2DecisionCard";
 import { MemoryPanel, type MemoryPanelProps } from "./MemoryPanel";
 import { bossRoleLabel, bossStatusLabel, stripMstarIntentBlock } from "../console-state-copy";
 import { formatSceneElapsed } from "../console-state-scene";
+import {
+  COPIED_LABEL,
+  COPY_FAILED_LABEL,
+  COPY_UNCONFIRMED_LABEL,
+  copyGuideCommand,
+} from "../guide-copy";
+import type { SceneActorIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
+
+interface HubDrawerV05Methods {
+  steerActor?: (
+    actorId: string,
+    prompt: string,
+  ) => Promise<FactoryExecResult<{ readonly sent: boolean }>>;
+  getLatestRefusal?: () => SceneRefusalNoticeIR | null;
+  clearLatestRefusal?: () => void;
+}
 
 interface NodeInspectorDrawerProps {
   readonly open: boolean;
@@ -42,6 +60,10 @@ interface NodeInspectorDrawerProps {
   readonly onConfirmFocus?: () => void;
   readonly adoptPreview?: MindcoreAdoptPreview | null;
   readonly adoptSourceFactoryIds?: readonly string[];
+  readonly hub?: SingleProcessHub | null;
+  readonly actor?: SceneActorIR | null;
+  readonly refusalNotice?: SceneRefusalNoticeIR | null;
+  readonly onRetryRefusal?: () => void;
   readonly onAdoptPreview?: (sourceFactoryId: string) => void;
   readonly onAdopt?: (
     item: { readonly recordId?: string; readonly entryId?: string },
@@ -150,9 +172,16 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     }
   };
 
+  const expandedToolIds = signal<Readonly<Record<string, boolean>>>({});
+  const steerDraft = signal("");
+  const steerSending = signal(false);
+  const steerNotice = signal<string | null>(null);
+  const copyState = signal<{ readonly token: string; readonly label: string } | null>(null);
+  const dismissedRefusal = signal<SceneRefusalNoticeIR | null>(null);
+
   const clockNowMs = signal(Date.now());
   effect(() => {
-    if (!props.open || isMemoryMode() || props.node?.createdMs == null) return;
+    if (!props.open || isMemoryMode()) return;
     const timer = setInterval(() => clockNowMs.set(Date.now()), 1000);
     return () => clearInterval(timer);
   });
@@ -209,6 +238,279 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         : `${nodeRoleText(props.node)} · 已耗时 ${nodeElapsed(props.node)}`;
     }
     return "";
+  };
+
+  const formatCount = (value: number | null | undefined): string =>
+    value === null || value === undefined || !Number.isFinite(value) ? "—" : value.toLocaleString();
+
+  const currentStep = (): string | null => {
+    const step = props.actor?.currentStep;
+    return typeof step === "string" && step.trim() !== "" ? step : null;
+  };
+
+  const sendSteer = async (node: CanvasNodeItem): Promise<void> => {
+    const prompt = steerDraft().trim();
+    if (prompt === "" || steerSending()) return;
+    const hub = props.hub as (SingleProcessHub & HubDrawerV05Methods) | null | undefined;
+    const steerActor = hub?.steerActor;
+    if (typeof steerActor !== "function") {
+      steerNotice.set("补充指示未发送：当前连接不支持发送补充指示。");
+      return;
+    }
+    steerSending.set(true);
+    steerNotice.set(null);
+    try {
+      const result = await steerActor.call(hub, props.actor?.id ?? node.id, prompt);
+      if (result.ok && result.value.sent) {
+        steerDraft.set("");
+        steerNotice.set("已发送补充指示");
+      } else if (result.ok) {
+        steerNotice.set("补充指示未发送，团队当前未接收。");
+      } else {
+        steerNotice.set(`补充指示发送失败（${result.code}），请稍后重试。`);
+      }
+    } catch {
+      steerNotice.set("补充指示发送失败，请稍后重试。");
+    } finally {
+      steerSending.set(false);
+    }
+  };
+
+  const retryRefusal = (notice: SceneRefusalNoticeIR): void => {
+    const hub = props.hub as (SingleProcessHub & HubDrawerV05Methods) | null | undefined;
+    const clearLatest = hub?.clearLatestRefusal;
+    if (typeof clearLatest === "function") clearLatest.call(hub);
+    dismissedRefusal.set(notice);
+    props.onRetryRefusal?.();
+  };
+
+  const renderRefusalBanner = () => {
+    const hub = (props.hub ?? null) as (SingleProcessHub & HubDrawerV05Methods) | null;
+    const getLatest = hub?.getLatestRefusal;
+    const notice = props.refusalNotice ?? (typeof getLatest === "function" ? getLatest.call(hub) : null);
+    if (notice === null || dismissedRefusal() === notice) return null;
+    return (
+      <View
+        testID="refusal-banner"
+        role="alert"
+        class="flex-row flex-wrap items-center justify-between gap-2 border-b border-edge bg-surface px-4 py-2"
+      >
+        {detailMode() ? (
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text testID="refusal-code" class="text-(length:--text-label) font-semibold text-warn">
+              {notice.code}
+            </Text>
+            <Text class="text-(length:--text-label) text-ink-dim">
+              {notice.retryable ? `可安全重试 · ${notice.message}` : `暂不可直接重试 · ${notice.message}`}
+            </Text>
+          </View>
+        ) : (
+          <Text class="min-w-0 flex-1 text-(length:--text-copy) text-ink">
+            服务繁忙，进度已保留。
+          </Text>
+        )}
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <Button
+            testID="refusal-retry"
+            onPress={() => retryRefusal(notice)}
+            class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-2.5 py-0.5 ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-warn">重试</Text>
+          </Button>
+          <Button
+            testID="refusal-dismiss"
+            onPress={() => dismissedRefusal.set(notice)}
+            class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge px-2 py-0.5 ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) text-ink-faint">收起</Text>
+          </Button>
+        </View>
+      </View>
+    );
+  };
+
+  const copyResumeToken = async (token: string): Promise<void> => {
+    const result = await copyGuideCommand({ command: token }, Clipboard);
+    copyState.set({
+      token,
+      label:
+        result === "copied"
+          ? COPIED_LABEL
+          : result === "unconfirmed"
+            ? COPY_UNCONFIRMED_LABEL
+            : COPY_FAILED_LABEL,
+    });
+  };
+
+  const renderToolCalls = () => {
+    const calls = props.actor?.recentToolCalls ?? [];
+    return (
+      <View
+        testID="tool-call-update-section"
+        class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+      >
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-(length:--text-label) font-semibold text-ink-dim">tool_call_update</Text>
+          <Text class="text-(length:--text-label) text-ink-faint">点击条目展开 diff</Text>
+        </View>
+        {calls.length === 0 ? (
+          <Text class="text-(length:--text-label) text-ink-faint">—</Text>
+        ) : (
+          <View class="gap-2">
+            {calls.map((call) => {
+              const expanded = expandedToolIds()[call.id] === true;
+              const pillWrap =
+                call.status === "completed"
+                  ? "border-positive bg-surface"
+                  : call.status === "failed"
+                    ? "border-danger bg-surface"
+                    : call.status === "running"
+                      ? "border-accent bg-bubble"
+                      : "border-edge bg-surface";
+              const pillText =
+                call.status === "completed"
+                  ? "text-positive"
+                  : call.status === "failed"
+                    ? "text-danger"
+                    : call.status === "running"
+                      ? "text-accent"
+                      : "text-ink-dim";
+              return (
+                <View
+                  testID={`tool-call-${call.id}`}
+                  class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised"
+                >
+                  <Button
+                    testID={`tool-call-toggle-${call.id}`}
+                    accessibilityState={{ expanded }}
+                    onPress={() =>
+                      expandedToolIds.set({
+                        ...expandedToolIds(),
+                        [call.id]: !expanded,
+                      })
+                    }
+                    class={`min-h-8 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) px-2.5 py-1 text-left ${focusRing}`}
+                  >
+                    <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink">
+                      {call.name}
+                    </Text>
+                    <View class="shrink-0 flex-row items-center gap-1.5">
+                      {call.exitCode !== undefined ? (
+                        <Text class="text-(length:--text-label) text-ink-faint">
+                          {`exit ${call.exitCode}`}
+                        </Text>
+                      ) : null}
+                      <View class={`rounded-(--radius-full) border px-2 py-0.5 ${pillWrap}`}>
+                        <Text class={`text-(length:--text-label) font-semibold ${pillText}`}>
+                          {call.status}
+                        </Text>
+                      </View>
+                    </View>
+                  </Button>
+                  {expanded ? (
+                    call.diff !== undefined && call.diff !== "" ? (
+                      <View
+                        testID={`tool-call-diff-${call.id}`}
+                        class="gap-0.5 rounded-(--radius-sm) border border-edge bg-code-bg px-2.5 py-1.5"
+                      >
+                        {call.diff.split("\n").map((line) => (
+                          <Text
+                            class={`text-(length:--text-label) ${
+                              line.startsWith("+")
+                                ? "text-positive"
+                                : line.startsWith("-")
+                                  ? "text-danger"
+                                  : "text-ink-dim"
+                            }`}
+                          >
+                            {line}
+                          </Text>
+                        ))}
+                      </View>
+                    ) : (
+                      <Text class="px-2.5 pb-1 text-(length:--text-label) text-ink-faint">—</Text>
+                    )
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </View>
+    );
+  };
+
+  const renderUsageView = (node: CanvasNodeItem) => {
+    const usage = props.actor?.usage;
+    const used = usage?.contextWindowUsed ?? null;
+    const size = usage?.contextWindowSize ?? null;
+    const pct =
+      used !== null && size !== null && size > 0
+        ? Math.min(100, Math.max(0, Math.round((used / size) * 100)))
+        : null;
+    const token = props.actor?.resumeToken ?? "";
+    const copy = copyState();
+    const resumeLabel =
+      copy !== null && copy.token === token ? copy.label : `${token} · 复制`;
+    const branch = props.actor?.branch ?? node.worktree;
+    return (
+      <View
+        testID="usage-view-section"
+        class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+      >
+        <Text class="text-(length:--text-label) font-semibold text-ink-dim">UsageView</Text>
+        <View class="gap-1">
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-(length:--text-label) text-ink">
+              {`上下文 ${formatCount(used)} / ${formatCount(size)}`}
+            </Text>
+            <Text testID="usage-context-pct" class="text-(length:--text-label) text-ink-dim">
+              {pct !== null ? `${pct}%` : "—"}
+            </Text>
+          </View>
+          <View class="h-1.5 w-full overflow-hidden rounded-(--radius-full) border border-edge bg-code-bg">
+            {pct !== null ? (
+              <View
+                testID="usage-context-bar"
+                class="h-full bg-accent"
+                style={{ width: `${pct}%` }}
+              />
+            ) : null}
+          </View>
+        </View>
+        <View class="gap-1.5">
+          <KvRow label="inputTokens" value={formatCount(usage?.inputTokens)} />
+          <KvRow label="outputTokens" value={formatCount(usage?.outputTokens)} />
+          <KvRow label="cacheReadTokens" value={formatCount(usage?.cacheReadTokens)} />
+          <KvRow label="cacheWriteTokens" value={formatCount(usage?.cacheWriteTokens)} />
+          <KvRow label="reasoningTokens" value={formatCount(usage?.reasoningTokens)} />
+          <KvRow
+            label="costUsd"
+            value={usage?.costUsd !== null && usage?.costUsd !== undefined ? `$${usage.costUsd}` : "—"}
+          />
+          <View class="flex-row items-start gap-2">
+            <Text class="w-20 shrink-0 text-(length:--text-label) text-ink-faint">
+              resumeToken
+            </Text>
+            {token !== "" ? (
+              <Button
+                testID="resume-token-copy"
+                onPress={() => void copyResumeToken(token)}
+                class={`min-h-6 min-w-0 flex-1 items-start rounded-(--radius-sm) px-1 py-0.5 text-left ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) text-accent">{resumeLabel}</Text>
+              </Button>
+            ) : (
+              <Text testID="resume-token-empty" class="text-(length:--text-label) text-ink">
+                —
+              </Text>
+            )}
+          </View>
+          <KvRow label="hc address" value={props.actor?.address ?? node.addr} />
+          <KvRow label="branch" value={branch && branch !== "未提供" && branch !== "未标注" ? branch : "—"} />
+        </View>
+      </View>
+    );
   };
 
   const renderBriefBody = (node: CanvasNodeItem) => {
@@ -292,9 +594,51 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           >
             {isBlocked() ? "当前阻塞" : "核心结论"}
           </Text>
+          {currentStep() !== null ? (
+            <View testID="brief-current-step" class="pt-1">
+              <KvRow label="当前进展" value={currentStep()!} />
+            </View>
+          ) : null}
           <Text class="text-(length:--text-copy) leading-[22px] text-ink">
             {stripMstarIntentBlock(node.brief)}
           </Text>
+          {node.status === "running" && !isTakingOverNode(node) ? (
+            <View
+              testID="steer-section"
+              class="gap-1.5 border-t border-dashed border-edge pt-2"
+            >
+              <Text class="text-(length:--text-label) text-ink-faint">
+                {detailMode() ? "补充指示 · Session.steer" : "补充指示"}
+              </Text>
+              <View class="flex-row items-center gap-2">
+                <Input
+                  testID="steer-input"
+                  accessibilityLabel="补充指示"
+                  placeholder="例如：先补深色对比……"
+                  value={steerDraft()}
+                  readonly={steerSending()}
+                  onChange={(event) => steerDraft.set(event.value)}
+                  onSubmit={() => void sendSteer(node)}
+                  class="min-h-8 min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 text-(length:--text-label) text-ink"
+                />
+                <Button
+                  testID="steer-send"
+                  disabled={steerSending() || steerDraft().trim() === ""}
+                  onPress={() => void sendSteer(node)}
+                  class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                    {steerSending() ? "发送中……" : "发送"}
+                  </Text>
+                </Button>
+              </View>
+              {steerNotice() !== null ? (
+                <Text testID="steer-notice" class="text-(length:--text-label) text-ink-dim">
+                  {steerNotice()}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
         </View>
 
         {/* 3. Inline L2 decision card */}
@@ -423,6 +767,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             </View>
           ) : null}
         </View>
+
+        {detailMode() ? renderToolCalls() : null}
+        {detailMode() ? renderUsageView(node) : null}
       </View>
     );
   };
@@ -478,7 +825,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       {detailMode() ? (
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-          权限矩阵（最小授权隔离）
+          工具权限
         </Text>
         <View class="gap-1.5">
           {PERMISSION_ROWS.map((row) => (
@@ -643,7 +990,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         {props.adoptPreview != null ? (
           <View testID="mind-adopt-preview-list" class="gap-2 pt-1">
             <Text class="text-(length:--text-label) text-ink-faint">
-              只读预览（共 {props.adoptPreview.records.length} 条），不会自动写入。
+              只读预览（共 {props.adoptPreview.records.length} 条），确认后才写入。
             </Text>
             {props.adoptPreview.records.map((record) => (
               <View
@@ -778,6 +1125,8 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               </Text>
             </View>
           ) : null}
+
+          {!isMemoryMode() ? renderRefusalBanner() : null}
 
           {/* Scrollable drawer body: separate conditional trees reset scroll to top on tab switch. */}
           {props.memoryPanelProps !== undefined ? (

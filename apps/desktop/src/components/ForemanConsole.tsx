@@ -1410,10 +1410,24 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       takingOverByActorId.set(next);
     }
     if (remaining.length === 0) {
-      petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      if (petCue().kind === "taking_over") {
+        petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      }
       inspectorActionNotice.set("已交还给团队继续处理。");
       composerStatus.set("已交还给团队继续处理。");
     }
+  };
+
+  const inspectedActor = (): SceneActorIR | null => {
+    const node = inspectedNode();
+    if (node === null) return null;
+    return (
+      sceneIr().actors.find(
+        (item) =>
+          item.id === node.id ||
+          (item.address === node.addr && item.factoryId === node.factoryId),
+      ) ?? null
+    );
   };
 
   const isNodeTakingOver = (node: CanvasNodeItem | null): boolean => {
@@ -2905,6 +2919,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 escapeDisabled={contextModalOpen()}
                 detailMode={detailMode()}
                 takingOver={isNodeTakingOver(inspectedNode())}
+                hub={props.hub}
+                actor={inspectedActor()}
+                onRetryRefusal={() => {
+                  const hub = props.hub;
+                  if (hub !== null) void refreshSceneSnapshot(hub, () => disposed);
+                }}
                 adoptPreview={adoptPreviewState()}
                 adoptSourceFactoryIds={factories()
                   .map((factory) => factory.id)

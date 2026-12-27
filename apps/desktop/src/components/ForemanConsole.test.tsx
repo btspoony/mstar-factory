@@ -264,6 +264,13 @@ test("module rail routes team, list, memory, settings and canvas views with boss
   expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
   expectLayer1NoJargon(app.texts());
 
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repos-module-view") && app.shows("id:repo-mount-panel"), {
+    timeout: 10000,
+  });
+  expect(app.texts("id:console-header-title")).toEqual(["项目与仓库"]);
+  expect(app.shows("id:repo-path-input")).toBe(true);
+
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-module-view"), { timeout: 10000 });
   expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
@@ -1235,6 +1242,53 @@ test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   expect(app.shows("id:node-inspector-drawer")).toBe(true);
   expectCleanCopy(app.texts());
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:scene-reset-canvas");
+  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === "100%", { timeout: 10000 });
+  await app.press("id:scene-zoom-in");
+  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === "112%", { timeout: 10000 });
+  await app.press("id:scene-fit-canvas");
+  await app.waitUntil(
+    () => app.texts("id:statusbar-zoom")[0] === app.texts("id:scene-zoom-readout")[0],
+    { timeout: 10000 },
+  );
+});
+
+test("reconcilePendingHandbacks keeps a non-taking-over petCue while clearing pending handback", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("交还请求已发送，等待场景刷新确认。"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.texts("id:pet-popover-cue")).toEqual(["你正在亲自处理"]);
+
+  // Fresh snapshot now confirms the handback while a collaboration event moves petCue off taking_over.
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("已交还给团队继续处理。"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:pet-popover-cue")).toEqual(["团队配合中"]);
+  expect(app.texts("id:hub-composer-status").join("\n")).toContain("已交还给团队继续处理。");
+
+  await app.press("id:pet-popover-close");
+  await app.press("id:harness-herdr-ok");
 });
 
 test("console keeps the hub chief dispatch target aligned with the selected factory", async () => {
