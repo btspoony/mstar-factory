@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import type { LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
 import {
   SCENE_RENDERERS,
@@ -81,6 +82,15 @@ const SHARED_TITLES = [
 ] as const;
 
 const hex8 = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
+
+function findLayoutNode(nodes: readonly LayoutTreeNode[], testID: string): LayoutTreeNode | null {
+  for (const node of nodes) {
+    if (node.testID === testID) return node;
+    const nested = findLayoutNode(node.children, testID);
+    if (nested !== null) return nested;
+  }
+  return null;
+}
 
 test("scene renderer registry exposes both themes and supports extensible registration", () => {
   expect(SCENE_RENDERERS.length).toBe(2);
@@ -490,6 +500,14 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   expect(edgesValue).toContain("actor:a-orche>actor:a-verify(s)");
   expect(edgesValue).toContain("actor:a-orche>actor:a-worker(d)");
   expect(edgesValue).toContain("mem:gcp-vps>actor:a-taking(d)");
+
+  // Paint order matches p2 stacking: topology edges (zIndex 1) behind zones-grid (zIndex 2).
+  const worldLayout = findLayoutNode(app.layoutTree(), "scene-canvas-world");
+  expect(worldLayout).not.toBeNull();
+  const edgeIndex = worldLayout!.children.findIndex((node) => node.testID === "scene-topology-edges");
+  const zonesIndex = worldLayout!.children.findIndex((node) => node.testID === "scene-zones-grid");
+  expect(edgeIndex).toBeGreaterThanOrEqual(0);
+  expect(zonesIndex).toBeGreaterThan(edgeIndex);
   const remoteColBox = app.layout("id:scene-remote-col")!;
   const externalBox = app.layout("id:scene-actor-a-taking")!;
   expect(externalBox.x).toBeGreaterThanOrEqual(remoteColBox.x);

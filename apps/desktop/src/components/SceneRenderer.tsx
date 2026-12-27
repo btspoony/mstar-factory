@@ -1089,7 +1089,7 @@ function FactoryDashboardCanvas(props: {
             accessibilityLabel="拓扑贝塞尔连线"
             accessibilityValue={{ text: edgeSummary() }}
             class="absolute left-0 top-0"
-            style={{ width: worldBox().width, height: worldBox().height, pointerEvents: "none", zIndex: 3 }}
+            style={{ width: worldBox().width, height: worldBox().height, pointerEvents: "none", zIndex: 1 }}
             draw={(cx) => {
               const list = edges();
               if (list.length === 0) return;
@@ -1120,6 +1120,7 @@ function FactoryDashboardCanvas(props: {
               testID="scene-zones-grid"
               accessibilityLabel={narrow() ? "空间分区 单列" : "空间分区 双列"}
               class={narrow() ? "flex-col items-start gap-5" : "flex-row items-start gap-5"}
+              style={{ zIndex: 2 }}
             >
               <View testID="scene-primary-col" style={narrow() ? { width: "100%" } : { width: 600 }}>
                 {renderZone(orderedZones()[0], true)}
