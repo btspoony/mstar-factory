@@ -46,6 +46,8 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+type Row = readonly [kind: ArchiveKind, text: string, occurredAt?: string];
+
 function append(db: LeaseDb, kind: ArchiveKind, text: string, occurredAt = AT): void {
   appendArchiveEntry(db, {
     factoryId: FACTORY,
@@ -57,47 +59,39 @@ function append(db: LeaseDb, kind: ArchiveKind, text: string, occurredAt = AT): 
   });
 }
 
-describe("foreman timeline projection", () => {
-  it("projects an event row as its stored text", async () => {
-    const db = await newDb();
-    append(db, "event", EVENT_TEXT);
+async function project(
+  rows: readonly Row[],
+  lookup?: (attemptId: string) => AlarmProjection | null | undefined,
+) {
+  const db = await newDb();
+  for (const [kind, text, occurredAt] of rows) append(db, kind, text, occurredAt);
+  return projectTimeline(listArchiveEntries(db, FACTORY), lookup);
+}
 
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
+function carrierOutcome(alarm: AlarmProjection | null, message: string) {
+  return {
+    outcome: "aborted",
+    reason: "carrier-unavailable",
+    actionTaken: false,
+    providerRequested: false,
+    alarm,
+    message,
+  };
+}
+
+describe("foreman timeline projection", () => {
+  it("projects event, reply, human and outcome rows with their stored copy", async () => {
+    expect(await project([["event", EVENT_TEXT]])).toEqual({
       ok: true,
       records: [{ sequence: 1, occurred_at: AT, kind: "event", summary: EVENT_TEXT }],
     });
-  });
-
-  it("wraps a stored reply in the reply copy", async () => {
-    const db = await newDb();
-    append(db, "reply", "the cell is ready");
-
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
+    expect(await project([["reply", "the cell is ready"]])).toEqual({
       ok: true,
       records: [
         { sequence: 1, occurred_at: AT, kind: "reply", summary: 'foreman reply: "the cell is ready"' },
       ],
     });
-  });
-
-  it("passes the three controlled outcome copies unchanged", async () => {
-    const db = await newDb();
-    for (const text of [OUTCOME_SEALED, OUTCOME_REFUSED, OUTCOME_UNSUCCESSFUL]) append(db, "outcome", text);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected.ok && projected.records.map((entry) => entry.summary)).toEqual([
-      OUTCOME_SEALED,
-      OUTCOME_REFUSED,
-      OUTCOME_UNSUCCESSFUL,
-    ]);
-  });
-
-  it("wraps a human row in the human copy", async () => {
-    const db = await newDb();
-    append(db, "human", "please check the cell");
-
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
+    expect(await project([["human", "please check the cell"]])).toEqual({
       ok: true,
       records: [
         {
@@ -108,24 +102,32 @@ describe("foreman timeline projection", () => {
         },
       ],
     });
+
+    const controlled = [OUTCOME_SEALED, OUTCOME_REFUSED, OUTCOME_UNSUCCESSFUL];
+    const projectedControlled = await project(controlled.map((text) => ["outcome", text] as const));
+    expect(projectedControlled.ok && projectedControlled.records.map((entry) => entry.summary)).toEqual(
+      controlled,
+    );
+
+    const copies = [OUTCOME_TURN_ABORTED, ...SEAL_REASONS.map((reason) => OUTCOME_ROTATED[reason])];
+    const projectedCopies = await project(copies.map((text) => ["outcome", text] as const));
+    expect(projectedCopies.ok && projectedCopies.records.map((entry) => entry.summary)).toEqual(copies);
+
+    const sentinel = `sk-${"a".repeat(20)}`;
+    const sanitized = redact(sentinel);
+    // The fixture is credential-shaped rather than an already-sanitized literal.
+    expect(sanitized).not.toBe(sentinel);
+    const projectedRedacted = await project([["reply", sanitized]]);
+    expect(projectedRedacted).toEqual({
+      ok: true,
+      records: [
+        { sequence: 1, occurred_at: AT, kind: "reply", summary: `foreman reply: "${sanitized}"` },
+      ],
+    });
+    expect(JSON.stringify(projectedRedacted)).not.toContain(sentinel);
   });
 
-  it("passes the aborted-turn and rotation outcome copies", async () => {
-    const db = await newDb();
-    const copies = [
-      OUTCOME_TURN_ABORTED,
-      ...SEAL_REASONS.map((reason) => OUTCOME_ROTATED[reason]),
-    ];
-    for (const text of copies) append(db, "outcome", text);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected.ok && projected.records.map((entry) => entry.summary)).toEqual(copies);
-  });
-
-  it("carries the closed carrier outcome with its durable alarm", async () => {
-    const db = await newDb();
-    append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+  it("carries the closed carrier outcome with its durable alarm or an explicit null alarm", async () => {
     const alarm: AlarmProjection = {
       alarmId: "alarm-1",
       factoryId: FACTORY,
@@ -141,11 +143,11 @@ describe("foreman timeline projection", () => {
       acknowledgedBy: null,
     };
 
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY), (attemptId) =>
-      attemptId === "wake-1:1" ? alarm : null,
-    );
-
-    expect(projected).toEqual({
+    expect(
+      await project([["outcome", OUTCOME_CARRIER_UNAVAILABLE]], (attemptId) =>
+        attemptId === "wake-1:1" ? alarm : null,
+      ),
+    ).toEqual({
       ok: true,
       records: [
         {
@@ -153,26 +155,11 @@ describe("foreman timeline projection", () => {
           occurred_at: AT,
           kind: "outcome",
           summary: OUTCOME_CARRIER_UNAVAILABLE,
-          carrierOutcome: {
-            outcome: "aborted",
-            reason: "carrier-unavailable",
-            actionTaken: false,
-            providerRequested: false,
-            alarm,
-            message: OUTCOME_CARRIER_UNAVAILABLE,
-          },
+          carrierOutcome: carrierOutcome(alarm, OUTCOME_CARRIER_UNAVAILABLE),
         },
       ],
     });
-  });
-
-  it("carries an explicit null alarm for the no-alarm copy without a lookup", async () => {
-    const db = await newDb();
-    append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected).toEqual({
+    expect(await project([["outcome", OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM]])).toEqual({
       ok: true,
       records: [
         {
@@ -180,38 +167,23 @@ describe("foreman timeline projection", () => {
           occurred_at: AT,
           kind: "outcome",
           summary: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
-          carrierOutcome: {
-            outcome: "aborted",
-            reason: "carrier-unavailable",
-            actionTaken: false,
-            providerRequested: false,
-            alarm: null,
-            message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
-          },
+          carrierOutcome: carrierOutcome(null, OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM),
         },
       ],
     });
-  });
 
-  it("distinguishes an unreadable alarm from a successful absence", async () => {
-    const db = await newDb();
-    append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
-    const entries = listArchiveEntries(db, FACTORY);
-
-    expect(projectTimeline(entries)).toEqual({
+    // An unreadable alarm is refused; a confirmed absence never claims an alarm.
+    expect(await project([["outcome", OUTCOME_CARRIER_UNAVAILABLE]])).toEqual({
       ok: false,
       reason: "carrier-outcome-unavailable",
       sequence: 1,
     });
-    expect(projectTimeline(entries, () => undefined)).toEqual({
+    expect(await project([["outcome", OUTCOME_CARRIER_UNAVAILABLE]], () => undefined)).toEqual({
       ok: false,
       reason: "carrier-outcome-unavailable",
       sequence: 1,
     });
-
-    const absent = projectTimeline(entries, () => null);
-
-    // The visible row copy follows the resolved state: a confirmed absence never claims an alarm.
+    const absent = await project([["outcome", OUTCOME_CARRIER_UNAVAILABLE]], () => null);
     expect(absent.ok && absent.records[0]?.summary).toBe(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
     expect(absent.ok && absent.records[0]?.carrierOutcome).toMatchObject({
       alarm: null,
@@ -219,111 +191,60 @@ describe("foreman timeline projection", () => {
     });
   });
 
-  it("carries sequence and occurred_at unchanged", async () => {
+  it("carries sequence and occurred_at unchanged, returns no rows when empty, and emits only the four keys", async () => {
     const db = await newDb();
     append(db, "event", EVENT_TEXT, AT);
     append(db, "reply", "the cell is ready", LATER);
 
     const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
     expect(projected.ok && projected.records.map((entry) => entry.sequence)).toEqual([1, 2]);
     expect(projected.ok && projected.records.map((entry) => entry.occurred_at)).toEqual([AT, LATER]);
-  });
-
-  it("returns no records for a factory without rows", async () => {
-    const db = await newDb();
-
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({ ok: true, records: [] });
-  });
-
-  it("emits only sequence, occurred_at, kind and summary", async () => {
-    const db = await newDb();
-    append(db, "event", EVENT_TEXT);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected.ok && projected.records.map((entry) => Object.keys(entry).sort())).toEqual([
+    expect(await project([])).toEqual({ ok: true, records: [] });
+    const single = await project([["event", EVENT_TEXT]]);
+    expect(single.ok && single.records.map((entry) => Object.keys(entry).sort())).toEqual([
       ["kind", "occurred_at", "sequence", "summary"],
     ]);
   });
 
-  it("refuses an outcome row whose text is not a controlled copy", async () => {
-    const db = await newDb();
-    append(db, "outcome", "episode ended somehow");
+  it("refuses malformed outcome/event copies, credential shapes, and bad timestamps", async () => {
+    const malformed: readonly Row[] = [
+      ["outcome", "episode ended somehow"],
+      ["event", "other.event → episode opened"],
+      ["event", "cell.ready → episode started"],
+      ["outcome", "episode ended somehow"],
+    ];
+    for (const row of malformed) {
+      expect(await project([row])).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
+    }
 
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
+    const eventSentinel = await project([["event", `sk-${"A".repeat(24)} → episode opened`]]);
+    expect(eventSentinel).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
+    expect(JSON.stringify(eventSentinel)).not.toContain(`sk-${"A".repeat(24)}`);
+
+    expect(await project([["reply", "credential sk-abcdefghijklmnopqrst leaked"]])).toEqual({
       ok: false,
       reason: "malformed-store",
       sequence: 1,
     });
-  });
 
-  it("refuses an event row whose text is not the controlled event copy", async () => {
-    const db = await newDb();
-    append(db, "event", "other.event → episode opened");
+    const humanSentinel = `sk-${"b".repeat(20)}`;
+    const humanProjection = await project([["human", humanSentinel]]);
+    expect(humanProjection).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
+    expect(JSON.stringify(humanProjection)).not.toContain(humanSentinel);
 
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
+    expect(await project([["event", EVENT_TEXT, "2026-12-05T09:00:00"]])).toEqual({
       ok: false,
       reason: "malformed-store",
       sequence: 1,
     });
-  });
 
-  it("refuses a credential-shaped event text and names only its sequence", async () => {
-    const db = await newDb();
-    const sentinel = `sk-${"A".repeat(24)}`;
-    append(db, "event", `${sentinel} → episode opened`);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
-    expect(JSON.stringify(projected)).not.toContain(sentinel);
-  });
-
-  it("refuses a reply row that still carries a credential shape", async () => {
-    const db = await newDb();
-    append(db, "reply", "credential sk-abcdefghijklmnopqrst leaked");
-
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
-      ok: false,
-      reason: "malformed-store",
-      sequence: 1,
-    });
-  });
-
-  it("refuses a human row that still carries a credential shape", async () => {
-    const db = await newDb();
-    const sentinel = `sk-${"b".repeat(20)}`;
-    append(db, "human", sentinel);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
-    expect(JSON.stringify(projected)).not.toContain(sentinel);
-  });
-
-  it("refuses a row whose timestamp has no explicit offset", async () => {
-    const db = await newDb();
-    append(db, "event", EVENT_TEXT, "2026-12-05T09:00:00");
-
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
-      ok: false,
-      reason: "malformed-store",
-      sequence: 1,
-    });
-  });
-
-  it("refuses a timestamp whose shape is valid but whose instant is not real", async () => {
     for (const occurredAt of [
       "2026-02-30T09:41:00.000Z", // no 30 February
       "2026-13-05T09:41:00.000Z", // month 13
       "2026-12-05T25:41:00.000Z", // hour 25
       "2025-02-29T09:41:00Z", // 29 February outside a leap year
     ]) {
-      const db = await newDb();
-      append(db, "event", EVENT_TEXT, occurredAt);
-
-      expect(projectTimeline(listArchiveEntries(db, FACTORY)), occurredAt).toEqual({
+      expect(await project([["event", EVENT_TEXT, occurredAt]]), occurredAt).toEqual({
         ok: false,
         reason: "malformed-store",
         sequence: 1,
@@ -331,39 +252,14 @@ describe("foreman timeline projection", () => {
     }
 
     // The same shape on a real leap day still projects.
-    const db = await newDb();
-    append(db, "event", EVENT_TEXT, "2024-02-29T09:41:00Z");
-    expect(projectTimeline(listArchiveEntries(db, FACTORY)).ok).toBe(true);
-  });
+    expect((await project([["event", EVENT_TEXT, "2024-02-29T09:41:00Z"]])).ok).toBe(true);
 
-  it("passes a redacted reply and its summary carries the redacted value, not the sentinel", async () => {
-    const db = await newDb();
-    const sentinel = `sk-${"a".repeat(20)}`;
-    const sanitized = redact(sentinel);
-    // The fixture is credential-shaped rather than an already-sanitized literal.
-    expect(sanitized).not.toBe(sentinel);
-    append(db, "reply", sanitized);
-
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
-
-    expect(projected).toEqual({
-      ok: true,
-      records: [
-        { sequence: 1, occurred_at: AT, kind: "reply", summary: `foreman reply: "${sanitized}"` },
-      ],
-    });
-    expect(JSON.stringify(projected)).not.toContain(sentinel);
-  });
-
-  it("names the first refusing row by sequence alone", async () => {
-    const db = await newDb();
-    append(db, "event", "cell.ready → episode started");
-    append(db, "outcome", "episode ended somehow");
-
-    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
-      ok: false,
-      reason: "malformed-store",
-      sequence: 1,
-    });
+    // The first refusing row is named by sequence alone.
+    expect(
+      await project([
+        ["event", "cell.ready → episode started"],
+        ["outcome", "episode ended somehow"],
+      ]),
+    ).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
   });
 });

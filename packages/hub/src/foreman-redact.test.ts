@@ -77,23 +77,14 @@ describe("redactValue", () => {
 });
 
 describe("redactValue secret-named keys", () => {
-  it("redacts a plain string under a secret-named key", () => {
+  it("redacts plain and nested secret-named keys while leaving non-secret names alone", () => {
     expect(redactValue({ apiKey: "sentinel-value-0123456789" })).toEqual({ apiKey: "[redacted]" });
-  });
-
-  it("reaches secret-named keys in nested objects", () => {
     expect(redactValue({ outer: { token: "plain" } })).toEqual({ outer: { token: "[redacted]" } });
-  });
-
-  it("leaves non-secret names alone", () => {
     expect(redactValue({ apiKeyEnv: "PATH", authorization: "disabled" })).toEqual({ apiKeyEnv: "PATH", authorization: "disabled" });
   });
 
-  it("redacts every string inside a secret-named array", () => {
+  it("redacts every string inside secret-named arrays and objects", () => {
     expect(redactValue({ token: ["plain-one", "plain-two"] })).toEqual({ token: ["[redacted]", "[redacted]"] });
-  });
-
-  it("redacts strings nested under a secret-named key", () => {
     expect(redactValue({ token: { nested: ["plain"] } })).toEqual({ token: { nested: ["[redacted]"] } });
   });
 

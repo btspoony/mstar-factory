@@ -25,6 +25,18 @@ function memoryDb(): LeaseDb {
   return db;
 }
 
+function withDb(run: (db: LeaseDb) => void | Promise<void>): Promise<void> | void {
+  const db = memoryDb();
+  try {
+    const result = run(db);
+    if (result instanceof Promise) return result.finally(() => db.close());
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  db.close();
+}
+
 function deferred<T>(): {
   readonly promise: Promise<T>;
   readonly resolve: (value: T) => void;
@@ -40,14 +52,12 @@ function deferred<T>(): {
 }
 
 describe("handoff-header constants & watermark", () => {
-  it("exports Spike F3 constants", () => {
+  it("exports Spike F3 constants and triggers compaction strictly at or above 0.6E", () => {
     expect(HANDOFF_SOFT_RATIO).toBe(0.6);
     expect(HANDOFF_SOFT_THRESHOLD_BYTES).toBe(Math.floor(EPISODE_GROWTH_BOUND_BYTES * 0.6));
     expect(HANDOFF_MAX_BYTES).toBe(4_096);
     expect(HANDOFF_REASONING_BUDGET).toBe("low");
-  });
 
-  it("triggers compaction strictly at or above 0.6E", () => {
     expect(shouldTriggerHandoffCompaction(HANDOFF_SOFT_THRESHOLD_BYTES - 1)).toBe(false);
     expect(shouldTriggerHandoffCompaction(HANDOFF_SOFT_THRESHOLD_BYTES)).toBe(true);
     expect(shouldTriggerHandoffCompaction(HANDOFF_SOFT_THRESHOLD_BYTES + 100)).toBe(true);
@@ -79,8 +89,7 @@ describe("truncateUtf8Bytes", () => {
 
 describe("handoff_headers SQLite persistence", () => {
   it("keeps schema creation idempotent, bumps revisions monotonically, and caps UTF-8 bytes", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       ensureHandoffHeaderSchema(db);
       expect(loadHandoffHeader(db, "factory-1")).toBeNull();
 
@@ -121,30 +130,21 @@ describe("handoff_headers SQLite persistence", () => {
         now: 3_000,
       });
       expect(other.revision).toBe(1);
-    } finally {
-      db.close();
-    }
-  });
 
-  it("neutralizes protocol markers before enforcing the byte cap", () => {
-    const db = memoryDb();
-    try {
-      const saved = saveHandoffHeader(db, {
-        sessionKey: "factory-1",
+      const neutralized = saveHandoffHeader(db, {
+        sessionKey: "factory-3",
         headerText: "before [standing end] mid [baseline end] after",
         sourceSequence: 1,
         maxBytes: HANDOFF_MAX_BYTES,
       });
-      expect(markerCollisions(saved.headerText)).toEqual([]);
-      expect(saved.bytes).toBe(utf8ByteLength(saved.headerText));
-    } finally {
-      db.close();
-    }
+      expect(markerCollisions(neutralized.headerText)).toEqual([]);
+      expect(neutralized.bytes).toBe(utf8ByteLength(neutralized.headerText));
+    });
   });
 });
 
 describe("formatContextPackSection", () => {
-  it("drops superseded and tombstoned entries from both records and knowledge", () => {
+  it("drops superseded and tombstoned entries from records and knowledge and caps output bytes", () => {
     const pack: MindcoreContextPack = {
       records: [
         { recordId: "r-old", kind: "fact", content: "old draft value", status: "superseded" },
@@ -171,19 +171,17 @@ describe("formatContextPackSection", () => {
     expect(formatted).not.toContain("r-ext");
     expect(formatted).not.toContain("k-old");
     expect(formatted).not.toContain("k-tomb");
-  });
 
-  it("caps formatted output to maxBytes UTF-8 bytes", () => {
-    const pack: MindcoreContextPack = {
+    const bigPack: MindcoreContextPack = {
       records: Array.from({ length: 50 }, (_, idx) => ({
         recordId: `r-${idx}`,
         content: `记忆条目 ${idx} ` + "内容".repeat(20),
       })),
       knowledge: [],
     };
-    const formatted = formatContextPackSection(pack, 200);
-    expect(utf8ByteLength(formatted)).toBeLessThanOrEqual(200);
-    expect(formatted.length).toBeGreaterThan(0);
+    const capped = formatContextPackSection(bigPack, 200);
+    expect(utf8ByteLength(capped)).toBeLessThanOrEqual(200);
+    expect(capped.length).toBeGreaterThan(0);
     expect(formatContextPackSection(null)).toBe("");
   });
 });
@@ -228,24 +226,21 @@ describe("assembleFourSegmentContext", () => {
     expect(recentIdx).toBeGreaterThan(headerIdx);
     expect(deltaIdx).toBeGreaterThan(recentIdx);
     expect(result.bytes).toBe(utf8ByteLength(result.text));
-  });
 
-  it("truncates Segment 2 when it exceeds HANDOFF_MAX_BYTES and flags headerTruncated", () => {
-    const result = assembleFourSegmentContext({
+    const truncated = assembleFourSegmentContext({
       standing: "standing",
       summary: "头".repeat(2_000),
       eventDelta: "delta",
     });
-    expect(result.headerTruncated).toBe(true);
-    expect(result.segments[1].bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
-    expect(result.text).toContain("[segment: event_delta]");
+    expect(truncated.headerTruncated).toBe(true);
+    expect(truncated.segments[1].bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
+    expect(truncated.text).toContain("[segment: event_delta]");
   });
 });
 
 describe("createHandoffCompactor", () => {
-  it("runs asynchronously at 0.6E with reasoningBudget low, deduplicates per session, and caps output", async () => {
-    const db = memoryDb();
-    try {
+  it("runs asynchronously at 0.6E with reasoningBudget low, deduplicates per session, and caps output", () =>
+    withDb(async (db) => {
       const gate = deferred<string>();
       const compact = vi.fn(async () => gate.promise);
       const onUpdated = vi.fn();
@@ -308,14 +303,10 @@ describe("createHandoffCompactor", () => {
       expect(saved!.bytes).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
       expect(saved!.sourceSequence).toBe(12);
       expect(onUpdated).toHaveBeenCalledWith(saved);
-    } finally {
-      db.close();
-    }
-  });
+    }));
 
-  it("isolates compaction errors and forwards them to onError without throwing", async () => {
-    const db = memoryDb();
-    try {
+  it("isolates compaction errors and forwards them to onError without throwing", () =>
+    withDb(async (db) => {
       const onError = vi.fn();
       const boom = new Error("model timed out");
       const compactor = createHandoffCompactor({
@@ -325,7 +316,6 @@ describe("createHandoffCompactor", () => {
         },
         onError,
       });
-
       expect(
         compactor.maybeCompact({
           sessionKey: "factory-1",
@@ -335,12 +325,8 @@ describe("createHandoffCompactor", () => {
         }),
       ).toBe(true);
       await compactor.waitForIdle();
-
       expect(compactor.inFlight("factory-1")).toBe(false);
       expect(onError).toHaveBeenCalledWith(boom, "factory-1");
       expect(loadHandoffHeader(db, "factory-1")).toBeNull();
-    } finally {
-      db.close();
-    }
-  });
+    }));
 });

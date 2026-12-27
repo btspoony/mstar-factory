@@ -17,29 +17,31 @@ import {
 } from "./mindcore-port.ts";
 
 describe("utf8ByteLength", () => {
-  it("counts ASCII, multi-byte BMP, CJK, and emoji astral characters accurately", () => {
-    expect(utf8ByteLength("")).toBe(0);
-    expect(utf8ByteLength("hello")).toBe(5);
-    expect(utf8ByteLength("café")).toBe(5); // c(1)+a(1)+f(1)+é(2)
-    expect(utf8ByteLength("你好")).toBe(6); // 3 bytes per CJK char
-    expect(utf8ByteLength("🚀")).toBe(4); // surrogate pair -> 4 UTF-8 bytes
-    expect(utf8ByteLength("Aé中🚀")).toBe(10); // 1+2+3+4
-  });
-
-  it("handles unpaired surrogates as 3 bytes (U+FFFD)", () => {
-    expect(utf8ByteLength("\ud800")).toBe(3);
-    expect(utf8ByteLength("a\ud800b")).toBe(5);
+  it("counts ASCII, multi-byte BMP, CJK, emoji astral characters, and unpaired surrogates", () => {
+    for (const [text, bytes] of [
+      ["", 0],
+      ["hello", 5],
+      ["café", 5], // c(1)+a(1)+f(1)+é(2)
+      ["你好", 6], // 3 bytes per CJK char
+      ["🚀", 4], // surrogate pair -> 4 UTF-8 bytes
+      ["Aé中🚀", 10], // 1+2+3+4
+      ["\ud800", 3],
+      ["a\ud800b", 5],
+    ] as const) {
+      expect(utf8ByteLength(text)).toBe(bytes);
+    }
   });
 });
 
 describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
   it("builds nested extensions.mindcore.{source_id, quote_span} and preserves extra fields", () => {
     expect(DEFAULT_RECALL_CONTEXT_MAX_BYTES).toBe(16_384);
-    const built = buildCaptureExtensions(
-      { sourceId: "doc-1", start: 4, end: 18 },
-      { custom: "value", mindcore: { tag: "c1" } },
-    );
-    expect(built).toEqual({
+    expect(
+      buildCaptureExtensions(
+        { sourceId: "doc-1", start: 4, end: 18 },
+        { custom: "value", mindcore: { tag: "c1" } },
+      ),
+    ).toEqual({
       ok: true,
       value: {
         custom: "value",
@@ -53,30 +55,32 @@ describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
   });
 
   it("rejects empty sourceId, invalid spans, non-objects, and flat dotted mindcore.* keys", () => {
-    expect(buildCaptureExtensions({ sourceId: "   ", start: 0, end: 1 }).ok).toBe(false);
-    expect(buildCaptureExtensions({ sourceId: "doc-1", start: -1, end: 1 }).ok).toBe(false);
-    expect(buildCaptureExtensions({ sourceId: "doc-1", start: 5, end: 4 }).ok).toBe(false);
-    expect(buildCaptureExtensions({ sourceId: "doc-1", start: 0.5, end: 4 }).ok).toBe(false);
-    expect(buildCaptureExtensions({ sourceId: "doc-1", start: 0, end: 4 }, "bad").ok).toBe(false);
-    expect(
-      buildCaptureExtensions({ sourceId: "doc-1", start: 0, end: 4 }, { "mindcore.source_id": "x" })
-        .ok,
-    ).toBe(false);
-    expect(validateMindcoreExtensions({ "mindcore.quote_span": { start: 0, end: 1 } }).ok).toBe(
-      false,
-    );
-    expect(validateMindcoreExtensions(["not-an-object"]).ok).toBe(false);
-    expect(validateMindcoreExtensions("not-an-object").ok).toBe(false);
-    expect(validateMindcoreExtensions(42).ok).toBe(false);
-    expect(validateMindcoreExtensions(true).ok).toBe(false);
-    expect(validateMindcoreExtensions({ mindcore: "not-an-object" }).ok).toBe(false);
-    expect(validateMindcoreExtensions({ mindcore: [] }).ok).toBe(false);
-    expect(validateMindcoreExtensions({ mindcore: 7 }).ok).toBe(false);
+    const refusedBuilds: unknown[][] = [
+      [{ sourceId: "   ", start: 0, end: 1 }],
+      [{ sourceId: "doc-1", start: -1, end: 1 }],
+      [{ sourceId: "doc-1", start: 5, end: 4 }],
+      [{ sourceId: "doc-1", start: 0.5, end: 4 }],
+      [{ sourceId: "doc-1", start: 0, end: 4 }, "bad"],
+      [{ sourceId: "doc-1", start: 0, end: 4 }, { "mindcore.source_id": "x" }],
+    ];
+    for (const args of refusedBuilds) {
+      expect((buildCaptureExtensions as (...input: unknown[]) => { ok: boolean })(...args).ok).toBe(false);
+    }
+
+    const refusedExtensions: unknown[] = [
+      { "mindcore.quote_span": { start: 0, end: 1 } },
+      ["not-an-object"],
+      "not-an-object",
+      42,
+      true,
+      { mindcore: "not-an-object" },
+      { mindcore: [] },
+      { mindcore: 7 },
+    ];
+    for (const value of refusedExtensions) expect(validateMindcoreExtensions(value).ok).toBe(false);
     expect(validateMindcoreExtensions(null)).toEqual({ ok: true, value: undefined });
     expect(validateMindcoreExtensions(undefined)).toEqual({ ok: true, value: undefined });
-  });
 
-  it("rejects non-plain objects at top level and under extensions.mindcore with INVALID_INPUT", () => {
     class CustomExtensions {}
     const nonPlainValues: unknown[] = [
       new Date(),
@@ -100,22 +104,18 @@ describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
 });
 
 describe("validateKnowledgeReserve", () => {
-  it("accepts undefined, 0, -0 (normalized to +0), and positive integers for knowledgeReserve", () => {
+  it("accepts undefined, 0, -0 (normalized to +0), and positive safe integers and rejects invalid values", () => {
     expect(validateKnowledgeReserve(undefined)).toEqual({ ok: true, value: undefined });
     expect(validateKnowledgeReserve(0)).toEqual({ ok: true, value: 0 });
     const negZero = validateKnowledgeReserve(-0);
     expect(negZero.ok).toBe(true);
-    if (negZero.ok) {
-      expect(Object.is(negZero.value, 0)).toBe(true);
-    }
+    if (negZero.ok) expect(Object.is(negZero.value, 0)).toBe(true);
     expect(validateKnowledgeReserve(4096)).toEqual({ ok: true, value: 4096 });
     expect(validateKnowledgeReserve(Number.MAX_SAFE_INTEGER)).toEqual({
       ok: true,
       value: Number.MAX_SAFE_INTEGER,
     });
-  });
 
-  it("rejects negative, fractional, unsafe, non-finite, and non-numeric knowledgeReserve values", () => {
     for (const bad of [
       -1,
       1.5,
@@ -146,51 +146,34 @@ describe("profileSubjectIdFor", () => {
 });
 
 describe("resolveMindDirectory", () => {
-  it("resolves hub and valid factory scopes under dataDir with journal subdirectory", () => {
-    const hub = resolveMindDirectory("/var/app/data/", { kind: "hub" });
-    expect(hub).toEqual({
+  it("resolves hub, factory, and Windows paths and rejects unsafe dataDir paths and factoryId escapes", () => {
+    expect(resolveMindDirectory("/var/app/data/", { kind: "hub" })).toEqual({
       ok: true,
       value: {
         mindDir: "/var/app/data/hub/mind",
         journalDir: "/var/app/data/hub/mind/journal",
       },
     });
-
-    const factory = resolveMindDirectory("/var/app/data", {
-      kind: "factory",
-      factoryId: "repo_alpha-1.0",
-    });
-    expect(factory).toEqual({
+    expect(resolveMindDirectory("/var/app/data", { kind: "factory", factoryId: "repo_alpha-1.0" })).toEqual({
       ok: true,
       value: {
         mindDir: "/var/app/data/factories/repo_alpha-1.0/mind",
         journalDir: "/var/app/data/factories/repo_alpha-1.0/mind/journal",
       },
     });
-  });
-
-  it("resolves Windows absolute dataDir paths", () => {
-    const result = resolveMindDirectory("C:\\Users\\dev\\mstar\\", { kind: "hub" });
-    expect(result).toEqual({
+    expect(resolveMindDirectory("C:\\Users\\dev\\mstar\\", { kind: "hub" })).toEqual({
       ok: true,
       value: {
         mindDir: "C:\\Users\\dev\\mstar/hub/mind",
         journalDir: "C:\\Users\\dev\\mstar/hub/mind/journal",
       },
     });
-  });
 
-  it("rejects relative, empty, NUL, and traversal dataDir paths", () => {
     for (const badDir of ["", "   ", "relative/path", "/safe/../escape", "/safe/\0/data"]) {
       const result = resolveMindDirectory(badDir, { kind: "hub" });
       expect(result.ok).toBe(false);
-      if (!result.ok) {
-        expect(result.code).toBe("SCOPE_DENIED");
-      }
+      if (!result.ok) expect(result.code).toBe("SCOPE_DENIED");
     }
-  });
-
-  it("rejects factoryId escapes, slashes, NUL, double dots, and overlong ids", () => {
     for (const badId of [
       "",
       "..",
@@ -203,32 +186,30 @@ describe("resolveMindDirectory", () => {
       "-leading-dash",
       "x".repeat(65),
     ]) {
-      const result = resolveMindDirectory("/var/app/data", {
-        kind: "factory",
-        factoryId: badId,
-      });
+      const result = resolveMindDirectory("/var/app/data", { kind: "factory", factoryId: badId });
       expect(result.ok).toBe(false);
-      if (!result.ok) {
-        expect(result.code).toBe("SCOPE_DENIED");
-      }
+      if (!result.ok) expect(result.code).toBe("SCOPE_DENIED");
     }
   });
 });
 
 describe("isSupersededRecord and filterAndRankSuperseded", () => {
   it("detects superseded and tombstoned records across fields and extensions", () => {
-    expect(isSupersededRecord({ status: "active" })).toBe(false);
-    expect(isSupersededRecord({})).toBe(false);
-    expect(isSupersededRecord({ status: "superseded" })).toBe(true);
-    expect(isSupersededRecord({ status: "SUPERSEDED" })).toBe(true);
-    expect(isSupersededRecord({ status: "tombstoned" })).toBe(true);
-    expect(isSupersededRecord({ tombstone: false })).toBe(false);
-    expect(isSupersededRecord({ tombstone: "" })).toBe(false);
-    expect(isSupersededRecord({ tombstone: { at: "2026-12-25" } })).toBe(true);
-    expect(isSupersededRecord({ extensions: { superseded: true } })).toBe(true);
-    expect(isSupersededRecord({ extensions: { supersededBy: "rec-2" } })).toBe(true);
-    expect(isSupersededRecord({ extensions: { status: "superseded" } })).toBe(true);
-    expect(isSupersededRecord({ extensions: { tombstone: "deleted" } })).toBe(true);
+    const cases: readonly [Parameters<typeof isSupersededRecord>[0], boolean][] = [
+      [{ status: "active" }, false],
+      [{}, false],
+      [{ status: "superseded" }, true],
+      [{ status: "SUPERSEDED" }, true],
+      [{ status: "tombstoned" }, true],
+      [{ tombstone: false }, false],
+      [{ tombstone: "" }, false],
+      [{ tombstone: { at: "2026-12-25" } }, true],
+      [{ extensions: { superseded: true } }, true],
+      [{ extensions: { supersededBy: "rec-2" } }, true],
+      [{ extensions: { status: "superseded" } }, true],
+      [{ extensions: { tombstone: "deleted" } }, true],
+    ];
+    for (const [record, expected] of cases) expect(isSupersededRecord(record)).toBe(expected);
   });
 
   it("filters superseded items by default and stably ranks them last when included", () => {
@@ -241,9 +222,13 @@ describe("isSupersededRecord and filterAndRankSuperseded", () => {
     ];
 
     expect(filterAndRankSuperseded(items).map((x) => x.id)).toEqual(["active-1", "active-2"]);
-    expect(
-      filterAndRankSuperseded(items, { includeSuperseded: true }).map((x) => x.id),
-    ).toEqual(["active-1", "active-2", "old-1", "tomb-1", "old-2"]);
+    expect(filterAndRankSuperseded(items, { includeSuperseded: true }).map((x) => x.id)).toEqual([
+      "active-1",
+      "active-2",
+      "old-1",
+      "tomb-1",
+      "old-2",
+    ]);
   });
 });
 
@@ -267,6 +252,19 @@ describe("driveIngestLoop", () => {
     required: ["verdict"],
     additionalProperties: false,
   };
+
+  function request(callId: string, overrides: Partial<MindcoreRoleRequest> = {}): MindcoreRoleRequest {
+    return {
+      callId,
+      role: "Extractor",
+      systemPrompt: "Extract",
+      outputSchema: {},
+      payload: {},
+      reasoningBudget: "low",
+      maxOutputBytes: 4_096,
+      ...overrides,
+    };
+  }
 
   function makeFakeHandle(
     steps: MindcoreIngestStep[],
@@ -297,28 +295,24 @@ describe("driveIngestLoop", () => {
     const { handle, answers } = makeFakeHandle([
       {
         kind: "request",
-        request: {
-          callId: "c1",
+        request: request("c1", {
           documentId: "doc-1",
           role: "Reviewer",
           systemPrompt: "Review document",
           outputSchema: reviewerWithKindSchema,
           payload: { doc: "a" },
-          reasoningBudget: "low",
           maxOutputBytes: 99_999,
-        },
+        }),
       },
       {
         kind: "request",
-        request: {
-          callId: "c2",
+        request: request("c2", {
           role: "Reviewer",
           systemPrompt: "Review judgment",
           outputSchema: reviewerWithoutKindSchema,
           payload: { judgment: "b" },
-          reasoningBudget: "low",
           maxOutputBytes: 99_999,
-        },
+        }),
       },
       {
         kind: "completed",
@@ -367,93 +361,42 @@ describe("driveIngestLoop", () => {
     expect(answers[1]?.documentId).toBeUndefined();
   });
 
-  it("rejects runner output that exceeds maxOutputBytes", async () => {
-    const { handle, answers } = makeFakeHandle([
-      {
-        kind: "request",
-        request: {
-          callId: "c1",
-          role: "Extractor",
-          systemPrompt: "Extract",
-          outputSchema: { type: "object" },
-          payload: {},
-          reasoningBudget: "low",
-          maxOutputBytes: 64,
-        },
-      },
+  it("rejects oversized runner output and fails cleanly on failed step or exhausted maxSteps", async () => {
+    const oversized = makeFakeHandle([
+      { kind: "request", request: request("c1", { maxOutputBytes: 64 }) },
     ]);
-
-    const result = await driveIngestLoop(
-      handle,
+    const oversizedResult = await driveIngestLoop(
+      oversized.handle,
       "run-1",
       async () => ({ text: "你".repeat(20) }), // 60 bytes + JSON wrapper > 64 bytes
       { maxSteps: 3, maxOutputBytes: 64 },
     );
+    expect(oversizedResult.ok).toBe(false);
+    if (!oversizedResult.ok) expect(oversizedResult.code).toBe("INVALID_INPUT");
+    expect(oversized.answers).toHaveLength(0);
 
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.code).toBe("INVALID_INPUT");
-    }
-    expect(answers).toHaveLength(0);
-  });
-
-  it("returns failure cleanly when ingestStep reports failed", async () => {
-    const { handle } = makeFakeHandle([
+    const failed = makeFakeHandle([
       {
         kind: "failed",
         status: { runId: "run-1", state: "failed", detail: "no journal publisher" },
         message: "no journal publisher",
       },
     ]);
+    expect(
+      await driveIngestLoop(failed.handle, "run-1", async () => ({}), {
+        maxSteps: 3,
+        maxOutputBytes: 4_096,
+      }),
+    ).toEqual({ ok: false, code: "INTERNAL_ERROR", message: "no journal publisher" });
 
-    const result = await driveIngestLoop(
-      handle,
-      "run-1",
-      async () => ({}),
-      { maxSteps: 3, maxOutputBytes: 4_096 },
-    );
-
-    expect(result).toEqual({
-      ok: false,
-      code: "INTERNAL_ERROR",
-      message: "no journal publisher",
-    });
-  });
-
-  it("fails with INTERNAL_ERROR when maxSteps is exhausted", async () => {
-    const { handle } = makeFakeHandle([
-      {
-        kind: "request",
-        request: {
-          callId: "c1",
-          role: "Extractor",
-          systemPrompt: "Extract",
-          outputSchema: {},
-          payload: {},
-          reasoningBudget: "low",
-          maxOutputBytes: 4_096,
-        },
-      },
-      {
-        kind: "request",
-        request: {
-          callId: "c2",
-          role: "Extractor",
-          systemPrompt: "Extract",
-          outputSchema: {},
-          payload: {},
-          reasoningBudget: "low",
-          maxOutputBytes: 4_096,
-        },
-      },
+    const exhausted = makeFakeHandle([
+      { kind: "request", request: request("c1") },
+      { kind: "request", request: request("c2") },
     ]);
-
-    const result = await driveIngestLoop(
-      handle,
-      "run-1",
-      async () => ({ ok: true }),
-      { maxSteps: 1, maxOutputBytes: 4_096 },
-    );
+    const result = await driveIngestLoop(exhausted.handle, "run-1", async () => ({ ok: true }), {
+      maxSteps: 1,
+      maxOutputBytes: 4_096,
+    });
 
     expect(result.ok).toBe(false);
     if (!result.ok) {

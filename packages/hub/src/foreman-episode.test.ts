@@ -47,6 +47,7 @@ import { FOREMAN_STANDING, measureWorkingSet } from "./foreman-working-set.ts";
 const FACTORY = factoryId("factory-1");
 const NOW = Date.parse("2026-12-05T00:00:00.000Z");
 const TARGET: ExternalBrainTarget = { id: "fixture-brain", executable: "/opt/fixture-brain" };
+const SEALED_TRANSITIONS = ["opened", "admitted", "sealed", "reclaimed"];
 
 const dirs: string[] = [];
 const dbs: LeaseDb[] = [];
@@ -61,6 +62,10 @@ async function open(dir: string): Promise<LeaseDb> {
   const db = await openLeaseDb(dir, openStore);
   dbs.push(db);
   return db;
+}
+
+async function freshDb(): Promise<LeaseDb> {
+  return open(await newDir());
 }
 
 afterEach(async () => {
@@ -124,11 +129,10 @@ function fakeBrain(options: BrainOptions = {}): FakeBrain {
         async turn(prompt, onFrame, signal) {
           state.prompts.push(prompt);
           state.signals.push(signal);
-          const result = await (options.turn?.(prompt, onFrame, signal, index) ?? {
+          return await (options.turn?.(prompt, onFrame, signal, index) ?? {
             ok: true,
             value: undefined,
           });
-          return result;
         },
         cancel() {
           state.cancelled += 1;
@@ -149,6 +153,17 @@ function repliesWith(frames: readonly ExternalBrainFrame[]): BrainTurn {
     for (const frame of frames) onFrame(frame);
     return { ok: true, value: undefined };
   };
+}
+
+function abortCancelled(): BrainTurn {
+  return (_prompt, _onFrame, signal) =>
+    new Promise<ExternalBrainResult<void>>((resolve) => {
+      signal?.addEventListener(
+        "abort",
+        () => resolve({ ok: false, code: "CANCELLED", message: "stopped" }),
+        { once: true },
+      );
+    });
 }
 
 interface Rig {
@@ -179,6 +194,8 @@ function rig(db: LeaseDb, brain: FakeBrain, extra: Partial<ForemanEpisodeDeps> =
   });
   return { service, events, alarms, alarmCalls, frames };
 }
+
+const residentTurn = (turnId = "turn-1", text = "hello") => ({ factoryId: FACTORY, turnId, text });
 
 function input(cell = "cell-1"): WakeInput {
   return { factoryId: FACTORY, cellId: cellId(cell), event: "cell.ready" };
@@ -298,7 +315,7 @@ function seedOrphan(db: LeaseDb, pgid?: number): string {
 
 describe("foreman episode service", () => {
   it("claims once, streams all five frame kinds, stores the reply and records usage", async () => {
-    const db = await open(await newDir());
+    const db = await freshDb();
     const usage = {
       inputTokens: 9,
       cacheReadTokens: null,
@@ -320,11 +337,9 @@ describe("foreman episode service", () => {
     const brain = fakeBrain({ turn: repliesWith(frames) });
     const { service, events } = rig(db, brain);
 
-    const result = await service.wake(input());
-
-    expect(result).toEqual({ status: "sealed" });
+    expect(await service.wake(input())).toEqual({ status: "sealed" });
     expect(claims(db)).toEqual(["cell.ready:cell-1"]);
-    expect(transitions(db)).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(transitions(db)).toEqual(SEALED_TRANSITIONS);
     expect(rows(db).map((row) => row.kind)).toEqual(["event", "reply", "outcome"]);
     expect(rows(db)[0]?.text).toBe(EVENT_TEXT);
     expect(rows(db)[1]?.text).toBe("hello world");
@@ -371,11 +386,11 @@ describe("foreman episode service", () => {
     const { service: afterRestart } = rig(reopened, restarted);
     expect(await afterRestart.wake(input())).toEqual({ status: "duplicate" });
     expect(restarted.openCalls).toHaveLength(0);
-    expect(transitions(reopened)).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(transitions(reopened)).toEqual(SEALED_TRANSITIONS);
   });
 
   it("refuses unmeasurable and over-bound snapshots before opening a session", async () => {
-    const db = await open(await newDir());
+    const db = await freshDb();
     const brain = fakeBrain();
     const tampered = withIdentityRow(db, identityRow(JSON.stringify({ standing: "bad [standing end] marker" })));
     const { service } = rig(tampered, brain);
@@ -401,7 +416,7 @@ describe("foreman episode service", () => {
   });
 
   it("refuses an unresolvable context before the claim, the session, or a prompt", async () => {
-    const db = await open(await newDir());
+    const db = await freshDb();
     const brain = fakeBrain();
     const { service, events } = rig(db, brain, {
       contextFor: () => err("FACTORY_ROOT_UNSAFE", "unsafe factory root"),
@@ -417,10 +432,10 @@ describe("foreman episode service", () => {
   });
 
   it("queues a second wake behind the active turn and runs it after", async () => {
-    const db = await open(await newDir());
-    let release: (() => void) | undefined;
+    const db = await freshDb();
+    let releaseFirst: (() => void) | undefined;
     const firstGate = new Promise<void>((resolve) => {
-      release = resolve;
+      releaseFirst = resolve;
     });
     const brain = fakeBrain({
       turn: async (_prompt, onFrame, _signal, index) => {
@@ -436,7 +451,7 @@ describe("foreman episode service", () => {
     for (let step = 0; step < 50; step += 1) await Promise.resolve();
     expect(brain.openCalls).toHaveLength(1);
 
-    release?.();
+    releaseFirst?.();
     expect(await first).toEqual({ status: "sealed" });
     expect(await second).toEqual({ status: "sealed" });
     expect(brain.openCalls).toHaveLength(2);
@@ -444,69 +459,75 @@ describe("foreman episode service", () => {
     expect(forWake(db, "cell-2").find((row) => row.kind === "reply")?.text).toBe("reply-2");
   });
 
-  it("classifies HOST_AUTH_UNAVAILABLE from the session open as a refusal and alarms", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({
-      open: () => ({ ok: false, code: "HOST_AUTH_UNAVAILABLE", message: "host auth unavailable" }),
-    });
-    const { service, events, alarms } = rig(db, brain);
+  it("classifies HOST_AUTH_UNAVAILABLE from the session open or turn and alarms", async () => {
+    const openDb = await freshDb();
+    const openRig = rig(
+      openDb,
+      fakeBrain({
+        open: () => ({ ok: false, code: "HOST_AUTH_UNAVAILABLE", message: "host auth unavailable" }),
+      }),
+    );
 
-    expect(await service.wake(input())).toEqual({ status: "refused", reason: "HOST_AUTH_UNAVAILABLE" });
-    expect(transitions(db)).toEqual(["opened", "admitted", "refused"]);
-    expect(forWake(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
-    expect(forWake(db)[1]?.text).toBe(OUTCOME_REFUSED);
-    expect(alarms).toHaveLength(1);
-    expect(alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
-    expect(events).toEqual([
+    expect(await openRig.service.wake(input())).toEqual({
+      status: "refused",
+      reason: "HOST_AUTH_UNAVAILABLE",
+    });
+    expect(transitions(openDb)).toEqual(["opened", "admitted", "refused"]);
+    expect(forWake(openDb).map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(openDb)[1]?.text).toBe(OUTCOME_REFUSED);
+    expect(openRig.alarms).toHaveLength(1);
+    expect(openRig.alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
+    expect(openRig.events).toEqual([
       { factoryId: FACTORY, cellId: cellId("cell-1"), status: "refused", reason: "HOST_AUTH_UNAVAILABLE" },
     ]);
-  });
 
-  it("classifies HOST_AUTH_UNAVAILABLE from the turn as aborted and alarms", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({
-      turn: () => ({ ok: false, code: "HOST_AUTH_UNAVAILABLE", message: "token expired" }),
+    const turnDb = await freshDb();
+    const turnRig = rig(
+      turnDb,
+      fakeBrain({
+        turn: () => ({ ok: false, code: "HOST_AUTH_UNAVAILABLE", message: "token expired" }),
+      }),
+    );
+
+    expect(await turnRig.service.wake(input())).toEqual({
+      status: "aborted",
+      reason: "HOST_AUTH_UNAVAILABLE",
     });
-    const { service, events, alarms } = rig(db, brain);
-
-    expect(await service.wake(input())).toEqual({ status: "aborted", reason: "HOST_AUTH_UNAVAILABLE" });
-    expect(transitions(db)).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
-    expect(rows(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
-    expect(rows(db)[1]?.text).toBe(OUTCOME_UNSUCCESSFUL);
-    expect(alarms).toHaveLength(1);
-    expect(alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
-    expect(events).toEqual([
+    expect(transitions(turnDb)).toEqual(SEALED_TRANSITIONS);
+    expect(rows(turnDb).map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(rows(turnDb)[1]?.text).toBe(OUTCOME_UNSUCCESSFUL);
+    expect(turnRig.alarms).toHaveLength(1);
+    expect(turnRig.alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
+    expect(turnRig.events).toEqual([
       { factoryId: FACTORY, cellId: cellId("cell-1"), status: "aborted", reason: "HOST_AUTH_UNAVAILABLE" },
     ]);
   });
 
-  it("a gone close reclaims the tree and leaves the service usable", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({
+  it("a gone close reclaims the tree and leaves the service usable; an alive close latches and alarms", async () => {
+    const goneDb = await freshDb();
+    const goneBrain = fakeBrain({
       turn: repliesWith([{ kind: "text", text: "ok" }]),
       close: () => ({ pgid: 77, treeState: "gone" }),
     });
-    const { service, alarms } = rig(db, brain);
+    const goneRig = rig(goneDb, goneBrain);
 
-    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
-    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
-    expect(alarms).toEqual([]);
+    expect(await goneRig.service.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    expect(transitions(goneDb, "cell-1")).toEqual(SEALED_TRANSITIONS);
+    expect(goneRig.alarms).toEqual([]);
 
-    expect(await service.wake(input("cell-2"))).toEqual({ status: "sealed" });
-    expect(brain.openCalls).toHaveLength(2);
-  });
+    expect(await goneRig.service.wake(input("cell-2"))).toEqual({ status: "sealed" });
+    expect(goneBrain.openCalls).toHaveLength(2);
 
-  it("an alive close withholds reclaimed, writes the failure copy, alarms and latches the service", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({
+    const aliveDb = await freshDb();
+    const aliveBrain = fakeBrain({
       turn: repliesWith([{ kind: "text", text: "ok" }]),
       close: () => ({ pgid: 88, treeState: "alive" }),
     });
-    const { service, events, alarms } = rig(db, brain);
+    const { service, events, alarms } = rig(aliveDb, aliveBrain);
 
     expect(await service.wake(input("cell-1"))).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
-    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed"]);
-    expect(forWake(db, "cell-1").find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_UNSUCCESSFUL);
+    expect(transitions(aliveDb, "cell-1")).toEqual(["opened", "admitted", "sealed"]);
+    expect(forWake(aliveDb, "cell-1").find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_UNSUCCESSFUL);
     expect(alarms.some((reason) => reason.includes("wake reclaim unproven: alive"))).toBe(true);
     expect(events.at(-1)).toEqual({
       factoryId: FACTORY,
@@ -515,43 +536,37 @@ describe("foreman episode service", () => {
       reason: "unreclaimed",
     });
 
-    const before = brain.openCalls.length;
+    const before = aliveBrain.openCalls.length;
     expect(await service.wake(input("cell-2"))).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
-    expect(brain.openCalls).toHaveLength(before);
-    expect(transitions(db, "cell-2")).toEqual(["opened", "refused"]);
+    expect(aliveBrain.openCalls).toHaveLength(before);
+    expect(transitions(aliveDb, "cell-2")).toEqual(["opened", "refused"]);
   });
 
-  it("a non-auth turn failure records the failure copy without a reply and keeps going", async () => {
-    const db = await open(await newDir());
+  it("a non-auth turn failure records the failure copy without a reply, alarms with the factory id and keeps going", async () => {
+    const db = await freshDb();
     const brain = fakeBrain({
       turn: (_prompt, onFrame) => {
         onFrame({ kind: "text", text: "partial" });
         return { ok: false, code: "PROVIDER_FAILED", message: "provider error" };
       },
     });
-    const { service, events, alarms } = rig(db, brain);
+    const { service, events, alarms, alarmCalls } = rig(db, brain);
 
     expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "turn-failed" });
     expect(rows(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
     expect(rows(db)[1]?.text).toBe(OUTCOME_UNSUCCESSFUL);
     expect(alarms.some((reason) => reason.includes("PROVIDER_FAILED"))).toBe(true);
+    expect(alarmCalls).toHaveLength(1);
+    expect(alarmCalls[0]?.factoryId).toBe(FACTORY);
+    expect(alarmCalls[0]?.reason).toContain("PROVIDER_FAILED");
     expect(events).toEqual([
       { factoryId: FACTORY, cellId: cellId("cell-1"), status: "unsuccessful", reason: "turn-failed" },
     ]);
   });
 
   it("stop refuses queued wakes, cancels the active turn and refuses later wakes without a claim", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({
-      turn: (_prompt, onFrame, signal) =>
-        new Promise<ExternalBrainResult<void>>((resolve) => {
-          signal?.addEventListener(
-            "abort",
-            () => resolve({ ok: false, code: "CANCELLED", message: "stopped" }),
-            { once: true },
-          );
-        }),
-    });
+    const db = await freshDb();
+    const brain = fakeBrain({ turn: abortCancelled() });
     const { service } = rig(db, brain);
 
     const first = service.wake(input("cell-1"));
@@ -569,53 +584,63 @@ describe("foreman episode service", () => {
     expect(claims(db)).toHaveLength(before);
   });
 
-  it("latches before a wake launches when a restart leaves an orphan whose reclaim cannot be proven", async () => {
-    const db = await open(await newDir());
-    seedOrphan(db, 55);
-    const brain = fakeBrain();
-    const { service, alarms } = rig(db, brain);
+  it.each([
+    {
+      name: "self-heals an orphan with no recorded pgid instead of latching",
+      pgid: undefined,
+      reclaim: undefined,
+      expectedWake: { status: "sealed" },
+      openCalls: 1,
+      alarms: [] as string[],
+      transitions: SEALED_TRANSITIONS,
+    },
+    {
+      name: "self-heals an orphan whose reclaim the port proves gone",
+      pgid: 55,
+      reclaim: (pgid: number): ExternalBrainResult<ExternalBrainReclaimProof> => ({
+        ok: true,
+        value: { pgid, treeState: "gone" },
+      }),
+      expectedWake: { status: "sealed" },
+      openCalls: 1,
+      alarms: [] as string[],
+      transitions: undefined,
+    },
+    {
+      name: "latches before a wake launches when a restart leaves an orphan whose reclaim cannot be proven",
+      pgid: 55,
+      reclaim: undefined,
+      expectedWake: { status: "unsuccessful", reason: "unreclaimed" },
+      openCalls: 0,
+      alarms: ["restart reclaim unproven: unverified"],
+      transitions: ["opened", "refused"],
+    },
+    {
+      name: "latches when the port's reclaim reports the orphan tree alive",
+      pgid: 55,
+      reclaim: (pgid: number): ExternalBrainResult<ExternalBrainReclaimProof> => ({
+        ok: true,
+        value: { pgid, treeState: "alive" },
+      }),
+      expectedWake: { status: "unsuccessful", reason: "unreclaimed" },
+      openCalls: 0,
+      alarms: ["restart reclaim unproven: alive"],
+      transitions: undefined,
+    },
+  ])("$name", async ({ pgid, reclaim, expectedWake, openCalls, alarms, transitions: expectedTransitions }) => {
+    const db = await freshDb();
+    seedOrphan(db, pgid);
+    const brain = fakeBrain(reclaim === undefined ? {} : { reclaim });
+    const { service, alarms: seenAlarms } = rig(db, brain);
 
-    expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
-    expect(brain.openCalls).toHaveLength(0);
-    expect(alarms).toContain("restart reclaim unproven: unverified");
-    expect(transitions(db)).toEqual(["opened", "refused"]);
-  });
-
-  it("self-heals an orphan with no recorded pgid instead of latching", async () => {
-    const db = await open(await newDir());
-    seedOrphan(db);
-    const brain = fakeBrain();
-    const { service, alarms } = rig(db, brain);
-
-    expect(await service.wake(input())).toEqual({ status: "sealed" });
-    expect(brain.openCalls).toHaveLength(1);
-    expect(alarms).toEqual([]);
-    expect(transitions(db)).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
-  });
-
-  it("self-heals an orphan whose reclaim the port proves gone", async () => {
-    const db = await open(await newDir());
-    seedOrphan(db, 55);
-    const brain = fakeBrain({ reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "gone" } }) });
-    const { service, alarms } = rig(db, brain);
-
-    expect(await service.wake(input())).toEqual({ status: "sealed" });
-    expect(alarms).toEqual([]);
-  });
-
-  it("latches when the port's reclaim reports the orphan tree alive", async () => {
-    const db = await open(await newDir());
-    seedOrphan(db, 55);
-    const brain = fakeBrain({ reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "alive" } }) });
-    const { service, alarms } = rig(db, brain);
-
-    expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
-    expect(brain.openCalls).toHaveLength(0);
-    expect(alarms).toContain("restart reclaim unproven: alive");
+    expect(await service.wake(input())).toEqual(expectedWake);
+    expect(brain.openCalls).toHaveLength(openCalls);
+    expect(seenAlarms).toEqual(alarms);
+    if (expectedTransitions !== undefined) expect(transitions(db)).toEqual(expectedTransitions);
   });
 
   it("records the headless session's pgid when the port reports one", async () => {
-    const db = await open(await newDir());
+    const db = await freshDb();
     const brain = fakeBrain({ pgid: 61 });
     const { service } = rig(db, brain);
 
@@ -636,7 +661,7 @@ describe("foreman episode service", () => {
 
   it("restart recovery reclaims a recorded headless pgid, self-healing when gone and latching when alive", async () => {
     async function headlessCrash(): Promise<LeaseDb> {
-      const db = await open(await newDir());
+      const db = await freshDb();
       const headless = fakeBrain({
         pgid: 61,
         turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "interrupted" }),
@@ -678,78 +703,41 @@ describe("foreman episode service", () => {
     expect(latchedAlarms).toEqual(["restart reclaim unproven: alive"]);
   });
 
-  it("refuses a queued wake when stop arrives while restart recovery is pending", async () => {
-    const db = await open(await newDir());
-    seedOrphan(db, 55);
-    const brain = fakeBrain();
-    let releaseReclaim!: () => void;
-    brain.port.reclaim = (pgid) =>
-      new Promise<ExternalBrainResult<ExternalBrainReclaimProof>>((resolve) => {
-        releaseReclaim = () => resolve({ ok: true, value: { pgid, treeState: "gone" } });
-      });
-    const { service } = rig(db, brain);
+  it.each(["wake", "turn"] as const)(
+    "refuses a %s when stop arrives while restart recovery is pending",
+    async (kind) => {
+      const db = await freshDb();
+      seedOrphan(db, 55);
+      const brain = fakeBrain();
+      let reclaimStarted = false;
+      let releaseReclaim: (() => void) | undefined;
+      brain.port.reclaim = (pgid) => {
+        reclaimStarted = true;
+        return new Promise<ExternalBrainResult<ExternalBrainReclaimProof>>((resolve) => {
+          releaseReclaim = () => resolve({ ok: true, value: { pgid, treeState: "gone" } });
+        });
+      };
+      const { service } = rig(db, brain);
 
-    const wake = service.wake(input("cell-2"));
-    for (let step = 0; step < 100 && releaseReclaim === undefined; step += 1) await Promise.resolve();
-    expect(releaseReclaim).toBeDefined();
-    const stopping = service.stop();
-    releaseReclaim();
+      const pending = kind === "wake" ? service.wake(input("cell-2")) : service.turn!(residentTurn());
+      for (let step = 0; step < 100 && !reclaimStarted; step += 1) await Promise.resolve();
+      expect(reclaimStarted).toBe(true);
+      expect(releaseReclaim).toBeDefined();
+      const stopping = service.stop();
+      releaseReclaim?.();
 
-    expect(await wake).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
-    await stopping;
-    expect(brain.openCalls).toHaveLength(0);
-    expect(transitions(db, "cell-2")).toEqual(["opened", "refused"]);
-  });
+      expect(await pending).toEqual(
+        kind === "wake" ? { status: "unsuccessful", reason: "hub-stopping" } : { status: "refused", reason: "hub-stopping" },
+      );
+      await stopping;
+      expect(brain.openCalls).toHaveLength(0);
+      if (kind === "wake") expect(transitions(db, "cell-2")).toEqual(["opened", "refused"]);
+    },
+  );
 
-  it("refuses a human turn when stop arrives while restart recovery is pending", async () => {
-    const db = await open(await newDir());
-    seedOrphan(db, 55);
-    const brain = fakeBrain();
-    let releaseReclaim!: () => void;
-    brain.port.reclaim = (pgid) =>
-      new Promise<ExternalBrainResult<ExternalBrainReclaimProof>>((resolve) => {
-        releaseReclaim = () => resolve({ ok: true, value: { pgid, treeState: "gone" } });
-      });
-    const { service } = rig(db, brain);
-
-    const turn = service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
-    for (let step = 0; step < 100 && releaseReclaim === undefined; step += 1) await Promise.resolve();
-    expect(releaseReclaim).toBeDefined();
-    const stopping = service.stop();
-    releaseReclaim();
-
-    expect(await turn).toEqual({ status: "refused", reason: "hub-stopping" });
-    await stopping;
-    expect(brain.openCalls).toHaveLength(0);
-  });
-
-  it("forwards cwd and model to openSession for wake and resident turns, fabricating nothing when absent", async () => {
-    const db = await open(await newDir());
+  it("forwards cwd/model and all five frame kinds for wake and resident turns, fabricating nothing when absent", async () => {
+    const db = await freshDb();
     const request = { cwd: "/work/factory-1/workspace", model: { provider: "anthropic", modelId: "claude-x" } };
-    const brain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
-    const { service } = rig(db, brain, { sessionRequest: () => request });
-
-    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
-    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
-      status: "admitted",
-    });
-    await idleResident(service);
-
-    expect(brain.openCalls).toEqual([
-      { target: TARGET, cwd: request.cwd, model: request.model },
-      { target: TARGET, cwd: request.cwd, model: request.model },
-    ]);
-
-    const plainBrain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
-    const { service: plain } = rig(await open(await newDir()), plainBrain);
-    expect(await plain.wake(input("cell-1"))).toEqual({ status: "sealed" });
-    expect(plainBrain.openCalls).toEqual([{ target: TARGET }]);
-    expect("cwd" in (plainBrain.openCalls[0] ?? {})).toBe(false);
-    expect("model" in (plainBrain.openCalls[0] ?? {})).toBe(false);
-  });
-
-  it("forwards all five frame kinds from wake and resident turns with the factory id", async () => {
-    const db = await open(await newDir());
     const frames: ExternalBrainFrame[] = [
       { kind: "thought", text: "plan" },
       { kind: "text", text: "hi" },
@@ -758,48 +746,38 @@ describe("foreman episode service", () => {
       { kind: "status", status: "failed" },
     ];
     const brain = fakeBrain({ turn: repliesWith(frames) });
-    const { service, frames: seen, alarms } = rig(db, brain);
+    const { service, frames: seen, alarms } = rig(db, brain, { sessionRequest: () => request });
 
     expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
-    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
-      status: "admitted",
-    });
+    expect(await service.turn!(residentTurn())).toMatchObject({ status: "admitted" });
     await idleResident(service);
 
+    expect(brain.openCalls).toEqual([
+      { target: TARGET, cwd: request.cwd, model: request.model },
+      { target: TARGET, cwd: request.cwd, model: request.model },
+    ]);
     const expected = frames.map((frame) => ({ factoryId: FACTORY, frame }));
     expect(seen).toEqual([...expected, ...expected]);
     expect(forWake(db, "cell-1").find((row) => row.kind === "reply")?.text).toBe("hi");
-    expect(alarms).toEqual([]);
-  });
-
-  it("treats a status failed frame as an activity row only, never an alarm or failed outcome", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({ turn: repliesWith([{ kind: "status", status: "failed" }]) });
-    const { service, alarms } = rig(db, brain);
-
-    expect(await service.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    // A status failed frame is an activity row only, never an alarm or failed outcome.
     expect(forWake(db, "cell-1").find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_SEALED);
     expect(alarms).toEqual([]);
+
+    const plainBrain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
+    const { service: plain } = rig(await freshDb(), plainBrain);
+    expect(await plain.wake(input("cell-1"))).toEqual({ status: "sealed" });
+    expect(plainBrain.openCalls).toEqual([{ target: TARGET }]);
+    expect("cwd" in (plainBrain.openCalls[0] ?? {})).toBe(false);
+    expect("model" in (plainBrain.openCalls[0] ?? {})).toBe(false);
   });
 
   it("cancelTurn cancels that factory's in-flight resident turn and is a no-op without a resident", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({
-      turn: (_prompt, _onFrame, signal) =>
-        new Promise<ExternalBrainResult<void>>((resolve) => {
-          signal?.addEventListener(
-            "abort",
-            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
-            { once: true },
-          );
-        }),
-    });
+    const db = await freshDb();
+    const brain = fakeBrain({ turn: abortCancelled() });
     const { service, alarms } = rig(db, brain);
 
     await service.cancelTurn!(factoryId("no-such-factory"));
-    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
-      status: "admitted",
-    });
+    expect(await service.turn!(residentTurn())).toMatchObject({ status: "admitted" });
     while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
     await service.cancelTurn!(FACTORY);
 
@@ -814,17 +792,6 @@ describe("foreman episode service", () => {
     expect(alarms).toEqual([]);
   });
 
-  it("reports alarms with the factory id when a wake turn fails", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({ turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "provider error" }) });
-    const { service, alarmCalls } = rig(db, brain);
-
-    expect(await service.wake(input())).toEqual({ status: "unsuccessful", reason: "turn-failed" });
-
-    expect(alarmCalls).toHaveLength(1);
-    expect(alarmCalls[0]?.factoryId).toBe(FACTORY);
-    expect(alarmCalls[0]?.reason).toContain("PROVIDER_FAILED");
-  });
 });
 
 describe("closed reason sets", () => {
@@ -841,11 +808,11 @@ describe("closed reason sets", () => {
 
 describe("resident facade", () => {
   it("forwards a human turn to the resident episode and exposes the conversation state", async () => {
-    const db = await open(await newDir());
+    const db = await freshDb();
     const brain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "hi back" }]) });
     const { service } = rig(db, brain);
 
-    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toEqual({
+    expect(await service.turn!(residentTurn())).toEqual({
       status: "admitted",
       turnId: "turn-1",
       humanSequence: 1,
@@ -861,14 +828,14 @@ describe("resident facade", () => {
 
   it("latches the service when a resident reclaim is unproven so a later wake refuses unreclaimed", async () => {
     vi.useFakeTimers();
-    const db = await open(await newDir());
+    const db = await freshDb();
     const brain = fakeBrain({
       turn: repliesWith([{ kind: "text", text: "ok" }]),
       close: () => ({ pgid: 88, treeState: "alive" }),
     });
     const { service, alarms } = rig(db, brain);
 
-    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await service.turn!(residentTurn());
     await idleResident(service);
     await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs + 1);
     for (let step = 0; step < 100 && !alarms.includes("resident reclaim unproven: alive"); step += 1) {
@@ -883,7 +850,7 @@ describe("resident facade", () => {
   });
 
   it("defers a wake behind an open resident and runs it after the deferral seal", async () => {
-    const db = await open(await newDir());
+    const db = await freshDb();
     const timers = timerHarness();
     const brain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
     const { service } = rig(db, brain, {
@@ -892,7 +859,7 @@ describe("resident facade", () => {
       deferralBoundMs: 100,
     });
 
-    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await service.turn!(residentTurn());
     await idleResident(service);
     expect(brain.openCalls).toHaveLength(1);
 
@@ -909,8 +876,8 @@ describe("resident facade", () => {
   });
 
   it("forwards settled human turns with the factory id and reports turnActive during a turn", async () => {
-    const db = await open(await newDir());
-    let finish!: () => void;
+    const db = await freshDb();
+    let finish: (() => void) | undefined;
     const brain = fakeBrain({
       turn: () =>
         new Promise<ExternalBrainResult<void>>((resolve) => {
@@ -921,12 +888,10 @@ describe("resident facade", () => {
     const { service } = rig(db, brain, { onTurnSettled: (event) => settled.push(event) });
 
     expect(service.turnActive()).toBe(false);
-    expect(await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toMatchObject({
-      status: "admitted",
-    });
+    expect(await service.turn!(residentTurn())).toMatchObject({ status: "admitted" });
     while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
     expect(service.turnActive()).toBe(true);
-    finish();
+    finish?.();
     await idleResident(service);
 
     expect(service.turnActive()).toBe(false);
@@ -936,18 +901,17 @@ describe("resident facade", () => {
       turn: () => ({ ok: false, code: "PROVIDER_FAILED", message: "provider error" }),
     });
     const failedSettled: { readonly factoryId: FactoryId; readonly status: string }[] = [];
-    const { service: failed } = rig(await open(await newDir()), failedBrain, {
+    const { service: failed } = rig(await freshDb(), failedBrain, {
       onTurnSettled: (event) => failedSettled.push(event),
     });
-    await failed.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await failed.turn!(residentTurn());
     await idleResident(failed);
 
     expect(failed.turnActive()).toBe(false);
     expect(failedSettled).toEqual([{ factoryId: FACTORY, status: "failed" }]);
   });
 
-  it("advertisedModels and currentModel delegate to the open resident and refuse without one", async () => {
-    const db = await open(await newDir());
+  it("advertisedModels and currentModel delegate to the open resident and refuse without one or without methods", async () => {
     const model = {
       modelId: "claude-x",
       isDefault: true,
@@ -961,8 +925,7 @@ describe("resident facade", () => {
       advertisedModels: async () => ({ ok: true, value: [model] }),
       currentModel: async () => ({ ok: true, value: model }),
     };
-    const brain = fakeBrain({ open: () => ({ ok: true, value: session }) });
-    const { service } = rig(db, brain);
+    const { service } = rig(await freshDb(), fakeBrain({ open: () => ({ ok: true, value: session }) }));
 
     expect(await service.advertisedModels!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
     expect(await service.currentModel!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
@@ -971,22 +934,19 @@ describe("resident facade", () => {
       code: "UNSUPPORTED",
     });
 
-    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await service.turn!(residentTurn());
     await idleResident(service);
 
     expect(await service.advertisedModels!(FACTORY)).toEqual({ ok: true, value: [model] });
     expect(await service.currentModel!(FACTORY)).toEqual({ ok: true, value: model });
-  });
 
-  it("advertisedModels and currentModel refuse when the open session lacks the methods", async () => {
-    const db = await open(await newDir());
-    const brain = fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) });
-    const { service } = rig(db, brain);
-
-    await service.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
-    await idleResident(service);
-
-    expect(await service.advertisedModels!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
-    expect(await service.currentModel!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    const plain = rig(
+      await freshDb(),
+      fakeBrain({ turn: repliesWith([{ kind: "text", text: "ok" }]) }),
+    );
+    await plain.service.turn!(residentTurn());
+    await idleResident(plain.service);
+    expect(await plain.service.advertisedModels!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await plain.service.currentModel!(FACTORY)).toMatchObject({ ok: false, code: "UNSUPPORTED" });
   });
 });

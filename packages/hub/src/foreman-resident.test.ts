@@ -120,11 +120,10 @@ function fakeBrain(options: BrainOptions = {}): FakeBrain {
         async turn(prompt, onFrame, signal) {
           state.prompts.push(prompt);
           state.signals.push(signal);
-          const result = await (options.turn?.(prompt, onFrame, signal, index) ?? {
+          return await (options.turn?.(prompt, onFrame, signal, index) ?? {
             ok: true,
             value: undefined,
           });
-          return result;
         },
         cancel() {
           state.cancelled += 1;
@@ -145,6 +144,17 @@ function replyWith(frames: readonly ExternalBrainFrame[]): BrainTurn {
     for (const frame of frames) onFrame(frame);
     return { ok: true, value: undefined };
   };
+}
+
+function abortCancelled(): BrainTurn {
+  return (_prompt, _onFrame, signal) =>
+    new Promise<ExternalBrainResult<void>>((resolve) => {
+      signal?.addEventListener(
+        "abort",
+        () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
+        { once: true },
+      );
+    });
 }
 
 interface Rig {
@@ -195,6 +205,13 @@ async function idle(episode: Rig["episode"]): Promise<void> {
     await Promise.resolve();
   }
   throw new Error("the turn did not settle");
+}
+
+async function waitForPrompt(brain: FakeBrain): Promise<void> {
+  for (let step = 0; step < 500 && brain.sessions[0]?.prompts.length !== 1; step += 1) {
+    await Promise.resolve();
+  }
+  if (brain.sessions[0]?.prompts.length !== 1) throw new Error("the prompt did not start");
 }
 
 function rows(db: LeaseDb, kind?: string) {
@@ -253,24 +270,27 @@ describe("sealDecision", () => {
     ).toBe("assertion-failed");
   });
 
-  it("the admission ceiling is the seal threshold's own arithmetic", () => {
-    expect(EPISODE_BOUNDS.growthBoundBytes).toBe(EPISODE_BOUNDS.growthBoundBytes);
+  it("keeps the deferral bound above the idle bound", () => {
     expect(EPISODE_BOUNDS.deferralBoundMs).toBeGreaterThan(EPISODE_BOUNDS.idleBoundMs);
   });
 });
 
 describe("resident episode", () => {
-  it("sends the baseline ahead of the human text and keeps only text frames in the reply", async () => {
+  it("sends the baseline ahead of the human text, forwards all five frame kinds, and keeps only text in the reply", async () => {
     const db = await newDb();
     const frames: ExternalBrainFrame[] = [
       { kind: "thought", text: "planning" },
       { kind: "text", text: "hello " },
       { kind: "tool_call", callId: "call-1", name: "read", input: { path: "a" } },
       { kind: "tool_call_update", callId: "call-1", status: "completed", output: "done" },
+      { kind: "status", status: "failed" },
       { kind: "text", text: "world" },
-      { kind: "status", status: "done" },
     ];
-    const { episode, brain } = resident(db, { turn: replyWith(frames) });
+    const forwarded: ExternalBrainFrame[] = [];
+    const { episode, brain, alarms } = resident(db, {
+      turn: replyWith(frames),
+      onFrame: (frame) => forwarded.push(frame),
+    });
 
     expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toEqual({
       status: "admitted",
@@ -283,8 +303,12 @@ describe("resident episode", () => {
     expect(brain.sessions[0]?.prompts[0]).toBe(
       `${INTENT_PROTOCOL_INSTRUCTION}\n\n${baseline}\n[baseline end]\nhello`,
     );
+    expect(forwarded).toEqual(frames);
     expect(rows(db, "reply").map((row) => row.text)).toEqual(["hello world"]);
     expect(rows(db, "human").map((row) => row.text)).toEqual(["hello"]);
+    // A status failed frame is an activity row only, never an alarm or failed outcome.
+    expect(rows(db, "outcome")).toEqual([]);
+    expect(alarms).toEqual([]);
     expect(episode.isOpen()).toBe(true);
   });
 
@@ -332,12 +356,18 @@ describe("resident episode", () => {
     ]);
   });
 
-  it("claims a turnId once and answers duplicate with the first sequence", async () => {
+  it("claims a turnId once, refuses a busy second in-flight turn, and answers duplicate with the first sequence", async () => {
     const db = await newDb();
-    const { episode, brain } = resident(db, { turn: replyWith([{ kind: "text", text: "ok" }]) });
+    const held = deferred<ExternalBrainResult<void>>();
+    const { episode, brain } = resident(db, { turn: () => held.promise });
 
-    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await episode.submit({ turnId: "turn-1", text: "first" });
+    expect(await episode.submit({ turnId: "turn-2", text: "second" })).toEqual({ status: "busy" });
+    expect(rows(db, "human").map((row) => row.attempt)).toEqual([1]);
+
+    held.resolve({ ok: true, value: undefined });
     await idle(episode);
+    expect(rows(db, "reply")).toHaveLength(1);
 
     expect(await episode.submit({ turnId: "turn-1", text: "hello again" })).toEqual({
       status: "duplicate",
@@ -348,47 +378,23 @@ describe("resident episode", () => {
     expect(rows(db, "human")).toHaveLength(1);
   });
 
-  it("busy refuses a second in-flight turn with no claim", async () => {
-    const db = await newDb();
-    const held = deferred<ExternalBrainResult<void>>();
-    const { episode } = resident(db, { turn: () => held.promise });
-
-    await episode.submit({ turnId: "turn-1", text: "first" });
-    expect(await episode.submit({ turnId: "turn-2", text: "second" })).toEqual({ status: "busy" });
-    expect(rows(db, "human").map((row) => row.attempt)).toEqual([1]);
-
-    held.resolve({ ok: true, value: undefined });
-    await idle(episode);
-    expect(rows(db, "reply")).toHaveLength(1);
-  });
-
-  it("refuses an over-bound candidate before claim with no row", async () => {
+  it("refuses an over-bound or unmeasurable candidate before claim with no row", async () => {
     const db = await newDb();
     const { episode, brain } = resident(db);
-
-    expect(await episode.submit({ turnId: "turn-1", text: "a".repeat(600 * 1024) })).toEqual({
-      status: "refused",
-      reason: "over-bound",
-    });
-    expect(rows(db)).toEqual([]);
-    expect(brain.openCalls).toEqual([]);
+    const cases: readonly [string, string][] = [
+      ["a".repeat(600 * 1024), "over-bound"],
+      ["contains [standing end] marker", "unmeasurable"],
+    ];
+    for (const [text, reason] of cases) {
+      expect(await episode.submit({ turnId: "turn-1", text })).toEqual({ status: "refused", reason });
+      expect(rows(db)).toEqual([]);
+      expect(brain.openCalls).toEqual([]);
+    }
   });
 
-  it("refuses an unmeasurable candidate before claim", async () => {
+  it("refuses every turn before claim when the readiness assertion is false and alarms with the factory id", async () => {
     const db = await newDb();
-    const { episode, brain } = resident(db);
-
-    expect(await episode.submit({ turnId: "turn-1", text: "contains [standing end] marker" })).toEqual({
-      status: "refused",
-      reason: "unmeasurable",
-    });
-    expect(rows(db)).toEqual([]);
-    expect(brain.openCalls).toEqual([]);
-  });
-
-  it("refuses every turn before claim when the readiness assertion is false", async () => {
-    const db = await newDb();
-    const { episode, brain, alarms } = resident(db, { assert: () => false });
+    const { episode, brain, alarms, alarmCalls } = resident(db, { assert: () => false });
 
     expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toEqual({
       status: "refused",
@@ -397,6 +403,7 @@ describe("resident episode", () => {
     expect(rows(db)).toEqual([]);
     expect(brain.openCalls).toEqual([]);
     expect(alarms).toEqual(["resident unavailable"]);
+    expect(alarmCalls).toEqual([{ reason: "resident unavailable", factoryId: FACTORY }]);
   });
 
   it("a growth-bound rotation seals, reclaims and refreezes the baseline", async () => {
@@ -472,49 +479,45 @@ describe("resident episode", () => {
     expect(rows(db, "reply").map((row) => row.text)).toEqual(["partial", "fresh"]);
   });
 
-  it("classifies HOST_AUTH_UNAVAILABLE from the session open, alarms and stays recoverable", async () => {
-    const db = await newDb();
-    const { episode, brain, alarms } = resident(db, {
+  it("classifies HOST_AUTH_UNAVAILABLE from session open or turn, alarms, and stays recoverable", async () => {
+    const openDb = await newDb();
+    const openRig = resident(openDb, {
       open: () => ({ ok: false, code: "HOST_AUTH_UNAVAILABLE", message: "host auth is missing" }),
     });
+    await openRig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(openRig.episode);
 
-    await episode.submit({ turnId: "turn-1", text: "hello" });
-    await idle(episode);
-
-    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+    expect(rows(openDb, "outcome").map((row) => row.text)).toEqual([
       OUTCOME_UNSUCCESSFUL,
       OUTCOME_ROTATED["turn-failed"],
     ]);
-    expect(alarms).toHaveLength(1);
-    expect(alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
-    expect(episode.isOpen()).toBe(false);
-    expect(brain.sessions).toHaveLength(0);
+    expect(openRig.alarms).toHaveLength(1);
+    expect(openRig.alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
+    expect(openRig.episode.isOpen()).toBe(false);
+    expect(openRig.brain.sessions).toHaveLength(0);
 
     // The next admission is not latched by an auth refusal: it retries the open.
-    await episode.submit({ turnId: "turn-2", text: "again" });
-    await idle(episode);
-    expect(brain.openCalls).toHaveLength(2);
-  });
+    await openRig.episode.submit({ turnId: "turn-2", text: "again" });
+    await idle(openRig.episode);
+    expect(openRig.brain.openCalls).toHaveLength(2);
 
-  it("classifies HOST_AUTH_UNAVAILABLE from a turn, writes the failure outcome and alarms", async () => {
-    const db = await newDb();
-    const { episode, alarms } = resident(db, {
+    const turnDb = await newDb();
+    const turnRig = resident(turnDb, {
       turn: (_prompt, onFrame) => {
         onFrame({ kind: "text", text: "partial" });
         return { ok: false, code: "HOST_AUTH_UNAVAILABLE", message: "token expired" };
       },
     });
+    await turnRig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(turnRig.episode);
 
-    await episode.submit({ turnId: "turn-1", text: "hello" });
-    await idle(episode);
-
-    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+    expect(rows(turnDb, "outcome").map((row) => row.text)).toEqual([
       OUTCOME_UNSUCCESSFUL,
       OUTCOME_ROTATED["turn-failed"],
     ]);
-    expect(rows(db, "reply").map((row) => row.text)).toEqual(["partial"]);
-    expect(alarms).toHaveLength(1);
-    expect(alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
+    expect(rows(turnDb, "reply").map((row) => row.text)).toEqual(["partial"]);
+    expect(turnRig.alarms).toHaveLength(1);
+    expect(turnRig.alarms[0]).toContain("HOST_AUTH_UNAVAILABLE");
   });
 
   it("records the launched session's pgid for restart recovery", async () => {
@@ -569,19 +572,10 @@ describe("resident episode", () => {
 
   it("drain aborts and cancels the active session and waits for the turn before closing", async () => {
     const db = await newDb();
-    const { episode, brain } = resident(db, {
-      turn: (_prompt, _onFrame, signal) =>
-        new Promise<ExternalBrainResult<void>>((resolve) => {
-          signal?.addEventListener(
-            "abort",
-            () => resolve({ ok: false, code: "CANCELLED", message: "stopped" }),
-            { once: true },
-          );
-        }),
-    });
+    const { episode, brain } = resident(db, { turn: abortCancelled() });
 
     await episode.submit({ turnId: "turn-1", text: "hello" });
-    while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await waitForPrompt(brain);
     await episode.drain();
 
     expect(brain.sessions[0]?.signals[0]?.aborted).toBe(true);
@@ -608,33 +602,7 @@ describe("resident episode", () => {
     expect("model" in (plain.brain.openCalls[0] ?? {})).toBe(false);
   });
 
-  it("forwards all five frame kinds to onFrame while storing only text as the reply", async () => {
-    const db = await newDb();
-    const frames: ExternalBrainFrame[] = [
-      { kind: "thought", text: "planning" },
-      { kind: "text", text: "hello " },
-      { kind: "tool_call", callId: "call-1", name: "read", input: { path: "a" } },
-      { kind: "tool_call_update", callId: "call-1", status: "completed", output: "done" },
-      { kind: "status", status: "failed" },
-      { kind: "text", text: "world" },
-    ];
-    const forwarded: ExternalBrainFrame[] = [];
-    const { episode, alarms } = resident(db, {
-      turn: replyWith(frames),
-      onFrame: (frame) => forwarded.push(frame),
-    });
-
-    await episode.submit({ turnId: "turn-1", text: "hello" });
-    await idle(episode);
-
-    expect(forwarded).toEqual(frames);
-    expect(rows(db, "reply").map((row) => row.text)).toEqual(["hello world"]);
-    expect(rows(db, "outcome")).toEqual([]);
-    expect(alarms).toEqual([]);
-    expect(episode.isOpen()).toBe(true);
-  });
-
-  it("treats a status failed frame as an activity row only, never an alarm or failed outcome", async () => {
+  it("treats a status-only failed frame as an activity row only, never an alarm or failed outcome", async () => {
     const db = await newDb();
     const { episode, alarms } = resident(db, {
       turn: replyWith([{ kind: "status", status: "failed" }]),
@@ -651,19 +619,10 @@ describe("resident episode", () => {
 
   it("cancelTurn aborts the active turn, writes the aborted outcome and reclaims; idle cancel is a no-op", async () => {
     const db = await newDb();
-    const { episode, brain } = resident(db, {
-      turn: (_prompt, _onFrame, signal) =>
-        new Promise<ExternalBrainResult<void>>((resolve) => {
-          signal?.addEventListener(
-            "abort",
-            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
-            { once: true },
-          );
-        }),
-    });
+    const { episode, brain } = resident(db, { turn: abortCancelled() });
 
     await episode.submit({ turnId: "turn-1", text: "hello" });
-    while (brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await waitForPrompt(brain);
     await episode.cancelTurn();
 
     expect(brain.sessions[0]?.signals[0]?.aborted).toBe(true);
@@ -679,33 +638,15 @@ describe("resident episode", () => {
     expect(brain.openCalls).toHaveLength(1);
   });
 
-  it("reports alarms with the factory id", async () => {
-    const db = await newDb();
-    const { episode, alarmCalls } = resident(db, { assert: () => false });
-
-    await episode.submit({ turnId: "turn-1", text: "hello" });
-
-    expect(alarmCalls).toEqual([{ reason: "resident unavailable", factoryId: FACTORY }]);
-  });
-
   it("reports each settled human turn once as completed, cancelled or failed", async () => {
     const success = resident(await newDb(), { turn: replyWith([{ kind: "text", text: "ok" }]) });
     await success.episode.submit({ turnId: "turn-1", text: "hello" });
     await idle(success.episode);
     expect(success.settled).toEqual(["completed"]);
 
-    const cancelled = resident(await newDb(), {
-      turn: (_prompt, _onFrame, signal) =>
-        new Promise<ExternalBrainResult<void>>((resolve) => {
-          signal?.addEventListener(
-            "abort",
-            () => resolve({ ok: false, code: "CANCELLED", message: "cancelled" }),
-            { once: true },
-          );
-        }),
-    });
+    const cancelled = resident(await newDb(), { turn: abortCancelled() });
     await cancelled.episode.submit({ turnId: "turn-1", text: "stop" });
-    while (cancelled.brain.sessions[0]?.prompts.length !== 1) await Promise.resolve();
+    await waitForPrompt(cancelled.brain);
     await cancelled.episode.cancelTurn();
     expect(cancelled.settled).toEqual(["cancelled"]);
 
@@ -717,8 +658,7 @@ describe("resident episode", () => {
     expect(failed.settled).toEqual(["failed"]);
   });
 
-  it("exposes advertisedModels and currentModel from the open session", async () => {
-    const db = await newDb();
+  it("exposes advertisedModels and currentModel from the open session and refuses when absent or unsupported", async () => {
     const model = {
       modelId: "claude-x",
       isDefault: true,
@@ -732,7 +672,7 @@ describe("resident episode", () => {
       advertisedModels: async () => ({ ok: true, value: [model] }),
       currentModel: async () => ({ ok: true, value: model }),
     };
-    const { episode } = resident(db, { open: () => ({ ok: true, value: session }) });
+    const { episode } = resident(await newDb(), { open: () => ({ ok: true, value: session }) });
 
     expect(await episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
     expect(await episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
@@ -742,18 +682,13 @@ describe("resident episode", () => {
 
     expect(await episode.advertisedModels!()).toEqual({ ok: true, value: [model] });
     expect(await episode.currentModel!()).toEqual({ ok: true, value: model });
-  });
 
-  it("returns UNSUPPORTED for advertisedModels and currentModel when the session lacks them", async () => {
-    const db = await newDb();
-    const { episode } = resident(db, { turn: replyWith([{ kind: "text", text: "ok" }]) });
-
-    await episode.submit({ turnId: "turn-1", text: "hello" });
-    await idle(episode);
-
-    expect(episode.isOpen()).toBe(true);
-    expect(await episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
-    expect(await episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    const plain = resident(await newDb(), { turn: replyWith([{ kind: "text", text: "ok" }]) });
+    await plain.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(plain.episode);
+    expect(plain.episode.isOpen()).toBe(true);
+    expect(await plain.episode.advertisedModels!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(await plain.episode.currentModel!()).toMatchObject({ ok: false, code: "UNSUPPORTED" });
   });
 });
 
@@ -805,84 +740,80 @@ describe("resident restart accounting", () => {
     expect(listEpisodeEntries(db, FACTORY, episodeId)).toHaveLength(before);
   });
 
-  it("a recorded pgid the port proves gone self-heals and does not latch", async () => {
-    const db = await newDb();
-    seedOrphan(db, 1, 55);
-    const brain = fakeBrain({
-      reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "gone" } }),
-    });
-    const alarms: string[] = [];
-
-    expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
-      false,
-    );
-    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
-    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_ROTATED.restart]);
-    expect(alarms).toEqual([]);
-  });
-
-  it.each(["alive", "unverified"] as const)(
-    "a recorded pgid whose reclaim reports %s latches and alarms",
-    async (treeState) => {
-      const db = await newDb();
-      seedOrphan(db, 1, 55);
-      const brain = fakeBrain({
-        reclaim: (pgid) => ({ ok: true, value: { pgid, treeState } }),
-      });
-      const alarms: string[] = [];
-
-      expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
-        true,
-      );
-      expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
-      expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL]);
-      expect(alarms).toEqual([`restart reclaim unproven: ${treeState}`]);
+  it.each([
+    {
+      name: "a recorded pgid the port proves gone self-heals and does not latch",
+      reclaim: ((pgid: number) => ({ ok: true, value: { pgid, treeState: "gone" as const } })) as
+        | ((pgid: number) => ExternalBrainResult<ExternalBrainReclaimProof>)
+        | undefined,
+      latched: false,
+      transitions: ["opened", "sealed", "reclaimed"],
+      outcomes: [OUTCOME_TURN_ABORTED, OUTCOME_ROTATED.restart],
+      alarms: [] as string[],
     },
-  );
-
-  it("a recorded pgid with no reclaim capability latches fail-closed and alarms", async () => {
+    ...(["alive", "unverified"] as const).flatMap((treeState) => [
+      {
+        name: `a recorded pgid whose reclaim reports ${treeState} latches and alarms`,
+        reclaim: ((pgid: number) => ({ ok: true, value: { pgid, treeState } })) as
+          | ((pgid: number) => ExternalBrainResult<ExternalBrainReclaimProof>)
+          | undefined,
+        latched: true,
+        transitions: ["opened", "sealed"],
+        outcomes: [OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL],
+        alarms: [`restart reclaim unproven: ${treeState}`],
+      },
+    ]),
+    {
+      name: "a recorded pgid with no reclaim capability latches fail-closed and alarms",
+      reclaim: undefined as ((pgid: number) => ExternalBrainResult<ExternalBrainReclaimProof>) | undefined,
+      latched: true,
+      transitions: ["opened", "sealed"],
+      outcomes: [OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL],
+      alarms: ["restart reclaim unproven: unverified"],
+    },
+  ])("$name", async ({ reclaim, latched, transitions, outcomes, alarms }) => {
     const db = await newDb();
     seedOrphan(db, 1, 55);
-    const brain = fakeBrain();
-    const alarms: string[] = [];
+    const brain = fakeBrain(reclaim === undefined ? {} : { reclaim });
+    const seenAlarms: string[] = [];
 
-    expect(await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => alarms.push(reason))).toBe(
-      true,
-    );
-    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
-    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL]);
-    expect(alarms).toEqual(["restart reclaim unproven: unverified"]);
+    expect(
+      await settleOrphanedEpisodes(db, FACTORY, brain.port, () => CLOCK, (reason) => seenAlarms.push(reason)),
+    ).toBe(latched);
+    expect(episodeTransitions(db)).toEqual(transitions);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual(outcomes);
+    expect(seenAlarms).toEqual(alarms);
   });
 
-  it("a resident constructed over an unproven orphan starts latched and refuses turns", async () => {
-    const db = await newDb();
-    seedOrphan(db, 1, 55);
-    const { episode, brain, alarms } = resident(db, {
+  it("a resident over an unproven orphan starts latched and refuses turns, while a proven-gone orphan opens a session", async () => {
+    const latchedDb = await newDb();
+    seedOrphan(latchedDb, 1, 55);
+    const latched = resident(latchedDb, {
       reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "alive" } }),
     });
 
-    expect(await episode.submit({ turnId: "new-turn", text: "hello" })).toEqual({
+    expect(await latched.episode.submit({ turnId: "new-turn", text: "hello" })).toEqual({
       status: "refused",
       reason: "latched",
     });
-    expect(brain.openCalls).toEqual([]);
-    expect(alarms).toEqual(["restart reclaim unproven: alive"]);
-  });
+    expect(latched.brain.openCalls).toEqual([]);
+    expect(latched.alarms).toEqual(["restart reclaim unproven: alive"]);
 
-  it("a resident over a proven-gone orphan opens a session", async () => {
-    const db = await newDb();
-    seedOrphan(db, 1, 55);
-    const { episode, brain, alarms } = resident(db, {
+    const goneDb = await newDb();
+    seedOrphan(goneDb, 1, 55);
+    const gone = resident(goneDb, {
       reclaim: (pgid) => ({ ok: true, value: { pgid, treeState: "gone" } }),
     });
 
-    expect(await episode.submit({ turnId: "new-turn", text: "hello" })).toMatchObject({ status: "admitted" });
-    await idle(episode);
-    expect(brain.openCalls).toHaveLength(1);
-    expect(alarms).toEqual([]);
+    expect(await gone.episode.submit({ turnId: "new-turn", text: "hello" })).toMatchObject({
+      status: "admitted",
+    });
+    await idle(gone.episode);
+    expect(gone.brain.openCalls).toHaveLength(1);
+    expect(gone.alarms).toEqual([]);
   });
 
-  it("restart recovery runs once and caches its latched result", async () => {
+  it("restart recovery runs once, caches its latched result, and reports no latch on an empty db", async () => {
     const db = await newDb();
     seedOrphan(db, 1, 55);
     const brain = fakeBrain({
@@ -894,12 +825,9 @@ describe("resident restart accounting", () => {
     expect(await recover()).toBe(true);
     expect(await recover()).toBe(true);
     expect(alarms).toHaveLength(1);
-  });
 
-  it("restart recovery over an empty db reports no latch", async () => {
-    const db = await newDb();
-    const recover = createRestartRecovery(db, fakeBrain().port, () => CLOCK);
-    expect(await recover()).toBe(false);
+    const emptyRecover = createRestartRecovery(await newDb(), fakeBrain().port, () => CLOCK);
+    expect(await emptyRecover()).toBe(false);
   });
 
   it("pins the closed turn refusal set", () => {
@@ -941,4 +869,3 @@ describe("resident restart accounting", () => {
     expect(brain.openCalls).toHaveLength(0);
   });
 });
-

@@ -8,40 +8,28 @@ import {
   type ExternalBrainUsage,
 } from "./external-brain-port.ts";
 
-describe("ExternalBrainRefusalCode", () => {
-  const messages: Record<ExternalBrainRefusalCode, string> = {
-    HOST_AUTH_UNAVAILABLE: "host auth is not available",
-    UNSUPPORTED: "operation is unsupported",
-    TIMEOUT: "turn timed out",
-    CANCELLED: "turn was cancelled",
-    NOT_INSTALLED: "external brain is not installed",
-    PROBE_FAILED: "probe failed",
-    PROVIDER_FAILED: "provider failed",
-    INVALID_REQUEST: "request is invalid",
-    RATE_LIMITED: "rate limited",
-    QUOTA_EXCEEDED: "quota exceeded",
-    MODEL_NOT_FOUND: "model not found",
-    CONTEXT_OVERFLOW: "context overflow",
-  };
+const REFUSAL_CODES = [
+  "HOST_AUTH_UNAVAILABLE",
+  "UNSUPPORTED",
+  "TIMEOUT",
+  "CANCELLED",
+  "NOT_INSTALLED",
+  "PROBE_FAILED",
+  "PROVIDER_FAILED",
+  "INVALID_REQUEST",
+  "RATE_LIMITED",
+  "QUOTA_EXCEEDED",
+  "MODEL_NOT_FOUND",
+  "CONTEXT_OVERFLOW",
+] as const satisfies readonly ExternalBrainRefusalCode[];
 
-  it("constructs every refusal code and keeps the runtime list exhaustive", () => {
-    expect([...EXTERNAL_BRAIN_REFUSAL_CODES].sort()).toEqual(Object.keys(messages).sort());
-    expect(EXTERNAL_BRAIN_REFUSAL_CODES).toHaveLength(12);
-
-    for (const code of EXTERNAL_BRAIN_REFUSAL_CODES) {
-      const refusal: ExternalBrainResult<never> = { ok: false, code, message: messages[code] };
-      expect(refusal.ok).toBe(false);
-      if (!refusal.ok) {
-        expect(refusal.code).toBe(code);
-        expect(refusal.message).toBe(messages[code]);
-      }
-    }
-
-    // Record<ExternalBrainRefusalCode, string> above makes a missing or extra code a compile error.
-    for (const code of EXTERNAL_BRAIN_REFUSAL_CODES) expect(messages[code].length).toBeGreaterThan(0);
+describe("ExternalBrain contract", () => {
+  it("keeps the runtime refusal list exhaustive over the closed code set", () => {
+    expect([...EXTERNAL_BRAIN_REFUSAL_CODES].sort()).toEqual([...REFUSAL_CODES].sort());
+    expect(EXTERNAL_BRAIN_REFUSAL_CODES).toHaveLength(REFUSAL_CODES.length);
   });
 
-  it("carries optional promptDispatched and retryable on failure results", () => {
+  it("locks the exported result, usage, frame and session shapes", () => {
     expectTypeOf<Extract<ExternalBrainResult<never>, { ok: false }>>().toEqualTypeOf<{
       readonly ok: false;
       readonly code: ExternalBrainRefusalCode;
@@ -49,11 +37,6 @@ describe("ExternalBrainRefusalCode", () => {
       readonly promptDispatched?: boolean;
       readonly retryable?: boolean;
     }>();
-  });
-});
-
-describe("ExternalBrain contract extensions", () => {
-  it("keeps all eight usage fields nullable numbers", () => {
     expectTypeOf<ExternalBrainUsage>().toEqualTypeOf<{
       readonly inputTokens: number | null;
       readonly cacheReadTokens: number | null;
@@ -64,17 +47,11 @@ describe("ExternalBrain contract extensions", () => {
       readonly contextWindowUsed: number | null;
       readonly contextWindowSize: number | null;
     }>();
-  });
-
-  it("accepts optional structured tool_call_update fields", () => {
     expectTypeOf<Extract<ExternalBrainFrame, { kind: "tool_call_update" }>>().toMatchTypeOf<{
       readonly isError?: boolean;
       readonly exitCode?: number;
       readonly diff?: string;
     }>();
-  });
-
-  it("accepts optional steer and resumeToken on sessions", () => {
     expectTypeOf<ExternalBrainSession["steer"]>().toEqualTypeOf<
       ((prompt: string) => Promise<ExternalBrainResult<{ readonly sent: boolean }>>) | undefined
     >();

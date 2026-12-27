@@ -105,6 +105,10 @@ function event(
   return toSceneEventIR({ kind, occurredAtMs, ...overrides });
 }
 
+function idFields(eventIR: SceneEventIR): unknown[] {
+  return (JSON.parse(eventIR.id) as unknown[]).slice(0, 8);
+}
+
 describe("scene IR type shape", () => {
   it("accepts a fully populated scene and round-trips every field", () => {
     const fullMachine = machine("m1", {
@@ -282,22 +286,12 @@ describe("scene IR type shape", () => {
 });
 
 describe("buildFactorySceneIR", () => {
-  it("sorts machines, factories, actors and decisions by id ascending", () => {
+  it("sorts machines, factories, actors and decisions by id and orders memories hub-before-factory", () => {
     const built = scene({
       machines: [machine("m_c"), machine("m_a"), machine("m_b")],
       factories: [factory("f_c"), factory("f_a"), factory("f_b")],
       actors: [actor("a_c"), actor("a_a"), actor("a_b")],
       decisions: [decision("d_c"), decision("d_a"), decision("d_b")],
-    });
-
-    expect(built.machines.map((item) => item.id)).toEqual(["m_a", "m_b", "m_c"]);
-    expect(built.factories.map((item) => item.id)).toEqual(["f_a", "f_b", "f_c"]);
-    expect(built.actors.map((item) => item.id)).toEqual(["a_a", "a_b", "a_c"]);
-    expect(built.decisions.map((item) => item.id)).toEqual(["d_a", "d_b", "d_c"]);
-  });
-
-  it("orders memories hub before factory, then by factoryId with missing factoryId first", () => {
-    const built = scene({
       memories: [
         memory("factory", { factoryId: "f_b", label: "fb" }),
         memory("hub", { factoryId: "f_z", label: "hz" }),
@@ -307,13 +301,11 @@ describe("buildFactorySceneIR", () => {
       ],
     });
 
-    expect(built.memories.map((item) => item.label)).toEqual([
-      "h-none",
-      "hz",
-      "f-none",
-      "fa",
-      "fb",
-    ]);
+    expect(built.machines.map((item) => item.id)).toEqual(["m_a", "m_b", "m_c"]);
+    expect(built.factories.map((item) => item.id)).toEqual(["f_a", "f_b", "f_c"]);
+    expect(built.actors.map((item) => item.id)).toEqual(["a_a", "a_b", "a_c"]);
+    expect(built.decisions.map((item) => item.id)).toEqual(["d_a", "d_b", "d_c"]);
+    expect(built.memories.map((item) => item.label)).toEqual(["h-none", "hz", "f-none", "fa", "fb"]);
   });
 
   it("returns fresh arrays and leaves the input untouched", () => {
@@ -348,9 +340,23 @@ describe("buildFactorySceneIR", () => {
     expect(built.memories).not.toBe(memories);
     expect(built.machines.map((item) => item.id)).toEqual(["m_a", "m_b"]);
     expect(built.memories.map((item) => item.label)).toEqual(["h", "fb"]);
+
+    const deterministicInput: FactorySceneInput = {
+      generatedAtMs: 555,
+      machines: [machine("m2"), machine("m1")],
+      factories: [factory("f1")],
+      actors: [actor("a2", { state: "working" }), actor("a1")],
+      decisions: [decision("d1")],
+      memories: [memory("factory", { factoryId: "f2" }), memory("hub")],
+      filteredNoiseCount: 3,
+    };
+    const first = buildFactorySceneIR(deterministicInput);
+    const second = buildFactorySceneIR(deterministicInput);
+    expect(first).toEqual(second);
+    expect(first.generatedAtMs).toBe(555);
   });
 
-  it("derives summary counts and defaults filteredNoiseCount to zero", () => {
+  it("derives summary counts, defaults empty and filtered noise to zero, and carries explicit filteredNoiseCount", () => {
     const built = scene({
       factories: [factory("f1"), factory("f2")],
       actors: [
@@ -371,9 +377,6 @@ describe("buildFactorySceneIR", () => {
       blockedActors: 1,
       filteredNoiseCount: 0,
     });
-  });
-
-  it("defaults an empty scene to zero counts", () => {
     expect(scene().summary).toEqual({
       activeFactories: 0,
       runningActors: 0,
@@ -383,85 +386,41 @@ describe("buildFactorySceneIR", () => {
       blockedActors: 0,
       filteredNoiseCount: 0,
     });
-  });
-
-  it("carries an explicit filteredNoiseCount", () => {
     expect(scene({ filteredNoiseCount: 9 }).summary.filteredNoiseCount).toBe(9);
   });
 
-  it("is deterministic for identical input", () => {
-    const input: FactorySceneInput = {
-      generatedAtMs: 555,
-      machines: [machine("m2"), machine("m1")],
-      factories: [factory("f1")],
-      actors: [actor("a2", { state: "working" }), actor("a1")],
-      decisions: [decision("d1")],
-      memories: [memory("factory", { factoryId: "f2" }), memory("hub")],
-      filteredNoiseCount: 3,
-    };
-
-    const first = buildFactorySceneIR(input);
-    const second = buildFactorySceneIR(input);
-    expect(first).toEqual(second);
-    expect(first.generatedAtMs).toBe(555);
-  });
 });
 
 describe("toSceneEventIR", () => {
   it("derives a field-encoded default id with a monotonic sequence suffix", () => {
-    const full = toSceneEventIR({
-      kind: "actor_progressed",
-      occurredAtMs: 1_234,
+    const full = event("actor_progressed", 1_234, {
       actorId: "a1",
       relatedActorId: "a2",
       factoryId: "f1",
       machineId: "m1",
       count: 3,
     });
-    const fullAgain = toSceneEventIR({
-      kind: "actor_progressed",
-      occurredAtMs: 1_234,
+    const fullAgain = event("actor_progressed", 1_234, {
       actorId: "a1",
       relatedActorId: "a2",
       factoryId: "f1",
       machineId: "m1",
       count: 3,
     });
-    const fullFields = JSON.parse(full.id) as unknown[];
-    expect(fullFields.slice(0, 8)).toEqual(["actor_progressed", 1234, "a1", "a2", "f1", "m1", 3, null]);
-    expect(typeof fullFields[8]).toBe("number");
+    expect(idFields(full)).toEqual(["actor_progressed", 1234, "a1", "a2", "f1", "m1", 3, null]);
+    expect(typeof (JSON.parse(full.id) as unknown[])[8]).toBe("number");
     expect(full.id).not.toBe(fullAgain.id);
 
-    const minimal = toSceneEventIR({ kind: "actor_started", occurredAtMs: 500 });
-    expect((JSON.parse(minimal.id) as unknown[]).slice(0, 8)).toEqual([
-      "actor_started",
-      500,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-    ]);
+    const minimal = event("actor_started", 500);
+    expect(idFields(minimal)).toEqual(["actor_started", 500, null, null, null, null, null, null]);
 
-    const zeroCount = toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 });
-    const zeroAgain = toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 });
-    expect((JSON.parse(zeroCount.id) as unknown[]).slice(0, 8)).toEqual([
-      "noise_filtered",
-      0,
-      null,
-      null,
-      null,
-      null,
-      0,
-      null,
-    ]);
+    const zeroCount = event("noise_filtered", 0, { count: 0 });
+    const zeroAgain = event("noise_filtered", 0, { count: 0 });
+    expect(idFields(zeroCount)).toEqual(["noise_filtered", 0, null, null, null, null, 0, null]);
     expect(zeroAgain.id).not.toBe(zeroCount.id);
-  });
 
-  it("keeps same-batch default ids unique for identical events", () => {
     const batch = Array.from({ length: 8 }, () =>
-      toSceneEventIR({ kind: "actor_progressed", occurredAtMs: 42, actorId: "a1", label: "tick" }),
+      event("actor_progressed", 42, { actorId: "a1", label: "tick" }),
     );
     expect(new Set(batch.map((item) => item.id)).size).toBe(batch.length);
     const sequences = batch.map((item) => (JSON.parse(item.id) as unknown[])[8] as number);
@@ -470,67 +429,29 @@ describe("toSceneEventIR", () => {
     }
   });
 
-  it("derives distinct field encodings for differing labels and colon-bearing fields", () => {
-    const base = {
-      kind: "decision_requested" as const,
-      occurredAtMs: 1_234,
-      actorId: "a1",
-      count: 1,
-    };
-    const approve = toSceneEventIR({ ...base, label: "Approve" });
-    const reject = toSceneEventIR({ ...base, label: "Reject" });
-    expect((JSON.parse(approve.id) as unknown[]).slice(0, 8)).not.toEqual(
-      (JSON.parse(reject.id) as unknown[]).slice(0, 8),
+  it("derives distinct field encodings for differing labels, colon-bearing fields, and keeps an explicit id", () => {
+    const base = { kind: "decision_requested" as const, occurredAtMs: 1_234, actorId: "a1", count: 1 };
+    expect(idFields(event(base.kind, base.occurredAtMs, { ...base, label: "Approve" }))).not.toEqual(
+      idFields(event(base.kind, base.occurredAtMs, { ...base, label: "Reject" })),
     );
-    const colonActor = toSceneEventIR({
-      kind: "actor_progressed",
-      occurredAtMs: 1_234,
-      actorId: "a:b",
-      label: "same",
-    });
-    const splitActors = toSceneEventIR({
-      kind: "actor_progressed",
-      occurredAtMs: 1_234,
-      actorId: "a",
-      relatedActorId: "b",
-      label: "same",
-    });
-    expect((JSON.parse(colonActor.id) as unknown[]).slice(0, 8)).not.toEqual(
-      (JSON.parse(splitActors.id) as unknown[]).slice(0, 8),
+    expect(
+      idFields(event("actor_progressed", 1_234, { actorId: "a:b", label: "same" })),
+    ).not.toEqual(
+      idFields(event("actor_progressed", 1_234, { actorId: "a", relatedActorId: "b", label: "same" })),
     );
+
+    expect(event("actor_started", 10, { id: "evt-1" }).id).toBe("evt-1");
+    expect(event("actor_started", 10, { id: "evt-1" }).id).toBe("evt-1");
   });
 
-  it("keeps an explicit id", () => {
-    const evt = toSceneEventIR({ id: "evt-1", kind: "actor_started", occurredAtMs: 10 });
-    expect(evt.id).toBe("evt-1");
-    const again = toSceneEventIR({ id: "evt-1", kind: "actor_started", occurredAtMs: 10 });
-    expect(again.id).toBe("evt-1");
-  });
-
-  it("omits undefined optional fields from the emitted object", () => {
-    const evt = toSceneEventIR({ kind: "actor_started", occurredAtMs: 10 });
-    const fields = JSON.parse(evt.id) as unknown[];
-    expect(fields.slice(0, 8)).toEqual([
-      "actor_started",
-      10,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-    ]);
-    expect(typeof fields[8]).toBe("number");
-    expect(evt).toEqual({
-      id: evt.id,
-      kind: "actor_started",
-      occurredAtMs: 10,
-    });
+  it("omits undefined optional fields and includes every defined optional field including zero count and empty label", () => {
+    const evt = event("actor_started", 10);
+    expect(idFields(evt)).toEqual(["actor_started", 10, null, null, null, null, null, null]);
+    expect(typeof (JSON.parse(evt.id) as unknown[])[8]).toBe("number");
+    expect(evt).toEqual({ id: evt.id, kind: "actor_started", occurredAtMs: 10 });
     expect(Object.keys(evt).sort()).toEqual(["id", "kind", "occurredAtMs"]);
-  });
 
-  it("includes every defined optional field including zero count and empty label", () => {
-    const evt = toSceneEventIR({
+    const full = toSceneEventIR({
       id: "evt-2",
       kind: "actor_blocked",
       occurredAtMs: 20,
@@ -541,7 +462,7 @@ describe("toSceneEventIR", () => {
       count: 0,
       label: "",
     });
-    expect(evt).toEqual({
+    expect(full).toEqual({
       id: "evt-2",
       kind: "actor_blocked",
       occurredAtMs: 20,
@@ -556,20 +477,18 @@ describe("toSceneEventIR", () => {
 });
 
 describe("derivePetCueFromScene", () => {
-  it("returns idle with no sourceNodeId or count by default", () => {
+  it("returns idle with no sourceNodeId or count by default and for unrelated events", () => {
     const cue = derivePetCueFromScene(scene());
     expect(cue).toEqual({ kind: "idle", label: "悠闲待命" });
     expect("sourceNodeId" in cue).toBe(false);
     expect("count" in cue).toBe(false);
-  });
-
-  it("stays idle for unrelated events", () => {
-    const cue = derivePetCueFromScene(scene(), [
-      event("noise_filtered", 100, { count: 2 }),
-      event("memory_updated", 200),
-      event("takeover_changed", 300),
-    ]);
-    expect(cue).toEqual({ kind: "idle", label: "悠闲待命" });
+    expect(
+      derivePetCueFromScene(scene(), [
+        event("noise_filtered", 100, { count: 2 }),
+        event("memory_updated", 200),
+        event("takeover_changed", 300),
+      ]),
+    ).toEqual({ kind: "idle", label: "悠闲待命" });
   });
 
   it("prioritizes taking_over above every other signal", () => {
@@ -581,13 +500,14 @@ describe("derivePetCueFromScene", () => {
       ],
       decisions: [decision("d1")],
     });
-    const cue = derivePetCueFromScene(built, [
-      event("deliverable_ready", 500, { actorId: "a1" }),
-      event("decision_requested", 400, { actorId: "a1" }),
-      event("actors_collaborating", 300, { actorId: "a1" }),
-      event("actor_progressed", 200, { actorId: "a1" }),
-    ]);
-    expect(cue).toEqual({
+    expect(
+      derivePetCueFromScene(built, [
+        event("deliverable_ready", 500, { actorId: "a1" }),
+        event("decision_requested", 400, { actorId: "a1" }),
+        event("actors_collaborating", 300, { actorId: "a1" }),
+        event("actor_progressed", 200, { actorId: "a1" }),
+      ]),
+    ).toEqual({
       kind: "taking_over",
       sourceNodeId: "a2",
       count: 2,
@@ -595,27 +515,24 @@ describe("derivePetCueFromScene", () => {
     });
   });
 
-  it("needs_control from pending decisions picks the first decision id", () => {
-    const cue = derivePetCueFromScene(scene({ decisions: [decision("d2"), decision("d1")] }));
-    expect(cue).toEqual({
+  it("needs_control from pending decisions and blocked actors picks the first id and count", () => {
+    expect(derivePetCueFromScene(scene({ decisions: [decision("d2"), decision("d1")] }))).toEqual({
       kind: "needs_control",
       sourceNodeId: "d1",
       count: 2,
       label: "想听你的看法",
     });
-  });
-
-  it("needs_control from blocked actors picks the first blocked actor id", () => {
-    const cue = derivePetCueFromScene(
-      scene({
-        actors: [
-          actor("a2", { state: "blocked" }),
-          actor("a1", { state: "blocked" }),
-          actor("a0", { state: "idle" }),
-        ],
-      }),
-    );
-    expect(cue).toEqual({
+    expect(
+      derivePetCueFromScene(
+        scene({
+          actors: [
+            actor("a2", { state: "blocked" }),
+            actor("a1", { state: "blocked" }),
+            actor("a0", { state: "idle" }),
+          ],
+        }),
+      ),
+    ).toEqual({
       kind: "needs_control",
       sourceNodeId: "a1",
       count: 2,
@@ -623,29 +540,28 @@ describe("derivePetCueFromScene", () => {
     });
   });
 
-  it("needs_control from events uses the latest relevant event actorId and sums scene decisions and blocked actors", () => {
-    const cue = derivePetCueFromScene(
-      scene({ decisions: [decision("d1")], actors: [actor("a1", { state: "blocked" })] }),
-      [
-        event("decision_requested", 100, { actorId: "a9" }),
-        event("actor_blocked", 300, { actorId: "a8" }),
-        event("decision_requested", 200, { actorId: "a7" }),
-      ],
-    );
-    expect(cue).toEqual({
+  it("needs_control from events picks the latest actorId and tie-breaks by later input order", () => {
+    expect(
+      derivePetCueFromScene(
+        scene({ decisions: [decision("d1")], actors: [actor("a1", { state: "blocked" })] }),
+        [
+          event("decision_requested", 100, { actorId: "a9" }),
+          event("actor_blocked", 300, { actorId: "a8" }),
+          event("decision_requested", 200, { actorId: "a7" }),
+        ],
+      ),
+    ).toEqual({
       kind: "needs_control",
       sourceNodeId: "a8",
       count: 2,
       label: "想听你的看法",
     });
-  });
-
-  it("needs_control tie-breaks relevant events by later input order", () => {
-    const cue = derivePetCueFromScene(scene(), [
-      event("decision_requested", 100, { actorId: "a_first" }),
-      event("actor_blocked", 100, { actorId: "a_later" }),
-    ]);
-    expect(cue).toEqual({
+    expect(
+      derivePetCueFromScene(scene(), [
+        event("decision_requested", 100, { actorId: "a_first" }),
+        event("actor_blocked", 100, { actorId: "a_later" }),
+      ]),
+    ).toEqual({
       kind: "needs_control",
       sourceNodeId: "a_later",
       count: 0,
@@ -654,88 +570,72 @@ describe("derivePetCueFromScene", () => {
   });
 
   it("needs_control falls back from a relevant event without actorId to decision then blocked actor then omitted source", () => {
-    const withDecision = derivePetCueFromScene(scene({ decisions: [decision("d1")] }), [
-      event("actor_blocked", 100),
-    ]);
-    expect(withDecision).toEqual({
+    expect(
+      derivePetCueFromScene(scene({ decisions: [decision("d1")] }), [event("actor_blocked", 100)]),
+    ).toEqual({
       kind: "needs_control",
       sourceNodeId: "d1",
       count: 1,
       label: "想听你的看法",
     });
-
-    const withBlockedActor = derivePetCueFromScene(
-      scene({ actors: [actor("a1", { state: "blocked" })] }),
-      [event("actor_blocked", 100)],
-    );
-    expect(withBlockedActor).toEqual({
+    expect(
+      derivePetCueFromScene(scene({ actors: [actor("a1", { state: "blocked" })] }), [
+        event("actor_blocked", 100),
+      ]),
+    ).toEqual({
       kind: "needs_control",
       sourceNodeId: "a1",
       count: 1,
       label: "想听你的看法",
     });
-
     const bare = derivePetCueFromScene(scene(), [event("actor_blocked", 100)]);
     expect(bare).toEqual({ kind: "needs_control", count: 0, label: "想听你的看法" });
     expect("sourceNodeId" in bare).toBe(false);
-  });
 
-  it("needs_control outranks deliverable_ready, collaborating and working signals", () => {
-    const cue = derivePetCueFromScene(scene({ actors: [actor("a1", { state: "working" })] }), [
-      event("decision_requested", 100, { actorId: "a1" }),
+    const outranked = derivePetCueFromScene(scene({ actors: [actor("a1", { state: "working" })] }), [
+      event("decision_requested", 300, { actorId: "a1" }),
       event("deliverable_ready", 500, { actorId: "a1" }),
       event("actors_collaborating", 400, { actorId: "a1" }),
     ]);
-    expect(cue.kind).toBe("needs_control");
-    expect(cue.sourceNodeId).toBe("a1");
-    expect(cue.count).toBe(0);
+    expect(outranked.kind).toBe("needs_control");
+    expect(outranked.sourceNodeId).toBe("a1");
+    expect(outranked.count).toBe(0);
   });
 
-  it("deliverable_ready when the latest event overall is deliverable_ready", () => {
-    const cue = derivePetCueFromScene(scene({ actors: [actor("a1", { state: "working" })] }), [
-      event("actor_started", 100, { actorId: "a1" }),
-      event("actors_collaborating", 200, { actorId: "a1" }),
-      event("deliverable_ready", 300, { actorId: "a9" }),
-    ]);
-    expect(cue).toEqual({
+  it("deliverable_ready when latest, tie-breaks to later input order, omits sourceNodeId, and is idle when superseded", () => {
+    expect(
+      derivePetCueFromScene(scene({ actors: [actor("a1", { state: "working" })] }), [
+        event("actor_started", 100, { actorId: "a1" }),
+        event("actors_collaborating", 200, { actorId: "a1" }),
+        event("deliverable_ready", 300, { actorId: "a9" }),
+      ]),
+    ).toEqual({
       kind: "deliverable_ready",
       sourceNodeId: "a9",
       count: 1,
       label: "带回好消息",
     });
-  });
-
-  it("deliverable_ready tie-breaks to the later event in input order", () => {
-    const deliverableLast = derivePetCueFromScene(scene(), [
-      event("actor_started", 100, { actorId: "a1" }),
-      event("deliverable_ready", 100, { actorId: "a1" }),
-    ]);
-    expect(deliverableLast.kind).toBe("deliverable_ready");
-
-    const startedLast = derivePetCueFromScene(scene(), [
-      event("deliverable_ready", 100, { actorId: "a1" }),
-      event("actor_started", 100, { actorId: "a1" }),
-    ]);
-    expect(startedLast).toEqual({
-      kind: "working",
-      sourceNodeId: "a1",
-      count: 0,
-      label: "忙碌干活",
-    });
-  });
-
-  it("deliverable_ready only counts as latest, not when superseded by a newer event", () => {
-    const cue = derivePetCueFromScene(scene(), [
-      event("deliverable_ready", 100, { actorId: "a1" }),
-      event("memory_updated", 200),
-    ]);
-    expect(cue).toEqual({ kind: "idle", label: "悠闲待命" });
-  });
-
-  it("deliverable_ready omits sourceNodeId when the event has no actorId", () => {
-    const cue = derivePetCueFromScene(scene(), [event("deliverable_ready", 100)]);
-    expect(cue).toEqual({ kind: "deliverable_ready", count: 1, label: "带回好消息" });
-    expect("sourceNodeId" in cue).toBe(false);
+    expect(
+      derivePetCueFromScene(scene(), [
+        event("actor_started", 100, { actorId: "a1" }),
+        event("deliverable_ready", 100, { actorId: "a1" }),
+      ]).kind,
+    ).toBe("deliverable_ready");
+    expect(
+      derivePetCueFromScene(scene(), [
+        event("deliverable_ready", 100, { actorId: "a1" }),
+        event("actor_started", 100, { actorId: "a1" }),
+      ]),
+    ).toEqual({ kind: "working", sourceNodeId: "a1", count: 0, label: "忙碌干活" });
+    expect(
+      derivePetCueFromScene(scene(), [
+        event("deliverable_ready", 100, { actorId: "a1" }),
+        event("memory_updated", 200),
+      ]),
+    ).toEqual({ kind: "idle", label: "悠闲待命" });
+    const noActor = derivePetCueFromScene(scene(), [event("deliverable_ready", 100)]);
+    expect(noActor).toEqual({ kind: "deliverable_ready", count: 1, label: "带回好消息" });
+    expect("sourceNodeId" in noActor).toBe(false);
   });
 
   it("collaborating outranks working and picks the latest collaborating event actorId then relatedActorId", () => {
@@ -744,72 +644,49 @@ describe("derivePetCueFromScene", () => {
       event("actors_collaborating", 200, { actorId: "a9", relatedActorId: "a8" }),
       event("actor_started", 300, { actorId: "a1" }),
     ]);
-    expect(fromActor).toEqual({
-      kind: "collaborating",
-      sourceNodeId: "a9",
-      label: "团队配合中",
-    });
+    expect(fromActor).toEqual({ kind: "collaborating", sourceNodeId: "a9", label: "团队配合中" });
     expect("count" in fromActor).toBe(false);
 
-    const fromRelated = derivePetCueFromScene(scene(), [
-      event("actors_collaborating", 100, { relatedActorId: "a8" }),
-      event("actors_collaborating", 200, { actorId: "a9" }),
-      event("actors_collaborating", 200, { relatedActorId: "a5" }),
-    ]);
-    expect(fromRelated).toEqual({
-      kind: "collaborating",
-      sourceNodeId: "a5",
-      label: "团队配合中",
-    });
-
+    expect(
+      derivePetCueFromScene(scene(), [
+        event("actors_collaborating", 100, { relatedActorId: "a8" }),
+        event("actors_collaborating", 200, { actorId: "a9" }),
+        event("actors_collaborating", 200, { relatedActorId: "a5" }),
+      ]),
+    ).toEqual({ kind: "collaborating", sourceNodeId: "a5", label: "团队配合中" });
     const bare = derivePetCueFromScene(scene(), [event("actors_collaborating", 100)]);
     expect(bare).toEqual({ kind: "collaborating", label: "团队配合中" });
     expect("sourceNodeId" in bare).toBe(false);
   });
 
-  it("working from running actors picks the first working actor and running count", () => {
-    const cue = derivePetCueFromScene(
-      scene({
-        actors: [
-          actor("a3", { state: "working" }),
-          actor("a1", { state: "idle" }),
-          actor("a2", { state: "working" }),
-        ],
-      }),
-    );
-    expect(cue).toEqual({
-      kind: "working",
-      sourceNodeId: "a2",
-      count: 2,
-      label: "忙碌干活",
-    });
-  });
-
-  it("working from events uses the latest started or progressed event actorId and scene running count", () => {
-    const cue = derivePetCueFromScene(scene(), [
+  it("working from running actors or events picks the latest id and running count without mutating events", () => {
+    expect(
+      derivePetCueFromScene(
+        scene({
+          actors: [
+            actor("a3", { state: "working" }),
+            actor("a1", { state: "idle" }),
+            actor("a2", { state: "working" }),
+          ],
+        }),
+      ),
+    ).toEqual({ kind: "working", sourceNodeId: "a2", count: 2, label: "忙碌干活" });
+    const events = [
+      event("actor_progressed", 200, { actorId: "a2" }),
       event("actor_started", 100, { actorId: "a1" }),
       event("actor_progressed", 300, { actorId: "a3" }),
-      event("actor_progressed", 200, { actorId: "a2" }),
-    ]);
-    expect(cue).toEqual({
+    ];
+    const before = events.map((item) => item.id);
+    expect(derivePetCueFromScene(scene(), events)).toEqual({
       kind: "working",
       sourceNodeId: "a3",
       count: 0,
       label: "忙碌干活",
     });
+    expect(events.map((item) => item.id)).toEqual(before);
 
     const noActor = derivePetCueFromScene(scene(), [event("actor_progressed", 100)]);
     expect(noActor).toEqual({ kind: "working", count: 0, label: "忙碌干活" });
     expect("sourceNodeId" in noActor).toBe(false);
-  });
-
-  it("does not mutate the events array", () => {
-    const events = [
-      event("actor_progressed", 200, { actorId: "a2" }),
-      event("actor_started", 100, { actorId: "a1" }),
-    ];
-    const before = events.map((item) => item.id);
-    derivePetCueFromScene(scene(), events);
-    expect(events.map((item) => item.id)).toEqual(before);
   });
 });

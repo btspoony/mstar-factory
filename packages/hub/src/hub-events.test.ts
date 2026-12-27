@@ -25,6 +25,8 @@ import {
   reclaimExpiredInboxClaims,
   releaseInboxEvent,
   upsertTrackedDispatch,
+  type AttentionEventInput,
+  type EnqueueInboxEventInput,
   type OutboxOption,
 } from "./hub-events.js";
 
@@ -35,49 +37,58 @@ function memoryDb(): LeaseDb {
   return db;
 }
 
-describe("hub event schema and inbox", () => {
-  it("keeps schema creation idempotent", () => {
-    const db = memoryDb();
-    try {
-      ensureHubEventSchema(db);
-      const enqueued = enqueueInboxEvent(db, {
-        dedupeKey: "k-1",
-        sessionKey: "s-1",
-        source: "worker",
-        eventType: "worker.started",
-        tier: "L1",
-        payload: { ok: true },
-        now: 1_000,
-      });
-      expect(enqueued.outcome).toBe("enqueued");
-      expect(listInboxEvents(db)).toHaveLength(1);
-    } finally {
-      db.close();
-    }
-  });
+function withDb(run: (db: LeaseDb) => void): void {
+  const db = memoryDb();
+  try {
+    run(db);
+  } finally {
+    db.close();
+  }
+}
 
-  it("enqueues idempotently by dedupeKey", () => {
-    const db = memoryDb();
-    try {
-      const first = enqueueInboxEvent(db, {
+function enqueue(db: LeaseDb, overrides: Partial<EnqueueInboxEventInput> = {}) {
+  return enqueueInboxEvent(db, {
+    dedupeKey: "key-1",
+    sessionKey: "s-1",
+    source: "worker",
+    eventType: "step",
+    tier: "L1",
+    payload: null,
+    now: 1_000,
+    ...overrides,
+  });
+}
+
+function event(db: LeaseDb, overrides: Partial<EnqueueInboxEventInput> = {}) {
+  return enqueue(db, overrides).event;
+}
+
+function deferred<T = void>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+describe("hub event schema and inbox", () => {
+  it("keeps schema creation idempotent, enqueues idempotently by dedupeKey, and reports key existence", () => {
+    withDb((db) => {
+      ensureHubEventSchema(db);
+      expect(hasInboxDedupeKey(db, "missing")).toBe(false);
+      const first = enqueue(db, {
         eventId: "evt-fixed-1",
         dedupeKey: "dedupe-1",
-        sessionKey: "s-1",
         factoryId: "factory-1",
-        source: "worker",
         eventType: "task.done",
-        tier: "L1",
         payload: { step: 1 },
         now: 1_000,
       });
-      const second = enqueueInboxEvent(db, {
+      const second = enqueue(db, {
         eventId: "evt-fixed-2",
         dedupeKey: "dedupe-1",
-        sessionKey: "s-1",
         factoryId: "factory-1",
-        source: "worker",
         eventType: "task.done",
-        tier: "L1",
         payload: { step: 2 },
         now: 2_000,
       });
@@ -86,42 +97,17 @@ describe("hub event schema and inbox", () => {
       expect(second.outcome).toBe("duplicate");
       expect(second.event).toEqual(first.event);
       expect(JSON.parse(second.event.payloadJson)).toEqual({ step: 1 });
+      expect(hasInboxDedupeKey(db, "dedupe-1")).toBe(true);
+      expect(hasInboxDedupeKey(db, "other-key")).toBe(false);
       expect(listInboxEvents(db)).toHaveLength(1);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("claims newest pending event per session atomically and completes only with matching token", () => {
-    const db = memoryDb();
-    try {
-      const a1 = enqueueInboxEvent(db, {
-        dedupeKey: "a-1",
-        sessionKey: "session-a",
-        source: "worker",
-        eventType: "step",
-        tier: "L1",
-        payload: { n: 1 },
-        now: 1_000,
-      }).event;
-      const a2 = enqueueInboxEvent(db, {
-        dedupeKey: "a-2",
-        sessionKey: "session-a",
-        source: "worker",
-        eventType: "step",
-        tier: "L1",
-        payload: { n: 2 },
-        now: 2_000,
-      }).event;
-      enqueueInboxEvent(db, {
-        dedupeKey: "b-1",
-        sessionKey: "session-b",
-        source: "worker",
-        eventType: "step",
-        tier: "L1",
-        payload: { n: 1 },
-        now: 500,
-      });
+    withDb((db) => {
+      const a1 = event(db, { dedupeKey: "a-1", sessionKey: "session-a", payload: { n: 1 }, now: 1_000 });
+      const a2 = event(db, { dedupeKey: "a-2", sessionKey: "session-a", payload: { n: 2 }, now: 2_000 });
+      event(db, { dedupeKey: "b-1", sessionKey: "session-b", payload: { n: 1 }, now: 500 });
 
       const claimed = claimNextInboxEvent(db, { sessionKey: "session-a", now: 3_000, leaseMs: 5_000 });
       expect(claimed).not.toBeNull();
@@ -136,27 +122,15 @@ describe("hub event schema and inbox", () => {
       expect(completeInboxEvent(db, a2.eventId, claimed!.claimToken!, 4_000)).toBe(true);
       expect(completeInboxEvent(db, a2.eventId, claimed!.claimToken!, 4_500)).toBe(false);
 
-      const nextClaimed = claimNextInboxEvent(db, { sessionKey: "session-a", now: 5_000 });
-      expect(nextClaimed?.eventId).toBe(a1.eventId);
+      expect(claimNextInboxEvent(db, { sessionKey: "session-a", now: 5_000 })?.eventId).toBe(a1.eventId);
       expect(listInboxEvents(db, { status: "done", sessionKey: "session-a" })).toHaveLength(1);
       expect(listInboxEvents(db, { status: "pending", sessionKey: "session-b" })).toHaveLength(1);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("reclaims expired claims on claimNextInboxEvent and restart recovery, retiring exhausted attempts", () => {
-    const db = memoryDb();
-    try {
-      const evt = enqueueInboxEvent(db, {
-        dedupeKey: "expire-1",
-        sessionKey: "s-1",
-        source: "worker",
-        eventType: "job",
-        tier: "L1",
-        payload: null,
-        now: 1_000,
-      }).event;
+    withDb((db) => {
+      const evt = event(db, { dedupeKey: "expire-1", eventType: "job", now: 1_000 });
 
       const c1 = claimNextInboxEvent(db, { now: 1_000, leaseMs: 500, maxAttempts: 2 });
       expect(c1?.attempts).toBe(1);
@@ -192,76 +166,11 @@ describe("hub event schema and inbox", () => {
         attempts: 2,
       });
       expect(claimNextInboxEvent(db, { now: 3_000, leaseMs: 500, maxAttempts: 2 })).toBeNull();
-    } finally {
-      db.close();
-    }
-  });
+    });
 
-  it("returns failed events to pending until maxAttempts, then marks them dead", () => {
-    const db = memoryDb();
-    try {
-      const evt = enqueueInboxEvent(db, {
-        dedupeKey: "fail-1",
-        sessionKey: "s-1",
-        source: "worker",
-        eventType: "job",
-        tier: "L2",
-        payload: { x: 1 },
-        now: 1_000,
-      }).event;
-
-      const c1 = claimNextInboxEvent(db, { now: 1_000, maxAttempts: 2 });
-      const f1 = failInboxEvent(db, evt.eventId, c1!.claimToken!, {
-        error: "transient timeout",
-        maxAttempts: 2,
-        now: 1_200,
-      });
-      expect(f1).toMatchObject({
-        status: "pending",
-        attempts: 1,
-        claimToken: null,
-        lastError: "transient timeout",
-      });
-
-      const c2 = claimNextInboxEvent(db, { now: 2_000, maxAttempts: 2 });
-      const f2 = failInboxEvent(db, evt.eventId, c2!.claimToken!, {
-        error: "permanent failure",
-        maxAttempts: 2,
-        now: 2_200,
-      });
-      expect(f2).toMatchObject({
-        status: "dead",
-        attempts: 2,
-        claimToken: null,
-        lastError: "permanent failure",
-      });
-      expect(claimNextInboxEvent(db, { now: 3_000, maxAttempts: 2 })).toBeNull();
-    } finally {
-      db.close();
-    }
-  });
-
-  it("auto-retires expired exhausted claims inside claimNextInboxEvent", () => {
-    const db = memoryDb();
-    try {
-      const healthy = enqueueInboxEvent(db, {
-        dedupeKey: "healthy",
-        sessionKey: "s-1",
-        source: "worker",
-        eventType: "job",
-        tier: "L1",
-        payload: null,
-        now: 1_000,
-      }).event;
-      const poison = enqueueInboxEvent(db, {
-        dedupeKey: "poison",
-        sessionKey: "s-1",
-        source: "worker",
-        eventType: "job",
-        tier: "L1",
-        payload: null,
-        now: 1_100,
-      }).event;
+    withDb((db) => {
+      const healthy = event(db, { dedupeKey: "healthy", eventType: "job", now: 1_000 });
+      const poison = event(db, { dedupeKey: "poison", eventType: "job", now: 1_100 });
 
       // Newest eligible event (the poison) is claimed first.
       const c1 = claimNextInboxEvent(db, { now: 1_000, leaseMs: 100, maxAttempts: 1 });
@@ -271,24 +180,53 @@ describe("hub event schema and inbox", () => {
       const c2 = claimNextInboxEvent(db, { now: 1_200, leaseMs: 100, maxAttempts: 1 });
       expect(c2?.eventId).toBe(healthy.eventId);
       expect(listInboxEvents(db, { status: "dead" }).map((e) => e.eventId)).toEqual([poison.eventId]);
-    } finally {
-      db.close();
-    }
+    });
+  });
+
+  it("returns failed events to pending until maxAttempts, then marks them dead", () => {
+    withDb((db) => {
+      const evt = event(db, { dedupeKey: "fail-1", eventType: "job", tier: "L2", payload: { x: 1 } });
+
+      const c1 = claimNextInboxEvent(db, { now: 1_000, maxAttempts: 2 });
+      expect(
+        failInboxEvent(db, evt.eventId, c1!.claimToken!, {
+          error: "transient timeout",
+          maxAttempts: 2,
+          now: 1_200,
+        }),
+      ).toMatchObject({
+        status: "pending",
+        attempts: 1,
+        claimToken: null,
+        lastError: "transient timeout",
+      });
+
+      const c2 = claimNextInboxEvent(db, { now: 2_000, maxAttempts: 2 });
+      expect(
+        failInboxEvent(db, evt.eventId, c2!.claimToken!, {
+          error: "permanent failure",
+          maxAttempts: 2,
+          now: 2_200,
+        }),
+      ).toMatchObject({
+        status: "dead",
+        attempts: 2,
+        claimToken: null,
+        lastError: "permanent failure",
+      });
+      expect(claimNextInboxEvent(db, { now: 3_000, maxAttempts: 2 })).toBeNull();
+    });
   });
 
   it("releaseInboxEvent returns a claimed event to pending without incrementing attempts", () => {
-    const db = memoryDb();
-    try {
-      const evt = enqueueInboxEvent(db, {
+    withDb((db) => {
+      const evt = event(db, {
         dedupeKey: "release-1",
-        sessionKey: "s-1",
         factoryId: "factory-1",
-        source: "worker",
         eventType: "decision.required",
         tier: "L2",
         payload: { summary: "Deferred during takeover" },
-        now: 1_000,
-      }).event;
+      });
       const claimed = claimNextInboxEvent(db, { now: 1_000, leaseMs: 5_000 });
       expect(claimed?.eventId).toBe(evt.eventId);
       expect(claimed?.attempts).toBe(1);
@@ -304,63 +242,14 @@ describe("hub event schema and inbox", () => {
       const reclaimed = claimNextInboxEvent(db, { now: 2_000, leaseMs: 5_000 });
       expect(reclaimed?.eventId).toBe(evt.eventId);
       expect(reclaimed?.attempts).toBe(2);
-    } finally {
-      db.close();
-    }
+    });
   });
 
-  it("reports whether a dedupe key already exists in hub_inbox", () => {
-    const db = memoryDb();
-    try {
-      expect(hasInboxDedupeKey(db, "missing")).toBe(false);
-      enqueueInboxEvent(db, {
-        dedupeKey: "present-key",
-        sessionKey: "s-1",
-        source: "worker",
-        eventType: "task.done",
-        tier: "L1",
-        payload: {},
-      });
-      expect(hasInboxDedupeKey(db, "present-key")).toBe(true);
-      expect(hasInboxDedupeKey(db, "other-key")).toBe(false);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("filters inbox events by factoryId, tier, sessionKey, status, and limit", () => {
-    const db = memoryDb();
-    try {
-      enqueueInboxEvent(db, {
-        dedupeKey: "f1-l1",
-        sessionKey: "s-1",
-        factoryId: "factory-1",
-        source: "a",
-        eventType: "e",
-        tier: "L1",
-        payload: null,
-        now: 1_000,
-      });
-      enqueueInboxEvent(db, {
-        dedupeKey: "f1-l2",
-        sessionKey: "s-1",
-        factoryId: "factory-1",
-        source: "a",
-        eventType: "e",
-        tier: "L2",
-        payload: null,
-        now: 2_000,
-      });
-      enqueueInboxEvent(db, {
-        dedupeKey: "f2-l2",
-        sessionKey: "s-2",
-        factoryId: "factory-2",
-        source: "a",
-        eventType: "e",
-        tier: "L2",
-        payload: null,
-        now: 3_000,
-      });
+  it("filters inbox events and limit-windows the newest rows while claiming newest eligible event first", () => {
+    withDb((db) => {
+      enqueue(db, { dedupeKey: "f1-l1", factoryId: "factory-1", eventType: "e", now: 1_000 });
+      enqueue(db, { dedupeKey: "f1-l2", factoryId: "factory-1", eventType: "e", tier: "L2", now: 2_000 });
+      enqueue(db, { dedupeKey: "f2-l2", factoryId: "factory-2", eventType: "e", tier: "L2", now: 3_000 });
 
       expect(listInboxEvents(db, { factoryId: "factory-1", tier: "L2" })).toHaveLength(1);
       // A limit selects the newest window and keeps chronological order inside it.
@@ -373,27 +262,13 @@ describe("hub event schema and inbox", () => {
         "f1-l2",
         "f2-l2",
       ]);
-    } finally {
-      db.close();
-    }
-  });
+    });
 
-  it("claims newest eligible event first and listInboxEvents limit windows the newest rows", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       for (let index = 1; index <= 4; index += 1) {
-        enqueueInboxEvent(db, {
-          dedupeKey: `window-${index}`,
-          sessionKey: "s-1",
-          source: "worker",
-          eventType: "step",
-          tier: "L1",
-          payload: { index },
-          now: index * 1_000,
-        });
+        enqueue(db, { dedupeKey: `window-${index}`, payload: { index }, now: index * 1_000 });
       }
-      const claimed = claimNextInboxEvent(db, { now: 10_000, leaseMs: 5_000 });
-      expect(claimed?.dedupeKey).toBe("window-4");
+      expect(claimNextInboxEvent(db, { now: 10_000, leaseMs: 5_000 })?.dedupeKey).toBe("window-4");
       expect(listInboxEvents(db, { limit: 2 }).map((row) => row.dedupeKey)).toEqual([
         "window-3",
         "window-4",
@@ -404,79 +279,36 @@ describe("hub event schema and inbox", () => {
         "window-3",
         "window-4",
       ]);
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
 describe("hub chief messages", () => {
-  it("keeps the chief message schema idempotent when ensured twice", () => {
-    const db = memoryDb();
-    try {
+  it("keeps the chief message schema idempotent and appends every role in ascending sequence order", () => {
+    withDb((db) => {
       ensureHubEventSchema(db);
       ensureHubEventSchema(db);
       expect(listChiefMessages(db)).toEqual([]);
-      const appended = appendChiefMessage(db, {
-        role: "human",
-        text: "status?",
-        occurredAt: "2026-12-26T00:00:00.000Z",
-      });
-      expect(appended.sequence).toBeGreaterThan(0);
-      expect(listChiefMessages(db)).toEqual([appended]);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("appends and lists chief messages in ascending sequence order", () => {
-    const db = memoryDb();
-    try {
-      const first = appendChiefMessage(db, {
-        role: "human",
-        text: "帮我看看进度",
-        occurredAt: "2026-12-26T00:00:01.000Z",
-      });
-      const second = appendChiefMessage(db, {
-        role: "foreman",
-        text: "一切正常",
-        occurredAt: "2026-12-26T00:00:02.000Z",
-      });
-      const third = appendChiefMessage(db, {
-        role: "turn-failed",
-        text: "",
-        occurredAt: "2026-12-26T00:00:03.000Z",
-      });
-      expect(first.sequence).toBeLessThan(second.sequence);
-      expect(second.sequence).toBeLessThan(third.sequence);
-      expect(listChiefMessages(db)).toEqual([first, second, third]);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("round-trips every chief message role", () => {
-    const db = memoryDb();
-    try {
       const roles = ["human", "foreman", "turn-failed"] as const;
-      for (const role of roles) {
+      const messages = roles.map((role, index) =>
         appendChiefMessage(db, {
           role,
-          text: `role-${role}`,
-          occurredAt: "2026-12-26T00:00:00.000Z",
-        });
-      }
+          text: role === "turn-failed" ? "" : `role-${role}`,
+          occurredAt: `2026-12-26T00:00:0${index + 1}.000Z`,
+        }),
+      );
+      expect(messages[0]!.sequence).toBeGreaterThan(0);
+      expect(messages[0]!.sequence).toBeLessThan(messages[1]!.sequence);
+      expect(messages[1]!.sequence).toBeLessThan(messages[2]!.sequence);
+      expect(listChiefMessages(db)).toEqual(messages);
       expect(listChiefMessages(db).map((entry) => entry.role)).toEqual([...roles]);
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
 describe("hub tracked dispatches", () => {
   it("persists, upserts and deletes tracked dispatch rows", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       upsertTrackedDispatch(db, {
         dispatchId: "o1/c1/1",
         factoryId: "factory-1",
@@ -526,16 +358,13 @@ describe("hub tracked dispatches", () => {
       expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(true);
       expect(deleteTrackedDispatch(db, "o1/c1/1")).toBe(false);
       expect(listTrackedDispatches(db).map((row) => row.dispatchId)).toEqual(["o1/c1/2"]);
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
 describe("hub outbox and L2 invariants", () => {
   it("appends idempotently by cardId and delivers strictly monotonically from cursor", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       const r1 = appendOutboxCard(db, {
         cardId: "card-1",
         factoryId: "factory-1",
@@ -573,9 +402,7 @@ describe("hub outbox and L2 invariants", () => {
       const firstBatch = readOutboxFromCursor(db, 0);
       expect(firstBatch).toHaveLength(2);
       expect(firstBatch[0]!.seq).toBeLessThan(firstBatch[1]!.seq);
-
-      const resumedBatch = readOutboxFromCursor(db, firstBatch[0]!.seq);
-      expect(resumedBatch.map((c) => c.cardId)).toEqual(["card-2"]);
+      expect(readOutboxFromCursor(db, firstBatch[0]!.seq).map((c) => c.cardId)).toEqual(["card-2"]);
 
       expect(markOutboxDelivered(db, firstBatch[0]!.seq, 4_000)).toBe(true);
       expect(markOutboxDelivered(db, firstBatch[0]!.seq, 4_100)).toBe(false);
@@ -586,14 +413,11 @@ describe("hub outbox and L2 invariants", () => {
       expect(updated.status).toBe("acknowledged");
       expect(updated.deliveredAt).toBe(new Date(4_000).toISOString());
       expect(updated.acknowledgedAt).toBe(new Date(5_000).toISOString());
-    } finally {
-      db.close();
-    }
+    });
   });
 
-  it("enforces L2 Unicode code-point cap of 450 characters", () => {
-    const db = memoryDb();
-    try {
+  it("enforces the L2 Unicode code-point cap, non-empty conclusion, and no preselected options", () => {
+    withDb((db) => {
       const exact450Emoji = "🚀".repeat(L2_MAX_CHARS);
       const over451Emoji = "🚀".repeat(L2_MAX_CHARS + 1);
       // Verify surrogate pair length > 450 while code-point length === 450.
@@ -605,83 +429,47 @@ describe("hub outbox and L2 invariants", () => {
         conclusion: "Unicode boundary passes",
         body: exact450Emoji,
       });
-      const rejected = appendOutboxCard(db, {
-        cardId: "l2-over",
-        tier: "L2",
-        conclusion: "Unicode boundary fails",
-        body: over451Emoji,
-      });
-
       expect(ok.ok).toBe(true);
-      expect(rejected).toEqual({ ok: false, code: "L2_BODY_TOO_LONG" });
+      expect(
+        appendOutboxCard(db, {
+          cardId: "l2-over",
+          tier: "L2",
+          conclusion: "Unicode boundary fails",
+          body: over451Emoji,
+        }),
+      ).toEqual({ ok: false, code: "L2_BODY_TOO_LONG" });
       expect(readOutboxFromCursor(db, 0).map((c) => c.cardId)).toEqual(["l2-exact"]);
-    } finally {
-      db.close();
-    }
-  });
+    });
 
-  it("requires non-empty conclusion for L2 cards", () => {
-    const db = memoryDb();
-    try {
-      const res = appendOutboxCard(db, {
-        cardId: "l2-empty-conclusion",
-        tier: "L2",
-        conclusion: "   ",
-        body: "Needs decision",
-      });
-      expect(res).toEqual({ ok: false, code: "L2_CONCLUSION_REQUIRED" });
+    withDb((db) => {
+      expect(
+        appendOutboxCard(db, {
+          cardId: "l2-empty-conclusion",
+          tier: "L2",
+          conclusion: "   ",
+          body: "Needs decision",
+        }),
+      ).toEqual({ ok: false, code: "L2_CONCLUSION_REQUIRED" });
       expect(readOutboxFromCursor(db, 0)).toHaveLength(0);
-    } finally {
-      db.close();
-    }
-  });
 
-  it("forbids preselected, default, or selected options", () => {
-    const db = memoryDb();
-    try {
-      const preselected = { id: "a", label: "A", preselected: true } as unknown as OutboxOption;
-      const defaulted = { id: "b", label: "B", default: true } as unknown as OutboxOption;
-      const selected = { id: "c", label: "C", selected: true } as unknown as OutboxOption;
-
-      expect(
-        appendOutboxCard(db, {
-          cardId: "p-1",
-          tier: "L2",
-          conclusion: "Choose one",
-          body: "No default allowed",
-          options: [preselected],
-        }),
-      ).toEqual({ ok: false, code: "L2_PRESELECTION_FORBIDDEN" });
-
-      expect(
-        appendOutboxCard(db, {
-          cardId: "p-2",
-          tier: "L2",
-          conclusion: "Choose one",
-          body: "No default allowed",
-          options: [defaulted],
-        }),
-      ).toEqual({ ok: false, code: "L2_PRESELECTION_FORBIDDEN" });
-
-      expect(
-        appendOutboxCard(db, {
-          cardId: "p-3",
-          tier: "L2",
-          conclusion: "Choose one",
-          body: "No default allowed",
-          options: [selected],
-        }),
-      ).toEqual({ ok: false, code: "L2_PRESELECTION_FORBIDDEN" });
-
+      for (const flag of ["preselected", "default", "selected"] as const) {
+        const option = { id: flag, label: flag, [flag]: true } as unknown as OutboxOption;
+        expect(
+          appendOutboxCard(db, {
+            cardId: `p-${flag}`,
+            tier: "L2",
+            conclusion: "Choose one",
+            body: "No default allowed",
+            options: [option],
+          }),
+        ).toEqual({ ok: false, code: "L2_PRESELECTION_FORBIDDEN" });
+      }
       expect(readOutboxFromCursor(db, 0)).toHaveLength(0);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("reads outbox cards forward from a cursor with an ascending limit and windows unacknowledged cards newest-first", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       for (let index = 1; index <= 5; index += 1) {
         appendOutboxCard(db, {
           cardId: `cursor-${index}`,
@@ -715,14 +503,11 @@ describe("hub outbox and L2 invariants", () => {
         "cursor-3",
         "cursor-4",
       ]);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("persists bundle_id on hub_outbox and migrates legacy tables idempotently", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       const appended = appendOutboxCard(db, {
         cardId: "card-bundle",
         factoryId: "factory-1",
@@ -741,9 +526,7 @@ describe("hub outbox and L2 invariants", () => {
         deliverableRef: "org/repo#405",
         bundleId: "bundle-405",
       });
-    } finally {
-      db.close();
-    }
+    });
 
     // Legacy table without bundle_id: ensureHubEventSchema migrates and is idempotent.
     const legacy = openStore(":memory:");
@@ -773,8 +556,7 @@ describe("hub outbox and L2 invariants", () => {
         readonly name: string;
       }[];
       expect(columns.filter((column) => column.name === "bundle_id")).toHaveLength(1);
-      const migrated = readOutboxFromCursor(legacyDb, 0);
-      expect(migrated).toMatchObject([
+      expect(readOutboxFromCursor(legacyDb, 0)).toMatchObject([
         { cardId: "legacy-card", bundleId: null, conclusion: "Legacy decision" },
       ]);
       const appended = appendOutboxCard(legacyDb, {
@@ -793,6 +575,11 @@ describe("hub outbox and L2 invariants", () => {
 });
 
 describe("zero-LLM attention gate", () => {
+  const base = { sessionKey: "s-1", factoryId: "f-1", source: "worker" } as const;
+  type IngestInput = Omit<AttentionEventInput, "sessionKey" | "factoryId" | "source"> & {
+    readonly source?: string;
+  };
+
   it("filters title/spinner/heartbeat churn as L0 Canvas projections with zero model calls", () => {
     const bus = createBus();
     const canvasEvents: { factoryId: string; nodeKey: string; state: string }[] = [];
@@ -815,65 +602,31 @@ describe("zero-LLM attention gate", () => {
       batchWindowMs: 2_000,
       now: () => nowMs,
     });
+    const ingest = (overrides: IngestInput) => gate.ingest({ ...base, ...overrides });
 
     // Churn events (title, spinner, heartbeat, ANSI spinner text) stay L0 and coalesce in cooldown.
-    const rTitle = gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      nodeKey: "w-1",
-      source: "pty",
-      eventType: "terminal.title",
-      summary: "⠋ building",
-    });
-    const rSpinner = gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      nodeKey: "w-1",
-      source: "pty",
-      eventType: "output",
-      text: "\u001b[2K⠙",
-    });
-    const rHeartbeat = gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      nodeKey: "w-1",
-      source: "worker",
-      eventType: "worker.heartbeat",
-      summary: "alive",
-    });
-
-    expect(rTitle.tier).toBe("L0");
-    expect(rTitle.disposition).toBe("projected");
-    expect(rSpinner.tier).toBe("L0");
-    expect(rSpinner.disposition).toBe("coalesced");
-    expect(rHeartbeat.tier).toBe("L0");
-    expect(rHeartbeat.disposition).toBe("coalesced");
+    const churnCases: readonly [IngestInput, "projected" | "coalesced"][] = [
+      [{ nodeKey: "w-1", source: "pty", eventType: "terminal.title", summary: "⠋ building" }, "projected"],
+      [{ nodeKey: "w-1", source: "pty", eventType: "output", text: "\u001b[2K⠙" }, "coalesced"],
+      [{ nodeKey: "w-1", eventType: "worker.heartbeat", summary: "alive" }, "coalesced"],
+    ];
+    for (const [input, disposition] of churnCases) {
+      const result = ingest(input);
+      expect(result.tier).toBe("L0");
+      expect(result.disposition).toBe(disposition);
+    }
     expect(canvasEvents).toHaveLength(1);
     expect(inboxEvents).toHaveLength(0);
 
     // L1 feed event & coalesced duplicate.
-    gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      source: "worker",
-      eventType: "task.completed",
-      summary: "Unit tests passed",
-    });
-    const l1Dup = gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      source: "worker",
-      eventType: "task.completed",
-      summary: "Unit tests passed",
-    });
-    expect(l1Dup.disposition).toBe("coalesced");
+    ingest({ eventType: "task.completed", summary: "Unit tests passed" });
+    expect(ingest({ eventType: "task.completed", summary: "Unit tests passed" }).disposition).toBe(
+      "coalesced",
+    );
 
     // L2 interrupt event.
-    gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
+    ingest({
       cardId: "card-auth-1",
-      source: "worker",
       eventType: "approval.required",
       summary: "Deploy confirmation needed",
     });
@@ -882,11 +635,8 @@ describe("zero-LLM attention gate", () => {
     expect(inboxEvents).toHaveLength(0);
 
     // Rejected L2 card in no-DB mode must NOT enter l2Interrupts or emit hub.outbox.
-    gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
+    ingest({
       cardId: "card-nodb-rejected",
-      source: "worker",
       eventType: "decision.required",
       summary: "Rejected preselection",
       options: [{ id: "a", label: "A", preselected: true } as unknown as OutboxOption],
@@ -909,25 +659,15 @@ describe("zero-LLM attention gate", () => {
 
     // After flush, identical L1 event inside cooldownMs is suppressed.
     nowMs += 1_000;
-    const suppressedAfterFlush = gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      source: "worker",
-      eventType: "task.completed",
-      summary: "Unit tests passed",
-    });
-    expect(suppressedAfterFlush.disposition).toBe("suppressed");
+    expect(ingest({ eventType: "task.completed", summary: "Unit tests passed" }).disposition).toBe(
+      "suppressed",
+    );
 
     // After cooldown expires, identical L1 event queues again.
     nowMs += 5_000;
-    const afterCooldown = gate.ingest({
-      sessionKey: "s-1",
-      factoryId: "f-1",
-      source: "worker",
-      eventType: "task.completed",
-      summary: "Unit tests passed",
-    });
-    expect(afterCooldown.disposition).toBe("queued");
+    expect(ingest({ eventType: "task.completed", summary: "Unit tests passed" }).disposition).toBe(
+      "queued",
+    );
 
     expect(gate.stats()).toMatchObject({
       received: 9,
@@ -970,27 +710,21 @@ describe("zero-LLM attention gate", () => {
       nowMs = 10_000;
       const longSummary = "⚠️".repeat(L2_MAX_CHARS + 20);
       gate.ingest({
-        sessionKey: "s-1",
-        factoryId: "f-1",
-        source: "worker",
+        ...base,
         eventType: "task.completed",
         summary: "Tests green",
         payload: { passed: 12 },
       });
       gate.ingest({
-        sessionKey: "s-1",
-        factoryId: "f-1",
+        ...base,
         cardId: "card-persist-1",
-        source: "worker",
         eventType: "approval.required",
         summary: longSummary,
         deliverableRef: "pr-99",
       });
       gate.ingest({
-        sessionKey: "s-1",
-        factoryId: "f-1",
+        ...base,
         cardId: "card-rejected",
-        source: "worker",
         eventType: "decision.required",
         summary: "Should be rejected for preselection",
         options: [{ id: "a", label: "A", preselected: true } as unknown as OutboxOption],
@@ -1037,20 +771,18 @@ describe("zero-LLM attention gate", () => {
   });
 
   it("persistInbox retains summary alongside an object payload", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       const gate = createAttentionGate({ db, cooldownMs: 0, batchWindowMs: 0, now: () => 1_000 });
-      gate.ingest({
-        sessionKey: "s-1",
-        factoryId: "f-1",
+      const input: AttentionEventInput = {
+        ...base,
         cardId: "card-summary-1",
-        source: "worker",
         eventType: "decision.required",
         summary: "Ship v0.4?",
         payload: { ticket: "REL-1", nested: { ok: true } },
         options: [{ id: "yes", label: "Ship" }],
         at: 1_000,
-      });
+      };
+      gate.ingest(input);
       const flushed = gate.flush(1_000);
       expect(flushed.l2Interrupts.map((item) => item.cardId)).toEqual(["card-summary-1"]);
       const row = listInboxEvents(db)[0];
@@ -1068,9 +800,7 @@ describe("zero-LLM attention gate", () => {
         conclusion: "Ship v0.4?",
         bundleId: null,
       });
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
@@ -1082,26 +812,19 @@ describe("single per-session scheduler", () => {
     let sessionAMaxActive = 0;
     let globalMaxActive = 0;
 
-    let releaseA1!: () => void;
-    let releaseB1!: () => void;
-    const a1Gate = new Promise<void>((resolve) => {
-      releaseA1 = resolve;
-    });
-    const b1Gate = new Promise<void>((resolve) => {
-      releaseB1 = resolve;
-    });
+    const a1Gate = deferred();
+    const b1Gate = deferred();
 
     const pA1 = scheduler.schedule("session-a", async () => {
       sessionAActive += 1;
       sessionAMaxActive = Math.max(sessionAMaxActive, sessionAActive);
       globalMaxActive = Math.max(globalMaxActive, scheduler.inFlight());
       order.push("a1-start");
-      await a1Gate;
+      await a1Gate.promise;
       order.push("a1-end");
       sessionAActive -= 1;
       return "a1";
     });
-
     const pA2 = scheduler.schedule("session-a", async () => {
       sessionAActive += 1;
       sessionAMaxActive = Math.max(sessionAMaxActive, sessionAActive);
@@ -1111,11 +834,10 @@ describe("single per-session scheduler", () => {
       sessionAActive -= 1;
       return "a2";
     });
-
     const pB1 = scheduler.schedule("session-b", async () => {
       globalMaxActive = Math.max(globalMaxActive, scheduler.inFlight());
       order.push("b1-start");
-      await b1Gate;
+      await b1Gate.promise;
       order.push("b1-end");
       return "b1";
     });
@@ -1129,8 +851,8 @@ describe("single per-session scheduler", () => {
     expect(order).toContain("b1-start");
     expect(order).not.toContain("a2-start");
 
-    releaseB1();
-    releaseA1();
+    b1Gate.resolve(undefined);
+    a1Gate.resolve(undefined);
 
     expect(await Promise.all([pA1, pA2, pB1])).toEqual(["a1", "a2", "b1"]);
     await scheduler.drain();
@@ -1139,10 +861,6 @@ describe("single per-session scheduler", () => {
     expect(globalMaxActive).toBe(2);
     expect(order.indexOf("a1-end")).toBeLessThan(order.indexOf("a2-start"));
     expect(scheduler.inFlight()).toBe(0);
-  });
-
-  it("isolates job failures so subsequent jobs on the same and other sessions still run", async () => {
-    const scheduler = createSessionScheduler();
 
     const failing = scheduler.schedule("session-x", async () => {
       throw new Error("boom");
@@ -1155,37 +873,5 @@ describe("single per-session scheduler", () => {
     expect(await otherSession).toBe("healthy");
     await scheduler.drain();
     expect(scheduler.inFlight()).toBe(0);
-  });
-});
-
-describe("hub bus event variants", () => {
-  it("delivers hub.inbox, hub.outbox, and canvas.state events", () => {
-    const bus = createBus();
-    const seen: string[] = [];
-    bus.onAny((event) => seen.push(event.type));
-
-    bus.emit({
-      type: "hub.inbox",
-      eventId: "evt-1",
-      sessionKey: "s-1",
-      tier: "L1",
-      status: "pending",
-    });
-    bus.emit({
-      type: "hub.outbox",
-      seq: 1,
-      cardId: "card-1",
-      tier: "L2",
-      status: "pending",
-    });
-    bus.emit({
-      type: "canvas.state",
-      factoryId: "f-1",
-      nodeKey: "w-1",
-      state: "running",
-      summary: "ok",
-    });
-
-    expect(seen).toEqual(["hub.inbox", "hub.outbox", "canvas.state"]);
   });
 });

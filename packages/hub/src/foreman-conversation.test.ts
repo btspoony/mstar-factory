@@ -32,30 +32,34 @@ function entry(
   };
 }
 
+const projectedEntry = (sequence: number, role: string, text: string) => ({
+  sequence,
+  occurredAt: AT,
+  role,
+  text,
+});
+
 describe("foreman conversation projection", () => {
-  it("maps a human row", () => {
+  it("maps a human row and the reply of that turn to human and foreman", () => {
     expect(projectConversation([entry(1, "human", "hello there", TURN)])).toEqual({
       ok: true,
-      entries: [{ sequence: 1, occurredAt: AT, role: "human", text: "hello there" }],
+      entries: [projectedEntry(1, "human", "hello there")],
     });
-  });
-
-  it("maps the reply of that turn to foreman", () => {
-    const projected = projectConversation([
-      entry(1, "human", "hello", TURN),
-      entry(2, "reply", "hi back", TURN),
-    ]);
-
-    expect(projected).toEqual({
+    expect(
+      projectConversation([
+        entry(1, "human", "hello", TURN),
+        entry(2, "reply", "hi back", TURN),
+      ]),
+    ).toEqual({
       ok: true,
       entries: [
-        { sequence: 1, occurredAt: AT, role: "human", text: "hello" },
-        { sequence: 2, occurredAt: AT, role: "foreman", text: "hi back" },
+        projectedEntry(1, "human", "hello"),
+        projectedEntry(2, "foreman", "hi back"),
       ],
     });
   });
 
-  it("maps an aborted-turn outcome to turn-failed", () => {
+  it("maps an aborted-turn outcome to turn-failed and refuses an orphan aborted outcome", () => {
     expect(
       projectConversation([
         entry(1, "human", "hello", TURN),
@@ -64,42 +68,42 @@ describe("foreman conversation projection", () => {
     ).toEqual({
       ok: true,
       entries: [
-        { sequence: 1, occurredAt: AT, role: "human", text: "hello" },
+        projectedEntry(1, "human", "hello"),
         // The panel owns the failure copy; the entry carries no stored text.
-        { sequence: 2, occurredAt: AT, role: "turn-failed", text: "" },
+        projectedEntry(2, "turn-failed", ""),
       ],
     });
 
-    // An aborted outcome belongs to a human row, or the read refuses it.
     expect(projectConversation([entry(2, "outcome", OUTCOME_TURN_ABORTED, TURN)])).toEqual({
       ok: false,
       reason: "malformed-store",
       sequence: 2,
     });
+
+    const ascending = projectConversation([
+      entry(5, "human", "first", TURN),
+      entry(6, "reply", "second", TURN),
+      entry(7, "outcome", OUTCOME_TURN_ABORTED, TURN),
+    ]);
+    expect(ascending.ok).toBe(true);
+    if (ascending.ok) {
+      expect(ascending.entries.map((projectedEntry) => projectedEntry.sequence)).toEqual([5, 6, 7]);
+    }
   });
 
-  it("skips event rows", () => {
+  it("skips event rows, wake replies and wake outcomes, and rotation outcomes", () => {
     expect(
       projectConversation([
         entry(1, "event", EVENT_TEXT),
         entry(2, "human", "hello", TURN),
       ]),
-    ).toEqual({
-      ok: true,
-      entries: [{ sequence: 2, occurredAt: AT, role: "human", text: "hello" }],
-    });
-  });
-
-  it("skips wake replies and wake outcomes", () => {
+    ).toEqual({ ok: true, entries: [projectedEntry(2, "human", "hello")] });
     expect(
       projectConversation([
         entry(1, "reply", "wake reply"),
         entry(2, "outcome", OUTCOME_SEALED),
       ]),
     ).toEqual({ ok: true, entries: [] });
-  });
-
-  it("skips rotation outcomes", () => {
     expect(
       projectConversation([
         entry(1, "outcome", OUTCOME_ROTATED["idle-bound"]),
@@ -108,15 +112,20 @@ describe("foreman conversation projection", () => {
     ).toEqual({ ok: true, entries: [] });
   });
 
-  it("refuses an outcome outside the allow-list", () => {
+  it("refuses an outcome outside the allow-list, a credential-shaped human text, and a non-instant timestamp", () => {
     expect(projectConversation([entry(3, "outcome", "something else")])).toEqual({
       ok: false,
       reason: "malformed-store",
       sequence: 3,
     });
-  });
 
-  it("refuses a non-instant occurredAt on every projected and excluded row", () => {
+    const sentinel = `sk-${"a".repeat(20)}`;
+    expect(projectConversation([entry(1, "human", `credential ${sentinel}`, TURN)])).toEqual({
+      ok: false,
+      reason: "malformed-store",
+      sequence: 1,
+    });
+
     // The timeline refuses these same rows: one store cannot be malformed for one read only.
     const at = "2026-02-30T09:00:00.000Z";
     const cases = [
@@ -125,7 +134,6 @@ describe("foreman conversation projection", () => {
       [entry(1, "human", "hello", TURN), entry(2, "outcome", OUTCOME_TURN_ABORTED, TURN, at)],
       [entry(1, "outcome", OUTCOME_SEALED, undefined, at)],
     ];
-
     for (const rows of cases) {
       expect(projectConversation(rows)).toEqual({
         ok: false,
@@ -135,25 +143,4 @@ describe("foreman conversation projection", () => {
     }
   });
 
-  it("refuses a credential-shaped human text", () => {
-    const sentinel = `sk-${"a".repeat(20)}`;
-
-    expect(projectConversation([entry(1, "human", `credential ${sentinel}`, TURN)])).toEqual({
-      ok: false,
-      reason: "malformed-store",
-      sequence: 1,
-    });
-  });
-
-  it("keeps ascending sequence", () => {
-    const projected = projectConversation([
-      entry(5, "human", "first", TURN),
-      entry(6, "reply", "second", TURN),
-      entry(7, "outcome", OUTCOME_TURN_ABORTED, TURN),
-    ]);
-
-    expect(projected.ok).toBe(true);
-    if (!projected.ok) return;
-    expect(projected.entries.map((projectedEntry) => projectedEntry.sequence)).toEqual([5, 6, 7]);
-  });
 });
