@@ -240,6 +240,13 @@ test("0.5.0 brief shows currentStep, steer send/failure notices and Layer 1 rate
   await app.press("id:steer-send");
   await app.waitUntil(() => app.texts().includes("已发送补充指示"), { timeout: 10000 });
   expect(app.value("id:steer-input")).toBe("");
+  expect(app.texts("id:probe-steer-target").join("")).toBe("hc://local/mstar-factory/t3a1");
+
+  await app.press("id:harness-actor-empty-address");
+  await app.paste("id:steer-input", { text: "空地址回退" });
+  await app.press("id:steer-send");
+  await app.waitUntil(() => app.value("id:steer-input") === "", { timeout: 10000 });
+  expect(app.texts("id:probe-steer-target").join("")).toBe("hc://local/mstar-factory/t3a1");
 
   await app.press("id:harness-toggle-steer-fail");
   await app.paste("id:steer-input", { text: "再试一次" });

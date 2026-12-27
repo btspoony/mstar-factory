@@ -16,11 +16,11 @@ Guided `r3` keeps every confirmed `r2` interaction, adapter boundary and capabil
 - **Fixed primary footer & single scroller:** Keep the large manual action button (`≥ 50px`) fixed in the footer and allow at most **one** scroll container above it (`#scroll-body`) when constrained. Center control labels vertically (especially menus and copy buttons) and trim excess vertical whitespace rather than shrinking fonts or `≥ 44px` hit targets.
 - **Authority & references:** Trust constraints and lifecycle stay governed by [external-first onboarding](../../.agents/adr/implemented/architecture/2026-12-12-external-first-foreman-onboarding.md) and [guided startup and window lifecycle](../../.agents/adr/implemented/architecture/2026-12-13-guided-onboarding-startup-and-window-lifecycle.md); ordered steps and textual status cite pinned DesignMe **Step Loader** (`step-loader`) and **Status Pill** (`status-pill`) at `4af23ba27e97c8df09dd8acde2e8dd5f71e11771` as design references without claiming native implementation of upstream code. Version lock: `Node.js 24.23.0` (`^24.22.3 || >=26.13.1`), `DSH 0.3.0-rc.1`.
 
-## Surface palette and typography
+## Surface palette and typography (frozen pre-Obsidian reference)
 
-Reuses Factory Soft Dark tokens from [`DESIGN.dark.md`](../../DESIGN.dark.md) (paired light contract in [`DESIGN.md`](../../DESIGN.md), checked against `apps/desktop/theme.json` by `pnpm --filter @mstar-factory/desktop design:check`):
+The `r3` onboarding reference is frozen on the pre-Obsidian **Factory Soft Dark** palette below; it is not re-themed to the current v0.5 **Obsidian Carbon** desktop tokens in [`DESIGN.dark.md`](../../DESIGN.dark.md) / [`DESIGN.md`](../../DESIGN.md) / `apps/desktop/theme.json` (checked by `pnpm --filter @mstar-factory/desktop design:check`). The token names and values in this table are historical reference values for this frozen prototype only and are no longer part of the current DESIGN token contract:
 
-| Role | Token | Dark value |
+| Role | Frozen token | Frozen dark value |
 | --- | --- | --- |
 | Window surface / raised inline card / selected | `background-100` / `background-200` / `background-300` | `#171b25` / `#202632` / `#223950` |
 | Borders | `gray-400` / `gray-500` | `#2e323b` / `#454c5c` |

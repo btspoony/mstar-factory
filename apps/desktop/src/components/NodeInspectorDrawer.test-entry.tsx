@@ -172,6 +172,8 @@ const SAMPLE_ACTOR: SceneActorIR = {
 };
 
 const activeActor = signal<SceneActorIR>(SAMPLE_ACTOR);
+const actorEmptyAddress = signal(false);
+const steerTarget = signal("");
 
 const getLatestRefusal = () => refusal();
 const clearLatestRefusal = () => {
@@ -180,10 +182,13 @@ const clearLatestRefusal = () => {
 };
 
 const fakeHub = {
-  steerActor: async (_actorId: string, _prompt: string) =>
-    steerShouldFail()
+  steerActor: async (actorId: string, _prompt: string) => {
+    steerTarget.set(actorId);
+    if (actorId !== SAMPLE_NODE.addr) return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+    return steerShouldFail()
       ? { ok: false as const, code: "TIMEOUT" as const }
-      : { ok: true as const, value: { sent: true } },
+      : { ok: true as const, value: { sent: true } };
+  },
   getLatestRefusal,
   clearLatestRefusal,
 } as unknown as SingleProcessHub;
@@ -257,6 +262,13 @@ mount(() => (
           class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
         >
           <Text class="text-(length:--text-label) text-ink">steer-fail</Text>
+        </Button>
+        <Button
+          testID="harness-actor-empty-address"
+          onPress={() => actorEmptyAddress.set(!actorEmptyAddress())}
+          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+        >
+          <Text class="text-(length:--text-label) text-ink">empty-addr</Text>
         </Button>
         <Button
           testID="harness-inject-refusal"
@@ -347,6 +359,9 @@ mount(() => (
         <Text testID="probe-refusal-state" class="text-(length:--text-label) text-ink-faint">
           {`cleared:${clearedRefusalCount()} live:${refusal() === null ? 0 : 1}`}
         </Text>
+        <Text testID="probe-steer-target" class="text-(length:--text-label) text-ink-faint">
+          {steerTarget()}
+        </Text>
         <Button
           testID="harness-null-usage"
           onPress={() =>
@@ -385,7 +400,7 @@ mount(() => (
           detailMode={detailMode()}
           takingOver={takingOver()}
           hub={fakeHub}
-          actor={activeActor()}
+          actor={actorEmptyAddress() ? { ...activeActor(), address: "" } : activeActor()}
           refusalRetryAvailable={refusalRetryAvailable()}
           onRetryRefusal={
             refusalWithHandler()

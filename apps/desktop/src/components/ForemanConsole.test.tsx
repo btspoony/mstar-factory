@@ -1559,6 +1559,15 @@ test("drawer retry through real console retry wiring clears hub refusal exactly 
   await app.press("id:scene-actor-select-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
 
+  await app.press("id:harness-steer-actor");
+  await app.paste("id:steer-input", { text: "抽屉补充指示" });
+  await app.press("id:steer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-steer-log").join("").includes("actor:wk-1:"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:probe-steer-log").join("")).toBe("1|actor:wk-1:抽屉补充指示");
+
   await app.press("id:harness-inject-refusal");
   await app.waitUntil(
     () => app.shows("id:refusal-retry") && app.shows("id:stage-refusal-retry"),

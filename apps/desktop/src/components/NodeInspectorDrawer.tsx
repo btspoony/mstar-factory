@@ -274,7 +274,8 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     steerSending.set(true);
     steerNotice.set(null);
     try {
-      const result = await steerActor.call(hub, props.actor?.id ?? node.id, prompt);
+      const steerAddress = props.actor?.address?.trim() || node.addr;
+      const result = await steerActor.call(hub, steerAddress, prompt);
       if (result.ok && result.value.sent) {
         steerDraft.set("");
         steerNotice.set("已发送补充指示");

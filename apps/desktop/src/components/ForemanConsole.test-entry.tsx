@@ -168,7 +168,8 @@ const fakeSteerChief = async (text: string) => {
 
 const fakeSteerActor = async (actorId: string, text: string) => {
   refusalSteerLog.set([...refusalSteerLog(), `actor:${actorId}:${text}`]);
-  return { status: "admitted" as const, turnId: "steer-actor-1", humanSequence: 1 };
+  if (actorId !== "wk-1") return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+  return { ok: true as const, value: { sent: true } };
 };
 
 function createFakeHub(options?: {
