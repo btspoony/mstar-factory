@@ -23,7 +23,7 @@
 - **单写者存储与内存状态**：Hub 状态库位于 `${dataDir}/hub-state/hub-state.sqlite`，由 `apps/desktop/src/store-nsh.ts` 通过原生模块 `mstar-store` 打开。`packages/hub/src/store.ts` 在构造时从注入的 `LeaseDb` 一次性水合工厂数据，`putFactory` 先写数据库再更新内存映射；单元（cell）状态保存在内存映射中。所有 SQL DDL 与表结构迁移由 TypeScript 模块定义并执行。
 - **进程内事件与场景投影**：`packages/hub/src/bus.ts` 在进程内派发 `factory.created`、`cell.created` 与 `foreman.episode` 等事件，单个订阅者抛错会被记录并继续投递给其余订阅者。`scene-ir.ts` 把内部状态编译为画布场景模型（Scene IR），桌面端 `ForemanConsole` 与 `SceneRenderer` 订阅并渲染画布、抽屉与列表视图。
 - **驱动引擎端口隔离**：Foreman 会话服务面向 `packages/hub/src/external-brain-port.ts` 定义的 `ExternalBrainPort` 接口工作（发现、探测、打开会话、流式 turn 帧、用量、取消、关闭回收证明与可选 `reclaim`）。桌面适配层 `src/agents-hub-engine.ts`、`src/agents-hub-brain.ts` 通过 `agents-hub`（即 `agents-hub-nshm` 导出的 TS 模块）对接外部编码智能体运行时；驱动引擎进程的发现、认证与进程组管理由适配层与原生模块负责，Hub 只处理会话、认领与归档。
-- **记忆与执行桥接**：记忆读写通过 `packages/hub/src/mindcore-port.ts` 契约与 `apps/desktop/src/mindcore-bridge.ts` 桥接到 `mindcore` 模块（`mindcore-nshm`）；桥接层为打开的 Mind 句柄维护 `MindWriteMutex` 串行化记忆写操作，并对错误文本做统一映射。Hub 级记忆使用应用数据目录作为租户根，各工厂记忆使用 `${dataDir}/factories/<factoryId>/mind` 下的独立目录。
+- **记忆与执行桥接**：记忆读写通过 `packages/hub/src/mindcore-port.ts` 契约与 `apps/desktop/src/mindcore-bridge.ts` 桥接到 `mindcore` 模块（`mindcore-nshm`）；桥接层为打开的 Mind 句柄维护 `MindWriteMutex` 串行化记忆写操作，并对错误文本做统一映射。Hub 级记忆使用 `${dataDir}/hub/mind` 目录，各工厂记忆使用 `${dataDir}/factories/<factoryId>/mind` 目录（路径由 `packages/hub/src/mindcore-port.ts` 的 `resolveMindDirectory` 按 scope 解析）。
 
 ## 五个原生扩展模块边界
 
