@@ -24,12 +24,33 @@ function newStateDir(): string {
   return dir;
 }
 
-function openOwner(stateDir: string): FactoryNotepadOwner {
+function contextFor(stateDir: string) {
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
   if (!resolved.ok) throw new Error(resolved.error.message);
-  const owner = openFactoryNotepad(resolved.value, openStore);
+  return resolved.value;
+}
+
+function openOwner(stateDir: string): FactoryNotepadOwner {
+  const owner = openFactoryNotepad(contextFor(stateDir), openStore);
   owners.push(owner);
   return owner;
+}
+
+async function runChild(
+  scriptPath: string,
+  args: readonly string[],
+): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+  const child = spawn(process.execPath, [scriptPath, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const [code] = (await once(child, "close")) as [number | null];
+  return { code, stdout, stderr };
 }
 
 /** The pre-claim notepad shape: claim columns absent, so every open must add them. */
@@ -37,25 +58,19 @@ const PRE_CLAIM_SCHEMA = `
 CREATE TABLE factory_intent_log (
   intent_id        TEXT PRIMARY KEY,
   cell_id          TEXT,
-  intent_type      TEXT NOT NULL CHECK (
-    intent_type IN (
-      'tool_call', 'create_worktree', 'spawn_hc_session', 'mindcore_settle', 'teardown_cell'
-    )
-  ),
+  intent_type      TEXT NOT NULL CHECK (intent_type IN (
+    'tool_call', 'create_worktree', 'spawn_hc_session', 'mindcore_settle', 'teardown_cell'
+  )),
   resource_ref     TEXT NOT NULL,
   idempotency_key  TEXT NOT NULL UNIQUE,
-  state            TEXT NOT NULL CHECK (
-    state IN ('pending', 'committed', 'rolled_back')
-  ) DEFAULT 'pending',
+  state            TEXT NOT NULL CHECK (state IN ('pending', 'committed', 'rolled_back')) DEFAULT 'pending',
   created_at       TEXT NOT NULL,
   CHECK (cell_id IS NOT NULL OR intent_type = 'tool_call')
 );
 `;
 
 function seedPreClaimNotepad(stateDir: string): void {
-  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
-  if (!resolved.ok) throw new Error(resolved.error.message);
-  const legacy = openStore(join(resolved.value.factoryDir, "notepad.sqlite"));
+  const legacy = openStore(join(contextFor(stateDir).factoryDir, "notepad.sqlite"));
   legacy.exec(PRE_CLAIM_SCHEMA);
   legacy
     .prepare(
@@ -63,12 +78,8 @@ function seedPreClaimNotepad(stateDir: string): void {
          (intent_id, cell_id, intent_type, resource_ref, idempotency_key, state, created_at)
        VALUES (?, NULL, 'tool_call', ?, ?, 'pending', ?)`,
     )
-    .run(
-      "legacy-intent",
-      "escalate_to_human:BLOCKED",
-      "escalate_to_human:req-legacy-pending",
-      "2026-01-01T00:00:00.000Z",
-    );
+    .run("legacy-intent", "escalate_to_human:BLOCKED", "escalate_to_human:req-legacy-pending",
+      "2026-01-01T00:00:00.000Z");
   legacy.close();
 }
 
@@ -82,20 +93,16 @@ interface RunningEscalation {
 
 /** One real escalation in its own OS process; the same-user credentials are the test's own. */
 function startEscalation(stateDir: string, requestId: string, reasonCode: string): RunningEscalation {
-  const child = spawn(
-    process.execPath,
-    [CHILD_PATH, stateDir, "factory-1", requestId, reasonCode],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const child = spawn(process.execPath, [CHILD_PATH, stateDir, "factory-1", requestId, reasonCode], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   let stdout = "";
   let stderr = "";
   let resolveObserved: () => void = () => undefined;
   const observed = new Promise<void>((resolve) => {
     resolveObserved = resolve;
   });
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-    stdout += chunk;
-  });
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     stderr += chunk;
     if (stderr.includes("observed-pending")) resolveObserved();
@@ -116,18 +123,11 @@ function startEscalation(stateDir: string, requestId: string, reasonCode: string
   });
   // A test that abandons the process must not turn its close into an unhandled rejection.
   void done.catch(() => undefined);
-  return {
-    done,
-    observed,
-    running: () => child.exitCode === null,
-    stop: () => child.kill("SIGKILL"),
-  };
+  return { done, observed, running: () => child.exitCode === null, stop: () => child.kill("SIGKILL") };
 }
 
 function codes(owner: FactoryNotepadOwner): readonly string[] {
-  return listAlarms(owner.db, owner.factoryId)
-    .alarms.map((alarm) => alarm.code)
-    .sort();
+  return listAlarms(owner.db, owner.factoryId).alarms.map((alarm) => alarm.code).sort();
 }
 
 afterEach(() => {
@@ -140,9 +140,7 @@ describe("same-key escalation across processes", () => {
     const stateDir = newStateDir();
     const owner = openOwner(stateDir);
     const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
+      cellId: null, intentType: "tool_call", resourceRef: "escalate_to_human:BLOCKED",
       idempotencyKey: "escalate_to_human:req-live",
     });
     if (!recorded.ok || recorded.value.outcome !== "recorded") {
@@ -160,11 +158,7 @@ describe("same-key escalation across processes", () => {
       const written = recordAlarm(owner.db, {
         factoryId: owner.factoryId,
         source: { code: "HUMAN_ACTION_REQUIRED", intentId, reasonCode: "BLOCKED" },
-        claim: {
-          intentId,
-          claimToken: recorded.value.claimToken,
-          resourceRef: "escalate_to_human:BLOCKED",
-        },
+        claim: { intentId, claimToken: recorded.value.claimToken, resourceRef: "escalate_to_human:BLOCKED" },
       });
       if (!written.ok) throw new Error(written.error.message);
       const committed = markIntentCommitted(owner.db, intentId, recorded.value.claimToken);
@@ -210,18 +204,13 @@ describe("same-key escalation across processes", () => {
     expect(survivor.code).toBe("PENDING_TOOL_CALL");
     expect(survivor.intentId).toBe(intentId);
     expect(survivor.alarm).toMatchObject({
-      code: "PENDING_TOOL_CALL",
-      reasonCode: "RECONCILIATION_REQUIRED",
-      intentId,
-      occurrenceId: intentId,
+      code: "PENDING_TOOL_CALL", reasonCode: "RECONCILIATION_REQUIRED", intentId, occurrenceId: intentId,
     });
 
     const open = listAlarms(owner.db, owner.factoryId).alarms;
     expect(codes(owner)).toEqual(["HUMAN_ACTION_REQUIRED", "PENDING_TOOL_CALL"]);
     expect(open.find((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED")).toEqual(original);
-    expect(open.find((alarm) => alarm.code === "PENDING_TOOL_CALL")?.alarmId).toBe(
-      survivor.alarm?.alarmId,
-    );
+    expect(open.find((alarm) => alarm.code === "PENDING_TOOL_CALL")?.alarmId).toBe(survivor.alarm?.alarmId);
     expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([intentId]);
   }, 30_000);
 
@@ -239,20 +228,13 @@ describe("same-key escalation across processes", () => {
 
     const owner = openOwner(stateDir);
     const columns = (
-      owner.db.connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as {
-        readonly name: string;
-      }[]
+      owner.db.connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as { readonly name: string }[]
     ).map((column) => column.name);
     expect(columns).toEqual(expect.arrayContaining(["claim_token", "claim_expires_at"]));
     // The migrated row is not claim-less: it keeps its grace period and is not taken over here.
     const legacyClaim = owner.db.connection
-      .prepare(
-        "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
-      )
-      .get() as unknown as {
-      readonly claim_token: string | null;
-      readonly claim_expires_at: number | null;
-    };
+      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'")
+      .get() as unknown as { readonly claim_token: string | null; readonly claim_expires_at: number | null };
     expect(legacyClaim.claim_token).toEqual(expect.any(String));
     expect(legacyClaim.claim_expires_at).toBeGreaterThan(Date.now());
     expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
@@ -262,34 +244,20 @@ describe("same-key escalation across processes", () => {
   it("does not re-claim a released row when a waiting opener finds the migrated schema", async () => {
     const stateDir = newStateDir();
     seedPreClaimNotepad(stateDir);
-    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
-    if (!resolved.ok) throw new Error(resolved.error.message);
+    const context = contextFor(stateDir);
 
     // The child's outer probe sees the pre-claim schema; at its lock request a rival commits the
     // migration and releases the legacy claim, so its under-lock recheck finds a current schema.
-    const child = spawn(process.execPath, [MIGRATION_CHILD_PATH, resolved.value.factoryDir], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const [code] = (await once(child, "close")) as [number | null];
-    expect(code, stderr).toBe(0);
-    expect(stdout).toContain("opened");
+    const run = await runChild(MIGRATION_CHILD_PATH, [context.factoryDir]);
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).toContain("opened");
 
-    const check = openStore(join(resolved.value.factoryDir, "notepad.sqlite"), {
+    const check = openStore(join(context.factoryDir, "notepad.sqlite"), {
       readOnly: true,
     });
     try {
       const row = check
-        .prepare(
-          "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
-        )
+        .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'")
         .get();
       // Only the opener that added the columns may backfill; this one added none.
       expect(row).toEqual({ claim_token: null, claim_expires_at: null });

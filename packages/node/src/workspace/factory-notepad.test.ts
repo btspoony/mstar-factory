@@ -71,17 +71,12 @@ function startChild(script: string, args: readonly string[]): ChildRun {
   children.push(child);
   const stdout: string[] = [];
   let buffer = "";
-  const out = child.stdout;
-  if (out !== null) {
-    out.setEncoding("utf8");
-    out.on("data", (chunk: string) => {
-      buffer += chunk;
-      for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
-        stdout.push(buffer.slice(0, index));
-        buffer = buffer.slice(index + 1);
-      }
-    });
-  }
+  child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    stdout.push(...lines);
+  });
   const done = new Promise<void>((resolve, reject) => {
     child.once("error", reject);
     child.once("exit", () => {
@@ -101,7 +96,7 @@ async function waitForLine(run: ChildRun, line: string, timeoutMs = 10_000): Pro
   throw new Error(`the fixture child never printed ${JSON.stringify(line)}`);
 }
 
-async function writeScript(source: string): Promise<string> {
+function writeScript(source: string): string {
   const path = join(newDir("mstar-notepad-fixture-"), "child.mjs");
   writeFileSync(path, source);
   return path;
@@ -175,6 +170,8 @@ describe("openFactoryNotepad", () => {
   it("refuses a closed owner and reopens the same file as a new owner", () => {
     const context = contextFor(newDir("mstar-notepad-"));
     const first = open(context);
+    const recorded = recordIntent(first.db, toolIntent("key-keep"));
+    if (!recorded.ok) throw new Error(recorded.error.message);
 
     first.close();
     expect(first.closed).toBe(true);
@@ -184,33 +181,18 @@ describe("openFactoryNotepad", () => {
     const second = open(context);
     expect(Object.is(second, first)).toBe(false);
     expect(second.closed).toBe(false);
+    expect(listPendingIntents(second.db).map((row) => row.intentId)).toEqual([recorded.value.intent.intentId]);
     expect(recordIntent(second.db, toolIntent("key-1")).ok).toBe(true);
-  });
-
-  it("preserves pending intents across close and reopen", () => {
-    const context = contextFor(newDir("mstar-notepad-"));
-    const first = open(context);
-    const recorded = recordIntent(first.db, toolIntent("key-keep"));
-    expect(recorded.ok).toBe(true);
-    if (!recorded.ok) return;
-    const intentId = recorded.value.intent.intentId;
-    first.close();
-
-    const reopened = open(context);
-
-    expect(listPendingIntents(reopened.db).map((row) => row.intentId)).toEqual([intentId]);
   });
 });
 
 describe("two-process notepad contention", () => {
-  it(
-    "records one winner when two processes race the same intent key",
-    async () => {
-      const context = contextFor(newDir("mstar-notepad-"));
-      // Create the WAL schema before the race so both children open an existing file.
-      open(context).close();
-      const barrier = join(newDir("mstar-notepad-barrier-"), "go");
-      const script = await writeScript(`
+  it("records one winner when two processes race the same intent key", async () => {
+    const context = contextFor(newDir("mstar-notepad-"));
+    // Create the WAL schema before the race so both children open an existing file.
+    open(context).close();
+    const barrier = join(newDir("mstar-notepad-barrier-"), "go");
+    const script = writeScript(`
 import { existsSync } from "node:fs";
 import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
@@ -224,30 +206,26 @@ process.stdout.write("result: " + (result.ok ? result.value.outcome : result.err
 owner.close();
 `);
 
-      const left = startChild(script, [context.factoryDir, "shared-key", barrier]);
-      const right = startChild(script, [context.factoryDir, "shared-key", barrier]);
-      await Promise.all([waitForLine(left, "ready"), waitForLine(right, "ready")]);
-      writeFileSync(barrier, "");
-      await Promise.all([left.done, right.done]);
+    const left = startChild(script, [context.factoryDir, "shared-key", barrier]);
+    const right = startChild(script, [context.factoryDir, "shared-key", barrier]);
+    await Promise.all([waitForLine(left, "ready"), waitForLine(right, "ready")]);
+    writeFileSync(barrier, "");
+    await Promise.all([left.done, right.done]);
 
-      const outcomes = [left, right]
-        .flatMap((run) => run.stdout.filter((line) => line.startsWith("result: ")))
-        .map((line) => line.slice("result: ".length))
-        .sort();
-      expect(outcomes).toEqual(["duplicate", "recorded"]);
+    const outcomes = [left, right]
+      .flatMap((run) => run.stdout.filter((line) => line.startsWith("result: ")))
+      .map((line) => line.slice("result: ".length))
+      .sort();
+    expect(outcomes).toEqual(["duplicate", "recorded"]);
 
-      const owner = open(context);
-      expect(listPendingIntents(owner.db)).toHaveLength(1);
-    },
-    20_000,
-  );
+    const owner = open(context);
+    expect(listPendingIntents(owner.db)).toHaveLength(1);
+  }, 20_000);
 
-  it(
-    "keeps a committed intent across a crashed process and reopen",
-    async () => {
-      const context = contextFor(newDir("mstar-notepad-"));
-      open(context).close();
-      const script = await writeScript(`
+  it("keeps a committed intent across a crashed process and reopen", async () => {
+    const context = contextFor(newDir("mstar-notepad-"));
+    open(context).close();
+    const script = writeScript(`
 import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
 import { recordIntent } from ${JSON.stringify(INTENT_URL)};
@@ -258,23 +236,19 @@ if (!result.ok) process.exit(2);
 process.kill(process.pid, "SIGKILL");
 `);
 
-      const run = startChild(script, [context.factoryDir, "crash-key"]);
-      await run.done;
-      expect(run.child.signalCode).toBe("SIGKILL");
+    const run = startChild(script, [context.factoryDir, "crash-key"]);
+    await run.done;
+    expect(run.child.signalCode).toBe("SIGKILL");
 
-      const reopened = open(context);
-      const pending: readonly IntentRecord[] = listPendingIntents(reopened.db);
-      expect(pending.map((row) => row.idempotencyKey)).toEqual(["crash-key"]);
-    },
-    20_000,
-  );
+    const reopened = open(context);
+    const pending: readonly IntentRecord[] = listPendingIntents(reopened.db);
+    expect(pending.map((row) => row.idempotencyKey)).toEqual(["crash-key"]);
+  }, 20_000);
 
-  it(
-    "fails a write with the 5-second busy bound and recovers after the holder dies",
-    async () => {
-      const context = contextFor(newDir("mstar-notepad-"));
-      const owner = open(context);
-      const script = await writeScript(`
+  it("fails a write with the 5-second busy bound and recovers after the holder dies", async () => {
+    const context = contextFor(newDir("mstar-notepad-"));
+    const owner = open(context);
+    const script = writeScript(`
 import { openStore } from ${JSON.stringify(STORE_URL)};
 import { openFactoryNotepad } from ${JSON.stringify(OWNER_URL)};
 const [factoryDir] = process.argv.slice(2);
@@ -284,37 +258,35 @@ process.stdout.write("locked\\n");
 setTimeout(() => {}, 60_000);
 `);
 
-      const holder = startChild(script, [context.factoryDir]);
-      await waitForLine(holder, "locked");
+    const holder = startChild(script, [context.factoryDir]);
+    await waitForLine(holder, "locked");
 
-      let failure: unknown;
-      const started = Date.now();
+    let failure: unknown;
+    const started = Date.now();
+    try {
+      recordIntent(owner.db, toolIntent("busy-key"));
+    } catch (cause) {
+      failure = cause;
+    }
+    const elapsed = Date.now() - started;
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toMatch(/database is locked|SQLITE_BUSY/);
+    expect(elapsed).toBeGreaterThanOrEqual(4_500);
+    expect(listPendingIntents(owner.db)).toEqual([]);
+
+    holder.child.kill("SIGKILL");
+    await holder.done;
+
+    let recorded = false;
+    for (let attempt = 0; attempt < 100 && !recorded; attempt += 1) {
       try {
-        recordIntent(owner.db, toolIntent("busy-key"));
-      } catch (cause) {
-        failure = cause;
+        recorded = recordIntent(owner.db, toolIntent("busy-key")).ok;
+      } catch {
+        await sleep(20);
       }
-      const elapsed = Date.now() - started;
-
-      expect(failure).toBeInstanceOf(Error);
-      expect((failure as Error).message).toMatch(/database is locked|SQLITE_BUSY/);
-      expect(elapsed).toBeGreaterThanOrEqual(4_500);
-      expect(listPendingIntents(owner.db)).toEqual([]);
-
-      holder.child.kill("SIGKILL");
-      await holder.done;
-
-      let recorded = false;
-      for (let attempt = 0; attempt < 100 && !recorded; attempt += 1) {
-        try {
-          recorded = recordIntent(owner.db, toolIntent("busy-key")).ok;
-        } catch {
-          await sleep(20);
-        }
-      }
-      expect(recorded).toBe(true);
-      expect(listPendingIntents(owner.db)).toHaveLength(1);
-    },
-    30_000,
-  );
+    }
+    expect(recorded).toBe(true);
+    expect(listPendingIntents(owner.db)).toHaveLength(1);
+  }, 30_000);
 });
