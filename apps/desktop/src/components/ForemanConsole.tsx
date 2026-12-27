@@ -165,8 +165,6 @@ interface SceneHubExtensions {
   ) => Promise<{ readonly ok: boolean; readonly value?: { readonly created_ms?: number | null } }>;
   getLatestRefusal?: () => SceneRefusalNoticeIR | null;
   clearLatestRefusal?: () => void;
-  steerChief?: (text: string) => Promise<unknown>;
-  steerActor?: (actorId: string, text: string) => Promise<unknown>;
 }
 
 const MAX_DETAIL_WORKERS_PER_LOAD = 24;
@@ -230,19 +228,6 @@ function readHubRefusalNotice(hub: SingleProcessHub | null): SceneRefusalNoticeI
   if (typeof getLatestRefusal !== "function") return null;
   const value = getLatestRefusal.call(hub);
   return isSceneRefusalNotice(value) ? value : null;
-}
-
-function continuationAccepted(result: unknown): boolean {
-  if (result === null || typeof result !== "object") return true;
-  if ("status" in result) {
-    return result.status === "admitted" || result.status === "duplicate";
-  }
-  if ("ok" in result) {
-    if (result.ok !== true) return false;
-    if (!("value" in result) || result.value === null || typeof result.value !== "object") return true;
-    return !("sent" in result.value) || result.value.sent !== false;
-  }
-  return true;
 }
 
 const QUICK_CHIPS = [
@@ -1888,11 +1873,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (last === null || last.text.trim() === "") return false;
     const hub = props.hub;
     if (hub === null) return false;
-    const ext = hub as unknown as SceneHubExtensions;
-    const clearHubRefusal = (): void => {
-      const clearLatest = ext.clearLatestRefusal;
-      if (typeof clearLatest === "function") clearLatest.call(hub);
-    };
     const failRetry = (): boolean => {
       if (!disposed && props.hub === hub) {
         stageRefusalRetryError.set({ notice, message: REFUSAL_RETRY_FAILED_COPY });
@@ -1904,31 +1884,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     stageRefusalRetryError.set(null);
     try {
       if (notice.promptDispatched === true) {
-        const steerChief = ext.steerChief;
-        const steerActor = ext.steerActor;
-        if (typeof steerChief === "function") {
-          const result = await steerChief.call(hub, last.text);
-          if (disposed || props.hub !== hub || !continuationAccepted(result)) return failRetry();
-          clearHubRefusal();
-          clearedStageRefusal.set(notice);
-          await loadSnapshot(hub, isDisposed);
-          return true;
-        }
-        if (typeof steerActor === "function" && last.targetFactoryId !== null) {
-          const result = await steerActor.call(hub, last.targetFactoryId, last.text);
-          if (disposed || props.hub !== hub || !continuationAccepted(result)) return failRetry();
-          clearHubRefusal();
-          clearedStageRefusal.set(notice);
-          await loadSnapshot(hub, isDisposed);
-          return true;
-        }
+        // Already-dispatched prompt must not be re-injected via steer; refresh only and report not admitted.
         await loadSnapshot(hub, isDisposed);
         await refreshSceneSnapshot(hub, isDisposed);
-        if (disposed || props.hub !== hub) return false;
-        // Snapshot refresh only: do not clear hub refusal state or claim a new dispatch.
-        clearedStageRefusal.set(notice);
-        composerStatus.set("已刷新当前进展。");
-        return true;
+        return failRetry();
       }
 
       const sendChief =
@@ -1961,8 +1920,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       if (!admitted) return failRetry();
 
-      clearHubRefusal();
-      clearedStageRefusal.set(notice);
       await loadSnapshot(hub, isDisposed);
       await refreshSceneSnapshot(hub, isDisposed);
       return true;
@@ -1972,6 +1929,16 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     } finally {
       if (!disposed) stageRefusalRetrying.set(false);
     }
+  };
+
+  const retryStageRefusal = async (): Promise<void> => {
+    const notice = activeStageRefusalNotice();
+    if (notice === null || !(await retryLatestRefusal())) return;
+    const hub = props.hub;
+    if (hub === null) return;
+    const clearLatest = (hub as unknown as SceneHubExtensions).clearLatestRefusal;
+    if (typeof clearLatest === "function") clearLatest.call(hub);
+    clearedStageRefusal.set(notice);
   };
 
   const cancelling = new Map<string, SingleProcessHub>();
@@ -2994,7 +2961,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               <Button
                 testID="stage-refusal-retry"
                 disabled={stageRefusalRetrying()}
-                onPress={() => void retryLatestRefusal()}
+                onPress={() => void retryStageRefusal()}
                 class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-warn bg-surface-raised px-2.5 py-0.5 disabled:opacity-40 ${FOCUS_RING}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-warn">

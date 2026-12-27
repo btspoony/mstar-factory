@@ -1429,21 +1429,8 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   }
 });
 
-const STAGE_REFUSAL_ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
-
-async function openStageRefusalConsole() {
-  const app = await open(STAGE_REFUSAL_ENTRY, WIDE);
-  await app.waitUntil(() => app.shows("id:harness-mount-console"), { timeout: 15000 });
-  await app.press("id:harness-mount-console");
-  await app.waitUntil(
-    () => app.shows("id:scene-stage-pane") && app.shows("id:hub-composer-input"),
-    { timeout: 15000 },
-  );
-  return app;
-}
-
 test("stage refusal banner renders RATE_LIMITED recovery bar and retries remembered prompt", async () => {
-  const app = await openStageRefusalConsole();
+  const app = await openWide();
 
   await app.press("id:harness-inject-refusal");
   await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
@@ -1478,7 +1465,7 @@ test("stage refusal banner renders RATE_LIMITED recovery bar and retries remembe
 });
 
 test("stage refusal banner omits retry for non-retryable notices and keeps banner on failed retry", async () => {
-  const app = await openStageRefusalConsole();
+  const app = await openWide();
 
   await app.press("id:harness-inject-refusal-nonretryable-rl");
   await app.waitUntil(() => app.shows("id:stage-refusal-banner"), { timeout: 10000 });
@@ -1505,6 +1492,93 @@ test("stage refusal banner omits retry for non-retryable notices and keeps banne
   expect(app.shows("id:stage-refusal-retry")).toBe(true);
   expect(app.texts("id:stage-refusal-retry-error").join("")).toBe("重试未完成，请稍后重试。");
   expect(app.texts("id:probe-console-send-log").join("")).toBe("2|重试目标指令,重试目标指令");
-  expect(app.texts("id:probe-refusal-state").join("")).toContain("live:1");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+  expectCleanCopy(app.texts());
+});
+
+async function expectDispatchedRefusalRetryKeepsBanner(steerButtonId: string | null) {
+  const app = await openWide();
+  if (steerButtonId !== null) await app.press(steerButtonId);
+
+  await app.paste("id:hub-composer-input", { text: "已派发原始任务" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:probe-console-send-log").join("").startsWith("1|"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-inject-refusal-dispatched");
+  await app.waitUntil(() => app.shows("id:stage-refusal-retry"), { timeout: 10000 });
+  await app.press("id:stage-refusal-retry");
+  await app.waitUntil(
+    () => app.shows("id:stage-refusal-retry-error") && app.enabled("id:stage-refusal-retry"),
+    { timeout: 10000 },
+  );
+
+  expect(app.shows("id:stage-refusal-banner")).toBe(true);
+  expect(app.texts("id:stage-refusal-retry-error").join("")).toBe("重试未完成，请稍后重试。");
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("1|已派发原始任务");
+  expect(app.texts("id:probe-steer-log").join("")).toBe("0|");
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+  expectCleanCopy(app.texts());
+}
+
+test("promptDispatched refusal with steerChief present never re-injects prompt or fakes success", async () => {
+  await expectDispatchedRefusalRetryKeepsBanner("id:harness-steer-chief");
+});
+
+test("promptDispatched refusal with steerActor only never mis-addresses factory id or clears banner", async () => {
+  await expectDispatchedRefusalRetryKeepsBanner("id:harness-steer-actor");
+});
+
+test("promptDispatched refusal without steer methods keeps banner and zero clears", async () => {
+  await expectDispatchedRefusalRetryKeepsBanner(null);
+});
+
+test("drawer retry through real console retry wiring clears hub refusal exactly once on success only", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "抽屉重试工厂");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "抽屉限流恢复指令" });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () =>
+      app.texts("id:probe-console-send-log").join("").startsWith("1|") &&
+      app.value("id:hub-composer-input") === "",
+    { timeout: 10000 },
+  );
+
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(
+    () => app.shows("id:refusal-retry") && app.shows("id:stage-refusal-retry"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-console-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(
+    () => app.shows("id:refusal-retry-error") && app.enabled("id:refusal-retry"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:refusal-banner")).toBe(true);
+  expect(app.shows("id:stage-refusal-banner")).toBe(true);
+  expect(app.texts("id:probe-refusal-state").join("")).toContain("cleared:0 live:1");
+
+  await app.press("id:harness-console-fail");
+  await app.press("id:refusal-retry");
+  await app.waitUntil(
+    () =>
+      !app.shows("id:refusal-banner") &&
+      app.texts("id:probe-refusal-state").join("").includes("cleared:1 live:0"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:stage-refusal-banner")).toBe(false);
+  expect(app.texts("id:probe-console-send-log").join("")).toBe(
+    "3|抽屉限流恢复指令,抽屉限流恢复指令,抽屉限流恢复指令",
+  );
   expectCleanCopy(app.texts());
 });
