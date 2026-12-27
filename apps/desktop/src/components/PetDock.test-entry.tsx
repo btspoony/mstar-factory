@@ -15,19 +15,8 @@ const ACTIVITIES: Record<string, PetActivity> = {
   idle: { mode: "idle", label: "待命", count: 0 },
   working: { mode: "working", label: "运行中", count: 0 },
   workers: { mode: "working", label: "运行中", count: 0, activeWorkers: 2 },
-  "needs-attention": {
-    mode: "needs-attention",
-    label: "待我处理",
-    count: 3,
-    pendingLabel: "3 项待拍板 · CI 缓存交付",
-  },
-  "renamed-pending": {
-    mode: "needs-attention",
-    label: "待我处理",
-    count: 2,
-    assistantName: "星仔",
-    pendingLabel: "2 项待拍板 · 权限确认",
-  },
+  "needs-attention": { mode: "needs-attention", label: "待我处理", count: 3, pendingLabel: "3 项待拍板 · CI 缓存交付" },
+  "renamed-pending": { mode: "needs-attention", label: "待我处理", count: 2, assistantName: "星仔", pendingLabel: "2 项待拍板 · 权限确认" },
 };
 
 const activity = signal<PetActivity>(ACTIVITIES.idle);
@@ -56,6 +45,23 @@ const CUE_BUTTONS: readonly { readonly testID: string; readonly kind: PetCueKind
   { testID: "pet-cue-needs-control", kind: "needs_control" },
   { testID: "pet-cue-taking-over", kind: "taking_over" },
 ];
+
+const ACTIVITY_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly text: string;
+  readonly activity: PetActivity;
+}[] = [
+  { testID: "pet-activity-idle", label: "切换 idle", text: "i", activity: ACTIVITIES.idle },
+  { testID: "pet-activity-working", label: "切换 working", text: "w", activity: ACTIVITIES.working },
+  { testID: "pet-activity-needs-attention", label: "切换 needs-attention", text: "n", activity: ACTIVITIES["needs-attention"] },
+  { testID: "pet-activity-workers", label: "切换 workers", text: "2", activity: ACTIVITIES.workers },
+  { testID: "pet-activity-renamed", label: "切换 renamed", text: "r", activity: ACTIVITIES["renamed-pending"] },
+];
+
+const SMALL_BUTTON = "h-3 w-4 items-center justify-center bg-bubble";
+const ACTIVITY_BUTTON = "h-4 w-3 items-center justify-center bg-bubble";
+const TEXT_LABEL = "text-(length:--text-label) text-ink";
 
 mount(() => (
   <Window
@@ -90,17 +96,13 @@ mount(() => (
             }}
             class="h-3 w-2 items-center justify-center bg-bubble"
           >
-            <Text class="text-(length:--text-label) text-ink" />
+            <Text class={TEXT_LABEL} />
           </Button>
         ))}
       </View>
       <View class="absolute bottom-4 left-0 flex-row gap-1">
-        <Button
-          testID="pet-enable-skin"
-          onPress={() => skinEnabled.set(true)}
-          class="h-3 w-4 items-center justify-center bg-bubble"
-        >
-          <Text class="text-(length:--text-label) text-ink">s</Text>
+        <Button testID="pet-enable-skin" onPress={() => skinEnabled.set(true)} class={SMALL_BUTTON}>
+          <Text class={TEXT_LABEL}>s</Text>
         </Button>
         <Button
           testID="pet-alt-theme"
@@ -108,9 +110,9 @@ mount(() => (
             themeOverride.set(DEFAULT_PET_THEMES[1]);
             skinEnabled.set(true);
           }}
-          class="h-3 w-4 items-center justify-center bg-bubble"
+          class={SMALL_BUTTON}
         >
-          <Text class="text-(length:--text-label) text-ink">t</Text>
+          <Text class={TEXT_LABEL}>t</Text>
         </Button>
         <Button
           testID="pet-both-badges"
@@ -124,74 +126,32 @@ mount(() => (
               pendingLabel: "2 项待拍板",
             });
           }}
-          class="h-3 w-4 items-center justify-center bg-bubble"
+          class={SMALL_BUTTON}
         >
-          <Text class="text-(length:--text-label) text-ink">b</Text>
+          <Text class={TEXT_LABEL}>b</Text>
         </Button>
       </View>
       <View class="absolute bottom-0 left-0 right-0 flex-row justify-between">
-        <Button
-          testID="pet-activity-idle"
-          accessibilityLabel="切换 idle"
-          onPress={() => {
-            assistantName.set(undefined);
-            activity.set(ACTIVITIES.idle);
-          }}
-          class="h-4 w-3 items-center justify-center bg-bubble"
-        >
-          <Text class="text-(length:--text-label) text-ink">i</Text>
-        </Button>
-        <Button
-          testID="pet-activity-working"
-          accessibilityLabel="切换 working"
-          onPress={() => {
-            assistantName.set(undefined);
-            activity.set(ACTIVITIES.working);
-          }}
-          class="h-4 w-3 items-center justify-center bg-bubble"
-        >
-          <Text class="text-(length:--text-label) text-ink">w</Text>
-        </Button>
-        <Button
-          testID="pet-activity-needs-attention"
-          accessibilityLabel="切换 needs-attention"
-          onPress={() => {
-            assistantName.set(undefined);
-            activity.set(ACTIVITIES["needs-attention"]);
-          }}
-          class="h-4 w-3 items-center justify-center bg-bubble"
-        >
-          <Text class="text-(length:--text-label) text-ink">n</Text>
-        </Button>
-        <Button
-          testID="pet-activity-workers"
-          accessibilityLabel="切换 workers"
-          onPress={() => {
-            assistantName.set(undefined);
-            activity.set(ACTIVITIES.workers);
-          }}
-          class="h-4 w-3 items-center justify-center bg-bubble"
-        >
-          <Text class="text-(length:--text-label) text-ink">2</Text>
-        </Button>
-        <Button
-          testID="pet-activity-renamed"
-          accessibilityLabel="切换 renamed"
-          onPress={() => {
-            assistantName.set(undefined);
-            activity.set(ACTIVITIES["renamed-pending"]);
-          }}
-          class="h-4 w-3 items-center justify-center bg-bubble"
-        >
-          <Text class="text-(length:--text-label) text-ink">r</Text>
-        </Button>
+        {ACTIVITY_BUTTONS.map((item) => (
+          <Button
+            testID={item.testID}
+            accessibilityLabel={item.label}
+            onPress={() => {
+              assistantName.set(undefined);
+              activity.set(item.activity);
+            }}
+            class={ACTIVITY_BUTTON}
+          >
+            <Text class={TEXT_LABEL}>{item.text}</Text>
+          </Button>
+        ))}
         <Button
           testID="pet-prop-rename"
           accessibilityLabel="切换 prop rename"
           onPress={() => assistantName.set("阿星")}
-          class="h-4 w-3 items-center justify-center bg-bubble"
+          class={ACTIVITY_BUTTON}
         >
-          <Text class="text-(length:--text-label) text-ink">p</Text>
+          <Text class={TEXT_LABEL}>p</Text>
         </Button>
       </View>
     </View>

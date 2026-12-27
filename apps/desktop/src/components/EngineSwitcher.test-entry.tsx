@@ -18,6 +18,11 @@ const discovers = signal(0);
 const probed = signal("none");
 const probeCalls = signal<readonly string[]>([]);
 
+const RUNTIMES = (["claude", "codex", "dsh", "gemini"] as const).map((entry, index) => ({
+  handle: `rt_${String(index + 1).repeat(32)}`,
+  entry,
+}));
+
 const fakeClient: AgentsHubEngineClient = {
   async discover(): Promise<AgentsHubDiscoveryView> {
     discovers.set(discovers() + 1);
@@ -32,12 +37,7 @@ const fakeClient: AgentsHubEngineClient = {
       };
     }
     return {
-      runtimes: [
-        { handle: `rt_${"1".repeat(32)}`, entry: "claude" },
-        { handle: `rt_${"2".repeat(32)}`, entry: "codex" },
-        { handle: `rt_${"3".repeat(32)}`, entry: "dsh" },
-        { handle: `rt_${"4".repeat(32)}`, entry: "gemini" },
-      ],
+      runtimes: RUNTIMES,
       notInstalled: [],
       untrusted: ["kimi"],
       probeFailed: [],
@@ -62,19 +62,21 @@ const fakeClient: AgentsHubEngineClient = {
   },
 };
 
+const FIXTURES: readonly (readonly [Scenario, string])[] = [
+  ["normal", "normal"],
+  ["empty", "empty"],
+  ["error", "error"],
+];
+
 mount(() => (
   <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
     <View class="h-full flex-col bg-surface font-sans">
       <View class="flex-row items-center gap-2 border-b border-edge px-2 py-1">
-        <Button testID="fixture-normal" onPress={() => { scenario.set("normal"); open.set(false); }} class="px-2 py-1">
-          <Text class="text-(length:--text-label) text-ink">normal</Text>
-        </Button>
-        <Button testID="fixture-empty" onPress={() => { scenario.set("empty"); open.set(false); }} class="px-2 py-1">
-          <Text class="text-(length:--text-label) text-ink">empty</Text>
-        </Button>
-        <Button testID="fixture-error" onPress={() => { scenario.set("error"); open.set(false); }} class="px-2 py-1">
-          <Text class="text-(length:--text-label) text-ink">error</Text>
-        </Button>
+        {FIXTURES.map(([value, label]) => (
+          <Button testID={`fixture-${label}`} onPress={() => { scenario.set(value); open.set(false); }} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">{label}</Text>
+          </Button>
+        ))}
         <Button testID="fixture-reopen" onPress={() => open.set(true)} class="px-2 py-1">
           <Text class="text-(length:--text-label) text-accent">reopen</Text>
         </Button>

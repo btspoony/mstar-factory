@@ -334,6 +334,22 @@ function createFakeHub(options?: {
     return entrySeq;
   };
 
+  const raiseAlarm = (text: string, targetFactoryId: string | null): void => {
+    const alarm: ForemanAlarm = {
+      alarmId: `alarm-${++alarmCounter}`,
+      factoryId: targetFactoryId,
+      reason: text.includes("英文技术")
+        ? "wake reclaim unproven: worktree running Foreman"
+        : text.includes("全局")
+          ? "重启恢复未完成，需要确认状态"
+          : "模型请求超时，需要确认已恢复",
+      createdAt: new Date().toISOString(),
+      acknowledgedAt: null,
+    };
+    alarms = [alarm, ...alarms];
+    bus.emit({ type: "foreman.alarm", alarm });
+  };
+
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
   if (options?.withFullP2Console === true) {
     factories.push(
@@ -403,22 +419,7 @@ function createFakeHub(options?: {
       pushChief("human", text);
       chiefLastHuman = text;
       if (text.includes("告警")) {
-        const global = text.includes("全局");
-        const technical = text.includes("英文技术");
-        const at = new Date().toISOString();
-        const alarm: ForemanAlarm = {
-          alarmId: `alarm-${++alarmCounter}`,
-          factoryId: global ? null : (factories[0]?.id ?? "hub"),
-          reason: technical
-            ? "wake reclaim unproven: worktree running Foreman"
-            : global
-              ? "重启恢复未完成，需要确认状态"
-              : "模型请求超时，需要确认已恢复",
-          createdAt: at,
-          acknowledgedAt: null,
-        };
-        alarms = [alarm, ...alarms];
-        bus.emit({ type: "foreman.alarm", alarm });
+        raiseAlarm(text, text.includes("全局") ? null : (factories[0]?.id ?? "hub"));
         return { status: "refused", reason: "latched" };
       }
       if (text.includes("立即失败")) {
@@ -549,22 +550,7 @@ function createFakeHub(options?: {
         return { status: "admitted", turnId: `turn-${++turnCounter}`, humanSequence };
       }
       if (text.includes("告警")) {
-        const global = text.includes("全局");
-        const technical = text.includes("英文技术");
-        const at = new Date().toISOString();
-        const alarm: ForemanAlarm = {
-          alarmId: `alarm-${++alarmCounter}`,
-          factoryId: global ? null : factoryId,
-          reason: technical
-            ? "wake reclaim unproven: worktree running Foreman"
-            : global
-              ? "重启恢复未完成，需要确认状态"
-              : "模型请求超时，需要确认已恢复",
-          createdAt: at,
-          acknowledgedAt: null,
-        };
-        alarms = [alarm, ...alarms];
-        bus.emit({ type: "foreman.alarm", alarm });
+        raiseAlarm(text, text.includes("全局") ? null : factoryId);
         return { status: "refused", reason: "latched" };
       }
       if (text.includes("立即失败")) {
@@ -752,6 +738,68 @@ function createFakeHub(options?: {
       updatedAt: "2026-12-26T00:00:00.000Z",
     }),
   };
+  let getSceneSnapshot: (() => Promise<FactorySceneIR>) | undefined;
+  const snapshotWithTakeover = async (): Promise<FactorySceneIR> => {
+    takeoverSnapshotCalls.set(takeoverSnapshotCalls() + 1);
+    if (takeoverSnapshotFail()) throw new Error("simulated scene snapshot failure");
+    const factoryIdValue = factories[0]?.id ?? ("factory-1" as FactoryId);
+    const effectiveTakingOver = takeoverSnapshotStale() ? true : snapshotTakingOver;
+    return {
+      schemaVersion: 1, generatedAtMs: Date.now(),
+      machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+      factories: factories.map((factory) => ({ id: factory.id, name: factory.name, activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: effectiveTakingOver ? 1 : 0 })),
+      actors: [{
+        id: `${factoryIdValue}:wk-1`, address: "wk-1", machineId: "local", factoryId: factoryIdValue,
+        kind: "managed_orche", role: "orche", title: "看板主线", statusSummary: "执行联调任务中",
+        state: effectiveTakingOver ? "taking_over" : "working", takingOver: effectiveTakingOver,
+        createdMs: Date.now() - 125_000, updatedMs: Date.now(), hasMStarView: true,
+      }],
+      decisions: [], memories: [],
+      summary: { activeFactories: factories.length, runningActors: effectiveTakingOver ? 0 : 1, externalActors: 0, pendingDecisions: 0, takingOverActors: effectiveTakingOver ? 1 : 0, blockedActors: 0, filteredNoiseCount: 0 },
+    };
+  };
+  if (options?.withFullP2Console === true) {
+    getSceneSnapshot = async () => buildFullP2ConsoleSceneIR();
+  } else if (options?.withDecisionSceneSnapshot === true) {
+    getSceneSnapshot = async () => ({
+      schemaVersion: 1, generatedAtMs: Date.now(), machines: [], factories: [], actors: [],
+      decisions: [{
+        id: "dec-snapshot-1", title: "快照拍板事项", summary: "来自真实场景快照",
+        options: [{ id: "approve", label: "同意" }], createdMs: Date.now(), bundleId: "bundle-abc", prRef: "#42",
+      }],
+      memories: [],
+      summary: { activeFactories: 0, runningActors: 0, externalActors: 0, pendingDecisions: 1, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    });
+  } else if (options?.withMindSnapshot === true) {
+    getSceneSnapshot = async () => ({
+      schemaVersion: 1, generatedAtMs: Date.now(),
+      machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+      factories: factories.map((factory) => ({ id: factory.id, name: factory.name, activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0 })),
+      actors: [], decisions: [],
+      memories: [{
+        scope: "hub", label: "mind:hub",
+        rev: hubMindState.records.length + hubMindState.candidates.length,
+        rememberedCount: hubMindState.records.length,
+        pendingCount: hubMindState.candidates.filter((candidate) => candidate.status === "pending").length,
+        notes: hubMindState.records.slice(0, 5).map((record) => record.slice(0, 200)),
+        candidates: hubMindState.candidates.map((candidate) => ({
+          id: candidate.id, scope: "hub", summary: candidate.text, kind: candidate.kind,
+          principal: candidate.principal, source: candidate.source, status: candidate.status,
+        })),
+        liveConnected: true,
+      }],
+      summary: { activeFactories: factories.length, runningActors: 0, externalActors: 0, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    });
+  } else if (options?.withPrefixExternalSnapshot === true) {
+    getSceneSnapshot = async () => ({
+      schemaVersion: 1, generatedAtMs: Date.now(),
+      machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+      factories: [], actors: [prefixExternalActor], decisions: [], memories: [],
+      summary: { activeFactories: 0, runningActors: 1, externalActors: 1, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    });
+  } else if (options?.withTakeoverSnapshot === true) {
+    getSceneSnapshot = snapshotWithTakeover;
+  }
   const hub = Object.assign(hubBase, {
     getHcTerminalDetail: async (address: string) => ({
       ok: true as const,
@@ -796,180 +844,7 @@ function createFakeHub(options?: {
       clearedRefusalCount.set(clearedRefusalCount() + 1);
       latestRefusal.set(null);
     },
-    ...(options?.withTakeoverSnapshot === true
-      ? {
-          getSceneSnapshot: async (): Promise<FactorySceneIR> => {
-            takeoverSnapshotCalls.set(takeoverSnapshotCalls() + 1);
-            if (takeoverSnapshotFail()) throw new Error("simulated scene snapshot failure");
-            const factoryIdValue = factories[0]?.id ?? ("factory-1" as FactoryId);
-            const effectiveTakingOver = takeoverSnapshotStale() ? true : snapshotTakingOver;
-            return {
-              schemaVersion: 1,
-              generatedAtMs: Date.now(),
-              machines: [
-                {
-                  id: "local",
-                  ownerLabel: "本机电脑",
-                  rawName: "local",
-                  kind: "local",
-                  status: "connected",
-                },
-              ],
-              factories: factories.map((factory) => ({
-                id: factory.id,
-                name: factory.name,
-                activeActorCount: 1,
-                pendingDecisionCount: 0,
-                takingOverCount: effectiveTakingOver ? 1 : 0,
-              })),
-              actors: [
-                {
-                  id: `${factoryIdValue}:wk-1`,
-                  address: "wk-1",
-                  machineId: "local",
-                  factoryId: factoryIdValue,
-                  kind: "managed_orche",
-                  role: "orche",
-                  title: "看板主线",
-                  statusSummary: "执行联调任务中",
-                  state: effectiveTakingOver ? "taking_over" : "working",
-                  takingOver: effectiveTakingOver,
-                  createdMs: Date.now() - 125_000,
-                  updatedMs: Date.now(),
-                  hasMStarView: true,
-                },
-              ],
-              decisions: [],
-              memories: [],
-              summary: {
-                activeFactories: factories.length,
-                runningActors: effectiveTakingOver ? 0 : 1,
-                externalActors: 0,
-                pendingDecisions: 0,
-                takingOverActors: effectiveTakingOver ? 1 : 0,
-                blockedActors: 0,
-                filteredNoiseCount: 0,
-              },
-            };
-          },
-        }
-      : {}),
-    ...(options?.withPrefixExternalSnapshot === true
-      ? {
-          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
-            schemaVersion: 1,
-            generatedAtMs: Date.now(),
-            machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
-            factories: [],
-            actors: [prefixExternalActor],
-            decisions: [],
-            memories: [],
-            summary: {
-              activeFactories: 0,
-              runningActors: 1,
-              externalActors: 1,
-              pendingDecisions: 0,
-              takingOverActors: 0,
-              blockedActors: 0,
-              filteredNoiseCount: 0,
-            },
-          }),
-        }
-      : {}),
-    ...(options?.withMindSnapshot === true
-      ? {
-          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
-            schemaVersion: 1,
-            generatedAtMs: Date.now(),
-            machines: [
-              {
-                id: "local",
-                ownerLabel: "本机电脑",
-                rawName: "local",
-                kind: "local",
-                status: "connected",
-              },
-            ],
-            factories: factories.map((factory) => ({
-              id: factory.id,
-              name: factory.name,
-              activeActorCount: 0,
-              pendingDecisionCount: 0,
-              takingOverCount: 0,
-            })),
-            actors: [],
-            decisions: [],
-            memories: [
-              {
-                scope: "hub",
-                label: "mind:hub",
-                rev: hubMindState.records.length + hubMindState.candidates.length,
-                rememberedCount: hubMindState.records.length,
-                pendingCount: hubMindState.candidates.filter(
-                  (candidate) => candidate.status === "pending",
-                ).length,
-                notes: hubMindState.records.slice(0, 5).map((record) => record.slice(0, 200)),
-                candidates: hubMindState.candidates.map((candidate) => ({
-                  id: candidate.id,
-                  scope: "hub",
-                  summary: candidate.text,
-                  kind: candidate.kind,
-                  principal: candidate.principal,
-                  source: candidate.source,
-                  status: candidate.status,
-                })),
-                liveConnected: true,
-              },
-            ],
-            summary: {
-              activeFactories: factories.length,
-              runningActors: 0,
-              externalActors: 0,
-              pendingDecisions: 0,
-              takingOverActors: 0,
-              blockedActors: 0,
-              filteredNoiseCount: 0,
-            },
-          }),
-        }
-      : {}),
-    ...(options?.withDecisionSceneSnapshot === true
-      ? {
-          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
-            schemaVersion: 1,
-            generatedAtMs: Date.now(),
-            machines: [],
-            factories: [],
-            actors: [],
-            decisions: [
-              {
-                id: "dec-snapshot-1",
-                title: "快照拍板事项",
-                summary: "来自真实场景快照",
-                options: [{ id: "approve", label: "同意" }],
-                createdMs: Date.now(),
-                bundleId: "bundle-abc",
-                prRef: "#42",
-              },
-            ],
-            memories: [],
-            summary: {
-              activeFactories: 0,
-              runningActors: 0,
-              externalActors: 0,
-              pendingDecisions: 1,
-              takingOverActors: 0,
-              blockedActors: 0,
-              filteredNoiseCount: 0,
-            },
-          }),
-        }
-      : {}),
-    ...(options?.withFullP2Console === true
-      ? {
-          getSceneSnapshot: async (): Promise<FactorySceneIR> => buildFullP2ConsoleSceneIR(),
-        }
-      : {}),
+    ...(getSceneSnapshot !== undefined ? { getSceneSnapshot } : {}),
     ...(options?.withSceneEvents === true ||
     options?.withDecisionSceneSnapshot === true ||
     options?.withTakeoverSnapshot === true
@@ -1009,22 +884,9 @@ function createFakeHub(options?: {
 
 const initialMinds: Readonly<Record<string, MindcoreNodeSnapshot>> = {
   "factory-1": {
-    id: "mind:factory-1",
-    factoryId: "factory-1",
-    label: "Mindcore · factory:factory-1",
-    rev: 2,
-    cognitionCount: 1,
-    cognitionNotes: ["已锁定 Layout 3a 与 64×64 桌宠上限"],
-    candidates: [
-      {
-        id: "cand-1",
-        principal: "worker:wk-1",
-        source: "hc:wk-1",
-        kind: "decision",
-        text: "保留窄屏单主区折叠横幅",
-        status: "pending",
-      },
-    ],
+    id: "mind:factory-1", factoryId: "factory-1", label: "Mindcore · factory:factory-1",
+    rev: 2, cognitionCount: 1, cognitionNotes: ["已锁定 Layout 3a 与 64×64 桌宠上限"],
+    candidates: [{ id: "cand-1", principal: "worker:wk-1", source: "hc:wk-1", kind: "decision", text: "保留窄屏单主区折叠横幅", status: "pending" }],
     liveConnected: false,
   },
 };
@@ -1036,9 +898,7 @@ const switcherClient: AgentsHubEngineClient = {
       { handle: "rt-codex", entry: "codex" },
       { handle: "rt-dsh", entry: "dsh" },
     ],
-    notInstalled: [],
-    untrusted: [],
-    probeFailed: [],
+    notInstalled: [], untrusted: [], probeFailed: [],
     adaptations: [
       { entry: "claude", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
       { entry: "codex", supportedProfiles: ["agentic"], catalogTier: "default_only" },
@@ -1053,6 +913,15 @@ const switcherClient: AgentsHubEngineClient = {
 };
 
 const liveHub = signal<SingleProcessHub | null>(createFakeHub());
+
+function switchHub(options: Parameters<typeof createFakeHub>[0], factoryName?: string): void {
+  const next = createFakeHub(options);
+  if (factoryName === undefined) {
+    liveHub.set(next);
+  } else {
+    void next.createFactory(factoryName).then(() => liveHub.set(next));
+  }
+}
 const baseTestPorts = createDefaultV3Ports({
   hub: null,
   initialTemplates: createDefaultWorkTemplateSnapshot(),
@@ -1209,6 +1078,50 @@ const updaterState = signal<UpdaterState>({
   recoveryReason: null,
 });
 
+const HARNESS_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly onPress: () => void;
+}[] = [
+  { testID: "harness-herdr-ok", label: "接", onPress: () => herdrShouldSucceed.set(!herdrShouldSucceed()) },
+  { testID: "harness-takeover-refuse", label: "拒", onPress: () => takeoverRefuse.set(!takeoverRefuse()) },
+  { testID: "harness-takeover-reject", label: "抛", onPress: () => takeoverReject.set(!takeoverReject()) },
+  { testID: "harness-prefix-external", label: "缀", onPress: () => switchHub({ withPrefixExternalSnapshot: true }, "前缀冲突工厂") },
+  { testID: "harness-external-terminals", label: "外", onPress: () => { externalTerminalEnabled.set(true); switchHub({}, "外部观察工厂"); } },
+  { testID: "harness-openurl-fail", label: "败", onPress: () => openUrlShouldFail.set(true) },
+  { testID: "harness-openurl-ok", label: "成", onPress: () => openUrlShouldFail.set(false) },
+  { testID: "harness-no-openurl", label: "缺", onPress: () => omitOpenUrl.set(!omitOpenUrl()) },
+  { testID: "harness-mstar-fail", label: "桥", onPress: () => mstarShouldFail.set(!mstarShouldFail()) },
+  { testID: "harness-hub-null", label: "断", onPress: () => { if (liveHub() !== null) { savedHub = liveHub(); liveHub.set(null); } } },
+  { testID: "harness-hub-restore", label: "续", onPress: () => { if (savedHub !== null) { liveHub.set(savedHub); savedHub = null; } } },
+  { testID: "harness-scene-hub", label: "景", onPress: () => switchHub({ withSceneEvents: true }, "场景工厂") },
+  { testID: "harness-takeover-snapshot-stale", label: "旧", onPress: () => takeoverSnapshotStale.set(!takeoverSnapshotStale()) },
+  { testID: "harness-takeover-snapshot-fail", label: "败", onPress: () => takeoverSnapshotFail.set(!takeoverSnapshotFail()) },
+  { testID: "harness-takeover-snapshot", label: "接", onPress: () => switchHub({ withTakeoverSnapshot: true }, "接管快照工厂") },
+  { testID: "harness-mind-hub", label: "心", onPress: () => switchHub({ withMindSnapshot: true }, "心智工厂") },
+  { testID: "harness-scene-decision-hub", label: "决", onPress: () => switchHub({ withDecisionSceneSnapshot: true }, "快照决策工厂") },
+  {
+    testID: "harness-emit-collab", label: "协",
+    onPress: () => {
+      (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({ id: `se-collab-${Date.now()}`, kind: "actors_collaborating", occurredAtMs: Date.now() });
+    },
+  },
+  {
+    testID: "harness-emit-deliverable", label: "喜",
+    onPress: () => {
+      (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({ id: `se-deliver-${Date.now()}`, kind: "deliverable_ready", occurredAtMs: Date.now() });
+    },
+  },
+  { testID: "harness-alert-missing", label: "失", onPress: () => engineAlert.set("引擎不可用 reason=missing") },
+  { testID: "harness-alert-untrusted", label: "信", onPress: () => engineAlert.set("引擎不可用 reason=untrusted") },
+  { testID: "harness-inject-refusal", label: "限", onPress: () => latestRefusal.set({ code: "RATE_LIMITED", retryable: true, message: "上游服务限流，可稍后重试" }) },
+  { testID: "harness-inject-refusal-dispatched", label: "派", onPress: () => latestRefusal.set({ code: "RATE_LIMITED", retryable: true, promptDispatched: true, message: "上游限流但提示已派发" }) },
+  { testID: "harness-inject-refusal-nonretryable-rl", label: "停", onPress: () => latestRefusal.set({ code: "RATE_LIMITED", retryable: false, message: "上游限流暂不可自动重试" }) },
+  { testID: "harness-console-fail", label: "败", onPress: () => consoleSendFail.set(!consoleSendFail()) },
+  { testID: "harness-steer-chief", label: "主", onPress: () => refusalSteerMode.set("chief") },
+  { testID: "harness-steer-actor", label: "员", onPress: () => refusalSteerMode.set("actor") },
+];
+
 function mountConsole(fullCapture: boolean) {
   if (fullCapture) {
     liveHub.set(createFakeHub({ withFullP2Console: true }));
@@ -1294,211 +1207,13 @@ function mountConsole(fullCapture: boolean) {
         {`${refusalSteerLog().length}|${refusalSteerLog().join(",")}`}
       </Text>
       {fullCapture ? null : (
-      <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
-        <Button testID="harness-herdr-ok" onPress={() => herdrShouldSucceed.set(!herdrShouldSucceed())} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">接</Text>
-        </Button>
-        <Button
-          testID="harness-takeover-refuse"
-          onPress={() => takeoverRefuse.set(!takeoverRefuse())} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">拒</Text>
-        </Button>
-        <Button testID="harness-takeover-reject" onPress={() => takeoverReject.set(!takeoverReject())} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">抛</Text>
-        </Button>
-        <Button
-          testID="harness-prefix-external"
-          onPress={() => {
-            const next = createFakeHub({ withPrefixExternalSnapshot: true });
-            void next.createFactory("前缀冲突工厂").then(() => liveHub.set(next));
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">缀</Text>
-        </Button>
-        <Button
-          testID="harness-external-terminals"
-          onPress={() => {
-            externalTerminalEnabled.set(true);
-            const next = createFakeHub();
-            void next.createFactory("外部观察工厂").then(() => liveHub.set(next));
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">外</Text>
-        </Button>
-        <Button testID="harness-openurl-fail" onPress={() => openUrlShouldFail.set(true)} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">败</Text>
-        </Button>
-        <Button testID="harness-openurl-ok" onPress={() => openUrlShouldFail.set(false)} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">成</Text>
-        </Button>
-        <Button testID="harness-no-openurl" onPress={() => omitOpenUrl.set(!omitOpenUrl())} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">缺</Text>
-        </Button>
-        <Button testID="harness-mstar-fail" onPress={() => mstarShouldFail.set(!mstarShouldFail())} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">桥</Text>
-        </Button>
-        <Button
-          testID="harness-hub-null"
-          onPress={() => {
-            if (liveHub() !== null) {
-              savedHub = liveHub();
-              liveHub.set(null);
-            }
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">断</Text>
-        </Button>
-        <Button
-          testID="harness-hub-restore"
-          onPress={() => {
-            if (savedHub !== null) {
-              liveHub.set(savedHub);
-              savedHub = null;
-            }
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">续</Text>
-        </Button>
-        <Button
-          testID="harness-scene-hub"
-          onPress={() => {
-            const next = createFakeHub({ withSceneEvents: true });
-            void next.createFactory("场景工厂").then(() => liveHub.set(next));
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">景</Text>
-        </Button>
-        <Button
-          testID="harness-takeover-snapshot-stale"
-          onPress={() => takeoverSnapshotStale.set(!takeoverSnapshotStale())}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">旧</Text>
-        </Button>
-        <Button
-          testID="harness-takeover-snapshot-fail"
-          onPress={() => takeoverSnapshotFail.set(!takeoverSnapshotFail())}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">败</Text>
-        </Button>
-        <Button
-          testID="harness-takeover-snapshot"
-          onPress={() => {
-            const next = createFakeHub({ withTakeoverSnapshot: true });
-            void next.createFactory("接管快照工厂").then(() => liveHub.set(next));
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">接</Text>
-        </Button>
-        <Button
-          testID="harness-mind-hub"
-          onPress={() => {
-            const next = createFakeHub({ withMindSnapshot: true });
-            void next.createFactory("心智工厂").then(() => liveHub.set(next));
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">心</Text>
-        </Button>
-        <Button
-          testID="harness-scene-decision-hub"
-          onPress={() => {
-            const next = createFakeHub({ withDecisionSceneSnapshot: true });
-            void next.createFactory("快照决策工厂").then(() => liveHub.set(next));
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">决</Text>
-        </Button>
-        <Button
-          testID="harness-emit-collab"
-          onPress={() => {
-            (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({
-              id: `se-collab-${Date.now()}`,
-              kind: "actors_collaborating",
-              occurredAtMs: Date.now(),
-            });
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">协</Text>
-        </Button>
-        <Button
-          testID="harness-emit-deliverable"
-          onPress={() => {
-            (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({
-              id: `se-deliver-${Date.now()}`,
-              kind: "deliverable_ready",
-              occurredAtMs: Date.now(),
-            });
-          }}
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">喜</Text>
-        </Button>
-        <Button testID="harness-alert-missing" onPress={() => engineAlert.set("引擎不可用 reason=missing")} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">失</Text>
-        </Button>
-        <Button testID="harness-alert-untrusted" onPress={() => engineAlert.set("引擎不可用 reason=untrusted")} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">信</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal"
-          onPress={() =>
-            latestRefusal.set({
-              code: "RATE_LIMITED",
-              retryable: true,
-              message: "上游服务限流，可稍后重试",
-            })
-          }
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">限</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal-dispatched"
-          onPress={() =>
-            latestRefusal.set({
-              code: "RATE_LIMITED",
-              retryable: true,
-              promptDispatched: true,
-              message: "上游限流但提示已派发",
-            })
-          }
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">派</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal-nonretryable-rl"
-          onPress={() =>
-            latestRefusal.set({
-              code: "RATE_LIMITED",
-              retryable: false,
-              message: "上游限流暂不可自动重试",
-            })
-          }
-          class="h-4 w-4 items-center justify-center"
-        >
-          <Text class="text-(length:--text-label) text-ink">停</Text>
-        </Button>
-        <Button testID="harness-console-fail" onPress={() => consoleSendFail.set(!consoleSendFail())} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">败</Text>
-        </Button>
-        <Button testID="harness-steer-chief" onPress={() => refusalSteerMode.set("chief")} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">主</Text>
-        </Button>
-        <Button testID="harness-steer-actor" onPress={() => refusalSteerMode.set("actor")} class="h-4 w-4 items-center justify-center">
-          <Text class="text-(length:--text-label) text-ink">员</Text>
-        </Button>
-      </View>
+        <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
+          {HARNESS_BUTTONS.map((item) => (
+            <Button testID={item.testID} onPress={item.onPress} class="h-4 w-4 items-center justify-center">
+              <Text class="text-(length:--text-label) text-ink">{item.label}</Text>
+            </Button>
+          ))}
+        </View>
       )}
       {measuredHeights().includes(560) ? (
         <View

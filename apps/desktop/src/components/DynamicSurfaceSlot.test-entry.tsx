@@ -36,82 +36,33 @@ function makeLiveSource(opts: {
 }): LiveRefDataSource {
   const clusters: readonly FactoryClusterItem[] = [
     {
-      id: "mstar",
-      name: "mstar-factory",
-      repoLabel: "repo:mstar-factory",
-      featured: true,
-      status: opts.resolvedOptionId ? "running" : "attention",
-      statusText: opts.statusText,
-      pendingL2Count: opts.resolvedOptionId ? 0 : 1,
-      activeWorkerCount: opts.activeWorkers,
+      id: "mstar", name: "mstar-factory", repoLabel: "repo:mstar-factory", featured: true,
+      status: opts.resolvedOptionId ? "running" : "attention", statusText: opts.statusText,
+      pendingL2Count: opts.resolvedOptionId ? 0 : 1, activeWorkerCount: opts.activeWorkers,
       hasOpenAlarm: opts.resolvedOptionId === null,
       mind: {
-        id: "mind:mstar",
-        factoryId: "mstar",
-        label: "Mindcore · factory:mstar",
-        rev: opts.mindRev,
-        cognitionCount: 4,
-        cognitionNotes: ["保持零预选红线"],
-        candidates: [
-          {
-            id: "cand-1",
-            principal: "orche-1",
-            source: "capture",
-            kind: "constraint",
-            text: "仅使用语义令牌",
-            status: "pending",
-          },
-        ],
+        id: "mind:mstar", factoryId: "mstar", label: "Mindcore · factory:mstar",
+        rev: opts.mindRev, cognitionCount: 4, cognitionNotes: ["保持零预选红线"],
+        candidates: [{ id: "cand-1", principal: "orche-1", source: "capture", kind: "constraint", text: "仅使用语义令牌", status: "pending" }],
         liveConnected: true,
       },
       lanes: [
         {
           id: "lane-1",
           orche: {
-            id: "mstar:o1",
-            factoryId: "mstar",
-            parentId: "mind:mstar",
-            kind: "orche",
-            roleLabel: "研发",
-            title: "OpenUI 动态画板",
-            addr: "t201",
-            harness: "OMP (oh-my-pi)",
-            model: "default-high",
-            worktree: "feat/v03-openui-dynamic-canvas",
-            status: opts.resolvedOptionId ? "running" : "attention",
-            statusText: opts.statusText,
-            elapsed: opts.elapsed,
-            hetero: false,
-            brief: "验证 12 个预设组件与 Live-Ref 零 Token 水合。",
-            l2CardId: "card-l2-1",
-            hasMStarView: true,
-            mstarViewLabel: "打开 MStar View",
-            files: [],
-            snippet: "",
-            diff: "",
+            id: "mstar:o1", factoryId: "mstar", parentId: "mind:mstar", kind: "orche", roleLabel: "研发",
+            title: "OpenUI 动态画板", addr: "t201", harness: "OMP (oh-my-pi)", model: "default-high",
+            worktree: "feat/v03-openui-dynamic-canvas", status: opts.resolvedOptionId ? "running" : "attention",
+            statusText: opts.statusText, elapsed: opts.elapsed, hetero: false,
+            brief: "验证 12 个预设组件与 Live-Ref 零 Token 水合。", l2CardId: "card-l2-1",
+            hasMStarView: true, mstarViewLabel: "打开 MStar View", files: [], snippet: "", diff: "",
           },
           workers: Array.from({ length: opts.activeWorkers }, (_, idx) => ({
-            id: `mstar:w${idx + 1}`,
-            factoryId: "mstar",
-            parentId: "mstar:o1",
-            kind: "worker" as const,
-            roleLabel: "前端",
-            title: `渲染子任务 ${idx + 1}`,
-            addr: `t20${idx + 2}`,
-            harness: "Codex",
-            model: "gpt-5-codex",
-            worktree: "feat/v03-openui-dynamic-canvas",
-            status: "running" as const,
-            statusText: "运行中",
-            elapsed: opts.elapsed,
-            hetero: idx === 0,
-            brief: "构建动态看板预设。",
-            l2CardId: null,
-            hasMStarView: false,
-            mstarViewLabel: null,
-            files: [],
-            snippet: "",
-            diff: "",
+            id: `mstar:w${idx + 1}`, factoryId: "mstar", parentId: "mstar:o1", kind: "worker" as const,
+            roleLabel: "前端", title: `渲染子任务 ${idx + 1}`, addr: `t20${idx + 2}`,
+            harness: "Codex", model: "gpt-5-codex", worktree: "feat/v03-openui-dynamic-canvas",
+            status: "running" as const, statusText: "运行中", elapsed: opts.elapsed, hetero: idx === 0,
+            brief: "构建动态看板预设。", l2CardId: null, hasMStarView: false, mstarViewLabel: null, files: [], snippet: "", diff: "",
           })),
         },
       ],
@@ -119,26 +70,16 @@ function makeLiveSource(opts: {
   ];
 
   const l2Card: L2DecisionCardItem = {
-    id: "card-l2-1",
-    factoryId: "mstar",
-    nodeId: "mstar:o1",
-    shortLabel: "发布看板预设",
-    tone: "attention",
-    badge: "L2 待拍板 · 需确认",
-    title: "mstar-factory：确认发布动态看板预设",
-    action: "将 12 个预设组件接入画布插槽",
-    target: "mstar-factory",
-    scope: "DynamicSurfaceSlot 渲染层",
-    risk: "仅影响受控白名单区域",
-    reversible: "可随时收起或取消钉住",
+    id: "card-l2-1", factoryId: "mstar", nodeId: "mstar:o1", shortLabel: "发布看板预设",
+    tone: "attention", badge: "L2 待拍板 · 需确认", title: "mstar-factory：确认发布动态看板预设",
+    action: "将 12 个预设组件接入画布插槽", target: "mstar-factory", scope: "DynamicSurfaceSlot 渲染层",
+    risk: "仅影响受控白名单区域", reversible: "可随时收起或取消钉住",
     options: [
       { id: "opt-approve", label: "确认接入", detail: "按当前白名单渲染" },
       { id: "opt-hold", label: "暂缓接入", detail: "保持静态空槽" },
     ],
-    selectedOptionId: null,
-    resolvedOptionId: opts.resolvedOptionId,
-    resolvedAt: opts.resolvedOptionId ? "19:35" : null,
-    bundle: "bundle-openui-1",
+    selectedOptionId: null, resolvedOptionId: opts.resolvedOptionId,
+    resolvedAt: opts.resolvedOptionId ? "19:35" : null, bundle: "bundle-openui-1",
   };
 
   return {
@@ -388,6 +329,19 @@ function currentSurfaces(): readonly OpenUISurfaceItem[] {
   return [];
 }
 
+const MODE_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly mode: HarnessMode;
+}[] = [
+  { testID: "mode-empty", label: "empty", mode: "empty" },
+  { testID: "mode-custom", label: "custom", mode: "custom" },
+  { testID: "mode-full", label: "full", mode: "full-board" },
+  { testID: "mode-action-defense", label: "defense", mode: "action-bar-defense" },
+  { testID: "mode-fallback", label: "fallback", mode: "fallback" },
+];
+
+
 mount(() => (
   <Window
     id="dynamic-surface-slot-test"
@@ -397,54 +351,18 @@ mount(() => (
   >
     <View class="h-full w-full bg-surface">
       <View class="flex-row flex-wrap items-center gap-1 border-b border-edge bg-surface-raised px-2 py-1">
-        <Button testID="mode-empty" onPress={() => mode.set("empty")}>
-          <Text class="text-(length:--text-label) text-ink">empty</Text>
-        </Button>
-        <Button testID="mode-custom" onPress={() => mode.set("custom")}>
-          <Text class="text-(length:--text-label) text-ink">custom</Text>
-        </Button>
-        <Button testID="mode-full" onPress={() => mode.set("full-board")}>
-          <Text class="text-(length:--text-label) text-ink">full</Text>
-        </Button>
-        <Button testID="mode-action-defense" onPress={() => mode.set("action-bar-defense")}>
-          <Text class="text-(length:--text-label) text-ink">defense</Text>
-        </Button>
-        <Button testID="mode-fallback" onPress={() => mode.set("fallback")}>
-          <Text class="text-(length:--text-label) text-ink">fallback</Text>
-        </Button>
+        {MODE_BUTTONS.map((item) => (
+          <Button testID={item.testID} onPress={() => mode.set(item.mode)}>
+            <Text class="text-(length:--text-label) text-ink">{item.label}</Text>
+          </Button>
+        ))}
         <Button testID="toggle-narrow" onPress={() => narrow.set(!narrow())}>
           <Text class="text-(length:--text-label) text-ink">narrow</Text>
         </Button>
-        <Button
-          testID="bump-live"
-          onPress={() =>
-            liveSource.set(
-              makeLiveSource({
-                statusText: "运行中",
-                elapsed: "09:45",
-                mindRev: 12,
-                activeWorkers: 4,
-                resolvedOptionId: null,
-              }),
-            )
-          }
-        >
+        <Button testID="bump-live" onPress={() => liveSource.set(makeLiveSource({ statusText: "运行中", elapsed: "09:45", mindRev: 12, activeWorkers: 4, resolvedOptionId: null }))}>
           <Text class="text-(length:--text-label) text-ink">bump-live</Text>
         </Button>
-        <Button
-          testID="resolve-live-l2"
-          onPress={() =>
-            liveSource.set(
-              makeLiveSource({
-                statusText: "运行中",
-                elapsed: "10:02",
-                mindRev: 12,
-                activeWorkers: 4,
-                resolvedOptionId: "opt-approve",
-              }),
-            )
-          }
-        >
+        <Button testID="resolve-live-l2" onPress={() => liveSource.set(makeLiveSource({ statusText: "运行中", elapsed: "10:02", mindRev: 12, activeWorkers: 4, resolvedOptionId: "opt-approve" }))}>
           <Text class="text-(length:--text-label) text-ink">resolve-l2</Text>
         </Button>
         <Text testID="last-event" class="text-(length:--text-label) text-accent">

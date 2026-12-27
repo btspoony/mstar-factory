@@ -50,17 +50,10 @@ test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and
   expect(texts).toContain("研发主管 · 已耗时 12:34");
   expect(texts).not.toContain("在 Herdr 中接管");
   expect(texts).not.toContain("在浏览器打开 MStar View");
-  expect(app.shows("id:inspector-tab-brief")).toBe(true);
-  expect(app.shows("id:inspector-tab-mind")).toBe(true);
-
-  expect(app.shows("id:brief-identity")).toBe(true);
-  expect(texts).toContain("● 进行中");
-  expect(texts).toContain("12:34");
-
-  expect(app.shows("id:brief-conclusion")).toBe(true);
-  expect(texts).toContain("核心结论");
-
-  expect(app.shows("id:brief-inline-l2")).toBe(true);
+  for (const id of ["id:inspector-tab-brief", "id:inspector-tab-mind", "id:brief-identity", "id:brief-conclusion", "id:brief-inline-l2"]) {
+    expect(app.shows(id)).toBe(true);
+  }
+  for (const text of ["● 进行中", "12:34", "核心结论"]) expect(texts).toContain(text);
   expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
   expect(app.accessibility("id:l2-option-card-ci-merge")).toMatchObject({
     role: "radio",
@@ -73,13 +66,10 @@ test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and
   expect(app.texts()).toContain("event:l2-confirm:card-ci");
   expect(app.texts()).toContain("本次选择已记录在当前会话。");
 
-  expect(app.shows("id:brief-exits")).toBe(true);
-  expect(app.shows("id:brief-open-mstar-view")).toBe(true);
-  expect(app.shows("id:brief-takeover-herdr")).toBe(true);
-  expect(app.shows("id:brief-jump-mind")).toBe(true);
-  expect(texts).toContain("打开在线预览");
-  expect(texts).toContain("我来亲自接手");
-  expect(texts).toContain("查看项目记住的偏好");
+  for (const id of ["id:brief-exits", "id:brief-open-mstar-view", "id:brief-takeover-herdr", "id:brief-jump-mind"]) {
+    expect(app.shows(id)).toBe(true);
+  }
+  for (const text of ["打开在线预览", "我来亲自接手", "查看项目记住的偏好"]) expect(texts).toContain(text);
 
   await app.press("id:brief-open-mstar-view");
   await app.waitUntil(() => app.shows("id:inspector-action-notice"), { timeout: 10000 });
@@ -251,10 +241,7 @@ test("0.5.0 brief shows currentStep, steer send/failure notices and Layer 1 rate
   await app.press("id:harness-toggle-steer-fail");
   await app.paste("id:steer-input", { text: "再试一次" });
   await app.press("id:steer-send");
-  await app.waitUntil(
-    () => app.texts("id:steer-notice").join(" ").includes("补充指示发送失败（TIMEOUT）"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:steer-notice").join(" ").includes("补充指示发送失败（TIMEOUT）"), { timeout: 10000 });
   expect(app.value("id:steer-input")).toBe("再试一次");
   await app.press("id:harness-toggle-steer-fail");
 
@@ -278,42 +265,27 @@ test("refusal banner maps codes to truthful Layer 1 copy and honors retryable an
   const app = await ready();
 
   await app.press("id:harness-inject-refusal-quota");
-  await app.waitUntil(
-    () => app.texts("id:refusal-summary").join("").includes("额度已用完，进度已保留。"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:refusal-summary").join("").includes("额度已用完，进度已保留。"), { timeout: 10000 });
   expect(app.texts("id:refusal-banner").join("\n")).not.toContain("服务繁忙，进度已保留。");
   expect(app.shows("id:refusal-retry")).toBe(true);
 
   await app.press("id:harness-inject-refusal-model");
-  await app.waitUntil(
-    () => app.texts("id:refusal-summary").join("").includes("当前模型不可用，请切换模型后重试。"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:refusal-summary").join("").includes("当前模型不可用，请切换模型后重试。"), { timeout: 10000 });
   expect(app.shows("id:refusal-retry")).toBe(false);
   expect(app.texts("id:refusal-guidance").join("")).toContain("请调整后重新发送。");
   await app.press("id:refusal-dismiss");
   await app.waitUntil(() => !app.shows("id:refusal-banner"), { timeout: 10000 });
 
   await app.press("id:harness-inject-refusal-overflow");
-  await app.waitUntil(
-    () => app.texts("id:refusal-summary").join("").includes("上下文已满，请精简后继续。"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:refusal-summary").join("").includes("上下文已满，请精简后继续。"), { timeout: 10000 });
   expect(app.shows("id:refusal-retry")).toBe(true);
 
   await app.press("id:harness-inject-refusal-other");
-  await app.waitUntil(
-    () => app.texts("id:refusal-summary").join("").includes("本次请求未完成，进度已保留。"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:refusal-summary").join("").includes("本次请求未完成，进度已保留。"), { timeout: 10000 });
 
   await app.press("id:harness-toggle-refusal-handler");
   await app.press("id:harness-inject-refusal-quota");
-  await app.waitUntil(
-    () => app.texts("id:refusal-guidance").join("").includes("请重新发送上一条消息。"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:refusal-guidance").join("").includes("请重新发送上一条消息。"), { timeout: 10000 });
   expect(app.shows("id:refusal-retry")).toBe(false);
   expectCleanCopy(app.texts());
 });
@@ -377,13 +349,7 @@ test("detailMode renders tool_call_update diff and honest UsageView with copyabl
   expect(texts).toContain("feat/inbox-atomic");
 
   await app.press("id:resume-token-copy");
-  await app.waitUntil(
-    () => {
-      const label = app.texts("id:resume-token-copy").join(" ");
-      return label.includes("已复制") || label.includes("已请求复制，请确认");
-    },
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => { const label = app.texts("id:resume-token-copy").join(" "); return label.includes("已复制") || label.includes("已请求复制，请确认"); }, { timeout: 10000 });
 });
 
 test("missing usage values and resumeToken render — without fabricating numbers", async () => {

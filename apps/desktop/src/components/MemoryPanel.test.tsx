@@ -57,103 +57,47 @@ test("syncKeptMemoryItem adopts a matching record or entry into the target facto
 test("syncKeptMemoryItem surfaces honest empty, missing-port, and failure results without fake adopt", async () => {
   let previewCount = 0;
   let adoptCount = 0;
-  const baseOverrides: Partial<MindcoreCandidateUiPort> = {
-    adoptPreview: async () => {
-      previewCount += 1;
-      return {
-        ok: true,
-        connected: true,
-        persisted: false,
-        message: "ok",
-        preview: {
-          sourceMindId: "mind:src",
-          records: [{ id: "rec-1", kind: "record", text: "另一条不相关经验" }],
-        },
-      };
-    },
-    adopt: async () => {
-      adoptCount += 1;
-      return { ok: true, connected: true, persisted: true, message: "ok" };
-    },
-  };
-
-  const emptyTarget = await syncKeptMemoryItem(makeMindcorePort(baseOverrides), "factory-a", "偏好甲", "");
-  expect(emptyTarget.ok).toBe(false);
-  expect(emptyTarget.message).toContain("暂无其他可同步的项目");
-
-  const sameTarget = await syncKeptMemoryItem(makeMindcorePort(baseOverrides), "factory-a", "偏好甲", "factory-a");
-  expect(sameTarget.ok).toBe(false);
-
-  const missingCapability = await syncKeptMemoryItem(makeMindcorePort({}), "factory-a", "偏好甲", "factory-b");
-  expect(missingCapability.ok).toBe(false);
-  expect(missingCapability.message).toContain("尚未接入");
-
-  const noMatch = await syncKeptMemoryItem(makeMindcorePort(baseOverrides), "factory-a", "偏好甲", "factory-b");
-  expect(noMatch.ok).toBe(false);
-  expect(noMatch.message).toContain("未在来源项目中找到");
-  expect(previewCount).toBe(1);
-  expect(adoptCount).toBe(0);
-
-  const emptyPreview = await syncKeptMemoryItem(
-    makeMindcorePort({
-      ...baseOverrides,
-      adoptPreview: async () => ({
-        ok: true,
-        connected: true,
-        persisted: false,
-        message: "ok",
-        preview: { sourceMindId: "mind:src", records: [] },
-      }),
-    }),
-    "factory-a",
-    "偏好甲",
-    "factory-b",
-  );
-  expect(emptyPreview.ok).toBe(false);
-  expect(emptyPreview.message).toContain("暂无可同步的经验记录");
-  expect(adoptCount).toBe(0);
-
   const previewFailureMessage = "源工厂项目偏好接口缺少读取能力，无法预览可同步经验。";
-  const previewFailure = await syncKeptMemoryItem(
-    makeMindcorePort({
-      ...baseOverrides,
-      adoptPreview: async () => ({
-        ok: false,
-        connected: true,
-        persisted: false,
-        message: previewFailureMessage,
-      }),
-    }),
-    "factory-a",
-    "偏好甲",
-    "factory-b",
-  );
-  expect(previewFailure).toEqual({ ok: false, message: previewFailureMessage });
-  expect(adoptCount).toBe(0);
-
   const adoptFailureMessage = "同步经验到当前项目失败（IO_FAILED），本次未写入。";
-  const adoptFailure = await syncKeptMemoryItem(
-    makeMindcorePort({
-      ...baseOverrides,
-      adoptPreview: async () => ({
-        ok: true,
-        connected: true,
-        persisted: false,
-        message: "ok",
-        preview: { sourceMindId: "mind:src", records: [{ id: "r-7", kind: "record", text: "偏好甲" }] },
+  const preview = (records: readonly { id: string; kind: "record" | "entry"; text: string }[] = [{ id: "rec-1", kind: "record", text: "另一条不相关经验" }]) => ({
+    ok: true as const, connected: true, persisted: false, message: "ok",
+    preview: { sourceMindId: "mind:src", records },
+  });
+  const baseOverrides: Partial<MindcoreCandidateUiPort> = {
+    adoptPreview: async () => { previewCount += 1; return preview(); },
+    adopt: async () => { adoptCount += 1; return { ok: true, connected: true, persisted: true, message: "ok" }; },
+  };
+  const cases: readonly {
+    readonly port: MindcoreCandidateUiPort;
+    readonly target: string;
+    readonly message?: string;
+    readonly exact?: string;
+  }[] = [
+    { port: makeMindcorePort(baseOverrides), target: "", message: "暂无其他可同步的项目" },
+    { port: makeMindcorePort(baseOverrides), target: "factory-a" },
+    { port: makeMindcorePort({}), target: "factory-b", message: "尚未接入" },
+    { port: makeMindcorePort(baseOverrides), target: "factory-b", message: "未在来源项目中找到" },
+    { port: makeMindcorePort({ ...baseOverrides, adoptPreview: async () => preview([]) }), target: "factory-b", message: "暂无可同步的经验记录" },
+    {
+      port: makeMindcorePort({ ...baseOverrides, adoptPreview: async () => ({ ok: false, connected: true, persisted: false, message: previewFailureMessage }) }),
+      target: "factory-b", exact: previewFailureMessage,
+    },
+    {
+      port: makeMindcorePort({
+        ...baseOverrides,
+        adoptPreview: async () => preview([{ id: "r-7", kind: "record", text: "偏好甲" }]),
+        adopt: async () => ({ ok: false, connected: true, persisted: false, message: adoptFailureMessage }),
       }),
-      adopt: async () => ({
-        ok: false,
-        connected: true,
-        persisted: false,
-        message: adoptFailureMessage,
-      }),
-    }),
-    "factory-a",
-    "偏好甲",
-    "factory-b",
-  );
-  expect(adoptFailure).toEqual({ ok: false, message: adoptFailureMessage });
+      target: "factory-b", exact: adoptFailureMessage,
+    },
+  ];
+  for (const item of cases) {
+    const result = await syncKeptMemoryItem(item.port, "factory-a", "偏好甲", item.target);
+    expect(result.ok).toBe(false);
+    if (item.message !== undefined) expect(result.message).toContain(item.message);
+    if (item.exact !== undefined) expect(result).toEqual({ ok: false, message: item.exact });
+  }
+  expect(previewCount).toBe(1);
   expect(adoptCount).toBe(0);
 });
 

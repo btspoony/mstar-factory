@@ -26,23 +26,16 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   expect(root?.width).toBe(1360);
   expect(root?.height).toBe(860);
 
-  expect(app.shows("id:scene-zone-mstar-factory")).toBeTruthy();
-  expect(app.shows("id:scene-zone-mindcore")).toBeTruthy();
-  expect(app.shows("id:scene-zone-demo-web")).toBeTruthy();
-  expect(app.shows("id:scene-memory-mstar-factory")).toBeTruthy();
-  expect(app.shows("id:scene-actor-orche-1")).toBeTruthy();
-  expect(app.shows("id:scene-actor-orche-2")).toBeTruthy();
-  expect(app.shows("id:scene-actor-w-qc2")).toBeTruthy();
-  expect(app.shows("id:hub-assistant-panel")).toBeTruthy();
-  expect(app.shows("id:scene-status-legend")).toBeTruthy();
-  expect(app.shows("id:canvas-pet-bubble")).toBeTruthy();
+  for (const id of [
+    "id:scene-zone-mstar-factory", "id:scene-zone-mindcore", "id:scene-zone-demo-web",
+    "id:scene-memory-mstar-factory", "id:scene-actor-orche-1", "id:scene-actor-orche-2",
+    "id:scene-actor-w-qc2", "id:hub-assistant-panel", "id:scene-status-legend", "id:canvas-pet-bubble",
+  ]) expect(app.shows(id)).toBeTruthy();
 
   const texts = app.texts();
-  expect(texts).toContain("项目偏好与经验");
-  expect(texts).toContain("3 条待确认");
+  for (const text of ["项目偏好与经验", "3 条待确认", "小星"]) expect(texts).toContain(text);
   expect(texts).not.toContain("3 条待归并候选 (capture)");
   expect(app.accessibility("id:scene-topology-edges-mstar-factory")?.value ?? "").toContain("actor:orche-1>actor:w-qc2(d)");
-  expect(texts).toContain("小星");
   expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
   expect(texts.join("\n")).not.toContain("(t5d8) (t5d8)");
   expect(texts).not.toContain("新建对话");
@@ -72,11 +65,8 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   // 4-segment context modal opens and closes cleanly
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"));
-  expect(app.shows("id:context-segment-1")).toBeTruthy();
-  expect(app.shows("id:context-segment-2")).toBeTruthy();
-  expect(app.shows("id:context-segment-3")).toBeTruthy();
-  expect(app.shows("id:context-segment-4")).toBeTruthy();
   for (const idx of [1, 2, 3, 4]) {
+    expect(app.shows(`id:context-segment-${idx}`)).toBeTruthy();
     const box = app.layout(`id:context-segment-${idx}`);
     expect(box).not.toBeNull();
     expect(box!.height).toBeGreaterThan(30);
@@ -110,10 +100,9 @@ test("s3 shows 4 top-level role cards with 12 canonical leaf roles collapsed by 
   await app.press("id:scenario-s3");
   await app.waitUntil(() => app.shows("id:work-templates-view"));
 
-  expect(app.shows("id:role-card-foreman")).toBeTruthy();
-  expect(app.shows("id:role-card-pm")).toBeTruthy();
-  expect(app.shows("id:role-card-mgr")).toBeTruthy();
-  expect(app.shows("id:role-card-drt")).toBeTruthy();
+  for (const id of ["id:role-card-foreman", "id:role-card-pm", "id:role-card-mgr", "id:role-card-drt"]) {
+    expect(app.shows(id)).toBeTruthy();
+  }
   expect(app.count("id:advanced-roles-list")).toBe(0);
 
   await app.press("id:toggle-advanced-roles");
@@ -144,12 +133,9 @@ test("s4 opens node brief drawer for orche-2 and switches to Mindcore candidate 
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"));
 
   // 5-section brief drawer checks
-  expect(app.shows("id:brief-identity")).toBeTruthy();
-  expect(app.shows("id:brief-conclusion")).toBeTruthy();
-  expect(app.shows("id:brief-inline-l2")).toBeTruthy();
-  expect(app.shows("id:brief-open-mstar-view")).toBeTruthy();
-  expect(app.shows("id:brief-takeover-herdr")).toBeTruthy();
-  expect(app.shows("id:brief-jump-mind")).toBeTruthy();
+  for (const id of ["id:brief-identity", "id:brief-conclusion", "id:brief-inline-l2", "id:brief-open-mstar-view", "id:brief-takeover-herdr", "id:brief-jump-mind"]) {
+    expect(app.shows(id)).toBeTruthy();
+  }
   expect(app.count("id:brief-tech-body")).toBe(0);
 
   await app.press("id:brief-tech-toggle");
@@ -158,9 +144,7 @@ test("s4 opens node brief drawer for orche-2 and switches to Mindcore candidate 
   // Switch to Mindcore tab and exercise promote, drop, and absorb
   await app.press("id:inspector-tab-mind");
   await app.waitUntil(() => app.shows("id:mind-candidates"));
-  expect(app.shows("id:cand-row-cand-1")).toBeTruthy();
-  expect(app.shows("id:cand-row-cand-2")).toBeTruthy();
-  expect(app.shows("id:cand-row-cand-3")).toBeTruthy();
+  for (const id of ["id:cand-row-cand-1", "id:cand-row-cand-2", "id:cand-row-cand-3"]) expect(app.shows(id)).toBeTruthy();
 
   await app.press("id:cand-promote-cand-1");
   await app.waitUntil(() => !app.shows("id:cand-promote-cand-1"));
@@ -202,11 +186,9 @@ test("s5 switches to narrow 720x560 fallback and list view preserves full parity
   await app.press("id:nav-tab-list");
   await app.waitUntil(() => app.shows("id:list-fallback-view"));
   expect(app.count("id:list-fallback-header")).toBe(0);
-  expect(app.shows("id:list-row-orche-1")).toBeTruthy();
-  expect(app.shows("id:list-row-orche-2")).toBeTruthy();
-  expect(app.shows("id:list-row-w-qc2")).toBeTruthy();
-  expect(app.shows("id:list-row-orche-dw")).toBeTruthy();
-  expect(app.shows("id:list-jump-l2-l2-ci-cache")).toBeTruthy();
+  for (const id of ["id:list-row-orche-1", "id:list-row-orche-2", "id:list-row-w-qc2", "id:list-row-orche-dw", "id:list-jump-l2-l2-ci-cache"]) {
+    expect(app.shows(id)).toBeTruthy();
+  }
   expect(app.texts().join("\n")).not.toContain("(t4c2) (t4c2)");
   expect(app.texts().join("\n")).not.toContain("(t5d8) (t5d8)");
 

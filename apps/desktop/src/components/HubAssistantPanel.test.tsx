@@ -60,14 +60,9 @@ test("interleaves user, L1 brief, L2 cards and snapshot in one timeline ordered 
   const idxL2Perm = texts.indexOf("跨目录复制字体资产需要授权");
   const idxSnapshot = texts.findIndex((t) => t.startsWith("2 件事等你拿主意") || t === "2 件事等你拿主意");
 
-  for (const idx of [idxUser1, idxL1, idxL2, idxAssistant, idxL2Perm, idxSnapshot]) {
-    expect(idx).toBeGreaterThanOrEqual(0);
-  }
-  expect(idxUser1).toBeLessThan(idxL1);
-  expect(idxL1).toBeLessThan(idxL2);
-  expect(idxL2).toBeLessThan(idxAssistant);
-  expect(idxAssistant).toBeLessThan(idxL2Perm);
-  expect(idxL2Perm).toBeLessThan(idxSnapshot);
+  const order = [idxUser1, idxL1, idxL2, idxAssistant, idxL2Perm, idxSnapshot];
+  for (const idx of order) expect(idx).toBeGreaterThanOrEqual(0);
+  for (let i = 1; i < order.length; i++) expect(order[i - 1]).toBeLessThan(order[i]);
   expect(app.shows("id:hub-snapshot-auto-summary")).toBe(true);
 });
 
@@ -82,13 +77,9 @@ test("interleaves same-minute user, L1 and L2 items by sortAtMs and puts untimed
   const idxL2 = texts.indexOf("同分钟拍板决策卡");
   const idxUntimedL2 = texts.indexOf("无时间戳拍板卡");
 
-  for (const idx of [idxUserFirst, idxL1, idxUserLater, idxL2, idxUntimedL2]) {
-    expect(idx).toBeGreaterThanOrEqual(0);
-  }
-  expect(idxUserFirst).toBeLessThan(idxL1);
-  expect(idxL1).toBeLessThan(idxUserLater);
-  expect(idxUserLater).toBeLessThan(idxL2);
-  expect(idxL2).toBeLessThan(idxUntimedL2);
+  const order = [idxUserFirst, idxL1, idxUserLater, idxL2, idxUntimedL2];
+  for (const idx of order) expect(idx).toBeGreaterThanOrEqual(0);
+  for (let i = 1; i < order.length; i++) expect(order[i - 1]).toBeLessThan(order[i]);
   expect(app.shows("id:hub-snapshot-auto-summary")).toBe(true);
 });
 
@@ -206,11 +197,8 @@ test("ContextHandoffModal renders all 4 segments when open and closes via button
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
   expect(app.accessibility("id:context-handoff-modal")?.role).toBe("dialog");
-  expect(app.shows("id:context-segment-1")).toBe(true);
-  expect(app.shows("id:context-segment-2")).toBe(true);
-  expect(app.shows("id:context-segment-3")).toBe(true);
-  expect(app.shows("id:context-segment-4")).toBe(true);
   for (const idx of [1, 2, 3, 4]) {
+    expect(app.shows(`id:context-segment-${idx}`)).toBe(true);
     const box = app.layout(`id:context-segment-${idx}`);
     expect(box).not.toBeNull();
     expect(box!.height).toBeGreaterThan(30);
