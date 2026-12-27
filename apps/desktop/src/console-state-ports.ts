@@ -1215,7 +1215,43 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               snapshot: currentClone,
             };
           }
-          if (pendingIds.length === 0 && typeof handle.listProfileRecords === "function") {
+          const listCandidates =
+            typeof handle.listCandidates === "function" ? handle.listCandidates.bind(handle) : null;
+          if (listCandidates !== null) {
+            const listedIds: string[] = [];
+            const seenIds = new Set<string>();
+            let cursor: string | null | undefined;
+            let failureCode: string | null = null;
+            for (let page = 0; page < 5; page += 1) {
+              const pageRes = await listCandidates({
+                status: "pending",
+                limit: 100,
+                ...(cursor !== undefined && cursor !== null ? { cursor } : {}),
+              });
+              if (!pageRes.ok) {
+                failureCode = pageRes.code;
+                break;
+              }
+              for (const candidate of pageRes.value.candidates) {
+                if (candidate.status !== "pending" || seenIds.has(candidate.candidateId)) continue;
+                seenIds.add(candidate.candidateId);
+                listedIds.push(candidate.candidateId);
+              }
+              const next = pageRes.value.nextCursor;
+              if (typeof next !== "string" || next.length === 0) break;
+              cursor = next;
+            }
+            if (failureCode !== null) {
+              return {
+                ok: false,
+                connected: true,
+                persisted: false,
+                message: `实时项目偏好读取失败（${failureCode}），本次操作未生效。`,
+                snapshot: currentClone,
+              };
+            }
+            pendingIds = listedIds;
+          } else if (pendingIds.length === 0 && typeof handle.listProfileRecords === "function") {
             try {
               const listed = await handle.listProfileRecords();
               if (listed.ok) {
@@ -1238,12 +1274,13 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             };
           }
           let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          const promotedPendingIds = new Set(pendingIds);
           if (current !== undefined) {
             const next: MindcoreNodeSnapshot = {
               ...current,
               rev: current.rev + pendingIds.length,
               candidates: current.candidates.map((item) =>
-                item.status === "pending" ? { ...item, status: "promoted" } : { ...item },
+                promotedPendingIds.has(item.id) ? { ...item, status: "promoted" } : { ...item },
               ),
               liveConnected: true,
             };

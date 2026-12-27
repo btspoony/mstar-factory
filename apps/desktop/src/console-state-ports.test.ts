@@ -296,3 +296,81 @@ test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavail
     "dropped",
   );
 });
+
+test("factory scope absorbAll reads pending candidates from native listCandidates across pages", async () => {
+  const listCalls: unknown[] = [];
+  const absorbs: unknown[] = [];
+  const factoryHandle = {
+    mindId: "factory:alpha",
+    principalId: "factory:alpha",
+    async listCandidates(request: unknown) {
+      listCalls.push(request);
+      const cursor = (request as { readonly cursor?: string } | undefined)?.cursor;
+      if (cursor === "page-2") {
+        return {
+          ok: true as const,
+          value: {
+            candidates: [{ candidateId: "ext-2", status: "pending" }],
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        value: {
+          candidates: [
+            { candidateId: "ext-1", status: "pending" },
+            { candidateId: "done-1", status: "consumed" },
+          ],
+          nextCursor: "page-2",
+        },
+      };
+    },
+    async absorb(request: unknown) {
+      absorbs.push(request);
+      return { ok: true as const, value: {} };
+    },
+    async listProfileRecords() {
+      throw new Error("legacy listProfileRecords should not be used");
+    },
+  };
+  const fakeHub = {
+    factoryMind: () => factoryHandle,
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const absorbed = await ports.mindcore.absorbAll("factory-alpha");
+  expect(listCalls).toEqual([
+    { status: "pending", limit: 100 },
+    { status: "pending", limit: 100, cursor: "page-2" },
+  ]);
+  expect(absorbs).toEqual([{ candidateIds: ["ext-1", "ext-2"] }]);
+  expect(absorbed.ok).toBe(true);
+  expect(absorbed.connected).toBe(true);
+  expect(absorbed.persisted).toBe(true);
+  expect(absorbed.message).toContain("2");
+});
+
+test("factory scope absorbAll reports native listCandidates failure truthfully", async () => {
+  let absorbCalls = 0;
+  const factoryHandle = {
+    mindId: "factory:alpha",
+    principalId: "factory:alpha",
+    async listCandidates() {
+      return { ok: false as const, code: "UNAVAILABLE" as const, message: "list down" };
+    },
+    async absorb() {
+      absorbCalls += 1;
+      return { ok: true as const, value: {} };
+    },
+  };
+  const fakeHub = {
+    factoryMind: () => factoryHandle,
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const result = await ports.mindcore.absorbAll("factory-alpha");
+  expect(result.ok).toBe(false);
+  expect(result.persisted).toBe(false);
+  expect(result.message).toContain("UNAVAILABLE");
+  expect(absorbCalls).toBe(0);
+});
