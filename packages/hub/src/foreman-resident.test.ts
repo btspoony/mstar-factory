@@ -295,12 +295,30 @@ describe("resident episode", () => {
         {
           kind: "text",
           text: "one",
-          usage: { inputTokens: 12, cacheReadTokens: null, cacheWriteTokens: 3, outputTokens: 4 },
+          usage: {
+            inputTokens: 12,
+            cacheReadTokens: null,
+            cacheWriteTokens: 3,
+            outputTokens: 4,
+            reasoningTokens: null,
+            costUsd: null,
+            contextWindowUsed: null,
+            contextWindowSize: null,
+          },
         },
         {
           kind: "status",
           status: "done",
-          usage: { inputTokens: 8, cacheReadTokens: 2, cacheWriteTokens: null, outputTokens: null },
+          usage: {
+            inputTokens: 8,
+            cacheReadTokens: 2,
+            cacheWriteTokens: null,
+            outputTokens: null,
+            reasoningTokens: null,
+            costUsd: null,
+            contextWindowUsed: null,
+            contextWindowSize: null,
+          },
         },
       ]),
     });
