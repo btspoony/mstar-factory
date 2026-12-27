@@ -5,7 +5,7 @@
 ## 窗口、生命周期与权限边界
 
 - 主窗口：`App.tsx` 中的 `console` 窗口（`Window` 默认尺寸 `1360 × 860`，最小内容尺寸 `720 × 560`），由 `src/onboarding-window.ts` 根据内容固有高度在当前显示器工作区内调整尺寸；用户手动调整尺寸后保持手动尺寸，系统开启减弱动态效果时关闭过渡动画。引导完成前关闭主窗口会退出整个应用并一并关闭桌宠；引导完成后关闭主窗口仅隐藏窗口，Dock 图标、菜单栏「打开控制台」、桌宠点击与全局快捷键 `mod+alt+m` 均可重新唤起控制台。
-- 桌宠浮层：`pet` 窗口，`kind="overlay"`，尺寸 `64 × 64`，`pointerEvents="box-none"`，由 `src/components/PetDock.tsx` 渲染。首次出现且用户尚未交互前，应用会把它移到当前屏幕的空白角落一次。全局快捷键 `mod+alt+p` 切换浮层显隐且不改变焦点；点击浮层或菜单栏入口会唤起控制台、展开 Hub Assistant 面板并高亮首个待处理的 L2 决策卡。
+- 桌宠浮层：`pet` 窗口，`kind="overlay"`，尺寸 `64 × 64`，`pointerEvents="box-none"`，由 `src/components/PetDock.tsx` 渲染。首次出现且用户尚未交互前，应用会把它移到当前屏幕的空白角落一次。全局快捷键 `mod+alt+p` 切换浮层显隐且不改变焦点；点击桌宠浮层会唤起控制台、展开 Hub Assistant 面板并高亮首个待处理的 L2 决策卡，点击菜单栏「打开控制台」则仅唤起并前置控制台主窗口。
 - 菜单栏与开机启动：菜单栏菜单由 `App.tsx` 设置，包含「打开控制台」、引导完成后的「检查更新」与「退出」。`src/login.ts` 与 `src/readiness.ts` 维护开机启动状态（`pending`、`applying`、`on`、`off`、`unavailable`）与对应中文文案。`src/shortcut.ts` 以 `pending`、`registered`、`unavailable` 三态记录快捷键真实注册结果，超时（`3000 ms`）后若系统迟到应答仍以真实结果覆盖。
 - 应用身份与窗口上限：`nsh.json` 声明最低系统版本 macOS 14.0（`LSMinimumSystemVersion` 为 `14.0`）、`macos.activationPolicy` 为 `"regular"`、`application.quitMode` 为 `"explicit"`、图标 `assets/app-icon.png`、固定暗色外观 `appearance: "dark"` 与主题文件 `theme.json`。`windows` 授权允许 `normal` 与 `overlay` 两类窗口、`normal` 与 `aboveDock` 层级，`max` 为 `2`。
 - 最小权限能力：`capabilities.fs` 的读写范围仅为 `${dataDir}`，`capabilities.openUrl` 限 `http` 与 `https` 协议，`capabilities.clipboard` 为 `true`（仅用于显式命令复制写入）。打包生成的 `capabilities.json` 中 `process`（`execute`、`exit`、`env`）与 `network`（`hosts`、`http`）保持空授权，且不含 `homeDir` 权限；外部进程启动、网络通信与仓库外文件访问由原生扩展模块承担。
@@ -57,7 +57,7 @@
 
 `src/updater.ts` 通过 `nativeModule("updater-native")` 获取原生模块 `Updater`，解析并校验每个方法返回的 JSON 字符串。TSX 本身不执行文件复制或进程启动，全部状态与回滚逻辑由 `ext/updater-native` 完成，原生调用通过 `tokio::task::spawn_blocking` 在引擎线程之外运行。
 
-| 方法 | 返回值 JSON 形状（均含 `code` 与 `reason` 字段） |
+| 方法 | 返回值 JSON 形状（`prepareUpdate`、`beginInstall`、`completeUpdate`、`cancelUpdate` 的 `code` 与 `reason` 经控制器归一为可空字段） |
 | --- | --- |
 | `releaseLock()` | `{ appVersion }`，当前构建携带的发布版本锁 |
 | `prepareUpdate(target, build?, activeWork?)` | `{ status: "prepared" \| "deferred" \| "unavailable", code, reason }`；`target` 必填，`activeWork` 为进程内 Hub 的活跃任务数 |

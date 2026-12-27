@@ -39,7 +39,7 @@
 
 ## 工作区、工厂目录与记事本契约
 
-- 工厂注册表（`factory-registry.ts`）：表 `factories` 以自增 `seq` 为主键、`factory_id` 唯一，列为 `name`、`charter_path` 与 `run_state`（`running` 或 `sleeping`）。`migrateFactoryRegistry` 识别缺少 `seq` 列的旧表并用 `BEGIN IMMEDIATE` 事务重建、保持原有物理行顺序；`writeFactory` 按主键存在情况更新或插入。
+- 工厂注册表（`factory-registry.ts`）：表 `factories` 以自增 `seq` 为主键、`factory_id` 唯一，列为 `name`、`charter_path` 与 `run_state`（`running` 或 `sleeping`）。`migrateFactoryRegistry` 识别缺少 `seq` 列的旧表并用 `BEGIN IMMEDIATE` 事务重建、保持原有物理行顺序；`writeFactory` 按 `factory_id` 唯一约束更新或插入（冲突时更新 `name`/`charter_path`/`run_state`）。
 - 工厂运行上下文（`factory-runtime-context.ts`）：`FactoryRuntimeContext` 只含 `factoryId` 与已规范化的 `factoryDir`。`resolveFactoryRuntimeContext` 在指定 `stateDir` 下创建或校验工厂目录（权限 `0700`，拒绝符号链接、非目录项与解析后逃出根目录的路径），失败返回 `FACTORY_ROOT_UNSAFE` 错误码的固定文案 `DomainError`。
 - 工厂记事本（`intent-log.ts` 与 `factory-notepad.ts`）：每个工厂对应独立文件 `<factoryDir>/notepad.sqlite`，绝不在该文件中写 `hub-state.sqlite`。`openFactoryNotepadDb` 设置 `WAL` 与 `busy_timeout`，建立 `factory_intent_log` 表（意图状态 `pending`/`committed`/`rolled_back`，类型与认领 TTL 由模块常量定义）。`openFactoryNotepad` 在进程内按规范化工厂目录复用同一个 `FactoryNotepadOwner`：文件创建使用 `O_CREAT | O_EXCL | O_NOFOLLOW` 且权限为 `0600` 的防符号链接预检查，并同时调用 `ensureAlarmLogSchema` 建立 `factory_alarm_log` 表；`close()` 幂等，关闭后再读取 `owner.db` 抛出 `FACTORY_NOTEPAD_CLOSED`。意图日志通过 `FactoryNotepadDb`（含 `path`、`connection` 与 `close()`）读写，告警日志（`alarm-log.ts`）则共用该连接记录升级告警并支持游标分页与确认。
 

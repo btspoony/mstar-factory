@@ -38,7 +38,7 @@ Morning Star Factory 是一个运行在 macOS 上的本地多智能体工作台�
 | `cd apps/desktop && nsh test src/single-process-hub.test.ts` | 在桌面目录运行指定的无头测试文件 |
 | `cd apps/desktop && nsh test App.test.tsx --target macos` | 在 macOS 开发宿主机上运行真实 AppKit 目标下的桌面测试 |
 | `cargo test --manifest-path apps/desktop/ext/mstar-store/Cargo.toml` | 运行指定本地原生 crate 的 Rust 测试；`factory-exec` 与 `updater-native` 同理 |
-| `pnpm e2e` | 运行 `vitest run --config vitest.e2e.config.ts`（签名更新端到端测试，macOS 上需先完成本地打包） |
+| `pnpm e2e` | 运行 `vitest run --config vitest.e2e.config.ts`（签名更新端到端测试，macOS 上测试在 `beforeAll` 中自动执行 `nsh package --target macos --sign -` ad-hoc 打包，首次构建耗时较长） |
 | `pnpm lint` | 对 `packages`、`apps`、`tests` 运行 `oxlint` |
 | `pnpm design:check` | 校验桌面 `theme.json`、壳层令牌与 `DESIGN.md`/`DESIGN.dark.md` 一致性，并运行 `design-system` UX 契约测试 |
 | `cd apps/desktop && nsh package --target macos --sign -` | 本地构建 ad-hoc 签名的 `apps/desktop/.nsh/out/Morning Star Factory.app` |
