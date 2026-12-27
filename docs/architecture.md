@@ -50,6 +50,7 @@ NSH 宿主通过 `process.dataDir` 提供应用专属数据目录（原生 Rust 
 | 相对路径 | 用途 |
 | --- | --- |
 | `hub-state/` | Hub 单写者 SQLite 状态库 `hub-state.sqlite` 及相关文件 |
+| `hub/mind/` | Hub 级记忆目录（含 `journal/` 子目录），由 `resolveMindDirectory` 按 `hub` scope 解析 |
 | `locks/` | 应用内共享锁文件 |
 | `logs/` | 应用日志 |
 | `artifacts/` | 运行产物文件 |

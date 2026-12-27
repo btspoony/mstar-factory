@@ -12,7 +12,7 @@
 
 ## 工作台壳层、曜石黑主题与引导
 
-完成驱动引擎选择后，主窗口挂载 `src/components/ForemanConsole.tsx` 工作台壳层，整体使用 Obsidian Carbon（`OD-D`）暗色令牌：
+完成驱动引擎选择后，主窗口挂载 `src/components/ForemanConsole.tsx` 工作台壳层，整体使用 Obsidian Carbon（曜石黑）暗色令牌：
 
 - 左侧导航：`src/components/WorkbenchRail.tsx` 实现 `56px` 宽的纯图标导航栏（`w-[56px]`，图标悬停显示中文 Tooltip，当前项带左侧强调条）。上部 5 个主模块依次为 `canvas`（全局画布）、`repos`（项目与仓库）、`memory`（记忆与经验）、`team`（团队分工）与 `list`（清单视图）；底部固定 `pet`（桌宠开关）与 `settings`（偏好设置）。`canvas` 图标角标显示待处理决策数，`memory` 图标角标显示待审记忆候选数。
 - 主区与抽屉：画布视图由场景渲染器（`SceneRenderer` 的 `factory-soft-dashboard` 入口）渲染 `packages/hub` 编译出的场景模型；节点详情与接管交还在 `NodeInspectorDrawer` 画布内抽屉中完成。其他视图分别挂载 `RepoMountPanel`、`MemoryPanel`、`WorkTemplatesView`、`ListFallbackView` 与 `HubSettingsView`，并配合 `HubAssistantPanel`、`ModelDrawer`、`ContextHandoffModal` 和 `EngineSwitcher` 提供就地交互。工作台顶部的 `settingsOpen()` 分支挂载 `ReadinessHull`，集中展示应用更新、开机启动与外观设置。
