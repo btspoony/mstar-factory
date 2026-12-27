@@ -721,6 +721,11 @@ test("takeover and handback refresh the cached scene snapshot so the Canvas card
   await app.press("id:harness-herdr-ok");
   await app.press("id:scene-actor-select-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  const snapshotCalls = () => {
+    const match = /快照:(\d+)/.exec(app.texts("id:exit-port-log").join(""));
+    return match === null ? 0 : Number(match[1]);
+  };
+  const beforeTakeover = snapshotCalls();
 
   await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
@@ -728,6 +733,8 @@ test("takeover and handback refresh the cached scene snapshot so the Canvas card
     () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
     { timeout: 10000 },
   );
+  await app.waitUntil(() => snapshotCalls() > beforeTakeover, { timeout: 10000 });
+  const afterTakeover = snapshotCalls();
 
   await app.press("id:taking-over-hand-back");
   await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
@@ -735,8 +742,45 @@ test("takeover and handback refresh the cached scene snapshot so the Canvas card
     () => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
     { timeout: 10000 },
   );
+  await app.waitUntil(() => snapshotCalls() > afterTakeover, { timeout: 10000 });
   expect(app.texts("id:scene-actor-factory-1:wk-1").join("\n")).not.toContain("⏸");
   expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
+  await app.press("id:harness-herdr-ok");
+});
+
+test("stale or failed scene snapshot refresh does not hide an active taking-over pause", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:taking-over-banner")).toBe(true);
+
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:harness-takeover-snapshot-fail");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:taking-over-banner")).toBe(true);
+
+  await app.press("id:harness-takeover-snapshot-fail");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
   await app.press("id:harness-herdr-ok");
 });
 

@@ -416,20 +416,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   };
 
-  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<void> => {
+  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<boolean> => {
     const getSceneSnapshot = (hub as unknown as SceneHubExtensions).getSceneSnapshot;
-    if (typeof getSceneSnapshot !== "function") return;
+    if (typeof getSceneSnapshot !== "function") return false;
     try {
       const snapshot = await getSceneSnapshot.call(hub);
-      if (stale() || props.hub !== hub || snapshot === null) return;
+      if (stale() || props.hub !== hub || snapshot === null) return false;
       untracked(() => {
         sceneSnapshot.set(snapshot);
         if (snapshot.memories.length > 0) {
           mindsByFactory.set(hydrateMindsFromScene(snapshot.memories, mindsByFactory()));
         }
       });
+      return true;
     } catch {
       // Fall back to projectSceneIr when the optional hub snapshot is unavailable.
+      return false;
     }
   };
 
@@ -1144,17 +1146,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
     const overlayLocal = Object.keys(takingMap).length > 0;
     const actors = base.actors.map((actor) => {
-      const keysForActor = actorTakeoverKeys(actor);
-      const taking = keysForActor.some((key) => takingMap[key] === true);
-      const cleared =
-        !taking &&
-        keysForActor.some((key) => takingMap[key] === false) &&
-        (actor.takingOver || actor.state === "taking_over");
+      const taking = actorTakeoverKeys(actor).some((key) => takingMap[key] === true);
       const createdMs = details[actor.address]?.createdMs;
       const previewUrl = details[actor.address]?.previewUrl ?? actor.previewUrl;
       if (
         !taking &&
-        !cleared &&
         (createdMs === undefined || createdMs === null) &&
         previewUrl === actor.previewUrl
       ) {
@@ -1162,14 +1158,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }
       return {
         ...actor,
-        ...(taking
-          ? { state: "taking_over" as const, takingOver: true }
-          : cleared
-            ? {
-                state: actor.state === "taking_over" ? ("working" as const) : actor.state,
-                takingOver: false,
-              }
-            : {}),
+        ...(taking ? { state: "taking_over" as const, takingOver: true } : {}),
         ...(createdMs !== undefined && createdMs !== null ? { createdMs } : {}),
         ...(previewUrl !== undefined
           ? { previewUrl, hasMStarView: true }
@@ -1382,10 +1371,40 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return l2Cards().find((card) => card.id === node.l2CardId) ?? null;
   };
 
-  const isNodeTakingOver = (node: CanvasNodeItem | null) =>
-    node !== null &&
-    (takingOverByActorId()[node.id] === true ||
-      takingOverByActorId()[`${node.factoryId}:${node.addr}`] === true);
+  const snapshotReflectsActorTakingOver = (
+    actorId: string,
+    keys: Iterable<string>,
+    expected: boolean,
+  ): boolean => {
+    const keySet = new Set(keys);
+    const cached = sceneSnapshot();
+    if (cached === null) return false;
+    const actor = cached.actors.find(
+      (item) =>
+        item.id === actorId ||
+        keySet.has(item.id) ||
+        actorTakeoverKeys(item).some((key) => keySet.has(key)),
+    );
+    if (actor === undefined) return !expected;
+    const takingOver = actor.takingOver || actor.state === "taking_over";
+    return expected ? takingOver : !takingOver;
+  };
+
+  const isNodeTakingOver = (node: CanvasNodeItem | null): boolean => {
+    if (node === null) return false;
+    if (
+      takingOverByActorId()[node.id] === true ||
+      takingOverByActorId()[`${node.factoryId}:${node.addr}`] === true
+    ) {
+      return true;
+    }
+    const actor = sceneIr().actors.find(
+      (item) =>
+        item.id === node.id ||
+        (item.address === node.addr && item.factoryId === node.factoryId),
+    );
+    return actor !== undefined && (actor.takingOver || actor.state === "taking_over");
+  };
 
   const handleSettingsPress = (): void => {
     if (props.hub === null || !hubReady()) {
@@ -1989,8 +2008,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
     if (disposed) return;
     if (hub !== null) {
-      await refreshSceneSnapshot(hub, () => disposed);
+      const refreshed = await refreshSceneSnapshot(hub, () => disposed);
       if (disposed) return;
+      if (refreshed && snapshotReflectsActorTakingOver(actorId, keys, true)) {
+        const next = { ...takingOverByActorId() };
+        for (const key of keys) delete next[key];
+        takingOverByActorId.set(next);
+      }
     }
     petCue.set({ kind: "taking_over", label: PET_CUE_LABELS.taking_over });
     if (!inspectorOpen() || activeView() !== "canvas") {
@@ -2038,16 +2062,25 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         }
       }
     });
-    const next = { ...takingOverByActorId() };
-    for (const key of keys) next[key] = false;
-    takingOverByActorId.set(next);
-    petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
-    if (hub !== null) {
-      await refreshSceneSnapshot(hub, () => disposed);
+    const hasSnapshotProvider =
+      hub !== null && typeof (hub as unknown as SceneHubExtensions).getSceneSnapshot === "function";
+    let cleared = !hasSnapshotProvider;
+    if (hasSnapshotProvider && hub !== null) {
+      const refreshed = await refreshSceneSnapshot(hub, () => disposed);
       if (disposed) return;
+      cleared = refreshed && snapshotReflectsActorTakingOver(actorId, keys, false);
     }
-    inspectorActionNotice.set("已交还给团队继续处理。");
-    composerStatus.set("已交还给团队继续处理。");
+    if (cleared) {
+      const next = { ...takingOverByActorId() };
+      for (const key of keys) delete next[key];
+      takingOverByActorId.set(next);
+      petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      inspectorActionNotice.set("已交还给团队继续处理。");
+      composerStatus.set("已交还给团队继续处理。");
+    } else {
+      inspectorActionNotice.set("交还请求已发送，等待场景刷新确认。");
+      composerStatus.set("交还请求已发送，等待场景刷新确认。");
+    }
   };
 
   const handleAdoptPreview = async (sourceFactoryId: string): Promise<void> => {

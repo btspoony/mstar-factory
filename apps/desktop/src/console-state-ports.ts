@@ -605,7 +605,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           `/p/${encodeURIComponent(request.factoryId)}/${encodeURIComponent(request.nodeId)}`;
         const repoHandle = resolveOpenRepoHandle(request.factoryId);
         const hasRepoBindingInfo =
-          typeof hub?.listMountedRepos === "function" || typeof hub?.repoBindingFor === "function";
+          typeof hub?.listMountedRepos === "function" && typeof hub?.repoBindingFor === "function";
         if (repoHandle === undefined && hasRepoBindingInfo) {
           return {
             ok: false,

@@ -256,6 +256,30 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
   expect(openCalls[1]).toEqual({ deeplinkPath: "/p/f-unbound/n3", repoHandle: "repo_unbound" });
 });
 
+test("mstarView.open does not treat a partial hub without repoBindingFor as unbound", async () => {
+  const openCalls: unknown[] = [];
+  const fakeHub = {
+    listMountedRepos: () => [],
+    mstarViewBridge: {
+      openNode: async (target: unknown) => {
+        openCalls.push(target);
+        return {
+          ok: true as const,
+          serverKey: "srv_1",
+          origin: "http://127.0.0.1:45555",
+          url: "http://127.0.0.1:45555/p/f1/n1",
+          reused: false,
+        };
+      },
+    },
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const result = await ports.mstarView.open({ factoryId: "f1", nodeId: "n1" });
+  expect(result.ok).toBe(true);
+  expect(openCalls).toEqual([{ deeplinkPath: "/p/f1/n1" }]);
+});
+
 test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {
   const fakeHub = {
     hubMind: () => null,

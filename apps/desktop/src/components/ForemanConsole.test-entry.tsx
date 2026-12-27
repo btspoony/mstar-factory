@@ -29,6 +29,9 @@ let sceneUnsubTotal = 0;
 const sceneSubCount = signal(0);
 const sceneUnsubCount = signal(0);
 const takeoverHubLog = signal<readonly string[]>([]);
+const takeoverSnapshotCalls = signal(0);
+const takeoverSnapshotStale = signal(false);
+const takeoverSnapshotFail = signal(false);
 const exitLog = signal<readonly string[]>([]);
 const herdrShouldSucceed = signal(false);
 const openUrlShouldFail = signal(false);
@@ -772,7 +775,10 @@ function createFakeHub(options?: {
     ...(options?.withTakeoverSnapshot === true
       ? {
           getSceneSnapshot: async (): Promise<FactorySceneIR> => {
+            takeoverSnapshotCalls.set(takeoverSnapshotCalls() + 1);
+            if (takeoverSnapshotFail()) throw new Error("simulated scene snapshot failure");
             const factoryIdValue = factories[0]?.id ?? ("factory-1" as FactoryId);
+            const effectiveTakingOver = takeoverSnapshotStale() ? true : snapshotTakingOver;
             return {
               schemaVersion: 1,
               generatedAtMs: Date.now(),
@@ -790,7 +796,7 @@ function createFakeHub(options?: {
                 name: factory.name,
                 activeActorCount: 1,
                 pendingDecisionCount: 0,
-                takingOverCount: snapshotTakingOver ? 1 : 0,
+                takingOverCount: effectiveTakingOver ? 1 : 0,
               })),
               actors: [
                 {
@@ -802,8 +808,8 @@ function createFakeHub(options?: {
                   role: "orche",
                   title: "看板主线",
                   statusSummary: "执行联调任务中",
-                  state: snapshotTakingOver ? "taking_over" : "working",
-                  takingOver: snapshotTakingOver,
+                  state: effectiveTakingOver ? "taking_over" : "working",
+                  takingOver: effectiveTakingOver,
                   createdMs: Date.now() - 125_000,
                   updatedMs: Date.now(),
                   hasMStarView: true,
@@ -813,10 +819,10 @@ function createFakeHub(options?: {
               memories: [],
               summary: {
                 activeFactories: factories.length,
-                runningActors: snapshotTakingOver ? 0 : 1,
+                runningActors: effectiveTakingOver ? 0 : 1,
                 externalActors: 0,
                 pendingDecisions: 0,
-                takingOverActors: snapshotTakingOver ? 1 : 0,
+                takingOverActors: effectiveTakingOver ? 1 : 0,
                 blockedActors: 0,
                 filteredNoiseCount: 0,
               },
@@ -1225,7 +1231,7 @@ function mountConsole(fullCapture: boolean) {
         style={{ position: "absolute", left: 0, bottom: 22, width: 220, opacity: 0, pointerEvents: "none" }}
         class="text-(length:--text-label) text-ink-faint"
       >
-        {`${exitLog().join(" ")} ${takeoverHubLog().map((item) => `同步态:${item}`).join(" ")} 终端数:${hcListCalls()} 订阅:${sceneSubCount()}/${sceneUnsubCount()}`}
+        {`${exitLog().join(" ")} ${takeoverHubLog().map((item) => `同步态:${item}`).join(" ")} 终端数:${hcListCalls()} 订阅:${sceneSubCount()}/${sceneUnsubCount()} 快照:${takeoverSnapshotCalls()}`}
       </Text>
       {fullCapture ? null : (
       <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">
@@ -1306,6 +1312,20 @@ function mountConsole(fullCapture: boolean) {
           class="h-4 w-4 items-center justify-center"
         >
           <Text class="text-(length:--text-label) text-ink">景</Text>
+        </Button>
+        <Button
+          testID="harness-takeover-snapshot-stale"
+          onPress={() => takeoverSnapshotStale.set(!takeoverSnapshotStale())}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">旧</Text>
+        </Button>
+        <Button
+          testID="harness-takeover-snapshot-fail"
+          onPress={() => takeoverSnapshotFail.set(!takeoverSnapshotFail())}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">败</Text>
         </Button>
         <Button
           testID="harness-takeover-snapshot"
