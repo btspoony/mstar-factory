@@ -64,6 +64,7 @@ jobs:
           nsh test probes/factory-soft/App.test.tsx
           nsh test src/preferences.test.ts
           nsh test src/console-state.test.ts
+          nsh test src/console-state-ports.test.ts
           nsh test src/model-catalog.test.ts
           nsh test src/components/ForemanConsole.test.tsx
           nsh test src/components/ModelDrawer.test.tsx
@@ -83,7 +84,6 @@ jobs:
           nsh test src/mstar-view-bridge.test.ts
           nsh test src/console-state-v3.test.ts
           nsh test src/openui/openui.test.ts
-          nsh test src/components/CanvasStage.test.tsx
           nsh test src/components/DynamicSurfaceSlot.test.tsx
           nsh test src/components/HubAssistantPanel.test.tsx
           nsh test src/components/NodeInspectorDrawer.test.tsx

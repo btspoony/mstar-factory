@@ -84,6 +84,7 @@ interface MstarStatusSnapshot {
 interface MstarOpenNodeTarget {
   readonly deeplinkPath: string;
   readonly file?: string;
+  readonly repoHandle?: string;
 }
 
 interface MstarOpenNodeResult {
@@ -121,6 +122,7 @@ type MstarViewBridgeResult<T> =
 export interface MstarViewBridgeOptions {
   readonly factoryExec: FactoryExecPort;
   readonly repoHandle?: string;
+  readonly resolveRepoHandle?: () => string | undefined;
   readonly harnessPath?: string;
   readonly root?: string;
   readonly lang?: "zh" | "en" | "auto";
@@ -185,7 +187,9 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
   let snapshot: MstarStatusSnapshot | null = null;
   let disposed = false;
 
-  const ensureServer = async (): Promise<
+  const ensureServer = async (
+    target?: MstarOpenNodeTarget,
+  ): Promise<
     MstarViewBridgeResult<{
       readonly ok: true;
       readonly server: ActiveMstarServer;
@@ -204,8 +208,12 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       return { ok: false, code: "IO_FAILED", message: "mstarViewServeStart is unavailable" };
     }
     const startCall = (async () => {
+      const dynamicRepoHandle = target?.repoHandle ?? options.resolveRepoHandle?.();
       const started = await options.factoryExec.mstarViewServeStart!({
         ...targetArgs,
+        ...(dynamicRepoHandle !== undefined && dynamicRepoHandle.trim() !== ""
+          ? { repoHandle: dynamicRepoHandle }
+          : {}),
         lang,
       });
       if (!started.ok) {
@@ -248,7 +256,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
   const openNode = async (
     target: MstarOpenNodeTarget,
   ): Promise<MstarViewBridgeResult<MstarOpenNodeResult>> => {
-    const ensured = await ensureServer();
+    const ensured = await ensureServer(target);
     if (!ensured.ok) return ensured;
     let url: string;
     try {

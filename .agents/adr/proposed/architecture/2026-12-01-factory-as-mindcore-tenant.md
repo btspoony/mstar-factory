@@ -1,60 +1,69 @@
 # ADR: One factory, one tenant: the Mindcore physical boundary
 
-Status: proposed — awaiting implementation; aligned with v0.3 Attention Hub (`OD-002`) cross-platform multi-process Mindcore direction. The single-process NSH cutover landed with PR #108/#109/#112/#118/#119 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` `0.3.0` with `all-drivers` in-process, `factory-exec` native bridge, and pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`). Mindcore itself remains a port with a fake adapter (`packages/node/src/ports/mindcore.ts`); `mindcore-nshm`, `ingestStep`, and `adoptionRoute` are not yet implemented at `05e97d98`.
+Status: proposed — revised for v0.4: `mindcore-nshm` now provides real multi-process Hub and Factory Minds; one factory remains one tenant, with serial Hub convergence and direct upstream access for concurrent `hc` terminals.
 Date: 2026-12-01
-Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore and 5-point FS boundary record for `mindcore-nshm`
+Related: [Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [Mindcore delivery as an nshm](../../implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md), [cross-factory knowledge reference](../feature/2026-12-01-cross-factory-knowledge-reference.md)
 
-## v0.3 Direction Update (2026-12-25)
+## v0.4 Direction Update (2026-12-27)
 
-Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), the physical isolation boundary remains one authoritative Mindcore tenant per Factory, while the **single-process, single-owner runtime constraint is superseded** by cross-platform multi-process Mindcore access (macOS / Linux / Windows; zero Unix socket, zero daemon, zero TCP port):
+The physical isolation boundary remains one authoritative Mindcore tenant per Factory. The earlier single-process/single-owner constraint is superseded by the delivered multi-process access model.
 
-- **NSH desktop main process (Hub + Canvas + resident chief assistant):** links `mindcore-nshm` in-process (planned for Track V1 under the 5-point `.agents/AGENTS.md` filesystem boundary record in the v0.3 master ADR), accessing `Hub Mind` (`${dataDir}/hub/mind/`) and `Factory Mind` (`${dataDir}/factories/<id>/mind/`) strictly inside the existing `${dataDir}` root of `apps/desktop/nsh.json`. The Hub acts as administrator and serial write-convergence point (`principal` grants/revocations, serial `review` / `absorb` / `ingestStep`, cross-Mind `adopt`).
-- **Concurrent `hc` `orche` / `pm` terminals:** open the multi-process-safe store directly via upstream pure-Rust `mindcore-mcp` (stdio) or `mindcore-cli` (`mindcore` `t1tr`, `pm-b-multiprocess`), scoped by `authority_root`, `tenant`, `mind_id`, and `principal_id` to least-privilege `recall` + `knowledge_read` + `capture`. Desktop restarts do not interrupt terminal Mindcore access.
-- **Shipped baseline at `05e97d98`:** `apps/desktop/nsh.json` ships four native dependencies (`updater-native`, `mstar-store`, `agents-hub-nshm` `0.3.0` with `all-drivers`, `factory-exec`). Neither `mindcore-nshm`, `ingestStep`, nor `adoptionRoute` exists in `apps/` or `packages/` yet.
-- **Teardown proof terminology:** closing an `agents-hub-nshm` external Harness session reports `ReclaimProofView` mapped to `ExternalBrainReclaimProof` (`pgid: number | null`, `treeState: "gone" | "alive" | "unverified" | null` in `packages/hub/src/external-brain-port.ts`).
+- **Desktop Hub and Factory Minds:** `mindcore-nshm` links in-process and opens a Hub Mind under `${dataDir}/hub/mind/` and a Factory Mind under `${dataDir}/factories/<id>/mind/`. Both stay inside the existing `${dataDir}` filesystem grant.
+- **Serial Hub convergence:** the Hub owns principal grants/revocations and serial `review`, `absorb`, `ingestStep` and cross-Mind `adopt`. The console exposes candidate review and read-only adoption preview with explicit per-item confirmation.
+- **Concurrent `hc` terminals:** upstream pure-Rust `mindcore-mcp` over stdio or `mindcore-cli` opens the same multi-process-safe store directly for least-privilege `recall`, `knowledge_read` and `capture`. Desktop restart does not terminate those terminals' memory access.
+- **No socket or daemon:** the access paths introduce zero Unix sockets, zero background daemons and zero local TCP/HTTP ports.
+- **Manifest ownership:** `apps/desktop/nsh.json` and `apps/desktop/nsh.lock` own the native dependency version. The tenant path convention and runtime behavior are described here without copying a version literal.
 
-The original 2026-12-01 decision text below is preserved for lineage.
-
-## Cutover status
-
-**Landed with PR #108/#109/#112:** single-process NSH runtime with `mstar-store` as the sole application SQLite writer, `agents-hub-nshm` linked in-process, and the pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`. The factory directory convention below remains a factory-side convention until Mindcore opens a tenant root through the binding.
-
-**Still pending:** Mindcore tenant store wiring in the daemon (`tenants.rs` is reached only from the write-entry side), Mindcore `Reasoner` reasoning through `agents-hub`, and the Phase 1 pre-test that confirms the store creates `knowledge.git` beside the file it opens. In the single-process NSH app, sleep no longer exits a process: a dormant factory is a runtime state, not an exited process.
+The original per-tenant directory and export analysis remains the lineage. Statements below that describe Mindcore as a future port or an unwired tenant are historical; the v0.4 runtime has the real nshm adapter.
 
 ## Problem
 
-In Mindcore's end state both the bare git Knowledge repository and the SQLite authority database are per tenant, never per Mind. Mindcore ADR `2026-11-27-bare-git-knowledge-store.md:19` states it: "one bare repository **per tenant**, never one per Mind … A tenant is the physical isolation and backup boundary; a Mind (`space_id`) is not", and its store layer lays tenants out as `<root>/tenants/<tenant>/{authority.sqlite3, knowledge.git}` (`crates/mindcore-sqlite/src/tenants.rs:1-16`). A Mind is only a row and a collection (`mind:<id>`, `crates/mindcore-sqlite/src/minds.rs:82-84`).
+In Mindcore's end state both the bare Git Knowledge repository and the SQLite authority database are per tenant, never per Mind. A tenant is the physical isolation and backup boundary; a Mind is a logical row and collection. The PRD's "1 Factory = 1 Mind + `mind/specs.git`" states a per-Mind repository that the dependency does not provide.
 
-The PRD writes "1 Factory = 1 Mind + `mind/specs.git`" — a per-Mind repository. That states a property as if the dependency provided the mechanism; Mindcore provides no per-Mind repository and rejects one (`bare-git-knowledge-store.md:39`, "One bare repository per Mind … Rejected"). Directory copy, backup and cross-factory sharing all depend on where the boundary sits. Get it wrong and "copy the directory to migrate" silently splits one factory's mind across two stores, or two factories share one store and can never be migrated apart.
+Directory copy, backup and cross-factory sharing depend on where the boundary sits. Get it wrong and "copy the directory to migrate" splits one factory's memory across two stores, or two factories share one store and cannot be migrated apart.
+
+The earlier design also assumed one process owned the store. That would block concurrent `hc orche`/`pm` terminals from reading shared project memory unless Factory introduced a socket or daemon. Multi-process-safe embedded access removes that constraint without removing the tenant boundary.
 
 ## Proposal
 
-One factory is one tenant that contains one Mind. `tenant_id = factory_id`; the Mind keeps `mind_id = "factory:<factory_id>"` as its logical identity (the `space_id`), with collection `mind:factory:<factory_id>` and the registry carrier `ke_carrier`.
+One factory is one tenant containing one primary Factory Mind. `tenant_id = factory_id`; the logical Mind identity remains `mind_id = "factory:<factory_id>"`. The desktop additionally owns a Hub Mind for cross-factory attention and serial convergence.
 
-The factory directory carries the tenant directory at `mind/tenants/<factory_id>/{authority.sqlite3, knowledge.git}`, together with the `-wal` and `-shm` siblings WAL leaves beside every open file (Mindcore ADR `2026-11-20-embedded-sqlite-storage.md:37`). The binding opens the one SQLite file by path (`MindcoreClient.open({ storePath })`, `native-binding.md:38-45`); the bare repository is created by the store's knowledge layer when the first document lands.
+The Factory Mind directory is `${dataDir}/factories/<factory_id>/mind/tenants/<factory_id>/{authority.sqlite3, knowledge.git}` with the normal WAL/SHM siblings while open. The binding opens the SQLite file by path, and the knowledge layer creates the bare repository when the first document lands. The Hub Mind uses the corresponding `${dataDir}/hub/mind/` root.
 
-**Export happens only after the factory is dormant and checkpointed.** In the single-process NSH app, sleep is drain → close open `agents-hub` brain sessions with `ReclaimProof` → checkpoint → transition the factory's runtime state to `sleeping`; it does **not** exit the shared shell process (`proposed/architecture/2026-12-01-factory-sleep-semantics.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`). The binding has no `close` or `release`: the store pool closes when the client is collected (`native-binding.md:252-253`), so the export command must observe a checkpoint receipt from the in-process Hub rather than infer dormancy from process exit. Only a dormant factory whose runtime state is `sleeping`, with no active cells and no open `agents-hub` sessions, is quiescent for copying the tenant directory. Runtime state — `hc` sessions and worktrees — is never part of an export.
+**Export happens only after the factory is dormant and checkpointed.** In the single-process application, sleep drains turns, closes external Harness sessions with reclamation proof, checkpoints and marks the factory `sleeping`; it does not exit the shared shell. An export command must observe that runtime state, no active cells, no open Factory brain session and a checkpoint receipt. It must not infer dormancy from process exit, the Pet, the screen or an agent's relay.
 
-**One writer per file.** `MindStore::open` does not detect a second store on the same file (Mindcore ADR `2026-11-20-embedded-sqlite-storage.md:22`, `:38`), and the binding keeps no process-wide registry (`native-binding.md:249-251`). The factory holds one client per tenant directory for the life of the process, and two factories never name the same file: the tenant layer refuses two tenant directories that resolve to one canonical path or one `(device, inode)` (`tenants.rs:11-26`).
+**One writer per file.** Mindcore's store layer provides multi-process coordination, but Factory still refuses two tenant directories that resolve to the same canonical path or `(device, inode)`. The Hub is the serial administrator for principal and convergence operations; concurrent terminal callers use least-privilege recall/read/capture rather than administrator writes.
 
-The Mindcore revision the addon was built from is recorded in `factory.toml`, because `open` refuses a database whose applied migrations are not the embedded set (`docs/storage-compatibility.md:25-27`, `VersionMissing` / `VersionMismatch`).
+**Model reasoning stays external.** Mindcore's host-supplied `Reasoner` routes through `agents-hub`; Mindcore opens no direct Harness child and reads no provider credential. A memory outage degrades recall/capture, not orders, gates or approvals.
+
+**Revision compatibility is explicit.** A store carries its applied schema revisions. Export/open refuses an unknown newer store rather than dropping memory to make an upgrade work; the dependency and lock manifests own the nshm revision.
 
 ## Alternatives considered
 
-- **Many factories share one tenant, one Mind each.** The tenant's `shared` area gives cross-factory reference for free (`2026-11-27-dual-store-knowledge-boundary.md:41`). Lost because it gives up the PRD's two headline properties — directory-level isolation and "copy the directory to migrate" — and because one tenant means one `authority.sqlite3` with one writer for every factory on the host.
-- **One bare repository per Mind.** Not a factory choice: Mindcore's own record rejects it because objects are no longer shared and shared Knowledge would be copied into every Mind (`bare-git-knowledge-store.md:39`).
-- **Export while running.** Rejected: WAL siblings are live, the two stores have no joint consistency point (`2026-11-27-dual-store-knowledge-boundary.md:45`), and a copy taken under a live writer is unverifiable.
+- **Many factories share one tenant, one Mind each.** Cross-factory reference is cheap, but directory-level isolation and "copy the directory to migrate" are lost, and every factory shares one authority database. Rejected.
+- **One bare repository per Mind.** Mindcore's own record rejects it because objects are no longer shared and shared Knowledge would be copied into every Mind. Not a Factory choice.
+- **Export while running.** WAL siblings are live and the stores have no joint consistency point. Rejected; export requires observed dormancy and checkpoint evidence.
+- **A Factory-owned socket or daemon for terminal access.** Would keep one process as the only store caller. Rejected because upstream multi-process-safe embedded access already provides the required coordination without another lifecycle or listener.
+- **Let concurrent terminals perform administrator convergence.** Avoids a Hub round trip. Rejected because principal, review/absorb and cross-Mind adoption require serial authority and provenance; terminals keep least-privilege recall/read/capture.
+- **Keep Mindcore as the Factory business store.** One store to operate. Rejected because memory migrations would become production-line migrations and Mindcore has no order/gate/approval semantics.
 
 ## Acceptance criteria
 
-- Copying a dormant factory's directory to another machine with the same addon revision opens the Mind without `VersionMissing` / `VersionMismatch`.
-- Two factories on one host never open the same `authority.sqlite3`; a second tenant directory that resolves to the first's canonical path or `(device, inode)` is refused by the store, not shared.
-- Export is refused while the factory is not dormant: the export command reads the Hub's observed state in the single-process NSH runtime and requires runtime state `sleeping`, no active cells, no open `agents-hub` brain sessions and a checkpoint receipt; it does not infer dormancy from process exit, the pet, the screen or an agent's relay.
-- An export contains `mind/tenants/<factory_id>/authority.sqlite3`, `knowledge.git`, the Mindcore revision from `factory.toml`, and no `hc` session and no worktree.
-- Discipline: nothing in Mindcore or SQLite stops a copy under a live WAL writer. The "dormant before export" boundary is carried by the in-process Hub's observed-state record (`hubActivity()` / store state) and the export command's refusal — a factory discipline, not a guarantee.
+- Copying a dormant factory's Mind directory to another machine with a compatible nshm opens it without a version mismatch or memory loss.
+- Two factories never open the same canonical authority file; a second path resolving to the first's path or `(device, inode)` is refused.
+- The Hub Mind and each Factory Mind use separate roots under `${dataDir}` and survive application restart with their records intact.
+- Export is refused unless the factory is observed `sleeping`, has no active cells, no open Factory brain session and a checkpoint receipt.
+- Concurrent `hc` terminals can recall/read/capture through upstream stdio/CLI access while the desktop restarts, with zero socket, daemon or TCP listener.
+- Principal changes, review/absorb, ingestion and adoption remain serial Hub operations; terminal callers receive no administrator grant.
+- Cross-factory adoption shows a read-only preview and writes only after explicit owner confirmation, preserving source provenance.
+- Mindcore reasoning routes through `agents-hub`, spawns no direct Harness child and reads no provider credential.
+- A Mindcore failure leaves order, gate and approval operations working.
 
 ## Risks
 
-- **No joint consistency point between the two stores.** A crash between a SQLite write and a document write can leave Facts and Knowledge documents inconsistent (Mindcore ADR `2026-11-27-dual-store-knowledge-boundary.md:45`, `:81`). Borne by the human-confirmed write path (`proposed/process/2026-12-01-experience-to-knowledge-write-entry.md`): documents are written only after the owner confirms, so the window is narrow and recoverable by re-reading both stores.
-- **Migration needs the identical addon revision on the target.** Mitigation: the revision in `factory.toml`; export and open refuse on mismatch.
-- **The tenant layer is only partially wired today.** `tenants.rs` is reached from the write-entry side; the daemon's `store_path` is still a single file and `crates/mindcore-daemon/src/*.rs` has no tenant handling. Until Mindcore opens a tenant root through the binding, the directory is a factory-side convention over a file path; a Phase 1 pre-test confirms the store creates `knowledge.git` beside the file it opens. Mindcore remains a port with a fake adapter (`packages/node/src/ports/mindcore.ts`) in the current single-process NSH runtime.
+- SQLite and Knowledge writes have no joint transaction. A crash between them can leave facts and documents inconsistent. Owner-confirmed, gate-written documents and re-reading both stores bound the recovery window.
+- Migration needs a compatible nshm revision. Export/open refuse mismatches rather than silently downgrading or dropping memory.
+- Multi-process coordination is only as correct as the upstream store and caller grants. The Hub keeps administrator operations serial, and terminals use least-privilege capabilities.
+- A live copy is not a valid export. The dormancy/checkpoint gate is a Factory discipline carried by observed state and command refusal, not by a filesystem guarantee.
+- Cross-factory copies can go stale. Adoption anchors show source and revision, and re-adoption remains explicit.
+- A Hub outage can pause administrator convergence even while terminal recall continues. That is preferable to giving every terminal serial write authority.

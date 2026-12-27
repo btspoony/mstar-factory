@@ -2,8 +2,6 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { requestSleep } from "../domain/pipeline.js";
-import type { Factory } from "../domain/factory.js";
 import {
   acknowledgeAlarm,
   ALARM_MESSAGES,
@@ -433,22 +431,14 @@ describe("pending escalation reconciliation", () => {
     expect(intentStates(owner)).toEqual(["pending"]);
   });
 
-  it("keeps blocking sleep after the alarms are acknowledged", () => {
+  it("keeps pending intents after the alarms are acknowledged", () => {
     const owner = open();
     const crashed = unconfirmedCommit(owner, "req-sleep");
     reconcile(owner);
 
-    const factory: Factory = {
-      id: owner.factoryId,
-      name: "factory-1",
-      charterPath: null,
-      runState: "running",
-    };
-    const blocked = requestSleep(factory, [], listPendingIntents(owner.db));
-    expect(blocked.ok).toBe(false);
-    if (blocked.ok) throw new Error("sleep must be blocked while an intent is pending");
-    expect(blocked.error.code).toBe("SLEEP_PRECONDITION");
-    expect(blocked.error.details.pendingIntentIds).toEqual([crashed.intentId]);
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([
+      crashed.intentId,
+    ]);
 
     for (const alarm of alarms(owner)) {
       const acknowledged = acknowledgeAlarm(owner.db, {
@@ -459,8 +449,9 @@ describe("pending escalation reconciliation", () => {
       expect(acknowledged.ok).toBe(true);
     }
     expect(intentStates(owner)).toEqual(["pending"]);
-    expect(listPendingIntents(owner.db)).toHaveLength(1);
-    expect(requestSleep(factory, [], listPendingIntents(owner.db)).ok).toBe(false);
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([
+      crashed.intentId,
+    ]);
 
     expect(reconcile(owner)).toEqual({ confirmed: 1, written: 0 });
     expect(alarms(owner)).toHaveLength(2);

@@ -9,7 +9,7 @@ import {
   type EngineMonitorResult,
 } from "./app-startup";
 
-const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
+const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑", "DSH", "Node.js"] as const;
 
 function expectCleanCopy(text: string) {
   for (const word of FORBIDDEN_COPY) expect(text).not.toContain(word);
@@ -63,21 +63,32 @@ test("engineAlertFor names the official engine only when unavailable", () => {
   expect(engineAlertFor("claude", null)).toBeNull();
   expect(engineAlertFor("claude", ready)).toBeNull();
 
-  const reasons: readonly EngineMonitorResult["reason"][] = [
+  const reasons: readonly Exclude<EngineMonitorResult["reason"], "ready">[] = [
     "missing",
     "untrusted",
     "auth_unavailable",
     "probe_failed",
     "not_agentic",
   ];
+  const expectedCopy: Record<(typeof reasons)[number], string> = {
+    missing: "未安装",
+    untrusted: "信任",
+    auth_unavailable: "登录",
+    probe_failed: "探测",
+    not_agentic: "不支持",
+  };
+  const alerts = new Set<string>();
   for (const reason of reasons) {
     const alert = engineAlertFor("claude", { ...ready, available: false, reason });
     expect(alert).not.toBeNull();
     expect(alert).toContain(agentName("claude"));
     expect(alert).toContain("Claude Code");
     expect(alert).toContain("更换驱动引擎");
+    expect(alert).toContain(expectedCopy[reason]);
     expectCleanCopy(alert ?? "");
+    alerts.add(alert ?? "");
   }
+  expect(alerts.size).toBe(reasons.length);
 });
 
 test("monitorFromDiscovery picks the agentic runtime and catalogTier", () => {

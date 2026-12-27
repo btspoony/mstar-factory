@@ -7,7 +7,7 @@ const PROBE = "./App.tsx";
 
 async function openWide() {
   const app = await open(PROBE, { platform: "macos", width: 1360, height: 860 });
-  await app.waitUntil(() => app.shows("id:canvas-stage"));
+  await app.waitUntil(() => app.shows("id:scene-dashboard"));
   return app;
 }
 
@@ -26,21 +26,22 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   expect(root?.width).toBe(1360);
   expect(root?.height).toBe(860);
 
-  expect(app.shows("id:factory-cluster-mstar-factory")).toBeTruthy();
-  expect(app.shows("id:factory-cluster-mindcore")).toBeTruthy();
-  expect(app.shows("id:factory-cluster-demo-web")).toBeTruthy();
-  expect(app.shows("id:node-mind-mstar-factory")).toBeTruthy();
-  expect(app.shows("id:node-orche-1")).toBeTruthy();
-  expect(app.shows("id:node-orche-2")).toBeTruthy();
-  expect(app.shows("id:node-w-qc2")).toBeTruthy();
+  expect(app.shows("id:scene-zone-mstar-factory")).toBeTruthy();
+  expect(app.shows("id:scene-zone-mindcore")).toBeTruthy();
+  expect(app.shows("id:scene-zone-demo-web")).toBeTruthy();
+  expect(app.shows("id:scene-memory-mstar-factory")).toBeTruthy();
+  expect(app.shows("id:scene-actor-orche-1")).toBeTruthy();
+  expect(app.shows("id:scene-actor-orche-2")).toBeTruthy();
+  expect(app.shows("id:scene-actor-w-qc2")).toBeTruthy();
   expect(app.shows("id:hub-assistant-panel")).toBeTruthy();
+  expect(app.shows("id:scene-status-legend")).toBeTruthy();
   expect(app.shows("id:canvas-pet-bubble")).toBeTruthy();
 
   const texts = app.texts();
   expect(texts).toContain("项目偏好与经验");
-  expect(texts).toContain("已记住 2 条偏好 · 3 条新经验等你点头");
+  expect(texts).toContain("已记住 2 条你的偏好 · 3 条新经验等你点头");
   expect(texts).not.toContain("3 条待归并候选 (capture)");
-  expect(texts).toContain("跨引擎");
+  expect(app.accessibility("id:scene-topology-edges-mstar-factory")?.value ?? "").toContain("actor:orche-1>actor:w-qc2(d)");
   expect(texts).toContain("小星");
   expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
   expect(texts.join("\n")).not.toContain("(t5d8) (t5d8)");
@@ -191,7 +192,7 @@ test("s5 switches to narrow 720x560 fallback and list view preserves full parity
   const app = await openWide();
   await app.press("id:scenario-s5");
   await app.waitUntil(() => app.shows("id:narrow-banner"));
-  expect(app.shows("id:canvas-stage")).toBeTruthy();
+  expect(app.shows("id:scene-dashboard")).toBeTruthy();
   expect(app.count("id:hub-assistant-panel")).toBe(0);
 
   const frame = app.layout("id:v03-shell-frame");
@@ -222,8 +223,8 @@ test("settings view renames the unified persona and syncs back to assistant pane
   await app.waitUntil(() => app.shows("id:settings-name-saved"));
 
   await app.press("id:nav-tab-canvas");
-  await app.waitUntil(() => app.shows("id:canvas-stage"));
-  expect(app.texts()).toContain("晨曦");
+  await app.waitUntil(() => app.shows("id:scene-dashboard"));
+  expect(app.texts().join("\n")).toContain("晨曦");
   assertNoForbiddenCopy(app.texts());
 });
 

@@ -58,10 +58,7 @@ export function PetDock(props: PetDockProps) {
     if (props.activity?.mode === "needs-attention") return "needs_control";
     return "idle";
   };
-  const accessibilityLabel = () =>
-    isPending()
-      ? `${name()} · 点击展开总助理并直达待拍板事项`
-      : `${name()} · 点击打开控制台`;
+  const accessibilityLabel = () => `${name()}桌宠，点击回到看板并查看待定事项`;
   const accessibilityValue = () => {
     if (isPending() && props.activity?.pendingLabel) {
       return { text: props.activity.pendingLabel };

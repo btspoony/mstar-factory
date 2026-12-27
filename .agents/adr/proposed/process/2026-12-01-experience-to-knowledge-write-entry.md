@@ -1,8 +1,8 @@
 # ADR: Debugging experience reaches Knowledge documents only through the public write entry, after the owner confirms
 
-Status: proposed — the factory's write path is fixed now and built when the nshm exports the document write entry; the writer it defers to is decided by `proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, whose export list includes the validated Knowledge document write path.
+Status: proposed — the factory's write path is fixed now and built when the nshm exports the document write entry; the writer it defers to is decided by `implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, whose export list includes the validated Knowledge document write path.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md (who performs the write), proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
+Depends on: implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md (who performs the write), proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
 
 ## Problem
 
@@ -18,7 +18,7 @@ After the owner confirms, the factory submits a canonical-grammar document throu
 
 `order_id` goes into `tags`, lower-cased (`wo-20261130-001`); the original `WO-…` text goes in the document body. A single-document write is atomic; multi-document writes are sequenced, not all-or-none (Mindcore ADR `2026-11-27-per-document-versioning.md`).
 
-**The write capability is a Mindcore dependency.** What the factory may use is the controlled document gate Mindcore has proposed (`machine-owned-knowledge-writes.md:20-28`; stage S4 of `2026-11-27-full-lifecycle-delivery-and-evaluation.md`), not a row writer with "no format validation" (`2026-11-27-machine-owned-knowledge-writes.md:12`, `crates/mindcore-runtime/src/mind.rs:348`, `crates/mindcore-sqlite/src/knowledge.rs:1703`). Until the nshm exports that document write entry (`proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`), nothing is written to `knowledge.git`: `bounded_observation` records stay in SQLite as memory records through `capture` and `review`.
+**The write capability is a Mindcore dependency.** What the factory may use is the controlled document gate Mindcore has proposed (`machine-owned-knowledge-writes.md:20-28`; stage S4 of `2026-11-27-full-lifecycle-delivery-and-evaluation.md`), not a row writer with "no format validation" (`2026-11-27-machine-owned-knowledge-writes.md:12`, `crates/mindcore-runtime/src/mind.rs:348`, `crates/mindcore-sqlite/src/knowledge.rs:1703`). Until the nshm exports that document write entry (`implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`), nothing is written to `knowledge.git`: `bounded_observation` records stay in SQLite as memory records through `capture` and `review`.
 
 ## Alternatives considered
 

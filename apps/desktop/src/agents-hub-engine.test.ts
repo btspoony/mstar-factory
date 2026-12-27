@@ -647,121 +647,7 @@ test("user-facing copy uses driving-engine terminology with accurate protocol la
   expect(journey.state().guide?.steps.every((step) => step.command === undefined)).toBe(true);
 });
 
-test("a stored engine that discovers and probes ready finishes directly with its entry id", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
-  });
-  const completed: string[] = [];
-  const journey = createAgentsHubEngine({
-    client: fake.client,
-    restoreEntry: "codex",
-    onSetupComplete: (entry) => completed.push(entry),
-  }).create();
-  journey.start();
-  await settle();
-
-  expect(fake.calls.discovers()).toBe(1);
-  expect(fake.calls.probes).toEqual([{ runtime: CODEX, profile: "agentic" }]);
-  expect(journey.state()).toMatchObject({
-    title: "已完成设置",
-    finished: true,
-    scene: "finish",
-    stage: 2,
-    selectedEngine: "Codex",
-    selectedEngineId: "codex",
-  });
-  expect(journey.state().primaryAction).toBeNull();
-  expect(completed).toEqual([]);
-});
-
-test("a stored engine that is missing falls back to onboarding with the first discovered engine", async () => {
-  const fake = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
-  });
-  const journey = createAgentsHubEngine({ client: fake.client, restoreEntry: "codex" }).create();
-  journey.start();
-  await settle();
-
-  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude"]);
-  expect(journey.state()).toMatchObject({
-    title: "驱动引擎已就绪",
-    finished: false,
-    selectedEngine: "Claude Code",
-    selectedEngineId: "claude",
-  });
-  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
-});
-
-test("a stored untrusted, probe-failed, auth-unavailable or failed-discovery engine stays in onboarding", async () => {
-  const untrusted = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE],
-        adaptations: [adaptation("claude")],
-        untrusted: ["kimi"],
-      }),
-  });
-  const untrustedJourney = createAgentsHubEngine({ client: untrusted.client, restoreEntry: "kimi" }).create();
-  untrustedJourney.start();
-  await settle();
-  expect(untrusted.calls.probes).toEqual([]);
-  expect(untrustedJourney.state()).toMatchObject({
-    title: "选择驱动引擎",
-    finished: false,
-    selectedEngine: "Kimi Code",
-    selectedEngineId: "kimi",
-  });
-  expect(untrustedJourney.state().guide?.title).toContain("Kimi Code");
-  expect(untrustedJourney.state().guide?.title).toContain("信任");
-
-  const failed = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
-    probeFor: async () => {
-      throw { code: "PROBE_FAILED", message: "fixture probe" };
-    },
-  });
-  const failedJourney = createAgentsHubEngine({ client: failed.client, restoreEntry: "claude" }).create();
-  failedJourney.start();
-  await settle();
-  expect(failedJourney.state()).toMatchObject({
-    title: "选择驱动引擎",
-    finished: false,
-    selectedEngine: "Claude Code",
-    selectedEngineId: "claude",
-  });
-  expect(failedJourney.state().choices[0]).toMatchObject({ state: "probe_failed" });
-
-  const auth = fakeClient({
-    discover: async () =>
-      discovery({ runtimes: [CLAUDE], adaptations: [adaptation("claude")] }),
-    probeFor: async () => {
-      throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
-    },
-  });
-  const authJourney = createAgentsHubEngine({ client: auth.client, restoreEntry: "claude" }).create();
-  authJourney.start();
-  await settle();
-  expect(authJourney.state()).toMatchObject({ title: "选择驱动引擎", finished: false, selectedEngineId: "claude" });
-  expect(authJourney.state().choices[0]).toMatchObject({ state: "auth_unavailable" });
-
-  const broken = fakeClient({
-    discover: async () => {
-      throw { code: "INTERNAL", message: "fixture discovery failure" };
-    },
-  });
-  const brokenJourney = createAgentsHubEngine({ client: broken.client, restoreEntry: "claude" }).create();
-  brokenJourney.start();
-  await settle();
-  expect(brokenJourney.state()).toMatchObject({ title: "驱动引擎探测失败", finished: false, selectedEngineId: null });
-});
-
-test("enterFactory reports the selected entry before finishing and reset re-enters onboarding without restore", async () => {
+test("enterFactory reports the selected entry before finishing and reset re-enters onboarding cleanly", async () => {
   const fake = fakeClient({
     discover: async () =>
       discovery({
@@ -783,20 +669,8 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
   expect(completed).toEqual([{ entry: "codex", finishedAtCallback: false }]);
   expect(journey.state()).toMatchObject({ finished: true, selectedEngineId: "codex", selectedEngine: "Codex" });
 
-  const restoring = fakeClient({
-    discover: async () =>
-      discovery({
-        runtimes: [CLAUDE, CODEX],
-        adaptations: [adaptation("claude"), adaptation("codex")],
-      }),
-  });
-  const restored = createAgentsHubEngine({ client: restoring.client, restoreEntry: "codex" }).create();
-  restored.start();
-  await settle();
-  expect(restored.state()).toMatchObject({ finished: true, selectedEngineId: "codex" });
-
-  restored.reset();
-  expect(restored.state()).toMatchObject({
+  journey.reset();
+  expect(journey.state()).toMatchObject({
     title: "检查已停止",
     busy: false,
     finished: false,
@@ -804,13 +678,13 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
     choices: [],
   });
   await settle();
-  expect(restoring.calls.discovers()).toBe(1);
-  restored.start();
-  expect(restored.state()).toMatchObject({ title: "正在扫描本机驱动引擎", busy: true, finished: false });
+  expect(fake.calls.discovers()).toBe(1);
+  journey.start();
+  expect(journey.state()).toMatchObject({ title: "正在扫描本机驱动引擎", busy: true, finished: false });
   await settle();
-  expect(restoring.calls.discovers()).toBe(2);
-  expect(restoring.calls.probes.map((call) => call.runtime.entry)).toEqual(["codex", "claude"]);
-  expect(restored.state()).toMatchObject({
+  expect(fake.calls.discovers()).toBe(2);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "claude"]);
+  expect(journey.state()).toMatchObject({
     title: "驱动引擎已就绪",
     finished: false,
     selectedEngine: "Claude Code",

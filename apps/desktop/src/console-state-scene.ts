@@ -4,7 +4,7 @@ import type {
   CanvasNodeStatus,
   FactoryClusterItem,
 } from "./console-state-v3";
-import type { MindcoreNodeSnapshot } from "./console-state-ports";
+import type { MindcoreCandidateItem, MindcoreNodeSnapshot } from "./console-state-ports";
 import type {
   FactorySceneIR,
   PetCue,
@@ -128,6 +128,57 @@ export function formatSceneElapsed(createdMs: number | null | undefined, nowMs: 
   const mm = String(minutes).padStart(2, "0");
   const ss = String(seconds).padStart(2, "0");
   return hours > 0 ? `${String(hours).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/**
+ * Merges scene snapshot memories into existing console mind snapshots keyed by
+ * hub/factory scope, preserving prior identity metadata and merging candidates by id.
+ */
+export function hydrateMindsFromScene(
+  memories: readonly SceneMemoryIR[],
+  existing: Readonly<Record<string, MindcoreNodeSnapshot>> = {},
+): Readonly<Record<string, MindcoreNodeSnapshot>> {
+  const result: Record<string, MindcoreNodeSnapshot> = {};
+  for (const [key, snapshot] of Object.entries(existing)) {
+    result[key] = {
+      ...snapshot,
+      cognitionNotes: [...snapshot.cognitionNotes],
+      candidates: snapshot.candidates.map((candidate) => ({ ...candidate })),
+    };
+  }
+  for (const memory of memories) {
+    const factoryId =
+      memory.scope === "hub"
+        ? "hub"
+        : memory.factoryId !== undefined && memory.factoryId.trim() !== ""
+          ? memory.factoryId
+          : memory.label;
+    const prior = result[factoryId];
+    const candidateMap = new Map<string, MindcoreCandidateItem>();
+    for (const candidate of prior?.candidates ?? []) {
+      candidateMap.set(candidate.id, { ...candidate });
+    }
+    for (const candidate of memory.candidates) {
+      candidateMap.set(candidate.id, {
+        id: candidate.id,
+        principal: candidate.principal,
+        source: candidate.source,
+        kind: candidate.kind,
+        text: candidate.summary,
+        status: candidate.status,
+      });
+    }
+    result[factoryId] = {
+      ...(prior ?? { id: `mind:${factoryId}`, factoryId }),
+      label: memory.label,
+      rev: memory.rev,
+      cognitionCount: memory.rememberedCount,
+      cognitionNotes: [...memory.notes],
+      candidates: [...candidateMap.values()],
+      liveConnected: memory.liveConnected,
+    };
+  }
+  return result;
 }
 
 export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
@@ -281,9 +332,10 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
     .sort((a, b) => (a.factoryId || a.mind.id).localeCompare(b.factoryId || b.mind.id))
     .map(({ mind, factoryId }) => {
       const pendingCount = mind.candidates.filter((candidate) => candidate.status === "pending").length;
+      const isHubScope = factoryId === "hub" || mind.id === "mind:hub" || mind.factoryId === "hub";
       return {
-        scope: "factory" as const,
-        factoryId,
+        scope: (isHubScope ? "hub" : "factory") as SceneMemoryIR["scope"],
+        factoryId: isHubScope ? undefined : factoryId,
         label: mind.label,
         rev: mind.rev,
         rememberedCount: mind.cognitionCount,
@@ -291,8 +343,8 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
         notes: mind.cognitionNotes,
         candidates: mind.candidates.map((candidate) => ({
           id: candidate.id,
-          scope: "factory" as const,
-          factoryId,
+          scope: (isHubScope ? "hub" : "factory") as SceneMemoryIR["candidates"][number]["scope"],
+          factoryId: isHubScope ? undefined : factoryId,
           summary: candidate.text,
           kind: candidate.kind,
           principal: candidate.principal,

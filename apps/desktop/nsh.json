@@ -51,6 +51,12 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "openUrl": {
+      "schemes": [
+        "http",
+        "https"
+      ]
+    },
     "fs": {
       "read": [
         "${dataDir}"

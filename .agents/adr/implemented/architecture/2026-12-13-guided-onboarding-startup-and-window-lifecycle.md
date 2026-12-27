@@ -1,10 +1,10 @@
 # ADR: Start first use as guided checks and tie quit versus hide to setup completion
 
-Status: implemented — the guided discovery-first onboarding (`1 选择驱动引擎` → `2 就绪`) with `engine-flow.ts` and the shipped `agents-hub` engine adapter (`agents-hub-engine.ts`, `agents-hub-catalog.ts`, `agents-hub-brain.ts`), window lifecycle, click-only command copy, Settings boundary and stage-aware close behavior are delivered with the single-process NSH cutover (PR #108/#109/#112); the former `runtime-probe`/DSH checks, dedicated profile creation and 3-step flow are retired and deleted. Open items are the `agents-hub-nshm` `0.3.0` model-selector UI, onboarding state persistence and packaged `.app` LaunchServices cold-start verification.
+Status: implemented — the guided discovery-first onboarding (`1 选择驱动引擎` → `2 就绪`), saved-preference startup, model selection, window lifecycle, click-only command copy, Settings boundary and stage-aware close behavior are delivered; the former `runtime-probe`/DSH checks, dedicated profile creation and 3-step flow are retired and deleted, and packaged `.app` cold-start verification remains external evidence.
 Date: 2026-12-13
 Scope: Desktop first-run startup, inline driving-engine selection (`驱动引擎`), click-only clipboard writes, inline setup recovery, application-lifecycle return rechecks, stage-aware close and post-setup Hub Settings — not account credential protocols or the Factory process topology.
 Supersedes: startup trigger, inline presentation, Settings boundary, close behavior, opt-in dedicated profile creation and click-only clipboard write capability only of [Let users prepare Foreman externally and verify it from the desktop](2026-12-12-external-first-foreman-onboarding.md). That record's core trust constraints — external Harness installation, zero clipboard/credential reads, cold-launch containment and the delivered `agents-hub-nshm` discovery boundary — stand unchanged.
-Related: [Factory Soft design language](2026-12-13-factory-soft-design-language.md) for the control language and the pinned Step Loader and Status Pill references; [Use agents-hub as the external brain runtime inside single-process NSH](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) for `agents-hub` discovery, zero-credential hosting and `ReclaimProof` session teardown.
+Related: [Factory Soft design language](2026-12-13-factory-soft-design-language.md) for the control language and the pinned Step Loader and Status Pill references; [Use agents-hub as the external brain runtime inside single-process NSH](../../implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md) for `agents-hub` discovery, zero-credential hosting and `ReclaimProof` session teardown.
 
 ## Problem
 
@@ -30,12 +30,12 @@ The guided window lifecycle, inline `驱动引擎` selector, click-only clipboar
 
 Step Loader and Status Pill from the pinned DesignMe snapshot `4af23ba27e97c8df09dd8acde2e8dd5f71e11771` are credited as interaction references. No upstream code is implemented natively, adapted or shipped for this surface.
 
-### Open items (not yet implemented)
+### Delivered v0.4 completion
 
-- The `agents-hub-nshm` `0.3.0` model-selector UI: the journey discovers engines only, and model/provider selection has no UI yet.
-- Onboarding state persistence: `finished` and the selected engine live in memory only, so a restart returns to step 1.
-- Packaged `.app` LaunchServices cold-start verification of `PathEnrichment` discovery.
-- Production Foreman conversation UI wiring and streaming passthrough remain open; `hub.registerAcpAgent()` has landed in the mock-ACP probe (`apps/desktop/src/agents-hub-nshm.probe.test.ts`).
+- `preferences.json` persists the selected engine and optional model preference under the app-data root. Valid saved preferences enter the console directly; missing or malformed preferences enter onboarding. Changing engine discards the previous model preference.
+- `ModelDrawer` provides real catalog/session-advertised model selection after setup, and `engineAlertFor()` keeps an unavailable saved engine visible in the console with actionable recovery copy.
+- Production `HubAssistantPanel` conversation/timeline wiring is present in `ForemanConsole`; `hub.registerAcpAgent()` remains the deterministic native-boundary probe in `apps/desktop/src/agents-hub-nshm.probe.test.ts`.
+- Packaged `.app` LaunchServices cold-start verification of `PathEnrichment` discovery remains an external evidence boundary.
 
 ## Alternatives considered
 
@@ -55,5 +55,5 @@ Step Loader and Status Pill from the pinned DesignMe snapshot `4af23ba27e97c8df0
 - **Content-driven sizing is a window-level obligation.** The implementation has to fit within the work area, avoid resize loops, and keep manual sizing; headless tests cannot establish this, so it is verified with native captures.
 - **Two close meanings must be discoverable.** The window's accessible name states the current outcome, and the Pet, Dock and menu-bar entries remain the restore route after completion.
 - **The r2 reference retires as guidance.** `design-system/onboarding` carries the guided `r3` scenes and the validator; the earlier [r2 visual study](../../../../design-system/onboarding/r2/index.html) stays tracked as historical context for the pixel art only and is distinct from the current guided `r3` reference.
-- **Bounded capability surface.** `clipboard: true` remains limited to writing the exact displayed command on explicit click, with code review and tests enforcing zero clipboard reads and accurate failure feedback. `apps/desktop/nsh.json` lists only `updater-native`, `mstar-store` and `agents-hub-nshm` as native dependencies, grants no `process` or `network` JS capability, and retains no retired or deleted `runtime-probe` dependency or profile-creation code path.
-- **Partial supersession is explicit.** Startup trigger, inline presentation, Settings boundary, close behavior, opt-in dedicated profile creation scope and click-only clipboard write capability are superseded as scoped above; window lifecycle, inline engine selection, clipboard write-only discipline and external-first trust constraints stand. The `agents-hub` multi-Harness discovery, retirement of the bounded native probe and removal of dedicated profile creation are delivered with the [external brain runtime ADR](../../proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md) under the single-process NSH cutover (PR #108/#109/#112).
+- **Bounded capability surface.** `clipboard: true` remains limited to writing the exact displayed command on explicit click, with code review and tests enforcing zero clipboard reads and accurate failure feedback. `apps/desktop/nsh.json` owns the full native dependency set, grants no `process` or `network` JS capability, limits `openUrl` to explicit `http`/`https` clicks, and retains no retired or deleted `runtime-probe` dependency or profile-creation code path.
+- **Partial supersession is explicit.** Startup trigger, inline presentation, Settings boundary, close behavior, opt-in dedicated profile creation scope and click-only clipboard write capability are superseded as scoped above; window lifecycle, inline engine selection, clipboard write-only discipline and external-first trust constraints stand. The `agents-hub` multi-Harness discovery, retirement of the bounded native probe and removal of dedicated profile creation are delivered with the [external brain runtime ADR](../../implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md) under the single-process NSH cutover (PR #108/#109/#112).

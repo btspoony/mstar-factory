@@ -219,7 +219,9 @@ pub(crate) fn validated_labels(input: &Value) -> Result<Vec<(String, String)>, C
     if attempt_no.parse::<u64>().is_err() {
         return Err(Code::LabelInvalid);
     }
-    if dispatch_id != format!("{order_id}/{cell_id}/{attempt_no}") {
+    if dispatch_id != format!("{factory_id}/{order_id}/{cell_id}/{attempt_no}")
+        && dispatch_id != format!("{order_id}/{cell_id}/{attempt_no}")
+    {
         return Err(Code::LabelInvalid);
     }
     Ok(vec![
@@ -231,20 +233,6 @@ pub(crate) fn validated_labels(input: &Value) -> Result<Vec<(String, String)>, C
         ("attempt_no".into(), attempt_no.into()),
         ("owner_app".into(), OWNER_APP.into()),
     ])
-}
-
-/// The closed profile whitelist and each profile's argv array.
-pub(crate) fn profile_argv(profile: &str, task: &str) -> Result<Vec<String>, Code> {
-    let (program, mode) = match profile {
-        "codex" => ("codex", "exec"),
-        "claude" => ("claude", "-p"),
-        "opencode" => ("opencode", "run"),
-        "dsh" => ("dsh", "headless"),
-        "pi" => ("pi", "-p"),
-        "omp" => ("omp", "-p"),
-        _ => return Err(Code::WorkerProfileUnsupported),
-    };
-    Ok(vec![program.to_string(), mode.to_string(), task.to_string()])
 }
 
 /// Interactive profile argv with NO `-p`/`exec`/`headless`/`run` print flags.
@@ -549,92 +537,6 @@ pub(crate) fn probe_hc_version() -> Outcome {
         "minVersion": MIN_HC_VERSION,
         "capabilities": capabilities,
         "optionalCapabilities": optional_capabilities,
-    }))
-}
-
-/// Starts one worker through `hc run --bg --json` with the closed labels and profile argv.
-pub(crate) fn run_worker(request_json: &str) -> Outcome {
-    let object = crate::parse_object(request_json)?;
-    let worktree_handle = crate::field_str(&object, "worktreeHandle")?;
-    let profile = crate::field_str(&object, "workerProfile")?;
-    let task = crate::field_str(&object, "task")?;
-    if task.is_empty()
-        || task.len() > TASK_LIMIT
-        || task.contains('\0')
-        || task.trim().starts_with('-')
-    {
-        return Err(Code::InvalidInput);
-    }
-    let labels_value = object.get("labels").ok_or(Code::LabelInvalid)?;
-    let labels = validated_labels(labels_value)?;
-    let argv = profile_argv(profile, task)?;
-    let mount = worktree::lookup(worktree_handle).ok_or(Code::WorktreeNotOwned)?;
-    let label_value = |key: &str| {
-        labels
-            .iter()
-            .find(|(label_key, _)| label_key == key)
-            .map(|(_, value)| value.as_str())
-            .unwrap_or("")
-    };
-    if label_value("factory_id") != mount.factory_id.as_str()
-        || label_value("cell_id") != mount.cell_id.as_str()
-    {
-        return Err(Code::LabelInvalid);
-    }
-    match crate::stat_identity(&mount.anchor) {
-        Some(identity) if identity == mount.identity => {}
-        _ => return Err(Code::WorktreeNotOwned),
-    }
-    let name = match crate::optional_str(&object, "name")? {
-        Some(name) => {
-            if !crate::is_worker_name(name) {
-                return Err(Code::InvalidInput);
-            }
-            name.to_string()
-        }
-        None => {
-            let dispatch_id = labels
-                .iter()
-                .find(|(key, _)| key == "dispatch_id")
-                .map(|(_, value)| value.as_str())
-                .unwrap_or("");
-            format!("mf-{:016x}", crate::fnv1a64(dispatch_id.as_bytes()))
-        }
-    };
-    let parent = crate::optional_str(&object, "parentAddress")?;
-    if let Some(parent) = parent {
-        if !crate::is_address(parent) {
-            return Err(Code::InvalidInput);
-        }
-    }
-    let keep = match object.get("keep") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return Err(Code::InvalidInput),
-    };
-    let response = run_bg(&mount.anchor, &name, &labels, keep, parent, &argv)?;
-    let address = response
-        .get("address")
-        .and_then(Value::as_str)
-        .ok_or(Code::HcUnavailable)?;
-    let state = response
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("live");
-    let response_name = response
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or(&name);
-    let mut labels_object = Map::new();
-    for (key, value) in &labels {
-        labels_object.insert(key.clone(), Value::String(value.clone()));
-    }
-    Ok(json!({
-        "address": address,
-        "name": response_name,
-        "profile": profile,
-        "state": state,
-        "labels": Value::Object(labels_object),
     }))
 }
 

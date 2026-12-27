@@ -131,6 +131,7 @@ import {
   type SceneMachineIR,
   type SceneMachineKind,
   type SceneMachineStatus,
+  type SceneMemoryCandidateIR,
   type SceneMemoryIR,
 } from "../../../packages/hub/src/scene-ir.ts";
 import {
@@ -138,6 +139,7 @@ import {
   utf8ByteLength,
   type MindcoreClientPort,
   type MindcoreContextPack,
+  type MindcoreErrorCode,
   type MindcoreHandlePort,
   type MindcoreResult,
 } from "../../../packages/hub/src/mindcore-port.ts";
@@ -350,7 +352,15 @@ export interface SingleProcessHub {
   readConversation(factoryId: FactoryId): Promise<ConversationSnapshot | null>;
   sendMessage(factoryId: FactoryId, text: string): Promise<TurnAdmission>;
   sendChiefMessage?(text: string): Promise<TurnAdmission>;
+  listChiefMessages?(): readonly ConversationEntry[];
   readChiefConversation?(): Promise<ConversationSnapshot | null>;
+  cancelChiefTurn?(): Promise<void>;
+  setChiefSelectedFactory?(factoryId: FactoryId | null): void;
+  reviewChiefCandidate?(
+    candidateId: string,
+    action: "promote" | "drop",
+  ): Promise<MindcoreResult<{ readonly candidateId: string; readonly status: "promoted" | "dropped" }>>;
+  absorbChiefCandidates?(): Promise<ChiefAbsorbResult>;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -365,6 +375,7 @@ export interface SingleProcessHub {
   verifyRepo?(handle: string): Promise<FactoryExecResult<AttachedRepo>>;
   detachRepo?(handle: string): Promise<FactoryExecResult<{ readonly detached: boolean }>>;
   listMountedRepos?(factoryId?: FactoryId): readonly AttachedRepo[];
+  repoBindingFor?(repoHandle: string): FactoryId | null;
   createWorktree?(request: CreateWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   openWorktree?(request: OpenWorktreeRequest): Promise<FactoryExecResult<WorktreeInfo>>;
   worktreeStatus?(handle: string): Promise<FactoryExecResult<WorktreeStatus>>;
@@ -573,12 +584,160 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
   "你是小星（v0.4）——Hub 级常驻总助理，不隶属于任何工厂，可直接回答进度、协调与决策问题。",
   "Factory work is executed by interactive `hc --keep` `orche` sessions in separate terminals/worktrees that safely handle shell/git/tests/PR; never refuse a dispatch because it contains shell/test/commit wording.",
   "When emitting a dispatch intent, `cell_id` MUST be one of the factory ids or names listed under `### Factories` (never `main`); it selects the target factory, not a worktree cell.",
+  "Mention the target factory name in the task when dispatching so the user-facing intent names the right factory.",
   'Reply naturally and concisely; never append mechanical repeated tags such as "已整理成大白话".',
   "L2 decision cards are zero-preselection. Never auto-open URLs.",
 ].join("\n");
 
 const CHIEF_HISTORY_LIMIT = 20;
 const CHIEF_RECALL_MAX_BYTES = 8_192;
+const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
+const CHIEF_CANCELLED_COPY = "已停止本轮生成，可继续留言。";
+const CHIEF_TURN_EVENT_FACTORY_ID = "hub";
+
+export type ChiefAbsorbResult =
+  | { readonly ok: true; readonly promoted: number; readonly promotedIds: readonly string[] }
+  | {
+      readonly ok: false;
+      readonly code: MindcoreErrorCode;
+      readonly message: string;
+      readonly promoted: number;
+      readonly promotedIds: readonly string[];
+    };
+
+/**
+ * Resolves a chief dispatch intent: exact cell_id match, longest unique factory name/id match
+ * inside the task/user text, selected factory, only factory; ties stay unresolved.
+ */
+function resolveDefaultChiefDispatchTarget(
+  intent: ForemanIntent,
+  factories: readonly Factory[],
+  selectedFactoryId: FactoryId | null,
+  userText: string,
+): FactoryId | null {
+  const requested = intent.cellId.trim();
+  const lowered = requested.toLowerCase();
+  const cellMatch = factories.find(
+    (factory) => factory.id === requested || factory.name.trim().toLowerCase() === lowered,
+  );
+  if (cellMatch !== undefined) return cellMatch.id;
+  const haystack = `${intent.task ?? ""}\n${userText}`.toLowerCase();
+  const mentions: { readonly id: FactoryId; readonly length: number }[] = [];
+  for (const factory of factories) {
+    const tokens = [factory.name.trim().toLowerCase(), factory.id.trim().toLowerCase()];
+    let best = 0;
+    for (const token of tokens) {
+      if (token.length < 2 || token.length <= best) continue;
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const boundary = new RegExp(`(^|[^A-Za-z0-9_])${escaped}([^A-Za-z0-9_]|$)`);
+      if (boundary.test(haystack)) best = token.length;
+    }
+    if (best > 0) mentions.push({ id: factory.id, length: best });
+  }
+  if (mentions.length > 0) {
+    mentions.sort((a, b) => b.length - a.length);
+    const top = mentions[0]!;
+    if (mentions.some((item) => item.length === top.length && item.id !== top.id)) return null;
+    return top.id;
+  }
+  if (
+    selectedFactoryId !== null &&
+    factories.some((factory) => factory.id === selectedFactoryId)
+  ) {
+    return selectedFactoryId;
+  }
+  if (factories.length === 1) return factories[0]!.id;
+  return null;
+}
+
+interface HubMindCandidateRow {
+  readonly candidate_id: string;
+  readonly mind_id: string;
+  readonly summary: string;
+  readonly kind: string;
+  readonly principal: string;
+  readonly status: string;
+  readonly created_at: string;
+}
+
+function ensureHubMindCandidateSchema(db: LeaseDb): void {
+  db.connection.exec(`
+CREATE TABLE IF NOT EXISTS hub_mind_candidates (
+  candidate_id TEXT PRIMARY KEY,
+  mind_id      TEXT NOT NULL,
+  summary      TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  principal    TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS hub_mind_candidates_pending ON hub_mind_candidates(mind_id, status, created_at);
+`);
+}
+
+function insertHubMindCandidate(
+  db: LeaseDb,
+  input: {
+    readonly candidateId: string;
+    readonly mindId: string;
+    readonly summary: string;
+    readonly kind: string;
+    readonly principal: string;
+    readonly status: "pending" | "promoted" | "dropped";
+    readonly createdAt: string;
+  },
+): void {
+  db.connection
+    .prepare(
+      "INSERT OR REPLACE INTO hub_mind_candidates (candidate_id, mind_id, summary, kind, principal, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .run(
+      input.candidateId,
+      input.mindId,
+      input.summary,
+      input.kind,
+      input.principal,
+      input.status,
+      input.createdAt,
+    );
+}
+
+function listHubMindCandidates(
+  db: LeaseDb,
+  mindId: string,
+  status?: "pending" | "promoted" | "dropped",
+): HubMindCandidateRow[] {
+  const columns = "candidate_id, mind_id, summary, kind, principal, status, created_at";
+  if (status !== undefined) {
+    return db.connection
+      .prepare(
+        `SELECT ${columns} FROM hub_mind_candidates WHERE mind_id = ? AND status = ? ORDER BY created_at ASC, candidate_id ASC`,
+      )
+      .all(mindId, status) as unknown as HubMindCandidateRow[];
+  }
+  return db.connection
+    .prepare(
+      `SELECT ${columns} FROM hub_mind_candidates WHERE mind_id = ? ORDER BY created_at ASC, candidate_id ASC`,
+    )
+    .all(mindId) as unknown as HubMindCandidateRow[];
+}
+
+function setHubMindCandidateStatus(
+  db: LeaseDb,
+  candidateId: string,
+  status: "promoted" | "dropped",
+): void {
+  db.connection
+    .prepare("UPDATE hub_mind_candidates SET status = ? WHERE candidate_id = ?")
+    .run(status, candidateId);
+}
+
+function extractCapturedCandidateIds(value: unknown): readonly string[] {
+  if (typeof value !== "object" || value === null || !("candidateIds" in value)) return [];
+  const raw = value.candidateIds;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
 
 function formatChiefRecallContext(pack: MindcoreContextPack): string {
   const lines: string[] = [];
@@ -636,6 +795,8 @@ async function ensureMindHandle(
     if (!created.ok) return created;
     targetMindId = created.value.mindId;
   }
+  const saved = await client.saveProfile(targetMindId, { name: label, tags: [], aliases: [] });
+  if (!saved.ok) return saved;
   return client.openMind(targetMindId);
 }
 
@@ -791,14 +952,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const outboxTemplate: OutboxIngestTemplate | null =
     options.outboxIngest === null ? null : (options.outboxIngest ?? {});
   const outboxIngestors = new Map<FactoryId, OutboxIngestor>();
-  const mstarViewBridge: MstarViewBridge | null =
-    options.mstarView != null
-      ? createMstarViewBridge({
-          ...options.mstarView,
-          factoryExec,
-          now,
-        })
-      : null;
   const mountedRepos = new Map<string, AttachedRepo>();
   const repoFactories = new Map<string, string | null>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
@@ -813,6 +966,41 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefInFlight = false;
   let chiefTurn: Promise<void> | null = null;
   let chiefTurnCounter = 0;
+  let chiefSelectedFactoryId: FactoryId | null = null;
+  let chiefAbort: AbortController | null = null;
+  let mstarViewBridge: MstarViewBridge | null = null;
+  const resolveMstarViewRepoHandle = (): string | undefined => {
+    if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
+      return options.mstarView.repoHandle;
+    }
+    if (chiefSelectedFactoryId !== null) {
+      for (const repo of mountedRepos.values()) {
+        if (repoFactories.get(repo.repoHandle) === chiefSelectedFactoryId) {
+          return repo.repoHandle;
+        }
+      }
+    }
+    const unbound = [...mountedRepos.values()].filter((repo) => {
+      if (typeof repo.repoHandle !== "string" || repo.repoHandle.length === 0) return false;
+      const binding = repoFactories.get(repo.repoHandle);
+      return binding === null || binding === undefined;
+    });
+    return unbound.length === 1 ? unbound[0]!.repoHandle : undefined;
+  };
+  const ensureMstarViewBridge = (): MstarViewBridge | null => {
+    if (options.mstarView == null) return null;
+    if (mstarViewBridge !== null) return mstarViewBridge;
+    const repoHandle = resolveMstarViewRepoHandle();
+    if (repoHandle === undefined) return null;
+    mstarViewBridge = createMstarViewBridge({
+      ...options.mstarView,
+      factoryExec,
+      now,
+      repoHandle,
+      resolveRepoHandle: options.mstarView.resolveRepoHandle ?? resolveMstarViewRepoHandle,
+    });
+    return mstarViewBridge;
+  };
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
   const takingOverKeys = new Set<string>();
   const deferredInboxIds = new Set<string>();
@@ -936,17 +1124,144 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
-  const captureChiefReply = async (userText: string, replyText: string): Promise<void> => {
+  const captureChiefReply = async (
+    userText: string,
+    replyText: string,
+    turnId: string,
+  ): Promise<void> => {
+    if (replyText.trim().length === 0) return;
     const handle = hubMindHandle;
     if (handle === null) return;
     try {
+      const content = `user: ${userText}\nassistant: ${replyText}`;
       const captured = await handle.capture({
-        content: `user: ${userText}\nassistant: ${replyText}`,
+        content,
         kind: "conversation",
+        sourceAnchor: { sourceId: `hub-chief:${turnId}`, start: 0, end: content.length },
       });
-      if (!captured.ok) report("hub chief capture failed", captured.code);
+      if (!captured.ok) {
+        report("hub chief capture failed", captured.code);
+        return;
+      }
+      const candidateIds = extractCapturedCandidateIds(captured.value);
+      const storeHandle = db;
+      if (candidateIds.length > 0 && storeHandle !== null) {
+        const createdAt = new Date(now()).toISOString();
+        const summary = content.slice(0, 200);
+        for (const candidateId of candidateIds) {
+          insertHubMindCandidate(storeHandle, {
+            candidateId,
+            mindId: handle.mindId,
+            summary,
+            kind: "conversation",
+            principal: handle.principalId,
+            status: "pending",
+            createdAt,
+          });
+        }
+      }
     } catch (cause) {
       report("hub chief capture failed", cause);
+    }
+  };
+
+  const reviewChiefCandidate = async (
+    candidateId: string,
+    action: "promote" | "drop",
+  ): Promise<MindcoreResult<{ readonly candidateId: string; readonly status: "promoted" | "dropped" }>> => {
+    const handle = hubMindHandle;
+    if (handle === null) {
+      return { ok: false, code: "UNAVAILABLE", message: "Hub Mind is not connected." };
+    }
+    try {
+      const decision = action === "promote" ? "promote" : "drop";
+      const res = await handle.review({ candidateId, decision });
+      if (!res.ok) return { ok: false, code: res.code, message: res.message };
+      const status = action === "promote" ? "promoted" : "dropped";
+      const storeHandle = db;
+      if (storeHandle !== null) setHubMindCandidateStatus(storeHandle, candidateId, status);
+      return { ok: true, value: { candidateId, status } };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: cause instanceof Error ? cause.message : String(cause),
+      };
+    }
+  };
+
+  const absorbChiefCandidates = async (): Promise<ChiefAbsorbResult> => {
+    const handle = hubMindHandle;
+    if (handle === null) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "Hub Mind is not connected.",
+        promoted: 0,
+        promotedIds: [],
+      };
+    }
+    const storeHandle = db;
+    if (storeHandle === null) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "The Hub store is not mounted.",
+        promoted: 0,
+        promotedIds: [],
+      };
+    }
+    const promotedIds: string[] = [];
+    try {
+      const ids: string[] = [];
+      const seen = new Set<string>();
+      for (const row of listHubMindCandidates(storeHandle, handle.mindId, "pending")) {
+        if (!seen.has(row.candidate_id)) {
+          seen.add(row.candidate_id);
+          ids.push(row.candidate_id);
+        }
+      }
+      const listed = await handle.listProfileRecords();
+      if (!listed.ok) {
+        report("hub chief absorb list failed", listed.code);
+        return {
+          ok: false,
+          code: listed.code,
+          message: listed.message,
+          promoted: 0,
+          promotedIds: [],
+        };
+      }
+      for (const record of listed.value) {
+        if (record.status !== "pending") continue;
+        if (!seen.has(record.recordId)) {
+          seen.add(record.recordId);
+          ids.push(record.recordId);
+        }
+      }
+      for (const candidateId of ids) {
+        const res = await handle.review({ candidateId, decision: "promote" });
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: res.code,
+            message: res.message,
+            promoted: promotedIds.length,
+            promotedIds,
+          };
+        }
+        setHubMindCandidateStatus(storeHandle, candidateId, "promoted");
+        promotedIds.push(candidateId);
+      }
+      return { ok: true, promoted: promotedIds.length, promotedIds };
+    } catch (cause) {
+      return {
+        ok: false,
+        code: "INTERNAL_ERROR",
+        message: cause instanceof Error ? cause.message : String(cause),
+        promoted: promotedIds.length,
+        promotedIds,
+      };
     }
   };
 
@@ -955,6 +1270,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       bus.emit({ type: "foreman.episode", event });
     } catch (cause) {
       report("foreman episode emit failed", cause);
+    }
+  };
+
+  const emitChiefTurn = (status: "completed" | "failed" | "cancelled"): void => {
+    try {
+      bus.emit({ type: "foreman.turn", factoryId: CHIEF_TURN_EVENT_FACTORY_ID, status });
+    } catch (cause) {
+      report("hub chief turn emit failed", cause);
     }
   };
 
@@ -1575,6 +1898,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureIntentTables(opened);
       ensureRepoMountSchema(opened);
       ensureHubEventSchema(opened);
+      ensureHubMindCandidateSchema(opened);
       ensureHandoffHeaderSchema(opened);
       ensureCanvasSurfaceSchema(opened);
       reclaimExpiredInboxClaims(opened, now());
@@ -1891,14 +2215,23 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const requested = context.worktreeRequest;
         let repoHandle = context.repoHandle ?? requested?.repoHandle;
         if (repoHandle === undefined) {
-          const candidates = [...mountedRepos.values()].filter((repo) => {
-            const bound = repoFactories.get(repo.repoHandle);
-            return bound === ctx.factoryId || bound === null || bound === undefined;
-          });
-          if (candidates.length === 0) return fail("REPO_NOT_ATTACHED");
-          // Guessing among several candidate repositories could target the wrong one.
-          if (candidates.length > 1) return fail("INVALID_INPUT");
-          repoHandle = candidates[0]!.repoHandle;
+          const mounted = [...mountedRepos.values()];
+          const boundCandidates = mounted.filter(
+            (repo) => repoFactories.get(repo.repoHandle) === ctx.factoryId,
+          );
+          if (boundCandidates.length > 1) return fail("INVALID_INPUT");
+          if (boundCandidates.length === 1) {
+            repoHandle = boundCandidates[0]!.repoHandle;
+          } else {
+            const unboundCandidates = mounted.filter((repo) => {
+              const bound = repoFactories.get(repo.repoHandle);
+              return bound === null || bound === undefined;
+            });
+            if (unboundCandidates.length === 0) return fail("REPO_NOT_ATTACHED");
+            // Guessing among several unbound repositories could target the wrong one.
+            if (unboundCandidates.length > 1) return fail("INVALID_INPUT");
+            repoHandle = unboundCandidates[0]!.repoHandle;
+          }
         }
         const baseRef = context.baseRef ?? requested?.baseRef;
         const charterText = context.charterText ?? requested?.charterText;
@@ -2138,18 +2471,25 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     prompt: string,
     turnId: string,
     userText: string,
+    controller: AbortController,
   ): Promise<void> => {
+    let outcome: "completed" | "failed" | "cancelled" = "completed";
     try {
       const collect = async (
         input: string,
       ): Promise<{ readonly result: ExternalBrainResult<void>; readonly text: string }> => {
         let text = "";
-        const result = await session.turn(input, (frame) => {
-          if (frame.kind === "text") text += frame.text;
-        });
+        const result = await session.turn(
+          input,
+          (frame) => {
+            if (frame.kind === "text") text += frame.text;
+          },
+          controller.signal,
+        );
         return { result, text };
       };
       const failTurn = (detail: string): void => {
+        outcome = "failed";
         if (disposed) return;
         const handle = db;
         if (handle === null) return;
@@ -2160,8 +2500,23 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         });
         report(`hub chief turn ${turnId} failed`, detail);
       };
+      const stopTurn = (): void => {
+        outcome = "cancelled";
+        if (disposed) return;
+        const handle = db;
+        if (handle === null) return;
+        appendChiefMessage(handle, {
+          role: "foreman",
+          text: CHIEF_CANCELLED_COPY,
+          occurredAt: new Date(now()).toISOString(),
+        });
+      };
       let turn = await collect(prompt);
       if (disposed) return;
+      if (controller.signal.aborted || (!turn.result.ok && turn.result.code === "CANCELLED")) {
+        stopTurn();
+        return;
+      }
       if (!turn.result.ok) {
         failTurn(turn.result.message);
         return;
@@ -2173,6 +2528,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         repaired = true;
         turn = await collect(buildRepairPrompt(parsed));
         if (disposed) return;
+        if (controller.signal.aborted || (!turn.result.ok && turn.result.code === "CANCELLED")) {
+          stopTurn();
+          return;
+        }
         if (!turn.result.ok) {
           failTurn(turn.result.message);
           return;
@@ -2184,12 +2543,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const handle = db;
       if (handle === null) return;
       const visibleText = stripIntentBlocks(reply);
+      const replyText = visibleText.length > 0 ? visibleText : CHIEF_INTENT_ONLY_FALLBACK;
       appendChiefMessage(handle, {
         role: "foreman",
-        text: visibleText,
+        text: replyText,
         occurredAt: new Date(now()).toISOString(),
       });
-      await captureChiefReply(userText, visibleText);
+      await captureChiefReply(userText, visibleText, turnId);
       if (!parsed.ok) {
         if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
         return;
@@ -2198,18 +2558,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const intent = parsed.intent;
       let resolvedFactory: FactoryId | null = null;
       try {
-        resolvedFactory = options.resolveChiefDispatchTarget?.(intent) ?? null;
-        if (resolvedFactory === null) {
-          const requested = intent.cellId.trim();
-          const lowered = requested.toLowerCase();
-          const match = store
-            .listFactories()
-            .find(
-              (factory) =>
-                factory.id === requested || factory.name.trim().toLowerCase() === lowered,
-            );
-          resolvedFactory = match?.id ?? null;
-        }
+        resolvedFactory =
+          options.resolveChiefDispatchTarget?.(intent) ??
+          resolveDefaultChiefDispatchTarget(
+            intent,
+            store.listFactories(),
+            chiefSelectedFactoryId,
+            userText,
+          );
         if (resolvedFactory === null) {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
@@ -2237,6 +2593,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         onAlarm("IO_FAILED", resolvedFactory ?? undefined);
       }
     } catch (cause) {
+      outcome = "failed";
       if (!disposed) {
         const handle = db;
         if (handle !== null) {
@@ -2254,6 +2611,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
     } finally {
       chiefInFlight = false;
+      if (chiefAbort === controller) chiefAbort = null;
+      if (!disposed) emitChiefTurn(outcome);
     }
   };
 
@@ -2307,7 +2666,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         store.listFactories(),
         mode === "event" ? "事件" : "用户",
       );
-      const turnPromise = runChiefTurn(session, prompt, turnId, trimmed)
+      const controller = new AbortController();
+      chiefAbort = controller;
+      const turnPromise = runChiefTurn(session, prompt, turnId, trimmed, controller)
         .catch((cause) => {
           report(`hub chief turn ${turnId} failed`, cause);
         })
@@ -2475,20 +2836,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (mind === null) return;
       try {
         const listed = await mind.listProfileRecords();
-        if (!listed.ok) return;
-        const pending = listed.value.filter((record) => record.status === "pending");
-        const remembered = listed.value.filter((record) => record.status !== "pending");
-        memories.push({
-          scope,
-          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
-          label: mind.mindId,
-          rev: 0,
-          rememberedCount: remembered.length,
-          pendingCount: pending.length,
-          notes: remembered
-            .slice(0, 5)
-            .map((record) => (record.summary ?? record.content).slice(0, 200)),
-          candidates: pending.slice(0, 20).map((record) => ({
+        if (!listed.ok) report("scene snapshot mind read failed", listed.code);
+        const records = listed.ok ? listed.value : [];
+        const pending = records.filter((record) => record.status === "pending");
+        const remembered = records.filter((record) => record.status !== "pending");
+        const candidateMap = new Map<string, SceneMemoryCandidateIR>();
+        for (const record of pending.slice(0, 20)) {
+          candidateMap.set(record.recordId, {
             id: record.recordId,
             scope,
             ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
@@ -2496,8 +2850,43 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             kind: record.kind ?? "memory",
             principal: mind.principalId,
             source: "mindcore",
-            status: "pending" as const,
-          })),
+            status: "pending",
+          });
+        }
+        const localRows = handle === null ? [] : listHubMindCandidates(handle, mind.mindId);
+        for (const row of localRows) {
+          const status =
+            row.status === "promoted" || row.status === "dropped" ? row.status : "pending";
+          candidateMap.set(row.candidate_id, {
+            id: row.candidate_id,
+            scope,
+            ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+            summary: row.summary.slice(0, 200),
+            kind: row.kind,
+            principal: row.principal,
+            source: "mindcore",
+            status,
+          });
+        }
+        const allCandidates = [...candidateMap.values()];
+        const pendingCandidates = allCandidates.filter(
+          (candidate) => candidate.status === "pending",
+        );
+        const candidates = [
+          ...pendingCandidates,
+          ...allCandidates.filter((candidate) => candidate.status !== "pending"),
+        ].slice(0, 20);
+        memories.push({
+          scope,
+          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+          label: mind.mindId,
+          rev: 0,
+          rememberedCount: remembered.length,
+          pendingCount: pendingCandidates.length,
+          notes: remembered
+            .slice(0, 5)
+            .map((record) => (record.summary ?? record.content).slice(0, 200)),
+          candidates,
           liveConnected: true,
         });
       } catch (cause) {
@@ -2548,7 +2937,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return outboxIngestors.values().next().value ?? null;
     },
     get mstarViewBridge() {
-      return mstarViewBridge;
+      return ensureMstarViewBridge();
     },
     activeWork: () => {
       let total = episodes?.inFlight() ?? 0;
@@ -2603,6 +2992,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return turn({ factoryId, turnId, text: trimmed });
     },
     sendChiefMessage: (text) => admitChiefTurn(text, "user"),
+    listChiefMessages: () => {
+      const handle = db;
+      if (handle === null) return [];
+      try {
+        return listChiefMessages(handle);
+      } catch (cause) {
+        report("hub chief messages read failed", cause);
+        return [];
+      }
+    },
     readChiefConversation: async () => {
       await ready;
       const handle = db;
@@ -2617,6 +3016,29 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         entries,
         turn: { inFlight: chiefInFlight, humanSequence },
       };
+    },
+    cancelChiefTurn: async () => {
+      const controller = chiefAbort;
+      if (controller !== null) controller.abort();
+      const session = chiefSession;
+      if (session !== null) {
+        try {
+          session.cancel();
+        } catch (cause) {
+          report("hub chief cancel failed", cause);
+        }
+      }
+      const pending = chiefTurn;
+      if (pending !== null) {
+        try {
+          await pending;
+        } catch (cause) {
+          report("hub chief cancel failed", cause);
+        }
+      }
+    },
+    setChiefSelectedFactory: (factoryId) => {
+      chiefSelectedFactoryId = factoryId;
     },
     cancelTurn: async (factoryId) => {
       await episodes?.cancelTurn?.(factoryId);
@@ -2759,6 +3181,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const bound = repoFactories.get(repo.repoHandle);
         return bound === factoryIdValue || bound === null || bound === undefined;
       });
+    },
+    repoBindingFor: (repoHandle) => {
+      const bound = repoFactories.get(repoHandle) ?? null;
+      return bound === null ? null : (bound as FactoryId);
     },
     createWorktree: (request) => factoryExec.createWorktree(request),
     openWorktree: (request) => factoryExec.openWorktree(request),
@@ -2928,6 +3354,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     hubMind: () => hubMindHandle,
     factoryMind: resolveFactoryMind,
+    reviewChiefCandidate,
+    absorbChiefCandidates,
     getSceneSnapshot,
     subscribeSceneEvents: (listener) => {
       sceneListeners.add(listener);

@@ -1,17 +1,17 @@
 # ADR: Cross-factory read-only knowledge reference uses `knowledge.adopt` copy semantics
 
-Status: proposed — awaiting a named consumer and upstream `mindcore` (`t1tr`) multi-process/adoption delivery; aligned with v0.3 Attention Hub (`OD-002`). Neither `adoptionRoute` nor `ingestStep` is implemented in `mstar-factory` at `05e97d98`.
+Status: proposed — `mindcore-nshm` now provides multi-process recall/capture and the Hub provides serial `adopt`/`ingestStep`; the remaining proposal is the product policy for explicit copy-on-adopt, source provenance and when a named consumer may use it.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (the tenant boundary this crosses), proposed/architecture/2026-12-01-mode-b-transport-and-spoke-endpoint-timing.md (superseded for cross-process Mindcore reads by direct multi-process access in v0.3)
-Related: [v0.3 Attention Hub and multi-process Mindcore](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore and serial Hub `adopt` / `ingestStep` convergence
+Depends on: proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (the tenant boundary this crosses), archived/architecture/2026-12-01-mode-b-transport-and-spoke-endpoint-timing.md (superseded for cross-process Mindcore reads by direct multi-process access in v0.3)
+Related: [v0.3 Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore and serial Hub `adopt` / `ingestStep` convergence
 
 ## v0.3 Direction Update (2026-12-25)
 
-Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
+Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md):
 
 - **Same-project concurrent sharing needs no copy and no socket:** multiple `hc` `orche` / `pm` terminals working on the same project open that project's single authoritative Factory Mind directly via upstream pure-Rust `mindcore-mcp` (stdio) or `mindcore-cli` (`t1tr`, `pm-b-multiprocess`), scoped to least-privilege `recall` + `knowledge_read` + `capture`. Zero Unix socket, zero daemon, zero TCP port.
 - **Cross-Factory knowledge reference stays explicit copy-on-adopt:** the NSH desktop main process (linking `mindcore-nshm` in-process, planned for Track V1 under the 5-point FS boundary record in the v0.3 master ADR) remains the serial administrator for cross-Mind `adopt` / `knowledge.adopt` alongside `review` / `absorb` / `ingestStep`.
-- **Implementation honesty check at `05e97d98`:** `git grep` finds zero occurrences of `adoptionRoute` anywhere in the repository and zero occurrences of `ingestStep` in `apps/` or `packages/`. Neither is shipped yet; both wait on upstream `mindcore` (`t1tr`) delivery and Track V1.
+- **Current v0.4 capability:** `apps/desktop/src/mindcore-bridge.ts` and `packages/hub/src/mindcore-port.ts` provide serial `adopt` and `ingestStep`, and the console exposes a read-only adoption preview with explicit per-item confirmation. The remaining open question is the cross-factory product policy and consumer workflow, not native adapter availability.
 
 The original 2026-12-01 decision text below is preserved for lineage.
 
@@ -21,7 +21,7 @@ In Mindcore, shared Knowledge is tenant-scoped and "no cross-tenant read will be
 
 The PRD's Phase 2 exit criterion 2 promises "controlled cross-factory read-only knowledge reference (SPOKE Read-Only Grant)" with no mechanism, stating a property as if the dependency provided it; the dependency provides neither an implicit cross-tenant read nor a composite read-only grant. Without a decision the feature is built as an implicit cross-tenant read — the exact thing Mindcore forbids — or dropped silently.
 
-One substrate fact narrows the options: `knowledge.adopt` is served only where a host configures an adoption source (`docs/serving.md:105`, capability `spoke-knowledge-adoption`), it needs one live grant in the adopting Mind's space covering both `knowledge_write` and `knowledge_read` (`docs/migrating-from-tools-adopt.md:39-41`), and the nshm contract's construction surface takes only `storePath`, `callerId` and `journalDir`, so it configures no adoption source (`proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`).
+One substrate fact narrows the options: `knowledge.adopt` is served only where a host configures an adoption source (`docs/serving.md:105`, capability `spoke-knowledge-adoption`), it needs one live grant in the adopting Mind's space covering both `knowledge_write` and `knowledge_read` (`docs/migrating-from-tools-adopt.md:39-41`), and the nshm contract's construction surface takes only `storePath`, `callerId` and `journalDir`, so it configures no adoption source (`implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`).
 
 ## Proposal
 
@@ -48,5 +48,5 @@ Scheduling follows demand: no implementation until a named consumer exists — a
 ## Risks
 
 - **Copies go stale.** A consumer may act on a revision the source has superseded. Mitigation: the factory console surfaces the adoption anchor's source revision and age.
-- **No substrate yet.** `knowledge.adopt` is served only where a host configures an adoption source (`docs/serving.md:105`, capability `spoke-knowledge-adoption`), and it needs one live grant in the adopting Mind's space covering both `knowledge_write` and `knowledge_read`; the Mindcore stages it depends on are proposed (`2026-11-27-full-lifecycle-delivery-and-evaluation.md`, S4 and S5). The nshm contract names the `knowledge.adopt` export (`proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`), but its construction surface takes only `storePath`, `callerId` and `journalDir`, so the adoption source and that grant are not expressed there. When the consumer is named, the dependency is the export plus those two, and the gap is filed against the nshm contract rather than against the rejected delivery form.
+- **No substrate yet.** `knowledge.adopt` is served only where a host configures an adoption source (`docs/serving.md:105`, capability `spoke-knowledge-adoption`), and it needs one live grant in the adopting Mind's space covering both `knowledge_write` and `knowledge_read`; the Mindcore stages it depends on are proposed (`2026-11-27-full-lifecycle-delivery-and-evaluation.md`, S4 and S5). The nshm contract names the `knowledge.adopt` export (`implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`), but its construction surface takes only `storePath`, `callerId` and `journalDir`, so the adoption source and that grant are not expressed there. When the consumer is named, the dependency is the export plus those two, and the gap is filed against the nshm contract rather than against the rejected delivery form.
 - **Scheduling on demand means the feature may never ship.** Accepted: an endpoint and an adoption path with nobody to verify against cannot be accepted anyway.

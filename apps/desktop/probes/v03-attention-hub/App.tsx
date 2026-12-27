@@ -1,14 +1,15 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button } from "nsh/base";
-import { CanvasStage } from "../../src/components/CanvasStage";
 import { ContextHandoffModal } from "../../src/components/ContextHandoffModal";
 import { HubAssistantPanel } from "../../src/components/HubAssistantPanel";
 import { HubSettingsView } from "../../src/components/HubSettingsView";
 import { ListFallbackView } from "../../src/components/ListFallbackView";
 import { NodeInspectorDrawer } from "../../src/components/NodeInspectorDrawer";
 import { WorkTemplatesView } from "../../src/components/WorkTemplatesView";
-import type { DynamicSurfaceContext } from "../../src/console-state-ports";
+import { sceneRendererById, type SceneRenderActions } from "../../src/components/SceneRenderer";
+import { projectSceneIr } from "../../src/console-state-scene";
+import type { FactorySceneIR } from "../../src/components/scene-ir-contract";
 import {
   buildProbeContextSegments,
   buildProbePetBubble,
@@ -71,12 +72,42 @@ const contextSegments = () => {
   );
 };
 
-const dynamicSurfaceContext = (): DynamicSurfaceContext => ({
-  view: probe.activeView(),
-  selectedFactoryId: probe.selectedMindFactoryId() ?? "mstar-factory",
-  selectedNodeId: probe.selectedNodeId(),
-  assistantName: probe.assistantName(),
-});
+function probeSceneIr(): FactorySceneIR {
+  const clusters = probe.clusters();
+  const terminals: { address: string; name: string; where: string }[] = [];
+  for (const cluster of clusters) {
+    for (const lane of cluster.lanes) {
+      for (const node of [lane.orche, ...lane.workers]) {
+        terminals.push({ address: node.addr, name: node.title, where: cluster.id });
+      }
+    }
+  }
+  const mindsByFactory: Record<string, (typeof clusters)[number]["mind"]> = {};
+  for (const cluster of clusters) {
+    mindsByFactory[cluster.id] = cluster.mind;
+  }
+  return projectSceneIr({
+    clusters,
+    alarms: [],
+    mindsByFactory,
+    machines: clusters.map((cluster) => ({ name: cluster.id, state: "connected" })),
+    terminals,
+    filteredNoiseCount: probe.gateEvents().length,
+  });
+}
+
+const PROBE_SCENE_ACTIONS: SceneRenderActions = {
+  onSelectActor: (actorId) => probe.openInspector(actorId, "brief"),
+  onSelectDecision: (decisionId) => probe.jumpToL2(decisionId),
+  onSelectMemory: (factoryId) => probe.openInspector(`mind:${factoryId}`, "mind"),
+  onOpenPreview: () => probe.composerStatus.set("预览模式：在线预览请在节点检查器中打开。"),
+  onTakeOver: (actorId) => {
+    const node = findNodeInClusters(probe.clusters(), actorId);
+    if (node !== null) probe.takeoverHerdr(node.addr, node.factoryId, node.id);
+  },
+  onHandBack: (actorId) => probe.openInspector(actorId, "brief"),
+  onJumpDecision: (decisionId) => probe.jumpToL2(decisionId),
+};
 
 function renderPrimaryView() {
   const view = probe.activeView();
@@ -129,25 +160,28 @@ function renderPrimaryView() {
 
   return (
     <View class="relative min-h-0 flex-1 flex-row">
-      <CanvasStage
-        clusters={probe.clusters()}
-        selectedNodeId={probe.selectedNodeId()}
-        selectedMindFactoryId={probe.selectedMindFactoryId()}
-        zoom={probe.canvasZoom()}
-        panX={probe.canvasPanX()}
-        panY={probe.canvasPanY()}
-        onZoomChange={(next) => probe.setZoom(next)}
-        onPanChange={(x, y) => probe.setPan(x, y)}
-        onResetView={() => probe.resetView()}
-        onSelectNode={(nodeId, mode) => probe.openInspector(nodeId, mode)}
-        dynamicSurfaceContext={dynamicSurfaceContext()}
-        petSentinel={{
-          bubble: petBubble(),
-          onOpen: () => probe.jumpToL2(),
-        }}
-        narrow={isNarrow()}
-        appearance="dark"
-      />
+      <View class="min-h-0 min-w-0 flex-1 flex-col">
+        <View class="min-h-0 flex-1">
+          {sceneRendererById("factory-soft-dashboard").render(probeSceneIr(), [], PROBE_SCENE_ACTIONS, false)}
+        </View>
+        <View class="shrink-0 flex-row items-center justify-between gap-2 border-t border-edge bg-surface-raised px-3 py-1.5">
+          <Button
+            testID="canvas-pet-bubble"
+            accessibilityLabel={petBubble().bubbleText}
+            onPress={() => probe.jumpToL2()}
+            class="min-h-9 max-w-[320px] flex-row items-center gap-2 rounded-(--radius-md) border border-edge bg-surface px-3 py-1.5"
+          >
+            {petBubble().badgeCount > 0 ? (
+              <View class="min-w-5 items-center justify-center rounded-(--radius-full) bg-warn px-1.5 py-0.5">
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                  {String(petBubble().badgeCount)}
+                </Text>
+              </View>
+            ) : null}
+            <Text class="text-(length:--text-label) font-semibold text-ink">{petBubble().bubbleText}</Text>
+          </Button>
+        </View>
+      </View>
       {probe.inspectorOpen() ? (
         <View
           class={

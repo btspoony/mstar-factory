@@ -214,16 +214,6 @@ export interface WorkerLabels {
   readonly owner_app?: "mstar-factory";
 }
 
-export interface RunWorkerRequest {
-  readonly worktreeHandle: string;
-  readonly workerProfile: WorkerProfile;
-  readonly task: string;
-  readonly labels: WorkerLabels;
-  readonly name?: string;
-  readonly parentAddress?: string;
-  readonly keep?: boolean;
-}
-
 export interface RunSessionRequest {
   readonly repoHandle?: string;
   readonly worktreeHandle?: string;
@@ -513,8 +503,6 @@ export interface FactoryExecPort {
   worktreeHead(handle: string): Promise<FactoryExecResult<WorktreeHead>>;
   removeWorktree(request: RemoveWorktreeRequest): Promise<FactoryExecResult<RemovedWorktree>>;
   probeHcVersion(): Promise<FactoryExecResult<HcVersion>>;
-  /** @deprecated Use `runSession` instead; retained for V1 compatibility. */
-  runWorker(request: RunWorkerRequest): Promise<FactoryExecResult<WorkerInfo>>;
   sendToWorker(request: SendToWorkerRequest): Promise<FactoryExecResult<SendToWorkerResult>>;
   listWorkers(request: ListWorkersRequest): Promise<FactoryExecResult<WorkerList>>;
   readWorker(request: ReadWorkerRequest): Promise<FactoryExecResult<WorktreeStatus>>;
@@ -568,8 +556,6 @@ export interface FactoryExecNativeModule {
   worktreeHead(worktreeHandle: string): Promise<string>;
   removeWorktree(requestJson: string): Promise<string>;
   probeHcVersion(): Promise<string>;
-  /** @deprecated Use `runSession` instead; retained for V1 compatibility. */
-  runWorker(requestJson: string): Promise<string>;
   sendToWorker(requestJson: string): Promise<string>;
   listWorkers(requestJson: string): Promise<string>;
   readWorker(requestJson: string): Promise<string>;
@@ -672,8 +658,6 @@ export function createFactoryExec(options: FactoryExecOptions = {}): LiveFactory
     worktreeHead: (handle) => call("worktreeHead", handle),
     removeWorktree: (request) => call("removeWorktree", JSON.stringify(request)),
     probeHcVersion: () => call("probeHcVersion"),
-    /** @deprecated Use `runSession` instead; retained for V1 compatibility. */
-    runWorker: (request) => call("runWorker", JSON.stringify(request)),
     sendToWorker: (request) => call("sendToWorker", JSON.stringify(request)),
     listWorkers: (request) => call("listWorkers", JSON.stringify(request)),
     readWorker: (request) => call("readWorker", JSON.stringify(request)),

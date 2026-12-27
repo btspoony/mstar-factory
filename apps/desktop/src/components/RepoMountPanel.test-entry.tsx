@@ -3,11 +3,15 @@ import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
 import type { AttachedRepo } from "../factory-exec";
+import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { SingleProcessHub } from "../single-process-hub";
 import { RepoMountPanel } from "./RepoMountPanel";
 
+const attachLog = signal<readonly string[]>([]);
+
 function createRepoHub(): SingleProcessHub {
   const mounted: AttachedRepo[] = [];
+  const bindings = new Map<string, FactoryId | null>();
   const makeRepo = (path: string): AttachedRepo => {
     if (path.includes("beta")) {
       return {
@@ -58,16 +62,19 @@ function createRepoHub(): SingleProcessHub {
     listModels: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture" }),
     advertisedModels: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture" }),
     currentModel: async () => ({ ok: false, code: "UNSUPPORTED", message: "fixture" }),
-    attachRepo: async (path) => {
+    attachRepo: async (path, factoryIdValue) => {
       if (path.includes("not-a-repo")) return { ok: false, code: "REPO_INVALID" };
       if (path.includes("missing-ignore")) return { ok: false, code: "GITIGNORE_MISSING_MSTAR" };
       const repo = makeRepo(path);
       const index = mounted.findIndex((item) => item.repoHandle === repo.repoHandle);
       if (index >= 0) mounted[index] = repo;
       else mounted.push(repo);
+      bindings.set(repo.repoHandle, factoryIdValue ?? null);
+      attachLog.set([...attachLog(), `${repo.repoHandle}:${factoryIdValue ?? "none"}`]);
       return { ok: true, value: repo };
     },
     listMountedRepos: () => [...mounted],
+    repoBindingFor: (handle) => bindings.get(handle) ?? null,
     verifyRepo: async (handle) => {
       const index = mounted.findIndex((item) => item.repoHandle === handle);
       if (index < 0) return { ok: false, code: "REPO_NOT_ATTACHED" };
@@ -84,6 +91,7 @@ function createRepoHub(): SingleProcessHub {
       const index = mounted.findIndex((item) => item.repoHandle === handle);
       if (index < 0) return { ok: false, code: "REPO_NOT_ATTACHED" };
       mounted.splice(index, 1);
+      bindings.delete(handle);
       return { ok: true, value: { detached: true } };
     },
   };
@@ -91,6 +99,7 @@ function createRepoHub(): SingleProcessHub {
 
 const hub = createRepoHub();
 const open = signal(true);
+const boundFactory = signal<string | null>("factory-1");
 
 mount(() => (
   <Window
@@ -103,7 +112,19 @@ mount(() => (
       <Button testID="repo-reopen" onPress={() => open.set(true)}>
         <Text class="text-(length:--text-copy) text-ink">重开</Text>
       </Button>
-      <RepoMountPanel hub={hub} open={open()} onClose={() => open.set(false)} />
+      <Text testID="repo-attach-log" style={{ opacity: 0 }}>
+        {attachLog().join(" ")}
+      </Text>
+      <RepoMountPanel
+        hub={hub}
+        open={open()}
+        factories={[
+          { id: "factory-1", name: "一号工厂" },
+          { id: "factory-2", name: "二号工厂" },
+        ]}
+        selectedFactoryId={boundFactory()}
+        onClose={() => open.set(false)}
+      />
     </View>
   </Window>
 ));

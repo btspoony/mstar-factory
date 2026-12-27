@@ -460,8 +460,12 @@ export function isFactoryMindConnected(
   hub: SingleProcessHub | null | undefined,
   factoryId: string,
 ): boolean {
-  if (hub == null || typeof hub.factoryMind !== "function") return false;
+  if (hub == null) return false;
   try {
+    if (factoryId === "hub") {
+      return typeof hub.hubMind === "function" && hub.hubMind() != null;
+    }
+    if (typeof hub.factoryMind !== "function") return false;
     return hub.factoryMind(factoryId as FactoryId) != null;
   } catch {
     return false;
@@ -564,6 +568,25 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
     },
   };
 
+  const resolveOpenRepoHandle = (factoryIdValue: string): string | undefined => {
+    if (hub === null) return undefined;
+    try {
+      const factoryRepos = hub.listMountedRepos?.(factoryIdValue as FactoryId) ?? [];
+      const bound = factoryRepos.find(
+        (repo) => hub.repoBindingFor?.(repo.repoHandle) === factoryIdValue,
+      );
+      if (bound !== undefined && bound.repoHandle.length > 0) return bound.repoHandle;
+      const unbound = factoryRepos.filter((repo) => {
+        const binding = hub.repoBindingFor?.(repo.repoHandle);
+        return binding === null || binding === undefined;
+      });
+      if (unbound.length === 1 && unbound[0]!.repoHandle.length > 0) return unbound[0]!.repoHandle;
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   const mstarView: MStarViewUiPort = {
     async open(request) {
       const target = request.label ?? request.nodeId;
@@ -580,9 +603,21 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
         const deeplinkPath =
           request.deeplinkPath ??
           `/p/${encodeURIComponent(request.factoryId)}/${encodeURIComponent(request.nodeId)}`;
+        const repoHandle = resolveOpenRepoHandle(request.factoryId);
+        const hasRepoBindingInfo =
+          typeof hub?.listMountedRepos === "function" && typeof hub?.repoBindingFor === "function";
+        if (repoHandle === undefined && hasRepoBindingInfo) {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: `目标工厂未绑定仓库，暂无法打开「${target}」的 MStar View。`,
+          };
+        }
         const res = await bridge.openNode({
           deeplinkPath,
           ...(request.file !== undefined ? { file: request.file } : {}),
+          ...(repoHandle !== undefined ? { repoHandle } : {}),
         });
         if (!res.ok) {
           return {
@@ -933,8 +968,12 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
   };
 
   const resolveFactoryMind = (factoryId: string): MindcoreHandlePort | null => {
-    if (hub === null || typeof hub.factoryMind !== "function") return null;
+    if (hub === null) return null;
     try {
+      if (factoryId === "hub") {
+        return typeof hub.hubMind === "function" ? (hub.hubMind() ?? null) : null;
+      }
+      if (typeof hub.factoryMind !== "function") return null;
       return hub.factoryMind(factoryId as FactoryId) ?? null;
     } catch {
       return null;
@@ -946,6 +985,55 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       const handle = resolveFactoryMind(factoryId);
       const liveConnected = handle !== null;
       const current = mindState.get(factoryId);
+      const hubReview =
+        factoryId === "hub" && hub !== null && typeof hub.reviewChiefCandidate === "function"
+          ? hub.reviewChiefCandidate.bind(hub)
+          : null;
+      if (hubReview !== null) {
+        const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        try {
+          const res = await hubReview(candidateId, action);
+          if (!res.ok) {
+            return {
+              ok: false,
+              connected: true,
+              persisted: false,
+              message: `实时项目偏好写入失败（${res.code}），本次操作未生效。`,
+              snapshot: currentClone,
+            };
+          }
+          let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          if (current !== undefined) {
+            const next: MindcoreNodeSnapshot = {
+              ...current,
+              rev: action === "promote" ? current.rev + 1 : current.rev,
+              candidates: current.candidates.map((item) =>
+                item.id === candidateId
+                  ? { ...item, status: action === "promote" ? "promoted" : "dropped" }
+                  : { ...item },
+              ),
+              liveConnected: true,
+            };
+            mindState.set(factoryId, next);
+            nextSnapshot = cloneMindSnapshot(next, true);
+          }
+          return {
+            ok: true,
+            connected: true,
+            persisted: true,
+            message: action === "promote" ? "已记住这条偏好并写入项目经验。" : "已暂不记录该候选并写入项目经验。",
+            snapshot: nextSnapshot,
+          };
+        } catch {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "实时项目偏好写入时发生异常，本次操作未生效。",
+            snapshot: currentClone,
+          };
+        }
+      }
       if (handle !== null) {
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
         try {
@@ -1058,10 +1146,63 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       const handle = resolveFactoryMind(factoryId);
       const liveConnected = handle !== null;
       const current = mindState.get(factoryId);
-      const pendingIds =
+      let pendingIds =
         current?.candidates
           .filter((item) => item.status === "pending")
           .map((item) => item.id) ?? [];
+      const hubAbsorb =
+        factoryId === "hub" && hub !== null && typeof hub.absorbChiefCandidates === "function"
+          ? hub.absorbChiefCandidates.bind(hub)
+          : null;
+      if (hubAbsorb !== null) {
+        const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        try {
+          const res = await hubAbsorb();
+          const promotedIds = new Set(res.promotedIds);
+          let nextSnapshot: MindcoreNodeSnapshot | null = null;
+          if (current !== undefined && res.promotedIds.length > 0) {
+            const next: MindcoreNodeSnapshot = {
+              ...current,
+              rev: current.rev + res.promotedIds.length,
+              candidates: current.candidates.map((item) =>
+                promotedIds.has(item.id) ? { ...item, status: "promoted" } : { ...item },
+              ),
+              liveConnected: true,
+            };
+            mindState.set(factoryId, next);
+            nextSnapshot = cloneMindSnapshot(next, true);
+          } else if (current !== undefined) {
+            nextSnapshot = currentClone;
+          }
+          if (!res.ok) {
+            const partial = res.promotedIds.length > 0;
+            return {
+              ok: false,
+              connected: true,
+              persisted: partial,
+              message: partial
+                ? `已记住 ${res.promotedIds.length} 条，其余候选归并失败（${res.code}），请稍后重试。`
+                : `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+              snapshot: nextSnapshot,
+            };
+          }
+          return {
+            ok: true,
+            connected: true,
+            persisted: true,
+            message: `已将 ${res.promoted} 条待定经验全部记住并写入项目经验。`,
+            snapshot: nextSnapshot,
+          };
+        } catch {
+          return {
+            ok: false,
+            connected: true,
+            persisted: false,
+            message: "实时项目经验归并时发生异常，本次操作未生效。",
+            snapshot: currentClone,
+          };
+        }
+      }
       if (handle !== null) {
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
         try {
@@ -1073,6 +1214,18 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               message: "实时项目偏好接口缺少批量归并能力，本次操作未生效。",
               snapshot: currentClone,
             };
+          }
+          if (pendingIds.length === 0 && typeof handle.listProfileRecords === "function") {
+            try {
+              const listed = await handle.listProfileRecords();
+              if (listed.ok) {
+                pendingIds = listed.value
+                  .filter((record) => record.status === "pending")
+                  .map((record) => record.recordId);
+              }
+            } catch {
+              // Keep the snapshot-derived candidate list when the live read fails.
+            }
           }
           const res = await handle.absorb({ candidateIds: pendingIds });
           if (!res.ok) {

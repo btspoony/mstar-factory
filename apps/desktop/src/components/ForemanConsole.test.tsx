@@ -161,7 +161,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => app.texts().join("\n").includes("hc 地址"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-expert-factory-1:wk-1"), { timeout: 10000 });
   expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
     selected: true,
     expanded: true,
@@ -171,19 +171,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
     expect(app.texts()).toContain(label);
   }
   const expertBody = app.texts().join("\n");
-  for (const expert of [
-    "引擎",
-    "模型",
-    "hc 地址",
-    "分支",
-    "Mindcore 0.2.0",
-    "rev ",
-    "capture",
-    "0 Token",
-    "0.6E",
-    "OpenUI",
-    "PetCue:",
-  ]) {
+  for (const expert of ["rev ", "capture", "Cognition"]) {
     expect(expertBody).toContain(expert);
   }
 
@@ -197,7 +185,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   await app.press("id:nav-tab-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   await app.press("id:detail-mode-toggle");
-  await app.waitUntil(() => !app.texts().join("\n").includes("hc 地址"), { timeout: 10000 });
+  await app.waitUntil(() => !app.shows("id:scene-actor-expert-factory-1:wk-1"), { timeout: 10000 });
   expect(app.accessibility("id:detail-mode-toggle")).toMatchObject({
     selected: false,
     expanded: false,
@@ -433,9 +421,10 @@ test("clicking composer-cancel during an in-flight turn calls cancelTurn and re-
   await app.press("id:composer-cancel");
   await app.waitUntil(() => !app.shows("id:composer-cancel"), { timeout: 10000 });
   await app.waitUntil(
-    () => app.texts().join("\n").includes("本轮回复未完成"),
+    () => app.texts().join("\n").includes("已停止本轮生成，可继续留言。"),
     { timeout: 10000 },
   );
+  expect(app.texts().join("\n")).not.toContain("本轮回复未完成");
 
   await app.paste("id:hub-composer-input", { text: "取消后继续发送" });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
@@ -621,8 +610,8 @@ test("takeover rolls back local taking_over state and shows notice when hub setT
     { timeout: 10000 },
   );
   expect(app.shows("id:taking-over-banner")).toBe(false);
-  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
-  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.count("id:scene-actor-handback-factory-1:wk-1")).toBe(0);
+  expect(app.count("id:scene-actor-takeover-factory-1:wk-1")).toBe(0);
   expect(app.texts("id:inspector-action-notice").join("\n")).toContain("接管状态未获同步确认，已恢复团队自动处理。");
   expect(app.texts("id:hub-composer-status").join("\n")).toContain("接管状态未获同步确认，已恢复团队自动处理。");
   expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
@@ -646,8 +635,8 @@ test("takeover rolls back local taking_over state and shows notice when hub setT
     { timeout: 10000 },
   );
   expect(app.shows("id:taking-over-banner")).toBe(false);
-  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
-  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.count("id:scene-actor-handback-factory-1:wk-1")).toBe(0);
+  expect(app.count("id:scene-actor-takeover-factory-1:wk-1")).toBe(0);
   expect(app.texts("id:inspector-action-notice").join("\n")).toContain("接管同步发生异常，已恢复团队自动处理，请稍后重试。");
   expect(app.texts("id:hub-composer-status").join("\n")).toContain("接管同步发生异常，已恢复团队自动处理，请稍后重试。");
   expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
@@ -661,31 +650,31 @@ test("external_hc takeover and handback clear every written key when factoryId i
   await app.press("id:harness-herdr-ok");
   await app.press("id:harness-external-terminals");
   const externalId = "external:local:ext-term-1";
-  await app.waitUntil(() => app.shows(`id:scene-actor-takeover-${externalId}`), { timeout: 10000 });
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+  expect(app.count(`id:scene-actor-takeover-${externalId}`)).toBe(0);
 
-  await app.press(`id:scene-actor-takeover-${externalId}`);
-  await app.waitUntil(() => app.shows(`id:scene-actor-handback-${externalId}`), { timeout: 10000 });
+  // Whole p2 Canvas card click opens the inspector drawer; actions live in the drawer.
   await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
-
-  await app.press("id:taking-over-hand-back");
   await app.waitUntil(
-    () => !app.shows("id:taking-over-banner") && !app.shows(`id:scene-actor-handback-${externalId}`),
+    () => app.texts().includes("⏸ 已暂停自动推进，等你处理完再交还给团队"),
     { timeout: 10000 },
   );
-  expect(app.shows(`id:scene-actor-takeover-${externalId}`)).toBe(true);
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts()).toContain("已交还给团队继续处理。");
+  expect(app.texts()).not.toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
 
   await app.press("id:brief-takeover-herdr");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
-  expect(app.shows(`id:scene-actor-handback-${externalId}`)).toBe(true);
   await app.press("id:brief-takeover-herdr");
-  await app.waitUntil(
-    () => !app.shows("id:taking-over-banner") && !app.shows(`id:scene-actor-handback-${externalId}`),
-    { timeout: 10000 },
-  );
-  expect(app.shows(`id:scene-actor-takeover-${externalId}`)).toBe(true);
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts()).toContain("已交还给团队继续处理。");
+  expect(app.texts("id:brief-takeover-herdr")).toContain("我来亲自接手");
   await app.press("id:harness-herdr-ok");
 });
 
@@ -718,11 +707,91 @@ test("external brief drawer renders honest unknown elapsed and absent optional f
   };
 
   await app.waitUntil(() => drawerElapsed() === "—", { timeout: 10000 });
-  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).toContain("已耗时 —");
+  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).toContain("—");
   await app.press("id:detail-mode-toggle");
   expect(drawerElapsed()).toBe("—");
   expect(app.texts()).toContain("未提供");
   expect(app.texts()).toContain("未提供 · 未提供");
+});
+
+test("takeover and handback refresh the cached scene snapshot so the Canvas card reflects state", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  const snapshotCalls = () => {
+    const match = /快照:(\d+)/.exec(app.texts("id:exit-port-log").join(""));
+    return match === null ? 0 : Number(match[1]);
+  };
+  const beforeTakeover = snapshotCalls();
+
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => snapshotCalls() > beforeTakeover, { timeout: 10000 });
+  const afterTakeover = snapshotCalls();
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  await app.waitUntil(
+    () => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => snapshotCalls() > afterTakeover, { timeout: 10000 });
+  expect(app.texts("id:scene-actor-factory-1:wk-1").join("\n")).not.toContain("⏸");
+  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
+  await app.press("id:harness-herdr-ok");
+});
+
+test("stale or failed scene snapshot refresh does not hide an active taking-over pause", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:harness-herdr-ok");
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:brief-takeover-herdr");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("交还请求已发送，等待场景刷新确认。"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:taking-over-banner")).toBe(true);
+
+  await app.press("id:harness-takeover-snapshot-stale");
+  await app.press("id:harness-takeover-snapshot-fail");
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:taking-over-banner")).toBe(true);
+
+  await app.press("id:harness-takeover-snapshot-fail");
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(
+    () => app.texts("id:inspector-action-notice").join("\n").includes("已交还给团队继续处理。"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts().join("\n")).not.toContain("交还请求已发送，等待场景刷新确认。");
+  await app.press("id:harness-herdr-ok");
 });
 
 test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and handBack resets them", async () => {
@@ -737,14 +806,15 @@ test("Herdr takeover shows TAKING_OVER state on drawer and SceneRenderer and han
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts()).toContain("你正在亲自处理，自动推进已暂停");
   expect(app.texts().join("\n")).toContain("同步态:factory-1:wk-1:on");
-  expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(true);
-  await app.waitUntil(() => app.texts().includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts().includes("⏸ 已暂停自动推进，等你处理完再交还给团队"),
+    { timeout: 10000 },
+  );
 
   await app.press("id:taking-over-hand-back");
   await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
   await app.waitUntil(() => app.texts().join("\n").includes("同步态:factory-1:wk-1:off"), { timeout: 10000 });
-  await app.waitUntil(() => !app.shows("id:scene-actor-handback-factory-1:wk-1"), { timeout: 10000 });
-  expect(app.shows("id:scene-actor-takeover-factory-1:wk-1")).toBe(true);
+  expect(app.texts()).not.toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
   expect(app.texts()).toContain("已交还给团队继续处理。");
   await app.press("id:harness-herdr-ok");
 });
@@ -805,7 +875,7 @@ test("PetCue indicator follows hub bus events and scene event subscription with 
 
 test("hub-unready settings buttons show inline notice and engineAlert distinguishes reason", async () => {
   const app = await openWide();
-  expect(app.texts()).toContain("当前工作方式暂时不可用，请在偏好设置中重新扫描检测或重新选择。");
+  expect(app.texts()).toContain("当前工作方式未安装或找不到程序，请在偏好设置中重新扫描或重新选择。");
   expectLayer1NoJargon(app.texts());
 
   await app.press("id:harness-alert-missing");
@@ -921,11 +991,296 @@ test("Layer 1 decision cards and scene decisions hide raw English alarm reason u
 test("fallback scene IR projects worker preview_url label and shows it in Layer 2 expert lines", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "预览回退工厂");
-  await app.waitUntil(() => app.shows("id:scene-actor-preview-factory-1:wk-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  expect(app.count("id:scene-actor-preview-factory-1:wk-1")).toBe(0);
 
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(
     () => app.texts("id:scene-actor-expert-factory-1:wk-1").join("\n").includes("http://127.0.0.1:4321/preview"),
     { timeout: 10000 },
   );
+});
+
+test("scene snapshot decision bundleId and prRef render in Layer 2 expert details", async () => {
+  const app = await openWide();
+  await app.press("id:harness-scene-decision-hub");
+
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  // p2 View 1 has no DecisionCard list dump; decision expert fields stay in the list surface.
+  expect(app.count("id:scene-decision-section")).toBe(0);
+  expect(app.count("id:scene-decision-dec-snapshot-1")).toBe(0);
+
+  await app.press("id:nav-tab-list");
+  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
+  await app.press("id:detail-mode-toggle");
+  for (let i = 0; i < 6 && !app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundle-abc"); i++) {
+    await app.scroll("id:scene-plain-list", 400);
+  }
+  await app.waitUntil(
+    () => app.texts("id:scene-decision-dec-snapshot-1").join("\n").includes("bundleId bundle-abc"),
+    { timeout: 10000 },
+  );
+
+  const expertBody = app.texts("id:scene-decision-dec-snapshot-1").join("\n");
+  expect(expertBody).toContain("快照拍板事项");
+  expect(expertBody).toContain("bundleId bundle-abc");
+  expect(expertBody).toContain("prRef #42");
+});
+
+test("zero-factory composer sends to resident chief and refreshes timeline when the turn completes", async () => {
+  const app = await openWide();
+  expect(app.shows("id:scene-empty")).toBe(true);
+
+  await app.paste("id:hub-composer-input", { text: "自然完成" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("\n").includes("已提交给小星"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:hub-composer-input")).toBe("");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("已整理完成，可以继续留言。")),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:scene-empty")).toBe(true);
+  expectCleanCopy(app.texts());
+});
+
+test("chief messages render chronologically and intent-only or failed turns use natural copy", async () => {
+  const app = await openWide();
+
+  await app.paste("id:hub-composer-input", { text: "快答第一问" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("收到：快答第一问")),
+    { timeout: 10000 },
+  );
+
+  await app.paste("id:hub-composer-input", { text: "快答第二问" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("收到：快答第二问")),
+    { timeout: 10000 },
+  );
+
+  const ordered = app.texts();
+  const firstAsk = ordered.indexOf("快答第一问");
+  const firstReply = ordered.findIndex((text) => text.includes("收到：快答第一问"));
+  const secondAsk = ordered.indexOf("快答第二问");
+  const secondReply = ordered.findIndex((text) => text.includes("收到：快答第二问"));
+  expect(firstAsk).toBeGreaterThanOrEqual(0);
+  expect(firstReply).toBeGreaterThan(firstAsk);
+  expect(secondAsk).toBeGreaterThan(firstReply);
+  expect(secondReply).toBeGreaterThan(secondAsk);
+
+  await app.paste("id:hub-composer-input", { text: "仅意图回复" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    { timeout: 10000 },
+  );
+  const fallbackText = app.texts().join("\n");
+  expect(fallbackText).not.toContain("mstar-intent");
+  expect(fallbackText).not.toContain("CHIEF_SECRET_INTENT");
+  expect(fallbackText).not.toContain("safe-note-tag");
+
+  await app.paste("id:hub-composer-input", { text: "立即失败" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("本轮回复未完成，可继续留言或检查告警。")),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("hub mind candidates hydrate from scene snapshot and promote or absorb persist remembered records", async () => {
+  const app = await openWide();
+  await app.press("id:harness-mind-hub");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-hub-local"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "仅意图回复" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("✓ 全部已记住"),
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).not.toContain("新经验等你点头");
+
+  await app.paste("id:hub-composer-input", { text: "记住：发布前先跑单测" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("好的，我记下了。")),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("1 条新经验等你点头"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:scene-memory-select-hub-local");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("发布前先跑单测"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => app.enabled("id:mind-absorb-all"), { timeout: 10000 });
+  await app.press("id:cand-promote-cand-hub-1");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("已记住的偏好与判断（1 条）"),
+    { timeout: 10000 },
+  );
+
+  await app.paste("id:hub-composer-input", { text: "记住：提交前检查变更" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(() => app.enabled("id:mind-absorb-all"), { timeout: 10000 });
+  await app.press("id:mind-absorb-all");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("已记住的偏好与判断（2 条）"),
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).toContain("已记住 2 条你的偏好");
+});
+
+test("console keeps the hub chief dispatch target aligned with the selected factory", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "选择工厂甲");
+  await createFactoryViaUi(app, "选择工厂乙");
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-2"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-1"),
+    { timeout: 10000 },
+  );
+});
+
+test("hub switch resets the previous hub chief selected factory", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "切换工厂甲");
+  await app.waitUntil(
+    () => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-1"),
+    { timeout: 10000 },
+  );
+  await app.press("id:harness-scene-hub");
+  await app.waitUntil(
+    () => {
+      const log = app.texts("id:exit-port-log").join("");
+      const selectedIdx = log.lastIndexOf("选厂:hub-1:factory-1");
+      const resetIdx = log.lastIndexOf("选厂:hub-1:none");
+      return selectedIdx >= 0 && resetIdx > selectedIdx;
+    },
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).toContain("场景工厂");
+});
+
+test("repo mount panel defaults binding to the selected factory and shows its name", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "仓库工厂甲");
+  await createFactoryViaUi(app, "仓库工厂乙");
+  await app.press("id:repo-mount-open");
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
+  expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
+  await app.paste("id:repo-path-input", { text: "/tmp/console-repo" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  await app.waitUntil(
+    () =>
+      app.texts("id:repo-binding-repo_console").join("").includes("绑定工厂：仓库工厂乙 (factory-2)"),
+    { timeout: 10000 },
+  );
+  await app.press("id:repo-panel-close");
+  await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
+});
+
+test("fallback projectSceneIr decision never fabricates bundleId or prRef in Layer 2", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "回退拍板工厂");
+  await app.paste("id:hub-composer-input", { text: "请处理这条告警" });
+  await app.press("id:hub-composer-send");
+  await app.clear("id:hub-composer-input");
+
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
+  expect(app.count("id:scene-decision-section")).toBe(0);
+  expect(app.count("id:scene-decision-alarm-1")).toBe(0);
+
+  await app.press("id:nav-tab-list");
+  await app.waitUntil(() => app.shows("id:scene-plain-list"), { timeout: 10000 });
+  await app.press("id:detail-mode-toggle");
+  for (let i = 0; i < 6 && !app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"); i++) {
+    await app.scroll("id:scene-plain-list", 400);
+  }
+  await app.waitUntil(
+    () => app.texts("id:scene-decision-alarm-1").join("\n").includes("确认已知悉并继续观察"),
+    { timeout: 10000 },
+  );
+
+  const decisionBody = app.texts("id:scene-decision-alarm-1").join("\n");
+  expect(decisionBody.includes("bundleId")).toBe(decisionBody.includes("bundleId —"));
+  expect(decisionBody.includes("prRef")).toBe(decisionBody.includes("prRef —"));
+  expect(decisionBody).not.toContain("bundle-abc");
+  expect(decisionBody).not.toContain("#42");
+});
+
+test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline and captures PNG", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1600,
+    height: 1000,
+    storage: { "mstar.p2.fullConsoleCapture": "1" },
+  });
+  await app.setViewport(1600, 1000);
+  await app.waitUntil(
+    () => app.shows("id:v3-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"),
+    { timeout: 15000 },
+  );
+  await app.waitUntil(
+    () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:p2-orche>actor:p2-color(d)"),
+    { timeout: 10000 },
+  );
+  for (const machineId of ["local", "local-mini", "gcp-vps"]) {
+    expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
+  }
+  for (const memoryId of ["scene-memory-factory-1", "scene-memory-factory-2", "scene-memory-hub-gcp-vps"]) {
+    expect(app.shows(`id:${memoryId}`)).toBe(true);
+  }
+  expect(app.texts()).toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
+  expect(app.texts().join("\n")).toContain("移动端配色核对");
+  expect(app.texts().join("\n")).toContain("已进行 2 分钟");
+  // Cross-engine dashed and external dashed edges rendered by per-zone native Canvas layers.
+  expect(app.accessibility("id:scene-topology-edges-local")?.value ?? "").toContain("actor:p2-orche>actor:p2-color(d)");
+  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("actor:p2-taking(d)");
+  // Clean p2 task cards without inline action buttons.
+  expect(app.count("id:scene-actor-takeover-p2-color")).toBe(0);
+  expect(app.count("id:scene-actor-preview-p2-orche")).toBe(0);
+  expect(app.count("id:scene-decision-jump-d-full-1")).toBe(0);
+
+  // Right resident chief panel shows seeded chief timeline and pending L2 decision card.
+  await app.waitUntil(() => app.shows("id:l2-card-alarm-1"), { timeout: 10000 });
+  expect(app.texts("id:hub-assistant-panel").join("\n")).toContain("跨引擎复核也在并行推进");
+  expect(app.texts("id:hub-assistant-panel").join("\n")).toContain("夜间巡检已标为你正在亲自处理");
+
+  const outPath = process.env["MSTAR_FULL_CONSOLE_PNG_PATH"] ?? ".nsh/test/p2-console-full.png";
+  try {
+    const bytes = await app.screenshot(outPath);
+    expect(bytes.byteLength).toBeGreaterThan(1000);
+    expect(Array.from(bytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+  } catch (error) {
+    if (!String(error).includes("needs a real platform")) throw error;
+  }
 });

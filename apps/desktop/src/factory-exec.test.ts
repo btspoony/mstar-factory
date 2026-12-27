@@ -44,7 +44,6 @@ function fakeNative(overrides: Partial<FactoryExecNativeModule> = {}) {
     removeWorktree: async () => JSON.stringify({ ok: true, value: { removed: true } }),
     probeHcVersion: async () =>
       JSON.stringify({ ok: true, value: { version: "0.1.23", minVersion: "0.1.22", capabilities: [] } }),
-    runWorker: async () => JSON.stringify({ ok: true, value: { address: "t7", name: "mf-worker", profile: "omp", state: "live", labels: {} } }),
     sendToWorker: async () => JSON.stringify({ ok: true, value: { sent: true } }),
     listWorkers: async () => JSON.stringify({ ok: true, value: { workers: [] } }),
     readWorker: async () => JSON.stringify({ ok: true, value: { text: "" } }),
@@ -259,6 +258,35 @@ test("the real factory-exec NSHM probes hc and mounts, verifies and detaches a G
   expect(await port.attachRepo("")).toEqual({ ok: false, code: "INVALID_INPUT" });
 });
 
+test("the real factory-exec NSHM accepts canonical 4-segment dispatch labels and rejects mismatches", async () => {
+  const port = createFactoryExec();
+  const labels = {
+    factory_id: "f1",
+    order_id: "o1",
+    cell_id: "c1",
+    dispatch_id: "f1/o1/c1/1",
+    session_role: "orche",
+    attempt_no: "1",
+  } as const;
+  const request = {
+    worktreeHandle: "wt_0000000000000000",
+    workerProfile: "omp",
+    task: "orchestrate",
+    labels,
+    keep: true,
+  } as const;
+  // Label validation runs before worktree lookup, so an unknown handle proves the labels passed.
+  expect(await port.runSession(request)).toEqual({ ok: false, code: "WORKTREE_NOT_OWNED" });
+  expect(
+    await port.runSession({ ...request, labels: { ...labels, dispatch_id: "o1/c1/1" } }),
+  ).toEqual({ ok: false, code: "WORKTREE_NOT_OWNED" });
+  for (const bad of ["f2/o1/c1/1", "f1/o2/c1/1", "f1/o1/c2/1", "f1/o1/c1/2"]) {
+    expect(
+      await port.runSession({ ...request, labels: { ...labels, dispatch_id: bad } }),
+    ).toEqual({ ok: false, code: "LABEL_INVALID" });
+  }
+});
+
 test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 envelope methods", async () => {
   expect(FACTORY_EXEC_CODES).toHaveLength(20);
   expect(FACTORY_EXEC_CODES).toContain("TIMEOUT");
@@ -298,21 +326,6 @@ test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 e
   }).verifyRepo("repo_x");
   expect(timeout).toEqual({ ok: false, code: "TIMEOUT" });
 
-  const legacy = await port.runWorker({
-    worktreeHandle: WORKTREE.worktreeHandle,
-    workerProfile: "omp",
-    task: "legacy",
-    labels: {
-      factory_id: "f1",
-      order_id: "o1",
-      cell_id: "c1",
-      dispatch_id: "d1",
-      session_role: "worker",
-      attempt_no: "1",
-    },
-  });
-  expect(legacy.ok).toBe(true);
-
   const version = await port.probeHcVersion();
   expect(version.ok).toBe(true);
   if (version.ok) {
@@ -338,7 +351,7 @@ test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 e
       factory_id: "f1",
       order_id: "o1",
       cell_id: "c1",
-      dispatch_id: "d1",
+      dispatch_id: "f1/o1/c1/1",
       session_role: "orche",
       attempt_no: "1",
     },
@@ -350,6 +363,8 @@ test("keeps closed 20 error codes, closed 5 Mindcore env keys, and forwards V2 e
     expect(session.value.isTemplateRun).toBe(false);
     expect(session.value.firstMessageSent).toBeNull();
   }
+  const runSessionCall = fake.calls.find((call) => call.method === "runSession");
+  expect(JSON.parse(String(runSessionCall?.args[0])).labels.dispatch_id).toBe("f1/o1/c1/1");
 
   expect((await port.getWorker({ address: "t9", expectedFactoryId: "f1" })).ok).toBe(true);
   expect(

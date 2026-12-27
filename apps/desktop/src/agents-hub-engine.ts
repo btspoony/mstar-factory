@@ -49,8 +49,6 @@ export interface AgentsHubEngineClient {
 interface AgentsHubEngineOptions {
   /** Injected client; absent opens a fresh agents-hub boundary per bounded check. */
   readonly client?: AgentsHubEngineClient;
-  /** Entry id stored by a previous setup; the first scan prefers it and finishes when ready. */
-  readonly restoreEntry?: string | null;
   /** Reports the entry the user entered the factory with. */
   readonly onSetupComplete?: (entry: string) => void;
 }
@@ -297,9 +295,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       let probeInFlight = false;
       let engines: DiscoveredEngine[] = [];
       let selectedEntry: string | null = null;
-      // Consumed by the first scan after start(); reset() clears it so 更换驱动引擎 starts clean.
-      let pendingRestore: string | null = options.restoreEntry ?? null;
-      let restoreTarget: string | null = null;
       const listeners = new Set<() => void>();
 
       const notify = () => {
@@ -325,7 +320,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         const seq = operation;
         const entry = engine.entry;
         const runtime = engine.runtime;
-        const restoring = restoreTarget === entry;
         notify();
         void (async () => {
           let next: EngineState = "probe_failed";
@@ -349,8 +343,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           }
           const target = engines.find((item) => item.entry === entry);
           if (target !== undefined) target.state = next;
-          if (restoreTarget === entry) restoreTarget = null;
-          if (restoring && next === "ready" && selectedEntry === entry) finished = true;
           notify();
           if (!maybeProbeSelected()) await closeClient();
         })();
@@ -359,9 +351,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
 
       const runScan = (preserveEntry: string | null): void => {
         if (disposed) return;
-        const restore = pendingRestore;
-        pendingRestore = null;
-        restoreTarget = null;
         const seq = ++operation;
         latestCheck = seq;
         finished = false;
@@ -401,18 +390,14 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
             return;
           }
           const preferred =
-            restore !== null && next.some((item) => item.entry === restore)
-              ? restore
-              : preserveEntry !== null && next.some((item) => item.entry === preserveEntry)
-                ? preserveEntry
-                : next[0].entry;
-          if (restore !== null && preferred === restore) restoreTarget = restore;
+            preserveEntry !== null && next.some((item) => item.entry === preserveEntry)
+              ? preserveEntry
+              : next[0].entry;
           selectedEntry = preferred;
           phase = "ready";
           notify();
           if (probeInFlight) return;
           if (!maybeProbeSelected()) {
-            restoreTarget = null;
             await closeClient();
           }
         })();
@@ -427,7 +412,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           return;
         }
         selectedEntry = entry;
-        if (restoreTarget !== entry) restoreTarget = null;
         notify();
         if (target.state === "pending") maybeProbeSelected();
       };
@@ -582,8 +566,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           phase = "stopped";
           engines = [];
           selectedEntry = null;
-          pendingRestore = null;
-          restoreTarget = null;
           started = false;
           const view = derive();
           notify();

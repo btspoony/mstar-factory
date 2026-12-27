@@ -3,7 +3,7 @@
 Status: implemented — the Hub now terminates the authenticated event bus and the Rust shell uses header-based token transport; browser token transport remains deferred
 Archived: 2026-12-08 — the console and the pet read the bus inside the application's own process, so there is no listener, no bearer and no origin allowlist left to protect
 Date: 2026-12-01
-Superseded by: proposed/architecture/2026-12-08-single-process-factory-runtime.md
+Superseded by: implemented/architecture/2026-12-08-single-process-factory-runtime.md
 Depends on: proposed/architecture/2026-12-01-factory-sleep-semantics.md, rejected/architecture/2026-12-01-hub-node-runtime-distribution.md
 
 ## Problem

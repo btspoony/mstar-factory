@@ -1,7 +1,12 @@
-import { View, computed, effect, mount, signal } from "nsh";
+import { Storage, View, computed, effect, mount, signal } from "nsh";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
-import { createAgentsHubClient, createAgentsHubEngine } from "./src/agents-hub-engine";
+import {
+  createAgentsHubClient,
+  createAgentsHubEngine,
+  type AgentsHubDiscoveryView,
+  type AgentsHubEngineClient,
+} from "./src/agents-hub-engine";
 import { agentName } from "./src/agents-hub-catalog";
 import { factoryPaths } from "./src/app-data";
 import { engineAlertFor, monitorSavedEngine, startupView } from "./src/app-startup";
@@ -9,7 +14,9 @@ import { ForemanConsole } from "./src/components/ForemanConsole";
 import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
+import type { FactorySceneIR, PetCue, SceneEventIR } from "./src/components/scene-ir-contract";
 import { watchPetActivity, workerProfileForEngine } from "./src/console-state";
+import { PET_CUE_LABELS, petCueFromSceneEvent } from "./src/console-state-scene";
 import {
   DEFAULT_ASSISTANT_NAME,
   normalizeAssistantName,
@@ -20,7 +27,12 @@ import { createFactoryExec } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
-import { readPreferences, writePreferences, type StoredPreferences } from "./src/preferences";
+import {
+  readPreferences,
+  writePreferences,
+  type PreferencesIo,
+  type StoredPreferences,
+} from "./src/preferences";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
 import {
   currentSingleProcessHub,
@@ -43,23 +55,147 @@ const settingsOpen = signal(false);
 // First-run onboarding owns an engine flow; saved preferences enter the console directly.
 const engineFlow = signal<EngineFlow | null>(null);
 const journey = signal<EngineViewModel | null>(null);
-const savedPrefs = signal<StoredPreferences | null | undefined>(undefined);
-const prefs = signal<StoredPreferences | null>(null);
+const prefs = signal<StoredPreferences | null | undefined>(undefined);
 const appliedEngineId = signal<string | null>(null);
 const appliedCatalogTier = signal<CatalogTier>("unavailable");
 const engineAlert = signal<string | null>(null);
 const switcherOpen = signal(false);
 const monitorNonce = signal(0);
-const consoleReady = computed(() => startupView(savedPrefs()) === "console");
+const consoleReady = computed(() => startupView(prefs()) === "console");
 const liveHub = signal<SingleProcessHub | null>(null);
 const assistantName = signal(DEFAULT_ASSISTANT_NAME);
 const petJumpSeq = signal(0);
+const petCue = signal<PetCue>({ kind: "idle", label: PET_CUE_LABELS.idle });
 
 function engineLabel(): string {
   const id = appliedEngineId();
   return id !== null ? agentName(id) : (journey()?.selectedEngine ?? "驱动引擎");
 }
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
+
+// Headless test hosts have no data directory (`process.dataDir === null`). Only that
+// branch persists non-sensitive preferences in key-value storage and accepts fixture
+// ports; a production data directory keeps NSH_IO and never reads test fixtures.
+const fixturePortsEnabled = process.dataDir === null;
+const preferenceDataDir = fixturePortsEnabled ? "/mstar-preference-store" : process.dataDir;
+const preferenceIo: PreferencesIo | undefined = fixturePortsEnabled
+  ? {
+      async mkdir() {},
+      async readFile(path) {
+        const value = await Storage.getItem(path);
+        if (value === null) throw new Error("ENOENT");
+        return value;
+      },
+      writeFile: (path, data) => Storage.setItem(path, data),
+      async rename(from, to) {
+        const value = await Storage.getItem(from);
+        if (value === null) throw new Error("ENOENT");
+        await Storage.setItem(to, value);
+        await Storage.removeItem(from);
+      },
+      unlink: (path) => Storage.removeItem(path),
+    }
+  : undefined;
+
+interface AppTestFixture {
+  readonly discovery?: AgentsHubDiscoveryView;
+  readonly probeErrors?: readonly string[];
+  readonly failAfterFirstProbe?: readonly string[];
+  readonly probeDelayMs?: number;
+  readonly scene?: {
+    readonly snapshot: FactorySceneIR;
+    readonly events: readonly { readonly delayMs: number; readonly event: SceneEventIR }[];
+  };
+}
+
+const APP_FIXTURE_STORAGE_KEY = "mstar.appFixture";
+const APP_FIXTURE_UNSUB_KEY = "mstar.appFixture.sceneUnsubscribed";
+let appFixture: AppTestFixture | null = null;
+let fixtureClient: AgentsHubEngineClient | null = null;
+let fixtureSceneClaimed = false;
+
+async function loadAppFixture(): Promise<AppTestFixture | null> {
+  if (!fixturePortsEnabled) return null;
+  const raw = await Storage.getItem(APP_FIXTURE_STORAGE_KEY);
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null ? (parsed as AppTestFixture) : null;
+  } catch {
+    return null;
+  }
+}
+
+function fixtureEngineClient(fixture: AppTestFixture): AgentsHubEngineClient {
+  const probeCounts = new Map<string, number>();
+  return {
+    async discover() {
+      return (
+        fixture.discovery ?? {
+          runtimes: [],
+          notInstalled: [],
+          untrusted: [],
+          probeFailed: [],
+          adaptations: [],
+        }
+      );
+    },
+    async probeFor(runtime) {
+      const count = (probeCounts.get(runtime.entry) ?? 0) + 1;
+      probeCounts.set(runtime.entry, count);
+      if (fixture.probeDelayMs !== undefined && fixture.probeDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, fixture.probeDelayMs));
+      }
+      if (
+        fixture.probeErrors?.includes(runtime.entry) ||
+        (count > 1 && fixture.failAfterFirstProbe?.includes(runtime.entry))
+      ) {
+        throw new Error(`fixture probe failed for ${runtime.entry}`);
+      }
+      return { entry: runtime.entry, profile: "agentic" };
+    },
+    async close() {},
+  };
+}
+
+function cueFromSnapshot(snapshot: FactorySceneIR): PetCue {
+  const { summary } = snapshot;
+  const kind: PetCue["kind"] =
+    summary.takingOverActors > 0
+      ? "taking_over"
+      : summary.pendingDecisions > 0
+        ? "needs_control"
+        : summary.runningActors > 0 || summary.externalActors > 0
+          ? "working"
+          : "idle";
+  return { kind, label: PET_CUE_LABELS[kind] };
+}
+
+function wrapFixtureSceneHub(
+  hub: SingleProcessHub,
+  scene: NonNullable<AppTestFixture["scene"]>,
+): SingleProcessHub {
+  return new Proxy(hub, {
+    get(target, prop, receiver) {
+      if (prop === "getSceneSnapshot") return () => Promise.resolve(scene.snapshot);
+      if (prop === "subscribeSceneEvents") {
+        return (listener: (event: SceneEventIR) => void) => {
+          const timers = scene.events.map(({ delayMs, event }) =>
+            setTimeout(() => {
+              listener(event);
+            }, delayMs),
+          );
+          return () => {
+            for (const timer of timers) clearTimeout(timer);
+            void Storage.setItem(APP_FIXTURE_UNSUB_KEY, "yes");
+          };
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 const PET_SIZE = 64;
 const PET_MARGIN = 16;
@@ -173,39 +309,45 @@ function Shell() {
     let disposed = false;
     let flowInstance: EngineFlow | null = null;
     let unsubscribeFlow: (() => void) | null = null;
+    appFixture = null;
+    fixtureClient = null;
+    fixtureSceneClaimed = false;
     void readAssistantName(process.dataDir).then((savedName) => {
       if (disposed || renameSeq > 0) return;
       assistantName.set(savedName);
     });
-    void readPreferences(process.dataDir).then((saved) => {
-      if (disposed) return;
-      prefs.set(saved);
-      savedPrefs.set(saved);
-      if (saved !== null) {
-        appliedEngineId.set(saved.selectedEngineId || null);
-        return;
-      }
-      const flow = createEngineFlow({
-        engines: [
-          createAgentsHubEngine({
-            restoreEntry: null,
-            onSetupComplete: (entry) => {
-              const next: StoredPreferences = { selectedEngineId: entry };
-              void writePreferences(process.dataDir, next);
-              prefs.set(next);
-              savedPrefs.set(next);
-              appliedEngineId.set(entry);
-            },
-          }),
-        ],
-      });
-      flowInstance = flow;
-      engineFlow.set(flow);
-      // Subscribe before starting so the journey's own first busy state is never missed.
-      unsubscribeFlow = flow.subscribe(applyJourney);
-      applyJourney();
-      flow.start();
-    });
+    const fixtureLoad = fixturePortsEnabled ? loadAppFixture() : Promise.resolve(null);
+    void Promise.all([readPreferences(preferenceDataDir, preferenceIo), fixtureLoad]).then(
+      ([saved, fixture]) => {
+        if (disposed) return;
+        appFixture = fixturePortsEnabled ? fixture : null;
+        fixtureClient = appFixture !== null ? fixtureEngineClient(appFixture) : null;
+        prefs.set(saved);
+        if (saved !== null) {
+          appliedEngineId.set(saved.selectedEngineId || null);
+          return;
+        }
+        const flow = createEngineFlow({
+          engines: [
+            createAgentsHubEngine({
+              ...(fixturePortsEnabled && fixtureClient !== null ? { client: fixtureClient } : {}),
+              onSetupComplete: (entry) => {
+                const next: StoredPreferences = { selectedEngineId: entry };
+                void writePreferences(preferenceDataDir, next, preferenceIo);
+                prefs.set(next);
+                appliedEngineId.set(entry);
+              },
+            }),
+          ],
+        });
+        flowInstance = flow;
+        engineFlow.set(flow);
+        // Subscribe before starting so the journey's own first busy state is never missed.
+        unsubscribeFlow = flow.subscribe(applyJourney);
+        applyJourney();
+        flow.start();
+      },
+    );
 
     return () => {
       disposed = true;
@@ -221,7 +363,7 @@ function Shell() {
     monitorNonce();
     if (engineId === null) return;
     let stale = false;
-    const client = createAgentsHubClient();
+    const client = (fixturePortsEnabled ? fixtureClient : null) ?? createAgentsHubClient();
     void (async () => {
       try {
         const result = await monitorSavedEngine(engineId, client);
@@ -242,10 +384,12 @@ function Shell() {
     const engineId = appliedEngineId();
     if (engineId === null) return;
     const releaseHub = holdSingleProcessHub({
+      ...(process.dataDir ? { dataDir: process.dataDir } : {}),
+      mstarView: {},
       target: { id: engineId, executable: engineId },
       sessionRequest: (factoryId) => {
         const paths = factoryPaths(process.dataDir, factoryId);
-        const model = (prefs() ?? savedPrefs())?.model;
+        const model = prefs()?.model;
         return {
           ...(paths ? { cwd: paths.workspace } : {}),
           ...(model ? { model } : {}),
@@ -263,7 +407,10 @@ function Shell() {
       if (cancelled) return;
       const hub = currentSingleProcessHub();
       if (hub !== null) {
-        liveHub.set(hub);
+        const sceneFixture =
+          fixturePortsEnabled && !fixtureSceneClaimed && appFixture?.scene ? appFixture.scene : null;
+        if (sceneFixture !== null) fixtureSceneClaimed = true;
+        liveHub.set(sceneFixture !== null ? wrapFixtureSceneHub(hub, sceneFixture) : hub);
         return;
       }
       attempts += 1;
@@ -284,6 +431,33 @@ function Shell() {
       return;
     }
     return watchPetActivity(hub, (next) => petActivity.set(next));
+  });
+  // PetCue follows scene events and the initial snapshot without replacing activity badges.
+  effect(() => {
+    const hub = liveHub();
+    if (hub === null) {
+      petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      return;
+    }
+    let cancelled = false;
+    let sawEvent = false;
+    const unsubscribe = hub.subscribeSceneEvents?.((event) => {
+      if (cancelled) return;
+      sawEvent = true;
+      petCue.set(petCueFromSceneEvent(event, petCue()));
+    });
+    const snapshot = hub.getSceneSnapshot?.();
+    if (snapshot !== undefined) {
+      void snapshot
+        .then((scene) => {
+          if (!cancelled && !sawEvent) petCue.set(cueFromSnapshot(scene));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   });
   // The tray offers updates only after setup: before it, no update or Settings path exists.
   effect(() => {
@@ -319,7 +493,7 @@ mount(() => (
       onClosePress={() => windowPolicy.close(consoleReady())}
     >
       <View class="flex-1 flex-col bg-surface font-sans">
-        {startupView(savedPrefs()) === "console" ? (
+        {startupView(prefs()) === "console" ? (
           <ForemanConsole
             hub={liveHub()}
             dataDir={process.dataDir}
@@ -344,9 +518,8 @@ mount(() => (
                 selectedEngineId: engine,
                 ...(pref ? { model: pref } : {}),
               };
-              void writePreferences(process.dataDir, next);
+              void writePreferences(preferenceDataDir, next, preferenceIo);
               prefs.set(next);
-              savedPrefs.set(next);
             }}
             modelSummary={describeModelPreference(prefs()?.model, engineLabel())}
             engineAlert={engineAlert()}
@@ -354,21 +527,22 @@ mount(() => (
             onOpenEngineSwitcher={() => switcherOpen.set(true)}
             onCancelEngineSwitcher={() => switcherOpen.set(false)}
             onApplyEngine={(entry) => {
+              engineAlert.set(null);
               const next: StoredPreferences = { selectedEngineId: entry };
-              void writePreferences(process.dataDir, next);
+              void writePreferences(preferenceDataDir, next, preferenceIo);
               prefs.set(next);
-              savedPrefs.set(next);
               appliedEngineId.set(entry);
               switcherOpen.set(false);
               monitorNonce.set(monitorNonce() + 1);
             }}
+            engineSwitcherClient={fixturePortsEnabled ? (fixtureClient ?? undefined) : undefined}
             onChangeEngine={() => switcherOpen.set(true)}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
             assistantName={assistantName()}
             onRenameAssistant={renameAssistant}
             petJumpSeq={petJumpSeq}
           />
-        ) : startupView(savedPrefs()) === "onboarding" && engineFlow() !== null ? (
+        ) : startupView(prefs()) === "onboarding" && engineFlow() !== null ? (
           <OnboardingView
             flow={engineFlow()!}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
@@ -389,6 +563,7 @@ mount(() => (
         onOpenConsole={openConsoleFromPet}
         assistantName={assistantName()}
         activity={{ ...petActivity(), assistantName: assistantName() }}
+        cue={petCue()}
       />
     </Window>
   </>

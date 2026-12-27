@@ -16,6 +16,7 @@ import type {
   ExternalBrainSession,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
+import { formatDispatchId } from "../../../packages/hub/src/foreman-intent.ts";
 import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import { factoryRefusalText, petActivityFor, workerActivityFor } from "./console-state";
 import {
@@ -202,18 +203,6 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
         capabilities: ["terminal.run", "terminal.list", "terminal.read", "terminal.send", "terminal.kill"],
       });
     },
-    runWorker: async (request) => {
-      record("runWorker", request);
-      const info: WorkerInfo = {
-        address: WORKER_ADDRESS,
-        name: request.name ?? "mf-worker",
-        profile: request.workerProfile,
-        state: "live",
-        labels: { ...request.labels, owner_app: "mstar-factory" },
-      };
-      state.workers.push({ address: info.address, name: info.name, state: info.state, labels: info.labels });
-      return ok(info);
-    },
     runSession: async (request: RunSessionRequest) => {
       record("runSession", request);
       state.observed.push({
@@ -309,13 +298,14 @@ test(
         orderId: "o1",
         cellId: "c1",
         attemptNo: 1,
-        dispatchId: "o1/c1/1",
+        dispatchId: formatDispatchId(FACTORY, "o1", "c1", 1),
         workerProfile: "omp",
       } as const;
+      expect(context.dispatchId).toBe("factory-1/o1/c1/1");
       const outcome = await hub.dispatchIntent(FACTORY, context, dispatchText("c1", "Add a badge"));
       expect(outcome).toEqual({
         ok: true,
-        intentId: "o1/c1/1:dispatch",
+        intentId: "factory-1/o1/c1/1:dispatch",
         dispatched: true,
         workerAddress: WORKER_ADDRESS,
       });
@@ -329,7 +319,7 @@ test(
         factory_id: FACTORY,
         order_id: "o1",
         cell_id: "c1",
-        dispatch_id: "o1/c1/1",
+        dispatch_id: "factory-1/o1/c1/1",
         session_role: "orche",
         attempt_no: "1",
       });
@@ -344,7 +334,7 @@ test(
         expect((sessionRequest.mindcoreEnv?.[key] ?? "").length).toBeGreaterThan(0);
       }
       expect(hub.listIntents(FACTORY)[0]).toMatchObject({
-        intentId: "o1/c1/1:dispatch",
+        intentId: "factory-1/o1/c1/1:dispatch",
         status: "applied",
         receipt: { ok: true, workerAddress: WORKER_ADDRESS },
       });
@@ -374,9 +364,9 @@ test(
         "main",
       ]);
 
-      expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "o1/c1/1")).toEqual({ ok: true });
+      expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "factory-1/o1/c1/1")).toEqual({ ok: true });
       fake.state.head = MOVED_HEAD;
-      expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "o1/c1/1")).toEqual({
+      expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "factory-1/o1/c1/1")).toEqual({
         ok: false,
         code: "BASE_HEAD_CHANGED",
       });
@@ -389,7 +379,7 @@ test(
           address: WORKER_ADDRESS,
           expectedFactoryId: FACTORY,
           expectedCellId: "c1",
-          expectedDispatchId: "o1/c1/1",
+          expectedDispatchId: "factory-1/o1/c1/1",
         }),
       ).toEqual({ ok: true, value: { killed: true, state: "finished" } });
       const afterKill = await hub.listWorkers({ factoryId: FACTORY });
@@ -413,13 +403,19 @@ test(
           orderId: "o1",
           cellId: "c2",
           attemptNo: 1,
-          dispatchId: "o1/c2/1",
+          dispatchId: formatDispatchId(FACTORY, "o1", "c2", 1),
           workerProfile: "omp",
         },
         dispatchText("c2", "Fail"),
       );
-      expect(failed).toEqual({ ok: false, code: "HC_UNAVAILABLE", intentId: "o1/c2/1:dispatch" });
-      expect(hub.listIntents(FACTORY).find((row) => row.intentId === "o1/c2/1:dispatch")).toMatchObject({
+      expect(failed).toEqual({
+        ok: false,
+        code: "HC_UNAVAILABLE",
+        intentId: "factory-1/o1/c2/1:dispatch",
+      });
+      expect(
+        hub.listIntents(FACTORY).find((row) => row.intentId === "factory-1/o1/c2/1:dispatch"),
+      ).toMatchObject({
         status: "failed",
         receipt: { ok: false, code: "HC_UNAVAILABLE" },
       });

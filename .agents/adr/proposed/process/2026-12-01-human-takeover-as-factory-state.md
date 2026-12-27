@@ -1,47 +1,57 @@
 # ADR: `TAKING_OVER` is a factory state, not an `hc` lock
 
-Status: proposed — decided; the per-cell state machine exists and carries takeover as a switch (`enterTakeover` on a `READY` cell, `leaveTakeover`, `TAKEOVER_GUARD` otherwise) with the no-turn rule held only as a `ForemanPort` discipline. The generic factory-owned intent primitive (`packages/node/src/workspace/intent-log.ts`) has landed, and the single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` in-process, Rust crates `updater-native` and `mstar-store`); the PRD still describes `TAKING_OVER` as an `hc` "write lock", and the three `hc` courtesy primitives, the hand-back rescan and the takeover enter/leave intent-log entries remain pending.
+Status: proposed — revised for v0.4: takeover is an explicit `herdr-app do agent.focus` action represented by `TAKING_OVER`; automatic sends and scene progression are suppressed until hand-back.
 Date: 2026-12-01
-Depends on: none. Related: `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
+Depends on: [HC session isolation](../../implemented/architecture/2026-12-01-hc-session-isolation-model.md), [Factory sleep semantics](../architecture/2026-12-01-factory-sleep-semantics.md), [Factory exec native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
 
-## Cutover status
+## v0.4 Direction Update (2026-12-27)
 
-**Landed with PR #108/#109/#112:** the single-process NSH runtime with `mstar-store` as sole application SQLite writer, `agents-hub-nshm` linked in-process, `updater-native` and `mstar-store` as the application's Rust nshm crates, the pure-domain Hub core mounted by `apps/desktop/src/single-process-hub.ts`, and the generic `packages/node/src/workspace/intent-log.ts` intent primitive (factory-owned `notepad.sqlite`, separate from the application `hub-state.sqlite`). The per-cell takeover switch (`enterTakeover`/`leaveTakeover`/`TAKEOVER_GUARD`) exists.
+Takeover is a first-class owner action in the node drawer and scene, not a terminal lock and not a model-inferred state.
 
-**Still pending:** the three `hc` courtesy primitives (`if:"idle"`, `draft_wait`, `blocked` handling), the hand-back rescan over `turn` and `status_ms`, the `TAKING_OVER` enter/leave intent-log entries, and the version-gated `hc` write surface (`terminal.send`/`terminal.list`) they depend on.
+- **Enter.** The owner chooses takeover; `console-state-ports.ts` calls the Herdr focus port, which reaches `herdr-app do agent.focus` through `factory-exec.herdr_focus`. On success the console sets `TAKING_OVER` and the scene shows the same state.
+- **Suppress.** While `TAKING_OVER` is active, Factory issues no automatic `terminal.send`, and automatic scene progression does not move the taken-over actor. The owner's terminal remains the source of process truth.
+- **Observe.** `hc` terminal state and events remain observable. Factory does not read pane text to guess what the human typed and does not claim a turn result from screen content.
+- **Leave.** The explicit hand-back action clears `TAKING_OVER` after the current terminal state has been observed. A later automatic action rechecks the live labels/state instead of assuming the pre-takeover picture is still valid.
+- **Finished during takeover.** A terminal that finishes while the owner is in control follows normal recovery; it is not a crash or a gate failure.
+
+The courtesy-send and hand-back-counter mechanics in the original proposal are not the v0.4 implementation. The current contract is focus, suppression, observed hand-back and normal recovery.
 
 ## Problem
 
-The PRD names `TAKING_OVER` a "write lock" held on the terminal and lists it as a Phase 0 item to "measure". The herdr-core (`hc`) terminal service offers no such thing: any same-UID client can attach and type, and its own security documentation states that a `blocked` send status "is not an access boundary against another client". The desired property — the human types in the cell's terminal while the foreman stays silent — survives; the mechanism the PRD assumed does not exist.
+The PRD names `TAKING_OVER` a "write lock" held on the terminal. The `hc` terminal service offers no such mutual exclusion: any same-UID client can attach and type, and a blocked send is not an access boundary. The desired property — the human types while automatic Factory actions stay silent — survives; the assumed lock does not.
 
-Without a decision, Phase 0 spends its measurement budget hunting for an `hc` mutex, and after hand-back the foreman resumes sending into a terminal whose state it never re-read, so the first post-takeover turn runs on a stale picture of the cell. Deterministic state must come from the protocol or a process exit code, never from screen text or an agent's relay; a takeover that is "detected" by reading the pane is exactly the kind of state the factory cannot trust.
+Without a decision, takeover can be "detected" by reading pane text or by trusting an agent's account. Both violate deterministic state. A hand-back that assumes the old terminal picture is still current can send the first post-takeover action against stale state.
 
 ## Proposal
 
-- `TAKING_OVER` is a state in the factory's own per-cell state machine. Entering it means the foreman stops issuing `terminal.send`; leaving it means the factory rescans the cell. It is not a lock and the PRD wording is corrected to say so.
-- The `hc` side uses only three courtesy primitives:
-  - `terminal.send` with `if:"idle"` — a send that finds the terminal busy is refused instead of queued.
-  - `draft_wait` (default 60 s, configurable) — while the human is composing in the draft window, the foreman's send waits for the draft to clear rather than interleaving.
-  - `blocked` refusal — a refused send is consumed as a signal, never retried blindly.
-- Hand-back is a rescan, not an assumption: the first foreman turn after `TAKING_OVER` clears reads the terminal's current `turn` and `status_ms` counters, compares them with the values recorded at entry, and surfaces a changed `turn` as "the human ran something" so the foreman reasons over what actually happened.
-- A `finished` event arriving while the cell is `TAKING_OVER` (the human closed the pane) follows the normal cell recovery path; it is not a crash and not a gate failure.
-- The transition discipline is carried by the intent log: the generic `packages/node/src/workspace/intent-log.ts` primitive has landed, and every enter and leave of `TAKING_OVER` will be an intent-log entry (those takeover entries remain pending); "the foreman sent nothing during takeover" is proven from that log, not from the absence of visible output.
+`TAKING_OVER` is a Factory-owned per-cell state. Entering it means automatic sends and automatic scene progression stop; leaving it means Factory re-observes the terminal before resuming.
+
+The v0.4 entry point is the explicit Herdr focus action. Factory calls `herdr-app do agent.focus` through the opaque native boundary and records `TAKING_OVER` only after the focus result confirms the target. It does not acquire a nonexistent `hc` lock and does not expose raw terminal commands in product UI.
+
+The transition is represented in Factory state and scene projections. The owner can see which actor is taken over, and automatic paths check that state before acting. A `finished` event during takeover follows the normal recovery path. Hand-back is an explicit action followed by observation, not a timer or a model's claim that the human is done.
+
+The generic intent log remains the durable record for Factory-side transitions where an entry is written. The current takeover UI state and `hc` events are observation evidence; neither a missing visible output nor an agent's narration proves that no automatic send occurred.
 
 ## Alternatives considered
 
-- **Keep looking for an `hc` lock and hold it for the takeover duration.** Rejected: `hc` provides no mutual exclusion and documents that `blocked` is not an access boundary; any implementation would be a factory-side fiction the PRD would then describe as a guarantee.
-- **The human detaches manually and then notifies the factory.** The most honest semantics and no new `hc` usage, but it adds an explicit human step to every takeover and makes the factory's silence depend on the human remembering to announce both the start and the end. Lost because the courtesy primitives already give the factory the signal without the extra step.
-- **A separate read-only observer terminal (`attach observe`) for the human; the human's writes are relayed by the factory.** Gives the factory full control over what reaches the cell, but gives up the "take over in herdr-app" promise and makes the factory a relay in the human's keystroke path. Lost on product grounds.
+- **Keep looking for an `hc` lock and hold it for the takeover duration.** Rejected: `hc` provides no mutual exclusion and a blocked send is not an access boundary. A Factory-side fiction would turn that into a false guarantee.
+- **The human detaches manually and notifies the factory.** Honest semantics, but adds an explicit announcement to every takeover and makes silence depend on the human remembering both events. Lost to the explicit focus/hand-back UI.
+- **A separate read-only observer terminal whose writes are relayed by Factory.** Gives Factory control over what reaches the cell, but gives up direct takeover in Herdr and makes Factory a relay in the human's keystroke path. Lost on product grounds.
+- **Infer takeover from terminal output or an agent message.** No explicit UI action. Rejected because screen text and narration are not deterministic state.
+- **Resume automatically after a fixed timeout.** Simple hand-back. Rejected because a long human action would be interrupted and the terminal's current state would not be re-observed.
 
 ## Acceptance criteria
 
-- While a cell is `TAKING_OVER`, the foreman issues zero `terminal.send` calls; the intent log is the evidence.
-- After hand-back, the first foreman turn's input carries the current `turn` and `status_ms`; a changed `turn` is surfaced as "the human ran something" in that turn.
-- A `finished` event during `TAKING_OVER` triggers the cell recovery path and produces no crash and no gate failure.
-- The PRD no longer describes `TAKING_OVER` as a lock; it describes it as a factory state with the three courtesy primitives above.
+- The owner enters takeover through the explicit Herdr focus action, and `TAKING_OVER` appears in both node detail and scene only after the focus result succeeds.
+- While `TAKING_OVER` is active, zero automatic `terminal.send` calls and zero automatic scene-progression actions occur for that actor.
+- Factory reads no pane text to infer takeover or completion and accepts no agent message as takeover evidence.
+- Hand-back is explicit, clears the state only after the current terminal state is observed, and does not restore a stale pre-takeover picture.
+- A `finished` event during takeover follows normal recovery and produces no crash or gate failure.
+- The PRD describes `TAKING_OVER` as a Factory state, never as an `hc` write lock.
 
 ## Risks
 
-- `draft_wait`'s 60 s default may be short for long human drafts; raising it is possible but a longer wait blocks the foreman's turn. Borne as a per-factory configuration choice, not a code change.
-- Courtesy semantics mean a third-party same-UID `hc` client can still type into the terminal during takeover. This is the same-UID boundary `hc` does not enforce; the factory treats an unexpected `turn` change as human activity and surfaces it, it does not try to prevent it.
-- Hand-back detection depends on the intent-log entry that records the leave; if that entry is lost, the cell stays `TAKING_OVER` until a sweep reconciles it. The sweep is part of the intent-log discipline, not a separate mechanism.
+- A same-UID third-party client can still type into the terminal. `hc` does not enforce an access boundary; Factory treats unexpected observed activity as human activity rather than trying to prevent it.
+- A failed focus call must not light `TAKING_OVER`. The UI reports the failure and leaves the prior state unchanged.
+- A lost hand-back update can leave the actor suppressed until reconciliation. The explicit state and observed terminal events make that visible; a sweep may reconcile it without guessing.
+- An automatic action racing the state transition can still act on stale information. Live-label/state rechecks at the native boundary bound that race; they do not turn labels into a security boundary.

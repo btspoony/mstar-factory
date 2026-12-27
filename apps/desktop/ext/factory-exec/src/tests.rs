@@ -208,23 +208,39 @@ fn label_validation_enforces_closed_set_and_consistency() {
 }
 
 #[test]
-fn profile_whitelist_and_argv_arrays() {
-    assert_eq!(hc::profile_argv("codex", "do it").unwrap(), vec!["codex", "exec", "do it"]);
-    assert_eq!(hc::profile_argv("claude", "do it").unwrap(), vec!["claude", "-p", "do it"]);
-    assert_eq!(hc::profile_argv("opencode", "do it").unwrap(), vec!["opencode", "run", "do it"]);
-    assert_eq!(hc::profile_argv("dsh", "do it").unwrap(), vec!["dsh", "headless", "do it"]);
-    assert_eq!(hc::profile_argv("pi", "do it").unwrap(), vec!["pi", "-p", "do it"]);
-    assert_eq!(hc::profile_argv("omp", "do it").unwrap(), vec!["omp", "-p", "do it"]);
-    assert_eq!(
-        hc::profile_argv("gemini", "do it").unwrap_err(),
-        Code::WorkerProfileUnsupported
-    );
+fn dispatch_id_accepts_canonical_four_segment_and_legacy_three_segment() {
+    let legacy = hc::validated_labels(&valid_labels()).unwrap();
+    assert_eq!(legacy[3], ("dispatch_id".to_string(), "o1/c1/1".to_string()));
+
+    let mut canonical = valid_labels();
+    canonical["dispatch_id"] = json!("f1/o1/c1/1");
+    let labels = hc::validated_labels(&canonical).unwrap();
+    assert_eq!(labels[3], ("dispatch_id".to_string(), "f1/o1/c1/1".to_string()));
+    assert_eq!(labels[6], ("owner_app".to_string(), "mstar-factory".to_string()));
+
+    for bad in [
+        "f2/o1/c1/1",
+        "f1/o2/c1/1",
+        "f1/o1/c2/1",
+        "f1/o1/c1/2",
+        "f1/o1/c1",
+        "o1/c1/1/extra",
+        "f1/o1/c1/1/1",
+    ] {
+        let mut labels = valid_labels();
+        labels["dispatch_id"] = json!(bad);
+        assert_eq!(
+            hc::validated_labels(&labels).unwrap_err(),
+            Code::LabelInvalid,
+            "dispatch_id {bad:?}"
+        );
+    }
 }
 
 #[test]
 fn run_args_is_a_multi_argument_argv_array() {
     let labels = hc::validated_labels(&valid_labels()).unwrap();
-    let argv = hc::profile_argv("omp", "say hi").unwrap();
+    let argv = hc::interactive_profile_argv("omp", &["say hi".to_string()]).unwrap();
     let args = hc::run_args("/anchor/wt", "mf-0123456789abcdef", &labels, false, None, &argv);
     let expected: Vec<String> = vec![
         "run",
@@ -252,7 +268,6 @@ fn run_args_is_a_multi_argument_argv_array() {
         "owner_app=mstar-factory",
         "--",
         "omp",
-        "-p",
         "say hi",
     ]
     .into_iter()
@@ -272,13 +287,20 @@ fn run_args_is_a_multi_argument_argv_array() {
 }
 
 #[test]
-fn run_worker_rejects_dash_and_oversized_task() {
+fn run_session_template_rejects_dash_and_oversized_task() {
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut labels = valid_labels();
+    labels["session_role"] = json!("orche");
     let request = |task: String| {
         json!({
-            "worktreeHandle": "wt_0000000000000000",
-            "workerProfile": "omp",
+            "repoHandle": repo_handle,
+            "templateName": "reviewer",
             "task": task,
-            "labels": valid_labels(),
+            "labels": labels.clone(),
         })
         .to_string()
     };
@@ -290,26 +312,12 @@ fn run_worker_rejects_dash_and_oversized_task() {
         oversized,
     ] {
         assert_eq!(
-            code_of(hc::run_worker(&request(bad.clone()))),
+            code_of(hc::run_session(&request(bad.clone()))),
             "INVALID_INPUT",
             "task {:?}",
             &bad[..bad.len().min(32)]
         );
     }
-    let max = "a".repeat(64 * 1024);
-    assert_eq!(code_of(hc::run_worker(&request(max))), "WORKTREE_NOT_OWNED");
-    assert_eq!(
-        code_of(hc::run_worker(&request("Add a badge".into()))),
-        "WORKTREE_NOT_OWNED"
-    );
-    assert_eq!(
-        hc::profile_argv("omp", "Add a badge").unwrap(),
-        vec!["omp".to_string(), "-p".to_string(), "Add a badge".to_string()]
-    );
-    let labels = hc::validated_labels(&valid_labels()).unwrap();
-    let argv = hc::profile_argv("omp", "Add a badge").unwrap();
-    let args = hc::run_args("/anchor/wt", "n1", &labels, false, None, &argv);
-    assert_eq!(args.last().unwrap(), "Add a badge");
 }
 
 #[test]
@@ -550,6 +558,89 @@ fn path_enrichment_resolves_standard_dirs_in_order_and_dedups() {
     let overridden_entries: Vec<PathBuf> = std::env::split_paths(&overridden).collect();
     assert!(overridden_entries.contains(&custom.join("versions/node/v22.0.0/bin")));
     assert!(!overridden_entries.contains(&home.join(".nvm/versions/node/v20.11.0/bin")));
+}
+
+#[test]
+fn path_enrichment_places_node_shims_before_homebrew_and_usr_local() {
+    let dir = TempDir::new("path-enrichment-node-shims");
+    let home = dir.path.join("home");
+    for rel in [
+        ".local/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".local/share/mise/shims",
+        ".asdf/shims",
+        ".local/share/fnm/aliases/default/bin",
+        ".local/share/fnm/node-versions/v22.1.0/installation/bin",
+        ".nvm/versions/node/v20.11.0/bin",
+        ".cargo/bin",
+    ] {
+        std::fs::create_dir_all(home.join(rel)).unwrap();
+    }
+    let current = OsStr::new("/usr/bin:/bin");
+    let path = build_enriched_path(Some(current), Some(&home), None);
+    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let position = |needle: &Path| {
+        entries
+            .iter()
+            .position(|entry| entry == needle)
+            .unwrap_or_else(|| panic!("missing {}", needle.display()))
+    };
+    let fnm_alias = home.join(".local/share/fnm/aliases/default/bin");
+    let fnm_node = home.join(".local/share/fnm/node-versions/v22.1.0/installation/bin");
+    let nvm_node = home.join(".nvm/versions/node/v20.11.0/bin");
+    let user_order = [
+        home.join(".local/bin"),
+        home.join(".bun/bin"),
+        home.join(".volta/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".asdf/shims"),
+        fnm_alias,
+        fnm_node,
+        nvm_node,
+        home.join(".cargo/bin"),
+    ];
+    for pair in user_order.windows(2) {
+        assert!(
+            position(&pair[0]) < position(&pair[1]),
+            "{} should precede {}",
+            pair[0].display(),
+            pair[1].display()
+        );
+    }
+    let mut checked_system_dirs = 0;
+    for system in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] {
+        if !Path::new(system).is_dir() {
+            continue;
+        }
+        checked_system_dirs += 1;
+        for shim in &user_order {
+            assert!(
+                position(shim) < position(Path::new(system)),
+                "{} should precede {system}",
+                shim.display()
+            );
+        }
+    }
+    assert!(
+        checked_system_dirs > 0,
+        "expected at least one standard system install directory on this host"
+    );
+
+    std::fs::create_dir_all(home.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
+    let sorted = build_enriched_path(Some(current), Some(&home), None);
+    let sorted_entries: Vec<PathBuf> = std::env::split_paths(&sorted).collect();
+    let unique: HashSet<&PathBuf> = sorted_entries.iter().collect();
+    assert_eq!(unique.len(), sorted_entries.len(), "duplicate PATH entries: {sorted_entries:?}");
+    let older = sorted_entries
+        .iter()
+        .position(|entry| entry == &home.join(".nvm/versions/node/v18.20.0/bin"))
+        .unwrap();
+    let newer = sorted_entries
+        .iter()
+        .position(|entry| entry == &home.join(".nvm/versions/node/v20.11.0/bin"))
+        .unwrap();
+    assert!(older < newer, "nvm node version dirs must sort deterministically");
 }
 
 #[test]
@@ -1299,28 +1390,6 @@ fn requests_validate_before_touching_host_state() {
         "INVALID_INPUT"
     );
 
-    let worker_request = json!({
-        "worktreeHandle": "wt_0000000000000000",
-        "workerProfile": "omp",
-        "task": "do it",
-        "labels": valid_labels(),
-    });
-    assert_eq!(code_of(hc::run_worker(&worker_request.to_string())), "WORKTREE_NOT_OWNED");
-    let mut herdr = worker_request.clone();
-    herdr["labels"]["herdr.space"] = json!("x");
-    assert_eq!(code_of(hc::run_worker(&herdr.to_string())), "LABEL_INVALID");
-    let mut bad_profile = worker_request.clone();
-    bad_profile["workerProfile"] = json!("gemini");
-    assert_eq!(
-        code_of(hc::run_worker(&bad_profile.to_string())),
-        "WORKER_PROFILE_UNSUPPORTED"
-    );
-    let mut bad_dispatch = worker_request.clone();
-    bad_dispatch["labels"]["dispatch_id"] = json!("o1/c1/2");
-    assert_eq!(code_of(hc::run_worker(&bad_dispatch.to_string())), "LABEL_INVALID");
-    let mut missing_label = worker_request.clone();
-    missing_label["labels"].as_object_mut().unwrap().remove("attempt_no");
-    assert_eq!(code_of(hc::run_worker(&missing_label.to_string())), "LABEL_INVALID");
 }
 
 #[test]
@@ -1939,7 +2008,7 @@ fn charter_write_refuses_symlink_components() {
 }
 
 #[test]
-fn run_worker_rejects_mismatched_labels_and_identity() {
+fn run_session_rejects_mismatched_labels_and_identity() {
     let repo = TempRepo::new(true);
     let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
         .as_str()
@@ -1953,17 +2022,16 @@ fn run_worker_rejects_mismatched_labels_and_identity() {
         json!({
             "worktreeHandle": worktree_handle,
             "workerProfile": "omp",
-            "task": "do it",
             "labels": labels,
         })
         .to_string()
     };
     let mut wrong_factory = valid_labels();
     wrong_factory["factory_id"] = json!("f2");
-    assert_eq!(code_of(hc::run_worker(&request(wrong_factory))), "LABEL_INVALID");
+    assert_eq!(code_of(hc::run_session(&request(wrong_factory))), "LABEL_INVALID");
     let mut wrong_cell = valid_labels();
     wrong_cell["cell_id"] = json!("c2");
-    assert_eq!(code_of(hc::run_worker(&request(wrong_cell))), "LABEL_INVALID");
+    assert_eq!(code_of(hc::run_session(&request(wrong_cell))), "LABEL_INVALID");
 
     let mount = worktree::lookup(&worktree_handle).unwrap();
     let anchor = repo.anchor("f1", "c1");
@@ -1976,7 +2044,7 @@ fn run_worker_rejects_mismatched_labels_and_identity() {
         std::fs::remove_dir(&anchor).unwrap();
     }
     assert_eq!(
-        code_of(hc::run_worker(&request(valid_labels()))),
+        code_of(hc::run_session(&request(valid_labels()))),
         "WORKTREE_NOT_OWNED"
     );
 }
@@ -2323,7 +2391,7 @@ fn scratch_hc_probe_labels_list_read_send_kill() {
 }
 
 #[test]
-fn scratch_hc_run_worker_profile_argv_and_tree_kill() {
+fn scratch_hc_run_session_and_tree_kill() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = scratch_dir();
     let _env = HcEnvGuard::install(&dir);
@@ -2352,11 +2420,10 @@ fn scratch_hc_run_worker_profile_argv_and_tree_kill() {
         ),
     );
 
-    let worker = value_of(hc::run_worker(
+    let worker = value_of(hc::run_session(
         &json!({
             "worktreeHandle": worktree_handle,
             "workerProfile": "omp",
-            "task": "long lived worker",
             "labels": valid_labels(),
             "name": "w-omp-1",
         })
@@ -2421,6 +2488,59 @@ fn scratch_hc_run_worker_profile_argv_and_tree_kill() {
 }
 
 #[test]
+fn scratch_hc_run_session_accepts_canonical_dispatch_id() {
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = scratch_dir();
+    let _env = HcEnvGuard::install(&dir);
+    let Some(core) = ScratchCore::start(dir.clone()) else {
+        eprintln!("skipping scratch-hc test: hc is not installed");
+        return;
+    };
+
+    let repo = TempRepo::new(true);
+    let repo_handle = value_of(repo::attach(repo.repo.to_str().unwrap()))["repoHandle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = value_of(worktree::create(
+        &json!({"repoHandle": repo_handle, "factoryId": "f1", "cellId": "c1"}).to_string(),
+    ));
+    let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
+
+    core.bin("omp", "#!/bin/sh\nexec /bin/sleep 600\n");
+    let mut labels = valid_labels();
+    labels["dispatch_id"] = json!("f1/o1/c1/1");
+    labels["session_role"] = json!("orche");
+    let worker = value_of(hc::run_session(
+        &json!({
+            "worktreeHandle": worktree_handle,
+            "workerProfile": "omp",
+            "labels": labels,
+            "keep": true,
+        })
+        .to_string(),
+    ));
+    assert_eq!(worker["state"], "live");
+    assert_eq!(worker["mode"], "interactive");
+    assert_eq!(worker["keep"], true);
+    assert_eq!(worker["labels"]["dispatch_id"], "f1/o1/c1/1");
+    assert_eq!(worker["labels"]["session_role"], "orche");
+    assert_eq!(worker["labels"]["owner_app"], "mstar-factory");
+
+    let address = worker["address"].as_str().unwrap().to_string();
+    let killed = value_of(hc::kill(
+        &json!({
+            "address": address,
+            "expectedFactoryId": "f1",
+            "expectedCellId": "c1",
+            "expectedDispatchId": "f1/o1/c1/1",
+        })
+        .to_string(),
+    ));
+    assert_eq!(killed, json!({"killed": true, "state": "finished"}));
+}
+
+#[test]
 fn scratch_hc_echo_send_read_and_label_mismatch() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = scratch_dir();
@@ -2441,11 +2561,10 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
     let worktree_handle = created["worktreeHandle"].as_str().unwrap().to_string();
 
     core.bin("pi", "#!/bin/sh\nexec /bin/cat\n");
-    let worker = value_of(hc::run_worker(
+    let worker = value_of(hc::run_session(
         &json!({
             "worktreeHandle": worktree_handle,
             "workerProfile": "pi",
-            "task": "echo worker",
             "labels": valid_labels(),
         })
         .to_string(),

@@ -6,6 +6,7 @@ import type { MindcoreNodeSnapshot } from "./console-state-ports";
 import {
   PET_CUE_LABELS,
   bossMachineName,
+  hydrateMindsFromScene,
   petCueFromSceneEvent,
   petCueFromSceneEvents,
   projectSceneIr,
@@ -292,6 +293,179 @@ test("projectSceneIr memory projection uses resolved map key when snapshot facto
   for (const candidate of memory?.candidates ?? []) {
     expect(candidate.factoryId).toBe("f-from-key");
   }
+});
+
+test("projectSceneIr projects hub-keyed mind snapshots as hub-scope memories", () => {
+  const ir = projectSceneIr({
+    ...BASE_INPUT,
+    mindsByFactory: {
+      hub: { ...makeMind("hub", 13), factoryId: "hub" },
+    },
+  });
+  const memory = ir.memories.find((item) => item.rev === 13);
+  expect(memory?.scope).toBe("hub");
+  expect(memory?.factoryId).toBeUndefined();
+  for (const candidate of memory?.candidates ?? []) {
+    expect(candidate.scope).toBe("hub");
+  }
+});
+
+test("hydrateMindsFromScene maps hub and factory memories into console mind snapshots", () => {
+  const hydrated = hydrateMindsFromScene([
+    {
+      scope: "hub",
+      label: "mind:hub",
+      rev: 4,
+      rememberedCount: 2,
+      pendingCount: 1,
+      notes: ["发布前先跑单测", "提交前检查变更"],
+      candidates: [
+        {
+          id: "cnd-hub-1",
+          scope: "hub",
+          summary: "user: 记住偏好\nassistant: 好的",
+          kind: "conversation",
+          principal: "hub-chief",
+          source: "mindcore",
+          status: "pending",
+        },
+      ],
+      liveConnected: true,
+    },
+    {
+      scope: "factory",
+      factoryId: "f-alpha",
+      label: "mind:factory:f-alpha",
+      rev: 2,
+      rememberedCount: 1,
+      pendingCount: 0,
+      notes: ["保留窄屏折叠横幅"],
+      candidates: [],
+      liveConnected: false,
+    },
+  ]);
+  expect(Object.keys(hydrated).sort()).toEqual(["f-alpha", "hub"]);
+  expect(hydrated["hub"]).toEqual({
+    id: "mind:hub",
+    factoryId: "hub",
+    label: "mind:hub",
+    rev: 4,
+    cognitionCount: 2,
+    cognitionNotes: ["发布前先跑单测", "提交前检查变更"],
+    candidates: [
+      {
+        id: "cnd-hub-1",
+        principal: "hub-chief",
+        source: "mindcore",
+        kind: "conversation",
+        text: "user: 记住偏好\nassistant: 好的",
+        status: "pending",
+      },
+    ],
+    liveConnected: true,
+  });
+  expect(hydrated["f-alpha"]?.factoryId).toBe("f-alpha");
+  expect(hydrated["f-alpha"]?.cognitionCount).toBe(1);
+  expect(hydrated["f-alpha"]?.liveConnected).toBe(false);
+});
+
+test("hydrateMindsFromScene merges into existing snapshots preserving prior id and metadata", () => {
+  const existing: Record<string, MindcoreNodeSnapshot> = {
+    hub: {
+      id: "custom-hub-mind",
+      factoryId: "hub",
+      label: "prior-label",
+      rev: 1,
+      cognitionCount: 1,
+      cognitionNotes: ["旧偏好"],
+      candidates: [
+        {
+          id: "cnd-keep",
+          principal: "old-principal",
+          source: "old-source",
+          kind: "note",
+          text: "保留条目",
+          status: "pending",
+        },
+        {
+          id: "cnd-hub-1",
+          principal: "old-principal",
+          source: "old-source",
+          kind: "note",
+          text: "旧摘要",
+          status: "pending",
+        },
+      ],
+      liveConnected: false,
+    },
+    "f-untouched": {
+      id: "mind:f-untouched",
+      factoryId: "f-untouched",
+      label: "untouched",
+      rev: 9,
+      cognitionCount: 2,
+      cognitionNotes: ["保持"],
+      candidates: [],
+      liveConnected: true,
+    },
+  };
+  const hydrated = hydrateMindsFromScene(
+    [
+      {
+        scope: "hub",
+        label: "mind:hub",
+        rev: 5,
+        rememberedCount: 3,
+        pendingCount: 1,
+        notes: ["新偏好"],
+        candidates: [
+          {
+            id: "cnd-hub-1",
+            scope: "hub",
+            summary: "新摘要",
+            kind: "conversation",
+            principal: "hub-chief",
+            source: "mindcore",
+            status: "promoted",
+          },
+          {
+            id: "cnd-new",
+            scope: "hub",
+            summary: "新增条目",
+            kind: "conversation",
+            principal: "hub-chief",
+            source: "mindcore",
+            status: "pending",
+          },
+        ],
+        liveConnected: true,
+      },
+    ],
+    existing,
+  );
+  const hub = hydrated["hub"]!;
+  expect(hub.id).toBe("custom-hub-mind");
+  expect(hub.factoryId).toBe("hub");
+  expect(hub.label).toBe("mind:hub");
+  expect(hub.rev).toBe(5);
+  expect(hub.cognitionCount).toBe(3);
+  expect(hub.cognitionNotes).toEqual(["新偏好"]);
+  expect(hub.liveConnected).toBe(true);
+  expect(hub.candidates.map((candidate) => candidate.id)).toEqual([
+    "cnd-keep",
+    "cnd-hub-1",
+    "cnd-new",
+  ]);
+  expect(hub.candidates.find((candidate) => candidate.id === "cnd-keep")).toMatchObject({
+    text: "保留条目",
+    principal: "old-principal",
+    status: "pending",
+  });
+  expect(hub.candidates.find((candidate) => candidate.id === "cnd-hub-1")).toMatchObject({
+    text: "新摘要",
+    status: "promoted",
+  });
+  expect(hydrated["f-untouched"]).toEqual(existing["f-untouched"]);
 });
 
 test("projectSceneIr maps node previewUrl onto managed actors and marks MStar View available", () => {

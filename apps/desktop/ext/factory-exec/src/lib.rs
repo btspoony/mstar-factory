@@ -124,11 +124,6 @@ impl FactoryExec {
         off(hc::probe_hc_version).await
     }
 
-    /// Starts one `hc` worker with the closed seven-label set and profile argv array.
-    pub async fn run_worker(request_json: String) -> String {
-        off(move || hc::run_worker(&request_json)).await
-    }
-
     /// Sends text to a worker after re-checking its live labels: `{ sent: true }`.
     pub async fn send_to_worker(request_json: String) -> String {
         off(move || hc::send(&request_json)).await
@@ -312,8 +307,10 @@ fn add_version_bins(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, root: 
     }
 }
 
-/// Builds the enriched `PATH`: inherited entries first, then existing standard user install
-/// directories in a fixed order, deduplicated. Never runs a shell or reads rc/credential files.
+/// Builds the enriched `PATH`: inherited entries first, then existing user-managed tool and node
+/// shim directories in macOS user-shell priority (ahead of system package managers, so a healthy
+/// fnm/nvm node wins over a broken Homebrew node), then existing standard system install
+/// directories, deduplicated. Never runs a shell or reads rc/credential files.
 fn build_enriched_path(current: Option<&OsStr>, home: Option<&Path>, nvm_dir: Option<&Path>) -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -322,16 +319,10 @@ fn build_enriched_path(current: Option<&OsStr>, home: Option<&Path>, nvm_dir: Op
             add_existing_dir(&mut dirs, &mut seen, dir);
         }
     }
-    for dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] {
-        add_existing_dir(&mut dirs, &mut seen, PathBuf::from(dir));
-    }
     if let Some(home) = home {
         for rel in [
             ".local/bin",
             ".bun/bin",
-            ".cargo/bin",
-            ".npm-global/bin",
-            ".yarn/bin",
             ".volta/bin",
             ".local/share/mise/shims",
             ".asdf/shims",
@@ -348,6 +339,14 @@ fn build_enriched_path(current: Option<&OsStr>, home: Option<&Path>, nvm_dir: Op
         .or_else(|| home.map(|home| home.join(".nvm")));
     if let Some(nvm) = nvm {
         add_version_bins(&mut dirs, &mut seen, &nvm.join("versions/node"), "bin");
+    }
+    if let Some(home) = home {
+        for rel in [".cargo/bin", ".npm-global/bin", ".yarn/bin"] {
+            add_existing_dir(&mut dirs, &mut seen, home.join(rel));
+        }
+    }
+    for dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/local/sbin"] {
+        add_existing_dir(&mut dirs, &mut seen, PathBuf::from(dir));
     }
     std::env::join_paths(dirs).unwrap_or_default()
 }
