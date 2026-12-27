@@ -1103,8 +1103,11 @@ test("serializes concurrent supersedeKnowledge and revokeKnowledge writes per mi
   ]);
 });
 
-test("maps 0.3.0 refusal reasons to INVALID_INPUT with constant messages", async () => {
+test("maps 0.3.0 refusal reasons to INVALID_INPUT even when the base code maps elsewhere", async () => {
   const reasons = [
+    "PROFILE_ABSENT",
+    "SOURCE_PATH_INVALID",
+    "PASSAGE_INVALID",
     "SUBJECT_SELECTION_INVALID",
     "SUBJECT_INVALID",
     "CANDIDATES_LIST_INVALID",
@@ -1113,11 +1116,16 @@ test("maps 0.3.0 refusal reasons to INVALID_INPUT with constant messages", async
     "VECTOR_QUERY_INVALID",
   ];
   for (const reason of reasons) {
+    const refusal = {
+      code: "NOT_AUTHORIZED" as const,
+      message: "secret /Users/alice/path",
+      details: { reason },
+    };
     const { io, native } = makeFakeDeps({
-      refusal: { code: "INVALID_INPUT", message: "secret /Users/alice/path", details: { reason } },
+      refusal,
       handleOverrides: {
         async listCandidates() {
-          throw { code: "INVALID_INPUT", message: "secret /Users/alice/path", details: { reason } };
+          throw refusal;
         },
       },
     });

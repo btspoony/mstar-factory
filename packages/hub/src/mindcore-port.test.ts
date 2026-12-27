@@ -75,6 +75,28 @@ describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
     expect(validateMindcoreExtensions(null)).toEqual({ ok: true, value: undefined });
     expect(validateMindcoreExtensions(undefined)).toEqual({ ok: true, value: undefined });
   });
+
+  it("rejects non-plain objects at top level and under extensions.mindcore with INVALID_INPUT", () => {
+    class CustomExtensions {}
+    const nonPlainValues: unknown[] = [
+      new Date(),
+      new Map(),
+      new Set(),
+      new RegExp("x"),
+      new CustomExtensions(),
+    ];
+    for (const value of nonPlainValues) {
+      expect(validateMindcoreExtensions(value)).toMatchObject({
+        ok: false,
+        code: "INVALID_INPUT",
+      });
+      expect(validateMindcoreExtensions({ mindcore: value })).toMatchObject({
+        ok: false,
+        code: "INVALID_INPUT",
+      });
+    }
+    expect(validateMindcoreExtensions({ custom: "value" }).ok).toBe(true);
+  });
 });
 
 describe("validateKnowledgeReserve", () => {

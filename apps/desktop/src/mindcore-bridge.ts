@@ -619,8 +619,8 @@ function measureKnowledgeEntryBytes(entry: MindcoreKnowledgeEntry): number {
 }
 
 /**
- * Per-`mindId` async mutex queue so concurrent `review`, `absorb`, and `adopt`
- * calls converge serially with zero races.
+ * Per-`mindId` async mutex queue so concurrent `review`, `absorb`, `adopt`,
+ * `supersedeKnowledge`, and `revokeKnowledge` calls converge serially with zero races.
  */
 class MindWriteMutex {
   private readonly tails = new Map<string, Promise<void>>();

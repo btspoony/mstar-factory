@@ -39,7 +39,11 @@ export type MindcoreOpenMode = "read_write" | "read_only" | "auto";
 /** Effective access mode granted to an opened Mindcore client instance. */
 export type MindcoreAccessMode = "read_write" | "shared_sqlite" | "read_only";
 
-/** Resolved on-disk directory layout for a validated Mindcore scope. */
+/**
+ * Resolved on-disk directory layout for a validated Mindcore scope.
+ * `journalDir` is the derived journal location; callers pass it to Mindcore only for
+ * journal-enabled opens (`read_write`/omitted mode) and omit it for `read_only`/`auto`.
+ */
 export interface MindcoreDirectoryLayout {
   readonly mindDir: string;
   readonly journalDir: string;
@@ -596,8 +600,8 @@ export function profileSubjectIdFor(mindId: string): string {
 }
 
 /**
- * Resolves and validates the Mind directory and its required `journal` subdirectory
- * strictly inside `${dataDir}/hub/mind` or `${dataDir}/factories/${factoryId}/mind`.
+ * Resolves and validates the Mind directory and its derived `journal` subdirectory
+ * location strictly inside `${dataDir}/hub/mind` or `${dataDir}/factories/${factoryId}/mind`.
  */
 export function resolveMindDirectory(
   dataDir: string,
@@ -673,7 +677,9 @@ function hasNonEmptyRef(value: unknown): boolean {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
