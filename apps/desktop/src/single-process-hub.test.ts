@@ -1,3 +1,4 @@
+import { exists, readdir, rmdir, unlink } from "fs/promises";
 import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type { LeaseDb } from "../../../packages/node/src/workspace/lease.ts";
@@ -42,12 +43,15 @@ import {
 import type { SceneEventIR } from "../../../packages/hub/src/scene-ir.ts";
 import { ensureRepoMountSchema, upsertRepoMount } from "../../../packages/hub/src/repo-mounts.ts";
 import type {
+  MindcoreCandidate,
   MindcoreClientPort,
   MindcoreHandlePort,
+  MindcoreListCandidatesRequest,
   MindcoreMindInfo,
   MindcoreResult,
 } from "../../../packages/hub/src/mindcore-port.ts";
 import { factoryPaths } from "./app-data";
+import { createDefaultV3Ports } from "./console-state-ports";
 import { appendArchiveEntry, escalateToHuman, readFactories } from "./nsh-node-domain";
 import {
   createSingleProcessHub as createHub,
@@ -281,6 +285,20 @@ function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value
 async function mounted(hub: SingleProcessHub): Promise<void> {
   for (let step = 0; step < 200 && hub.episodes === null; step += 1) await Promise.resolve();
   expect(hub.episodes).not.toBeNull();
+}
+
+async function removeTree(target: string): Promise<void> {
+  if (!(await exists(target))) return;
+  const entries = await readdir(target, { withFileTypes: true });
+  for (const entry of entries) {
+    const child = `${target}/${entry.name}`;
+    if (entry.isDirectory()) {
+      await removeTree(child);
+    } else {
+      await unlink(child);
+    }
+  }
+  await rmdir(target);
 }
 
 function memoryDb(): { readonly db: LeaseDb; readonly closes: () => number } {
@@ -3094,6 +3112,7 @@ function fakeMindcoreHandle(
     readonly recallContext?: MindcoreHandlePort["recallContext"];
     readonly listProfileRecords?: MindcoreHandlePort["listProfileRecords"];
     readonly capture?: MindcoreHandlePort["capture"];
+    readonly listCandidates?: MindcoreHandlePort["listCandidates"];
     readonly review?: MindcoreHandlePort["review"];
     readonly absorb?: MindcoreHandlePort["absorb"];
     readonly adopt?: MindcoreHandlePort["adopt"];
@@ -3140,6 +3159,14 @@ function fakeMindcoreHandle(
       }
       return { ok: true, value: undefined };
     },
+    ...(options.listCandidates === undefined
+      ? {}
+      : {
+          async listCandidates(request?: MindcoreListCandidatesRequest) {
+            calls.push({ method: "listCandidates", args: request === undefined ? [] : [request] });
+            return options.listCandidates!(request);
+          },
+        }),
     async review(request) {
       calls.push({ method: "review", args: [request] });
       return options.review ? options.review(request) : { ok: true, value: undefined };
@@ -3174,6 +3201,36 @@ function fakeMindcoreHandle(
       calls.push({ method: "close", args: [] });
       return options.close ? options.close() : { ok: true, value: undefined };
     },
+  };
+}
+
+function nativeCandidate(
+  candidateId: string,
+  options: {
+    readonly status?: "pending" | "consumed";
+    readonly outcome?: "promoted" | "dropped";
+    readonly summary?: string;
+    readonly kind?: string;
+  } = {},
+): MindcoreCandidate {
+  return {
+    candidateId,
+    spaceId: "hub",
+    subjectId: "subj_hub",
+    status: options.status ?? "pending",
+    revision: 1,
+    captureScope: {},
+    classification: {},
+    provenance: {},
+    proposed: {
+      kind: options.kind ?? "conversation",
+      content: { text: options.summary ?? `summary ${candidateId}` },
+    },
+    ...(options.status === "consumed"
+      ? { consumedBy: { outcome: options.outcome ?? "promoted" } }
+      : {}),
+    createdAt: "2026-12-27T00:00:00Z",
+    extensions: {},
   };
 }
 
@@ -4961,6 +5018,415 @@ test("hub scene snapshot keeps pendingCount from all candidates and lists pendin
   expect(memory?.candidates).toHaveLength(20);
   expect(memory?.candidates.every((item) => item.status === "pending")).toBe(true);
   await hub.dispose();
+});
+
+test("hub chief native listCandidates drives capture, review, absorb and scene memories without shadow rows", async () => {
+  const { db } = memoryDb();
+  const candidates = new Map<
+    string,
+    { status: "pending" | "consumed"; outcome?: "promoted" | "dropped"; text: string; kind: string }
+  >([["external-1", { status: "pending", text: "外部 MCP 候选", kind: "fact" }]]);
+  const listRequests: unknown[] = [];
+  const mindHandle = fakeMindcoreHandle("hub", {
+    capture: async (request) => {
+      candidates.set("cap-1", {
+        status: "pending",
+        text: request.content,
+        kind: "conversation",
+      });
+      return { ok: true, value: { candidateIds: ["cap-1"] } };
+    },
+    listCandidates: async (request) => {
+      listRequests.push(request);
+      const all: MindcoreCandidate[] = [...candidates.entries()].map(([candidateId, item]) => ({
+        candidateId,
+        spaceId: "hub",
+        subjectId: "subj_hub",
+        status: item.status,
+        revision: 1,
+        captureScope: {},
+        classification: {},
+        provenance: {},
+        proposed: { kind: item.kind, content: { text: item.text } },
+        ...(item.status === "consumed"
+          ? { consumedBy: { outcome: item.outcome ?? "promoted" } }
+          : {}),
+        createdAt: "2026-12-27T00:00:00Z",
+        extensions: {},
+      }));
+      return {
+        ok: true,
+        value: {
+          candidates: request?.status
+            ? all.filter((item) => item.status === request.status)
+            : all,
+        },
+      };
+    },
+    review: async (request) => {
+      const item = candidates.get(request.candidateId);
+      if (item === undefined) return { ok: false, code: "NOT_FOUND", message: "missing" };
+      item.status = "consumed";
+      item.outcome = request.decision === "promote" ? "promoted" : "dropped";
+      return { ok: true, value: undefined };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain({ reply: "好的，记下发布前先跑单测。" }).port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  const shadowRows = () =>
+    db.connection
+      .prepare("SELECT candidate_id, status FROM hub_mind_candidates ORDER BY candidate_id ASC")
+      .all() as unknown as {
+      readonly candidate_id: string;
+      readonly status: string;
+    }[];
+
+  expect((await hub.sendChiefMessage("记住：发布前先跑单测")).status).toBe("admitted");
+  await chiefConversationWith(hub, 2);
+  expect(shadowRows()).toEqual([]);
+
+  const capturedScene = await hub.getSceneSnapshot?.();
+  const capturedMemory = capturedScene?.memories.find((memory) => memory.scope === "hub");
+  expect(capturedMemory?.pendingCount).toBe(2);
+  expect(capturedMemory?.candidates).toMatchObject([
+    {
+      id: "external-1",
+      summary: "外部 MCP 候选",
+      kind: "fact",
+      source: "mindcore",
+      status: "pending",
+    },
+    { id: "cap-1", kind: "conversation", source: "mindcore", status: "pending" },
+  ]);
+  expect(capturedMemory?.candidates[1]?.summary).toContain("发布前先跑单测");
+  expect(listRequests).toContainEqual({ limit: 100 });
+
+  expect(await hub.reviewChiefCandidate?.("external-1", "promote")).toEqual({
+    ok: true,
+    value: { candidateId: "external-1", status: "promoted" },
+  });
+  expect(shadowRows()).toEqual([]);
+
+  expect(await hub.absorbChiefCandidates?.()).toEqual({
+    ok: true,
+    promoted: 1,
+    promotedIds: ["cap-1"],
+  });
+  expect(listRequests).toContainEqual({ status: "pending", limit: 100 });
+  const absorbedScene = await hub.getSceneSnapshot?.();
+  const absorbedMemory = absorbedScene?.memories.find((memory) => memory.scope === "hub");
+  expect(absorbedMemory?.pendingCount).toBe(0);
+  expect(absorbedMemory?.candidates).toMatchObject([
+    { id: "external-1", status: "promoted" },
+    { id: "cap-1", status: "promoted" },
+  ]);
+
+  candidates.set("external-drop", { status: "pending", text: "稍后再看", kind: "fact" });
+  expect(await hub.reviewChiefCandidate?.("external-drop", "drop")).toEqual({
+    ok: true,
+    value: { candidateId: "external-drop", status: "dropped" },
+  });
+  const droppedScene = await hub.getSceneSnapshot?.();
+  const droppedMemory = droppedScene?.memories.find((memory) => memory.scope === "hub");
+  expect(droppedMemory?.pendingCount).toBe(0);
+  expect(droppedMemory?.candidates.find((item) => item.id === "external-drop")?.status).toBe(
+    "dropped",
+  );
+  await hub.dispose();
+});
+
+test("hub chief native listCandidates follows pages and reports partial promote failure", async () => {
+  const { db } = memoryDb();
+  const reviewed: string[] = [];
+  const listRequests: unknown[] = [];
+  const pages: Record<string, readonly MindcoreCandidate[]> = {
+    "": [nativeCandidate("p-1", { summary: "第一条" }), nativeCandidate("p-2", { summary: "第二条" })],
+    "cur-1": [nativeCandidate("p-3", { summary: "第三条" })],
+  };
+  const mindHandle = fakeMindcoreHandle("hub", {
+    listCandidates: async (request) => {
+      listRequests.push(request);
+      const key = request?.cursor ?? "";
+      return {
+        ok: true,
+        value: {
+          candidates: pages[key] ?? [],
+          ...(key === "" ? { nextCursor: "cur-1" } : {}),
+        },
+      };
+    },
+    review: async (request) => {
+      reviewed.push(request.candidateId);
+      return request.candidateId === "p-2"
+        ? { ok: false, code: "UNAVAILABLE", message: "second failed" }
+        : { ok: true, value: undefined };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  expect(await hub.absorbChiefCandidates?.()).toEqual({
+    ok: false,
+    code: "UNAVAILABLE",
+    message: "second failed",
+    promoted: 1,
+    promotedIds: ["p-1"],
+  });
+  expect(reviewed).toEqual(["p-1", "p-2"]);
+  expect(listRequests).toEqual([
+    { status: "pending", limit: 100 },
+    { status: "pending", limit: 100, cursor: "cur-1" },
+  ]);
+  await hub.dispose();
+});
+
+test("hub chief native listCandidates reports truncation after five pages", async () => {
+  const { db } = memoryDb();
+  const listRequests: unknown[] = [];
+  const reviewed: string[] = [];
+  const mindHandle = fakeMindcoreHandle("hub", {
+    listCandidates: async (request) => {
+      listRequests.push(request);
+      const page = listRequests.length;
+      return {
+        ok: true,
+        value: {
+          candidates: [nativeCandidate(`p-${page}`)],
+          nextCursor: `cur-${page}`,
+        },
+      };
+    },
+    review: async (request) => {
+      reviewed.push(request.candidateId);
+      return { ok: true, value: undefined };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  expect(await hub.absorbChiefCandidates?.()).toEqual({
+    ok: false,
+    code: "UNAVAILABLE",
+    message: "待审候选分页超过单次归并上限（5 页），本次仅归并前 5 条，请稍后重试以继续。",
+    promoted: 5,
+    promotedIds: ["p-1", "p-2", "p-3", "p-4", "p-5"],
+  });
+  expect(reviewed).toEqual(["p-1", "p-2", "p-3", "p-4", "p-5"]);
+  expect(listRequests).toEqual([
+    { status: "pending", limit: 100 },
+    { status: "pending", limit: 100, cursor: "cur-1" },
+    { status: "pending", limit: 100, cursor: "cur-2" },
+    { status: "pending", limit: 100, cursor: "cur-3" },
+    { status: "pending", limit: 100, cursor: "cur-4" },
+  ]);
+  await hub.dispose();
+});
+
+test("hub scene snapshot paginates beyond five pages and counts all pending candidates", async () => {
+  const { db } = memoryDb();
+  const totalPages = 6;
+  let calls = 0;
+  const mindHandle = fakeMindcoreHandle("hub", {
+    listCandidates: async () => {
+      calls += 1;
+      return {
+        ok: true,
+        value: {
+          candidates: [nativeCandidate(`cnd-page-${calls}`)],
+          ...(calls < totalPages ? { nextCursor: `cur-${calls}` } : {}),
+        },
+      };
+    },
+  });
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: mindHandle }) }),
+    },
+  });
+  await hub.whenReady();
+  const scene = await hub.getSceneSnapshot?.();
+  const memory = scene?.memories.find((item) => item.scope === "hub");
+  expect(calls).toBe(6);
+  expect(memory?.pendingCount).toBe(6);
+  expect(memory?.candidates.map((candidate) => candidate.id)).toEqual([
+    "cnd-page-1",
+    "cnd-page-2",
+    "cnd-page-3",
+    "cnd-page-4",
+    "cnd-page-5",
+    "cnd-page-6",
+  ]);
+  await hub.dispose();
+});
+
+test("getSceneSnapshot discovers factory external candidates through native listCandidates", async () => {
+  const { db } = memoryDb();
+  const hub = createSingleProcessHub({
+    openDb: async () => db,
+    brain: fakeBrain().port,
+    target: TARGET,
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient() }),
+      openFactory: async (_dataDir, factoryIdValue) => ({
+        ok: true,
+        value: fakeMindcoreClient({
+          handle: fakeMindcoreHandle(`factory:${factoryIdValue}`, {
+            listProfileRecords: async () => ({
+              ok: true,
+              value: [
+                {
+                  recordId: "rec-remembered",
+                  content: "已记住记录",
+                  kind: "fact",
+                  status: "promoted",
+                },
+              ],
+            }),
+            listCandidates: async () => ({
+              ok: true,
+              value: {
+                candidates: [
+                  nativeCandidate("factory-ext-1", {
+                    summary: "外部工厂候选",
+                    kind: "preference",
+                  }),
+                ],
+              },
+            }),
+          }),
+        }),
+      }),
+    },
+  });
+  await hub.whenReady();
+  const created = await hub.createFactory("Alpha");
+  expect(created).not.toBeNull();
+  await waitUntil(() => hub.factoryMind(created!.id) !== null);
+  const scene = await hub.getSceneSnapshot?.();
+  const memory = scene?.memories.find(
+    (item) => item.scope === "factory" && item.factoryId === created!.id,
+  );
+  expect(memory?.pendingCount).toBe(1);
+  expect(memory?.rememberedCount).toBe(1);
+  expect(memory?.notes).toEqual(["已记住记录"]);
+  expect(memory?.candidates).toMatchObject([
+    {
+      id: "factory-ext-1",
+      scope: "factory",
+      factoryId: created!.id,
+      summary: "外部工厂候选",
+      kind: "preference",
+      source: "mindcore",
+      status: "pending",
+    },
+  ]);
+  await hub.dispose();
+});
+
+test("live mindcore-nshm 0.3.0 e2e: capture -> listCandidates -> review/absorbAll -> recallContext (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm hub e2e: process.dataDir is null");
+    return;
+  }
+  const testRoot = `${process.dataDir}/hub/mind/.hub-e2e-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const { db } = memoryDb();
+  let hub: SingleProcessHub | null = null;
+  try {
+    const brain = fakeBrain({
+      replies: ["好的，记下 E2E-HUB-MARKER-1。", "好的，记下 E2E-HUB-MARKER-2。"],
+    });
+    const liveHub = createHub({
+      eventCore: false,
+      openDb: async () => db,
+      brain: brain.port,
+      target: TARGET,
+      dataDir: testRoot,
+      chiefCwd: testRoot,
+      pathsFor: () => null,
+      readWorkTemplates: async () => [],
+    });
+    hub = liveHub;
+    await liveHub.whenReady();
+    const handle = liveHub.hubMind?.() ?? null;
+    expect(handle).not.toBeNull();
+    if (handle === null) return;
+    const listCandidates = handle.listCandidates?.bind(handle);
+    expect(listCandidates).not.toBeUndefined();
+    if (listCandidates === undefined) return;
+    const ports = createDefaultV3Ports({ hub: liveHub });
+    const shadowRows = () =>
+      db.connection
+        .prepare("SELECT candidate_id FROM hub_mind_candidates")
+        .all() as unknown as { readonly candidate_id: string }[];
+
+    expect((await liveHub.sendChiefMessage("记住：发布前先跑单测 E2E-HUB-MARKER-1")).status).toBe(
+      "admitted",
+    );
+    await chiefConversationWith(liveHub, 2);
+    expect((await liveHub.sendChiefMessage("记住：提交前检查变更 E2E-HUB-MARKER-2")).status).toBe(
+      "admitted",
+    );
+    await chiefConversationWith(liveHub, 4);
+    expect(shadowRows()).toEqual([]);
+
+    const pending = await listCandidates({ status: "pending", limit: 100 });
+    expect(pending.ok).toBe(true);
+    if (!pending.ok) return;
+    const pendingIds = pending.value.candidates.map((candidate) => candidate.candidateId);
+    expect(pendingIds.length).toBeGreaterThanOrEqual(2);
+
+    const reviewed = await liveHub.reviewChiefCandidate?.(pendingIds[0]!, "promote");
+    expect(reviewed?.ok).toBe(true);
+    const absorbed = await ports.mindcore.absorbAll("hub");
+    expect(absorbed.ok).toBe(true);
+    expect(absorbed.persisted).toBe(true);
+    const remaining = await listCandidates({ status: "pending", limit: 100 });
+    expect(remaining.ok).toBe(true);
+    if (remaining.ok) expect(remaining.value.candidates).toEqual([]);
+
+    const recalled = await handle.recallContext({ query: "E2E-HUB-MARKER" });
+    expect(recalled.ok).toBe(true);
+    if (recalled.ok) {
+      const text = recalled.value.records.map((record) => record.content).join("\n");
+      expect(text).toContain("E2E-HUB-MARKER-1");
+      expect(text).toContain("E2E-HUB-MARKER-2");
+    }
+    const scene = await liveHub.getSceneSnapshot?.();
+    const memory = scene?.memories.find((item) => item.scope === "hub");
+    expect(memory?.pendingCount).toBe(0);
+    expect(memory?.candidates.every((item) => item.status === "promoted")).toBe(true);
+    expect(memory?.rememberedCount).toBeGreaterThanOrEqual(2);
+  } finally {
+    if (hub !== null) await hub.dispose();
+    await removeTree(testRoot);
+  }
 });
 
 test("hub chief dispatch resolves a factory by name and runs the orchestrator session", async () => {

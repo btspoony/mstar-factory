@@ -5,12 +5,15 @@
  * This is the ONLY file in the repository permitted to import from `"mindcore"`.
  * Enforces all Spike F1/F3 hard rules:
  * - validates `dataDir` + `scope` strictly via `resolveMindDirectory`,
- * - pre-creates `journalDir` and passes it to `MindcoreClient.open`,
+ * - pre-creates `journalDir` and passes it to `MindcoreClient.open` for `read_write`
+ *   or omitted mode; omits it (and skips `io.mkdir`) for `read_only` zero-write
+ *   isolation and `auto` so `shared_sqlite` supports pure-SQLite `review`,
  * - forwards `mode` (`read_write` / `read_only` / `auto`) verbatim,
  * - queries profile records with `profileSubject: true` (`subj_${mindId}`),
  * - maps `recallContext.maxBytes` directly to `maxTokens` (UTF-8 bytes) and
  *   filters/ranks superseded entries on both `records` and `knowledge`,
- * - serializes `review`, `absorb`, and `adopt` writes per `mindId` via an async mutex,
+ * - serializes `review`, `absorb`, `adopt`, `supersedeKnowledge`, and
+ *   `revokeKnowledge` writes per `mindId` via an async mutex,
  * - forwards `RoleRequest.outputSchema` verbatim with `reasoningBudget: "low"`
  *   and bounded `maxOutputBytes`, and
  * - translates `MindcoreClient.parseRefusal(error)` into constant-message
@@ -25,12 +28,18 @@ import type {
   AdoptWriteRequest,
   AdoptWriteResult,
   AdoptionRouteOptions,
+  AssembleMindFrameInput,
+  CandidatesListInput,
   CaptureWriteRequest,
   CaptureWriteResult,
   ContextPackView,
   CreateMindOptions,
   DocumentImportRequest,
   DocumentImportResult,
+  FrameCompletenessFlagsView,
+  FrameProcedureView,
+  FrameRuleView,
+  FrameTokenMeterView,
   GrantIssueInput,
   GrantIssueResult,
   GrantRevokeInput,
@@ -44,9 +53,15 @@ import type {
   KnowledgeEntryPageView,
   KnowledgeEntryView,
   KnowledgeListPageOptions,
+  KnowledgeRetireWriteResult,
+  KnowledgeRevokeWriteRequest,
+  KnowledgeSupersedeWriteRequest,
+  MemoryCandidateView,
+  MemoryCandidatesPageView,
   MemoryRecordView,
   MemoryRecordsPageView,
   MindcoreRefusal,
+  MindFrameView,
   MindInfo,
   OpenClientOptions,
   ProfileInput,
@@ -71,11 +86,18 @@ import {
   type MindcoreAbsorbRequest,
   type MindcoreAccessMode,
   type MindcoreAdoptRequest,
+  type MindcoreAssembleMindFrameRequest,
+  type MindcoreCandidate,
+  type MindcoreCandidatePage,
   type MindcoreCaptureRequest,
   type MindcoreClientPort,
   type MindcoreContextPack,
   type MindcoreCreateMindRequest,
   type MindcoreErrorCode,
+  type MindcoreFrameCompletenessFlags,
+  type MindcoreFrameProcedure,
+  type MindcoreFrameRule,
+  type MindcoreFrameTokenMeter,
   type MindcoreGrant,
   type MindcoreHandlePort,
   type MindcoreIngestStatus,
@@ -83,8 +105,11 @@ import {
   type MindcoreIssueGrantRequest,
   type MindcoreKnowledgeEntry,
   type MindcoreKnowledgePage,
+  type MindcoreKnowledgeRetireResult,
+  type MindcoreListCandidatesRequest,
   type MindcoreListProfileRecordsOptions,
   type MindcoreMemoryRecord,
+  type MindcoreMindFrame,
   type MindcoreMindInfo,
   type MindcoreOpenMode,
   type MindcoreProfileInput,
@@ -93,10 +118,12 @@ import {
   type MindcoreResult,
   type MindcoreReviewAction,
   type MindcoreReviewRequest,
+  type MindcoreRevokeKnowledgeRequest,
   type MindcoreRoleReply,
   type MindcoreRunContributions,
   type MindcoreScope,
   type MindcoreStartIngestRequest,
+  type MindcoreSupersedeKnowledgeRequest,
 } from "../../../packages/hub/src/mindcore-port.ts";
 
 /** Subset of `MindHandle` required by the bridge (allows deterministic unit-test fakes). */
@@ -119,6 +146,10 @@ export interface MindcoreNativeHandle {
   ingestStatus(runId: string): Promise<IngestStatusView>;
   runContributions(runId: string): Promise<RunContributions>;
   knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>;
+  listCandidates(input: CandidatesListInput): Promise<MemoryCandidatesPageView>;
+  assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>;
+  supersedeKnowledge(input: KnowledgeSupersedeWriteRequest): Promise<KnowledgeRetireWriteResult>;
+  revokeKnowledge(input: KnowledgeRevokeWriteRequest): Promise<KnowledgeRetireWriteResult>;
   close(): void;
 }
 
@@ -202,7 +233,17 @@ function mapRefusalCode(refusal: MindcoreRefusal): MindcoreErrorCode {
     return "STORE_ALREADY_OPEN";
   }
   if (reason === "JOURNAL_DIR_REQUIRED") return "JOURNAL_DIR_REQUIRED";
-  if (reason === "PROFILE_ABSENT" || reason === "SOURCE_PATH_INVALID" || reason === "PASSAGE_INVALID") {
+  if (
+    reason === "PROFILE_ABSENT" ||
+    reason === "SOURCE_PATH_INVALID" ||
+    reason === "PASSAGE_INVALID" ||
+    reason === "SUBJECT_SELECTION_INVALID" ||
+    reason === "SUBJECT_INVALID" ||
+    reason === "CANDIDATES_LIST_INVALID" ||
+    reason === "CANDIDATE_ID_INVALID" ||
+    reason === "NOW_INVALID" ||
+    reason === "VECTOR_QUERY_INVALID"
+  ) {
     return "INVALID_INPUT";
   }
 
@@ -309,8 +350,116 @@ function mapKnowledgeEntry(view: KnowledgeEntryView): MindcoreKnowledgeEntry {
     title: view.canonicalName,
     content: extractText(view.body),
     status: view.status,
+    ...(view.revision !== undefined ? { revision: view.revision } : {}),
     provenance: view.sourceAnchor ?? view.adoptionAnchor ?? undefined,
     extensions: view.extensions,
+  };
+}
+
+function mapCandidate(view: MemoryCandidateView): MindcoreCandidate {
+  return {
+    candidateId: view.candidateId,
+    spaceId: view.spaceId,
+    subjectId: view.subjectId,
+    status: view.status,
+    revision: view.revision,
+    captureScope: view.captureScope,
+    classification: view.classification,
+    provenance: view.provenance,
+    ...(view.proposed !== undefined ? { proposed: view.proposed } : {}),
+    ...(view.consumedBy !== undefined ? { consumedBy: view.consumedBy } : {}),
+    ...(view.contentDigest !== undefined ? { contentDigest: view.contentDigest } : {}),
+    ...(view.occurredAt !== undefined ? { occurredAt: view.occurredAt } : {}),
+    ...(view.expiresAt !== undefined ? { expiresAt: view.expiresAt } : {}),
+    createdAt: view.createdAt,
+    extensions: view.extensions,
+  };
+}
+
+function mapFrameRule(rule: FrameRuleView): MindcoreFrameRule {
+  return {
+    collection: rule.collection,
+    entryId: rule.entryId,
+    ...(rule.sectionId !== undefined ? { sectionId: rule.sectionId } : {}),
+    kind: rule.kind,
+    body: rule.body,
+  };
+}
+
+function mapFrameProcedure(procedure: FrameProcedureView): MindcoreFrameProcedure {
+  return {
+    collection: procedure.collection,
+    entryId: procedure.entryId,
+    sectionId: procedure.sectionId,
+    kind: procedure.kind,
+    position: procedure.position,
+    byteSize: procedure.byteSize,
+    oversized: procedure.oversized,
+    ...(procedure.body !== undefined ? { body: procedure.body } : {}),
+    handle: {
+      collection: procedure.handle.collection,
+      entryId: procedure.handle.entryId,
+      version: procedure.handle.version,
+      sectionId: procedure.handle.sectionId,
+      byteStart: procedure.handle.byteStart,
+      byteEnd: procedure.handle.byteEnd,
+      spanDigest: procedure.handle.spanDigest,
+    },
+  };
+}
+
+function mapFrameTokenMeter(meter: FrameTokenMeterView): MindcoreFrameTokenMeter {
+  return {
+    total: meter.total,
+    minReserve: meter.minReserve,
+    m0: meter.m0,
+    m1Hard: meter.m1Hard,
+    m1Proc: meter.m1Proc,
+    m2: meter.m2,
+    mDelta: meter.mDelta,
+    m2Remain: meter.m2Remain,
+  };
+}
+
+function mapFrameCompletenessFlags(
+  flags: FrameCompletenessFlagsView,
+): MindcoreFrameCompletenessFlags {
+  return {
+    ruleOverflow: flags.ruleOverflow,
+    overflowHalt: flags.overflowHalt,
+    overflowedRuleIds: [...flags.overflowedRuleIds],
+    overflowNeededTokens: flags.overflowNeededTokens,
+    overflowBudget: flags.overflowBudget,
+    conflictPending: flags.conflictPending,
+    conflictIds: [...flags.conflictIds],
+    suppressed: [...flags.suppressed],
+    unanchored: [...flags.unanchored],
+    truncated: [...flags.truncated],
+    tokenMeter: mapFrameTokenMeter(flags.tokenMeter),
+  };
+}
+
+function mapMindFrame(frame: MindFrameView): MindcoreMindFrame {
+  return {
+    m0: frame.m0,
+    m1: frame.m1.map(mapFrameRule),
+    m1Proc: frame.m1Proc.map(mapFrameProcedure),
+    m2: [...frame.m2],
+    mDelta: frame.mDelta,
+    modHints: [...frame.modHints],
+    completenessFlags: mapFrameCompletenessFlags(frame.completenessFlags),
+    watermark: frame.watermark,
+    hostExtKeys: [...frame.hostExtKeys],
+  };
+}
+
+function mapKnowledgeRetire(result: KnowledgeRetireWriteResult): MindcoreKnowledgeRetireResult {
+  return {
+    entryId: result.entryId,
+    revision: result.revision,
+    supersededBy: result.supersededBy ?? null,
+    receipt: result.receipt,
+    replayed: result.replayed,
   };
 }
 
@@ -470,8 +619,8 @@ function measureKnowledgeEntryBytes(entry: MindcoreKnowledgeEntry): number {
 }
 
 /**
- * Per-`mindId` async mutex queue so concurrent `review`, `absorb`, and `adopt`
- * calls converge serially with zero races.
+ * Per-`mindId` async mutex queue so concurrent `review`, `absorb`, `adopt`,
+ * `supersedeKnowledge`, and `revokeKnowledge` calls converge serially with zero races.
  */
 class MindWriteMutex {
   private readonly tails = new Map<string, Promise<void>>();
@@ -519,19 +668,23 @@ export async function createMindcoreBridge(
       : DEFAULT_INGEST_MAX_OUTPUT_BYTES;
 
   const { mindDir, journalDir } = scopeResult.value;
+  const prepareJournal = options.mode === undefined || options.mode === "read_write";
 
-  // Spike F1 hard rule: host must create journalDir before opening the client.
-  try {
-    await io.mkdir(journalDir, { recursive: true });
-  } catch {
-    return fail("JOURNAL_DIR_REQUIRED");
+  // Spike F1 hard rule: read_write/omitted mode pre-creates journalDir; read_only keeps
+  // zero-write isolation and auto omits it so shared_sqlite supports pure-SQLite review.
+  if (prepareJournal) {
+    try {
+      await io.mkdir(journalDir, { recursive: true });
+    } catch {
+      return fail("JOURNAL_DIR_REQUIRED");
+    }
   }
 
   const openOptions: OpenClientOptions = {
     authorityRoot: mindDir,
     tenant,
     principalId,
-    journalDir,
+    ...(prepareJournal ? { journalDir } : {}),
     ...(options.adoptionRoute !== undefined ? { adoptionRoute: options.adoptionRoute } : {}),
     ...(options.mode !== undefined ? { mode: options.mode } : {}),
   };
@@ -749,6 +902,71 @@ export async function createMindcoreBridge(
         }
       },
 
+      async listCandidates(
+        request?: MindcoreListCandidatesRequest,
+      ): Promise<MindcoreResult<MindcoreCandidatePage>> {
+        const input: CandidatesListInput = {};
+        if (request?.subjectId !== undefined) {
+          input.subjectId = request.subjectId;
+        }
+        if (request?.profileSubject !== undefined) {
+          input.profileSubject = request.profileSubject;
+        }
+        if (request?.subjectId === undefined && request?.profileSubject === undefined) {
+          input.subjectId = profileSubjectIdFor(mindId);
+        }
+        if (request?.status !== undefined) input.status = request.status;
+        if (request?.limit !== undefined) input.limit = request.limit;
+        if (request?.cursor !== undefined) input.cursor = request.cursor;
+        try {
+          const page = await nativeHandle.listCandidates(input);
+          return {
+            ok: true,
+            value: {
+              candidates: page.candidates.map(mapCandidate),
+              ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+            },
+          };
+        } catch (error) {
+          return translateError(binding, error);
+        }
+      },
+
+      async assembleMindFrame(
+        request: MindcoreAssembleMindFrameRequest,
+      ): Promise<MindcoreResult<MindcoreMindFrame>> {
+        try {
+          const frame = await nativeHandle.assembleMindFrame({
+            recall: {
+              subject: request.recall.subject,
+              selection: request.recall.selection,
+              maxItems: request.recall.maxItems,
+              ...(request.recall.maxBytes !== undefined ? { maxBytes: request.recall.maxBytes } : {}),
+              ...(request.recall.query !== undefined ? { query: request.recall.query } : {}),
+              ...(request.recall.cursor !== undefined ? { cursor: request.recall.cursor } : {}),
+            },
+            counterpartyId: request.counterpartyId,
+            sceneCtx: request.sceneCtx,
+            retrieval: {
+              text: request.retrieval.text,
+              ...(request.retrieval.query !== undefined
+                ? { query: request.retrieval.query as AssembleMindFrameInput["retrieval"]["query"] }
+                : {}),
+              k: request.retrieval.k,
+              perDocumentCap: request.retrieval.perDocumentCap,
+            },
+            budget: request.budget,
+            ...(request.minReserve !== undefined ? { minReserve: request.minReserve } : {}),
+            now: request.now,
+            ...(request.hostExt !== undefined ? { hostExt: request.hostExt } : {}),
+            ...(request.watermark !== undefined ? { watermark: request.watermark } : {}),
+          });
+          return { ok: true, value: mapMindFrame(frame) };
+        } catch (error) {
+          return translateError(binding, error);
+        }
+      },
+
       async capture(request: MindcoreCaptureRequest): Promise<MindcoreResult<unknown>> {
         const extResult =
           request.sourceAnchor !== undefined
@@ -858,6 +1076,88 @@ export async function createMindcoreBridge(
                 : {}),
             });
             return { ok: true, value: result };
+          } catch (error) {
+            return translateError(binding, error);
+          }
+        });
+      },
+
+      async supersedeKnowledge(
+        request: MindcoreSupersedeKnowledgeRequest,
+      ): Promise<MindcoreResult<MindcoreKnowledgeRetireResult>> {
+        return writeMutex.run(mindId, async () => {
+          if (typeof request.entryId !== "string" || request.entryId.trim().length === 0) {
+            return fail("INVALID_INPUT", "Mindcore supersedeKnowledge entryId must be non-empty.");
+          }
+          if (
+            typeof request.supersedingEntryId !== "string" ||
+            request.supersedingEntryId.trim().length === 0
+          ) {
+            return fail(
+              "INVALID_INPUT",
+              "Mindcore supersedeKnowledge supersedingEntryId must be non-empty.",
+            );
+          }
+          if (
+            typeof request.expectedBaseRevision !== "number" ||
+            !Number.isSafeInteger(request.expectedBaseRevision) ||
+            request.expectedBaseRevision < 0
+          ) {
+            return fail(
+              "INVALID_INPUT",
+              "Mindcore supersedeKnowledge expectedBaseRevision must be a safe integer >= 0.",
+            );
+          }
+          const idempotencyKey =
+            typeof request.idempotencyKey === "string" && request.idempotencyKey.length > 0
+              ? request.idempotencyKey
+              : nextKey("supersede");
+          try {
+            const result = await nativeHandle.supersedeKnowledge({
+              idempotencyKey,
+              entryId: request.entryId,
+              expectedBaseRevision: request.expectedBaseRevision,
+              supersedingEntryId: request.supersedingEntryId,
+            });
+            return { ok: true, value: mapKnowledgeRetire(result) };
+          } catch (error) {
+            return translateError(binding, error);
+          }
+        });
+      },
+
+      async revokeKnowledge(
+        request: MindcoreRevokeKnowledgeRequest,
+      ): Promise<MindcoreResult<MindcoreKnowledgeRetireResult>> {
+        return writeMutex.run(mindId, async () => {
+          if (typeof request.entryId !== "string" || request.entryId.trim().length === 0) {
+            return fail("INVALID_INPUT", "Mindcore revokeKnowledge entryId must be non-empty.");
+          }
+          if (
+            request.expectedBaseRevision !== undefined &&
+            request.expectedBaseRevision !== null &&
+            (typeof request.expectedBaseRevision !== "number" ||
+              !Number.isSafeInteger(request.expectedBaseRevision) ||
+              request.expectedBaseRevision < 0)
+          ) {
+            return fail(
+              "INVALID_INPUT",
+              "Mindcore revokeKnowledge expectedBaseRevision must be a safe integer >= 0.",
+            );
+          }
+          const idempotencyKey =
+            typeof request.idempotencyKey === "string" && request.idempotencyKey.length > 0
+              ? request.idempotencyKey
+              : nextKey("revoke");
+          try {
+            const result = await nativeHandle.revokeKnowledge({
+              idempotencyKey,
+              entryId: request.entryId,
+              ...(request.expectedBaseRevision !== undefined
+                ? { expectedBaseRevision: request.expectedBaseRevision }
+                : {}),
+            });
+            return { ok: true, value: mapKnowledgeRetire(result) };
           } catch (error) {
             return translateError(binding, error);
           }

@@ -1205,7 +1205,124 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       }
       if (handle !== null) {
         const currentClone = current === undefined ? null : cloneMindSnapshot(current, true);
+        const applyPromoted = (promotedIds: readonly string[]): MindcoreNodeSnapshot | null => {
+          if (current === undefined) return null;
+          if (promotedIds.length === 0) return currentClone;
+          const promoted = new Set(promotedIds);
+          const next: MindcoreNodeSnapshot = {
+            ...current,
+            rev: current.rev + promotedIds.length,
+            candidates: current.candidates.map((item) =>
+              promoted.has(item.id) ? { ...item, status: "promoted" } : { ...item },
+            ),
+            liveConnected: true,
+          };
+          mindState.set(factoryId, next);
+          return cloneMindSnapshot(next, true);
+        };
         try {
+          const listCandidates =
+            typeof handle.listCandidates === "function" ? handle.listCandidates.bind(handle) : null;
+          if (listCandidates !== null) {
+            const listedIds: string[] = [];
+            const seenIds = new Set<string>();
+            let cursor: string | null | undefined;
+            let failureCode: string | null = null;
+            let truncated = false;
+            for (let page = 0; page < 5; page += 1) {
+              const pageRes = await listCandidates({
+                status: "pending",
+                limit: 100,
+                ...(cursor !== undefined && cursor !== null ? { cursor } : {}),
+              });
+              if (!pageRes.ok) {
+                failureCode = pageRes.code;
+                break;
+              }
+              for (const candidate of pageRes.value.candidates) {
+                if (candidate.status !== "pending" || seenIds.has(candidate.candidateId)) continue;
+                seenIds.add(candidate.candidateId);
+                listedIds.push(candidate.candidateId);
+              }
+              const next = pageRes.value.nextCursor;
+              if (typeof next !== "string" || next.length === 0) break;
+              cursor = next;
+              if (page === 4) truncated = true;
+            }
+            if (failureCode !== null) {
+              return {
+                ok: false,
+                connected: true,
+                persisted: false,
+                message: `实时项目偏好读取失败（${failureCode}），本次操作未生效。`,
+                snapshot: currentClone,
+              };
+            }
+            if (listedIds.length === 0 && !truncated) {
+              return {
+                ok: true,
+                connected: true,
+                persisted: false,
+                message: "当前没有待归并候选。",
+                snapshot: currentClone,
+              };
+            }
+            if (typeof handle.review !== "function") {
+              return {
+                ok: false,
+                connected: true,
+                persisted: false,
+                message: "实时项目偏好接口缺少审阅能力，本次操作未生效。",
+                snapshot: currentClone,
+              };
+            }
+            const promotedIds: string[] = [];
+            try {
+              for (const candidateId of listedIds) {
+                const res = await handle.review({ candidateId, decision: "promote" });
+                if (!res.ok) {
+                  const partial = promotedIds.length > 0;
+                  return {
+                    ok: false,
+                    connected: true,
+                    persisted: partial,
+                    message: partial
+                      ? `已记住 ${promotedIds.length} 条，其余候选归并失败（${res.code}），请稍后重试。`
+                      : `实时项目经验归并失败（${res.code}），本次操作未生效。`,
+                    snapshot: applyPromoted(promotedIds),
+                  };
+                }
+                promotedIds.push(candidateId);
+              }
+            } catch {
+              const partial = promotedIds.length > 0;
+              return {
+                ok: false,
+                connected: true,
+                persisted: partial,
+                message: partial
+                  ? `已记住 ${promotedIds.length} 条，其余候选归并异常，请稍后重试。`
+                  : "实时项目经验归并时发生异常，本次操作未生效。",
+                snapshot: applyPromoted(promotedIds),
+              };
+            }
+            if (truncated) {
+              return {
+                ok: false,
+                connected: true,
+                persisted: promotedIds.length > 0,
+                message: `已记住 ${promotedIds.length} 条，仍有更多待归并候选未处理，请再次执行以继续归并。`,
+                snapshot: applyPromoted(promotedIds),
+              };
+            }
+            return {
+              ok: true,
+              connected: true,
+              persisted: true,
+              message: `已将 ${promotedIds.length} 条待定经验全部记住并写入项目经验。`,
+              snapshot: applyPromoted(promotedIds),
+            };
+          }
           if (typeof handle.absorb !== "function") {
             return {
               ok: false,
@@ -1237,25 +1354,12 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               snapshot: currentClone,
             };
           }
-          let nextSnapshot: MindcoreNodeSnapshot | null = null;
-          if (current !== undefined) {
-            const next: MindcoreNodeSnapshot = {
-              ...current,
-              rev: current.rev + pendingIds.length,
-              candidates: current.candidates.map((item) =>
-                item.status === "pending" ? { ...item, status: "promoted" } : { ...item },
-              ),
-              liveConnected: true,
-            };
-            mindState.set(factoryId, next);
-            nextSnapshot = cloneMindSnapshot(next, true);
-          }
           return {
             ok: true,
             connected: true,
             persisted: true,
             message: `已将 ${pendingIds.length} 条待定经验全部记住并写入项目经验。`,
-            snapshot: nextSnapshot,
+            snapshot: applyPromoted(pendingIds),
           };
         } catch {
           return {

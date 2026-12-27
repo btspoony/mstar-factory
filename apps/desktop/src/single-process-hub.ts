@@ -141,6 +141,8 @@ import {
 import {
   resolveMindDirectory,
   utf8ByteLength,
+  type MindcoreCandidate,
+  type MindcoreCandidateStatus,
   type MindcoreClientPort,
   type MindcoreContextPack,
   type MindcoreErrorCode,
@@ -777,6 +779,99 @@ function extractCapturedCandidateIds(value: unknown): readonly string[] {
   return raw.filter((item): item is string => typeof item === "string" && item.length > 0);
 }
 
+const CANDIDATE_LIST_PAGE_LIMIT = 100;
+const CANDIDATE_LIST_MAX_PAGES = 5;
+/** Justified read bound for scene snapshots: 100 pages × 100 = 10,000 candidates. */
+const SCENE_CANDIDATE_MAX_PAGES = 100;
+
+interface NativeCandidateRead {
+  readonly candidates: readonly MindcoreCandidate[];
+  readonly truncated: boolean;
+}
+
+/**
+ * Reads up to `maxPages` pages of native candidates; `truncated` is true when the page cap stopped
+ * the read while `nextCursor` still advertised more. Null when the handle is a legacy test double.
+ */
+async function readNativeCandidates(
+  mind: MindcoreHandlePort,
+  status?: MindcoreCandidateStatus,
+  maxPages = CANDIDATE_LIST_MAX_PAGES,
+): Promise<MindcoreResult<NativeCandidateRead> | null> {
+  if (typeof mind.listCandidates !== "function") return null;
+  const listCandidates = mind.listCandidates.bind(mind);
+  const candidates: MindcoreCandidate[] = [];
+  let cursor: string | null | undefined;
+  let truncated = false;
+  for (let page = 0; page < maxPages; page += 1) {
+    const result = await listCandidates({
+      ...(status !== undefined ? { status } : {}),
+      limit: CANDIDATE_LIST_PAGE_LIMIT,
+      ...(cursor !== undefined && cursor !== null ? { cursor } : {}),
+    });
+    if (!result.ok) return result;
+    candidates.push(...result.value.candidates);
+    const next = result.value.nextCursor;
+    if (typeof next !== "string" || next.length === 0) break;
+    cursor = next;
+    if (page === maxPages - 1) truncated = true;
+  }
+  return { ok: true, value: { candidates, truncated } };
+}
+
+function candidateProposedText(proposed: unknown): string {
+  if (typeof proposed === "string") return proposed;
+  if (typeof proposed !== "object" || proposed === null || Array.isArray(proposed)) return "";
+  const content = (proposed as Record<string, unknown>).content;
+  if (typeof content === "string") return content;
+  if (typeof content === "object" && content !== null && !Array.isArray(content)) {
+    const record = content as Record<string, unknown>;
+    if (typeof record.text === "string") return record.text;
+    if (typeof record.content === "string") return record.content;
+    if (typeof record.summary === "string") return record.summary;
+  }
+  return "";
+}
+
+function mapNativeCandidate(
+  candidate: MindcoreCandidate,
+  scope: "hub" | "factory",
+  factoryIdValue: string | undefined,
+  principal: string,
+): SceneMemoryCandidateIR {
+  const proposed =
+    typeof candidate.proposed === "object" &&
+    candidate.proposed !== null &&
+    !Array.isArray(candidate.proposed)
+      ? (candidate.proposed as Record<string, unknown>)
+      : null;
+  const kind =
+    typeof proposed?.kind === "string" && proposed.kind.length > 0 ? proposed.kind : "memory";
+  const consumedOutcome =
+    typeof candidate.consumedBy === "object" &&
+    candidate.consumedBy !== null &&
+    !Array.isArray(candidate.consumedBy)
+      ? (candidate.consumedBy as Record<string, unknown>).outcome
+      : candidate.consumedBy;
+  const status: SceneMemoryCandidateIR["status"] =
+    candidate.status === "pending"
+      ? "pending"
+      : consumedOutcome === "promoted"
+        ? "promoted"
+        : "dropped";
+  const summary = candidateProposedText(candidate.proposed);
+  return {
+    id: candidate.candidateId,
+    scope,
+    ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+    summary: (summary.length > 0 ? summary : candidate.candidateId).slice(0, 200),
+    kind,
+    principal,
+    source: "mindcore",
+    status,
+  };
+}
+
 function formatChiefRecallContext(pack: MindcoreContextPack): string {
   const lines: string[] = [];
   for (const record of pack.records) {
@@ -1326,7 +1421,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
       const candidateIds = extractCapturedCandidateIds(captured.value);
       const storeHandle = db;
-      if (candidateIds.length > 0 && storeHandle !== null) {
+      // Native listCandidates is authoritative; the shadow table is legacy fallback only.
+      if (
+        candidateIds.length > 0 &&
+        storeHandle !== null &&
+        typeof handle.listCandidates !== "function"
+      ) {
         const createdAt = new Date(now()).toISOString();
         const summary = content.slice(0, 200);
         for (const candidateId of candidateIds) {
@@ -1383,41 +1483,62 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       };
     }
     const storeHandle = db;
-    if (storeHandle === null) {
-      return {
-        ok: false,
-        code: "UNAVAILABLE",
-        message: "The Hub store is not mounted.",
-        promoted: 0,
-        promotedIds: [],
-      };
-    }
     const promotedIds: string[] = [];
     try {
       const ids: string[] = [];
       const seen = new Set<string>();
-      for (const row of listHubMindCandidates(storeHandle, handle.mindId, "pending")) {
-        if (!seen.has(row.candidate_id)) {
-          seen.add(row.candidate_id);
-          ids.push(row.candidate_id);
+      const native = await readNativeCandidates(handle, "pending");
+      if (native !== null) {
+        if (!native.ok) {
+          report("hub chief absorb list failed", native.code);
+          return {
+            ok: false,
+            code: native.code,
+            message: native.message,
+            promoted: 0,
+            promotedIds: [],
+          };
         }
-      }
-      const listed = await handle.listProfileRecords();
-      if (!listed.ok) {
-        report("hub chief absorb list failed", listed.code);
-        return {
-          ok: false,
-          code: listed.code,
-          message: listed.message,
-          promoted: 0,
-          promotedIds: [],
-        };
-      }
-      for (const record of listed.value) {
-        if (record.status !== "pending") continue;
-        if (!seen.has(record.recordId)) {
-          seen.add(record.recordId);
-          ids.push(record.recordId);
+        for (const candidate of native.value.candidates) {
+          if (candidate.status !== "pending") continue;
+          if (!seen.has(candidate.candidateId)) {
+            seen.add(candidate.candidateId);
+            ids.push(candidate.candidateId);
+          }
+        }
+      } else {
+        if (storeHandle === null) {
+          return {
+            ok: false,
+            code: "UNAVAILABLE",
+            message: "The Hub store is not mounted.",
+            promoted: 0,
+            promotedIds: [],
+          };
+        }
+        for (const row of listHubMindCandidates(storeHandle, handle.mindId, "pending")) {
+          if (!seen.has(row.candidate_id)) {
+            seen.add(row.candidate_id);
+            ids.push(row.candidate_id);
+          }
+        }
+        const listed = await handle.listProfileRecords();
+        if (!listed.ok) {
+          report("hub chief absorb list failed", listed.code);
+          return {
+            ok: false,
+            code: listed.code,
+            message: listed.message,
+            promoted: 0,
+            promotedIds: [],
+          };
+        }
+        for (const record of listed.value) {
+          if (record.status !== "pending") continue;
+          if (!seen.has(record.recordId)) {
+            seen.add(record.recordId);
+            ids.push(record.recordId);
+          }
         }
       }
       for (const candidateId of ids) {
@@ -1431,8 +1552,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             promotedIds,
           };
         }
-        setHubMindCandidateStatus(storeHandle, candidateId, "promoted");
+        if (storeHandle !== null) setHubMindCandidateStatus(storeHandle, candidateId, "promoted");
         promotedIds.push(candidateId);
+      }
+      if (native !== null && native.value.truncated) {
+        return {
+          ok: false,
+          code: "UNAVAILABLE",
+          message: `待审候选分页超过单次归并上限（${CANDIDATE_LIST_MAX_PAGES} 页），本次仅归并前 ${promotedIds.length} 条，请稍后重试以继续。`,
+          promoted: promotedIds.length,
+          promotedIds,
+        };
       }
       return { ok: true, promoted: promotedIds.length, promotedIds };
     } catch (cause) {
@@ -3039,8 +3169,41 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const listed = await mind.listProfileRecords();
         if (!listed.ok) report("scene snapshot mind read failed", listed.code);
         const records = listed.ok ? listed.value : [];
-        const pending = records.filter((record) => record.status === "pending");
         const remembered = records.filter((record) => record.status !== "pending");
+        const native = await readNativeCandidates(mind, undefined, SCENE_CANDIDATE_MAX_PAGES);
+        if (native !== null) {
+          if (!native.ok) report("scene snapshot mind read failed", native.code);
+          else if (native.value.truncated) {
+            report("scene snapshot mind read truncated", SCENE_CANDIDATE_MAX_PAGES);
+          }
+          const nativeCandidates = native.ok
+            ? native.value.candidates.map((candidate) =>
+                mapNativeCandidate(candidate, scope, factoryIdValue, mind.principalId),
+              )
+            : [];
+          const pendingCandidates = nativeCandidates.filter(
+            (candidate) => candidate.status === "pending",
+          );
+          const candidates = [
+            ...pendingCandidates,
+            ...nativeCandidates.filter((candidate) => candidate.status !== "pending"),
+          ].slice(0, 20);
+          memories.push({
+            scope,
+            ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+            label: mind.mindId,
+            rev: 0,
+            rememberedCount: remembered.length,
+            pendingCount: pendingCandidates.length,
+            notes: remembered
+              .slice(0, 5)
+              .map((record) => (record.summary ?? record.content).slice(0, 200)),
+            candidates,
+            liveConnected: true,
+          });
+          return;
+        }
+        const pending = records.filter((record) => record.status === "pending");
         const candidateMap = new Map<string, SceneMemoryCandidateIR>();
         for (const record of pending.slice(0, 20)) {
           candidateMap.set(record.recordId, {
