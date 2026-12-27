@@ -87,7 +87,7 @@
 { "appVersion": "0.1.0" }
 ```
 
-`src/release-lock.ts` 在模块初始化时读取一次并导出冻结对象 `APP_RELEASE_LOCK`（`Object.freeze({ appVersion })`）。`parseReleaseLock` 只接受一个非数组对象且只含 `appVersion` 一个键；`appVersion` 必须匹配正则 `^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`（精确 `x.y.z`，允许预发布后缀）。文件不可读、非合法 JSON、非对象、缺失字段、含未知键或版本格式不精确时均抛出 `Error`，错误消息以 `RELEASE_LOCK_INVALID:` 开头且不泄漏底层文件系统错误原文。原生更新模块在编译时通过 `include_str!` 嵌入同一个 `release-lock.json`。
+`src/release-lock.ts` 在模块初始化时读取一次并导出冻结对象 `APP_RELEASE_LOCK`（`Object.freeze({ appVersion })`）。`parseReleaseLock` 只接受一个非数组对象且只含 `appVersion` 一个键；`appVersion` 必须匹配正则 `^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`（精确 `x.y.z`，允许预发布后缀）。文件不可读、非合法 JSON、非对象、缺失字段、含未知键或版本格式不精确时均抛出 `Error`，消息格式为 `RELEASE_LOCK_INVALID: <source>: <detail>`；其中文件不可读与非合法 JSON 的 `<detail>` 分别为 `unreadable:` 与 `not JSON:` 后接底层 `error.message` 原文，其余校验使用 `not an object`、`unknown keys: ...` 与 `appVersion must be an exact version, got ...` 等固定描述。原生更新模块在编译时通过 `include_str!` 嵌入同一个 `release-lock.json`。
 
 ## 桌面端进程内挂载方式
 
