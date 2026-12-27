@@ -350,7 +350,9 @@ export interface SingleProcessHub {
   readConversation(factoryId: FactoryId): Promise<ConversationSnapshot | null>;
   sendMessage(factoryId: FactoryId, text: string): Promise<TurnAdmission>;
   sendChiefMessage?(text: string): Promise<TurnAdmission>;
+  listChiefMessages?(): readonly ConversationEntry[];
   readChiefConversation?(): Promise<ConversationSnapshot | null>;
+  cancelChiefTurn?(): Promise<void>;
   cancelTurn(factoryId: FactoryId): Promise<void>;
   listAlarms(): readonly ForemanAlarm[];
   acknowledgeAlarm(alarmId: string): boolean;
@@ -579,6 +581,22 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
 
 const CHIEF_HISTORY_LIMIT = 20;
 const CHIEF_RECALL_MAX_BYTES = 8_192;
+const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
+const CHIEF_TURN_EVENT_FACTORY_ID = "hub";
+
+/** Resolves a chief dispatch intent by id/name, else the only factory; never guesses among several. */
+function resolveDefaultChiefDispatchTarget(
+  intent: ForemanIntent,
+  factories: readonly Factory[],
+): FactoryId | null {
+  const requested = intent.cellId.trim();
+  const lowered = requested.toLowerCase();
+  const match = factories.find(
+    (factory) => factory.id === requested || factory.name.trim().toLowerCase() === lowered,
+  );
+  if (match !== undefined) return match.id;
+  return factories.length === 1 ? factories[0]!.id : null;
+}
 
 function formatChiefRecallContext(pack: MindcoreContextPack): string {
   const lines: string[] = [];
@@ -963,6 +981,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       bus.emit({ type: "foreman.episode", event });
     } catch (cause) {
       report("foreman episode emit failed", cause);
+    }
+  };
+
+  const emitChiefTurn = (status: "completed" | "failed" | "cancelled"): void => {
+    try {
+      bus.emit({ type: "foreman.turn", factoryId: CHIEF_TURN_EVENT_FACTORY_ID, status });
+    } catch (cause) {
+      report("hub chief turn emit failed", cause);
     }
   };
 
@@ -2147,6 +2173,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     turnId: string,
     userText: string,
   ): Promise<void> => {
+    let outcome: "completed" | "failed" | "cancelled" = "completed";
     try {
       const collect = async (
         input: string,
@@ -2157,7 +2184,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         });
         return { result, text };
       };
-      const failTurn = (detail: string): void => {
+      const failTurn = (detail: string, code?: string): void => {
+        outcome = code === "CANCELLED" ? "cancelled" : "failed";
         if (disposed) return;
         const handle = db;
         if (handle === null) return;
@@ -2171,7 +2199,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       let turn = await collect(prompt);
       if (disposed) return;
       if (!turn.result.ok) {
-        failTurn(turn.result.message);
+        failTurn(turn.result.message, turn.result.code);
         return;
       }
       let reply = turn.text;
@@ -2182,7 +2210,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         turn = await collect(buildRepairPrompt(parsed));
         if (disposed) return;
         if (!turn.result.ok) {
-          failTurn(turn.result.message);
+          failTurn(turn.result.message, turn.result.code);
           return;
         }
         reply = turn.text;
@@ -2192,12 +2220,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const handle = db;
       if (handle === null) return;
       const visibleText = stripIntentBlocks(reply);
+      const replyText = visibleText.length > 0 ? visibleText : CHIEF_INTENT_ONLY_FALLBACK;
       appendChiefMessage(handle, {
         role: "foreman",
-        text: visibleText,
+        text: replyText,
         occurredAt: new Date(now()).toISOString(),
       });
-      await captureChiefReply(userText, visibleText, turnId);
+      await captureChiefReply(userText, replyText, turnId);
       if (!parsed.ok) {
         if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
         return;
@@ -2206,18 +2235,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       const intent = parsed.intent;
       let resolvedFactory: FactoryId | null = null;
       try {
-        resolvedFactory = options.resolveChiefDispatchTarget?.(intent) ?? null;
-        if (resolvedFactory === null) {
-          const requested = intent.cellId.trim();
-          const lowered = requested.toLowerCase();
-          const match = store
-            .listFactories()
-            .find(
-              (factory) =>
-                factory.id === requested || factory.name.trim().toLowerCase() === lowered,
-            );
-          resolvedFactory = match?.id ?? null;
-        }
+        resolvedFactory =
+          options.resolveChiefDispatchTarget?.(intent) ??
+          resolveDefaultChiefDispatchTarget(intent, store.listFactories());
         if (resolvedFactory === null) {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
@@ -2245,6 +2265,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         onAlarm("IO_FAILED", resolvedFactory ?? undefined);
       }
     } catch (cause) {
+      outcome = "failed";
       if (!disposed) {
         const handle = db;
         if (handle !== null) {
@@ -2262,6 +2283,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
     } finally {
       chiefInFlight = false;
+      if (!disposed) emitChiefTurn(outcome);
     }
   };
 
@@ -2611,6 +2633,16 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       return turn({ factoryId, turnId, text: trimmed });
     },
     sendChiefMessage: (text) => admitChiefTurn(text, "user"),
+    listChiefMessages: () => {
+      const handle = db;
+      if (handle === null) return [];
+      try {
+        return listChiefMessages(handle);
+      } catch (cause) {
+        report("hub chief messages read failed", cause);
+        return [];
+      }
+    },
     readChiefConversation: async () => {
       await ready;
       const handle = db;
@@ -2625,6 +2657,24 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         entries,
         turn: { inFlight: chiefInFlight, humanSequence },
       };
+    },
+    cancelChiefTurn: async () => {
+      const session = chiefSession;
+      if (session !== null) {
+        try {
+          session.cancel();
+        } catch (cause) {
+          report("hub chief cancel failed", cause);
+        }
+      }
+      const pending = chiefTurn;
+      if (pending !== null) {
+        try {
+          await pending;
+        } catch (cause) {
+          report("hub chief cancel failed", cause);
+        }
+      }
     },
     cancelTurn: async (factoryId) => {
       await episodes?.cancelTurn?.(factoryId);

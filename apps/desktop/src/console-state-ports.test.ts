@@ -1,0 +1,122 @@
+import { expect, test } from "nsh/test";
+import { createDefaultV3Ports, type MindcoreNodeSnapshot } from "./console-state-ports";
+
+const hubMind = (): MindcoreNodeSnapshot => ({
+  id: "mind:hub",
+  factoryId: "hub",
+  label: "mind:hub",
+  rev: 1,
+  cognitionCount: 1,
+  cognitionNotes: ["先跑单测再提交"],
+  candidates: [
+    {
+      id: "cand-hub-1",
+      principal: "hub-chief",
+      source: "mindcore",
+      kind: "conversation",
+      text: "user: 记住偏好\nassistant: 好的",
+      status: "pending",
+    },
+    {
+      id: "cand-hub-2",
+      principal: "hub-chief",
+      source: "mindcore",
+      kind: "conversation",
+      text: "user: 再记一条\nassistant: 好的",
+      status: "pending",
+    },
+  ],
+  liveConnected: true,
+});
+
+test("hub scope review and absorbAll resolve hub.hubMind with the factory mind contract", async () => {
+  const reviews: unknown[] = [];
+  const absorbs: unknown[] = [];
+  const hubHandle = {
+    mindId: "hub",
+    principalId: "hub-chief",
+    async review(request: unknown) {
+      reviews.push(request);
+      return { ok: true as const, value: {} };
+    },
+    async absorb(request: unknown) {
+      absorbs.push(request);
+      return { ok: true as const, value: {} };
+    },
+  };
+  const fakeHub = {
+    hubMind: () => hubHandle,
+    factoryMind: () => null,
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({
+    hub: fakeHub,
+    initialMinds: { hub: hubMind() },
+  });
+
+  const promoted = await ports.mindcore.review("hub", "cand-hub-1", "promote");
+  expect(reviews).toEqual([{ candidateId: "cand-hub-1", decision: "promote" }]);
+  expect(promoted.ok).toBe(true);
+  expect(promoted.connected).toBe(true);
+  expect(promoted.persisted).toBe(true);
+  expect(promoted.snapshot?.rev).toBe(2);
+  expect(promoted.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
+    "promoted",
+  );
+
+  const absorbed = await ports.mindcore.absorbAll("hub");
+  expect(absorbed.ok).toBe(true);
+  expect(absorbed.persisted).toBe(true);
+  expect(absorbed.snapshot?.candidates.every((item) => item.status === "promoted")).toBe(true);
+  expect(absorbed.snapshot?.rev).toBe(3);
+  expect(absorbs).toEqual([{ candidateIds: ["cand-hub-2"] }]);
+});
+
+test("hub scope absorbAll reads pending candidate ids from the live handle when no snapshot is seeded", async () => {
+  const absorbs: unknown[] = [];
+  const hubHandle = {
+    mindId: "hub",
+    principalId: "hub-chief",
+    async listProfileRecords() {
+      return {
+        ok: true as const,
+        value: [
+          { recordId: "cand-live-1", content: "待归并一", status: "pending" },
+          { recordId: "cand-live-2", content: "待归并二", status: "pending" },
+          { recordId: "rec-1", content: "已记住", status: "promoted" },
+        ],
+      };
+    },
+    async absorb(request: unknown) {
+      absorbs.push(request);
+      return { ok: true as const, value: {} };
+    },
+  };
+  const fakeHub = {
+    hubMind: () => hubHandle,
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const absorbed = await ports.mindcore.absorbAll("hub");
+  expect(absorbs).toEqual([{ candidateIds: ["cand-live-1", "cand-live-2"] }]);
+  expect(absorbed.ok).toBe(true);
+  expect(absorbed.connected).toBe(true);
+  expect(absorbed.persisted).toBe(true);
+});
+
+test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {
+  const fakeHub = {
+    hubMind: () => null,
+  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  const ports = createDefaultV3Ports({
+    hub: fakeHub,
+    initialMinds: { hub: hubMind() },
+  });
+  const dropped = await ports.mindcore.review("hub", "cand-hub-1", "drop");
+  expect(dropped.ok).toBe(true);
+  expect(dropped.connected).toBe(false);
+  expect(dropped.persisted).toBe(false);
+  expect(dropped.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
+    "dropped",
+  );
+});

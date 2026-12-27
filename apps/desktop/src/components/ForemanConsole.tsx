@@ -3,7 +3,10 @@ import { Button, Input } from "nsh/base";
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { WorkerSnapshot } from "../../../../packages/hub/src/bus.ts";
-import type { ConversationSnapshot } from "../../../../packages/hub/src/foreman-conversation.ts";
+import type {
+  ConversationEntry,
+  ConversationSnapshot,
+} from "../../../../packages/hub/src/foreman-conversation.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
 import type {
   ExternalBrainModel,
@@ -49,7 +52,14 @@ import {
   type L2ResolvedRecord,
 } from "../console-state-v3";
 import { bossRoleLabel, bossStatusLabel, navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
-import { PET_CUE_LABELS, actorTakeoverKeys, formatSceneElapsed, petCueFromSceneEvent, projectSceneIr } from "../console-state-scene";
+import {
+  PET_CUE_LABELS,
+  actorTakeoverKeys,
+  formatSceneElapsed,
+  hydrateMindsFromScene,
+  petCueFromSceneEvent,
+  projectSceneIr,
+} from "../console-state-scene";
 import type { PetCue, FactorySceneIR, SceneActorIR, SceneEventIR } from "./scene-ir-contract";
 import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
@@ -179,6 +189,8 @@ function engineAlertDisplayText(raw: string): string {
 const NARROW_BREAKPOINT = 900;
 const MAX_GATE_EVENTS = 50;
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
+const CHIEF_TURN_FACTORY_ID = "hub";
+const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
 
 const NAV_TABS: readonly { readonly id: ConsoleViewId }[] = [
   { id: "canvas" },
@@ -260,6 +272,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const settingsNotice = signal<string | null>(null);
   const workingIds = signal<ReadonlySet<string>>(new Set());
   const streamingText = signal<Readonly<Record<string, string>>>({});
+  const chiefMessages = signal<readonly ConversationEntry[]>([]);
+  const chiefTurnInFlight = signal(false);
   const foreman = signal<ForemanState>(createForemanState([]));
 
   const gateSources = signal<readonly GateEventSource[]>([]);
@@ -408,7 +422,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     try {
       const snapshot = await getSceneSnapshot.call(hub);
       if (stale() || props.hub !== hub || snapshot === null) return;
-      untracked(() => sceneSnapshot.set(snapshot));
+      untracked(() => {
+        sceneSnapshot.set(snapshot);
+        const hydrated = hydrateMindsFromScene(snapshot.memories);
+        if (Object.keys(hydrated).length > 0) {
+          mindsByFactory.set({ ...mindsByFactory(), ...hydrated });
+        }
+      });
     } catch {
       // Fall back to projectSceneIr when the optional hub snapshot is unavailable.
     }
@@ -553,6 +573,27 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       }),
     );
     if (stale() || props.hub !== hub) return;
+    let nextChief: readonly ConversationEntry[] = [];
+    let nextChiefInFlight: boolean | null = null;
+    if (typeof hub.listChiefMessages === "function") {
+      try {
+        nextChief = hub.listChiefMessages();
+      } catch {
+        nextChief = [];
+      }
+    }
+    if (typeof hub.readChiefConversation === "function") {
+      try {
+        const chief = await hub.readChiefConversation();
+        if (chief !== null) {
+          if (typeof hub.listChiefMessages !== "function") nextChief = chief.entries;
+          nextChiefInFlight = chief.turn.inFlight;
+        }
+      } catch {
+        // Keep the listed chief messages when the conversation read fails.
+      }
+    }
+    if (stale() || props.hub !== hub) return;
     let nextPinned: readonly OpenUISurfaceItem[] = [];
     if (typeof hub.listCanvasSurfaces === "function") {
       try {
@@ -568,6 +609,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       conversations.set(nextConversations);
       workersByFactory.set(nextWorkers);
       repoLabelsByFactory.set(nextRepoLabels);
+      chiefMessages.set(nextChief);
+      if (nextChiefInFlight !== null) chiefTurnInFlight.set(nextChiefInFlight);
       pinnedSurfaces.set(nextPinned);
       rebuild();
     });
@@ -620,6 +663,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const hub = props.hub;
     untracked(() => {
       streamingText.set({});
+      chiefMessages.set([]);
+      chiefTurnInFlight.set(false);
       activityRows.set({});
       gateSources.set([]);
       workersByFactory.set({});
@@ -691,6 +736,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const off = hub.bus.onAny((event) => {
       if (stale) return;
       const at = formatClockTime(Date.now());
+      if (event.type === "foreman.turn" && event.factoryId === CHIEF_TURN_FACTORY_ID) {
+        untracked(() => chiefTurnInFlight.set(false));
+        void loadSnapshot(hub, isStale);
+        return;
+      }
       if (event.type === "foreman.frame") {
         const { factoryId, frame } = event;
         untracked(() => {
@@ -927,6 +977,33 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const byId = factoriesById();
     const pinnedIdSet = new Set(pinnedSurfaces().map((item) => item.surfaceId));
     const dismissedSet = new Set(dismissedSurfaceIds());
+    const chiefName = assistantName();
+    for (const entry of chiefMessages()) {
+      if (entry.role === "foreman") {
+        const stripped = stripMstarIntentBlock(entry.text).trim();
+        items.push({
+          id: `chief-${entry.sequence}`,
+          at: safeClockTime(entry.occurredAt),
+          sortAtMs: Date.parse(entry.occurredAt),
+          sender: chiefName,
+          title: "回复",
+          text: stripped.length > 0 ? stripped : CHIEF_INTENT_ONLY_FALLBACK,
+          factoryId: CHIEF_TURN_FACTORY_ID,
+          targetNodeId: null,
+        });
+      } else if (entry.role === "turn-failed") {
+        items.push({
+          id: `chief-${entry.sequence}`,
+          at: safeClockTime(entry.occurredAt),
+          sortAtMs: Date.parse(entry.occurredAt),
+          sender: chiefName,
+          title: "回复未完成",
+          text: "本轮回复未完成，可继续留言或检查告警。",
+          factoryId: CHIEF_TURN_FACTORY_ID,
+          targetNodeId: null,
+        });
+      }
+    }
     for (const [factoryId, snapshot] of Object.entries(conversations())) {
       const factoryName = byId[factoryId]?.name ?? factoryId;
       for (const entry of snapshot.entries) {
@@ -1004,6 +1081,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const userMessages = (): readonly HubAssistantUserItem[] => {
     const items: HubAssistantUserItem[] = [];
+    for (const entry of chiefMessages()) {
+      if (entry.role !== "human") continue;
+      const displayText = stripMstarIntentBlock(entry.text);
+      if (displayText.trim() === "") continue;
+      items.push({
+        id: `chief-u-${entry.sequence}`,
+        at: safeClockTime(entry.occurredAt),
+        sortAtMs: Date.parse(entry.occurredAt),
+        text: displayText,
+        factoryId: CHIEF_TURN_FACTORY_ID,
+        sender: "user",
+      });
+    }
     for (const [factoryId, snapshot] of Object.entries(conversations())) {
       for (const entry of snapshot.entries) {
         if (entry.role === "human") {
@@ -1132,6 +1222,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return workingIds().size > 0;
   };
 
+  const isComposerBusy = () => isAnyFactoryWorking() || chiefTurnInFlight();
+
   const activeHandoffHeader = (): HandoffHeaderRecord | null => {
     const hub = props.hub;
     const factoryId = selected()?.factoryId ?? factories()[0]?.id ?? null;
@@ -1257,6 +1349,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const inspectedMind = (): MindcoreNodeSnapshot | null => {
     const factoryId = selectedMindFactoryId() ?? inspectedNode()?.factoryId ?? null;
     if (factoryId === null) return null;
+    if (factoryId === "hub") return mindsByFactory()["hub"] ?? null;
     return clusters().find((cluster) => cluster.id === factoryId)?.mind ?? null;
   };
 
@@ -1281,7 +1374,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const anyMindLive = () =>
-    factories().some((factory) => isFactoryMindConnected(props.hub, factory.id));
+    factories().some((factory) => isFactoryMindConnected(props.hub, factory.id)) ||
+    isFactoryMindConnected(props.hub, "hub");
 
   const globalAlarms = () =>
     alarms().filter((alarm) => alarm.factoryId === null && alarm.acknowledgedAt === null);
@@ -1363,6 +1457,16 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const openInspector = (nodeId: string, mode: "brief" | "mind"): void => {
     externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
+    if (mode === "mind" && (nodeId === "hub" || nodeId === "mind:hub")) {
+      if (mindsByFactory()["hub"] === undefined) return;
+      selectedMindFactoryId.set("hub");
+      selectedNodeId.set(null);
+      inspectorMode.set("mind");
+      inspectorOpen.set(true);
+      activeView.set("canvas");
+      if (isNarrow()) hubOpen.set(false);
+      return;
+    }
     const list = clusters();
     if (mode === "mind") {
       const cluster =
@@ -1526,7 +1630,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (text === "") return;
     const hub = props.hub;
     const targetFactoryId = selected()?.factoryId ?? factories()[0]?.id ?? null;
-    if (hub === null || targetFactoryId === null) {
+    const sendChief =
+      hub !== null && typeof hub.sendChiefMessage === "function"
+        ? hub.sendChiefMessage.bind(hub)
+        : null;
+    if (hub === null || (sendChief === null && targetFactoryId === null)) {
       localMsgSeq += 1;
       const nowMs = Date.now();
       localMessages.set([
@@ -1552,6 +1660,30 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       composerStatus.set("尚未创建工厂，消息仅保留在当前会话");
       return;
     }
+
+    if (sendChief !== null) {
+      untracked(() => chiefTurnInFlight.set(true));
+      try {
+        const admission = await sendChief(text);
+        if (disposed || props.hub !== hub) return;
+        if (admission.status === "admitted" || admission.status === "duplicate") {
+          hubDraft.set("");
+          composerStatus.set(`已提交给${assistantName()}`);
+        } else {
+          untracked(() => chiefTurnInFlight.set(false));
+          composerStatus.set(
+            refusalText(admission.status === "busy" ? "busy" : admission.reason),
+          );
+        }
+        await loadSnapshot(hub, isDisposed);
+      } catch {
+        if (disposed || props.hub !== hub) return;
+        untracked(() => chiefTurnInFlight.set(false));
+        composerStatus.set("发送未完成，请稍后重试");
+      }
+      return;
+    }
+    if (targetFactoryId === null) return;
 
     untracked(() => {
       const nextWorking = new Set(workingIds());
@@ -1631,7 +1763,31 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   };
 
+  const cancelChiefTurn = async (): Promise<void> => {
+    const hub = props.hub;
+    if (hub === null || typeof hub.cancelChiefTurn !== "function") return;
+    try {
+      await hub.cancelChiefTurn();
+    } catch {
+      if (disposed || props.hub !== hub) return;
+      composerStatus.set("停止生成失败，请稍后重试");
+      return;
+    }
+    if (disposed || props.hub !== hub) return;
+    await loadSnapshot(hub, isDisposed);
+    if (disposed || props.hub !== hub) return;
+    if (chiefTurnInFlight()) {
+      composerStatus.set("停止请求已发送，等待当前轮次结束");
+      return;
+    }
+    untracked(() => chiefTurnInFlight.set(false));
+  };
+
   const activeCancelHandler = (): (() => void) | undefined => {
+    const hub = props.hub;
+    if (chiefTurnInFlight() && hub !== null && typeof hub.cancelChiefTurn === "function") {
+      return () => void cancelChiefTurn();
+    }
     const factoryId = selected()?.factoryId;
     if (factoryId === undefined || !isAnyFactoryWorking()) return undefined;
     return () => void cancelTurn(factoryId);
@@ -1912,6 +2068,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (res.snapshot !== null) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
     }
+    if (hub !== null) await loadSnapshot(hub, isDisposed);
   };
 
   const handleAbsorbAll = async (factoryId: string): Promise<void> => {
@@ -1922,6 +2079,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (res.snapshot !== null) {
       mindsByFactory.set({ ...mindsByFactory(), [factoryId]: res.snapshot });
     }
+    if (hub !== null) await loadSnapshot(hub, isDisposed);
   };
 
   const refreshPinnedSurfaces = (hub: SingleProcessHub): void => {
@@ -2862,7 +3020,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     l2Cards={l2Cards()}
                     userMessages={userMessages()}
                     draft={hubDraft()}
-                    sending={isAnyFactoryWorking()}
+                    sending={isComposerBusy()}
                     composerStatus={composerStatus() ?? undefined}
                     highlightedL2Id={highlightedL2Id()}
                     quickChips={QUICK_CHIPS}
@@ -2904,7 +3062,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     l2Cards={l2Cards()}
                     userMessages={userMessages()}
                     draft={hubDraft()}
-                    sending={isAnyFactoryWorking()}
+                    sending={isComposerBusy()}
                     composerStatus={composerStatus() ?? undefined}
                     highlightedL2Id={highlightedL2Id()}
                     quickChips={QUICK_CHIPS}

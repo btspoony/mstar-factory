@@ -460,8 +460,12 @@ export function isFactoryMindConnected(
   hub: SingleProcessHub | null | undefined,
   factoryId: string,
 ): boolean {
-  if (hub == null || typeof hub.factoryMind !== "function") return false;
+  if (hub == null) return false;
   try {
+    if (factoryId === "hub") {
+      return typeof hub.hubMind === "function" && hub.hubMind() != null;
+    }
+    if (typeof hub.factoryMind !== "function") return false;
     return hub.factoryMind(factoryId as FactoryId) != null;
   } catch {
     return false;
@@ -933,8 +937,12 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
   };
 
   const resolveFactoryMind = (factoryId: string): MindcoreHandlePort | null => {
-    if (hub === null || typeof hub.factoryMind !== "function") return null;
+    if (hub === null) return null;
     try {
+      if (factoryId === "hub") {
+        return typeof hub.hubMind === "function" ? (hub.hubMind() ?? null) : null;
+      }
+      if (typeof hub.factoryMind !== "function") return null;
       return hub.factoryMind(factoryId as FactoryId) ?? null;
     } catch {
       return null;
@@ -1058,7 +1066,7 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       const handle = resolveFactoryMind(factoryId);
       const liveConnected = handle !== null;
       const current = mindState.get(factoryId);
-      const pendingIds =
+      let pendingIds =
         current?.candidates
           .filter((item) => item.status === "pending")
           .map((item) => item.id) ?? [];
@@ -1073,6 +1081,18 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
               message: "实时项目偏好接口缺少批量归并能力，本次操作未生效。",
               snapshot: currentClone,
             };
+          }
+          if (pendingIds.length === 0 && typeof handle.listProfileRecords === "function") {
+            try {
+              const listed = await handle.listProfileRecords();
+              if (listed.ok) {
+                pendingIds = listed.value
+                  .filter((record) => record.status === "pending")
+                  .map((record) => record.recordId);
+              }
+            } catch {
+              // Keep the snapshot-derived candidate list when the live read fails.
+            }
           }
           const res = await handle.absorb({ candidateIds: pendingIds });
           if (!res.ok) {

@@ -944,6 +944,118 @@ test("scene snapshot decision bundleId and prRef render in Layer 2 expert detail
   expect(expertBody).toContain("prRef #42");
 });
 
+test("zero-factory composer sends to resident chief and refreshes timeline when the turn completes", async () => {
+  const app = await openWide();
+  expect(app.shows("id:scene-empty")).toBe(true);
+
+  await app.paste("id:hub-composer-input", { text: "自然完成" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("\n").includes("已提交给小星"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:hub-composer-input")).toBe("");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("已整理完成，可以继续留言。")),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:scene-empty")).toBe(true);
+  expectCleanCopy(app.texts());
+});
+
+test("chief messages render chronologically and intent-only or failed turns use natural copy", async () => {
+  const app = await openWide();
+
+  await app.paste("id:hub-composer-input", { text: "快答第一问" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("收到：快答第一问")),
+    { timeout: 10000 },
+  );
+
+  await app.paste("id:hub-composer-input", { text: "快答第二问" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("收到：快答第二问")),
+    { timeout: 10000 },
+  );
+
+  const ordered = app.texts();
+  const firstAsk = ordered.indexOf("快答第一问");
+  const firstReply = ordered.findIndex((text) => text.includes("收到：快答第一问"));
+  const secondAsk = ordered.indexOf("快答第二问");
+  const secondReply = ordered.findIndex((text) => text.includes("收到：快答第二问"));
+  expect(firstAsk).toBeGreaterThanOrEqual(0);
+  expect(firstReply).toBeGreaterThan(firstAsk);
+  expect(secondAsk).toBeGreaterThan(firstReply);
+  expect(secondReply).toBeGreaterThan(secondAsk);
+
+  await app.paste("id:hub-composer-input", { text: "仅意图回复" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("已收到，正在安排…")),
+    { timeout: 10000 },
+  );
+  const fallbackText = app.texts().join("\n");
+  expect(fallbackText).not.toContain("mstar-intent");
+  expect(fallbackText).not.toContain("CHIEF_SECRET_INTENT");
+  expect(fallbackText).not.toContain("safe-note-tag");
+
+  await app.paste("id:hub-composer-input", { text: "立即失败" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("本轮回复未完成，可继续留言或检查告警。")),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("hub mind candidates hydrate from scene snapshot and promote or absorb persist remembered records", async () => {
+  const app = await openWide();
+  await app.press("id:harness-mind-hub");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-hub-local"), { timeout: 10000 });
+
+  await app.paste("id:hub-composer-input", { text: "记住：发布前先跑单测" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("好的，我记下了。")),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("1 条新经验等你点头"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:scene-memory-select-hub-local");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("发布前先跑单测"),
+    { timeout: 10000 },
+  );
+  await app.press("id:cand-promote-cand-hub-1");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("已记住的偏好与判断（1 条）"),
+    { timeout: 10000 },
+  );
+
+  await app.paste("id:hub-composer-input", { text: "记住：提交前检查变更" });
+  await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
+  await app.press("id:hub-composer-send");
+  await app.waitUntil(() => app.enabled("id:mind-absorb-all"), { timeout: 10000 });
+  await app.press("id:mind-absorb-all");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("已记住的偏好与判断（2 条）"),
+    { timeout: 10000 },
+  );
+  expect(app.texts().join("\n")).toContain("已记住 2 条你的偏好");
+});
+
 test("fallback projectSceneIr decision never fabricates bundleId or prRef in Layer 2", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "回退拍板工厂");

@@ -6,6 +6,7 @@ import type { MindcoreNodeSnapshot } from "./console-state-ports";
 import {
   PET_CUE_LABELS,
   bossMachineName,
+  hydrateMindsFromScene,
   petCueFromSceneEvent,
   petCueFromSceneEvents,
   projectSceneIr,
@@ -292,6 +293,65 @@ test("projectSceneIr memory projection uses resolved map key when snapshot facto
   for (const candidate of memory?.candidates ?? []) {
     expect(candidate.factoryId).toBe("f-from-key");
   }
+});
+
+test("hydrateMindsFromScene maps hub and factory memories into console mind snapshots", () => {
+  const hydrated = hydrateMindsFromScene([
+    {
+      scope: "hub",
+      label: "mind:hub",
+      rev: 4,
+      rememberedCount: 2,
+      pendingCount: 1,
+      notes: ["发布前先跑单测", "提交前检查变更"],
+      candidates: [
+        {
+          id: "cnd-hub-1",
+          scope: "hub",
+          summary: "user: 记住偏好\nassistant: 好的",
+          kind: "conversation",
+          principal: "hub-chief",
+          source: "mindcore",
+          status: "pending",
+        },
+      ],
+      liveConnected: true,
+    },
+    {
+      scope: "factory",
+      factoryId: "f-alpha",
+      label: "mind:factory:f-alpha",
+      rev: 2,
+      rememberedCount: 1,
+      pendingCount: 0,
+      notes: ["保留窄屏折叠横幅"],
+      candidates: [],
+      liveConnected: false,
+    },
+  ]);
+  expect(Object.keys(hydrated).sort()).toEqual(["f-alpha", "hub"]);
+  expect(hydrated["hub"]).toEqual({
+    id: "mind:hub",
+    factoryId: "hub",
+    label: "mind:hub",
+    rev: 4,
+    cognitionCount: 2,
+    cognitionNotes: ["发布前先跑单测", "提交前检查变更"],
+    candidates: [
+      {
+        id: "cnd-hub-1",
+        principal: "hub-chief",
+        source: "mindcore",
+        kind: "conversation",
+        text: "user: 记住偏好\nassistant: 好的",
+        status: "pending",
+      },
+    ],
+    liveConnected: true,
+  });
+  expect(hydrated["f-alpha"]?.factoryId).toBe("f-alpha");
+  expect(hydrated["f-alpha"]?.cognitionCount).toBe(1);
+  expect(hydrated["f-alpha"]?.liveConnected).toBe(false);
 });
 
 test("projectSceneIr maps node previewUrl onto managed actors and marks MStar View available", () => {

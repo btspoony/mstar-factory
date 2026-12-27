@@ -3,7 +3,11 @@ import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
-import type { ConversationSnapshot } from "../../../../packages/hub/src/foreman-conversation.ts";
+import type {
+  ConversationEntry,
+  ConversationSnapshot,
+} from "../../../../packages/hub/src/foreman-conversation.ts";
+import type { MindcoreHandlePort } from "../../../../packages/hub/src/mindcore-port.ts";
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { CellId, FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
@@ -57,6 +61,7 @@ function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
   readonly withPrefixExternalSnapshot?: boolean;
   readonly withDecisionSceneSnapshot?: boolean;
+  readonly withMindSnapshot?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -68,6 +73,122 @@ function createFakeHub(options?: {
   let turnCounter = 0;
   let entrySeq = 0;
   const mountedRepos: AttachedRepo[] = [];
+  const chiefEntries: ConversationEntry[] = [];
+  let chiefInFlight = false;
+  let chiefSeq = 0;
+  let chiefLastHuman: string | null = null;
+  let mindCandidateSeq = 0;
+  const hubMindState = {
+    candidates: [] as {
+      readonly id: string;
+      readonly text: string;
+      readonly principal: string;
+      readonly kind: string;
+      readonly source: string;
+    }[],
+    records: [] as string[],
+  };
+  const unsupportedMind = async () => ({
+    ok: false as const,
+    code: "UNAVAILABLE" as const,
+    message: "unused",
+  });
+  const hubMindHandle: MindcoreHandlePort = {
+    mindId: "hub",
+    principalId: "hub-chief",
+    async capture(request) {
+      mindCandidateSeq += 1;
+      const id = `cand-hub-${mindCandidateSeq}`;
+      hubMindState.candidates.push({
+        id,
+        text: request.content,
+        principal: "hub-chief",
+        kind: request.kind ?? "conversation",
+        source: "mindcore",
+      });
+      return { ok: true, value: { candidateIds: [id] } };
+    },
+    async listProfileRecords() {
+      return {
+        ok: true,
+        value: [
+          ...hubMindState.candidates.map((candidate) => ({
+            recordId: candidate.id,
+            content: candidate.text,
+            kind: candidate.kind,
+            status: "pending",
+          })),
+          ...hubMindState.records.map((content, index) => ({
+            recordId: `rec-hub-${index + 1}`,
+            content,
+            kind: "conversation",
+            status: "promoted",
+          })),
+        ],
+      };
+    },
+    async review(request) {
+      const index = hubMindState.candidates.findIndex(
+        (candidate) => candidate.id === request.candidateId,
+      );
+      if (index < 0) {
+        return { ok: false, code: "NOT_FOUND", message: "candidate missing" };
+      }
+      const [candidate] = hubMindState.candidates.splice(index, 1);
+      if (request.decision === "promote" && candidate !== undefined) {
+        hubMindState.records.push(candidate.text);
+      }
+      return { ok: true, value: undefined };
+    },
+    async absorb(request) {
+      const ids = new Set(request?.candidateIds ?? []);
+      for (let index = hubMindState.candidates.length - 1; index >= 0; index -= 1) {
+        const candidate = hubMindState.candidates[index]!;
+        if (ids.size === 0 || ids.has(candidate.id)) {
+          hubMindState.records.push(candidate.text);
+          hubMindState.candidates.splice(index, 1);
+        }
+      }
+      return { ok: true, value: undefined };
+    },
+    async recallContext() {
+      return {
+        ok: true,
+        value: {
+          records: hubMindState.records.map((content, index) => ({
+            recordId: `rec-hub-${index + 1}`,
+            content,
+          })),
+          knowledge: [],
+        },
+      };
+    },
+    adopt: unsupportedMind,
+    issueGrant: unsupportedMind,
+    listGrants: async () => ({ ok: true, value: [] }),
+    revokeGrant: async () => ({ ok: true, value: undefined }),
+    startIngest: unsupportedMind,
+    ingestStep: unsupportedMind,
+    ingestAnswer: unsupportedMind,
+    ingestStatus: unsupportedMind,
+    runContributions: unsupportedMind,
+    knowledgeListPage: async () => ({ ok: true, value: { entries: [] } }),
+    close: async () => ({ ok: true, value: undefined }),
+  };
+  const pushChief = (
+    role: ConversationEntry["role"],
+    text: string,
+  ): ConversationEntry => {
+    chiefSeq += 1;
+    const entry: ConversationEntry = {
+      sequence: chiefSeq,
+      occurredAt: new Date(Date.now() + chiefSeq).toISOString(),
+      role,
+      text,
+    };
+    chiefEntries.push(entry);
+    return entry;
+  };
 
   const emitFrame = (
     factoryId: string,
@@ -124,6 +245,110 @@ function createFakeHub(options?: {
         turn: { inFlight: working.has(factoryId), humanSequence: null },
       };
     },
+    sendChiefMessage: async (text) => {
+      if (text.includes("模拟拒绝")) return { status: "busy" };
+      pushChief("human", text);
+      chiefLastHuman = text;
+      if (text.includes("告警")) {
+        const global = text.includes("全局");
+        const technical = text.includes("英文技术");
+        const at = new Date().toISOString();
+        const alarm: ForemanAlarm = {
+          alarmId: `alarm-${++alarmCounter}`,
+          factoryId: global ? null : (factories[0]?.id ?? "hub"),
+          reason: technical
+            ? "wake reclaim unproven: worktree running Foreman"
+            : global
+              ? "重启恢复未完成，需要确认状态"
+              : "模型请求超时，需要确认已恢复",
+          createdAt: at,
+          acknowledgedAt: null,
+        };
+        alarms = [alarm, ...alarms];
+        bus.emit({ type: "foreman.alarm", alarm });
+        return { status: "refused", reason: "latched" };
+      }
+      if (text.includes("立即失败")) {
+        pushChief("turn-failed", "");
+        bus.emit({ type: "foreman.turn", factoryId: "hub", status: "failed" });
+        return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+      }
+      if (text.includes("协议块测试")) {
+        const reply = "已核对当前进展，等你确认方向。";
+        pushChief(
+          "foreman",
+          `${reply}\n\n\`\`\`mstar-intent\n{"action":"dispatch","secret":"CONSOLE_SECRET_INTENT"}\n\`\`\``,
+        );
+        pushChief("foreman", '```mstar-intent\n{"action":"reply_only"}\n```');
+        await hubMindHandle.capture({
+          content: `user: ${text}\nassistant: ${reply}`,
+          kind: "conversation",
+        });
+        return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+      }
+      if (text.includes("仅意图回复")) {
+        pushChief(
+          "foreman",
+          '```mstar-intent\n{"action":"reply_only","secret":"CHIEF_SECRET_INTENT"}\n```',
+        );
+        await hubMindHandle.capture({ content: `user: ${text}\nassistant: `, kind: "conversation" });
+        return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+      }
+      if (text.includes("快答")) {
+        const reply = `收到：${text}`;
+        pushChief("foreman", reply);
+        await hubMindHandle.capture({
+          content: `user: ${text}\nassistant: ${reply}`,
+          kind: "conversation",
+        });
+        return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+      }
+      if (text.includes("记住")) {
+        const reply = "好的，我记下了。";
+        pushChief("foreman", reply);
+        await hubMindHandle.capture({
+          content: `user: ${text}\nassistant: ${reply}`,
+          kind: "conversation",
+        });
+        return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+      }
+      if (text.includes("自然完成")) {
+        chiefInFlight = true;
+        setTimeout(async () => {
+          chiefInFlight = false;
+          const reply = "已整理完成，可以继续留言。";
+          pushChief("foreman", reply);
+          await hubMindHandle.capture({
+            content: `user: ${text}\nassistant: ${reply}`,
+            kind: "conversation",
+          });
+          bus.emit({ type: "foreman.turn", factoryId: "hub", status: "completed" });
+        }, 120);
+        return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+      }
+      chiefInFlight = true;
+      return { status: "admitted", turnId: `chief-${++turnCounter}`, humanSequence: chiefSeq };
+    },
+    listChiefMessages: () => [...chiefEntries],
+    readChiefConversation: async () => ({
+      factoryName: "小星",
+      entries: [...chiefEntries],
+      turn: {
+        inFlight: chiefInFlight,
+        humanSequence:
+          [...chiefEntries].reverse().find((entry) => entry.role === "human")?.sequence ?? null,
+      },
+    }),
+    cancelChiefTurn: async () => {
+      if (chiefLastHuman?.includes("取消失败")) {
+        throw new Error("simulated cancel failure");
+      }
+      if (!chiefInFlight) return;
+      chiefInFlight = false;
+      pushChief("turn-failed", "");
+      bus.emit({ type: "foreman.turn", factoryId: "hub", status: "cancelled" });
+    },
+    hubMind: () => hubMindHandle,
     sendMessage: async (factoryId, text) => {
       if (text.includes("模拟拒绝")) {
         return { status: "busy" };
@@ -399,6 +624,61 @@ function createFakeHub(options?: {
           }),
         }
       : {}),
+    ...(options?.withMindSnapshot === true
+      ? {
+          getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
+            schemaVersion: 1,
+            generatedAtMs: Date.now(),
+            machines: [
+              {
+                id: "local",
+                ownerLabel: "本机电脑",
+                rawName: "local",
+                kind: "local",
+                status: "connected",
+              },
+            ],
+            factories: factories.map((factory) => ({
+              id: factory.id,
+              name: factory.name,
+              activeActorCount: 0,
+              pendingDecisionCount: 0,
+              takingOverCount: 0,
+            })),
+            actors: [],
+            decisions: [],
+            memories: [
+              {
+                scope: "hub",
+                label: "mind:hub",
+                rev: hubMindState.records.length + hubMindState.candidates.length,
+                rememberedCount: hubMindState.records.length,
+                pendingCount: hubMindState.candidates.length,
+                notes: hubMindState.records.slice(0, 5).map((record) => record.slice(0, 200)),
+                candidates: hubMindState.candidates.map((candidate) => ({
+                  id: candidate.id,
+                  scope: "hub",
+                  summary: candidate.text,
+                  kind: candidate.kind,
+                  principal: candidate.principal,
+                  source: candidate.source,
+                  status: "pending",
+                })),
+                liveConnected: true,
+              },
+            ],
+            summary: {
+              activeFactories: factories.length,
+              runningActors: 0,
+              externalActors: 0,
+              pendingDecisions: 0,
+              takingOverActors: 0,
+              blockedActors: 0,
+              filteredNoiseCount: 0,
+            },
+          }),
+        }
+      : {}),
     ...(options?.withDecisionSceneSnapshot === true
       ? {
           getSceneSnapshot: async (): Promise<FactorySceneIR> => ({
@@ -498,6 +778,7 @@ const switcherClient: AgentsHubEngineClient = {
   close: async () => {},
 };
 
+const liveHub = signal<SingleProcessHub | null>(createFakeHub());
 const baseTestPorts = createDefaultV3Ports({
   hub: null,
   initialTemplates: createDefaultWorkTemplateSnapshot(),
@@ -505,6 +786,21 @@ const baseTestPorts = createDefaultV3Ports({
 });
 
 const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
+  const hubPortsByHub = new WeakMap<SingleProcessHub, V3UiPorts>();
+  const hubAwareMindcore = (): V3UiPorts["mindcore"] => {
+    const hub = liveHub();
+    if (hub === null) return baseTestPorts.mindcore;
+    let hubPorts = hubPortsByHub.get(hub);
+    if (hubPorts === undefined) {
+      hubPorts = createDefaultV3Ports({
+        hub,
+        initialTemplates: createDefaultWorkTemplateSnapshot(),
+        initialMinds,
+      });
+      hubPortsByHub.set(hub, hubPorts);
+    }
+    return hubPorts.mindcore;
+  };
   const base: V3UiPorts = {
     ...baseTestPorts,
     mstarView: {
@@ -534,6 +830,8 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
     },
     mindcore: {
       ...baseTestPorts.mindcore,
+      review: (factoryId, candidateId, action) => hubAwareMindcore().review(factoryId, candidateId, action),
+      absorbAll: (factoryId) => hubAwareMindcore().absorbAll(factoryId),
       adoptPreview: async (targetFactoryId, sourceFactoryId) => {
         pushExitLog(`预览源:${targetFactoryId}->${sourceFactoryId}`);
         return {
@@ -607,7 +905,6 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
 const portsWithOpenUrl = buildTestPorts(true);
 const portsWithoutOpenUrl = buildTestPorts(false);
 
-const liveHub = signal<SingleProcessHub | null>(createFakeHub());
 let savedHub: SingleProcessHub | null = null;
 const settingsOpen = signal(false);
 const consoleEngineName = signal("Claude Code");
@@ -774,6 +1071,16 @@ mount(() => (
           class="h-4 w-4 items-center justify-center"
         >
           <Text class="text-(length:--text-label) text-ink">景</Text>
+        </Button>
+        <Button
+          testID="harness-mind-hub"
+          onPress={() => {
+            const next = createFakeHub({ withMindSnapshot: true });
+            void next.createFactory("心智工厂").then(() => liveHub.set(next));
+          }}
+          class="h-4 w-4 items-center justify-center"
+        >
+          <Text class="text-(length:--text-label) text-ink">心</Text>
         </Button>
         <Button
           testID="harness-scene-decision-hub"

@@ -130,6 +130,39 @@ export function formatSceneElapsed(createdMs: number | null | undefined, nowMs: 
   return hours > 0 ? `${String(hours).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+/** Projects scene snapshot memories into console mind snapshots keyed by hub/factory scope. */
+export function hydrateMindsFromScene(
+  memories: readonly SceneMemoryIR[],
+): Readonly<Record<string, MindcoreNodeSnapshot>> {
+  const result: Record<string, MindcoreNodeSnapshot> = {};
+  for (const memory of memories) {
+    const factoryId =
+      memory.scope === "hub"
+        ? "hub"
+        : memory.factoryId !== undefined && memory.factoryId.trim() !== ""
+          ? memory.factoryId
+          : memory.label;
+    result[factoryId] = {
+      id: `mind:${factoryId}`,
+      factoryId,
+      label: memory.label,
+      rev: memory.rev,
+      cognitionCount: memory.rememberedCount,
+      cognitionNotes: [...memory.notes],
+      candidates: memory.candidates.map((candidate) => ({
+        id: candidate.id,
+        principal: candidate.principal,
+        source: candidate.source,
+        kind: candidate.kind,
+        text: candidate.summary,
+        status: candidate.status,
+      })),
+      liveConnected: memory.liveConnected,
+    };
+  }
+  return result;
+}
+
 export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
   const nowMs = input.nowMs ?? Date.now();
   const terminals = input.terminals ?? [];
