@@ -1559,7 +1559,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         return {
           ok: false,
           code: "UNAVAILABLE",
-          message: `待审候选超过单次归并上限（${CANDIDATE_LIST_PAGE_LIMIT * CANDIDATE_LIST_MAX_PAGES} 条），本次仅归并前 ${promotedIds.length} 条，请稍后重试以继续。`,
+          message: `待审候选分页超过单次归并上限（${CANDIDATE_LIST_MAX_PAGES} 页），本次仅归并前 ${promotedIds.length} 条，请稍后重试以继续。`,
           promoted: promotedIds.length,
           promotedIds,
         };

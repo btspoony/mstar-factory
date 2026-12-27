@@ -5229,7 +5229,7 @@ test("hub chief native listCandidates reports truncation after five pages", asyn
   expect(await hub.absorbChiefCandidates?.()).toEqual({
     ok: false,
     code: "UNAVAILABLE",
-    message: "待审候选超过单次归并上限（500 条），本次仅归并前 5 条，请稍后重试以继续。",
+    message: "待审候选分页超过单次归并上限（5 页），本次仅归并前 5 条，请稍后重试以继续。",
     promoted: 5,
     promotedIds: ["p-1", "p-2", "p-3", "p-4", "p-5"],
   });
