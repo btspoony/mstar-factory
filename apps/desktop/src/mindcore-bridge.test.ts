@@ -1,6 +1,16 @@
 import { exists, readdir, rmdir, unlink } from "fs/promises";
 import { expect, test } from "nsh/test";
 
+function capturedCandidateIds(value: unknown): string[] {
+  if (typeof value === "object" && value !== null && "candidateIds" in value) {
+    const ids = value.candidateIds;
+    if (Array.isArray(ids) && ids.every((id): id is string => typeof id === "string")) {
+      return ids;
+    }
+  }
+  return [];
+}
+
 async function removeTree(target: string): Promise<void> {
   if (!(await exists(target))) return;
   const entries = await readdir(target, { withFileTypes: true });
@@ -14,6 +24,7 @@ async function removeTree(target: string): Promise<void> {
   }
   await rmdir(target);
 }
+import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import {
   createMindcoreBridge,
   type MindcoreBridgeIo,
@@ -34,6 +45,10 @@ interface FakeState {
   saveProfileCalls: unknown[];
   runContributionsCalls: unknown[];
   ingestAnswers: unknown[];
+  listCandidatesCalls: unknown[];
+  assembleMindFrameCalls: unknown[];
+  supersedeKnowledgeCalls: unknown[];
+  revokeKnowledgeCalls: unknown[];
   reviewOrder: string[];
   accessMode: "read_write" | "shared_sqlite" | "read_only";
 }
@@ -60,6 +75,10 @@ function makeFakeDeps(overrides?: {
     saveProfileCalls: [],
     runContributionsCalls: [],
     ingestAnswers: [],
+    listCandidatesCalls: [],
+    assembleMindFrameCalls: [],
+    supersedeKnowledgeCalls: [],
+    revokeKnowledgeCalls: [],
     reviewOrder: [],
     accessMode: "read_write",
   };
@@ -364,6 +383,140 @@ function makeFakeDeps(overrides?: {
         nextCursor: null,
       };
     },
+    async listCandidates(input) {
+      state.listCandidatesCalls.push(input);
+      return {
+        candidates: [
+          {
+            candidateId: "cand-1",
+            spaceId: "factory-alpha",
+            subjectId: input.subjectId ?? "subj_factory-alpha",
+            status: "pending",
+            revision: 1,
+            captureScope: { mode: "session" },
+            classification: { kind: "fact" },
+            provenance: { source: "capture" },
+            proposed: { kind: "fact", content: { text: "candidate one" } },
+            createdAt: "2026-12-25T00:00:00Z",
+            extensions: { tag: "c1" },
+          },
+        ],
+        nextCursor: "cursor-2",
+      };
+    },
+    async assembleMindFrame(input) {
+      state.assembleMindFrameCalls.push(input);
+      return {
+        m0: "mind:factory-alpha",
+        m1: [
+          {
+            collection: "knowledge",
+            entryId: "k-rule",
+            sectionId: null,
+            kind: "constraint",
+            body: { text: "rule body" },
+          },
+        ],
+        m1Proc: [
+          {
+            collection: "knowledge",
+            entryId: "k-proc",
+            sectionId: "proc-1",
+            kind: "procedure",
+            position: 1,
+            byteSize: 10,
+            oversized: false,
+            body: { text: "step" },
+            handle: {
+              collection: "knowledge",
+              entryId: "k-proc",
+              version: 1,
+              sectionId: "proc-1",
+              byteStart: 0,
+              byteEnd: 10,
+              spanDigest: "digest",
+            },
+          },
+        ],
+        m2: [{ recordId: "r-1" }],
+        mDelta: input.sceneCtx,
+        modHints: ["hint-1"],
+        completenessFlags: {
+          ruleOverflow: false,
+          overflowHalt: false,
+          overflowedRuleIds: [],
+          overflowNeededTokens: 0,
+          overflowBudget: 0,
+          conflictPending: false,
+          conflictIds: [],
+          suppressed: [],
+          unanchored: [],
+          truncated: [],
+          tokenMeter: {
+            total: input.budget,
+            minReserve: input.minReserve ?? 0,
+            m0: 1,
+            m1Hard: 2,
+            m1Proc: 3,
+            m2: 4,
+            mDelta: 5,
+            m2Remain: 6,
+          },
+        },
+        watermark: input.watermark ?? { v: 1 },
+        hostExtKeys: ["correlation_id"],
+      };
+    },
+    async supersedeKnowledge(input) {
+      state.supersedeKnowledgeCalls.push(input);
+      state.reviewOrder.push(`start:supersede:${input.entryId}`);
+      await Promise.resolve();
+      state.reviewOrder.push(`end:supersede:${input.entryId}`);
+      return {
+        entryId: input.entryId,
+        revision: 2,
+        supersededBy: input.supersedingEntryId,
+        receipt: {
+          receiptId: `rcpt-sup-${input.entryId}`,
+          idempotencyKey: input.idempotencyKey,
+          state: "committed",
+          replayed: false,
+          provenance: {
+            principalId: "hub-admin",
+            mindId: "factory-alpha",
+            operation: "knowledge.supersede",
+            artifactIds: [input.entryId],
+          },
+          outcomes: [],
+        },
+        replayed: false,
+      };
+    },
+    async revokeKnowledge(input) {
+      state.revokeKnowledgeCalls.push(input);
+      state.reviewOrder.push(`start:revoke:${input.entryId}`);
+      await Promise.resolve();
+      state.reviewOrder.push(`end:revoke:${input.entryId}`);
+      return {
+        entryId: input.entryId,
+        revision: 3,
+        supersededBy: null,
+        receipt: {
+          receiptId: `rcpt-rev-${input.entryId}`,
+          idempotencyKey: input.idempotencyKey,
+          state: "committed",
+          replayed: false,
+          provenance: {
+            principalId: "hub-admin",
+            mindId: "factory-alpha",
+            operation: "knowledge.revoke",
+            artifactIds: [input.entryId],
+          },
+          outcomes: [],
+        },
+        replayed: false,
+      };
+    },
     close() {},
     ...overrides?.handleOverrides,
   };
@@ -453,31 +606,80 @@ test("rejects scope escapes before calling mkdir or MindcoreClient.open", async 
   expect(state.openCalls.length).toBe(0);
 });
 
-test("pre-creates journalDir and passes journalDir + mode to MindcoreClient.open", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const res = await createMindcoreBridge({
+test("read_write and omitted modes pre-create journalDir and pass it to MindcoreClient.open", async () => {
+  const readWrite = makeFakeDeps();
+  const rwRes = await createMindcoreBridge({
     dataDir: "/safe/data",
     scope: { kind: "factory", factoryId: "alpha" },
     tenant: "mstar",
     principalId: "hub-admin",
-    mode: "auto",
-    io,
-    native,
+    mode: "read_write",
+    io: readWrite.io,
+    native: readWrite.native,
   });
 
-  expect(res.ok).toBe(true);
-  expect(state.mkdirCalls).toEqual([
+  expect(rwRes.ok).toBe(true);
+  expect(readWrite.state.mkdirCalls).toEqual([
     { path: "/safe/data/factories/alpha/mind/journal", recursive: true },
   ]);
-  expect(state.openCalls).toEqual([
+  expect(readWrite.state.openCalls).toEqual([
     {
       authorityRoot: "/safe/data/factories/alpha/mind",
       tenant: "mstar",
       principalId: "hub-admin",
       journalDir: "/safe/data/factories/alpha/mind/journal",
-      mode: "auto",
+      mode: "read_write",
     },
   ]);
+
+  const omitted = makeFakeDeps();
+  const omittedRes = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "factory", factoryId: "alpha" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io: omitted.io,
+    native: omitted.native,
+  });
+
+  expect(omittedRes.ok).toBe(true);
+  expect(omitted.state.mkdirCalls).toEqual([
+    { path: "/safe/data/factories/alpha/mind/journal", recursive: true },
+  ]);
+  expect(omitted.state.openCalls).toEqual([
+    {
+      authorityRoot: "/safe/data/factories/alpha/mind",
+      tenant: "mstar",
+      principalId: "hub-admin",
+      journalDir: "/safe/data/factories/alpha/mind/journal",
+    },
+  ]);
+});
+
+test("read_only and auto open without io.mkdir and omit journalDir", async () => {
+  for (const mode of ["read_only", "auto"] as const) {
+    const { state, io, native } = makeFakeDeps();
+    const res = await createMindcoreBridge({
+      dataDir: "/safe/data",
+      scope: { kind: "factory", factoryId: "alpha" },
+      tenant: "mstar",
+      principalId: "hub-admin",
+      mode,
+      io,
+      native,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(state.mkdirCalls).toEqual([]);
+    expect(state.openCalls).toEqual([
+      {
+        authorityRoot: "/safe/data/factories/alpha/mind",
+        tenant: "mstar",
+        principalId: "hub-admin",
+        mode,
+      },
+    ]);
+  }
 });
 
 test("returns JOURNAL_DIR_REQUIRED when mkdir fails without calling open", async () => {
@@ -600,6 +802,345 @@ test("serializes concurrent review, absorb, and adopt writes per mindId", async 
     "start:adopt:e1",
     "end:adopt:e1",
   ]);
+});
+
+test("I-000491: rejects non-object extensions for capture and absorb with INVALID_INPUT", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const badValues: unknown[] = [
+    [],
+    "extensions",
+    42,
+    true,
+    { mindcore: "flat" },
+    { mindcore: [] },
+    { mindcore: 7 },
+    { mindcore: false },
+  ];
+  for (const bad of badValues) {
+    const cap = await handle.value.capture({ content: "bad", extensions: bad });
+    expect(cap.ok).toBe(false);
+    if (!cap.ok) {
+      expect(cap.code).toBe("INVALID_INPUT");
+      expect(cap.message.startsWith("Mindcore extensions")).toBe(true);
+    }
+    const abs = await handle.value.absorb({
+      payload: { text: "bad" },
+      extensions: bad,
+    });
+    expect(abs.ok).toBe(false);
+    if (!abs.ok) expect(abs.code).toBe("INVALID_INPUT");
+  }
+  expect(state.captureCalls).toHaveLength(0);
+  expect(state.absorbCalls).toHaveLength(0);
+
+  const nullCap = await handle.value.capture({ content: "ok", extensions: null });
+  expect(nullCap.ok).toBe(true);
+  const absentAbsorb = await handle.value.absorb({ payload: { text: "ok" } });
+  expect(absentAbsorb.ok).toBe(true);
+});
+
+test("listCandidates forwards filters, defaults subjectId to profileSubjectIdFor, and maps candidates", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const defaulted = await handle.value.listCandidates?.();
+  expect(defaulted?.ok).toBe(true);
+  if (!defaulted?.ok) return;
+  expect(state.listCandidatesCalls[0]).toEqual({ subjectId: "subj_factory-alpha" });
+  expect(defaulted.value).toEqual({
+    candidates: [
+      {
+        candidateId: "cand-1",
+        spaceId: "factory-alpha",
+        subjectId: "subj_factory-alpha",
+        status: "pending",
+        revision: 1,
+        captureScope: { mode: "session" },
+        classification: { kind: "fact" },
+        provenance: { source: "capture" },
+        proposed: { kind: "fact", content: { text: "candidate one" } },
+        createdAt: "2026-12-25T00:00:00Z",
+        extensions: { tag: "c1" },
+      },
+    ],
+    nextCursor: "cursor-2",
+  });
+
+  const explicit = await handle.value.listCandidates?.({
+    subjectId: "subj_custom",
+    status: "pending",
+    limit: 5,
+    cursor: "cur-0",
+  });
+  expect(explicit?.ok).toBe(true);
+  expect(state.listCandidatesCalls[1]).toEqual({
+    subjectId: "subj_custom",
+    status: "pending",
+    limit: 5,
+    cursor: "cur-0",
+  });
+
+  const byProfile = await handle.value.listCandidates?.({ profileSubject: true });
+  expect(byProfile?.ok).toBe(true);
+  expect(state.listCandidatesCalls[2]).toEqual({ profileSubject: true });
+});
+
+test("assembleMindFrame forwards fields verbatim and maps frame arrays and flags", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const request = {
+    recall: {
+      subject: "subj_factory-alpha",
+      selection: { mode: "subject_all" },
+      maxItems: 12,
+      maxBytes: 2048,
+      query: "frame query",
+      cursor: null,
+    },
+    counterpartyId: "foreman-1",
+    sceneCtx: "scene body",
+    retrieval: { text: "retrieval text", k: 4, perDocumentCap: 2 },
+    budget: 4096,
+    minReserve: 512,
+    now: "2026-12-27T00:00:00Z",
+    hostExt: { correlation_id: "corr-1" },
+    watermark: { version: 3 },
+  };
+  const frame = await handle.value.assembleMindFrame?.(request);
+  expect(frame?.ok).toBe(true);
+  if (!frame?.ok) return;
+  expect(state.assembleMindFrameCalls[0]).toEqual(request);
+  expect(frame.value.m0).toBe("mind:factory-alpha");
+  expect(frame.value.m1).toEqual([
+    {
+      collection: "knowledge",
+      entryId: "k-rule",
+      sectionId: null,
+      kind: "constraint",
+      body: { text: "rule body" },
+    },
+  ]);
+  expect(frame.value.m1Proc[0]?.handle.spanDigest).toBe("digest");
+  expect(frame.value.m2).toEqual([{ recordId: "r-1" }]);
+  expect(frame.value.mDelta).toBe("scene body");
+  expect(frame.value.modHints).toEqual(["hint-1"]);
+  expect(frame.value.completenessFlags.tokenMeter).toEqual({
+    total: 4096,
+    minReserve: 512,
+    m0: 1,
+    m1Hard: 2,
+    m1Proc: 3,
+    m2: 4,
+    mDelta: 5,
+    m2Remain: 6,
+  });
+  expect(frame.value.watermark).toEqual({ version: 3 });
+  expect(frame.value.hostExtKeys).toEqual(["correlation_id"]);
+});
+
+test("supersedeKnowledge and revokeKnowledge validate input, default keys, and map results", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  const badSupersedeInputs = [
+    { entryId: " ", expectedBaseRevision: 1, supersedingEntryId: "e2" },
+    { entryId: "e1", expectedBaseRevision: 1, supersedingEntryId: "" },
+    { entryId: "e1", expectedBaseRevision: -1, supersedingEntryId: "e2" },
+    { entryId: "e1", expectedBaseRevision: 1.5, supersedingEntryId: "e2" },
+    { entryId: "e1", expectedBaseRevision: Number.NaN, supersedingEntryId: "e2" },
+  ];
+  for (const bad of badSupersedeInputs) {
+    const res = await handle.value.supersedeKnowledge?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  const badRevokeInputs = [
+    { entryId: "" },
+    { entryId: "e1", expectedBaseRevision: -1 },
+    { entryId: "e1", expectedBaseRevision: 1.5 },
+    { entryId: "e1", expectedBaseRevision: Number.POSITIVE_INFINITY },
+  ];
+  for (const bad of badRevokeInputs) {
+    const res = await handle.value.revokeKnowledge?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.supersedeKnowledgeCalls).toHaveLength(0);
+  expect(state.revokeKnowledgeCalls).toHaveLength(0);
+
+  const superseded = await handle.value.supersedeKnowledge?.({
+    entryId: "e1",
+    expectedBaseRevision: 1,
+    supersedingEntryId: "e2",
+  });
+  expect(superseded?.ok).toBe(true);
+  if (!superseded?.ok) return;
+  expect(state.supersedeKnowledgeCalls[0]).toEqual({
+    idempotencyKey: "supersede-1",
+    entryId: "e1",
+    expectedBaseRevision: 1,
+    supersedingEntryId: "e2",
+  });
+  expect(superseded.value).toMatchObject({
+    entryId: "e1",
+    revision: 2,
+    supersededBy: "e2",
+    replayed: false,
+  });
+
+  const revoked = await handle.value.revokeKnowledge?.({
+    entryId: "e3",
+    idempotencyKey: "rev-explicit",
+  });
+  expect(revoked?.ok).toBe(true);
+  if (!revoked?.ok) return;
+  expect(state.revokeKnowledgeCalls[0]).toEqual({
+    idempotencyKey: "rev-explicit",
+    entryId: "e3",
+  });
+  expect(revoked.value).toMatchObject({
+    entryId: "e3",
+    revision: 3,
+    supersededBy: null,
+    replayed: false,
+  });
+});
+
+test("serializes concurrent supersedeKnowledge and revokeKnowledge writes per mindId", async () => {
+  const { state, io, native } = makeFakeDeps();
+  const opened = await createMindcoreBridge({
+    dataDir: "/safe/data",
+    scope: { kind: "hub" },
+    tenant: "mstar",
+    principalId: "hub-admin",
+    io,
+    native,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) return;
+  const handle = await opened.value.openMind("factory-alpha");
+  expect(handle.ok).toBe(true);
+  if (!handle.ok) return;
+
+  await Promise.all([
+    handle.value.supersedeKnowledge?.({
+      entryId: "e1",
+      expectedBaseRevision: 1,
+      supersedingEntryId: "e2",
+      idempotencyKey: "sup-1",
+    }),
+    handle.value.revokeKnowledge?.({
+      entryId: "e3",
+      expectedBaseRevision: 2,
+      idempotencyKey: "rev-1",
+    }),
+    handle.value.supersedeKnowledge?.({
+      entryId: "e4",
+      expectedBaseRevision: 0,
+      supersedingEntryId: "e5",
+      idempotencyKey: "sup-2",
+    }),
+  ]);
+
+  expect(state.reviewOrder).toEqual([
+    "start:supersede:e1",
+    "end:supersede:e1",
+    "start:revoke:e3",
+    "end:revoke:e3",
+    "start:supersede:e4",
+    "end:supersede:e4",
+  ]);
+});
+
+test("maps 0.3.0 refusal reasons to INVALID_INPUT with constant messages", async () => {
+  const reasons = [
+    "SUBJECT_SELECTION_INVALID",
+    "SUBJECT_INVALID",
+    "CANDIDATES_LIST_INVALID",
+    "CANDIDATE_ID_INVALID",
+    "NOW_INVALID",
+    "VECTOR_QUERY_INVALID",
+  ];
+  for (const reason of reasons) {
+    const { io, native } = makeFakeDeps({
+      refusal: { code: "INVALID_INPUT", message: "secret /Users/alice/path", details: { reason } },
+      handleOverrides: {
+        async listCandidates() {
+          throw { code: "INVALID_INPUT", message: "secret /Users/alice/path", details: { reason } };
+        },
+      },
+    });
+    const opened = await createMindcoreBridge({
+      dataDir: "/safe/data",
+      scope: { kind: "hub" },
+      tenant: "mstar",
+      principalId: "hub-admin",
+      io,
+      native,
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const handle = await opened.value.openMind("factory-alpha");
+    expect(handle.ok).toBe(true);
+    if (!handle.ok) return;
+    const res = await handle.value.listCandidates?.();
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) {
+      expect(res.code).toBe("INVALID_INPUT");
+      expect(res.message).toBe("The Mindcore request payload is invalid.");
+    }
+  }
 });
 
 test("ingestStep forwards both Reviewer outputSchema variants verbatim with low budget and byte cap", async () => {
@@ -1361,6 +1902,69 @@ test("recallContext fallback honors explicit knowledgeReserve when remaining > 0
   expect(packed.value.truncated).toBe(true);
 });
 
+async function seedKnowledgeFacts(
+  handle: MindcoreHandlePort,
+  runId: string,
+  facts: readonly string[],
+): Promise<void> {
+  const doc = `Policy (2026-12-27).\n${facts.join("\n")}\nEnd policy.`;
+  const started = await handle.startIngest({
+    runId,
+    content: doc,
+    source: `docs/${runId}.md`,
+    title: runId,
+  });
+  expect(started.ok).toBe(true);
+  if (!started.ok) return;
+  for (let i = 0; i < 16; i += 1) {
+    const step = await handle.ingestStep(runId);
+    expect(step.ok).toBe(true);
+    if (!step.ok) return;
+    if (step.value.kind === "completed") return;
+    if (step.value.kind !== "request") return;
+    const req = step.value.request;
+    let output: unknown;
+    if (req.role === "access") {
+      output = { access: "learned", anchors: ["Policy (2026-12-27)."], date_quote: "2026-12-27" };
+    } else if (req.role === "extractor") {
+      output = {
+        claims: facts.map((fact) => ({
+          family: "knowledge",
+          kind: "note",
+          text: fact,
+          as_of: "2026-12-27",
+          facts: [fact],
+          prior: [],
+        })),
+      };
+    } else if (req.role === "reviewer") {
+      const payload = JSON.parse(String(req.payload)) as { claims?: unknown[] };
+      const count = payload.claims?.length ?? 0;
+      output = {
+        decisions: Array.from({ length: count }, (_, index) => ({
+          index,
+          action: "accept",
+          reason: "grounded",
+          kind: null,
+          content: null,
+        })),
+      };
+    } else if (req.role === "synthesis") {
+      output = { judgments: [] };
+    } else {
+      throw new Error(`Unexpected ingest role: ${req.role}`);
+    }
+    const ans = await handle.ingestAnswer(runId, {
+      callId: req.callId,
+      role: req.role,
+      output,
+    });
+    expect(ans.ok).toBe(true);
+    if (!ans.ok) return;
+  }
+  throw new Error(`Ingest ${runId} did not complete within 16 steps`);
+}
+
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");
@@ -1444,7 +2048,7 @@ test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir 
   }
 });
 
-test("live mindcore-nshm 0.2.0 regression: extensions persistence round-trip (skipped when process.dataDir is null)", async () => {
+test("live mindcore-nshm 0.3.0 regression: extensions persistence round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm extensions regression: process.dataDir is null");
     return;
@@ -1548,7 +2152,7 @@ test("live mindcore-nshm 0.2.0 regression: extensions persistence round-trip (sk
   }
 });
 
-test("live mindcore-nshm 0.2.0 regression: recallContext 50/50 split and explicit knowledgeReserve (skipped when process.dataDir is null)", async () => {
+test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explicit knowledgeReserve (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm knowledgeReserve regression: process.dataDir is null");
     return;
@@ -1746,7 +2350,209 @@ test("live mindcore-nshm 0.2.0 regression: recallContext 50/50 split and explici
   }
 });
 
-test("live mindcore-nshm 0.2.0 regression: shared_sqlite concurrent capture and fail-closed review/startIngest (skipped when process.dataDir is null)", async () => {
+test("live mindcore-nshm 0.3.0 regression: recallContext ranks knowledge by CJK+ASCII relevance (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm CJK relevance regression: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = `${process.dataDir}/hub/mind/.rc3-cjk-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  try {
+    const opened = await createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "wire-test",
+      principalId: "hub-admin",
+      mode: "read_write",
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    try {
+      const created = await opened.value.createMind({
+        mindId: "cjk-mind",
+        label: "CJK Relevance Mind",
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const profile = await opened.value.saveProfile("cjk-mind", {
+        name: "CJK Relevance Mind",
+        tags: ["rc3"],
+        description: "Verify CJK+ASCII relevance ordering",
+        aliases: ["cjk"],
+      });
+      expect(profile.ok).toBe(true);
+      if (!profile.ok) return;
+
+      const handleRes = await opened.value.openMind("cjk-mind");
+      expect(handleRes.ok).toBe(true);
+      if (!handleRes.ok) return;
+
+      // The matching fact is not first in document order so ranking is proven.
+      await seedKnowledgeFacts(handleRes.value, "rc3-cjk-ing-1", [
+        "部署流程 deploy-beta 仅需灰度检查",
+        "回滚策略 rollback-alpha 必须保留审计日志",
+        "预算审批 budget-gamma 需要财务确认",
+      ]);
+
+      const recalled = await handleRes.value.recallContext({
+        query: "回滚 rollback-alpha",
+        maxBytes: 4_096,
+        includeKnowledgeFallback: false,
+      });
+      expect(recalled.ok).toBe(true);
+      if (!recalled.ok) return;
+      expect(recalled.value.knowledge.length).toBeGreaterThanOrEqual(3);
+      expect(recalled.value.knowledge[0]?.content).toContain("rollback-alpha");
+      expect(recalled.value.knowledge[0]?.content).toContain("回滚");
+
+      const handleClose = await handleRes.value.close();
+      expect(handleClose.ok).toBe(true);
+    } finally {
+      const closed = await opened.value.close();
+      expect(closed.ok).toBe(true);
+    }
+  } finally {
+    await removeTree(testRoot);
+  }
+});
+
+test("live mindcore-nshm 0.3.0 regression: listCandidates, assembleMindFrame, supersedeKnowledge, revokeKnowledge (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm 0.3.0 API regression: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = `${process.dataDir}/hub/mind/.rc3-api-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  try {
+    const opened = await createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "wire-test",
+      principalId: "hub-admin",
+      mode: "read_write",
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    try {
+      const created = await opened.value.createMind({
+        mindId: "api-mind",
+        label: "API 0.3.0 Mind",
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const profile = await opened.value.saveProfile("api-mind", {
+        name: "API 0.3.0 Mind",
+        tags: ["rc3"],
+        description: "Verify 0.3.0 methods end to end",
+        aliases: ["api"],
+      });
+      expect(profile.ok).toBe(true);
+      if (!profile.ok) return;
+
+      const handleRes = await opened.value.openMind("api-mind");
+      expect(handleRes.ok).toBe(true);
+      if (!handleRes.ok) return;
+      const handle = handleRes.value;
+
+      // listCandidates: capture defaults to subj_${mindId}; default listing finds it pending.
+      const captured = await handle.capture({
+        idempotencyKey: "rc3-api-cap-1",
+        content: "Candidate payload MIND-API-MARKER-1",
+      });
+      expect(captured.ok).toBe(true);
+      if (!captured.ok) return;
+      const capturedIds = capturedCandidateIds(captured.value);
+      expect(capturedIds.length).toBeGreaterThan(0);
+
+      const pending = await handle.listCandidates?.({ status: "pending", limit: 10 });
+      expect(pending?.ok).toBe(true);
+      if (!pending?.ok) return;
+      expect(pending.value.candidates.map((c) => c.candidateId)).toContain(capturedIds[0]!);
+      const pendingView = pending.value.candidates.find((c) => c.candidateId === capturedIds[0]!);
+      expect(pendingView?.status).toBe("pending");
+      expect(pendingView?.subjectId).toBe("subj_api-mind");
+
+      const promoted = await handle.review({
+        candidateId: capturedIds[0]!,
+        decision: "promote",
+        payload: { idempotencyKey: "rc3-api-rev-1" },
+      });
+      expect(promoted.ok).toBe(true);
+      const consumed = await handle.listCandidates?.({ status: "consumed", limit: 10 });
+      expect(consumed?.ok).toBe(true);
+      if (!consumed?.ok) return;
+      expect(consumed.value.candidates.map((c) => c.candidateId)).toContain(capturedIds[0]!);
+
+      // assembleMindFrame returns a deterministic frame with token meter accounting.
+      const frame = await handle.assembleMindFrame?.({
+        recall: {
+          subject: "subj_api-mind",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        counterpartyId: "foreman-1",
+        sceneCtx: "scene context for frame",
+        retrieval: { text: "frame", k: 5, perDocumentCap: 2 },
+        budget: 2048,
+        now: new Date().toISOString(),
+      });
+      expect(frame?.ok).toBe(true);
+      if (!frame?.ok) return;
+      expect(frame.value.m0.length).toBeGreaterThan(0);
+      expect(Array.isArray(frame.value.m2)).toBe(true);
+      expect(frame.value.completenessFlags.tokenMeter.total).toBe(2048);
+
+      // supersedeKnowledge / revokeKnowledge over seeded knowledge entries.
+      await seedKnowledgeFacts(handle, "rc3-api-ing-1", [
+        "知识保留 policy-one 内容",
+        "知识退役 policy-two 内容",
+      ]);
+      const page = await handle.knowledgeListPage({ limit: 16 });
+      expect(page.ok).toBe(true);
+      if (!page.ok) return;
+      const entries = page.value.entries.filter(
+        (entry) => entry.content.includes("policy-one") || entry.content.includes("policy-two"),
+      );
+      expect(entries.length).toBe(2);
+      const first = entries.find((entry) => entry.content.includes("policy-one"));
+      const second = entries.find((entry) => entry.content.includes("policy-two"));
+      if (!first || !second) return;
+      expect(typeof first.revision).toBe("number");
+      if (typeof first.revision !== "number") return;
+
+      const superseded = await handle.supersedeKnowledge?.({
+        entryId: first.entryId,
+        expectedBaseRevision: first.revision,
+        supersedingEntryId: second.entryId,
+      });
+      expect(superseded?.ok).toBe(true);
+      if (!superseded?.ok) return;
+      expect(superseded.value.entryId).toBe(first.entryId);
+      expect(superseded.value.supersededBy).toBe(second.entryId);
+      expect(superseded.value.replayed).toBe(false);
+
+      const revoked = await handle.revokeKnowledge?.({ entryId: second.entryId });
+      expect(revoked?.ok).toBe(true);
+      if (!revoked?.ok) return;
+      expect(revoked.value.entryId).toBe(second.entryId);
+      expect(revoked.value.supersededBy).toBeNull();
+
+      const handleClose = await handle.close();
+      expect(handleClose.ok).toBe(true);
+    } finally {
+      const closed = await opened.value.close();
+      expect(closed.ok).toBe(true);
+    }
+  } finally {
+    await removeTree(testRoot);
+  }
+});
+
+test("live mindcore-nshm 0.3.0 regression: auto shared_sqlite Option 2a pure-SQLite review and fail-closed startIngest (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm shared_sqlite regression: process.dataDir is null");
     return;
@@ -1823,24 +2629,21 @@ test("live mindcore-nshm 0.2.0 regression: shared_sqlite concurrent capture and 
           expect(secCapRes.ok).toBe(true);
           if (!primCapRes.ok || !secCapRes.ok) return;
 
-          const primCandidateIds =
-            (primCapRes.value as { candidateIds?: string[] }).candidateIds ?? [];
-          const secCandidateIds =
-            (secCapRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+          const primCandidateIds = capturedCandidateIds(primCapRes.value);
+          const secCandidateIds = capturedCandidateIds(secCapRes.value);
           expect(primCandidateIds.length).toBeGreaterThan(0);
           expect(secCandidateIds.length).toBeGreaterThan(0);
 
-          // Git / 2-phase projection / multi-step ingest writes still fail closed on secondary.
-          const revRes = await secHandleRes.value.review({
+          // Option 2a: auto omits journalDir, so shared_sqlite executes pure-SQLite
+          // review atomically on the secondary handle.
+          const secRevRes = await secHandleRes.value.review({
             candidateId: secCandidateIds[0]!,
             decision: "promote",
-            payload: { idempotencyKey: "rc2-shared-rev-1" },
+            payload: { idempotencyKey: "rc2-shared-sec-rev-1" },
           });
-          expect(revRes.ok).toBe(false);
-          if (!revRes.ok) {
-            expect(revRes.code).toBe("READ_ONLY_SECONDARY");
-          }
+          expect(secRevRes.ok).toBe(true);
 
+          // Journaled multi-step ingest writes still fail closed on secondary.
           const ingRes = await secHandleRes.value.startIngest({
             runId: "rc2-shared-ing-1",
             content: "Blocked ingest under shared_sqlite",
@@ -1850,19 +2653,13 @@ test("live mindcore-nshm 0.2.0 regression: shared_sqlite concurrent capture and 
             expect(ingRes.code).toBe("READ_ONLY_SECONDARY");
           }
 
-          // Primary promotes both candidates and reads them back to prove shared visibility.
+          // Primary promotes its candidate and reads both back to prove shared visibility.
           const primRevPrim = await primHandleRes.value.review({
             candidateId: primCandidateIds[0]!,
             decision: "promote",
             payload: { idempotencyKey: "rc2-shared-prim-rev-1" },
           });
-          const primRevSec = await primHandleRes.value.review({
-            candidateId: secCandidateIds[0]!,
-            decision: "promote",
-            payload: { idempotencyKey: "rc2-shared-prim-rev-2" },
-          });
           expect(primRevPrim.ok).toBe(true);
-          expect(primRevSec.ok).toBe(true);
 
           const visible = await primHandleRes.value.listProfileRecords({ limit: 50 });
           expect(visible.ok).toBe(true);

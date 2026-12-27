@@ -17,10 +17,10 @@
     },
     {
       "name": "mindcore-nshm",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "source": "crates.io",
-      "checksum": "sha256-1005fca14b30ae245cb1dfdc105d32bf3e0e10ef4e421b0b38db03c5dbca9816",
-      "dir": "mindcore-nshm/0.2.0",
+      "checksum": "sha256-ef0e14120267bea39982440877d4fab8c8beeb4e68e06f0e0b07fa2226f73883",
+      "dir": "mindcore-nshm/0.3.0",
       "module": "mindcore"
     },
     {

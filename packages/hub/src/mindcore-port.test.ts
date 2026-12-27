@@ -66,7 +66,14 @@ describe("buildCaptureExtensions and validateMindcoreExtensions", () => {
       false,
     );
     expect(validateMindcoreExtensions(["not-an-object"]).ok).toBe(false);
+    expect(validateMindcoreExtensions("not-an-object").ok).toBe(false);
+    expect(validateMindcoreExtensions(42).ok).toBe(false);
+    expect(validateMindcoreExtensions(true).ok).toBe(false);
     expect(validateMindcoreExtensions({ mindcore: "not-an-object" }).ok).toBe(false);
+    expect(validateMindcoreExtensions({ mindcore: [] }).ok).toBe(false);
+    expect(validateMindcoreExtensions({ mindcore: 7 }).ok).toBe(false);
+    expect(validateMindcoreExtensions(null)).toEqual({ ok: true, value: undefined });
+    expect(validateMindcoreExtensions(undefined)).toEqual({ ok: true, value: undefined });
   });
 });
 

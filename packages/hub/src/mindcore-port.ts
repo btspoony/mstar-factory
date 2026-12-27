@@ -2,7 +2,7 @@
  * Stable, version-neutral port between the Hub and the embedded Mindcore runtime.
  *
  * This module has zero imports from `"mindcore"` or any Node built-in so swapping the
- * `mindcore-nshm@0.2.0` (crates.io stable) binding
+ * `mindcore-nshm@0.3.0` (crates.io stable) binding
  * for a future multi-process upstream release only requires changing
  * `apps/desktop/src/mindcore-bridge.ts`.
  */
@@ -76,6 +76,7 @@ export interface MindcoreKnowledgeEntry extends MindcoreSupersedable {
   readonly title?: string;
   readonly content: string;
   readonly status?: string;
+  readonly revision?: number | null;
   readonly updatedAt?: string;
   readonly provenance?: unknown;
   readonly tombstone?: unknown;
@@ -148,6 +149,162 @@ export interface MindcoreRunContributions {
 export interface MindcoreKnowledgePage {
   readonly entries: readonly MindcoreKnowledgeEntry[];
   readonly nextCursor?: string | null;
+}
+
+/** Lifecycle status of a Memory candidate returned by `listCandidates`. */
+export type MindcoreCandidateStatus = "pending" | "consumed";
+
+/** Request passed to `listCandidates` (`mindcore-nshm@0.3.0`). */
+export interface MindcoreListCandidatesRequest {
+  readonly subjectId?: string | null;
+  readonly profileSubject?: boolean | null;
+  readonly status?: MindcoreCandidateStatus | null;
+  readonly limit?: number | null;
+  readonly cursor?: string | null;
+}
+
+/** One candidate returned by `listCandidates` (`mindcore-nshm@0.3.0`). */
+export interface MindcoreCandidate {
+  readonly candidateId: string;
+  readonly spaceId: string;
+  readonly subjectId: string;
+  readonly status: MindcoreCandidateStatus;
+  readonly revision: number;
+  readonly captureScope: unknown;
+  readonly classification: unknown;
+  readonly provenance: unknown;
+  readonly proposed?: unknown | null;
+  readonly consumedBy?: unknown | null;
+  readonly contentDigest?: string | null;
+  readonly occurredAt?: string | null;
+  readonly expiresAt?: string | null;
+  readonly createdAt: string;
+  readonly extensions: unknown;
+}
+
+/** One page of a subject's Memory candidates (`mindcore-nshm@0.3.0`). */
+export interface MindcoreCandidatePage {
+  readonly candidates: readonly MindcoreCandidate[];
+  readonly nextCursor?: string | null;
+}
+
+/** Request passed to `assembleMindFrame` (`mindcore-nshm@0.3.0`). */
+export interface MindcoreAssembleMindFrameRequest {
+  readonly recall: {
+    readonly subject: string;
+    readonly selection: unknown;
+    readonly maxItems: number;
+    readonly maxBytes?: number | null;
+    readonly query?: string | null;
+    readonly cursor?: string | null;
+  };
+  readonly counterpartyId: string;
+  readonly sceneCtx: string;
+  readonly retrieval: {
+    readonly text: string;
+    readonly query?: unknown | null;
+    readonly k: number;
+    readonly perDocumentCap: number;
+  };
+  readonly budget: number;
+  readonly minReserve?: number | null;
+  readonly now: string;
+  readonly hostExt?: unknown | null;
+  readonly watermark?: unknown | null;
+}
+
+/** One hard rule admitted into `m1` of a `MindcoreMindFrame`. */
+export interface MindcoreFrameRule {
+  readonly collection: string;
+  readonly entryId: string;
+  readonly sectionId?: string | null;
+  readonly kind: string;
+  readonly body: unknown;
+}
+
+/** One soft-procedure section admitted into `m1Proc` of a `MindcoreMindFrame`. */
+export interface MindcoreFrameProcedure {
+  readonly collection: string;
+  readonly entryId: string;
+  readonly sectionId: string;
+  readonly kind: string;
+  readonly position: number;
+  readonly byteSize: number;
+  readonly oversized: boolean;
+  readonly body?: unknown | null;
+  readonly handle: {
+    readonly collection: string;
+    readonly entryId: string;
+    readonly version: number;
+    readonly sectionId: string;
+    readonly byteStart: number;
+    readonly byteEnd: number;
+    readonly spanDigest: string;
+  };
+}
+
+/** Token accounting reported in `completenessFlags.tokenMeter`. */
+export interface MindcoreFrameTokenMeter {
+  readonly total: number;
+  readonly minReserve: number;
+  readonly m0: number;
+  readonly m1Hard: number;
+  readonly m1Proc: number;
+  readonly m2: number;
+  readonly mDelta: number;
+  readonly m2Remain: number;
+}
+
+/** Decisions, omissions, and token accounting reported beside a `MindcoreMindFrame`. */
+export interface MindcoreFrameCompletenessFlags {
+  readonly ruleOverflow: boolean;
+  readonly overflowHalt: boolean;
+  readonly overflowedRuleIds: readonly string[];
+  readonly overflowNeededTokens: number;
+  readonly overflowBudget: number;
+  readonly conflictPending: boolean;
+  readonly conflictIds: readonly string[];
+  readonly suppressed: readonly string[];
+  readonly unanchored: readonly string[];
+  readonly truncated: readonly string[];
+  readonly tokenMeter: MindcoreFrameTokenMeter;
+}
+
+/** One assembled deterministic `MindFrame` (`mindcore-nshm@0.3.0`). */
+export interface MindcoreMindFrame {
+  readonly m0: string;
+  readonly m1: readonly MindcoreFrameRule[];
+  readonly m1Proc: readonly MindcoreFrameProcedure[];
+  readonly m2: readonly unknown[];
+  readonly mDelta: string;
+  readonly modHints: readonly string[];
+  readonly completenessFlags: MindcoreFrameCompletenessFlags;
+  readonly watermark: unknown;
+  readonly hostExtKeys: readonly string[];
+}
+
+/** Request passed to `supersedeKnowledge` (`mindcore-nshm@0.3.0`). */
+export interface MindcoreSupersedeKnowledgeRequest {
+  readonly idempotencyKey?: string;
+  readonly entryId: string;
+  readonly expectedBaseRevision: number;
+  readonly supersedingEntryId: string;
+}
+
+/** Request passed to `revokeKnowledge` (`mindcore-nshm@0.3.0`). */
+export interface MindcoreRevokeKnowledgeRequest {
+  readonly idempotencyKey?: string;
+  readonly entryId: string;
+  readonly expectedBaseRevision?: number | null;
+}
+
+/** One Knowledge retire answer (`supersedeKnowledge` / `revokeKnowledge`, `mindcore-nshm@0.3.0`). */
+export interface MindcoreKnowledgeRetireResult {
+  readonly entryId: string;
+  readonly revision: number;
+  readonly supersededBy?: string | null;
+  readonly receipt: unknown;
+  readonly replayed: boolean;
 }
 
 /**
@@ -335,6 +492,18 @@ export interface MindcoreHandlePort {
     readonly limit?: number;
     readonly cursor?: string | null;
   }): Promise<MindcoreResult<MindcoreKnowledgePage>>;
+  listCandidates?(
+    request?: MindcoreListCandidatesRequest,
+  ): Promise<MindcoreResult<MindcoreCandidatePage>>;
+  assembleMindFrame?(
+    request: MindcoreAssembleMindFrameRequest,
+  ): Promise<MindcoreResult<MindcoreMindFrame>>;
+  supersedeKnowledge?(
+    request: MindcoreSupersedeKnowledgeRequest,
+  ): Promise<MindcoreResult<MindcoreKnowledgeRetireResult>>;
+  revokeKnowledge?(
+    request: MindcoreRevokeKnowledgeRequest,
+  ): Promise<MindcoreResult<MindcoreKnowledgeRetireResult>>;
   close(): Promise<MindcoreResult<void>>;
 }
 
@@ -682,7 +851,7 @@ export function validateKnowledgeReserve(
  * Removes superseded/tombstoned entries by default. When `includeSuperseded` is `true`,
  * stably partitions active entries strictly before superseded entries.
  *
- * `mindcore-nshm@0.2.0` round-trips
+ * `mindcore-nshm@0.3.0` round-trips
  * `extensions` verbatim and passes through non-null `tombstone` bags on readback.
  */
 export function filterAndRankSuperseded<T extends MindcoreSupersedable>(
