@@ -15,6 +15,7 @@ import type {
   ExternalBrainModelCatalog,
   ExternalBrainModelPreference,
   ExternalBrainPort,
+  ExternalBrainRefusalCode,
   ExternalBrainResult,
   ExternalBrainSession,
   ExternalBrainTarget,
@@ -1131,7 +1132,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefSessionOpening: Promise<ExternalBrainSession | null> | null = null;
   let latestRefusal: SceneRefusalNoticeIR | null = null;
   const recordRefusal = (refusal: {
-    readonly code: string;
+    readonly code: ExternalBrainRefusalCode;
     readonly message: string;
     readonly retryable?: boolean;
     readonly promptDispatched?: boolean;

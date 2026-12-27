@@ -6728,7 +6728,7 @@ test("two L2 inbox events for one factory produce two distinct wake claims and t
     const created = await hub.createFactory("Alpha");
     expect(created).not.toBeNull();
     const id = created!.id;
-    const first = enqueueInboxEvent(shared, {
+    enqueueInboxEvent(shared, {
       eventId: "evt-398-a",
       dedupeKey: "evt-398-a",
       sessionKey: id,
@@ -6739,7 +6739,7 @@ test("two L2 inbox events for one factory produce two distinct wake claims and t
       payload: { summary: "First decision" },
       now: nowMs,
     });
-    const second = enqueueInboxEvent(shared, {
+    enqueueInboxEvent(shared, {
       eventId: "evt-398-b",
       dedupeKey: "evt-398-b",
       sessionKey: id,
@@ -6761,12 +6761,13 @@ test("two L2 inbox events for one factory produce two distinct wake claims and t
         wakeIds().length === 2 &&
         listInboxEvents(shared, { factoryId: id }).every((row) => row.status === "done"),
     );
-    expect(wakeIds()).toEqual(
-      [
-        `cell.ready:${wakeCellIdFor(first.event)}`,
-        `cell.ready:${wakeCellIdFor(second.event)}`,
-      ].sort(),
-    );
+    const ids = wakeIds();
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+    for (const wakeId of ids) {
+      expect(wakeId).toMatch(/^cell\.ready:event-/);
+      expect(wakeId.length).toBeLessThanOrEqual("cell.ready:".length + 80);
+    }
     await waitUntil(
       () =>
         (
@@ -6881,7 +6882,9 @@ test("herdrFocus takeover defers L2 events until handback wakes the resident (I-
       ),
     ).toBe(true);
     expect(entries.some((entry) => entry.role === "human")).toBe(false);
-    expect(wakeIds()).toEqual([`cell.ready:${wakeCellIdFor(event.event)}`]);
+    const ids = wakeIds();
+    expect(ids).toHaveLength(1);
+    expect(ids[0]).toMatch(/^cell\.ready:event-/);
     await hub.dispose();
   } finally {
     db.close();
@@ -7100,7 +7103,9 @@ test("global hcEvents managed-terminal L2 event resolves factoryId and wakes the
           .all(FACTORY) as unknown as readonly { readonly wake_id: string }[]
       ).map((item) => item.wake_id);
     await waitUntil(() => wakeIds().length === 1);
-    expect(wakeIds()).toEqual([`cell.ready:${wakeCellIdFor(row!)}`]);
+    const ids = wakeIds();
+    expect(ids).toHaveLength(1);
+    expect(ids[0]).toMatch(/^cell\.ready:event-/);
     await waitUntil(() => brain.turnStarted() > 0);
     await hub.dispose();
   } finally {

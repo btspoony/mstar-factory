@@ -1,3 +1,5 @@
+import type { ExternalBrainRefusalCode } from "./external-brain-port.js";
+
 export type SceneMachineKind = "local" | "lan" | "tailscale";
 export type SceneMachineStatus = "connected" | "offline" | "unknown";
 
@@ -35,7 +37,7 @@ export interface SceneActorUsageIR {
 }
 
 export interface SceneRefusalNoticeIR {
-  readonly code: "RATE_LIMITED" | "QUOTA_EXCEEDED" | "MODEL_NOT_FOUND" | "CONTEXT_OVERFLOW" | string;
+  readonly code: ExternalBrainRefusalCode;
   readonly retryable: boolean;
   readonly promptDispatched?: boolean;
   readonly message: string;

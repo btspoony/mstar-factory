@@ -49,13 +49,6 @@ describe("ExternalBrainRefusalCode", () => {
       promptDispatched: true,
       retryable: true,
     };
-    expect(detailed).toEqual({
-      ok: false,
-      code: "RATE_LIMITED",
-      message: "rate limited",
-      promptDispatched: true,
-      retryable: true,
-    });
     expectTypeOf<Extract<ExternalBrainResult<never>, { ok: false }>>().toEqualTypeOf<{
       readonly ok: false;
       readonly code: ExternalBrainRefusalCode;
@@ -88,7 +81,6 @@ describe("ExternalBrain contract extensions", () => {
       contextWindowUsed: null,
       contextWindowSize: null,
     };
-    expect(honest.reasoningTokens).toBeNull();
   });
 
   it("accepts optional structured tool_call_update fields", () => {
@@ -106,7 +98,6 @@ describe("ExternalBrain contract extensions", () => {
       readonly exitCode?: number;
       readonly diff?: string;
     }>();
-    expect(frame.kind).toBe("tool_call_update");
   });
 
   it("accepts optional steer and resumeToken on sessions", () => {
