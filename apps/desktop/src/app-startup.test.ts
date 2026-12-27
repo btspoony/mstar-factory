@@ -140,7 +140,7 @@ test("monitorSavedEngine maps ready, missing, untrusted, auth and probe failures
       throw new Error("fixture probe failed");
     },
   });
-  expect(await monitorSavedEngine("dsh", failingProbe)).toMatchObject({
+  expect(await monitorSavedEngine("dsh", failingProbe, { retryDelayMs: 0 })).toMatchObject({
     available: false,
     reason: "probe_failed",
   });
@@ -154,4 +154,95 @@ test("monitorSavedEngine maps ready, missing, untrusted, auth and probe failures
     available: false,
     reason: "probe_failed",
   });
+});
+
+test("monitorSavedEngine retries a first transient probe failure once and succeeds", async () => {
+  let probes = 0;
+  const client = fakeClient({
+    probeFor: async () => {
+      probes += 1;
+      if (probes === 1) throw { code: "PROBE_FAILED", message: "fixture transient" };
+      return {};
+    },
+  });
+  const result = await monitorSavedEngine("dsh", client, { retryDelayMs: 0 });
+  expect(probes).toBe(2);
+  expect(result).toMatchObject({ entry: "dsh", available: true, reason: "ready" });
+});
+
+test("monitorSavedEngine stops after two transient probe failures with a sanitized category", async () => {
+  let probes = 0;
+  const client = fakeClient({
+    probeFor: async () => {
+      probes += 1;
+      throw {
+        code: "PROBE_FAILED",
+        message: "/Users/example/.secret stderr boom pid 4242",
+      };
+    },
+  });
+  const result = await monitorSavedEngine("dsh", client, { retryDelayMs: 0 });
+  expect(probes).toBe(2);
+  expect(result).toMatchObject({
+    entry: "dsh",
+    available: false,
+    reason: "probe_failed",
+    failureReason: "PROBE_FAILED",
+  });
+  const serialized = JSON.stringify(result);
+  expect(serialized).not.toContain("/Users/");
+  expect(serialized).not.toContain("4242");
+  expect(serialized).not.toContain("stderr");
+  const alert = engineAlertFor("dsh", result);
+  expect(alert).toContain("DeepSeek Harness");
+  expect(alert).toContain("探测失败");
+  expect(alert).not.toContain("/Users/");
+  expect(alert).not.toContain("4242");
+  expectCleanCopy(alert ?? "");
+});
+
+test("monitorSavedEngine never retries auth or untrusted probe refusals", async () => {
+  for (const [code, reason] of [
+    ["HOST_AUTH_UNAVAILABLE", "auth_unavailable"],
+    ["UNTRUSTED_FILE", "untrusted"],
+  ] as const) {
+    let probes = 0;
+    const client = fakeClient({
+      probeFor: async () => {
+        probes += 1;
+        throw { code, message: "fixture refusal" };
+      },
+    });
+    const result = await monitorSavedEngine("dsh", client, { retryDelayMs: 0 });
+    expect(probes).toBe(1);
+    expect(result).toMatchObject({ available: false, reason, failureReason: code });
+  }
+});
+
+test("monitorSavedEngine carries sanitized discovery failure categories only", async () => {
+  const discovery: AgentsHubDiscoveryView = {
+    ...DISCOVERY,
+    untrusted: ["kimi"],
+    untrustedReasons: [{ entry: "kimi", reason: "untrusted_executable" }],
+    probeFailed: ["opencode"],
+    probeFailedReasons: [
+      { entry: "opencode", reason: "probe_timeout" },
+      { entry: "other", reason: "/Users/example/.secret pid 4242" },
+    ],
+  };
+  const untrusted = await monitorSavedEngine("kimi", fakeClient({}, discovery), { retryDelayMs: 0 });
+  expect(untrusted).toMatchObject({ reason: "untrusted", failureReason: "untrusted_executable" });
+  const failed = await monitorSavedEngine("opencode", fakeClient({}, discovery), { retryDelayMs: 0 });
+  expect(failed).toMatchObject({ reason: "probe_failed", failureReason: "probe_timeout" });
+
+  const unsafe: AgentsHubDiscoveryView = {
+    ...DISCOVERY,
+    untrusted: ["kimi"],
+    untrustedReasons: [{ entry: "kimi", reason: "/Users/example/.secret pid 4242" }],
+  };
+  const sanitized = await monitorSavedEngine("kimi", fakeClient({}, unsafe), { retryDelayMs: 0 });
+  expect(sanitized.reason).toBe("untrusted");
+  expect(sanitized.failureReason).toBeUndefined();
+  expect(JSON.stringify(sanitized)).not.toContain("/Users/");
+  expect(JSON.stringify(sanitized)).not.toContain("4242");
 });

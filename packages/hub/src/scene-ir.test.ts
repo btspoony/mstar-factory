@@ -1,4 +1,5 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
+
 import {
   buildFactorySceneIR,
   derivePetCueFromScene,
@@ -8,7 +9,10 @@ import {
   type PetCueKind,
   type SceneActorIR,
   type SceneActorState,
+  type SceneActorUsageIR,
   type SceneDecisionIR,
+  type SceneRefusalNoticeIR,
+  type SceneToolCallIR,
   type SceneEventIR,
   type SceneEventKind,
   type SceneFactoryIR,
@@ -136,6 +140,22 @@ describe("scene IR type shape", () => {
       touchedFiles: ["a.ts"],
       diffSummary: "+1 -1",
       snippet: "const x = 1;",
+      currentStep: "Reviewing diff",
+      resumeToken: "resume-1",
+      usage: {
+        inputTokens: 10,
+        outputTokens: 4,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        reasoningTokens: 2,
+        costUsd: 0.01,
+        contextWindowUsed: 100,
+        contextWindowSize: 200000,
+      },
+      recentToolCalls: [
+        { id: "call-1", name: "read", status: "completed", isError: false, exitCode: 0, diff: "+1" },
+        { id: "call-2", name: "write", status: "failed" },
+      ],
     });
     const fullDecision = decision("d1", {
       factoryId: "f1",
@@ -218,6 +238,46 @@ describe("scene IR type shape", () => {
     expectTypeOf<PetCueKind>().toEqualTypeOf<
       "idle" | "working" | "collaborating" | "deliverable_ready" | "needs_control" | "taking_over"
     >();
+    expectTypeOf<SceneToolCallIR>().toEqualTypeOf<{
+      readonly id: string;
+      readonly name: string;
+      readonly status: "pending" | "running" | "completed" | "failed";
+      readonly isError?: boolean;
+      readonly exitCode?: number;
+      readonly diff?: string;
+    }>();
+    expectTypeOf<SceneActorUsageIR>().toEqualTypeOf<{
+      readonly inputTokens: number | null;
+      readonly outputTokens: number | null;
+      readonly cacheReadTokens: number | null;
+      readonly cacheWriteTokens: number | null;
+      readonly reasoningTokens: number | null;
+      readonly costUsd: number | null;
+      readonly contextWindowUsed: number | null;
+      readonly contextWindowSize: number | null;
+    }>();
+    expectTypeOf<SceneRefusalNoticeIR>().toEqualTypeOf<{
+      readonly code:
+        | "HOST_AUTH_UNAVAILABLE"
+        | "UNSUPPORTED"
+        | "TIMEOUT"
+        | "CANCELLED"
+        | "NOT_INSTALLED"
+        | "PROBE_FAILED"
+        | "PROVIDER_FAILED"
+        | "INVALID_REQUEST"
+        | "RATE_LIMITED"
+        | "QUOTA_EXCEEDED"
+        | "MODEL_NOT_FOUND"
+        | "CONTEXT_OVERFLOW";
+      readonly retryable: boolean;
+      readonly promptDispatched?: boolean;
+      readonly message: string;
+    }>();
+    expectTypeOf<SceneActorIR["currentStep"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneActorIR["resumeToken"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneActorIR["usage"]>().toEqualTypeOf<SceneActorUsageIR | undefined>();
+    expectTypeOf<SceneActorIR["recentToolCalls"]>().toEqualTypeOf<readonly SceneToolCallIR[] | undefined>();
   });
 });
 
@@ -348,7 +408,7 @@ describe("buildFactorySceneIR", () => {
 });
 
 describe("toSceneEventIR", () => {
-  it("derives a deterministic id when none is provided", () => {
+  it("derives a field-encoded default id with a monotonic sequence suffix", () => {
     const full = toSceneEventIR({
       kind: "actor_progressed",
       occurredAtMs: 1_234,
@@ -358,55 +418,111 @@ describe("toSceneEventIR", () => {
       machineId: "m1",
       count: 3,
     });
-    expect(full.id).toBe('["actor_progressed",1234,"a1","a2","f1","m1",3,null]');
+    const fullAgain = toSceneEventIR({
+      kind: "actor_progressed",
+      occurredAtMs: 1_234,
+      actorId: "a1",
+      relatedActorId: "a2",
+      factoryId: "f1",
+      machineId: "m1",
+      count: 3,
+    });
+    const fullFields = JSON.parse(full.id) as unknown[];
+    expect(fullFields.slice(0, 8)).toEqual(["actor_progressed", 1234, "a1", "a2", "f1", "m1", 3, null]);
+    expect(typeof fullFields[8]).toBe("number");
+    expect(full.id).not.toBe(fullAgain.id);
 
     const minimal = toSceneEventIR({ kind: "actor_started", occurredAtMs: 500 });
-    expect(minimal.id).toBe('["actor_started",500,null,null,null,null,null,null]');
+    expect((JSON.parse(minimal.id) as unknown[]).slice(0, 8)).toEqual([
+      "actor_started",
+      500,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
 
     const zeroCount = toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 });
-    expect(zeroCount.id).toBe('["noise_filtered",0,null,null,null,null,0,null]');
-    expect(zeroCount.id).toBe(
-      toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 }).id,
-    );
+    const zeroAgain = toSceneEventIR({ kind: "noise_filtered", occurredAtMs: 0, count: 0 });
+    expect((JSON.parse(zeroCount.id) as unknown[]).slice(0, 8)).toEqual([
+      "noise_filtered",
+      0,
+      null,
+      null,
+      null,
+      null,
+      0,
+      null,
+    ]);
+    expect(zeroAgain.id).not.toBe(zeroCount.id);
   });
 
-  it("derives distinct ids for differing labels and colon-bearing fields", () => {
+  it("keeps same-batch default ids unique for identical events", () => {
+    const batch = Array.from({ length: 8 }, () =>
+      toSceneEventIR({ kind: "actor_progressed", occurredAtMs: 42, actorId: "a1", label: "tick" }),
+    );
+    expect(new Set(batch.map((item) => item.id)).size).toBe(batch.length);
+    const sequences = batch.map((item) => (JSON.parse(item.id) as unknown[])[8] as number);
+    for (let index = 1; index < sequences.length; index += 1) {
+      expect(sequences[index]).toBe((sequences[index - 1] ?? 0) + 1);
+    }
+  });
+
+  it("derives distinct field encodings for differing labels and colon-bearing fields", () => {
     const base = {
       kind: "decision_requested" as const,
       occurredAtMs: 1_234,
       actorId: "a1",
       count: 1,
     };
-    expect(toSceneEventIR({ ...base, label: "Approve" }).id).not.toBe(
-      toSceneEventIR({ ...base, label: "Reject" }).id,
+    const approve = toSceneEventIR({ ...base, label: "Approve" });
+    const reject = toSceneEventIR({ ...base, label: "Reject" });
+    expect((JSON.parse(approve.id) as unknown[]).slice(0, 8)).not.toEqual(
+      (JSON.parse(reject.id) as unknown[]).slice(0, 8),
     );
-    expect(
-      toSceneEventIR({
-        kind: "actor_progressed",
-        occurredAtMs: 1_234,
-        actorId: "a:b",
-        label: "same",
-      }).id,
-    ).not.toBe(
-      toSceneEventIR({
-        kind: "actor_progressed",
-        occurredAtMs: 1_234,
-        actorId: "a",
-        relatedActorId: "b",
-        label: "same",
-      }).id,
+    const colonActor = toSceneEventIR({
+      kind: "actor_progressed",
+      occurredAtMs: 1_234,
+      actorId: "a:b",
+      label: "same",
+    });
+    const splitActors = toSceneEventIR({
+      kind: "actor_progressed",
+      occurredAtMs: 1_234,
+      actorId: "a",
+      relatedActorId: "b",
+      label: "same",
+    });
+    expect((JSON.parse(colonActor.id) as unknown[]).slice(0, 8)).not.toEqual(
+      (JSON.parse(splitActors.id) as unknown[]).slice(0, 8),
     );
   });
 
   it("keeps an explicit id", () => {
     const evt = toSceneEventIR({ id: "evt-1", kind: "actor_started", occurredAtMs: 10 });
     expect(evt.id).toBe("evt-1");
+    const again = toSceneEventIR({ id: "evt-1", kind: "actor_started", occurredAtMs: 10 });
+    expect(again.id).toBe("evt-1");
   });
 
   it("omits undefined optional fields from the emitted object", () => {
     const evt = toSceneEventIR({ kind: "actor_started", occurredAtMs: 10 });
+    const fields = JSON.parse(evt.id) as unknown[];
+    expect(fields.slice(0, 8)).toEqual([
+      "actor_started",
+      10,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
+    expect(typeof fields[8]).toBe("number");
     expect(evt).toEqual({
-      id: '["actor_started",10,null,null,null,null,null,null]',
+      id: evt.id,
       kind: "actor_started",
       occurredAtMs: 10,
     });

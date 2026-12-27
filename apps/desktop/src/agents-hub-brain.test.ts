@@ -110,7 +110,9 @@ function discovery(overrides: Partial<DiscoveryView> = {}): DiscoveryView {
     runtimes: [],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [],
     spellings: [],
     ...overrides,
@@ -180,17 +182,21 @@ interface FakeSessionOptions {
   readonly current?: ModelView | null;
   readonly modelsError?: unknown;
   readonly currentError?: unknown;
+  readonly resumeToken?: string | null;
+  readonly steerError?: unknown;
 }
 
 interface FakeSession {
   readonly session: AgentsHubBrainSession;
   readonly turnRequests: TurnRequestView[];
+  readonly steerPrompts: readonly string[];
   readonly cancelCount: () => number;
   readonly closeCount: () => number;
 }
 
 function fakeSession(options: FakeSessionOptions = {}): FakeSession {
   const turnRequests: TurnRequestView[] = [];
+  const steerPrompts: string[] = [];
   let cancelCount = 0;
   let closeCount = 0;
   let releaseTurn: ((outcome: TurnOutcomeView) => void) | null = null;
@@ -226,10 +232,18 @@ function fakeSession(options: FakeSessionOptions = {}): FakeSession {
       if (options.currentError !== undefined) throw options.currentError;
       return options.current ?? null;
     },
+    resumeToken() {
+      return options.resumeToken ?? null;
+    },
+    async steer(prompt) {
+      steerPrompts.push(prompt);
+      if (options.steerError !== undefined) throw options.steerError;
+    },
   };
   return {
     session,
     turnRequests,
+    steerPrompts,
     cancelCount: () => cancelCount,
     closeCount: () => closeCount,
   };
@@ -333,6 +347,10 @@ const PROBE_MAPPING: Record<RefusalCode, ExternalBrainRefusalCode> = {
   DESCENDANTS_ALIVE: "PROBE_FAILED",
   RECLAIM_UNVERIFIED: "PROBE_FAILED",
   HANDLE_CLOSED: "PROBE_FAILED",
+  RATE_LIMITED: "RATE_LIMITED",
+  QUOTA_EXCEEDED: "QUOTA_EXCEEDED",
+  MODEL_NOT_FOUND: "MODEL_NOT_FOUND",
+  CONTEXT_OVERFLOW: "CONTEXT_OVERFLOW",
 };
 
 const PROVIDER_MAPPING: Record<RefusalCode, ExternalBrainRefusalCode> = {
@@ -353,6 +371,21 @@ const PROVIDER_MAPPING: Record<RefusalCode, ExternalBrainRefusalCode> = {
   DESCENDANTS_ALIVE: "PROVIDER_FAILED",
   RECLAIM_UNVERIFIED: "PROVIDER_FAILED",
   HANDLE_CLOSED: "PROVIDER_FAILED",
+};
+
+const RETRYABLE: Record<ExternalBrainRefusalCode, boolean> = {
+  RATE_LIMITED: true,
+  TIMEOUT: true,
+  PROVIDER_FAILED: true,
+  QUOTA_EXCEEDED: false,
+  MODEL_NOT_FOUND: false,
+  CONTEXT_OVERFLOW: false,
+  HOST_AUTH_UNAVAILABLE: false,
+  UNSUPPORTED: false,
+  CANCELLED: false,
+  NOT_INSTALLED: false,
+  PROBE_FAILED: false,
+  INVALID_REQUEST: false,
 };
 
 function expectRefusal(
@@ -398,6 +431,30 @@ test("discover filters to agentic runtimes and returns opaque targets", async ()
   expect(serialized).not.toContain(HANDLE);
   expect(serialized).not.toContain(duplicate);
   expect(serialized).not.toContain("/");
+});
+
+test("discover keeps 0.5.0 failure reason categories out of opaque targets", async () => {
+  const fake = fakeHub({
+    discovery: async () =>
+      discovery({
+        runtimes: [{ handle: HANDLE, entry: ENTRY }],
+        adaptations: [adaptation(ENTRY, ["agentic"])],
+        probeFailedReasons: [{ entry: OTHER_ENTRY, reason: "probe_timeout" }],
+        untrustedReasons: [{ entry: "dsh", reason: "untrusted_executable" }],
+      }),
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  const found = await port.discover();
+  expect(found).toEqual({
+    ok: true,
+    value: [{ id: ENTRY, executable: ENTRY, catalogTier: "unavailable" }],
+  });
+  if (!found.ok) return;
+  const serialized = JSON.stringify(found.value);
+  expect(serialized).not.toContain(OTHER_ENTRY);
+  expect(serialized).not.toContain("probe_timeout");
+  expect(serialized).not.toContain("untrusted_executable");
+  expect(serialized).not.toContain(HANDLE);
 });
 
 test("discover carries each adaptation row's catalogTier", async () => {
@@ -862,9 +919,230 @@ test("turn maps all five frame kinds and appends a status with usage", async () 
     {
       kind: "status",
       status: "end_turn",
-      usage: { inputTokens: 11, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: 7 },
+      usage: {
+        inputTokens: 11,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: 7,
+        reasoningTokens: null,
+        costUsd: null,
+        contextWindowUsed: null,
+        contextWindowSize: null,
+      },
     },
   ]);
+});
+
+test("turn passes structured tool_call_update fields and defaults status", async () => {
+  const frames: FrameView[] = [
+    {
+      kind: "tool_call_update",
+      seq: 1,
+      id: "call-1",
+      output: "failed",
+      status: "failed",
+      isError: true,
+      exitCode: 2,
+      diff: "@@ -1 +1 @@",
+    },
+    { kind: "tool_call_update", seq: 2, id: "call-2", output: "ok" },
+    {
+      kind: "tool_call_update",
+      seq: 3,
+      id: "call-3",
+      output: "partial",
+      status: "running",
+      isError: null,
+      exitCode: null,
+      diff: null,
+    },
+  ];
+  const created = fakeSession({ frames, outcome: { stop: { reason: "end_turn" } } });
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const seen: ExternalBrainFrame[] = [];
+  expect(await opened.value.turn("hello", (frame) => seen.push(frame))).toEqual({
+    ok: true,
+    value: undefined,
+  });
+  expect(seen).toEqual([
+    {
+      kind: "tool_call_update",
+      callId: "call-1",
+      status: "failed",
+      output: "failed",
+      isError: true,
+      exitCode: 2,
+      diff: "@@ -1 +1 @@",
+    },
+    { kind: "tool_call_update", callId: "call-2", status: "completed", output: "ok" },
+    { kind: "tool_call_update", callId: "call-3", status: "running", output: "partial" },
+    { kind: "status", status: "end_turn" },
+  ]);
+});
+
+test("turn maps all eight UsageView fields with honest nulls", async () => {
+  const created = fakeSession({
+    outcome: {
+      stop: { reason: "end_turn" },
+      usage: {
+        inputTokens: 10,
+        outputTokens: 20,
+        cacheReadTokens: 3,
+        cacheWriteTokens: 4,
+        reasoningTokens: 5,
+        costUsd: 0.25,
+        contextWindowUsed: 100,
+        contextWindowSize: 200000,
+      },
+    },
+  });
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const seen: ExternalBrainFrame[] = [];
+  expect(await opened.value.turn("hello", (frame) => seen.push(frame))).toEqual({
+    ok: true,
+    value: undefined,
+  });
+  expect(seen).toEqual([
+    {
+      kind: "status",
+      status: "end_turn",
+      usage: {
+        inputTokens: 10,
+        cacheReadTokens: 3,
+        cacheWriteTokens: 4,
+        outputTokens: 20,
+        reasoningTokens: 5,
+        costUsd: 0.25,
+        contextWindowUsed: 100,
+        contextWindowSize: 200000,
+      },
+    },
+  ]);
+});
+
+test("resumeToken exposes the native token or null", async () => {
+  const withToken = fakeSession({ resumeToken: "resume-token-1" });
+  const first = await discovered({ openSession: async () => withToken.session });
+  const opened = await first.port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+  expect(opened.value.resumeToken?.()).toBe("resume-token-1");
+
+  const withoutToken = fakeSession({ resumeToken: null });
+  const second = await discovered({ openSession: async () => withoutToken.session });
+  const openedNull = await second.port.openSession({ target: TARGET });
+  if (!openedNull.ok) throw new Error("session did not open");
+  expect(openedNull.value.resumeToken?.()).toBeNull();
+});
+
+test("steer sends prompts and maps refusals like turn failures", async () => {
+  const created = fakeSession();
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+  expect(await opened.value.steer?.("focus on tests")).toEqual({ ok: true, value: { sent: true } });
+  expect(created.steerPrompts).toEqual(["focus on tests"]);
+
+  const refused = fakeSession({
+    steerError: {
+      code: "QUOTA_EXCEEDED",
+      message: "/Users/example/private pid 424242",
+      promptDispatched: true,
+    },
+  });
+  const refusedPort = await discovered({ openSession: async () => refused.session });
+  const refusedOpened = await refusedPort.port.openSession({ target: TARGET });
+  if (!refusedOpened.ok) throw new Error("session did not open");
+  expect(await refusedOpened.value.steer?.("more")).toEqual({
+    ok: false,
+    code: "QUOTA_EXCEEDED",
+    message: "The external harness quota is exceeded.",
+    promptDispatched: true,
+    retryable: false,
+  });
+
+  const opaque = fakeSession({ steerError: new Error("/Users/example/private pid 424242") });
+  const opaquePort = await discovered({ openSession: async () => opaque.session });
+  const opaqueOpened = await opaquePort.port.openSession({ target: TARGET });
+  if (!opaqueOpened.ok) throw new Error("session did not open");
+  expect(await opaqueOpened.value.steer?.("more")).toEqual({
+    ok: false,
+    code: "PROVIDER_FAILED",
+    message: "The external harness provider failed.",
+    retryable: true,
+  });
+});
+
+test("new refusal codes map directly and preserve exact promptDispatched", async () => {
+  const created = fakeSession();
+  let thrown: unknown;
+  created.session.turn = async () => {
+    throw thrown;
+  };
+  const { port } = await discovered({ openSession: async () => created.session });
+  const opened = await port.openSession({ target: TARGET });
+  if (!opened.ok) throw new Error("session did not open");
+
+  const direct: readonly RefusalCode[] = [
+    "RATE_LIMITED",
+    "QUOTA_EXCEEDED",
+    "MODEL_NOT_FOUND",
+    "CONTEXT_OVERFLOW",
+  ];
+  for (const code of direct) {
+    for (const promptDispatched of [true, false]) {
+      thrown = { code, message: "/Users/example/private pid 424242", promptDispatched };
+      const result = await opened.value.turn("hello", () => {});
+      expect(result.ok).toBe(false);
+      if (result.ok) continue;
+      expect(result.code).toBe(code);
+      expect(result.promptDispatched).toBe(promptDispatched);
+      expect(result.retryable).toBe(RETRYABLE[result.code]);
+      expect(result.message).not.toContain("/");
+      expect(result.message).not.toContain("pid");
+    }
+  }
+
+  thrown = new Error("/Users/example/private pid 424242");
+  const opaque = await opened.value.turn("hello", () => {});
+  expectRefusal(opaque, "PROVIDER_FAILED");
+  if (!opaque.ok) {
+    expect(opaque.retryable).toBe(true);
+    expect("promptDispatched" in opaque).toBe(false);
+  }
+});
+
+test("retryable follows the refusal code table for every agents-hub code", async () => {
+  let thrown: unknown;
+  const fake = fakeHub({
+    probeFor: async () => {
+      throw thrown;
+    },
+  });
+  const port = createAgentsHubBrainPort(fake.hub);
+  expect((await port.discover()).ok).toBe(true);
+
+  for (const code of AgentsHub.refusalCodes()) {
+    thrown = { code, message: "/Users/example/private pid 424242", promptDispatched: true };
+    const result = await port.probe(TARGET);
+    expectRefusal(result, PROBE_MAPPING[code]);
+    if (result.ok) continue;
+    expect(result.retryable).toBe(RETRYABLE[result.code]);
+    expect(result.promptDispatched).toBe(true);
+  }
+
+  thrown = new Error("/Users/example/private pid 424242");
+  const opaque = await port.probe(TARGET);
+  expectRefusal(opaque, "PROBE_FAILED");
+  if (!opaque.ok) {
+    expect(opaque.retryable).toBe(false);
+    expect("promptDispatched" in opaque).toBe(false);
+  }
 });
 
 test("turn appends a usage-free status and validates its prompt", async () => {

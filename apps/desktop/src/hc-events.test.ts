@@ -3,6 +3,7 @@ import type { AttentionEventInput, AttentionGate } from "../../../packages/hub/s
 import type { FactoryExecPort } from "./factory-exec";
 import {
   CODEX_READINESS_WAIT_MS,
+  NEGATIVE_CACHE_TTL_MS,
   createHcEventConsumer,
   isShellFallbackArgv,
   isTitleSpinnerNoise,
@@ -277,6 +278,157 @@ test("resolveFactoryForAddress attaches factoryId and sessionKey to L2 events fo
   const unresolved = ingested.find((item) => item.nodeKey === "local/unknown");
   expect(unresolved).toMatchObject({ sessionKey: "default" });
   expect(unresolved?.factoryId).toBeUndefined();
+});
+
+test("caches unresolved addresses so repeated events resolve once and evicts the oldest entry past capacity", async () => {
+  const { gate } = fakeGate();
+  const calls = new Map<string, number>();
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec(),
+    attentionGate: gate,
+    resolveFactoryForAddress: (address) => {
+      calls.set(address, (calls.get(address) ?? 0) + 1);
+      if (address === "local/boom") throw new Error("fixture resolver failure");
+      return address === "local/known" ? "factory-7" : null;
+    },
+  });
+  await consumer.processEvents([
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+    { type: "status", address: "local/known", status: "working" },
+    { type: "status", address: "local/known", status: "working" },
+  ]);
+  expect(calls.get("local/unknown")).toBe(1);
+  expect(calls.get("local/boom")).toBe(1);
+  expect(calls.get("local/known")).toBe(1);
+
+  // Fill the bounded cache past capacity, then prove the oldest entry was evicted.
+  const fill = Array.from({ length: 257 }, (_, index) => ({
+    type: "status",
+    address: `local/fill-${index}`,
+    status: "working",
+  }));
+  await consumer.processEvents(fill);
+  expect(calls.get("local/fill-256")).toBe(1);
+  await consumer.processEvents([{ type: "status", address: "local/fill-0", status: "working" }]);
+  expect(calls.get("local/fill-0")).toBe(2);
+  await consumer.processEvents([{ type: "status", address: "local/fill-256", status: "working" }]);
+  expect(calls.get("local/fill-256")).toBe(1);
+});
+
+test("negative factory lookups stay cached within TTL and refresh after expiry", async () => {
+  const { gate, ingested } = fakeGate();
+  let clock = 10_000;
+  let resolved = false;
+  const calls: string[] = [];
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec(),
+    attentionGate: gate,
+    now: () => clock,
+    resolveFactoryForAddress: (address) => {
+      calls.push(address);
+      if (!resolved) {
+        if (address === "local/boom") throw new Error("fixture resolver failure");
+        return null;
+      }
+      return "factory-9";
+    },
+  });
+
+  // (a) repeated misses and resolver failures within TTL resolve once.
+  await consumer.processEvents([
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+  ]);
+  clock += NEGATIVE_CACHE_TTL_MS - 1;
+  await consumer.processEvents([
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+  ]);
+  expect(calls.filter((address) => address === "local/unknown")).toHaveLength(1);
+  expect(calls.filter((address) => address === "local/boom")).toHaveLength(1);
+  expect(ingested.find((item) => item.nodeKey === "local/unknown")).toMatchObject({
+    sessionKey: "default",
+  });
+
+  // (b) past TTL the resolver runs again and the now-resolved factory is attached.
+  clock += 1;
+  resolved = true;
+  ingested.length = 0;
+  await consumer.processEvents([
+    { type: "status", address: "local/unknown", status: "working" },
+    { type: "status", address: "local/boom", status: "working" },
+  ]);
+  expect(calls.filter((address) => address === "local/unknown")).toHaveLength(2);
+  expect(calls.filter((address) => address === "local/boom")).toHaveLength(2);
+  expect(ingested.find((item) => item.nodeKey === "local/unknown")).toMatchObject({
+    sessionKey: "factory-9",
+    factoryId: "factory-9",
+  });
+  expect(ingested.find((item) => item.nodeKey === "local/boom")).toMatchObject({
+    sessionKey: "factory-9",
+    factoryId: "factory-9",
+  });
+
+  // Positive hits stay cached past the negative TTL.
+  clock += NEGATIVE_CACHE_TTL_MS * 10;
+  ingested.length = 0;
+  await consumer.processEvents([{ type: "status", address: "local/unknown", status: "working" }]);
+  expect(calls.filter((address) => address === "local/unknown")).toHaveLength(2);
+  expect(ingested.find((item) => item.nodeKey === "local/unknown")).toMatchObject({
+    sessionKey: "factory-9",
+  });
+});
+
+test("pollOnce refreshes a previously-negative pending readiness address before TTL expiry", async () => {
+  const { gate, ingested } = fakeGate();
+  let clock = 20_000;
+  let resolved = false;
+  let calls = 0;
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec(),
+    attentionGate: gate,
+    now: () => clock,
+    resolveFactoryForAddress: () => {
+      calls += 1;
+      return resolved ? "factory-ready" : null;
+    },
+  });
+
+  await consumer.processEvents([{ type: "status", address: "local/pending", status: "working" }]);
+  expect(calls).toBe(1);
+  expect(ingested.find((item) => item.nodeKey === "local/pending")).toMatchObject({
+    sessionKey: "default",
+  });
+  consumer.registerPendingReadiness({ address: "local/pending", profile: "claude", waitMs: 5_000 });
+  resolved = true;
+
+  // (c) pollOnce force-refreshes the negative entry without waiting for the TTL.
+  await consumer.pollOnce();
+  expect(calls).toBe(2);
+
+  clock += 6_000;
+  ingested.length = 0;
+  const timeouts = consumer.checkReadiness();
+  expect(timeouts).toHaveLength(1);
+  expect(
+    ingested.find((item) => item.eventType === "session.readiness_timeout"),
+  ).toMatchObject({
+    sessionKey: "factory-ready",
+    factoryId: "factory-ready",
+  });
+
+  ingested.length = 0;
+  await consumer.processEvents([{ type: "custom", address: "local/pending", status: "busy" }]);
+  expect(calls).toBe(2);
+  expect(ingested.find((item) => item.nodeKey === "local/pending")).toMatchObject({
+    sessionKey: "factory-ready",
+    factoryId: "factory-ready",
+  });
 });
 
 test("reaps closed hc-events subscription via stopHcEvents instead of dropping its id", async () => {

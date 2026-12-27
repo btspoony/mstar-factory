@@ -299,7 +299,16 @@ function seedOrphan(db: LeaseDb, pgid?: number): string {
 describe("foreman episode service", () => {
   it("claims once, streams all five frame kinds, stores the reply and records usage", async () => {
     const db = await open(await newDir());
-    const usage = { inputTokens: 9, cacheReadTokens: null, cacheWriteTokens: 2, outputTokens: 5 };
+    const usage = {
+      inputTokens: 9,
+      cacheReadTokens: null,
+      cacheWriteTokens: 2,
+      outputTokens: 5,
+      reasoningTokens: null,
+      costUsd: null,
+      contextWindowUsed: null,
+      contextWindowSize: null,
+    };
     const frames: ExternalBrainFrame[] = [
       { kind: "thought", text: "thinking" },
       { kind: "text", text: "hello ", usage },
