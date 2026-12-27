@@ -443,7 +443,7 @@ test("an extra SceneRenderer can render the same IR without changing existing th
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.press("id:btn-custom-theme");
   await app.waitUntil(() => app.shows("id:scene-custom-theme"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("自定义小屋看到 5 个事项与 1 件拍板");
+  expect(app.texts().join("\n")).toContain("自定义小屋看到 6 个事项与 1 件拍板");
   await app.press("id:custom-theme-pick");
   await app.waitUntil(() => app.texts().join("\n").includes("select-actor:a-orche"), { timeout: 10000 });
 });
@@ -459,13 +459,47 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
 
   // Structural probe: 3 machines, Memory cards, primary orche + 2-col workers, cross-engine
   // and external hc dashed, pending L2 action, TAKING_OVER banner, legend.
+  expect(app.accessibility("id:scene-zones-grid")?.label).toBe("空间分区 双列");
+  expect(app.texts("id:scene-loc-filter-all")).toContain("全部位置 (3)");
   for (const machineId of ["local", "local-mini", "gcp-vps"]) {
     expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
   }
+  expect(app.shows("id:scene-primary-col")).toBe(true);
+  expect(app.shows("id:scene-remote-col")).toBe(true);
+  for (const memoryId of ["scene-memory-f-1", "scene-memory-f-2", "scene-memory-hub-gcp-vps"]) {
+    expect(app.shows(`id:${memoryId}`)).toBe(true);
+  }
+  expect(app.texts().filter((text) => text === "项目偏好与经验")).toHaveLength(3);
+
+  // Primary managed orche above a 2-column sub-grid of workers (working/attention/done).
   expect(app.shows("id:scene-actor-a-orche")).toBe(true);
   expect(app.shows("id:scene-sub-grid-local")).toBe(true);
+  const orcheBox = app.layout("id:scene-actor-a-orche")!;
+  const workerABox = app.layout("id:scene-actor-a-worker")!;
+  const workerBBox = app.layout("id:scene-actor-a-blocked")!;
+  const doneWorkerBox = app.layout("id:scene-actor-a-verify")!;
+  expect(workerABox.y).toBeGreaterThan(orcheBox.y + orcheBox.height - 1);
+  expect(workerBBox.x).toBeGreaterThan(workerABox.x);
+  expect(Math.abs(workerBBox.y - workerABox.y)).toBeLessThan(2);
+  expect(doneWorkerBox.y).toBeGreaterThanOrEqual(workerABox.y + workerABox.height - 1);
+  expect(app.texts("id:scene-actor-a-verify").join("\n")).toContain("已完成");
+
+  // Cross-engine worker edge and external hc edge are dashed; same-engine managed stays solid.
+  const edgesValue = app.accessibility("id:scene-topology-edges")?.value ?? "";
+  expect(edgesValue).toContain("actor:a-orche>actor:a-blocked(s)");
+  expect(edgesValue).toContain("actor:a-orche>actor:a-verify(s)");
+  expect(edgesValue).toContain("actor:a-orche>actor:a-worker(d)");
+  expect(edgesValue).toContain("mem:gcp-vps>actor:a-taking(d)");
+  const remoteColBox = app.layout("id:scene-remote-col")!;
+  const externalBox = app.layout("id:scene-actor-a-taking")!;
+  expect(externalBox.x).toBeGreaterThanOrEqual(remoteColBox.x);
+  expect(externalBox.x + externalBox.width).toBeLessThanOrEqual(remoteColBox.x + remoteColBox.width + 1);
+
+  // Pending L2 jump, TAKING_OVER banner, fixed NOW elapsed copy, floating legend.
   expect(app.shows("id:scene-decision-jump-d-1")).toBe(true);
   expect(app.shows("id:scene-actor-takeover-banner-a-taking")).toBe(true);
+  expect(app.texts("id:scene-actor-takeover-banner-a-taking").join("\n")).toContain("已暂停自动推进");
+  expect(app.texts()).toContain("已耗时 02:05");
   expect(app.shows("id:scene-status-legend")).toBe(true);
 
   const outPath = process.env["MSTAR_P2_PNG_PATH"] ?? ".nsh/test/p2-canvas.png";

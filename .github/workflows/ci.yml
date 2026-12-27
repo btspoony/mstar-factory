@@ -64,6 +64,7 @@ jobs:
           nsh test probes/factory-soft/App.test.tsx
           nsh test src/preferences.test.ts
           nsh test src/console-state.test.ts
+          nsh test src/console-state-ports.test.ts
           nsh test src/model-catalog.test.ts
           nsh test src/components/ForemanConsole.test.tsx
           nsh test src/components/ModelDrawer.test.tsx

@@ -74,6 +74,7 @@
     "src/console-state.ts",
     "src/console-state.test.ts",
     "src/console-state-ports.ts",
+    "src/console-state-ports.test.ts",
     "src/console-state-v3.ts",
     "src/console-state-v3.test.ts",
     "src/model-catalog.ts",
