@@ -314,7 +314,7 @@ mount(() => (
           testID="harness-inject-refusal-other"
           onPress={() =>
             refusal.set({
-              code: "UPSTREAM_UNAVAILABLE",
+              code: "PROVIDER_FAILED",
               retryable: true,
               message: "上游连接异常",
             })
