@@ -406,6 +406,7 @@ function mappedCueKind(event: SceneEventIR): PetCueKind | null {
     }
     case "noise_filtered":
     case "memory_updated":
+    case "exchange_observed":
       return null;
   }
 }

@@ -6,6 +6,7 @@ import {
   NEGATIVE_CACHE_TTL_MS,
   createHcEventConsumer,
   isShellFallbackArgv,
+  isTerminalActivityEvent,
   isTitleSpinnerNoise,
   verifyInitialDispatch,
 } from "./hc-events";
@@ -431,4 +432,71 @@ test("reaps closed hc-events subscription via stopHcEvents instead of dropping i
   expect(consumer.isRunning()).toBe(false);
   expect(cleared).toBe(1);
   expect(stopped).toEqual(["sub_closed"]);
+});
+
+test("isTerminalActivityEvent accepts turn/status with a known address and rejects noise", () => {
+  expect(isTerminalActivityEvent({ type: "turn", address: "t1" })).toBe(true);
+  expect(isTerminalActivityEvent({ type: "status", address: "t1", status: "working" })).toBe(true);
+  expect(
+    isTerminalActivityEvent({
+      jsonrpc: "2.0",
+      method: "event",
+      params: { terminal: "t1", type: "turn", data: { turn: 1 } },
+    }),
+  ).toBe(true);
+  expect(isTerminalActivityEvent({ type: "title", address: "t1" })).toBe(false);
+  expect(
+    isTerminalActivityEvent({ jsonrpc: "2.0", method: "snapshot", params: { terminals: [] } }),
+  ).toBe(false);
+  expect(isTerminalActivityEvent({ type: "status" })).toBe(false);
+  expect(isTerminalActivityEvent({ type: "turn", data: { turn: 1 } })).toBe(false);
+});
+
+test("unfiltered option passes through only when true and processEvents forwards turn/status with zero model calls", async () => {
+  const requests: (Record<string, unknown> | undefined)[] = [];
+  const events: Readonly<Record<string, unknown>>[] = [];
+  const consumer = createHcEventConsumer({
+    factoryExec: fakeExec({
+      startHcEvents: async (req) => {
+        requests.push(req as Record<string, unknown> | undefined);
+        return { ok: true, value: { subscriptionId: "sub_u", maxBuffer: 512 } };
+      },
+      stopHcEvents: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    }),
+    factoryId: "f1",
+    unfiltered: true,
+    onEvent: (ev) => events.push(ev),
+    setIntervalFn: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearIntervalFn: () => {},
+  });
+  expect((await consumer.start()).ok).toBe(true);
+  expect(requests[0]).toEqual({ factoryId: "f1", unfiltered: true });
+  await consumer.stop();
+
+  const defaultRequests: (Record<string, unknown> | undefined)[] = [];
+  const defaultConsumer = createHcEventConsumer({
+    factoryExec: fakeExec({
+      startHcEvents: async (req) => {
+        defaultRequests.push(req as Record<string, unknown> | undefined);
+        return { ok: true, value: { subscriptionId: "sub_d", maxBuffer: 512 } };
+      },
+      stopHcEvents: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    }),
+    factoryId: "f1",
+    setIntervalFn: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearIntervalFn: () => {},
+  });
+  expect((await defaultConsumer.start()).ok).toBe(true);
+  expect(defaultRequests[0]).toEqual({ factoryId: "f1" });
+  expect(Object.hasOwn(defaultRequests[0] ?? {}, "unfiltered")).toBe(false);
+  await defaultConsumer.stop();
+
+  const forwarded = await consumer.processEvents([
+    { jsonrpc: "2.0", method: "event", params: { terminal: "t1", type: "turn", data: { turn: 1 } } },
+    { jsonrpc: "2.0", method: "event", params: { terminal: "t1", type: "status", data: { status: "idle" } } },
+    { jsonrpc: "2.0", method: "snapshot", params: { terminals: [] } },
+  ]);
+  expect(forwarded).toBe(2);
+  expect(events.map((ev) => ev.type)).toEqual(["turn", "status"]);
+  expect(consumer.stats().modelCalls).toBe(0);
 });

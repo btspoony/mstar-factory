@@ -138,6 +138,17 @@ export function isTitleSpinnerNoise(event: Readonly<Record<string, unknown>>): b
   return false;
 }
 
+/**
+ * Returns true for terminal `turn`/`status` activity events carrying a known address,
+ * unwrapping hc JSON-RPC event envelopes first.
+ */
+export function isTerminalActivityEvent(event: Readonly<Record<string, unknown>>): boolean {
+  const unwrapped = unwrapHcEvent(event) ?? event;
+  const type = eventTypeOf(unwrapped);
+  if (type !== "turn" && type !== "status") return false;
+  return extractAddress(unwrapped) !== "unknown";
+}
+
 export interface InitialDispatchVerification {
   readonly ok: boolean;
   readonly source: "first_message.sent" | "send_result";
@@ -274,6 +285,7 @@ export interface HcEventConsumerOptions {
   readonly factoryId?: string;
   readonly terminal?: string;
   readonly maxBuffer?: number;
+  readonly unfiltered?: boolean;
   readonly pollIntervalMs?: number;
   readonly attentionGate?: AttentionGate;
   /** Resolves the owning factory for a terminal address when `factoryId` is absent. */
@@ -657,6 +669,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
       ...(options.factoryId !== undefined ? { factoryId: options.factoryId } : {}),
       ...(options.terminal !== undefined ? { terminal: options.terminal } : {}),
       ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
+      ...(options.unfiltered === true ? { unfiltered: true } : {}),
     });
     if (!result.ok) return result;
     if (stopped) {
