@@ -29,6 +29,7 @@ const SAMPLE_IR: FactorySceneIR = {
     {
       id: "a-orche", address: "local/hc-orche-1", machineId: "local", factoryId: "f-1",
       kind: "managed_orche", role: "orche", title: "首页视觉方向打磨", statusSummary: "正在统筹首页视觉方向",
+      alias: "factory", duty: "总控与协作编排", adoptionMode: "managed",
       state: "working", takingOver: false, createdMs: NOW - 125_000, updatedMs: NOW,
       branch: "feat/home-visual", engineProfile: "OMP", modelName: "default-high",
       previewUrl: "http://127.0.0.1:4173/orche", hasMStarView: true, bundleId: "bundle-778", prRef: "PR-42",
@@ -36,12 +37,14 @@ const SAMPLE_IR: FactorySceneIR = {
     {
       id: "a-worker", address: "local/hc-pm-2", machineId: "local", factoryId: "f-1", parentId: "a-orche",
       kind: "managed_subagent", role: "pm", title: "移动端配色核对", statusSummary: "有两套配色等你挑一套",
+      alias: "pm-color",
       state: "waiting_decision", takingOver: false, createdMs: NOW - 65_000, updatedMs: NOW,
       branch: "feat/color", engineProfile: "Codex", modelName: "claude-sonnet-4", hasMStarView: false,
     },
     {
       id: "a-taking", address: "gcp-vps/hc-take-3", machineId: "gcp-vps",
       kind: "external_hc", role: "external", title: "夜间巡检报告复核", statusSummary: "你已接管现场",
+      alias: "vps-relay", duty: "跨机中继值守", adoptionMode: "adopted_external",
       state: "taking_over", takingOver: true, createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
     },
     {
@@ -51,7 +54,7 @@ const SAMPLE_IR: FactorySceneIR = {
       branch: "feat/docs-sync", engineProfile: "OMP", hasMStarView: false,
     },
     {
-      id: "a-done", address: "local-mini/hc-drt-5", machineId: "local-mini", factoryId: "f-2", parentId: "a-orche",
+      id: "a-done", address: "local-mini/hc-drt-5", machineId: "local-mini", factoryId: "f-2", parentId: "a-mini",
       kind: "managed_subagent", role: "drt", title: "图标资源归档", statusSummary: "已全部归档完成",
       state: "done", takingOver: false, createdMs: NOW - 200_000, updatedMs: NOW,
       branch: "feat/icon-archive", engineProfile: "OMP", hasMStarView: false,
@@ -61,6 +64,84 @@ const SAMPLE_IR: FactorySceneIR = {
       kind: "managed_subagent", role: "drt", title: "深色配色一致性检查", statusSummary: "全站深色护眼色调核对完毕",
       state: "done", takingOver: false, createdMs: NOW - 90_000, updatedMs: NOW,
       branch: "feat/dark-colors", engineProfile: "OMP", hasMStarView: false,
+    },
+    {
+      id: "a-mind", address: "local/hc-mind-7", machineId: "local", factoryId: "f-1",
+      kind: "managed_orche", role: "orche", title: "记忆库内核维护", statusSummary: "索引重建进行中",
+      alias: "mindcore", duty: "记忆库内核与检索", adoptionMode: "adopted_external",
+      state: "working", takingOver: false, createdMs: NOW - 80_000, updatedMs: NOW,
+      branch: "feat/index", engineProfile: "OMP", hasMStarView: false,
+    },
+    {
+      id: "a-hub", address: "local/hc-hub-8", machineId: "local",
+      kind: "external_hc", role: "external", title: "工作流桥接会话", statusSummary: "桥接状态观察",
+      alias: "harness", duty: "工作流编排与视图桥接", adoptionMode: "readonly_external", isShellNoise: false,
+      state: "working", takingOver: false, createdMs: NOW - 50_000, updatedMs: NOW,
+      branch: "feat/bridge", engineProfile: "OMP", hasMStarView: false,
+    },
+    {
+      id: "a-mini", address: "local-mini/hc-mini-9", machineId: "local-mini", factoryId: "f-2",
+      kind: "managed_orche", role: "orche", title: "远端构建巡检", statusSummary: "构建流水线推进中",
+      alias: "mini-runner", duty: "远端构建与冒烟回归", adoptionMode: "managed",
+      state: "working", takingOver: false, createdMs: NOW - 60_000, updatedMs: NOW,
+      branch: "main", engineProfile: "OMP", hasMStarView: false,
+    },
+    {
+      id: "s-zsh-1", address: "local/term-s1", machineId: "local",
+      kind: "external_hc", role: "external", title: "zsh 会话 01", statusSummary: "空闲",
+      isShellNoise: true, agentKind: "zsh",
+      state: "idle", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+    },
+    {
+      id: "s-zsh-2", address: "local/term-s2", machineId: "local",
+      kind: "external_hc", role: "external", title: "zsh 会话 02", statusSummary: "空闲",
+      isShellNoise: true, agentKind: "zsh",
+      state: "idle", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+    },
+    {
+      id: "s-zsh-3", address: "local-mini/term-s3", machineId: "local-mini",
+      kind: "external_hc", role: "external", title: "zsh 会话 03", statusSummary: "空闲",
+      isShellNoise: true, agentKind: "zsh",
+      state: "idle", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+    },
+  ],
+  exchanges: [
+    {
+      pairKey: "a-mind::a-orche", actorAId: "a-mind", actorBId: "a-orche", count: 4, bidirectional: true,
+      latestDirection: "a_to_b", latestAtMs: NOW - 30_000, latestKind: "sync",
+      latestSummary: "检索快照进度同步", crossSpace: false,
+    },
+    {
+      pairKey: "a-mini::a-orche", actorAId: "a-mini", actorBId: "a-orche", count: 3, bidirectional: false,
+      latestDirection: "b_to_a", latestAtMs: NOW - 40_000, latestKind: "task",
+      latestSummary: "构建冒烟任务派发", crossSpace: true,
+    },
+    {
+      pairKey: "a-hub::a-taking", actorAId: "a-hub", actorBId: "a-taking", count: 2, bidirectional: true,
+      latestDirection: "a_to_b", latestAtMs: NOW - 50_000, latestKind: "verdict",
+      latestSummary: "中继心跳结论回报", crossSpace: true,
+    },
+    {
+      pairKey: "a-orche::a-taking", actorAId: "a-orche", actorBId: "a-taking", count: 5, bidirectional: true,
+      latestDirection: "a_to_b", latestAtMs: NOW - 20_000, latestKind: "report",
+      latestSummary: "异常接管协作同步", crossSpace: true,
+    },
+    {
+      pairKey: "a-hub::a-mini", actorAId: "a-hub", actorBId: "a-mini", count: 1, bidirectional: false,
+      latestDirection: "a_to_b", latestAtMs: NOW - 60_000, latestKind: "memo",
+      latestSummary: "远端心跳备忘", crossSpace: true,
+    },
+  ],
+  recentExchanges: [
+    {
+      id: "ex-r1", fromActorId: "a-mind", toActorId: "a-orche", fromAlias: "mindcore", toAlias: "factory",
+      protocol: "hc_envelope", kind: "sync", summary: "检索快照进度同步", body: "sync: 进度正常",
+      occurredAtMs: NOW - 30_000,
+    },
+    {
+      id: "ex-r2", fromActorId: "a-orche", toActorId: "a-mind", fromAlias: "factory", toAlias: "mindcore",
+      protocol: "chief_route", kind: "verdict", summary: "已收悉并复核", body: "verify: 继续推进",
+      occurredAtMs: NOW - 20_000,
     },
   ],
   decisions: [
@@ -109,8 +190,33 @@ const themeId = signal<SceneRendererId>("factory-soft-dashboard");
 const detailMode = signal(false);
 const useCustomTheme = signal(false);
 const actionLog = signal<readonly string[]>([]);
+const extraEvents = signal<readonly SceneEventIR[]>([]);
+let emitSeq = 0;
 
 const record = (entry: string) => actionLog.set([...actionLog(), entry]);
+
+const allEvents = (): readonly SceneEventIR[] => [...SAMPLE_EVENTS, ...extraEvents()];
+
+const emitExchangeObserved = () => {
+  emitSeq += 1;
+  const fromActorId = emitSeq % 2 === 1 ? "a-taking" : "a-mind";
+  const toActorId = "a-orche";
+  record(`emit-exchange:${emitSeq}`);
+  extraEvents.set([
+    ...extraEvents(),
+    {
+      id: `ex-ev-${emitSeq}`,
+      kind: "exchange_observed",
+      occurredAtMs: Date.now(),
+      fromActorId,
+      toActorId,
+      exchangeId: `ex-rec-${emitSeq}`,
+      exchangeKind: "sync",
+      protocol: "hc_envelope",
+      label: "协作消息到达",
+    },
+  ]);
+};
 
 const ACTIONS: SceneRenderActions = {
   onSelectActor: (actorId) => record(`select-actor:${actorId}`),
@@ -121,6 +227,13 @@ const ACTIONS: SceneRenderActions = {
   onHandBack: (actorId) => record(`handback:${actorId}`),
   onJumpDecision: (decisionId) => record(`jump-decision:${decisionId}`),
   onZoomChange: (zoomPercent) => record(`zoom:${zoomPercent}`),
+  onSelectExchange: (pair) => record(`select-exchange:${[pair.actorAId, pair.actorBId].sort().join("::")}`),
+  onEnterSubCanvas: (actorId) => record(`enter-sub-canvas:${actorId}`),
+  onExitSubCanvas: () => record("exit-sub-canvas"),
+  onFocusAttentionChange: (enabled) => record(`focus-attention:${String(enabled)}`),
+  onCollabFlowChange: (enabled) => record(`collab-flow:${String(enabled)}`),
+  onReduceMotionChange: (enabled) => record(`reduce-motion:${String(enabled)}`),
+  onQuickAtMention: (actorId) => record(`quick-at:${actorId}`),
 };
 
 const CUSTOM_THEME: SceneRenderer = {
@@ -161,6 +274,9 @@ function renderHarness() {
         <Button testID="btn-custom-theme" accessibilityLabel="渲染扩展主题" onPress={() => useCustomTheme.set(true)}>
           <Text class="text-(length:--text-label) text-ink">扩展主题</Text>
         </Button>
+        <Button testID="btn-emit-exchange" accessibilityLabel="模拟协作事件" onPress={emitExchangeObserved}>
+          <Text class="text-(length:--text-label) text-ink">新往来</Text>
+        </Button>
       </View>
       <Text testID="harness-meta" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
         {`${CUSTOM_THEME.id}:${sceneRendererById(CUSTOM_THEME.id).label}`}
@@ -169,8 +285,8 @@ function renderHarness() {
         {actionLog().join("|") || "none"}
       </Text>
       {useCustomTheme()
-        ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())
-        : sceneRendererById(themeId()).render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, detailMode())}
+        ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, allEvents(), ACTIONS, detailMode())
+        : sceneRendererById(themeId()).render(SAMPLE_IR, allEvents(), ACTIONS, detailMode())}
     </View>
   );
 }
@@ -185,7 +301,7 @@ function mountEntry(pureCapture: boolean) {
     >
       {pureCapture ? (
         <View class="h-full w-full bg-surface">
-          {sceneRendererById("factory-soft-dashboard").render(SAMPLE_IR, SAMPLE_EVENTS, ACTIONS, false)}
+          {sceneRendererById("factory-soft-dashboard").render(SAMPLE_IR, allEvents(), ACTIONS, false)}
         </View>
       ) : renderHarness()}
     </Window>

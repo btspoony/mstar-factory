@@ -2,20 +2,36 @@ import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
 import {
+  CANVAS_BG_HEX,
+  COLLAB_ACTIVE_STROKE_WIDTH,
+  COLLAB_ISOLATION_RING_PX,
+  COLLAB_RESTING_STROKE_WIDTH,
+  SCENE_CROSS_ZONE_EDGES_Z_INDEX,
   SCENE_RENDERERS,
+  SCENE_ZONES_GRID_Z_INDEX,
+  SOFT_TERRITORY_SPEC,
   actorDisplayTitle,
+  buildCollabArcModels,
   canvasFocusLinkSet,
   canvasTopologySpecs,
   clampDashboardZoom,
+  collabPillTestID,
+  collaborationPairs,
+  collapsedShellCountForZone,
   formatCanvasTaskElapsed,
+  isAttentionActor,
   isCrossEnginePair,
+  isShellNoiseActor,
+  level0Actors,
+  level0AttentionIds,
   orderedSceneZones,
   registerSceneRenderer,
   sceneRendererById,
+  subteamSummary,
   visibleZoneExternalActors,
   zoneMemory,
 } from "./SceneRenderer";
-import type { FactorySceneIR, SceneActorIR, SceneMemoryIR } from "./scene-ir-contract";
+import type { FactorySceneIR, SceneActorIR, SceneExchangePairIR, SceneMemoryIR } from "./scene-ir-contract";
 import {
   CORRIDOR_CORNER_RADIUS,
   PORT_SPREAD_MAX,
@@ -95,6 +111,36 @@ const BOSS_COPY_REQUIRED = [
   "项目偏好与经验",
 ] as const;
 
+const DASHBOARD_L0_COPY_REQUIRED = [
+  "本机电脑",
+  "工作室 Mini",
+  "云端主机",
+  "协作流",
+  "仅看需处理 (2)",
+  "减弱动效",
+  "3 子进程 · 深入 ↗",
+  "1 子进程 · 深入 ↗",
+  "2 个普通终端已折叠",
+  "1 个普通终端已折叠",
+  "主控",
+  "只读",
+  "亲自处理",
+  "总控与协作编排",
+  "远端构建与冒烟回归",
+  "@factory",
+  "@mindcore",
+  "@mini-runner",
+] as const;
+
+const FOREMAN_IDS = ["a-orche", "a-mind", "a-hub", "a-mini", "a-taking"] as const;
+const PAIR_KEYS = [
+  "a-mind::a-orche",
+  "a-mini::a-orche",
+  "a-hub::a-taking",
+  "a-orche::a-taking",
+  "a-hub::a-mini",
+] as const;
+
 const SHARED_TITLES = [
   "首页视觉方向打磨",
   "移动端配色核对",
@@ -145,6 +191,15 @@ function findLayoutNode(nodes: readonly LayoutTreeNode[], testID: string): Layou
   return null;
 }
 
+function countTestIdsWithPrefix(nodes: readonly LayoutTreeNode[], prefix: string): number {
+  let count = 0;
+  for (const node of nodes) {
+    if (node.testID?.startsWith(prefix)) count += 1;
+    count += countTestIdsWithPrefix(node.children, prefix);
+  }
+  return count;
+}
+
 test("scene renderer registry exposes both themes and supports extensible registration", () => {
   expect(SCENE_RENDERERS.length).toBe(2);
   expect(SCENE_RENDERERS.map((item) => item.id)).toEqual(["factory-soft-dashboard", "plain-list"]);
@@ -170,13 +225,12 @@ test("scene renderer registry exposes both themes and supports extensible regist
   expect(SCENE_RENDERERS.map((item) => item.id)).toEqual(["factory-soft-dashboard", "plain-list"]);
 });
 
-test("factory-soft-dashboard renders the p2 spatial Canvas structure without View 1 list dumps", async () => {
+test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories, folded shells and arcs", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
-  await app.waitUntil(() => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("mem:local>actor:a-orche"), { timeout: 10000 });
-  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("actor:a-orche>actor:a-done"), { timeout: 10000 });
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 10000 });
 
-  // Floating HUD: top-left location filter capsule, no old flat toolbar.
+  // Floating location HUD and zoom controls remain intact; no old flat toolbar.
   expect(app.count("id:scene-canvas-toolbar")).toBe(0);
   expect(app.shows("id:scene-loc-filters")).toBe(true);
   expect(app.texts("id:scene-loc-filter-all")).toContain("全部 (3)");
@@ -188,128 +242,224 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
     expect(app.shows(`id:${id}`)).toBe(true);
   }
 
-  // Initial auto-fit scales and centers the two-column world to the measured viewport.
+  // Top bar/HUD collaboration toggles exist with initial states.
+  expect(app.texts("id:scene-toggle-collab-flow")).toContain("协作流");
+  expect(app.accessibility("id:scene-toggle-collab-flow")?.selected).toBe(true);
+  expect(app.texts("id:scene-toggle-attention")).toContain("仅看需处理 (2)");
+  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(false);
+  expect(app.texts("id:scene-toggle-reduce-motion")).toContain("减弱动效");
+
   const vpBox = app.layout("id:scene-canvas-viewport");
   expect(vpBox).not.toBeNull();
   const initFitScale = Math.min(1.02, Math.max(0.55, Math.min((vpBox!.width - 30) / 1100, (vpBox!.height - 36) / 620)));
   const initFitZoom = Math.min(1.6, Math.max(0.45, Math.round(initFitScale * 100) / 100));
   await app.waitUntil(() => app.texts("id:scene-zoom-readout").join("").includes(`${Math.round(initFitZoom * 100)}%`), { timeout: 10000 });
 
-  // Dot-grid Canvas background and transform world.
   const gridBox = app.layout("id:scene-canvas-dot-grid");
-  expect(gridBox).not.toBeNull();
   expect(gridBox!.width).toBeGreaterThan(1000);
   expect(gridBox!.height).toBeGreaterThan(400);
 
-  // Two-column primary-zone + remote-col layout and 2-column worker sub-grid.
+  // Two-column territory layout preserved and visually unclipped.
   const primaryCol = app.layout("id:scene-primary-col");
   const remoteCol = app.layout("id:scene-remote-col");
-  expect(primaryCol).not.toBeNull();
-  expect(remoteCol).not.toBeNull();
   expect(remoteCol!.x).toBeGreaterThan(primaryCol!.x);
   expect(Math.abs(remoteCol!.y - primaryCol!.y)).toBeLessThan(2);
   expectUnclippedVisualColumns(app);
 
-  expect(app.shows("id:scene-sub-grid-local")).toBe(true);
-  expect(app.shows("id:scene-external-section-gcp-vps")).toBe(true);
-  expect(app.count("id:scene-external-toggle-gcp-vps")).toBe(0);
-  const workerA = app.layout("id:scene-actor-a-worker");
-  const workerB = app.layout("id:scene-actor-a-blocked");
-  expect(workerA).not.toBeNull();
-  expect(workerB).not.toBeNull();
-  expect(workerB!.x).toBeGreaterThan(workerA!.x);
-  expect(Math.abs(workerB!.y - workerA!.y)).toBeLessThan(2);
-
-  // Per-zone top Memory cards bound from factory/hub memories.
-  for (const id of ["scene-memory-f-1", "scene-memory-f-2", "scene-memory-hub-gcp-vps"]) {
-    expect(app.shows(`id:${id}`)).toBe(true);
+  // Level 0 renders only the 5 Foreman nodes; children and plain shells are not cards.
+  for (const id of FOREMAN_IDS) {
+    expect(app.shows(`id:scene-actor-${id}`)).toBe(true);
   }
-  expect(app.texts().filter((text) => text === "项目偏好与经验")).toHaveLength(3);
+  for (const id of ["a-worker", "a-blocked", "a-verify", "a-done", "s-zsh-1", "s-zsh-2", "s-zsh-3"]) {
+    expect(app.count(`id:scene-actor-${id}`)).toBe(0);
+  }
 
-  // Per-zone native Canvas bezier edges live inside each zone above background/below cards.
-  const edgeBox = app.layout("id:scene-topology-edges-local");
-  expect(edgeBox).not.toBeNull();
-  expect(edgeBox!.width).toBeGreaterThan(300);
-  expect(edgeBox!.height).toBeGreaterThan(200);
-  const edgeSummary = app.accessibility("id:scene-topology-edges-local")?.value ?? "";
-  expect(edgeSummary).toContain("mem:local>actor:a-orche(s)");
-  expect(edgeSummary).toContain("actor:a-orche>actor:a-worker(d)");
-  expect(edgeSummary).toContain("actor:a-orche>actor:a-blocked(s)");
-  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("mem:gcp-vps>actor:a-taking(d)");
-
-  const zoneNode = findLayoutNode(app.layoutTree(), "scene-zone-local");
-  expect(zoneNode).not.toBeNull();
-  const localEdgeIdx = zoneNode!.children.findIndex((node) => node.testID === "scene-topology-edges-local");
-  const localContentIdx = zoneNode!.children.findIndex((node) => node.testID === "scene-zone-content-local");
-  expect(localEdgeIdx).toBeGreaterThanOrEqual(0);
-  expect(localContentIdx).toBeGreaterThan(localEdgeIdx);
-
-  // Clean p2 task cards: no inline action buttons; whole card is the select button.
-  expect(app.texts()).toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
-  expect(app.shows("id:scene-actor-takeover-banner-a-taking")).toBe(true);
-  expect(app.shows("id:scene-actor-takeover-banner-a-orche")).toBe(false);
-  expect(app.shows("id:scene-actor-select-a-taking")).toBe(true);
-  expect(app.texts()).toContain("查看详情 ▸");
-  expect(app.texts()).toContain("已进行 2 分钟");
-  expect(app.texts()).toContain("耗时 3 分钟");
-
-  const externalStyle = app.viewStyle("id:scene-actor-select-a-taking");
-  expect(externalStyle?.borderColors?.[0]?.toLowerCase()).toBe(
-    hex8(theme.cssVars.dark["edge-strong"]).toLowerCase(),
-  );
-  const managedStyle = app.viewStyle("id:scene-actor-select-a-orche");
-  expect(managedStyle?.borderColors?.[0]?.toLowerCase()).toBe(
-    hex8(theme.cssVars.dark.edge).toLowerCase(),
-  );
-
-  const crossSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
-  expect(crossSummary).toContain("actor:a-orche>actor:a-done(s)");
-
-  // Default-on interactive Mini-map at bottom-left (198x110 Canvas inside glass card).
-  const mmHudBox = app.layout("id:scene-minimap-hud");
-  const mmBox = app.layout("id:scene-minimap");
-  const mmCanvasBox = app.layout("id:scene-minimap-canvas");
-  expect(mmHudBox).not.toBeNull();
-  expect(mmBox).not.toBeNull();
-  expect(mmCanvasBox).not.toBeNull();
-  expect(mmCanvasBox!.width).toBeCloseTo(198, 0);
-  expect(mmCanvasBox!.height).toBeCloseTo(110, 0);
-  expect(Math.abs(mmHudBox!.x - (vpBox!.x + 14))).toBeLessThan(2);
-  expect(app.count("id:scene-minimap-restore")).toBe(0);
-
-  // Recessed zone plates: primary and remote use distinct neutral zone tokens.
-  expect(app.viewStyle("id:scene-zone-local")?.backgroundColor).toBeTruthy();
+  // Soft territories: weak dashed 1px border, large radius, no box-in-box elevation shadow.
+  expect(SOFT_TERRITORY_SPEC.borderWidth).toBe(1);
+  expect(SOFT_TERRITORY_SPEC.borderStyle).toBe("dashed");
+  for (const zoneId of ["local", "local-mini", "gcp-vps"]) {
+    const style = app.viewStyle(`id:scene-zone-${zoneId}`)!;
+    expect(style.borderWidths?.[0] ?? 0).toBeLessThanOrEqual(1);
+    expect(style.boxShadow ?? []).toHaveLength(0);
+    expect(style.cornerRadii?.[0] ?? 0).toBeCloseTo(28, 1);
+    const borderColor = style.borderColors?.[0] ?? "#000000ff";
+    expect(Number.parseInt(borderColor.slice(-2), 16)).toBeLessThan(40);
+  }
   expect(app.viewStyle("id:scene-zone-local")?.backgroundColor).not.toBe(
     app.viewStyle("id:scene-zone-gcp-vps")?.backgroundColor,
   );
+  expect(app.texts("id:scene-territory-title-local")).toContain("本机电脑");
 
-  const legendBox = app.layout("id:scene-status-legend");
-  expect(legendBox).not.toBeNull();
-  expect(legendBox!.y).toBeGreaterThan(vpBox!.y + vpBox!.height / 2);
-  expect(legendBox!.x + legendBox!.width).toBeLessThanOrEqual(vpBox!.x + vpBox!.width + 1);
-  expect(legendBox!.x).toBeGreaterThan(mmHudBox!.x + 198);
+  // Plain shells collapse into N 个普通终端已折叠 pills with expandable inline drawer.
+  expect(app.texts("id:scene-folded-shells-local").join(" ")).toContain("2 个普通终端已折叠");
+  expect(app.texts("id:scene-folded-shells-local-mini").join(" ")).toContain("1 个普通终端已折叠");
+  expect(app.count("id:scene-shell-row-s-zsh-1")).toBe(0);
+  await app.press("id:scene-folded-shells-local");
+  expect(app.shows("id:scene-shell-row-s-zsh-1")).toBe(true);
+  expect(app.accessibility("id:scene-folded-shells-local")?.expanded).toBe(true);
+  await app.press("id:scene-folded-shells-local");
+  expect(app.count("id:scene-shell-row-s-zsh-1")).toBe(0);
+
+  // Sub-team capsules with warm/red anomaly micro dots and quiet healthy team.
+  expect(app.texts("id:scene-subteam-pill-a-orche").join(" ")).toContain("3 子进程 · 深入 ↗");
+  expect(app.shows("id:scene-subteam-anomaly-a-orche")).toBe(true);
+  expect(app.viewStyle("id:scene-subteam-dot-a-orche-0")?.backgroundColor).toBe(
+    hex8(theme.cssVars.dark.danger).toLowerCase(),
+  );
+  expect(app.viewStyle("id:scene-subteam-dot-a-orche-1")?.backgroundColor).toBe(
+    hex8(theme.cssVars.dark.warn).toLowerCase(),
+  );
+  expect(app.count("id:scene-subteam-anomaly-a-mini")).toBe(0);
+  expect(app.texts("id:scene-subteam-pill-a-mini").join(" ")).toContain("1 子进程 · 深入 ↗");
+  await app.press("id:scene-subteam-pill-a-orche");
+  await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("enter-sub-canvas:a-orche"), { timeout: 5000 });
+  expect(app.texts("id:action-log").join("\n")).not.toContain("select-actor:a-orche");
+
+  // Resting card minimal 3 elements; ID/repo and @他 progressively disclosed on hover.
+  const calmTexts = app.texts("id:scene-actor-a-hub").join("\n");
+  expect(calmTexts).toContain("@harness");
+  expect(calmTexts).toContain("工作流编排与视图桥接");
+  expect(calmTexts).toContain("只读");
+  expect(app.count("id:scene-actor-at-a-hub")).toBe(0);
+  expect(app.count("id:scene-actor-meta-a-hub")).toBe(0);
+  await app.hover("id:scene-actor-select-a-hub");
+  await app.waitUntil(() => app.shows("id:scene-actor-at-a-hub"), { timeout: 5000 });
+  expect(app.texts("id:scene-actor-meta-a-hub").join(" ")).toContain("a-hub");
+  await app.press("id:scene-actor-at-a-hub");
+  expect(app.texts("id:action-log").join("\n")).toContain("quick-at:a-hub");
+  await app.hover("id:scene-zoom-in");
+  await app.waitUntil(() => app.count("id:scene-actor-at-a-hub") === 0, { timeout: 5000 });
+
+  // Resting collab arcs at zIndex strictly below card layer, 1.25px stroke, 2px ring.
+  expect(SCENE_CROSS_ZONE_EDGES_Z_INDEX).toBeLessThan(SCENE_ZONES_GRID_Z_INDEX);
+  expect(SCENE_ZONES_GRID_Z_INDEX).toBe(2);
+  expect(COLLAB_RESTING_STROKE_WIDTH).toBe(1.25);
+  expect(COLLAB_ACTIVE_STROKE_WIDTH).toBe(1.9);
+  expect(COLLAB_ISOLATION_RING_PX).toBe(2);
+  expect(CANVAS_BG_HEX).toBe("#090a0d");
+  const worldNode = findLayoutNode(app.layoutTree(), "scene-canvas-world")!;
+  const crossIdx = worldNode.children.findIndex((node) => node.testID === "scene-cross-zone-edges");
+  const gridIdx = worldNode.children.findIndex((node) => node.testID === "scene-zones-grid");
+  expect(crossIdx).toBeGreaterThanOrEqual(0);
+  expect(gridIdx).toBeGreaterThan(crossIdx);
+  const restingSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  expect(restingSummary).toContain("z=1");
+  expect(restingSummary).toContain("stroke=1.25");
+  expect(restingSummary).toContain("ring=2");
+
+  // Count capsules carry 2px canvas-bg isolation rings; resting silent, active topic capsule + arc lit.
+  expect(countTestIdsWithPrefix(app.layoutTree(), "scene-collab-pill-")).toBe(5);
+  for (const key of PAIR_KEYS) {
+    const pillId = `id:${collabPillTestID(key)}`;
+    expect(app.shows(pillId)).toBe(true);
+    const pillStyle = app.viewStyle(pillId)!;
+    expect(pillStyle.borderWidths?.[0]).toBe(2);
+    expect(pillStyle.borderColors?.[0]?.toLowerCase()).toBe(hex8(theme.cssVars.dark["canvas-bg"]).toLowerCase());
+  }
+  const quietPill = `id:${collabPillTestID("a-hub::a-mini")}`;
+  expect(app.accessibility(quietPill)?.value).toBe("resting");
+  expect(app.texts(quietPill).join(" ")).not.toContain("远端心跳备忘");
+
+  await app.hover(quietPill);
+  await app.waitUntil(() => (app.accessibility(quietPill)?.value ?? "") === "active", { timeout: 5000 });
+  expect(app.texts(quietPill).join(" ")).toContain("远端心跳备忘");
+  const activeSummary = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+  expect(activeSummary).toContain("stroke=1.9");
+  expect(activeSummary).toContain("color=#a9d5ff");
+  expect(activeSummary).toContain("a-hub::a-mini");
+  await app.press(quietPill);
+  await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-hub::a-mini"), { timeout: 5000 });
+
+  // No per-zone Memory cards or View 1 dumps on Level 0 (memory moves to Level 1 in Task 3).
+  for (const id of ["scene-memory-select-f-1", "scene-memory-select-f-2", "scene-summary-card", "scene-decision-section", "scene-memory-section"]) {
+    expect(app.count(`id:${id}`)).toBe(0);
+  }
+  expect(app.count("id:scene-topology-edges-local")).toBe(0);
+  const body = app.texts().join("\n");
+  expect(body).not.toContain("此刻全局速览");
+  expect(body).not.toContain("首页主色调选暖色还是冷色？");
+
+  // Mini-map and legend preserved at bottom corners.
+  const mmHudBox = app.layout("id:scene-minimap-hud")!;
+  const mmCanvasBox = app.layout("id:scene-minimap-canvas")!;
+  expect(mmCanvasBox.width).toBeCloseTo(198, 0);
+  expect(mmCanvasBox.height).toBeCloseTo(110, 0);
+  expect(Math.abs(mmHudBox.x - (vpBox!.x + 14))).toBeLessThan(2);
+  const legendBox = app.layout("id:scene-status-legend")!;
+  expect(legendBox.y).toBeGreaterThan(vpBox!.y + vpBox!.height / 2);
+  expect(legendBox.x).toBeGreaterThan(mmHudBox.x + 198);
   const legendText = app.texts("id:scene-status-legend").join(" ");
   for (const label of ["进行中", "等你决定", "亲自处理", "外部会话"]) {
     expect(legendText).toContain(label);
   }
+});
 
-  // View 1 has no SummaryCard, bottom MemoryCard/DecisionCard list sections, or decision title dump.
-  expect(app.count("id:scene-summary-card")).toBe(0);
-  expect(app.count("id:scene-decision-section")).toBe(0);
-  expect(app.count("id:scene-memory-section")).toBe(0);
-  const body = app.texts().join("\n");
-  expect(body).not.toContain("此刻全局速览");
-  expect(body).not.toContain("首页主色调选暖色还是冷色？");
-  for (const inlineId of [
-    "scene-decision-jump-d-1",
-    "scene-decision-select-d-1",
-    "scene-decision-preview-d-1",
-    "scene-actor-preview-a-orche",
-    "scene-actor-takeover-a-worker",
-    "scene-actor-handback-a-taking",
-  ]) {
-    expect(app.count(`id:${inlineId}`)).toBe(0);
+test("HUD toggles filter attention nodes and connected arcs, collab flow and motion", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+
+  // 仅看需处理 (N): keeps only waiting/blocked/taking_over + bubbled Foreman nodes and their induced arcs.
+  await app.press("id:scene-toggle-attention");
+  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(true);
+  expect(app.shows("id:scene-actor-a-orche")).toBe(true);
+  expect(app.shows("id:scene-actor-a-taking")).toBe(true);
+  for (const id of ["a-mind", "a-hub", "a-mini"]) {
+    expect(app.count(`id:scene-actor-${id}`)).toBe(0);
   }
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=1"), { timeout: 10000 });
+  expect(app.shows(`id:${collabPillTestID("a-orche::a-taking")}`)).toBe(true);
+  for (const key of ["a-mind::a-orche", "a-mini::a-orche", "a-hub::a-taking", "a-hub::a-mini"]) {
+    expect(app.count(`id:${collabPillTestID(key)}`)).toBe(0);
+  }
+  await app.press("id:scene-toggle-attention");
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 10000 });
+  for (const id of FOREMAN_IDS) expect(app.shows(`id:scene-actor-${id}`)).toBe(true);
+
+  // 协作流 toggle hides/shows the whole collaboration arc + capsule layer.
+  await app.press("id:scene-toggle-collab-flow");
+  expect(app.accessibility("id:scene-toggle-collab-flow")?.selected).toBe(false);
+  expect(app.count("id:scene-cross-zone-edges")).toBe(0);
+  expect(app.count("id:scene-collab-pills")).toBe(0);
+  expect(countTestIdsWithPrefix(app.layoutTree(), "scene-collab-pill-")).toBe(0);
+  await app.press("id:scene-toggle-collab-flow");
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 10000 });
+
+  // 减弱动效 toggle state.
+  await app.press("id:scene-toggle-reduce-motion");
+  expect(app.accessibility("id:scene-toggle-reduce-motion")?.selected).toBe(true);
+  expect(app.accessibility("id:scene-toggle-reduce-motion")?.pressed).toBe("true");
+
+  const log = app.texts("id:action-log").join(" ");
+  expect(log).toContain("focus-attention:true");
+  expect(log).toContain("focus-attention:false");
+  expect(log).toContain("collab-flow:false");
+  expect(log).toContain("collab-flow:true");
+  expect(log).toContain("reduce-motion:true");
+});
+
+test("exchange_observed events trigger restrained arc pulses respecting reduced motion", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+
+  if (app.accessibility("id:scene-toggle-reduce-motion")?.selected !== false) {
+    await app.press("id:scene-toggle-reduce-motion");
+  }
+  expect(app.accessibility("id:scene-toggle-reduce-motion")?.selected).toBe(false);
+
+  // Pulse 1 (motion enabled): a-taking -> a-orche resolves to pair a-orche::a-taking.
+  await app.press("id:btn-emit-exchange");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseCount=1") && text.includes("lastPulse=a-orche::a-taking") && text.includes("motion=1");
+  }, { timeout: 10000 });
+
+  // Enable 减弱动效: a second exchange_observed still pulses state but with motion=0.
+  await app.press("id:scene-toggle-reduce-motion");
+  await app.press("id:btn-emit-exchange");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseCount=2") && text.includes("lastPulse=a-mind::a-orche") && text.includes("motion=0") && text.includes("reduceMotion=1");
+  }, { timeout: 10000 });
 });
 
 test("location capsule and zoom/fit/reset/wheel update transform and onZoomChange", async () => {
@@ -393,27 +543,29 @@ test("Mini-map collapse/restore/jump and hover/selected focus dim update Canvas"
   await app.press("id:scene-reset-canvas");
   await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan 16,16", { timeout: 5000 });
 
-  // Hover focus dims siblings/unrelated nodes (~0.25) while keeping upstream parent bright.
+  // Hover focus dims non-collaborating Foreman cards while keeping exchange peers bright.
   await app.hover("id:scene-zoom-in");
-  await app.hover("id:scene-actor-select-a-worker");
-  await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
-  expect(app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity).toBeCloseTo(1, 5);
+  await app.hover("id:scene-actor-select-a-mind");
+  await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
+  expect(app.viewStyle("id:scene-actor-a-mind")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
-  expect(app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity).toBeCloseTo(0.25, 5);
-  expect(app.viewStyle("id:scene-actor-a-blocked")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+  expect(app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+  expect(app.viewStyle("id:scene-actor-a-mini")?.effectiveOpacity).toBeCloseTo(0.25, 5);
   expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+  expect(app.accessibility("id:scene-collab-active-edges")?.value ?? "").toContain("a-mind::a-orche");
 
   await app.hover("id:scene-zoom-in");
-  await app.waitUntil(() => Math.abs((app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 0) - 1) < 0.001, { timeout: 5000 });
+  await app.waitUntil(() => Math.abs((app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity ?? 0) - 1) < 0.001, { timeout: 5000 });
 
   // Selected card focus: accent border and linked-only dim.
-  await app.press("id:scene-actor-select-a-verify");
-  await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
-  expect(app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity).toBeCloseTo(1, 5);
+  await app.press("id:scene-actor-select-a-mind");
+  await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
+  expect(app.viewStyle("id:scene-actor-a-mind")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
-  expect(app.viewStyle("id:scene-actor-select-a-verify")?.borderColors?.[0]?.toLowerCase()).toBe(
+  expect(app.viewStyle("id:scene-actor-a-mind")?.borderColors?.[0]?.toLowerCase()).toBe(
     hex8(theme.cssVars.dark.accent).toLowerCase(),
   );
+  expect(app.shows("id:scene-actor-at-a-mind")).toBe(true);
 });
 
 test("p2 zones collapse to a single column below 900px measured viewport width", async () => {
@@ -451,17 +603,16 @@ test("both SceneRenderer themes render Layer 1 boss copy without jargon or fake 
       expect(headers).toContain("02:05");
     } else {
       expect(app.shows("id:scene-plain-table")).toBe(false);
-      expect(app.texts().join("\n")).toContain("已进行 2 分钟");
     }
 
     const body = app.texts().join("\n");
-    for (const required of BOSS_COPY_REQUIRED) {
-      expect(body).toContain(required);
-    }
-    for (const shared of SHARED_TITLES) {
-      expect(body).toContain(shared);
-    }
     if (rendererId === "plain-list") {
+      for (const required of BOSS_COPY_REQUIRED) {
+        expect(body).toContain(required);
+      }
+      for (const shared of SHARED_TITLES) {
+        expect(body).toContain(shared);
+      }
       expect(body).toContain("此刻全局速览");
       expect(body).toContain("首页主色调选暖色还是冷色？");
       expect(body).toContain("已记住 8 条偏好 · 2 条新经验等你点头");
@@ -469,8 +620,11 @@ test("both SceneRenderer themes render Layer 1 boss copy without jargon or fake 
         expect(body).toContain(actionLabel);
       }
     } else {
-      expect(body).toContain("2 条待确认");
-      expect(body).toContain("已同步");
+      for (const required of DASHBOARD_L0_COPY_REQUIRED) {
+        expect(body).toContain(required);
+      }
+      expect(body).not.toContain("项目偏好与经验");
+      expect(body).not.toContain("此刻全局速览");
       for (const removedAction of ["打开在线预览", "我来亲自接手", "交还给团队"]) {
         expect(app.texts()).not.toContain(removedAction);
       }
@@ -499,55 +653,51 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
     }
 
     await app.press("id:btn-detail-mode");
-    await app.waitUntil(() => app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
-    const expertBody = app.texts().join("\n");
-    const sharedExpert = [
-      "local",
-      "local-mini",
-      "100.108.6.56",
-      "gcp-vps",
-      "mstar.tailnet.ts.net",
-      "local/hc-orche-1",
-      "feat/home-visual",
-      "default-high",
-      "claude-sonnet-4",
-      "rev 12",
-      "capture",
-      "bundleId",
-      "prRef",
-      "bundle-778",
-      "PR-42",
-    ];
-    let dashboardExpertFont: string | null | undefined;
-    for (const expected of sharedExpert) {
-      expect(expertBody).toContain(expected);
-    }
     if (themeMode === "list") {
+      await app.waitUntil(() => app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
+      const expertBody = app.texts().join("\n");
+      const sharedExpert = [
+        "local", "local-mini", "100.108.6.56", "gcp-vps", "mstar.tailnet.ts.net",
+        "local/hc-orche-1", "feat/home-visual", "default-high", "claude-sonnet-4",
+        "rev 12", "capture", "bundleId", "prRef", "bundle-778", "PR-42",
+      ];
+      for (const expected of sharedExpert) expect(expertBody).toContain(expected);
       for (const expected of ["底层地址", "分支", "OpenUI", "0 Token", "0.6E", "PetCue", "rev 3", "bundle-dec-9", "PR-99", "pm"]) {
         expect(expertBody).toContain(expected);
       }
       expect(app.shows("id:scene-plain-expert-col")).toBe(true);
-    } else {
-      expect(app.shows("id:scene-actor-expert-a-orche")).toBe(true);
-      expect(app.shows("id:scene-zone-expert-local")).toBe(true);
-      expect(expertBody).toContain("pm");
-      expect(expertBody).toContain("已进行 00:02:05");
-      dashboardExpertFont = app.spanStyle("text:已进行 00:02:05").fontFamily ?? null;
-      expect(dashboardExpertFont).toBeTruthy();
-    }
+      expect(app.texts().join("\n")).toContain("02:05");
 
-    await app.press("id:btn-detail-mode");
-    await app.waitUntil(() => !app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
-    const collapsedBody = app.texts().join("\n");
-    for (const expertOnly of ["Mindcore 0.2.0", "OpenUI", "bundleId", "prRef", "PetCue:", "0 Token", "feat/home-visual", "claude-sonnet-4"]) {
-      expect(collapsedBody).not.toContain(expertOnly);
-    }
-    for (const banned of LAYER1_BANNED) {
-      expect(collapsedBody).not.toContain(banned);
-    }
-    if (themeMode === "dashboard") {
-      expect(collapsedBody).toContain("已进行 2 分钟");
-      expect(app.spanStyle("text:已进行 2 分钟").fontFamily ?? null).not.toEqual(dashboardExpertFont);
+      await app.press("id:btn-detail-mode");
+      await app.waitUntil(() => !app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
+      const collapsedList = app.texts().join("\n");
+      for (const expertOnly of ["Mindcore 0.2.0", "OpenUI", "bundleId", "prRef", "PetCue:", "0 Token", "feat/home-visual", "claude-sonnet-4"]) {
+        expect(collapsedList).not.toContain(expertOnly);
+      }
+      for (const banned of LAYER1_BANNED) expect(collapsedList).not.toContain(banned);
+      expect(collapsedList).toContain("02:05");
+    } else {
+      // Level 0 expert mode exposes Foreman card + soft territory expert chips, never subordinate cards.
+      await app.waitUntil(() => app.shows("id:scene-actor-expert-a-orche"), { timeout: 10000 });
+      const expertBody = app.texts().join("\n");
+      const dashboardExpert = [
+        "local", "local-mini", "100.108.6.56", "gcp-vps", "mstar.tailnet.ts.net",
+        "local/hc-orche-1", "feat/home-visual", "default-high", "bundleId", "prRef", "bundle-778", "PR-42", "pm",
+      ];
+      for (const expected of dashboardExpert) expect(expertBody).toContain(expected);
+      expect(app.shows("id:scene-zone-expert-local")).toBe(true);
+      expect(expertBody).toContain("已进行 00:02:05");
+      const expertFont = app.spanStyle("text:已进行 00:02:05").fontFamily ?? null;
+      expect(expertFont).toBeTruthy();
+
+      await app.press("id:btn-detail-mode");
+      await app.waitUntil(() => !app.texts().join("\n").includes("feat/home-visual"), { timeout: 10000 });
+      const collapsedBody = app.texts().join("\n");
+      for (const expertOnly of ["bundleId", "prRef", "local/hc-orche-1", "feat/home-visual", "claude-sonnet-4", "已进行 00:02:05"]) {
+        expect(collapsedBody).not.toContain(expertOnly);
+      }
+      for (const banned of LAYER1_BANNED) expect(collapsedBody).not.toContain(banned);
+      expect(collapsedBody).toContain("3 子进程 · 深入 ↗");
     }
   }
 });
@@ -728,9 +878,9 @@ test("SceneRenderer actions fire callbacks cleanly in both themes", async () => 
       themeMode === "dashboard"
         ? [
             ["scene-actor-select-a-orche", "select-actor:a-orche"],
-            ["scene-actor-select-a-worker", "select-actor:a-worker"],
             ["scene-actor-select-a-taking", "select-actor:a-taking"],
-            ["scene-memory-select-f-1", "select-memory:f-1"],
+            ["scene-actor-select-a-hub", "select-actor:a-hub"],
+            ["scene-subteam-pill-a-orche", "enter-sub-canvas:a-orche"],
           ]
         : [
             ["scene-actor-select-a-orche", "select-actor:a-orche"],
@@ -762,7 +912,7 @@ test("an extra SceneRenderer can render the same IR without changing existing th
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
   await app.press("id:btn-custom-theme");
   await app.waitUntil(() => app.shows("id:scene-custom-theme"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("自定义小屋看到 6 个事项与 1 件拍板");
+  expect(app.texts().join("\n")).toContain("自定义小屋看到 12 个事项与 1 件拍板");
   await app.press("id:custom-theme-pick");
   await app.waitUntil(() => app.texts().join("\n").includes("select-actor:a-orche"), { timeout: 10000 });
 });
@@ -771,72 +921,44 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   const app = await open(ENTRY, { ...DESKTOP, storage: { "mstar.p2.pureCapture": "1" } });
   await app.setViewport(1440, 960);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
-  await app.waitUntil(() => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:a-orche>actor:a-worker(d)"), { timeout: 10000 });
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 10000 });
 
-  // Structural probe: 3 machines, Memory cards, primary orche + 2-col workers, cross-engine
-  // and external hc dashed, pending L2 action, TAKING_OVER banner, legend.
+  // Multi-machine soft territories, Level 0 Foreman cards, folded shells, sub-team capsules, HUD toggles.
   expect(app.accessibility("id:scene-zones-grid")?.label).toBe("空间分区 双列");
   expectUnclippedVisualColumns(app);
   expect(app.count("id:scene-canvas-toolbar")).toBe(0);
-  expect(app.texts("id:scene-loc-filter-all")).toContain("全部 (3)");
   for (const machineId of ["local", "local-mini", "gcp-vps"]) {
     expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
   }
-  expect(app.shows("id:scene-primary-col")).toBe(true);
-  expect(app.shows("id:scene-remote-col")).toBe(true);
-  for (const memoryId of ["scene-memory-f-1", "scene-memory-f-2", "scene-memory-hub-gcp-vps"]) {
-    expect(app.shows(`id:${memoryId}`)).toBe(true);
+  for (const id of FOREMAN_IDS) expect(app.shows(`id:scene-actor-${id}`)).toBe(true);
+  for (const id of ["a-worker", "a-blocked", "a-verify", "a-done"]) {
+    expect(app.count(`id:scene-actor-${id}`)).toBe(0);
   }
-  expect(app.texts().filter((text) => text === "项目偏好与经验")).toHaveLength(3);
+  expect(app.texts("id:scene-subteam-pill-a-orche").join(" ")).toContain("3 子进程 · 深入 ↗");
+  expect(app.shows("id:scene-subteam-anomaly-a-orche")).toBe(true);
+  expect(app.texts("id:scene-folded-shells-local").join(" ")).toContain("2 个普通终端已折叠");
+  expect(app.shows("id:scene-toggle-collab-flow")).toBe(true);
+  expect(app.shows("id:scene-toggle-attention")).toBe(true);
+  expect(app.shows("id:scene-toggle-reduce-motion")).toBe(true);
+  expect(app.texts().join("\n")).toContain("仅看需处理 (2)");
 
-  // Primary managed orche above a 2-column sub-grid of workers (working/attention/done).
-  expect(app.shows("id:scene-actor-a-orche")).toBe(true);
-  expect(app.shows("id:scene-sub-grid-local")).toBe(true);
-  const orcheBox = app.layout("id:scene-actor-a-orche")!;
-  const workerABox = app.layout("id:scene-actor-a-worker")!;
-  const workerBBox = app.layout("id:scene-actor-a-blocked")!;
-  const doneWorkerBox = app.layout("id:scene-actor-a-verify")!;
-  expect(workerABox.y).toBeGreaterThan(orcheBox.y + orcheBox.height - 1);
-  expect(workerBBox.x).toBeGreaterThan(workerABox.x);
-  expect(Math.abs(workerBBox.y - workerABox.y)).toBeLessThan(2);
-  expect(doneWorkerBox.y).toBeGreaterThanOrEqual(workerABox.y + workerABox.height - 1);
-  expect(app.texts("id:scene-actor-a-verify").join("\n")).toContain("已完成");
-
-  // Cross-engine worker edge and external hc edge are dashed; same-engine managed stays solid.
-  const localEdges = app.accessibility("id:scene-topology-edges-local")?.value ?? "";
-  expect(localEdges).toContain("actor:a-orche>actor:a-blocked(s)");
-  expect(localEdges).toContain("actor:a-orche>actor:a-verify(s)");
-  expect(localEdges).toContain("actor:a-orche>actor:a-worker(d)");
-  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("mem:gcp-vps>actor:a-taking(d)");
-
-  // Per-zone layering: edge Canvas (zIndex 1) sits below zone content wrapper (zIndex 2),
-  // while zone background stays on the parent zone View behind all children.
-  const zoneLayout = findLayoutNode(app.layoutTree(), "scene-zone-local");
-  expect(zoneLayout).not.toBeNull();
-  const edgeIndex = zoneLayout!.children.findIndex((node) => node.testID === "scene-topology-edges-local");
-  const contentIndex = zoneLayout!.children.findIndex((node) => node.testID === "scene-zone-content-local");
-  expect(edgeIndex).toBeGreaterThanOrEqual(0);
-  expect(contentIndex).toBeGreaterThan(edgeIndex);
-  expect(app.viewStyle("id:scene-zone-local")?.backgroundColor).toBeTruthy();
-  const remoteColBox = app.layout("id:scene-remote-col")!;
-  const externalBox = app.layout("id:scene-actor-a-taking")!;
-  expect(externalBox.x).toBeGreaterThanOrEqual(remoteColBox.x);
-  expect(externalBox.x + externalBox.width).toBeLessThanOrEqual(remoteColBox.x + remoteColBox.width + 1);
-
-  // Clean p2 cards: pending L2 via status pill, no inline buttons, TAKING_OVER banner, p2 elapsed.
-  expect(app.count("id:scene-decision-jump-d-1")).toBe(0);
+  // Level 0 has no inline takeover/handback buttons, memory cards, or L2 list dumps.
   expect(app.count("id:scene-actor-takeover-a-worker")).toBe(0);
   expect(app.count("id:scene-actor-handback-a-taking")).toBe(0);
-  expect(app.count("id:scene-actor-preview-a-orche")).toBe(0);
-  expect(app.texts().join("\n")).toContain("等你拿主意");
-  expect(app.shows("id:scene-actor-takeover-banner-a-taking")).toBe(true);
-  expect(app.texts("id:scene-actor-takeover-banner-a-taking").join("\n")).toContain("已暂停自动推进");
-  expect(app.texts()).toContain("已进行 2 分钟");
+  expect(app.count("id:scene-decision-jump-d-1")).toBe(0);
+  expect(app.count("id:scene-memory-select-f-1")).toBe(0);
+  expect(app.count("id:scene-decision-section")).toBe(0);
   expect(app.shows("id:scene-status-legend")).toBe(true);
   expect(app.shows("id:scene-minimap")).toBe(true);
   expect(app.layout("id:scene-minimap-canvas")?.width).toBeCloseTo(198, 0);
   expect(app.layout("id:scene-minimap-canvas")?.height).toBeCloseTo(110, 0);
-  expect(app.accessibility("id:scene-cross-zone-edges")?.value ?? "").toContain("actor:a-orche>actor:a-done(s)");
+
+  const worldNode = findLayoutNode(app.layoutTree(), "scene-canvas-world")!;
+  const crossIdx = worldNode.children.findIndex((node) => node.testID === "scene-cross-zone-edges");
+  const gridIdx = worldNode.children.findIndex((node) => node.testID === "scene-zones-grid");
+  expect(crossIdx).toBeGreaterThanOrEqual(0);
+  expect(gridIdx).toBeGreaterThan(crossIdx);
+  expect(SCENE_CROSS_ZONE_EDGES_Z_INDEX).toBeLessThan(SCENE_ZONES_GRID_Z_INDEX);
 
   const outPath = process.env["MSTAR_P2_PNG_PATH"] ?? ".nsh/test/p2-canvas.png";
   try {
@@ -1060,4 +1182,128 @@ test("canvas-routing routeOrthogonalBus emits orthogonal 12px-rounded hierarchy 
     otherNodes: [{ id: "side", rect: sideNode }],
   });
   expect(smooth.kind).not.toBe("orthogonal_bus");
+});
+
+test("Level 0 helpers filter Foreman nodes, fold plain shells and bubble sub-team anomalies", () => {
+  const actors: SceneActorIR[] = [
+    buildActor("f1", { alias: "factory", state: "working" }),
+    { ...buildActor("f2", { machineId: "mini", kind: "external_hc", role: "external", state: "idle" }), isShellNoise: false },
+    buildActor("c1", { parentId: "f1", kind: "managed_subagent", role: "pm", state: "waiting_decision" }),
+    buildActor("c2", { parentId: "f1", kind: "managed_subagent", role: "mgr", state: "blocked" }),
+    buildActor("c3", { parentId: "f2", kind: "managed_subagent", role: "pm", state: "working" }),
+    { ...buildActor("sh1", { kind: "external_hc", role: "external", state: "idle" }), isShellNoise: true },
+    { ...buildActor("sh2", { kind: "external_hc", role: "external", state: "idle" }), agentKind: "zsh" },
+    buildActor("orphan", { parentId: "missing-parent", kind: "managed_subagent", state: "idle" }),
+  ];
+  expect(isShellNoiseActor(actors.find((a) => a.id === "sh1")!)).toBe(true);
+  expect(isShellNoiseActor(actors.find((a) => a.id === "sh2")!)).toBe(true);
+  expect(isShellNoiseActor(actors[0]!)).toBe(false);
+
+  expect(level0Actors(actors).map((a) => a.id)).toEqual(["f1", "f2", "orphan"]);
+  const sub1 = subteamSummary("f1", actors);
+  expect(sub1.count).toBe(2);
+  expect(sub1.attentionCount).toBe(2);
+  expect(sub1.hasAttention).toBe(true);
+  expect(sub1.label).toBe("2 子进程 · 深入 ↗");
+  const sub2 = subteamSummary("f2", actors);
+  expect(sub2.count).toBe(1);
+  expect(sub2.hasAttention).toBe(false);
+
+  const attn = level0AttentionIds(actors);
+  expect([...attn].sort()).toEqual(["f1"]);
+  expect(isAttentionActor(actors[0]!)).toBe(false);
+  expect(isAttentionActor({ ...actors[0]!, takingOver: true })).toBe(true);
+  expect(isAttentionActor({ ...actors[0]!, state: "taking_over" })).toBe(true);
+  expect(collapsedShellCountForZone(actors.filter((a) => a.machineId === "local"), true, 36)).toBe(36);
+  expect(collapsedShellCountForZone(actors.filter((a) => a.machineId === "local"), false, 36)).toBe(2);
+
+  const pairList: SceneExchangePairIR[] = [
+    {
+      pairKey: "x", actorAId: "f1", actorBId: "f2", count: 2, bidirectional: true,
+      latestDirection: "a_to_b", latestAtMs: 10, latestKind: "sync", latestSummary: "同步", crossSpace: true,
+    },
+  ];
+  const fallbackIr: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 100, machines: [], factories: [], actors,
+    decisions: [], memories: [], recentExchanges: [
+      { id: "r1", fromActorId: "f1", toActorId: "f2", fromAlias: "a", toAlias: "b", protocol: "hc_envelope", kind: "sync", summary: "第一条", body: "", occurredAtMs: 100 },
+      { id: "r2", fromActorId: "f2", toActorId: "f1", fromAlias: "b", toAlias: "a", protocol: "hc_envelope", kind: "task", summary: "最新回执", body: "", occurredAtMs: 200 },
+    ],
+    summary: { ...EMPTY_SUMMARY },
+  };
+  const derived = collaborationPairs(fallbackIr);
+  expect(derived).toHaveLength(1);
+  expect(derived[0]!.count).toBe(2);
+  expect(derived[0]!.bidirectional).toBe(true);
+  expect(derived[0]!.latestDirection).toBe("b_to_a");
+  expect(derived[0]!.latestSummary).toBe("最新回执");
+  expect(derived[0]!.crossSpace).toBe(true);
+  const irWithPairs: FactorySceneIR = { ...fallbackIr, exchanges: pairList };
+  expect(collaborationPairs(irWithPairs)).toBe(pairList);
+});
+
+test("buildCollabArcModels routes arcs with 0 card penetration, spread ports, clear labels and tangent arrows", () => {
+  const rects: Record<string, Rect> = {
+    n1: { x: 0, y: 40, width: 200, height: 110 },
+    n2: { x: 400, y: 40, width: 200, height: 110 },
+    n3: { x: 800, y: 40, width: 200, height: 110 },
+    mid: { x: 400, y: 210, width: 200, height: 110 },
+    n4: { x: 180, y: 390, width: 200, height: 110 },
+    n5: { x: 640, y: 390, width: 200, height: 110 },
+  };
+  const mkPair = (id: string, a: string, b: string, dir: "a_to_b" | "b_to_a", cross: boolean): SceneExchangePairIR => ({
+    pairKey: id, actorAId: a, actorBId: b, count: 2, bidirectional: dir === "a_to_b" ? false : true,
+    latestDirection: dir, latestAtMs: 1, latestKind: "sync", latestSummary: "桥接协作主题同步", crossSpace: cross,
+  });
+  // n1 fans out to 4 peers (several sharing n1's right/bottom side), plus an arc behind the central obstacle.
+  const pairs: SceneExchangePairIR[] = [
+    mkPair("p1", "n1", "n2", "a_to_b", false),
+    mkPair("p2", "n1", "n3", "a_to_b", true),
+    mkPair("p3", "n4", "n1", "b_to_a", false),
+    mkPair("p4", "n1", "mid", "b_to_a", true),
+    mkPair("p5", "n4", "n5", "a_to_b", true),
+  ];
+  const models = buildCollabArcModels({ pairs, rects, nodeIds: Object.keys(rects) });
+  expect(models).toHaveLength(5);
+
+  const labelBoxes: Rect[] = [];
+  for (const model of models) {
+    for (const [id, card] of Object.entries(rects)) {
+      if (id === model.fromActorId || id === model.toActorId) continue;
+      expect(pathIntersectsRect(model.route, card)).toBe(false);
+      expect(pathIntersectsRect(model.route, expandRect(card, SAFE_MARGIN))).toBe(false);
+    }
+    expect(model.labelT).toBeGreaterThanOrEqual(0.36);
+    expect(model.labelT).toBeLessThanOrEqual(0.64);
+    const box = labelRectAt(model.labelPoint, model.labelWidth, 26);
+    for (const card of Object.values(rects)) {
+      expect(rectsOverlap(box, card)).toBe(false);
+    }
+    for (const other of labelBoxes) expect(rectsOverlap(box, other)).toBe(false);
+    labelBoxes.push(box);
+
+    // Tangent arrow angle matches atan2(dy, dx) of travel tangent (reversed for b_to_a).
+    const t = model.reverse ? 0 : 1;
+    const tan = tangentAt(model.route, t);
+    const expected = model.reverse ? Math.atan2(-tan.y, -tan.x) : Math.atan2(tan.y, tan.x);
+    expect(angleDiff(model.arrowAngle, expected)).toBeLessThan(1e-6);
+    expect(Math.hypot(model.arrowPoint.x - pointAt(model.route, t).x, model.arrowPoint.y - pointAt(model.route, t).y)).toBeLessThan(1e-6);
+  }
+
+  // Endpoint ports touching n1 are all distinct (spread across side middle band).
+  const n1Ports: Point[] = [];
+  for (const model of models) {
+    if (model.fromActorId === "n1") n1Ports.push(model.route.from);
+    else if (model.toActorId === "n1") n1Ports.push(model.route.to);
+  }
+  expect(n1Ports.length).toBeGreaterThanOrEqual(4);
+  for (let i = 0; i < n1Ports.length; i += 1) {
+    for (let j = i + 1; j < n1Ports.length; j += 1) {
+      expect(Math.hypot(n1Ports[i]!.x - n1Ports[j]!.x, n1Ports[i]!.y - n1Ports[j]!.y)).toBeGreaterThan(6);
+    }
+  }
+
+  // nodeIds filter (仅看需处理 induced subgraph) keeps only pairs whose endpoints are both visible.
+  const filtered = buildCollabArcModels({ pairs, rects, nodeIds: ["n4", "n5"] });
+  expect(filtered.map((m) => m.pairKey)).toEqual(["n4::n5"]);
 });

@@ -17,9 +17,21 @@ import type {
   SceneActorRole,
   SceneDecisionIR,
   SceneEventIR,
+  SceneExchangePairIR,
+  SceneExchangeRecordIR,
   SceneMachineIR,
   SceneMemoryIR,
 } from "./scene-ir-contract";
+import {
+  chooseFacingPorts,
+  expandRect,
+  placeRouteLabel,
+  pointAt,
+  routeSmoothArc,
+  spreadSidePorts,
+  tangentAngleAt,
+} from "./canvas-routing";
+import type { EdgeSide, Point, Rect, RouteGeometry } from "./canvas-routing";
 
 export type SceneRendererId = "factory-soft-dashboard" | "plain-list" | (string & {});
 
@@ -32,6 +44,13 @@ export interface SceneRenderActions {
   readonly onHandBack: (actorId: string) => void;
   readonly onJumpDecision: (decisionId: string) => void;
   readonly onZoomChange?: (zoomPercent: number) => void;
+  readonly onSelectExchange?: (pair: SceneExchangePairIR) => void;
+  readonly onEnterSubCanvas?: (actorId: string) => void;
+  readonly onExitSubCanvas?: () => void;
+  readonly onFocusAttentionChange?: (enabled: boolean) => void;
+  readonly onCollabFlowChange?: (enabled: boolean) => void;
+  readonly onReduceMotionChange?: (enabled: boolean) => void;
+  readonly onQuickAtMention?: (actorId: string) => void;
 }
 
 export interface SceneRenderer {
@@ -370,7 +389,6 @@ const MM_WORLD_WIDTH = 1120;
 const MM_WORLD_HEIGHT = 660;
 const CANVAS_NARROW_BREAKPOINT = 900;
 const NODE_DIM_OPACITY = 0.25;
-const TAKEOVER_BANNER_TEXT = "⏸ 已暂停自动推进，等你处理完再交还给团队";
 
 export interface TopologyEdgeSpec {
   readonly zoneId: string;
@@ -381,25 +399,9 @@ export interface TopologyEdgeSpec {
   readonly crossZone?: boolean;
 }
 
-interface MeasuredEdge extends TopologyEdgeSpec {
-  readonly sx: number;
-  readonly sy: number;
-  readonly ex: number;
-  readonly ey: number;
-  readonly fromActorId?: string;
-  readonly toActorId: string;
-}
-
 interface ZoneModel {
   readonly machine: SceneMachineIR;
   readonly actors: readonly SceneActorIR[];
-}
-
-interface RectBox {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
 }
 
 function withAlpha(color: string, alpha: number): string {
@@ -472,125 +474,412 @@ function isDashedTopologyEdge(source: SceneActorIR | undefined, target: SceneAct
   return isExternalHcActor(target) || isCrossEnginePair(source, target);
 }
 
-function edgeColorForActor(actor: SceneActorIR): string {
-  if (actor.takingOver || actor.state === "taking_over") return token("focus");
+function statusDotColor(actor: SceneActorIR): string {
+  if (actor.takingOver || actor.state === "taking_over") return token("warn");
   switch (actor.state) {
+    case "working":
+      return token("positive");
     case "waiting_decision":
       return token("warn");
     case "done":
-      return token("positive");
+      return token("ink-dim");
     case "blocked":
-      return isExternalHcActor(actor) ? token("ink-faint") : token("danger");
-    case "working":
-      return isExternalHcActor(actor) ? token("ink-faint") : token("accent");
+      return token("danger");
     case "idle":
       return token("ink-faint");
   }
 }
 
-function taskCardBorderColor(actor: SceneActorIR, selected: boolean): string {
-  if (selected) return token("accent");
-  if (isExternalHcActor(actor)) return token("edge-strong");
-  switch (actor.state) {
-    case "waiting_decision":
-      return withAlpha(token("warn"), 0.4);
-    case "blocked":
-      return withAlpha(token("danger"), 0.48);
-    case "done":
-      return token("edge");
-    default:
-      if (actor.takingOver) return withAlpha(token("focus"), 0.5);
-      return token("edge");
+export const CANVAS_BG_HEX = "#090a0d";
+export const SCENE_CROSS_ZONE_EDGES_Z_INDEX = 1;
+export const SCENE_ZONES_GRID_Z_INDEX = 2;
+export const COLLAB_RESTING_STROKE_WIDTH = 1.25;
+export const COLLAB_ACTIVE_STROKE_WIDTH = 1.9;
+export const COLLAB_ISOLATION_RING_PX = 2;
+export const COLLAB_PULSE_DURATION_MS = 780;
+const COLLAB_PILL_HEIGHT = 26;
+
+export const SOFT_TERRITORY_SPEC = {
+  borderWidth: 1,
+  borderStyle: "dashed" as const,
+  borderRadius: 28,
+  primaryBorderAlpha: 0.085,
+  remoteBorderAlpha: 0.06,
+  primaryBgAlpha: 0.03,
+  remoteBgAlpha: 0.015,
+};
+
+const SHELL_AGENT_KINDS: Readonly<Record<string, true>> = {
+  zsh: true,
+  bash: true,
+  sh: true,
+  fish: true,
+  shell: true,
+};
+
+export function isShellNoiseActor(actor: SceneActorIR): boolean {
+  if (actor.isShellNoise === true) return true;
+  const kind = (actor.agentKind ?? "").trim().toLowerCase();
+  return kind !== "" && SHELL_AGENT_KINDS[kind] === true;
+}
+
+export function isAttentionActor(actor: SceneActorIR): boolean {
+  return (
+    actor.takingOver ||
+    actor.state === "taking_over" ||
+    actor.state === "waiting_decision" ||
+    actor.state === "blocked"
+  );
+}
+
+export function level0Actors(actors: readonly SceneActorIR[]): SceneActorIR[] {
+  const ids = new Set(actors.map((actor) => actor.id));
+  return actors.filter((actor) => {
+    if (isShellNoiseActor(actor)) return false;
+    const parentId = actor.parentId?.trim() ?? "";
+    return parentId === "" || parentId === actor.id || !ids.has(parentId);
+  });
+}
+
+export interface SubteamSummary {
+  readonly count: number;
+  readonly attentionCount: number;
+  readonly blockedCount: number;
+  readonly hasAttention: boolean;
+  readonly label: string;
+  readonly children: readonly SceneActorIR[];
+}
+
+export function subteamSummary(actorId: string, actors: readonly SceneActorIR[]): SubteamSummary {
+  const children = actors.filter(
+    (actor) => actor.id !== actorId && actor.parentId === actorId && !isShellNoiseActor(actor),
+  );
+  const attentionCount = children.filter(isAttentionActor).length;
+  const blockedCount = children.filter((child) => child.state === "blocked").length;
+  return {
+    count: children.length,
+    attentionCount,
+    blockedCount,
+    hasAttention: attentionCount > 0,
+    label: `${children.length} 子进程 · 深入 ↗`,
+    children,
+  };
+}
+
+export function level0AttentionIds(actors: readonly SceneActorIR[]): ReadonlySet<string> {
+  const set = new Set<string>();
+  for (const actor of level0Actors(actors)) {
+    if (isAttentionActor(actor) || subteamSummary(actor.id, actors).hasAttention) set.add(actor.id);
   }
+  return set;
 }
 
-
-function edgeIsHit(edge: MeasuredEdge, focusId: string | null): boolean {
-  return focusId === null || edge.fromActorId === focusId || edge.toActorId === focusId;
-}
-
-function wireControlPoints(edge: MeasuredEdge): readonly [number, number, number, number] {
-  const dx = Math.abs(edge.ex - edge.sx);
-  const dy = Math.abs(edge.ey - edge.sy);
-  if (edge.crossZone) {
-    const offset = Math.max(36, dx * 0.45);
-    const dir = edge.ex >= edge.sx ? 1 : -1;
-    return [edge.sx + dir * offset, edge.sy, edge.ex - dir * offset, edge.ey];
+export function collapsedShellCountForZone(
+  zoneActors: readonly SceneActorIR[],
+  isPrimary: boolean,
+  reportedTotal?: number,
+): number {
+  const local = zoneActors.filter(isShellNoiseActor).length;
+  if (isPrimary && typeof reportedTotal === "number" && Number.isFinite(reportedTotal)) {
+    return Math.max(local, reportedTotal);
   }
-  const offset = Math.max(22, dy * 0.55);
-  const dir = edge.ey >= edge.sy ? 1 : -1;
-  return [edge.sx, edge.sy + dir * offset, edge.ex, edge.ey - dir * offset];
+  return local;
 }
 
-function traceWire(cx: CanvasRenderingContext2D, edge: MeasuredEdge): void {
-  const [c1x, c1y, c2x, c2y] = wireControlPoints(edge);
-  cx.beginPath();
-  cx.moveTo(edge.sx, edge.sy);
-  cx.bezierCurveTo(c1x, c1y, c2x, c2y, edge.ex, edge.ey);
-  cx.stroke();
+export function collabPairKey(a: string, b: string): string {
+  return a <= b ? `${a}::${b}` : `${b}::${a}`;
 }
 
-function drawTopologyWires(
-  cx: CanvasRenderingContext2D,
-  list: readonly MeasuredEdge[],
-  options: { readonly focusId: string | null; readonly flowDash: number },
-): void {
-  if (list.length === 0) return;
-  const { focusId, flowDash } = options;
-  cx.save();
-  cx.lineCap = "round";
-  cx.setLineDash([]);
-  const flowEdges = list.filter((edge) => !edge.dashed && !isExternalHcActor(edge.target) && edge.target.state === "working");
-  for (const edge of list) {
-    const hit = edgeIsHit(edge, focusId);
-    const focused = focusId !== null && hit;
-    const col = edgeColorForActor(edge.target);
-    cx.save();
-    cx.globalAlpha = hit ? (isExternalHcActor(edge.target) ? 0.55 : 0.82) : 0.14;
-    cx.strokeStyle = col;
-    cx.lineWidth = focused ? 2.2 : edge.dashed ? 1.35 : 1.8;
-    cx.setLineDash(edge.dashed ? [5, 5] : []);
-    if (edge.target.state === "waiting_decision" || (focused && flowEdges.includes(edge))) {
-      cx.shadowColor = col;
-      cx.shadowBlur = focused ? 10 : 6;
-    } else {
-      cx.shadowColor = "rgba(0,0,0,0)";
-      cx.shadowBlur = 0;
+export function collabPillTestID(pairKey: string): string {
+  return `scene-collab-pill-${pairKey.replace(/[^a-zA-Z0-9_-]+/g, "-")}`;
+}
+
+export function collaborationPairs(ir: FactorySceneIR): readonly SceneExchangePairIR[] {
+  if (ir.exchanges !== undefined && ir.exchanges.length > 0) return ir.exchanges;
+  const actorById = new Map(ir.actors.map((actor) => [actor.id, actor]));
+  const grouped = new Map<string, { a: string; b: string; count: number; ab: boolean; ba: boolean; latest?: SceneExchangeRecordIR }>();
+  for (const rec of ir.recentExchanges ?? []) {
+    if (rec.fromActorId === rec.toActorId) continue;
+    const a = rec.fromActorId <= rec.toActorId ? rec.fromActorId : rec.toActorId;
+    const b = a === rec.fromActorId ? rec.toActorId : rec.fromActorId;
+    const key = collabPairKey(a, b);
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = { a, b, count: 0, ab: false, ba: false };
+      grouped.set(key, entry);
     }
-    traceWire(cx, edge);
-    cx.restore();
+    entry.count += 1;
+    if (rec.fromActorId === entry.a) entry.ab = true;
+    else entry.ba = true;
+    if (!entry.latest || rec.occurredAtMs >= entry.latest.occurredAtMs) entry.latest = rec;
   }
-  for (const edge of flowEdges) {
-    const hit = edgeIsHit(edge, focusId);
+  return [...grouped.entries()]
+    .map(([pairKey, entry]) => {
+      const latest = entry.latest!;
+      return {
+        pairKey,
+        actorAId: entry.a,
+        actorBId: entry.b,
+        count: entry.count,
+        bidirectional: entry.ab && entry.ba,
+        latestDirection: (latest.fromActorId === entry.a ? "a_to_b" : "b_to_a") as "a_to_b" | "b_to_a",
+        latestAtMs: latest.occurredAtMs,
+        latestKind: latest.kind,
+        latestSummary: latest.summary,
+        crossSpace: (actorById.get(entry.a)?.machineId ?? "") !== (actorById.get(entry.b)?.machineId ?? ""),
+      };
+    })
+    .sort((x, y) => x.pairKey.localeCompare(y.pairKey));
+}
+
+export function collabPairTopic(pair: SceneExchangePairIR): string {
+  const summary = pair.latestSummary.trim();
+  if (summary !== "") return summary.length > 26 ? `${summary.slice(0, 25)}…` : summary;
+  return `@${pair.actorAId} · @${pair.actorBId}`;
+}
+
+export interface CollabArcModel {
+  readonly pair: SceneExchangePairIR;
+  readonly pairKey: string;
+  readonly fromActorId: string;
+  readonly toActorId: string;
+  readonly route: RouteGeometry;
+  readonly labelPoint: Point;
+  readonly labelT: number;
+  readonly labelWidth: number;
+  readonly arrowPoint: Point;
+  readonly arrowAngle: number;
+  readonly reverse: boolean;
+  readonly crossSpace: boolean;
+}
+
+export function buildCollabArcModels(input: {
+  readonly pairs: readonly SceneExchangePairIR[];
+  readonly rects: Readonly<Record<string, Rect>>;
+  readonly nodeIds?: readonly string[];
+}): CollabArcModel[] {
+  const allowed = input.nodeIds ? new Set(input.nodeIds) : null;
+  const pairs = input.pairs
+    .filter((pair) =>
+      pair.actorAId !== pair.actorBId &&
+      input.rects[pair.actorAId] !== undefined &&
+      input.rects[pair.actorBId] !== undefined &&
+      (allowed === null || (allowed.has(pair.actorAId) && allowed.has(pair.actorBId))))
+    .slice()
+    .sort((a, b) => collabPairKey(a.actorAId, a.actorBId).localeCompare(collabPairKey(b.actorAId, b.actorBId)));
+
+  interface SideGroupItem {
+    readonly linkIndex: number;
+    readonly isFrom: boolean;
+    readonly peerRect: Rect;
+  }
+  const sideGroups = new Map<string, SideGroupItem[]>();
+  const linkSides = pairs.map((pair) => {
+    const fp = chooseFacingPorts(input.rects[pair.actorAId]!, input.rects[pair.actorBId]!);
+    return { fromSide: fp.fromSide, toSide: fp.toSide };
+  });
+  linkSides.forEach((sides, linkIndex) => {
+    const pair = pairs[linkIndex]!;
+    const push = (nodeId: string, side: EdgeSide, isFrom: boolean, peerId: string) => {
+      const key = `${nodeId}|${side}`;
+      const list = sideGroups.get(key) ?? [];
+      list.push({ linkIndex, isFrom, peerRect: input.rects[peerId]! });
+      sideGroups.set(key, list);
+    };
+    push(pair.actorAId, sides.fromSide, true, pair.actorBId);
+    push(pair.actorBId, sides.toSide, false, pair.actorAId);
+  });
+
+  const slotsByLink = pairs.map(() => ({ fromIndex: 0, fromCount: 1, toIndex: 0, toCount: 1 }));
+  for (const [key, items] of sideGroups) {
+    const side = key.slice(key.lastIndexOf("|") + 1) as EdgeSide;
+    const horizontal = side === "top" || side === "bottom";
+    const nodeRect = input.rects[key.slice(0, key.lastIndexOf("|"))]!;
+    const spread = spreadSidePorts(nodeRect, side, items.map((item) => item.peerRect));
+    items.forEach((item, position) => {
+      const point = spread[position]!;
+      const rank = spread.filter((other) => (horizontal ? other.x < point.x - 1e-6 : other.y < point.y - 1e-6)).length;
+      const slots = slotsByLink[item.linkIndex]!;
+      if (item.isFrom) {
+        slots.fromIndex = rank;
+        slots.fromCount = items.length;
+      } else {
+        slots.toIndex = rank;
+        slots.toCount = items.length;
+      }
+    });
+  }
+
+  const allCards = Object.values(input.rects);
+  const routeNodes = Object.entries(input.rects).map(([id, rect]) => ({ id, rect }));
+  const labelObstacles = allCards.map((rect) => expandRect(rect, 4));
+  const placedLabels: Rect[] = [];
+
+  return pairs.map((pair, index) => {
+    const route = routeSmoothArc({
+      id: collabPairKey(pair.actorAId, pair.actorBId),
+      fromRect: input.rects[pair.actorAId]!,
+      toRect: input.rects[pair.actorBId]!,
+      otherNodes: routeNodes,
+      fromId: pair.actorAId,
+      toId: pair.actorBId,
+      kind: pair.crossSpace ? "cross_machine" : "collab",
+      sideSlots: slotsByLink[index]!,
+    });
+    const topic = collabPairTopic(pair);
+    const labelWidth = Math.max(96, Math.min(220, 64 + topic.length * 10));
+    const placement = placeRouteLabel(
+      route,
+      { width: labelWidth, height: COLLAB_PILL_HEIGHT },
+      labelObstacles,
+      placedLabels,
+    );
+    placedLabels.push({
+      x: placement.point.x - labelWidth / 2,
+      y: placement.point.y - COLLAB_PILL_HEIGHT / 2,
+      width: labelWidth,
+      height: COLLAB_PILL_HEIGHT,
+    });
+    const reverse = pair.latestDirection === "b_to_a";
+    const rawAngle = tangentAngleAt(route, reverse ? 0 : 1) + (reverse ? Math.PI : 0);
+    const arrowAngle = Math.atan2(Math.sin(rawAngle), Math.cos(rawAngle));
+    return {
+      pair,
+      pairKey: collabPairKey(pair.actorAId, pair.actorBId),
+      fromActorId: pair.actorAId,
+      toActorId: pair.actorBId,
+      route,
+      labelPoint: placement.point,
+      labelT: placement.t,
+      labelWidth,
+      arrowPoint: pointAt(route, reverse ? 0 : 1),
+      arrowAngle,
+      reverse,
+      crossSpace: pair.crossSpace,
+    };
+  });
+}
+
+function latestExchangeEvent(eventsList: readonly SceneEventIR[]): SceneEventIR | undefined {
+  let latest: SceneEventIR | undefined;
+  for (const item of eventsList) {
+    if (item.kind !== "exchange_observed") continue;
+    if (latest === undefined || item.occurredAtMs >= latest.occurredAtMs) latest = item;
+  }
+  return latest;
+}
+
+function sameRectRecord(a: Readonly<Record<string, Rect>>, b: Readonly<Record<string, Rect>>): boolean {
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const key of ka) {
+    const ra = a[key]!;
+    const rb = b[key];
+    if (!rb || ra.x !== rb.x || ra.y !== rb.y || ra.width !== rb.width || ra.height !== rb.height) return false;
+  }
+  return true;
+}
+
+function traceRoute(cx: CanvasRenderingContext2D, route: RouteGeometry): void {
+  cx.beginPath();
+  if (route.segments.length > 0) {
+    cx.moveTo(route.segments[0].p0.x, route.segments[0].p0.y);
+    for (const seg of route.segments) {
+      cx.bezierCurveTo(seg.p1.x, seg.p1.y, seg.p2.x, seg.p2.y, seg.p3.x, seg.p3.y);
+    }
+  } else {
+    cx.moveTo(route.from.x, route.from.y);
+    cx.lineTo(route.to.x, route.to.y);
+  }
+}
+
+function drawRestingCollabArcs(
+  cx: CanvasRenderingContext2D,
+  models: readonly CollabArcModel[],
+  options: { readonly activeKeys: ReadonlySet<string>; readonly focusId: string | null },
+): void {
+  const { activeKeys, focusId } = options;
+  cx.save();
+  cx.setLineDash([]);
+  for (const model of models) {
+    const lit = activeKeys.has(model.pairKey);
+    const dim = focusId !== null && !lit;
     cx.save();
-    cx.globalAlpha = hit ? 0.95 : 0.14;
-    cx.strokeStyle = token("ink");
-    cx.lineWidth = 1.5;
-    cx.setLineDash([6, 14]);
-    cx.lineDashOffset = -flowDash;
-    cx.shadowColor = token("accent");
-    cx.shadowBlur = 6;
-    traceWire(cx, edge);
+    cx.strokeStyle = withAlpha(token("accent"), dim ? 0.07 : lit ? 0.16 : 0.3);
+    cx.lineWidth = COLLAB_RESTING_STROKE_WIDTH;
+    cx.lineCap = "round";
+    cx.shadowBlur = 0;
+    traceRoute(cx, model.route);
+    cx.stroke();
+    for (const pt of [model.route.from, model.route.to]) {
+      cx.beginPath();
+      cx.fillStyle = token("canvas-bg");
+      cx.arc(pt.x, pt.y, 3.5 + COLLAB_ISOLATION_RING_PX, 0, Math.PI * 2);
+      cx.fill();
+      cx.beginPath();
+      cx.fillStyle = withAlpha(token("accent"), dim ? 0.25 : 0.85);
+      cx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
+      cx.fill();
+    }
     cx.restore();
   }
-  for (const edge of list) {
-    const hit = edgeIsHit(edge, focusId);
-    const col = edgeColorForActor(edge.target);
-    for (const [px, py] of [[edge.sx, edge.sy], [edge.ex, edge.ey]]) {
+  cx.restore();
+}
+
+function drawActiveCollabArcs(
+  cx: CanvasRenderingContext2D,
+  models: readonly CollabArcModel[],
+  options: {
+    readonly activeKeys: ReadonlySet<string>;
+    readonly pulseKey: string | null;
+    readonly pulseProgress: number;
+    readonly reduceMotion: boolean;
+  },
+): void {
+  const { activeKeys, pulseKey, pulseProgress, reduceMotion } = options;
+  cx.save();
+  cx.setLineDash([]);
+  for (const model of models) {
+    if (!activeKeys.has(model.pairKey)) continue;
+    cx.save();
+    cx.strokeStyle = token("accent");
+    cx.lineWidth = COLLAB_ACTIVE_STROKE_WIDTH;
+    cx.lineCap = "round";
+    if (!reduceMotion) {
+      cx.shadowColor = withAlpha(token("accent"), 0.42);
+      cx.shadowBlur = 8;
+    }
+    traceRoute(cx, model.route);
+    cx.stroke();
+    cx.restore();
+
+    cx.save();
+    cx.translate(model.arrowPoint.x, model.arrowPoint.y);
+    cx.rotate(model.arrowAngle);
+    cx.strokeStyle = token("accent");
+    cx.lineWidth = COLLAB_ACTIVE_STROKE_WIDTH;
+    cx.lineCap = "round";
+    cx.shadowBlur = 0;
+    cx.beginPath();
+    cx.moveTo(-7, -4.5);
+    cx.lineTo(0, 0);
+    cx.lineTo(-7, 4.5);
+    cx.stroke();
+    cx.restore();
+  }
+  if (pulseKey !== null && !reduceMotion) {
+    const target = models.find((model) => model.pairKey === pulseKey);
+    if (target) {
+      const t = Math.min(1, Math.max(0, pulseProgress));
+      const eased = 1 - Math.pow(1 - t, 3);
+      const pt = pointAt(target.route, eased);
       cx.save();
-      cx.setLineDash([]);
-      cx.globalAlpha = hit ? 0.96 : 0.25;
-      cx.shadowBlur = 0;
-      cx.fillStyle = token("canvas-bg");
-      cx.strokeStyle = col;
-      cx.lineWidth = 1.5;
+      cx.fillStyle = token("accent");
+      cx.shadowColor = token("accent");
+      cx.shadowBlur = 10;
       cx.beginPath();
-      cx.arc(px, py, 3.5, 0, Math.PI * 2);
-      cx.fill();
-      cx.stroke();
-      cx.fillStyle = col;
-      cx.beginPath();
-      cx.arc(px, py, 1.45, 0, Math.PI * 2);
+      cx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
       cx.fill();
       cx.restore();
     }
@@ -662,7 +951,7 @@ function MonoChip(props: { readonly label: string }) {
   );
 }
 
-function ZoneMemoryCard(props: {
+export function ZoneMemoryCard(props: {
   readonly memory: SceneMemoryIR;
   readonly zoneId: string;
   readonly selected: boolean;
@@ -728,120 +1017,213 @@ function ZoneMemoryCard(props: {
   );
 }
 
-function P2TaskCard(props: {
+function Level0ForemanCard(props: {
   readonly actor: SceneActorIR;
-  readonly factoryName?: string;
+  readonly allActors: readonly SceneActorIR[];
+  readonly repoLabel?: string | undefined;
+  readonly factoryName?: string | undefined;
   readonly nowMs: number;
   readonly detailMode: boolean;
   readonly selected: boolean;
-  readonly dimmed?: boolean;
-  readonly onHoverChange?: (hovered: boolean) => void;
+  readonly hovered: boolean;
+  readonly dimmed: boolean;
+  readonly actions: SceneRenderActions;
   readonly onSelect: () => void;
+  readonly onHoverChange: (hovered: boolean) => void;
   readonly onRef: (node: ViewRef | null) => void;
   readonly onLayout: () => void;
 }) {
   const actor = props.actor;
+  const actions = props.actions;
+  const sub = subteamSummary(actor.id, props.allActors);
   const takingOver = actor.takingOver || actor.state === "taking_over";
-  const elapsed = formatCanvasTaskElapsed(actor, props.nowMs, props.detailMode);
-  const summaryText = bossTaskSummary(actor);
-  const roleText = actor.role === "external" ? "外部协作" : bossRoleLabel(actor.role, props.detailMode);
+  const attention = isAttentionActor(actor);
+  const hasAttnVisual = attention || sub.hasAttention;
+  const revealed = props.selected || props.hovered;
+  const cleanAlias = actor.alias?.trim().replace(/^@+/, "") ?? "";
   const displayTitle = actorDisplayTitle(actor, props.detailMode, props.factoryName);
+  const titleText = cleanAlias !== "" ? `@${cleanAlias}` : displayTitle;
+  const dutyText = actor.duty?.trim() || bossTaskSummary(actor) || stateLabel(actor);
+  const roleTag = takingOver
+    ? "亲自处理"
+    : actor.adoptionMode === "readonly_external"
+      ? "只读"
+      : actor.adoptionMode === "adopted_external"
+        ? "已认领"
+        : actor.kind === "managed_orche"
+          ? "主控"
+          : "";
+  const quietRole = roleTag !== "" ? roleTag : bossRoleLabel(actor.role, false);
+  const anomalyColors = [
+    ...sub.children.filter((child) => child.state === "blocked").map(() => token("danger")),
+    ...sub.children.filter((child) => child.state === "blocked" ? false : isAttentionActor(child)).map(() => token("warn")),
+  ].slice(0, 4);
+  const metaText = [actor.id, props.repoLabel].filter((part) => typeof part === "string" && part.trim() !== "").join(" · ");
+  const borderColor = props.selected
+    ? token("accent")
+    : hasAttnVisual
+      ? withAlpha(token("warn"), 0.52)
+      : token("edge");
 
   return (
     <View
       testID={`scene-actor-${actor.id}`}
       ref={props.onRef}
       onLayout={props.onLayout}
+      onMouseEnter={() => props.onHoverChange(true)}
+      onMouseLeave={() => props.onHoverChange(false)}
       class="w-full min-w-0"
-      style={{ opacity: props.dimmed ? NODE_DIM_OPACITY : 1 }}
+      style={{
+        borderWidth: 1,
+        borderRadius: 16,
+        borderColor,
+        borderStyle: isExternalHcActor(actor) || actor.adoptionMode === "readonly_external" ? "dashed" : "solid",
+        backgroundColor: props.selected
+          ? token("surface-hover")
+          : hasAttnVisual
+            ? token("surface-raised")
+            : withAlpha(token("surface-raised"), 0.88),
+        opacity: props.dimmed ? NODE_DIM_OPACITY : 1,
+        boxShadow: props.selected
+          ? [{ x: 0, y: 8, blur: 24, color: withAlpha(token("accent"), 0.14) }]
+          : [{ x: 0, y: 4, blur: 14, color: "rgba(0,0,0,0.32)" }],
+      }}
     >
-      <Button
+      <View
         testID={`scene-actor-select-${actor.id}`}
-        accessibilityLabel={`查看详情 ${displayTitle}`}
-        onMouseEnter={() => props.onHoverChange?.(true)}
-        onMouseLeave={() => props.onHoverChange?.(false)}
-        onPress={props.onSelect}
-        class={`w-full rounded-(--radius-sm) border px-3 py-2.5 ${FOCUS_RING}`}
-        style={{
-          backgroundColor: props.selected ? token("surface-hover") : isExternalHcActor(actor) ? token("code-bg") : token("surface-raised"),
-          borderColor: taskCardBorderColor(actor, props.selected),
-          borderStyle: isExternalHcActor(actor) ? "dashed" : "solid",
-          boxShadow: takingOver
-            ? [
-                { x: 0, y: 1, blur: 0, color: withAlpha(token("ink"), 0.045), inset: true },
-                { x: 3, y: 0, blur: 0, color: token("focus"), inset: true },
-                { x: 0, y: 4, blur: 16, color: "rgba(0,0,0,0.44)" },
-              ]
-            : props.selected
-              ? [
-                  { x: 0, y: 1, blur: 0, color: withAlpha(token("ink"), 0.045), inset: true },
-                  { x: 0, y: 0, blur: 22, color: withAlpha(token("accent"), 0.16) },
-                  { x: 0, y: 4, blur: 16, color: "rgba(0,0,0,0.44)" },
-                ]
-              : actor.state === "waiting_decision"
-                ? [
-                    { x: 0, y: 1, blur: 0, color: withAlpha(token("ink"), 0.045), inset: true },
-                    { x: 0, y: 0, blur: 20, color: withAlpha(token("warn"), 0.12) },
-                    { x: 0, y: 4, blur: 16, color: "rgba(0,0,0,0.4)" },
-                  ]
-                : [
-                    { x: 0, y: 1, blur: 0, color: withAlpha(token("ink"), 0.045), inset: true },
-                    { x: 0, y: 4, blur: 16, color: "rgba(0,0,0,0.44)" },
-                  ],
+        role="button"
+        accessibilityLabel={`查看详情 ${titleText}`}
+        onPress={(event) => {
+          if (event.clickCount === 2) {
+            actions.onEnterSubCanvas?.(actor.id);
+            return;
+          }
+          props.onSelect();
         }}
+        class="w-full gap-1.5 px-3 pt-2.5"
       >
-        <View class="w-full min-w-0 gap-2">
-          <View class="w-full flex-row flex-wrap items-center justify-between gap-2">
-            <ActorStatusChip actor={actor} />
-            <View class="rounded-(--radius-sm) border border-edge px-1.5 py-0.5" style={{ backgroundColor: withAlpha(token("ink"), 0.04) }}>
-              <Text class="text-ink-faint" style={{ fontSize: 10.5 }}>{roleText}</Text>
-            </View>
-          </View>
-          <Text style={{ fontSize: 13.5, numberOfLines: 1 }} class="w-full font-semibold text-ink">
-            {displayTitle}
+        <View class="w-full flex-row items-center gap-1.5">
+          <View
+            testID={`scene-status-dot-${actor.id}`}
+            style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: statusDotColor(actor), flexShrink: 0 }}
+          />
+          <Text style={{ fontSize: 14, numberOfLines: 1 }} class="min-w-0 flex-1 font-semibold text-ink">
+            {titleText}
           </Text>
-          {summaryText !== "" ? (
-            <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">{summaryText}</Text>
-          ) : null}
-          {takingOver ? (
-            <View
-              testID={`scene-actor-takeover-banner-${actor.id}`}
-              class="rounded-(--radius-sm) border px-2.5 py-1"
-              style={{
-                borderColor: token("focus"),
-                backgroundColor: withAlpha(token("focus"), 0.14),
-              }}
+          {roleTag !== "" ? (
+            <Text
+              style={{ fontSize: 10, color: takingOver ? token("warn") : token("ink-faint"), flexShrink: 0 }}
+              class="font-semibold"
             >
-              <Text class="text-(length:--text-label) font-semibold" style={{ color: token("focus") }}>{TAKEOVER_BANNER_TEXT}</Text>
-            </View>
-          ) : null}
-          <View class="w-full flex-row flex-wrap items-center justify-between gap-2">
-            <Text class={`text-(length:--text-label) text-ink-faint ${props.detailMode ? "font-mono" : ""}`}>{elapsed}</Text>
-            <Text class="text-(length:--text-label) text-ink-dim">查看详情 ▸</Text>
-          </View>
-          {props.detailMode ? (
-            <View
-              testID={`scene-actor-expert-${actor.id}`}
-              class="mt-1 flex-row flex-wrap items-center gap-1.5 border-t border-dashed border-edge pt-1.5"
-            >
-              <MonoChip label={actor.kind === "managed_orche" ? "Foreman · orchestr" : actor.role} />
-              <MonoChip label={actor.engineProfile ?? "—"} />
-              <MonoChip label={actor.branch ?? "—"} />
-              <MonoChip label={actor.address} />
-              {actor.modelName ? <MonoChip label={actor.modelName} /> : null}
-              {actor.previewUrl ? <MonoChip label={actor.previewUrl} /> : null}
-              {actor.bundleId ? <MonoChip label={`bundleId ${actor.bundleId}`} /> : null}
-              {actor.prRef ? <MonoChip label={`prRef ${actor.prRef}`} /> : null}
-            </View>
+              {roleTag}
+            </Text>
           ) : null}
         </View>
-      </Button>
+        <Text style={{ fontSize: 12, numberOfLines: 1 }} class="text-ink-dim">{dutyText}</Text>
+        {attention && bossTaskSummary(actor) !== "" ? (
+          <Text testID={`scene-actor-attn-${actor.id}`} style={{ fontSize: 11, numberOfLines: 1 }} class="text-warn">
+            {bossTaskSummary(actor)}
+          </Text>
+        ) : null}
+      </View>
+
+      <View class="w-full flex-row items-center justify-between gap-1.5 px-3 pb-2.5" style={{ marginTop: 8, minHeight: 24 }}>
+        {sub.count > 0 ? (
+          <Button
+            testID={`scene-subteam-pill-${actor.id}`}
+            accessibilityLabel={sub.label}
+            accessibilityValue={{ text: sub.hasAttention ? `${sub.attentionCount} attention` : "calm" }}
+            onPress={() => actions.onEnterSubCanvas?.(actor.id)}
+            class={`flex-row items-center gap-1.5 rounded-(--radius-full) border px-2 py-0.5 ${FOCUS_RING}`}
+            style={{
+              backgroundColor: sub.hasAttention ? withAlpha(token("warn"), 0.08) : token("surface"),
+              borderColor: sub.hasAttention ? withAlpha(token("warn"), 0.42) : token("edge-strong"),
+            }}
+          >
+            {sub.hasAttention ? (
+              <View testID={`scene-subteam-anomaly-${actor.id}`} class="flex-row items-center gap-0.5">
+                {anomalyColors.map((color, index) => (
+                  <View
+                    testID={`scene-subteam-dot-${actor.id}-${index}`}
+                    style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: color }}
+                  />
+                ))}
+              </View>
+            ) : (
+              <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: token("positive") }} />
+            )}
+            <Text
+              style={{ fontSize: 11, color: sub.hasAttention ? token("warn") : token("ink-dim"), numberOfLines: 1 }}
+              class="font-medium"
+            >
+              {sub.label}
+            </Text>
+          </Button>
+        ) : (
+          <Text style={{ fontSize: 11, numberOfLines: 1 }} class="text-ink-faint">{quietRole}</Text>
+        )}
+
+        {revealed ? (
+          <View class="min-w-0 flex-row items-center gap-1.5">
+            {metaText !== "" ? (
+              <Text testID={`scene-actor-meta-${actor.id}`} style={{ fontSize: 10, numberOfLines: 1 }} class="font-mono text-ink-faint">
+                {metaText}
+              </Text>
+            ) : null}
+            <Button
+              testID={`scene-actor-at-${actor.id}`}
+              accessibilityLabel={`填入 @${cleanAlias !== "" ? cleanAlias : titleText}`}
+              onPress={() => actions.onQuickAtMention?.(actor.id)}
+              class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
+            >
+              <Text style={{ fontSize: 10.5 }} class="font-semibold text-ink-dim">@他</Text>
+            </Button>
+          </View>
+        ) : null}
+      </View>
+
+      {props.detailMode ? (
+        <View
+          testID={`scene-actor-expert-${actor.id}`}
+          class="mx-3 mb-2.5 flex-row flex-wrap items-center gap-1.5 border-t border-dashed border-edge pt-1.5"
+        >
+          <MonoChip label={actor.kind === "managed_orche" ? "orche" : actor.role} />
+          <MonoChip label={displayTitle} />
+          {sub.children.length > 0 ? <MonoChip label={sub.children.map((child) => child.role).join(" ")} /> : null}
+          <MonoChip label={actor.engineProfile ?? "—"} />
+          <MonoChip label={actor.branch ?? "—"} />
+          <MonoChip label={actor.address} />
+          {actor.modelName ? <MonoChip label={actor.modelName} /> : null}
+          {actor.previewUrl ? <MonoChip label={actor.previewUrl} /> : null}
+          {actor.bundleId ? <MonoChip label={`bundleId ${actor.bundleId}`} /> : null}
+          {actor.prRef ? <MonoChip label={`prRef ${actor.prRef}`} /> : null}
+          <Text class="text-(length:--text-label) font-mono text-ink-faint">
+            {formatCanvasTaskElapsed(actor, props.nowMs, true)}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }
 
+function systemPrefersReducedMotion(): boolean {
+  try {
+    const g: object = globalThis;
+    if (!("matchMedia" in g) || typeof g.matchMedia !== "function") return false;
+    const result: unknown = g.matchMedia("(prefers-reduced-motion: reduce)");
+    return typeof result === "object" && result !== null && "matches" in result && result.matches === true;
+  } catch {
+    return false;
+  }
+}
+
+const dashboardCollabFlow = signal(true);
+const dashboardFocusAttention = signal(false);
+const dashboardReduceMotion = signal(systemPrefersReducedMotion());
+
 function FactoryDashboardCanvas(props: {
   readonly ir: FactorySceneIR;
+  readonly events: readonly SceneEventIR[];
   readonly actions: SceneRenderActions;
   readonly detailMode: boolean;
 }) {
@@ -851,7 +1233,12 @@ function FactoryDashboardCanvas(props: {
   const locFilter = signal<string>("all");
   const selectedId = signal<string | null>(null);
   const hoveredId = signal<string | null>(null);
-  const expandedExternal = signal<Readonly<Record<string, boolean>>>({});
+  const hoveredPairKey = signal<string | null>(null);
+  const selectedPairKey = signal<string | null>(null);
+  const openShellZones = signal<Readonly<Record<string, boolean>>>({});
+  const collabFlow = dashboardCollabFlow;
+  const focusAttention = dashboardFocusAttention;
+  const reduceMotion = dashboardReduceMotion;
   const showMinimap = signal(true);
   const autoFit = signal(true);
   const zoom = signal(1);
@@ -859,12 +1246,19 @@ function FactoryDashboardCanvas(props: {
   const panYAnim = createAnimatedValue(16);
   const panPos = signal<{ readonly x: number; readonly y: number }>({ x: 16, y: 16 });
   const vpBox = signal<{ readonly width: number; readonly height: number }>({ width: 0, height: 0 });
-  const zoneSizes = signal<Readonly<Record<string, { readonly width: number; readonly height: number }>>>({});
-  const zoneRects = signal<Readonly<Record<string, RectBox>>>({});
-  const cardRects = signal<Readonly<Record<string, RectBox>>>({});
-  const edges = signal<readonly MeasuredEdge[]>([]);
-  const flowDash = signal(0);
+  const zoneRects = signal<Readonly<Record<string, Rect>>>({});
+  const cardRects = signal<Readonly<Record<string, Rect>>>({});
+  const pulseClock = signal(Date.now());
   let disposed = false;
+  const pulseTimer = setInterval(() => {
+    if (disposed) return;
+    const latest = latestExchangeEvent(props.events);
+    if (latest === undefined) return;
+    const windowMs = reduceMotion() ? 650 : COLLAB_PULSE_DURATION_MS + 370;
+    if (Date.now() - latest.occurredAtMs >= -20 && Date.now() - latest.occurredAtMs < windowMs + 120) {
+      pulseClock.set(Date.now());
+    }
+  }, 50);
 
   const floatShadow = [
     { x: 0, y: 1, blur: 0, color: withAlpha(token("ink"), 0.04), inset: true },
@@ -883,7 +1277,7 @@ function FactoryDashboardCanvas(props: {
       cb = (node) => {
         if (node) cardNodes.set(key, node);
         else cardNodes.delete(key);
-        scheduleEdgesMeasure();
+        scheduleLayoutMeasure();
       };
       refCallbacks.set(key, cb);
     }
@@ -896,7 +1290,7 @@ function FactoryDashboardCanvas(props: {
       cb = (node) => {
         if (node) zoneNodes.set(zoneId, node);
         else zoneNodes.delete(zoneId);
-        scheduleEdgesMeasure();
+        scheduleLayoutMeasure();
       };
       refCallbacks.set(key, cb);
     }
@@ -904,21 +1298,18 @@ function FactoryDashboardCanvas(props: {
   };
 
   let measureTimer: Parameters<typeof clearTimeout>[0];
-  const flowTimer = setInterval(() => {
-    if (!disposed) flowDash.set((flowDash() + 0.9) % 40);
-  }, 50);
   effect(() => () => {
     disposed = true;
     clearTimeout(measureTimer);
-    clearInterval(flowTimer);
+    clearInterval(pulseTimer);
   });
 
-  function scheduleEdgesMeasure() {
+  function scheduleLayoutMeasure() {
     if (disposed) return;
     clearTimeout(measureTimer);
     measureTimer = setTimeout(() => {
       if (disposed) return;
-      void measureEdges();
+      void measureLayout();
     }, 16);
   }
 
@@ -930,8 +1321,6 @@ function FactoryDashboardCanvas(props: {
   };
   const worldWidth = () => (narrow() ? Math.max(320, Math.round(vpBox().width) - 88) : WORLD_WIDTH);
 
-  const topologySpecs = (): TopologyEdgeSpec[] => canvasTopologySpecs(ir());
-
   interface CachedBox {
     readonly pageX: number;
     readonly pageY: number;
@@ -939,7 +1328,7 @@ function FactoryDashboardCanvas(props: {
     readonly height: number;
   }
 
-  async function measureEdges() {
+  async function measureLayout() {
     if (disposed) return;
     const seq = ++measureSeq;
     const boxes = new Map<ViewRef, CachedBox>();
@@ -957,53 +1346,39 @@ function FactoryDashboardCanvas(props: {
     const worldOrigin = worldMeasure
       ? { x: worldMeasure.pagePosition.x, y: worldMeasure.pagePosition.y }
       : { x: 0, y: 0 };
+    const rawScale = worldMeasure && worldMeasure.bounds.size.width > 0 ? worldMeasure.bounds.size.width / worldWidth() : 1;
+    const scale = rawScale > 0.05 && Number.isFinite(rawScale) ? rawScale : 1;
 
-    const nextZoneRects: Record<string, RectBox> = {};
+    const nextZoneRects: Record<string, Rect> = {};
     for (const [zoneId, node] of zoneNodes) {
       const b = await measureCached(node);
-      if (b) nextZoneRects[zoneId] = { x: b.pageX - worldOrigin.x, y: b.pageY - worldOrigin.y, width: b.width, height: b.height };
+      if (b) {
+        nextZoneRects[zoneId] = {
+          x: (b.pageX - worldOrigin.x) / scale,
+          y: (b.pageY - worldOrigin.y) / scale,
+          width: b.width / scale,
+          height: b.height / scale,
+        };
+      }
     }
 
-    const nextCardRects: Record<string, RectBox> = {};
+    const nextCardRects: Record<string, Rect> = {};
     for (const [key, node] of cardNodes) {
       if (!key.startsWith("actor:")) continue;
       const b = await measureCached(node);
-      if (b) nextCardRects[key.slice(6)] = { x: b.pageX - worldOrigin.x, y: b.pageY - worldOrigin.y, width: b.width, height: b.height };
+      if (b) {
+        nextCardRects[key.slice(6)] = {
+          x: (b.pageX - worldOrigin.x) / scale,
+          y: (b.pageY - worldOrigin.y) / scale,
+          width: b.width / scale,
+          height: b.height / scale,
+        };
+      }
     }
 
-    const measured: MeasuredEdge[] = [];
-    for (const spec of topologySpecs()) {
-      const fromRef = cardNodes.get(spec.fromKey);
-      const toRef = cardNodes.get(spec.toKey);
-      if (!fromRef || !toRef) continue;
-      const fm = await measureCached(fromRef);
-      const tm = await measureCached(toRef);
-      if (!fm || !tm) continue;
-      const fromActorId = spec.fromKey.startsWith("actor:") ? spec.fromKey.slice(6) : undefined;
-      const toActorId = spec.toKey.startsWith("actor:") ? spec.toKey.slice(6) : spec.target.id;
-      if (spec.crossZone) {
-        const goingRight = tm.pageX + tm.width / 2 >= fm.pageX + fm.width / 2;
-        const sx = fm.pageX - worldOrigin.x + (goingRight ? fm.width : 0);
-        const sy = fm.pageY - worldOrigin.y + fm.height / 2;
-        const ex = tm.pageX - worldOrigin.x + (goingRight ? 0 : tm.width);
-        const ey = tm.pageY - worldOrigin.y + tm.height / 2;
-        measured.push({ ...spec, sx, sy, ex, ey, fromActorId, toActorId });
-        continue;
-      }
-      const zoneNode = zoneNodes.get(spec.zoneId);
-      if (!zoneNode) continue;
-      const zm = await measureCached(zoneNode);
-      if (!zm) continue;
-      const sx = fm.pageX - zm.pageX + fm.width / 2;
-      const sy = fm.pageY - zm.pageY + fm.height;
-      const ex = tm.pageX - zm.pageX + tm.width / 2;
-      const ey = tm.pageY - zm.pageY;
-      measured.push({ ...spec, sx, sy, ex, ey, fromActorId, toActorId });
-    }
     if (!disposed && seq === measureSeq) {
-      zoneRects.set(nextZoneRects);
-      cardRects.set(nextCardRects);
-      edges.set(measured);
+      if (!sameRectRecord(zoneRects(), nextZoneRects)) zoneRects.set(nextZoneRects);
+      if (!sameRectRecord(cardRects(), nextCardRects)) cardRects.set(nextCardRects);
     }
   }
 
@@ -1051,28 +1426,136 @@ function FactoryDashboardCanvas(props: {
     actions().onZoomChange?.(Math.round(nextZoom * 100));
   };
 
+  const allForemen = () => level0Actors(ir().actors);
+  const attentionIds = () => level0AttentionIds(ir().actors);
+  const isForemanVisible = (actor: SceneActorIR) =>
+    !focusAttention() || attentionIds().has(actor.id);
+
   const activeFocusId = (): string | null => {
     const hov = hoveredId();
     if (hov !== null) return hov;
     const sel = selectedId();
     return sel !== null && ir().actors.some((actor) => actor.id === sel) ? sel : null;
   };
-  const focusLinks = () => canvasFocusLinkSet(ir().actors, activeFocusId());
 
-  const edgeSummary = (zoneId: string) => {
-    const list = edges().filter((item) => item.zoneId === zoneId && !item.crossZone);
-    const dashed = list.filter((item) => item.dashed).length;
-    return `${list.length} edges; ${dashed} dashed; ${list.map((item) => `${item.fromKey}>${item.toKey}${item.dashed ? "(d)" : "(s)"}`).join(",")}`;
+  const arcModels = (): CollabArcModel[] => {
+    const rects = cardRects();
+    const filtered: Record<string, Rect> = {};
+    for (const actor of allForemen()) {
+      if (!isForemanVisible(actor)) continue;
+      const rect = rects[actor.id];
+      if (rect) filtered[actor.id] = rect;
+    }
+    return buildCollabArcModels({
+      pairs: collaborationPairs(ir()),
+      rects: filtered,
+      nodeIds: Object.keys(filtered),
+    });
   };
 
-  const crossZoneSummary = () => {
-    const list = edges().filter((item) => item.crossZone);
-    return `${list.length} cross-zone edges; ${list.map((item) => `${item.fromKey}>${item.toKey}${item.dashed ? "(d)" : "(s)"}`).join(",")}`;
+  const activePairKeys = (models: readonly CollabArcModel[]): ReadonlySet<string> => {
+    const focusId = activeFocusId();
+    const pulse = activePulseModel(models);
+    const keys = new Set<string>();
+    for (const model of models) {
+      if (
+        hoveredPairKey() === model.pairKey ||
+        selectedPairKey() === model.pairKey ||
+        pulse?.pairKey === model.pairKey ||
+        (focusId !== null && (model.fromActorId === focusId || model.toActorId === focusId))
+      ) {
+        keys.add(model.pairKey);
+      }
+    }
+    return keys;
+  };
+
+  const focusLinkedIds = (models: readonly CollabArcModel[], focusId: string | null): ReadonlySet<string> => {
+    const linked = new Set<string>();
+    if (focusId === null) return linked;
+    linked.add(focusId);
+    for (const model of models) {
+      if (model.fromActorId === focusId) linked.add(model.toActorId);
+      if (model.toActorId === focusId) linked.add(model.fromActorId);
+    }
+    return linked;
+  };
+
+  const latestPulseMeta = () => {
+    const latest = latestExchangeEvent(props.events);
+    if (latest === undefined) return { key: "none", count: 0, active: false, progress: 0, motion: !reduceMotion() };
+    const actorsById = new Map(ir().actors.map((actor) => [actor.id, actor]));
+    const resolveRootId = (id: string | undefined): string | undefined => {
+      if (id === undefined) return undefined;
+      let current = actorsById.get(id);
+      const visited = new Set<string>();
+      while (current !== undefined && current.parentId !== undefined && !visited.has(current.id)) {
+        visited.add(current.id);
+        const parent = actorsById.get(current.parentId);
+        if (parent === undefined || isShellNoiseActor(parent)) break;
+        current = parent;
+      }
+      return current?.id;
+    };
+    const rootFrom = resolveRootId(latest.fromActorId ?? latest.actorId);
+    const rootTo = resolveRootId(latest.toActorId ?? latest.relatedActorId);
+    const count = props.events.reduce((total, item) => total + (item.kind === "exchange_observed" ? 1 : 0), 0);
+    if (rootFrom === undefined || rootTo === undefined || rootFrom === rootTo) {
+      return { key: "none", count, active: false, progress: 0, motion: !reduceMotion() };
+    }
+    const motion = !reduceMotion();
+    const windowMs = motion ? COLLAB_PULSE_DURATION_MS + 370 : 650;
+    pulseClock();
+    const age = Date.now() - latest.occurredAtMs;
+    const active = age >= 0 && age < windowMs;
+    return {
+      key: collabPairKey(rootFrom, rootTo),
+      count,
+      active,
+      progress: Math.max(0, Math.min(1, age / COLLAB_PULSE_DURATION_MS)),
+      motion,
+    };
+  };
+
+  const activePulseModel = (models: readonly CollabArcModel[]) => {
+    const meta = latestPulseMeta();
+    return meta.active && meta.key !== "none" ? models.find((model) => model.pairKey === meta.key) : undefined;
+  };
+
+  const collabRestingSummary = () => {
+    const models = arcModels();
+    return `z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; ring=${COLLAB_ISOLATION_RING_PX}; pairs=${models.length}; keys=${models.map((m) => m.pairKey).join(",")}`;
+  };
+
+  const activeArcSummary = () => {
+    const models = arcModels();
+    const keys = [...activePairKeys(models)];
+    const meta = latestPulseMeta();
+    return `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=#a9d5ff; active=${keys.join(",")}; pulseActive=${meta.active ? 1 : 0}; lastPulse=${meta.key}; pulseCount=${meta.count}; motion=${meta.motion ? 1 : 0}; reduceMotion=${reduceMotion() ? 1 : 0}`;
+  };
+
+  const toggleCollabFlow = () => {
+    const next = !collabFlow();
+    collabFlow.set(next);
+    actions().onCollabFlowChange?.(next);
+  };
+  const toggleFocusAttention = () => {
+    const next = !focusAttention();
+    focusAttention.set(next);
+    if (next && selectedId() !== null && !attentionIds().has(selectedId()!)) selectedId.set(null);
+    selectedPairKey.set(null);
+    actions().onFocusAttentionChange?.(next);
+  };
+  const toggleReduceMotion = () => {
+    const next = !reduceMotion();
+    reduceMotion.set(next);
+    actions().onReduceMotionChange?.(next);
   };
 
   const worldContentHeight = () => {
     let bottom = WORLD_MIN_HEIGHT;
     for (const rect of Object.values(zoneRects())) bottom = Math.max(bottom, rect.y + rect.height);
+    for (const rect of Object.values(cardRects())) bottom = Math.max(bottom, rect.y + rect.height);
     return bottom + 72;
   };
 
@@ -1093,6 +1576,8 @@ function FactoryDashboardCanvas(props: {
     const zr = zoneRects();
     const cr = cardRects();
     const zones = orderedZones();
+    const foremen = allForemen();
+    const attn = attentionIds();
     const p = panPos();
     const z = zoom();
     const vp = vpBox();
@@ -1104,22 +1589,17 @@ function FactoryDashboardCanvas(props: {
       const r = zr[zone.machine.id];
       if (!r) return;
       cx.fillStyle = withAlpha(token("ink"), index === 0 ? 0.06 : 0.03);
-      cx.strokeStyle = withAlpha(token("ink"), index === 0 ? 0.22 : 0.12);
-      cx.lineWidth = 1.2;
+      cx.strokeStyle = withAlpha(token("ink"), index === 0 ? 0.16 : 0.1);
+      cx.lineWidth = 1;
+      cx.setLineDash([3, 3]);
       cx.fillRect(r.x * sx, r.y * sy, r.width * sx, r.height * sy);
       cx.strokeRect(r.x * sx, r.y * sy, r.width * sx, r.height * sy);
-      for (const actor of zone.actors) {
+      cx.setLineDash([]);
+      for (const actor of foremen) {
+        if (actor.machineId !== zone.machine.id || (focusAttention() && !attn.has(actor.id))) continue;
         const rect = cr[actor.id];
         if (!rect) continue;
-        cx.fillStyle = actor.takingOver || actor.state === "taking_over"
-          ? token("focus")
-          : actor.state === "waiting_decision"
-            ? token("warn")
-            : actor.state === "done"
-              ? token("positive")
-              : actor.state === "blocked"
-                ? token("danger")
-                : token("accent");
+        cx.fillStyle = attn.has(actor.id) ? token("warn") : token("ink-dim");
         cx.beginPath();
         cx.arc((rect.x + rect.width / 2) * sx, (rect.y + rect.height / 2) * sy, 2.6, 0, Math.PI * 2);
         cx.fill();
@@ -1139,167 +1619,117 @@ function FactoryDashboardCanvas(props: {
 
   const renderZone = (zone: ZoneModel, isPrimary: boolean) => {
     const zoneId = zone.machine.id;
-    const mem = zoneMemory(zone.actors, ir().memories);
     const dimmed = locFilter() !== "all" && locFilter() !== zoneId;
     const machineName = bossMachineName(zone.machine.id, zone.machine.rawName || zone.machine.ownerLabel);
-    const root = zone.actors.find(isOrcheActor);
-    const managedWorkers = zone.actors.filter((actor) =>
-      actor.id !== root?.id && !isExternalHcActor(actor)
-    );
-    const externalActors = zone.actors.filter(isExternalHcActor);
-    const extExpanded = expandedExternal()[zoneId] === true;
-    const extSlice = visibleZoneExternalActors(externalActors, extExpanded);
-    const hasManagedSection = root !== undefined || managedWorkers.length > 0;
-    const zoneSize = zoneSizes()[zoneId] ?? { width: 492, height: 600 };
-    const linked = focusLinks();
-
-    const renderCard = (actor: SceneActorIR, inSubGrid: boolean) => (
-      <View
-        style={inSubGrid ? { width: "48%", minWidth: 0 } : { width: "100%" }}
-      >
-        <P2TaskCard
-          actor={actor}
-          factoryName={actor.factoryId !== undefined ? ir().factories.find((f) => f.id === actor.factoryId)?.name : undefined}
-          nowMs={ir().generatedAtMs}
-          detailMode={detailMode()}
-          selected={selectedId() === actor.id}
-          dimmed={linked.size > 0 && !linked.has(actor.id)}
-          onHoverChange={(hovered) => {
-            if (hovered) hoveredId.set(actor.id);
-            else if (hoveredId() === actor.id) hoveredId.set(null);
-          }}
-          onSelect={() => {
-            selectedId.set(actor.id);
-            actions().onSelectActor(actor.id);
-          }}
-          onRef={cardRef(`actor:${actor.id}`)}
-          onLayout={scheduleEdgesMeasure}
-        />
-      </View>
-    );
+    const foremen = allForemen().filter((actor) => actor.machineId === zoneId && isForemanVisible(actor));
+    const shellActors = zone.actors.filter(isShellNoiseActor);
+    const shellCount = collapsedShellCountForZone(zone.actors, isPrimary, ir().collapsedShellCount);
+    const shellsOpen = openShellZones()[zoneId] === true;
+    const models = arcModels();
+    const linked = focusLinkedIds(models, activeFocusId());
 
     return (
       <View
         testID={`scene-zone-${zoneId}`}
         ref={zoneRef(zoneId)}
-        onLayout={(event) => {
-          const { width, height } = event.bounds.size;
-          if (!Number.isFinite(width) || width <= 0) return;
-          const prev = zoneSizes()[zoneId];
-          if (!prev || prev.width !== width || prev.height !== height) {
-            zoneSizes.set({ ...zoneSizes(), [zoneId]: { width, height } });
-          }
-          scheduleEdgesMeasure();
-        }}
+        onLayout={scheduleLayoutMeasure}
         accessibilityLabel={`${machineName}工作区`}
-        class="w-full border"
+        class="w-full"
         style={{
-          borderRadius: 16,
+          borderWidth: SOFT_TERRITORY_SPEC.borderWidth,
+          borderStyle: SOFT_TERRITORY_SPEC.borderStyle,
+          borderRadius: SOFT_TERRITORY_SPEC.borderRadius,
           paddingTop: 13,
           paddingRight: 14,
           paddingBottom: 16,
           paddingLeft: 14,
           opacity: dimmed ? 0.22 : 1,
-          backgroundColor: isPrimary ? token("zone-local") : token("zone-bg"),
-          borderColor: isPrimary ? withAlpha(token("ink"), 0.13) : token("edge"),
-          boxShadow: [
-            { x: 0, y: 1, blur: 0, color: withAlpha(token("ink"), 0.03), inset: true },
-            { x: 0, y: 2, blur: 16, color: "rgba(0,0,0,0.38)", inset: true },
-            { x: 0, y: 14, blur: 34, color: "rgba(0,0,0,0.42)" },
-          ],
+          backgroundColor: withAlpha(token("ink"), isPrimary ? SOFT_TERRITORY_SPEC.primaryBgAlpha : SOFT_TERRITORY_SPEC.remoteBgAlpha),
+          borderColor: withAlpha(token("ink"), isPrimary ? SOFT_TERRITORY_SPEC.primaryBorderAlpha : SOFT_TERRITORY_SPEC.remoteBorderAlpha),
         }}
       >
-        <Canvas
-          testID={`scene-topology-edges-${zoneId}`}
-          accessibilityLabel={`拓扑贝塞尔连线 ${machineName}`}
-          accessibilityValue={{ text: edgeSummary(zoneId) }}
-          class="absolute left-0 top-0"
-          style={{ width: Math.max(1, zoneSize.width), height: Math.max(1, zoneSize.height), pointerEvents: "none", zIndex: 1 }}
-          draw={(cx) => {
-            drawTopologyWires(
-              cx,
-              edges().filter((item) => item.zoneId === zoneId && !item.crossZone),
-              { focusId: activeFocusId(), flowDash: flowDash() },
-            );
-          }}
-        />
-        <View testID={`scene-zone-content-${zoneId}`} class="flex-col" style={{ width: "100%", zIndex: 2 }}>
-          <View
-            class="mb-2.5 flex-row flex-wrap items-center justify-between gap-2 border-b pb-2"
-            style={{ borderColor: withAlpha(token("ink"), 0.06) }}
-          >
-            <View class="flex-row flex-wrap items-center gap-2">
-              <View
-                testID={`scene-online-dot-${zoneId}`}
-                style={{ width: 6.5, height: 6.5, borderRadius: 99, backgroundColor: token("positive") }}
-              />
-              <Text style={{ fontSize: 13 }} class="font-semibold text-ink">{machineName}</Text>
-              <View class="rounded-(--radius-full) border border-edge bg-surface-raised px-1.5 py-0.5">
-                <Text class="text-ink-dim" style={{ fontSize: 10 }}>{isPrimary ? "主控" : "只读"}</Text>
+        <View class="mb-2.5 flex-row flex-wrap items-center justify-between gap-2">
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <View style={{ width: 5.5, height: 5.5, borderRadius: 99, backgroundColor: token("positive") }} />
+            <Text testID={`scene-territory-title-${zoneId}`} style={{ fontSize: 11.5 }} class="font-medium text-ink-faint">
+              {machineName}
+            </Text>
+            <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{isPrimary ? "主控重心" : "协作地带"}</Text>
+            {detailMode() ? (
+              <View testID={`scene-zone-expert-${zoneId}`} class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
+                <Text class="text-(length:--text-label) text-ink-dim">
+                  {zone.machine.endpointHint ? `${zone.machine.rawName} · ${zone.machine.endpointHint}` : zone.machine.rawName}
+                </Text>
               </View>
-              {detailMode() ? (
-                <View testID={`scene-zone-expert-${zoneId}`} class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
-                  <Text class="text-(length:--text-label) text-ink-dim">
-                    {zone.machine.endpointHint ? `${zone.machine.rawName} · ${zone.machine.endpointHint}` : zone.machine.rawName}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-            <Text class="text-ink-faint" style={{ fontSize: 11 }}>{`${zone.actors.length} 项`}</Text>
+            ) : null}
           </View>
-          {mem ? (
-            <ZoneMemoryCard
-              memory={mem.memory}
-              zoneId={zoneId}
-              selected={selectedId() === `mem:${zoneId}`}
-              detailMode={detailMode()}
-              onPress={() => {
-                selectedId.set(`mem:${zoneId}`);
-                actions().onSelectMemory(mem.memory.factoryId ?? "hub");
-              }}
-              onRef={cardRef(`mem:${zoneId}`)}
-              onLayout={scheduleEdgesMeasure}
-            />
+          {shellCount > 0 ? (
+            <Button
+              testID={`scene-folded-shells-${zoneId}`}
+              accessibilityLabel={`${shellCount} 个普通终端已折叠`}
+              accessibilityState={{ expanded: shellsOpen }}
+              onPress={() => openShellZones.set({ ...openShellZones(), [zoneId]: !shellsOpen })}
+              class={`flex-row items-center gap-1 rounded-(--radius-full) border border-edge px-2.5 py-0.5 ${FOCUS_RING}`}
+              style={{ backgroundColor: shellsOpen ? token("surface-hover") : withAlpha(token("surface-raised"), 0.7) }}
+            >
+              <Text class="text-ink-faint" style={{ fontSize: 11 }}>
+                {`${shellCount} 个普通终端已折叠 ${shellsOpen ? "▾" : "▸"}`}
+              </Text>
+            </Button>
           ) : null}
-          {zone.actors.length === 0 ? (
-            <Text class="text-(length:--text-label) text-ink-faint">当前没有进行中的事项。</Text>
-          ) : (
-            <>
-              {root !== undefined ? (
-                <View class="flex-col gap-5">
-                  {renderCard(root, false)}
-                  {managedWorkers.length > 0 ? (
-                    <View testID={`scene-sub-grid-${zoneId}`} class="mt-1 flex-row flex-wrap items-start gap-3">
-                      {managedWorkers.map((worker) => renderCard(worker, true))}
-                    </View>
-                  ) : null}
-                </View>
-              ) : managedWorkers.length > 0 ? (
-                <View class="flex-col gap-3.5">{managedWorkers.map((worker) => renderCard(worker, false))}</View>
-              ) : null}
-              {externalActors.length > 0 ? (
-                <View
-                  testID={`scene-external-section-${zoneId}`}
-                  class={`flex-col gap-3 ${hasManagedSection ? "mt-3.5" : ""}`}
-                >
-                  {extSlice.visible.map((actor) => renderCard(actor, false))}
-                  {externalActors.length > 3 ? (
-                    <Button
-                      testID={`scene-external-toggle-${zoneId}`}
-                      accessibilityLabel={extSlice.hiddenCount > 0 ? `展开其余 ${extSlice.hiddenCount} 个外部终端会话` : "收起外部终端会话"}
-                      onPress={() => expandedExternal.set({ ...expandedExternal(), [zoneId]: !extExpanded })}
-                      class={`self-start rounded-(--radius-full) border border-edge bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-                    >
-                      <Text class="text-(length:--text-label) text-ink-dim">
-                        {extSlice.hiddenCount > 0 ? `还有 ${extSlice.hiddenCount} 个外部终端会话 · 点击展开` : "收起外部终端会话"}
-                      </Text>
-                    </Button>
-                  ) : null}
-                </View>
-              ) : null}
-            </>
-          )}
         </View>
+        {shellsOpen && shellCount > 0 ? (
+          <View
+            testID={`scene-shell-list-${zoneId}`}
+            class="mb-2.5 flex-col gap-1 rounded-(--radius-sm) border border-edge px-2.5 py-1.5"
+            style={{ backgroundColor: withAlpha(token("surface"), 0.75) }}
+          >
+            {shellActors.map((shell) => (
+              <View testID={`scene-shell-row-${shell.id}`} class="w-full">
+                <Text style={{ fontSize: 11, numberOfLines: 1 }} class="text-ink-dim">{shell.title}</Text>
+              </View>
+            ))}
+            {shellCount > shellActors.length ? (
+              <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{`另有 ${shellCount - shellActors.length} 个已静默收拢`}</Text>
+            ) : null}
+          </View>
+        ) : null}
+        {foremen.length === 0 ? (
+          <Text class="text-(length:--text-label) text-ink-faint">当前空间暂无主力节点。</Text>
+        ) : (
+          <View class="flex-row flex-wrap items-start gap-3">
+            {foremen.map((actor) => {
+              const factory = actor.factoryId !== undefined ? ir().factories.find((f) => f.id === actor.factoryId) : undefined;
+              const repoLabel = actor.repoDisplayName ?? factory?.repoDisplayName ?? factory?.name ?? "";
+              return (
+                <View style={{ width: narrow() ? "100%" : "48%", minWidth: 0 }}>
+                  <Level0ForemanCard
+                    actor={actor}
+                    allActors={ir().actors}
+                    repoLabel={repoLabel}
+                    factoryName={factory?.name}
+                    nowMs={ir().generatedAtMs}
+                    detailMode={detailMode()}
+                    selected={selectedId() === actor.id}
+                    hovered={hoveredId() === actor.id}
+                    dimmed={linked.size > 0 && !linked.has(actor.id)}
+                    actions={actions()}
+                    onHoverChange={(hovered) => {
+                      if (hovered) hoveredId.set(actor.id);
+                      else if (hoveredId() === actor.id) hoveredId.set(null);
+                    }}
+                    onSelect={() => {
+                      selectedId.set(actor.id);
+                      actions().onSelectActor(actor.id);
+                    }}
+                    onRef={cardRef(`actor:${actor.id}`)}
+                    onLayout={scheduleLayoutMeasure}
+                  />
+                </View>
+              );
+            })}
+          </View>
+        )}
       </View>
     );
   };
@@ -1318,7 +1748,7 @@ function FactoryDashboardCanvas(props: {
             const changed = prev.width !== width || prev.height !== height;
             if (changed) vpBox.set({ width, height });
             if (autoFit() && changed) fitCanvas({ width, height });
-            scheduleEdgesMeasure();
+            scheduleLayoutMeasure();
           }
         }}
         pan={{ x: panXAnim, y: panYAnim }}
@@ -1340,7 +1770,7 @@ function FactoryDashboardCanvas(props: {
         <Canvas
           testID="scene-canvas-dot-grid"
           accessibilityElementsHidden
-          class="absolute left-0 top-0"
+          class="pointer-events-none absolute left-0 top-0"
           style={{ width: Math.max(1, vpBox().width || WORLD_WIDTH), height: Math.max(1, vpBox().height || WORLD_MIN_HEIGHT), pointerEvents: "none", zIndex: 0 }}
           draw={(cx, size) => {
             const w = size.width;
@@ -1395,7 +1825,7 @@ function FactoryDashboardCanvas(props: {
           testID="scene-canvas-world"
           ref={(node) => {
             worldNode = node;
-            scheduleEdgesMeasure();
+            scheduleLayoutMeasure();
           }}
           class="absolute left-0 top-0"
           style={{
@@ -1413,26 +1843,115 @@ function FactoryDashboardCanvas(props: {
             transformOrigin: "0 0",
           }}
         >
-          <Canvas
-            testID="scene-cross-zone-edges"
-            accessibilityLabel="跨设备拓扑连线"
-            accessibilityValue={{ text: crossZoneSummary() }}
-            class="absolute left-0 top-0"
-            style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: 3 }}
-            draw={(cx) => {
-              drawTopologyWires(
-                cx,
-                edges().filter((item) => item.crossZone),
-                { focusId: activeFocusId(), flowDash: flowDash() },
-              );
-            }}
-          />
+          {collabFlow() ? (
+            <>
+              <Canvas
+                testID="scene-cross-zone-edges"
+                accessibilityLabel="跨空间协作弧"
+                accessibilityValue={{ text: collabRestingSummary() }}
+                class="pointer-events-none absolute left-0 top-0"
+                style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: SCENE_CROSS_ZONE_EDGES_Z_INDEX }}
+                draw={(cx) => {
+                  const models = arcModels();
+                  drawRestingCollabArcs(cx, models, { activeKeys: activePairKeys(models), focusId: activeFocusId() });
+                }}
+              />
+              <Canvas
+                testID="scene-collab-active-edges"
+                accessibilityLabel="活跃协作弧与脉冲"
+                accessibilityValue={{ text: activeArcSummary() }}
+                class="pointer-events-none absolute left-0 top-0"
+                style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: 3 }}
+                draw={(cx) => {
+                  const models = arcModels();
+                  const meta = latestPulseMeta();
+                  drawActiveCollabArcs(cx, models, {
+                    activeKeys: activePairKeys(models),
+                    pulseKey: meta.active && meta.motion ? meta.key : null,
+                    pulseProgress: meta.progress,
+                    reduceMotion: !meta.motion,
+                  });
+                }}
+              />
+              <View
+                testID="scene-collab-pills"
+                accessibilityLabel="协作计数胶囊层"
+                class="pointer-events-none absolute left-0 top-0"
+                style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: 5 }}
+              >
+                {arcModels().map((model) => {
+                  const activeKeys = activePairKeys(arcModels());
+                  const lit = activeKeys.has(model.pairKey);
+                  const dim = (activeFocusId() !== null && !lit) || false;
+                  const sym = model.pair.bidirectional ? "⇄" : "→";
+                  return (
+                      <View
+                        class="pointer-events-none flex-row items-center justify-center"
+                        style={{
+                          position: "absolute",
+                          left: model.labelPoint.x - model.labelWidth / 2,
+                          top: model.labelPoint.y - COLLAB_PILL_HEIGHT / 2,
+                          width: model.labelWidth,
+                          height: COLLAB_PILL_HEIGHT,
+                          pointerEvents: "none",
+                        }}
+                      >
+                      <Button
+                        testID={collabPillTestID(model.pairKey)}
+                        accessibilityLabel={`协作往来 ${model.pair.count} 次`}
+                        accessibilityState={{ selected: lit }}
+                        accessibilityValue={{ text: lit ? "active" : "resting" }}
+                        onMouseEnter={() => hoveredPairKey.set(model.pairKey)}
+                        onMouseLeave={() => {
+                          if (hoveredPairKey() === model.pairKey) hoveredPairKey.set(null);
+                        }}
+                        onPress={() => {
+                          selectedPairKey.set(model.pairKey);
+                          selectedId.set(null);
+                          actions().onSelectExchange?.(model.pair);
+                        }}
+                        class={`flex-row items-center gap-1.5 rounded-(--radius-full) ${FOCUS_RING}`}
+                        style={{
+                          borderWidth: COLLAB_ISOLATION_RING_PX,
+                          borderStyle: "solid",
+                          borderColor: token("canvas-bg"),
+                          borderRadius: 9999,
+                          backgroundColor: lit ? token("bubble") : token("surface"),
+                          paddingHorizontal: lit ? 9 : 6,
+                          paddingVertical: 1,
+                          pointerEvents: "auto",
+                          opacity: dim ? 0.3 : 1,
+                          boxShadow: [{ x: 0, y: 3, blur: 10, color: "rgba(0,0,0,0.38)" }],
+                        }}
+                      >
+                        <Text
+                          style={{ fontSize: 10.5, color: lit ? token("accent") : token("ink-dim") }}
+                          class="font-mono font-semibold"
+                        >
+                          {String(model.pair.count)}
+                        </Text>
+                        {lit ? (
+                          <Text
+                            testID={`scene-collab-topic-${collabPillTestID(model.pairKey).slice("scene-collab-pill-".length)}`}
+                            style={{ fontSize: 10.5, color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
+                            class="font-medium"
+                          >
+                            {`${sym} ${collabPairTopic(model.pair)}`}
+                          </Text>
+                        ) : null}
+                      </Button>
+                    </View>
+                  );
+                })}
+              </View>
+            </>
+          ) : null}
           {orderedZones().length > 0 ? (
             <View
               testID="scene-zones-grid"
               accessibilityLabel={narrow() ? "空间分区 单列" : "空间分区 双列"}
               class={narrow() ? "flex-col items-start" : "flex-row items-start"}
-              style={{ gap: narrow() ? 24 : 32, width: "100%", zIndex: 2 }}
+              style={{ gap: narrow() ? 24 : 32, width: "100%", zIndex: SCENE_ZONES_GRID_Z_INDEX }}
             >
               <View testID="scene-primary-col" style={narrow() ? { width: "100%" } : { width: 492 }}>
                 {renderZone(orderedZones()[0], true)}
@@ -1502,6 +2021,71 @@ function FactoryDashboardCanvas(props: {
               </Button>
             );
           })}
+        </View>
+
+        <View
+          testID="scene-top-bar-hud"
+          role="group"
+          accessibilityLabel="画布协作开关"
+          class="absolute flex-row flex-wrap items-center justify-end rounded-(--radius-full) border"
+          onMouseEnter={() => hoveredId.set(null)}
+          onTouchStart={(event) => event.stopPropagation()}
+          style={{ top: 12, right: 14, zIndex: 20, gap: 3, padding: 4, backgroundColor: withAlpha(token("chrome-bg"), 0.88), borderColor: token("edge"), boxShadow: floatShadow }}
+        >
+          <Button
+            testID="scene-toggle-collab-flow"
+            accessibilityLabel="协作流"
+            accessibilityState={{ selected: collabFlow(), pressed: collabFlow() }}
+            onPress={toggleCollabFlow}
+            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+            style={{
+              backgroundColor: collabFlow() ? withAlpha(token("accent"), 0.1) : "transparent",
+              borderColor: collabFlow() ? withAlpha(token("accent"), 0.42) : "transparent",
+            }}
+          >
+            <Text
+              style={{ fontSize: 11.5, color: collabFlow() ? token("accent") : token("ink-dim") }}
+              class={collabFlow() ? "font-semibold" : "font-medium"}
+            >
+              协作流
+            </Text>
+          </Button>
+          <Button
+            testID="scene-toggle-attention"
+            accessibilityLabel={`仅看需处理 (${attentionIds().size})`}
+            accessibilityState={{ selected: focusAttention(), pressed: focusAttention() }}
+            onPress={toggleFocusAttention}
+            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+            style={{
+              backgroundColor: focusAttention() ? withAlpha(token("warn"), 0.14) : "transparent",
+              borderColor: focusAttention() ? withAlpha(token("warn"), 0.55) : "transparent",
+            }}
+          >
+            <Text
+              style={{ fontSize: 11.5, color: focusAttention() ? token("warn") : token("ink-dim") }}
+              class={focusAttention() ? "font-semibold" : "font-medium"}
+            >
+              {`仅看需处理 (${attentionIds().size})`}
+            </Text>
+          </Button>
+          <Button
+            testID="scene-toggle-reduce-motion"
+            accessibilityLabel="减弱动效"
+            accessibilityState={{ selected: reduceMotion(), pressed: reduceMotion() }}
+            onPress={toggleReduceMotion}
+            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+            style={{
+              backgroundColor: reduceMotion() ? withAlpha(token("accent"), 0.1) : "transparent",
+              borderColor: reduceMotion() ? withAlpha(token("accent"), 0.42) : "transparent",
+            }}
+          >
+            <Text
+              style={{ fontSize: 11.5, color: reduceMotion() ? token("accent") : token("ink-dim") }}
+              class={reduceMotion() ? "font-semibold" : "font-medium"}
+            >
+              减弱动效
+            </Text>
+          </Button>
         </View>
 
         <View
@@ -1736,8 +2320,8 @@ export function visibleZoneExternalActors(
 const FACTORY_DASHBOARD: SceneRenderer = {
   id: "factory-soft-dashboard",
   label: "全局看板",
-  render(ir, _events, actions, detailMode) {
-    return <FactoryDashboardCanvas ir={ir} actions={actions} detailMode={detailMode} />;
+  render(ir, events, actions, detailMode) {
+    return <FactoryDashboardCanvas ir={ir} events={events} actions={actions} detailMode={detailMode} />;
   },
 };
 
