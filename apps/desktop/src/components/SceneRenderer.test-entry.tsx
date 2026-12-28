@@ -5,10 +5,12 @@ import { Window } from "nsh/desktop";
 import type { FactorySceneIR, SceneEventIR } from "./scene-ir-contract";
 import {
   registerSceneRenderer,
+  SceneRendererSurface,
   sceneRendererById,
   type SceneRenderActions,
   type SceneRenderer,
   type SceneRendererId,
+  type SceneRendererProps,
 } from "./SceneRenderer";
 
 const NOW = 1_735_193_000_000;
@@ -242,23 +244,28 @@ const ACTIONS: SceneRenderActions = {
   onQuickAtMention: (actorId) => record(`quick-at:${actorId}`),
 };
 
+function CustomPixelRoom(props: SceneRendererProps): JSX.Element {
+  return (
+    <View testID="scene-custom-theme" class="gap-2 p-3">
+      <Text class="text-ink">{`自定义小屋看到 ${props.ir.actors.length} 个事项与 ${props.ir.decisions.length} 件拍板`}</Text>
+      <Button
+        testID="custom-theme-pick"
+        accessibilityLabel="选择首个事项"
+        onPress={() => props.actions.onSelectActor(props.ir.actors[0].id)}
+        class="rounded-(--radius-sm) border border-edge px-2 py-1"
+      >
+        <Text class="text-accent">选首个事项</Text>
+      </Button>
+    </View>
+  );
+}
+
 const CUSTOM_THEME: SceneRenderer = {
   id: "custom-pixel-room",
   label: "像素小屋原型",
-  render(ir, _events, actions, _isDetail): JSX.Element {
-    return (
-      <View testID="scene-custom-theme" class="gap-2 p-3">
-        <Text class="text-ink">{`自定义小屋看到 ${ir.actors.length} 个事项与 ${ir.decisions.length} 件拍板`}</Text>
-        <Button
-          testID="custom-theme-pick"
-          accessibilityLabel="选择首个事项"
-          onPress={() => actions.onSelectActor(ir.actors[0].id)}
-          class="rounded-(--radius-sm) border border-edge px-2 py-1"
-        >
-          <Text class="text-accent">选首个事项</Text>
-        </Button>
-      </View>
-    );
+  Component: CustomPixelRoom,
+  render(ir, events, actions, detailMode): JSX.Element {
+    return CustomPixelRoom({ ir, events, actions, detailMode });
   },
 };
 
@@ -297,8 +304,24 @@ function renderHarness() {
         {actionLog().join("|") || "none"}
       </Text>
       {useCustomTheme()
-        ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, allEvents(), ACTIONS, detailMode())
-        : sceneRendererById(themeId()).render(SAMPLE_IR, allEvents(), { ...ACTIONS, subCanvasActorId: controlledSubActor() }, detailMode())}
+        ? (
+          <SceneRendererSurface
+            rendererId={CUSTOM_THEME.id}
+            ir={SAMPLE_IR}
+            events={allEvents()}
+            actions={ACTIONS}
+            detailMode={detailMode()}
+          />
+        )
+        : (
+          <SceneRendererSurface
+            rendererId={themeId()}
+            ir={SAMPLE_IR}
+            events={allEvents()}
+            actions={{ ...ACTIONS, subCanvasActorId: controlledSubActor() }}
+            detailMode={detailMode()}
+          />
+        )}
     </View>
   );
 }
@@ -313,7 +336,13 @@ function mountEntry(pureCapture: boolean) {
     >
       {pureCapture ? (
         <View class="h-full w-full bg-surface">
-          {sceneRendererById("factory-soft-dashboard").render(SAMPLE_IR, allEvents(), ACTIONS, false)}
+          <SceneRendererSurface
+            rendererId="factory-soft-dashboard"
+            ir={SAMPLE_IR}
+            events={allEvents()}
+            actions={ACTIONS}
+            detailMode={false}
+          />
         </View>
       ) : renderHarness()}
     </Window>

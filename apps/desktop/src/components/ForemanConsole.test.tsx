@@ -1251,8 +1251,13 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   for (const machineId of ["local", "local-mini", "gcp-vps"]) {
     expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
   }
-  // This fixture carries no exchange records, so the collab arc layer is present and empty.
-  expect(app.accessibility("id:scene-cross-zone-edges")?.value ?? "").toContain("pairs=0");
+  // v0.7 populated fixture: cross-machine collab pairs render arcs and count capsules.
+  const crossZoneSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  expect(crossZoneSummary).toContain("pairs=4");
+  expect(crossZoneSummary).toContain("p2-orche::p2-taking");
+  expect(crossZoneSummary).toContain("p2-mini-visual::p2-orche");
+  expect(app.shows("id:scene-collab-pill-p2-orche-p2-taking")).toBe(true);
+  expect(app.texts("id:scene-collab-pill-p2-orche-p2-taking").join(" ")).toContain("5");
   // Level 0 renders only Foreman cards; child process and project memory live in Level 1.
   for (const actorId of ["p2-orche", "p2-mini-visual", "p2-mini-bench", "p2-taking"]) {
     expect(app.shows(`id:scene-actor-${actorId}`)).toBe(true);
@@ -1260,8 +1265,11 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   expect(app.count("id:scene-actor-p2-color")).toBe(0);
   expect(app.count("id:scene-memory-select-factory-1")).toBe(0);
   const level0Text = app.texts().join("\n");
-  for (const title of ["首页视觉方向统筹", "远程预览联调", "预览基准耗时核对", "夜间巡检报告复核"]) {
-    expect(level0Text).toContain(title);
+  for (const alias of ["@factory", "@mini-visual", "@mini-bench", "@vps-relay"]) {
+    expect(level0Text).toContain(alias);
+  }
+  for (const duty of ["总控与协作编排", "远程预览联调", "预览基准耗时核对", "跨机中继值守"]) {
+    expect(level0Text).toContain(duty);
   }
   expect(app.texts()).toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
   // Clean p2 task cards without inline action buttons.

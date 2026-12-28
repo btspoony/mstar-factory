@@ -94,43 +94,103 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
       {
         id: "p2-orche", address: "local/hc-orche-1", machineId: "local", factoryId: "factory-1",
         kind: "managed_orche", role: "orche", title: "首页视觉方向统筹", statusSummary: "正在统筹首页视觉与三处产线进展",
+        alias: "factory", duty: "总控与协作编排", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 125_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/home-visual", engineProfile: "OMP", modelName: "default-high", hasMStarView: true,
       },
       {
         id: "p2-color", address: "local/hc-pm-2", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
         kind: "managed_subagent", role: "pm", title: "移动端配色核对", statusSummary: "两套配色方案已出，等你挑一套",
+        alias: "pm-color", duty: "移动端配色核对", adoptionMode: "managed",
         state: "waiting_decision", takingOver: false, createdMs: P2_CONSOLE_NOW - 238_500, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/color", engineProfile: "Codex", modelName: "claude-sonnet-4", hasMStarView: false,
       },
       {
         id: "p2-dark", address: "local/hc-drt-3", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
         kind: "managed_subagent", role: "drt", title: "深色配色一致性检查", statusSummary: "正在核对深色主题对比度",
+        alias: "drt-dark", duty: "深色配色一致性检查", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 195_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/dark-colors", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-review", address: "local/hc-mgr-4", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
         kind: "managed_subagent", role: "mgr", title: "跨引擎复核报告", statusSummary: "安全与边界复核已完成",
+        alias: "mgr-review", duty: "跨引擎复核", adoptionMode: "managed",
         state: "done", takingOver: false, createdMs: P2_CONSOLE_NOW - 495_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/review", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-mini-visual", address: "local-mini/hc-pm-5", machineId: "local-mini", factoryId: "factory-2",
         kind: "managed_subagent", role: "pm", title: "远程预览联调", statusSummary: "正在验证局域网预览与回退",
+        alias: "mini-visual", duty: "远程预览联调", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 150_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/preview", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-mini-bench", address: "local-mini/hc-drt-6", machineId: "local-mini", factoryId: "factory-2",
         kind: "managed_subagent", role: "drt", title: "预览基准耗时核对", statusSummary: "正在核对预览打开耗时",
+        alias: "mini-bench", duty: "预览基准耗时核对", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 95_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/bench", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-taking", address: "gcp-vps/hc-take-7", machineId: "gcp-vps",
         kind: "external_hc", role: "external", title: "夜间巡检报告复核", statusSummary: "你已接管现场",
+        alias: "vps-relay", duty: "跨机中继值守", adoptionMode: "adopted_external",
         state: "taking_over", takingOver: true, createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
+      },
+    ],
+    exchanges: [
+      {
+        pairKey: "p2-mini-visual::p2-orche", actorAId: "p2-mini-visual", actorBId: "p2-orche", count: 3,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 30_000, latestKind: "sync",
+        latestSummary: "局域网预览联调同步", crossSpace: true,
+      },
+      {
+        pairKey: "p2-mini-bench::p2-orche", actorAId: "p2-mini-bench", actorBId: "p2-orche", count: 2,
+        bidirectional: false, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 45_000, latestKind: "report",
+        latestSummary: "预览基准耗时回报", crossSpace: true,
+      },
+      {
+        pairKey: "p2-orche::p2-taking", actorAId: "p2-orche", actorBId: "p2-taking", count: 5,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 20_000, latestKind: "verdict",
+        latestSummary: "异常接管协作同步", crossSpace: true,
+      },
+      {
+        pairKey: "p2-mini-bench::p2-mini-visual", actorAId: "p2-mini-bench", actorBId: "p2-mini-visual", count: 1,
+        bidirectional: false, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 70_000, latestKind: "memo",
+        latestSummary: "预览耗时与配色互通", crossSpace: false,
+      },
+      {
+        pairKey: "p2-color::p2-review", actorAId: "p2-color", actorBId: "p2-review", count: 3,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 50_000, latestKind: "verdict",
+        latestSummary: "配色核验同步", crossSpace: false,
+      },
+    ],
+    recentExchanges: [
+      {
+        id: "p2-ex-1", fromActorId: "p2-mini-visual", toActorId: "p2-orche",
+        fromAlias: "mini-visual", toAlias: "factory", protocol: "hc_envelope", kind: "sync",
+        summary: "局域网预览联调同步", body: "<hc from=\"mini-visual\">sync: 局域网预览联调同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 30_000,
+      },
+      {
+        id: "p2-ex-2", fromActorId: "p2-mini-bench", toActorId: "p2-orche",
+        fromAlias: "mini-bench", toAlias: "factory", protocol: "hc_envelope", kind: "report",
+        summary: "预览基准耗时回报", body: "<hc from=\"mini-bench\">report: 预览基准耗时回报</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 45_000,
+      },
+      {
+        id: "p2-ex-3", fromActorId: "p2-orche", toActorId: "p2-taking",
+        fromAlias: "factory", toAlias: "vps-relay", protocol: "hc_envelope", kind: "verdict",
+        summary: "异常接管协作同步", body: "<hc from=\"factory\">verdict: 异常接管协作同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 20_000,
+      },
+      {
+        id: "p2-ex-4", fromActorId: "p2-color", toActorId: "p2-review",
+        fromAlias: "pm-color", toAlias: "mgr-review", protocol: "hc_envelope", kind: "verdict",
+        summary: "配色核验同步", body: "<hc from=\"pm-color\">verdict: 配色核验同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 50_000,
       },
     ],
     decisions: [

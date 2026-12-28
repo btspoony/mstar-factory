@@ -1,5 +1,5 @@
 import { Canvas, Scroll, Text, View, createAnimatedValue, effect, keymap, signal, token } from "nsh";
-import type { CanvasRenderingContext2D, JSX, ViewRef } from "nsh";
+import type { CanvasRenderingContext2D, Component, JSX, ViewRef } from "nsh";
 import {
   Button,
   Table,
@@ -57,9 +57,19 @@ export interface SceneRenderActions {
   readonly onQuickAtMention?: (actorId: string) => void;
 }
 
+export interface SceneRendererProps {
+  readonly ir: FactorySceneIR;
+  readonly events: readonly SceneEventIR[];
+  readonly actions: SceneRenderActions;
+  readonly detailMode: boolean;
+}
+
 export interface SceneRenderer {
   readonly id: SceneRendererId;
   readonly label: string;
+  /** Reactive component form used by SceneRendererSurface so prop updates do not remount the tree. */
+  readonly Component: Component<SceneRendererProps>;
+  /** Positional snapshot renderer kept for imperative/legacy callers. */
   render(
     ir: FactorySceneIR,
     events: readonly SceneEventIR[],
@@ -283,31 +293,31 @@ function SummaryCard(props: {
   readonly events: readonly SceneEventIR[];
   readonly detailMode: boolean;
 }) {
-  const summary = props.ir.summary;
-  const pendingExperience = props.ir.memories.reduce((total, memory) => total + memory.pendingCount, 0);
-  const cue = petCueFromSceneEvents(props.events);
+  const summary = () => props.ir.summary;
+  const pendingExperience = () => props.ir.memories.reduce((total, memory) => total + memory.pendingCount, 0);
+  const cue = () => petCueFromSceneEvents(props.events);
   return (
     <View testID="scene-summary-card" class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
       <View class="flex-row items-center justify-between gap-2">
         <Text class="text-(length:--text-label) font-semibold text-accent">此刻全局速览</Text>
-        <Text class="text-(length:--text-label) text-ink-faint">{`小星 · ${cue.label}`}</Text>
+        <Text class="text-(length:--text-label) text-ink-faint">{`小星 · ${cue().label}`}</Text>
       </View>
       <View class="flex-row flex-wrap gap-4">
-        <Text class="text-(length:--text-label) font-semibold text-accent">{`${summary.runningActors} 条线在推进`}</Text>
-        <Text class="text-(length:--text-label) font-semibold text-warn">{`${summary.pendingDecisions} 件等你拿主意`}</Text>
-        <Text class="text-(length:--text-label) font-semibold text-positive">{`${pendingExperience} 条新经验待点头`}</Text>
+        <Text class="text-(length:--text-label) font-semibold text-accent">{`${summary().runningActors} 条线在推进`}</Text>
+        <Text class="text-(length:--text-label) font-semibold text-warn">{`${summary().pendingDecisions} 件等你拿主意`}</Text>
+        <Text class="text-(length:--text-label) font-semibold text-positive">{`${pendingExperience()} 条新经验待点头`}</Text>
       </View>
-      {summary.blockedActors > 0 || summary.takingOverActors > 0 ? (
+      {summary().blockedActors > 0 || summary().takingOverActors > 0 ? (
         <Text class="text-(length:--text-label) text-ink-dim">
-          {`${summary.blockedActors} 件卡住了 · ${summary.takingOverActors} 项你正在亲自处理`}
+          {`${summary().blockedActors} 件卡住了 · ${summary().takingOverActors} 项你正在亲自处理`}
         </Text>
       ) : null}
       <Text class="text-(length:--text-label) text-ink-faint">
-        {`安静值守中 · 已自动替你挡掉 ${summary.filteredNoiseCount} 条琐碎播报`}
+        {`安静值守中 · 已自动替你挡掉 ${summary().filteredNoiseCount} 条琐碎播报`}
       </Text>
       {props.detailMode ? (
         <Text testID="scene-summary-expert" class="text-(length:--text-label) text-ink-faint">
-          {`OpenUI 动态摘要卡 · 0 Token · 0.6E · PetCue: ${cue.kind}`}
+          {`OpenUI 动态摘要卡 · 0 Token · 0.6E · PetCue: ${cue().kind}`}
         </Text>
       ) : null}
     </View>
@@ -659,10 +669,30 @@ export interface CollabArcModel {
   readonly crossSpace: boolean;
 }
 
+function bowHorizontalRoute(route: RouteGeometry, bow: number): RouteGeometry {
+  const handle = Math.min(Math.max(Math.abs(route.to.x - route.from.x) * 0.3, 24), 72);
+  const direction = route.to.x >= route.from.x ? 1 : -1;
+  const segment = {
+    p0: route.from,
+    p1: { x: route.from.x + direction * handle, y: route.from.y + bow },
+    p2: { x: route.to.x - direction * handle, y: route.to.y + bow },
+    p3: route.to,
+  };
+  const d = `M ${route.from.x} ${route.from.y} C ${segment.p1.x} ${segment.p1.y}, ${segment.p2.x} ${segment.p2.y}, ${route.to.x} ${route.to.y}`;
+  return {
+    ...route,
+    kind: "bezier",
+    points: [route.from, route.to],
+    segments: [segment],
+    d,
+  };
+}
+
 export function buildCollabArcModels(input: {
   readonly pairs: readonly SceneExchangePairIR[];
   readonly rects: Readonly<Record<string, Rect>>;
   readonly nodeIds?: readonly string[];
+  readonly bowDown?: number;
 }): CollabArcModel[] {
   const allowed = input.nodeIds ? new Set(input.nodeIds) : null;
   const pairs = input.pairs
@@ -721,8 +751,9 @@ export function buildCollabArcModels(input: {
   const labelObstacles = allCards.map((rect) => expandRect(rect, 4));
   const placedLabels: Rect[] = [];
 
+  const bowDown = input.bowDown ?? 0;
   return pairs.map((pair, index) => {
-    const route = routeSmoothArc({
+    const baseRoute = routeSmoothArc({
       id: collabPairKey(pair.actorAId, pair.actorBId),
       fromRect: input.rects[pair.actorAId]!,
       toRect: input.rects[pair.actorBId]!,
@@ -732,6 +763,14 @@ export function buildCollabArcModels(input: {
       kind: pair.crossSpace ? "cross_machine" : "collab",
       sideSlots: slotsByLink[index]!,
     });
+    const route =
+      bowDown > 0 &&
+      baseRoute.kind === "bezier" &&
+      (baseRoute.fromSide === "left" || baseRoute.fromSide === "right") &&
+      (baseRoute.toSide === "left" || baseRoute.toSide === "right") &&
+      Math.abs(baseRoute.from.y - baseRoute.to.y) < 1
+        ? bowHorizontalRoute(baseRoute, bowDown)
+        : baseRoute;
     const topic = collabPairTopic(pair);
     const labelWidth = Math.max(96, Math.min(220, 64 + topic.length * 10));
     const placement = placeRouteLabel(
@@ -1045,13 +1084,16 @@ export interface Level1Layout {
   readonly height: number;
 }
 
+export const LEVEL1_CHILD_GAP_X = 72;
+export const LEVEL1_INTERNAL_BOW_PX = 32;
+
 export function level1Layout(childIds: readonly string[], stageWidth: number): Level1Layout {
   const compact = stageWidth < 820;
   const parentW = compact ? 190 : 220;
   const sideW = compact ? 200 : 232;
   const cardW = compact ? 196 : 224;
   const cardH = 112;
-  const gapX = 36;
+  const gapX = LEVEL1_CHILD_GAP_X;
   const rowPitch = 150;
   const row0Y = 276;
   const parent: Rect = { x: Math.round((stageWidth - parentW) / 2), y: 36, width: parentW, height: 104 };
@@ -1151,6 +1193,7 @@ export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidt
     pairs: internalPairs,
     rects,
     nodeIds: childIds,
+    bowDown: LEVEL1_INTERNAL_BOW_PX,
   });
 
   const actorById = new Map(ir.actors.map((actor) => [actor.id, actor]));
@@ -3060,9 +3103,132 @@ export function visibleZoneExternalActors(
   return { visible: externalActors.slice(0, 3), hiddenCount: externalActors.length - 3 };
 }
 
+function PlainListCanvas(props: SceneRendererProps) {
+  const ir = () => props.ir;
+  const events = () => props.events;
+  const actions = () => props.actions;
+  const detailMode = () => props.detailMode;
+  return (
+    <Scroll testID="scene-plain-list" class="min-h-0 flex-1 bg-surface font-sans">
+      <View class="gap-4 p-4 pb-8">
+        <Text class="text-(length:--text-heading) font-semibold text-ink">列表视图</Text>
+        <SummaryCard ir={ir()} events={events()} detailMode={detailMode()} />
+
+        <Table testID="scene-plain-table" accessibilityLabel="事项列表" class="w-full border border-edge bg-surface-raised">
+          <TableHeader>
+            <TableRow testID="scene-plain-header" class="border-b border-edge bg-surface">
+              <TableHead class="min-w-32 flex-[1.4] p-2">
+                <Text class="text-(length:--text-label) font-semibold text-ink">事项</Text>
+              </TableHead>
+              <TableHead class="min-w-24 flex-[1] p-2">
+                <Text class="text-(length:--text-label) font-semibold text-ink">所在位置</Text>
+              </TableHead>
+              <TableHead class="min-w-20 flex-[0.8] p-2">
+                <Text class="text-(length:--text-label) font-semibold text-ink">分工</Text>
+              </TableHead>
+              <TableHead class="min-w-24 flex-[1] p-2">
+                <Text class="text-(length:--text-label) font-semibold text-ink">状态</Text>
+              </TableHead>
+              {detailMode() ? (
+                <TableHead testID="scene-plain-expert-col" class="min-w-32 flex-[1.2] p-2">
+                  <Text class="text-(length:--text-label) font-semibold text-ink">底层地址</Text>
+                </TableHead>
+              ) : null}
+              {detailMode() ? (
+                <TableHead class="min-w-24 flex-[1] p-2">
+                  <Text class="text-(length:--text-label) font-semibold text-ink">分支</Text>
+                </TableHead>
+              ) : null}
+              <TableHead class="min-w-24 flex-[0.8] p-2">
+                <Text class="text-(length:--text-label) font-semibold text-ink">真实已耗时</Text>
+              </TableHead>
+              <TableHead class="min-w-36 flex-[1.6] p-2">
+                <Text class="text-(length:--text-label) font-semibold text-ink">操作</Text>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {ir().actors.map((actor) => {
+              const machine = machineForActor(actor, ir().machines);
+              const elapsed = formatSceneElapsed(actor.createdMs, ir().generatedAtMs);
+              return (
+                <TableRow testID={`scene-actor-${actor.id}`} class="border-b border-edge">
+                  <TableCell class="min-w-32 flex-[1.4] gap-1 p-2">
+                    <Text class="text-(length:--text-label) font-semibold text-ink">{actorDisplayTitle(actor, detailMode())}</Text>
+                    {detailMode() && actor.modelName ? (
+                      <Text class="text-(length:--text-label) text-ink-faint">{`模型 ${actor.modelName}`}</Text>
+                    ) : null}
+                    {detailMode() && (actor.bundleId || actor.prRef) ? (
+                      <Text class="text-(length:--text-label) text-ink-faint">
+                        {`bundleId ${actor.bundleId ?? "—"} · prRef ${actor.prRef ?? "—"}`}
+                      </Text>
+                    ) : null}
+                  </TableCell>
+                  <TableCell class="min-w-24 flex-[1] p-2">
+                    <Text class="text-(length:--text-label) text-ink-dim">{machine.ownerLabel}</Text>
+                    {detailMode() ? (
+                      <Text class="text-(length:--text-label) text-ink-faint">
+                        {machine.endpointHint ? `${machine.rawName} · ${machine.endpointHint}` : machine.rawName}
+                      </Text>
+                    ) : null}
+                  </TableCell>
+                  <TableCell class="min-w-20 flex-[0.8] p-2">
+                    <Text class="text-(length:--text-label) text-ink-dim">
+                      {detailMode() ? `${ROLE_LABELS[actor.role]} (${actor.role})` : ROLE_LABELS[actor.role]}
+                    </Text>
+                  </TableCell>
+                  <TableCell class="min-w-24 flex-[1] p-2">
+                    <ActorStatusChip actor={actor} />
+                  </TableCell>
+                  {detailMode() ? (
+                    <TableCell testID={`scene-actor-addr-${actor.id}`} class="min-w-32 flex-[1.2] p-2">
+                      <Text class="text-(length:--text-label) text-ink-faint">{actor.address}</Text>
+                    </TableCell>
+                  ) : null}
+                  {detailMode() ? (
+                    <TableCell testID={`scene-actor-branch-${actor.id}`} class="min-w-24 flex-[1] p-2">
+                      <Text class="text-(length:--text-label) text-ink-faint">{actor.branch ?? "—"}</Text>
+                    </TableCell>
+                  ) : null}
+                  <TableCell class="min-w-24 flex-[0.8] p-2">
+                    <Text class="text-(length:--text-label) text-ink-faint">{elapsed}</Text>
+                  </TableCell>
+                  <TableCell class="min-w-36 flex-[1.6] p-2">
+                    <ActorActionButtons actor={actor} actions={actions()} />
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+
+        {ir().memories.length > 0 ? (
+          <View testID="scene-memory-section" class="gap-2">
+            {ir().memories.map((memory, index) => (
+              <MemoryCard memory={memory} index={index} actions={actions()} detailMode={detailMode()} />
+            ))}
+          </View>
+        ) : null}
+
+        {ir().decisions.length > 0 ? (
+          <View testID="scene-decision-section" class="gap-2">
+            <Text class="text-(length:--text-heading) font-semibold text-ink">{`等你拿主意（${ir().decisions.length}）`}</Text>
+            {ir().decisions.map((decision) => (
+              <DecisionCard decision={decision} actions={actions()} detailMode={detailMode()} />
+            ))}
+          </View>
+        ) : null}
+
+        <StatusLegend />
+      </View>
+    </Scroll>
+  );
+}
+
 const FACTORY_DASHBOARD: SceneRenderer = {
   id: "factory-soft-dashboard",
   label: "全局看板",
+  Component: FactoryDashboardCanvas,
   render(ir, events, actions, detailMode) {
     return <FactoryDashboardCanvas ir={ir} events={events} actions={actions} detailMode={detailMode} />;
   },
@@ -3071,124 +3237,27 @@ const FACTORY_DASHBOARD: SceneRenderer = {
 const PLAIN_LIST: SceneRenderer = {
   id: "plain-list",
   label: "列表视图",
+  Component: PlainListCanvas,
   render(ir, events, actions, detailMode) {
-    return (
-      <Scroll testID="scene-plain-list" class="min-h-0 flex-1 bg-surface font-sans">
-        <View class="gap-4 p-4 pb-8">
-          <Text class="text-(length:--text-heading) font-semibold text-ink">列表视图</Text>
-          <SummaryCard ir={ir} events={events} detailMode={detailMode} />
-
-          <Table testID="scene-plain-table" accessibilityLabel="事项列表" class="w-full border border-edge bg-surface-raised">
-            <TableHeader>
-              <TableRow testID="scene-plain-header" class="border-b border-edge bg-surface">
-                <TableHead class="min-w-32 flex-[1.4] p-2">
-                  <Text class="text-(length:--text-label) font-semibold text-ink">事项</Text>
-                </TableHead>
-                <TableHead class="min-w-24 flex-[1] p-2">
-                  <Text class="text-(length:--text-label) font-semibold text-ink">所在位置</Text>
-                </TableHead>
-                <TableHead class="min-w-20 flex-[0.8] p-2">
-                  <Text class="text-(length:--text-label) font-semibold text-ink">分工</Text>
-                </TableHead>
-                <TableHead class="min-w-24 flex-[1] p-2">
-                  <Text class="text-(length:--text-label) font-semibold text-ink">状态</Text>
-                </TableHead>
-                {detailMode ? (
-                  <TableHead testID="scene-plain-expert-col" class="min-w-32 flex-[1.2] p-2">
-                    <Text class="text-(length:--text-label) font-semibold text-ink">底层地址</Text>
-                  </TableHead>
-                ) : null}
-                {detailMode ? (
-                  <TableHead class="min-w-24 flex-[1] p-2">
-                    <Text class="text-(length:--text-label) font-semibold text-ink">分支</Text>
-                  </TableHead>
-                ) : null}
-                <TableHead class="min-w-24 flex-[0.8] p-2">
-                  <Text class="text-(length:--text-label) font-semibold text-ink">真实已耗时</Text>
-                </TableHead>
-                <TableHead class="min-w-36 flex-[1.6] p-2">
-                  <Text class="text-(length:--text-label) font-semibold text-ink">操作</Text>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {ir.actors.map((actor) => {
-                const machine = machineForActor(actor, ir.machines);
-                const elapsed = formatSceneElapsed(actor.createdMs, ir.generatedAtMs);
-                return (
-                  <TableRow testID={`scene-actor-${actor.id}`} class="border-b border-edge">
-                    <TableCell class="min-w-32 flex-[1.4] gap-1 p-2">
-                      <Text class="text-(length:--text-label) font-semibold text-ink">{actorDisplayTitle(actor, detailMode)}</Text>
-                      {detailMode && actor.modelName ? (
-                        <Text class="text-(length:--text-label) text-ink-faint">{`模型 ${actor.modelName}`}</Text>
-                      ) : null}
-                      {detailMode && (actor.bundleId || actor.prRef) ? (
-                        <Text class="text-(length:--text-label) text-ink-faint">
-                          {`bundleId ${actor.bundleId ?? "—"} · prRef ${actor.prRef ?? "—"}`}
-                        </Text>
-                      ) : null}
-                    </TableCell>
-                    <TableCell class="min-w-24 flex-[1] p-2">
-                      <Text class="text-(length:--text-label) text-ink-dim">{machine.ownerLabel}</Text>
-                      {detailMode ? (
-                        <Text class="text-(length:--text-label) text-ink-faint">
-                          {machine.endpointHint ? `${machine.rawName} · ${machine.endpointHint}` : machine.rawName}
-                        </Text>
-                      ) : null}
-                    </TableCell>
-                    <TableCell class="min-w-20 flex-[0.8] p-2">
-                      <Text class="text-(length:--text-label) text-ink-dim">
-                        {detailMode ? `${ROLE_LABELS[actor.role]} (${actor.role})` : ROLE_LABELS[actor.role]}
-                      </Text>
-                    </TableCell>
-                    <TableCell class="min-w-24 flex-[1] p-2">
-                      <ActorStatusChip actor={actor} />
-                    </TableCell>
-                    {detailMode ? (
-                      <TableCell testID={`scene-actor-addr-${actor.id}`} class="min-w-32 flex-[1.2] p-2">
-                        <Text class="text-(length:--text-label) text-ink-faint">{actor.address}</Text>
-                      </TableCell>
-                    ) : null}
-                    {detailMode ? (
-                      <TableCell testID={`scene-actor-branch-${actor.id}`} class="min-w-24 flex-[1] p-2">
-                        <Text class="text-(length:--text-label) text-ink-faint">{actor.branch ?? "—"}</Text>
-                      </TableCell>
-                    ) : null}
-                    <TableCell class="min-w-24 flex-[0.8] p-2">
-                      <Text class="text-(length:--text-label) text-ink-faint">{elapsed}</Text>
-                    </TableCell>
-                    <TableCell class="min-w-36 flex-[1.6] p-2">
-                      <ActorActionButtons actor={actor} actions={actions} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-
-          {ir.memories.length > 0 ? (
-            <View testID="scene-memory-section" class="gap-2">
-              {ir.memories.map((memory, index) => (
-                <MemoryCard memory={memory} index={index} actions={actions} detailMode={detailMode} />
-              ))}
-            </View>
-          ) : null}
-
-          {ir.decisions.length > 0 ? (
-            <View testID="scene-decision-section" class="gap-2">
-              <Text class="text-(length:--text-heading) font-semibold text-ink">{`等你拿主意（${ir.decisions.length}）`}</Text>
-              {ir.decisions.map((decision) => (
-                <DecisionCard decision={decision} actions={actions} detailMode={detailMode} />
-              ))}
-            </View>
-          ) : null}
-
-          <StatusLegend />
-        </View>
-      </Scroll>
-    );
+    return <PlainListCanvas ir={ir} events={events} actions={actions} detailMode={detailMode} />;
   },
 };
+
+export function SceneRendererSurface(
+  props: SceneRendererProps & { readonly rendererId: SceneRendererId },
+): JSX.Element {
+  return () => {
+    const Renderer = sceneRendererById(props.rendererId).Component;
+    return (
+      <Renderer
+        ir={props.ir}
+        events={props.events}
+        actions={props.actions}
+        detailMode={props.detailMode}
+      />
+    );
+  };
+}
 
 const renderers: SceneRenderer[] = [FACTORY_DASHBOARD, PLAIN_LIST];
 const renderersById = new Map<string, SceneRenderer>(renderers.map((renderer) => [renderer.id, renderer]));

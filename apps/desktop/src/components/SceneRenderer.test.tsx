@@ -7,6 +7,8 @@ import {
   COLLAB_PILL_HEIGHT,
   COLLAB_PILL_RESTING_WIDTH,
   COLLAB_RESTING_STROKE_WIDTH,
+  LEVEL1_CHILD_GAP_X,
+  LEVEL1_INTERNAL_BOW_PX,
   SCENE_CROSS_ZONE_EDGES_Z_INDEX,
   SCENE_RENDERERS,
   SCENE_ZONES_GRID_Z_INDEX,
@@ -219,6 +221,7 @@ test("scene renderer registry exposes both themes and supports extensible regist
   const extraTheme: SceneRenderer = {
     id: "phase2-pixel-house",
     label: "像素小屋",
+    Component: () => null,
     render: () => null,
   };
   const unregister = registerSceneRenderer(extraTheme);
@@ -491,6 +494,45 @@ test("exchange_observed events trigger restrained arc pulses respecting reduced 
     );
   }, { timeout: 10000 });
   expect(app.texts(`id:${collabPillTestID("a-mind::a-orche")}`).join(" ")).toContain("检索快照进度同步");
+});
+
+test("exchange_observed updates the canvas in place without resetting pan, zoom or selection", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts("id:action-log").join("|").includes("zoom:"), { timeout: 10000 });
+
+  await app.press("id:scene-reset-canvas");
+  await app.press("id:scene-zoom-in");
+  await app.waitUntil(() => app.texts("id:scene-zoom-readout").join("").includes("112%"), { timeout: 5000 });
+  await app.drag("id:scene-canvas-viewport", { x: 70, y: 45 });
+  await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value !== "zoom 112%; pan 16,16", { timeout: 5000 });
+  await app.press("id:scene-actor-select-a-mind");
+  await app.waitUntil(() => app.shows("id:scene-actor-at-a-mind"), { timeout: 5000 });
+  const viewportBefore = app.accessibility("id:scene-canvas-viewport")?.value ?? "";
+  const logBefore = app.texts("id:action-log").join("|");
+  expect(viewportBefore).toContain("zoom 112%");
+
+  await app.press("id:btn-emit-exchange");
+  const pairKey = "a-orche::a-taking";
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseCount=1") && text.includes("pulseNode=1") && text.includes(pairKey);
+  }, { timeout: 10000 });
+
+  // Active arc, arrow and topic capsule stay visible inside the active window.
+  const activeSummary = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+  expect(activeSummary).toContain("color=accent");
+  expect(activeSummary).toContain(`lastPulse=${pairKey}`);
+  expect((/active=([^;]*)/.exec(activeSummary)?.[1] ?? "").split(",")).toContain(pairKey);
+  expect((/arrows=([^;]*)/.exec(activeSummary)?.[1] ?? "").split(",")).toContain(pairKey);
+  expect((/topics=([^;]*)/.exec(activeSummary)?.[1] ?? "").split(",")).toContain(pairKey);
+  expect(app.shows("id:scene-collab-topic-a-orche-a-taking")).toBe(true);
+  expect(app.texts(`id:${collabPillTestID(pairKey)}`).join(" ")).toContain("异常接管协作同步");
+
+  // The canvas subtree was not remounted: viewport, selection and zoom log stay intact.
+  expect(app.accessibility("id:scene-canvas-viewport")?.value).toBe(viewportBefore);
+  expect(app.shows("id:scene-actor-at-a-mind")).toBe(true);
+  expect(app.texts("id:action-log").join("|")).toBe(`${logBefore}|emit-exchange:1`);
 });
 
 test("location capsule and zoom/fit/reset/wheel update transform and onZoomChange", async () => {
@@ -1404,6 +1446,19 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
     if (id === "m1" || id === "p1") continue;
     expect(pathIntersectsRect(model.internalArcs[0]!.route, expandRect(card, SAFE_MARGIN))).toBe(false);
   }
+  // Widen the child-card gap and bow the internal arc downward so arc + count pill stay readable.
+  expect(LEVEL1_CHILD_GAP_X).toBeGreaterThanOrEqual(64);
+  expect(LEVEL1_INTERNAL_BOW_PX).toBeGreaterThanOrEqual(24);
+  const m1Rect = model.layout.children["m1"]!;
+  const p1Rect = model.layout.children["p1"]!;
+  const gap = Math.abs(m1Rect.x - p1Rect.x) - m1Rect.width;
+  expect(gap).toBeGreaterThanOrEqual(LEVEL1_CHILD_GAP_X);
+  const arcMid = pointAt(model.internalArcs[0]!.route, 0.5);
+  expect(arcMid.y).toBeGreaterThan(m1Rect.y + m1Rect.height / 2 + 12);
+  const innerLabelBox = labelRectAt(model.internalArcs[0]!.labelPoint, COLLAB_PILL_RESTING_WIDTH, COLLAB_PILL_HEIGHT);
+  for (const card of Object.values(model.rects)) {
+    expect(rectsOverlap(innerLabelBox, card)).toBe(false);
+  }
 
   // External ports are exactly the boundary-crossing peers of this team.
   expect(model.externalPorts.map((p) => p.peer.id).sort()).toEqual(["f2"]);
@@ -1472,6 +1527,12 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
   expect(internalValue).toContain("a-blocked::a-worker");
   const innerPillId = `id:${collabPillTestID("a-blocked::a-worker")}`;
   expect(app.shows(innerPillId)).toBe(true);
+  expect(app.texts(innerPillId).join(" ")).toContain("3");
+  const stageBox = app.layout("id:scene-subcanvas-stage")!;
+  const childCardsAtRuntime: Rect[] = ["a-worker", "a-blocked", "a-verify"].map((id) => worldRect(app, `scene-actor-${id}`, stageBox));
+  childCardsAtRuntime.sort((a, b) => a.x - b.x);
+  expect(childCardsAtRuntime[1]!.x - (childCardsAtRuntime[0]!.x + childCardsAtRuntime[0]!.width))
+    .toBeGreaterThanOrEqual(LEVEL1_CHILD_GAP_X - 1);
   await app.press(innerPillId);
   await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-blocked::a-worker"), { timeout: 5000 });
 
@@ -1681,16 +1742,26 @@ test("populated multi-machine fixture keeps labels clear of all cards and endpoi
     latestSummary: "配色方案核验同步",
     crossSpace: false,
   };
-  const innerModels = buildCollabArcModels({ pairs: [innerPair], rects: childCards, nodeIds: Object.keys(childCards) });
+  const innerModels = buildCollabArcModels({
+    pairs: [innerPair],
+    rects: childCards,
+    nodeIds: Object.keys(childCards),
+    bowDown: LEVEL1_INTERNAL_BOW_PX,
+  });
   expect(innerModels).toHaveLength(1);
   const innerModel = innerModels[0]!;
   const innerFacing = chooseFacingPorts(childCards["a-blocked"]!, childCards["a-worker"]!);
   expect(onFacingEdge(innerModel.route.from, childCards["a-blocked"]!, innerFacing.fromSide)).toBe(true);
   expect(onFacingEdge(innerModel.route.to, childCards["a-worker"]!, innerFacing.toSide)).toBe(true);
   expect(pathIntersectsRect(innerModel.route, expandRect(childCards["a-verify"]!, SAFE_MARGIN))).toBe(false);
+  const cardMidY = childCards["a-blocked"]!.y + childCards["a-blocked"]!.height / 2;
+  expect(pointAt(innerModel.route, 0.5).y).toBeGreaterThan(cardMidY + 12);
   expect(cardOverlaps(labelRectAt(innerModel.labelPoint, COLLAB_PILL_RESTING_WIDTH, COLLAB_PILL_HEIGHT), childCards)).toEqual([]);
   const innerPill = worldRect(app, innerPillId, stage);
   expect(cardOverlaps(innerPill, childCards)).toEqual([]);
+  expect(app.texts(`id:${innerPillId}`).join(" ")).toContain("3");
+  const sortedChildCards = Object.values(childCards).sort((a, b) => a.x - b.x);
+  expect(sortedChildCards[1]!.x - (sortedChildCards[0]!.x + sortedChildCards[0]!.width)).toBeGreaterThanOrEqual(LEVEL1_CHILD_GAP_X - 1);
   expect(innerPill.x).toBeGreaterThanOrEqual(0);
   expect(innerPill.y).toBeGreaterThanOrEqual(0);
   expect(innerPill.x + innerPill.width).toBeLessThanOrEqual(stage.width);

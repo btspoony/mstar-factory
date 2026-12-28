@@ -90,7 +90,7 @@ import type {
 } from "./scene-ir-contract";
 import {
   dashboardSubCanvasActorId,
-  sceneRendererById,
+  SceneRendererSurface,
   subCanvasRootActorId,
   type SceneRenderActions,
 } from "./SceneRenderer";
@@ -3515,7 +3515,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
           ) : null}
           <View class="min-h-0 flex-1">
-            {sceneRendererById("factory-soft-dashboard").render(canvasSceneIr(), sceneEvents(), sceneActions(), detailMode())}
+            <SceneRendererSurface
+              rendererId="factory-soft-dashboard"
+              ir={canvasSceneIr()}
+              events={sceneEvents()}
+              actions={sceneActions()}
+              detailMode={detailMode()}
+            />
           </View>
           {renderStageRefusalBanner()}
           {dynamicSurfaces().length > 0 ? (
