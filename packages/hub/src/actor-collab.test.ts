@@ -6,6 +6,7 @@ import type { LeaseDb } from "@mstar-factory/node";
 import { openStore } from "@mstar-factory/node/src/workspace/store-runtime.js";
 import {
   aggregateExchangePairs,
+  allocateUniqueActorAlias,
   bindingKeyFor,
   classifyExchangeKind,
   deriveActorAlias,
@@ -291,6 +292,8 @@ describe("actor identity schema and alias registry", () => {
       expect(findActorIdentityByBinding(db, { ...binding, currentAddress: "t2", liveAddresses: ["t2"] })?.actorId).toBe(
         "t1",
       );
+      expect(findActorIdentityByBinding(db, { ...binding, currentAddress: "t2" })).toBeNull();
+      expect(findActorIdentityByBinding(db, { ...binding, currentAddress: "t2", liveAddresses: [] })?.actorId).toBe("t1");
       const second = upsertActorIdentityRow(db, {
         actorId: "t2",
         address: "t2",
@@ -318,6 +321,21 @@ describe("actor identity schema and alias registry", () => {
       expect(derived.created).toBe(true);
       expect(derived.identity.actorId).toBe("t2");
       expect(derived.identity.alias).toBe("t2");
+    });
+  });
+
+  it("allocates unique derived aliases with bounded suffixes and skips the excluded actor", () => {
+    withDb((db) => {
+      expect(
+        upsertActorIdentityRow(db, { actorId: "t1", alias: "a".repeat(32), adoptionMode: "managed" }).ok,
+      ).toBe(true);
+      const base = "a".repeat(32);
+      expect(allocateUniqueActorAlias(db, base)).toBe(`${"a".repeat(30)}-2`);
+      expect(allocateUniqueActorAlias(db, base, "t1")).toBe(base);
+      expect(upsertActorIdentityRow(db, { actorId: "t2", alias: `${"a".repeat(30)}-2`, adoptionMode: "managed" }).ok).toBe(
+        true,
+      );
+      expect(allocateUniqueActorAlias(db, base)).toBe(`${"a".repeat(30)}-3`);
     });
   });
 
@@ -371,6 +389,7 @@ describe("actor identity schema and alias registry", () => {
           repoKey: "mindcore",
           cwd: "/repo/mindcore",
           role: "pm",
+          liveAddresses: ["t9restart"],
           now: 20,
         });
         expect(rebound.ok).toBe(true);

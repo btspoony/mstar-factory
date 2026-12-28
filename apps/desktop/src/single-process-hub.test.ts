@@ -7618,6 +7618,45 @@ test("two live terminals sharing repo/cwd/role keep isolated identities and shel
   }
 });
 
+test("derived-alias collision on upsert allocates a bounded numeric suffix", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+            { address: "t2", name: "t2", agent: "omp", cwd: "/repo/other", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: { cwd: address === "t1" ? "/repo/mindcore" : "/repo/other" },
+          labels: {},
+          keep: true,
+          title: address === "t1" ? "mindcore" : "t2",
+        },
+      }),
+    });
+    const hub = await mountedHubOn(shared, { factoryExec: fake.port });
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "t2" }))?.ok).toBe(true);
+    const second = await hub.upsertActorIdentity?.({ address: "t2" });
+    expect(second).toMatchObject({ ok: true, value: { actorId: "t2", alias: "t2-2", adoptionMode: "readonly_external" } });
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
 test("external hc events consumer starts unfiltered on mount and stops on dispose", async () => {
   const { db } = memoryDb();
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };

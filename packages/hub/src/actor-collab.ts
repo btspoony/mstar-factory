@@ -332,10 +332,25 @@ export function findActorIdentityByBinding(
       (value): value is string => value !== null && value !== undefined && value.length > 0,
     );
     if (oldAddresses.includes(binding.currentAddress)) return identity;
-    const liveAddresses = binding.liveAddresses ?? [];
-    if (!oldAddresses.some((address) => liveAddresses.includes(address))) return identity;
+    const liveAddresses = binding.liveAddresses;
+    if (liveAddresses !== undefined && !oldAddresses.some((address) => liveAddresses.includes(address))) {
+      return identity;
+    }
   }
   return null;
+}
+
+export function allocateUniqueActorAlias(db: LeaseDb, candidate: string, excludeActorId?: string): string {
+  const base = normalizeAlias(candidate);
+  let alias = base;
+  let suffix = 2;
+  while (true) {
+    const owner = selectIdentityByAlias(db, alias);
+    if (owner === null || owner.actorId === excludeActorId) return alias;
+    const tail = `-${suffix}`;
+    alias = `${base.slice(0, ALIAS_MAX_LENGTH - tail.length)}${tail}`;
+    suffix += 1;
+  }
 }
 
 export function listActorIdentityRows(db: LeaseDb): readonly ActorIdentity[] {
@@ -390,19 +405,10 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
             address: input.address ?? input.actorId,
           });
 
-    let aliasOwner = selectIdentityByAlias(db, alias);
+    const aliasOwner = selectIdentityByAlias(db, alias);
     if (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
       if (input.alias !== undefined) return { ok: false, code: "ALIAS_TAKEN" };
-      const base = deriveActorAlias({ address: input.address ?? input.actorId });
-      alias = base;
-      aliasOwner = selectIdentityByAlias(db, alias);
-      let suffix = 2;
-      while (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
-        const tail = `-${suffix}`;
-        alias = `${base.slice(0, ALIAS_MAX_LENGTH - tail.length)}${tail}`;
-        suffix += 1;
-        aliasOwner = selectIdentityByAlias(db, alias);
-      }
+      alias = allocateUniqueActorAlias(db, deriveActorAlias({ address: input.address ?? input.actorId }), existing?.actorId);
     }
 
     const actorId = existing?.actorId ?? input.actorId ?? input.address;

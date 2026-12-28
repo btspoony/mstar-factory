@@ -32,6 +32,7 @@ import {
 } from "../../../packages/hub/src/canvas-surfaces.ts";
 import {
   aggregateExchangePairs,
+  allocateUniqueActorAlias,
   classifyExchangeKind,
   deriveActorAlias,
   ensureActorCollabSchema,
@@ -3722,16 +3723,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       });
       const aliasOwner = findActorIdentityByAlias(handle, alias);
       if (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
-        const base = deriveActorAlias({ address: address ?? input.actorId });
-        alias = base;
-        let suffix = 2;
-        let owner = findActorIdentityByAlias(handle, alias);
-        while (owner !== null && owner.actorId !== existing?.actorId) {
-          const tail = `-${suffix}`;
-          alias = `${base.slice(0, 32 - tail.length)}${tail}`;
-          suffix += 1;
-          owner = findActorIdentityByAlias(handle, alias);
-        }
+        alias = allocateUniqueActorAlias(handle, deriveActorAlias({ address: address ?? input.actorId }), existing?.actorId);
       }
     }
     const upserted = upsertActorIdentityRow(handle, {
