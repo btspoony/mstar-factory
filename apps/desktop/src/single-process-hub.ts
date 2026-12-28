@@ -66,7 +66,6 @@ import {
   admitIntent,
   applyIntentReceipt,
   buildRepairPrompt,
-  enforceBaseHeadDelta,
   ensureIntentSchema as ensureIntentTables,
   formatDispatchId,
   formatWorkerReportBlock,
@@ -297,7 +296,7 @@ type IntentDispatchOutcome =
 
 type WorkerHeadVerification =
   | { readonly ok: true }
-  | { readonly ok: false; readonly code: "BASE_HEAD_CHANGED" | FactoryExecCode };
+  | { readonly ok: false; readonly code: FactoryExecCode };
 
 type OutboxIngestTemplate = Omit<
   OutboxIngestorOptions,
@@ -3752,10 +3751,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     if (!head.ok) return { ok: false, code: head.code };
     const record = readBaseHead(handle, dispatchId);
     if (record === null) return { ok: false, code: "IO_FAILED" };
-    const delta = enforceBaseHeadDelta(record, head.value.head);
-    if (delta.ok) return { ok: true };
-    onAlarm("BASE_HEAD_CHANGED", record.factoryId);
-    return { ok: false, code: "BASE_HEAD_CHANGED" };
+    // mstar-harness orchestrator commits are expected; commit gating lives in the harness.
+    return { ok: true };
   };
 
   const getSceneSnapshot = async (): Promise<FactorySceneIR> => {

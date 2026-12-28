@@ -1933,7 +1933,7 @@ test("an unparseable intent returns its parse code without rows, alarms or effec
   await hub.dispose();
 });
 
-test("verifyWorkerHead alarms once when the worktree HEAD moves after the recorded base", async () => {
+test("verifyWorkerHead accepts a moved worktree HEAD without alarming", async () => {
   const { db } = memoryDb();
   let head = BASE_HEAD;
   const fake = fakeFactoryExec({
@@ -1957,17 +1957,13 @@ test("verifyWorkerHead alarms once when the worktree HEAD moves after the record
   expect(hub.listAlarms()).toEqual([]);
 
   head = MOVED_HEAD;
-  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "o1/c1/1")).toEqual({
-    ok: false,
-    code: "BASE_HEAD_CHANGED",
-  });
-  expect(hub.listAlarms()).toHaveLength(1);
-  expect(hub.listAlarms()[0]).toMatchObject({ factoryId: FACTORY, reason: "BASE_HEAD_CHANGED" });
-  expect(alarms).toEqual(hub.listAlarms());
+  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, "o1/c1/1")).toEqual({ ok: true });
+  expect(hub.listAlarms()).toEqual([]);
+  expect(alarms).toEqual([]);
   await hub.dispose();
 });
 
-test("listWorkers verifies a finished worker's base HEAD once and alarms BASE_HEAD_CHANGED", async () => {
+test("listWorkers verifies a finished worker's base HEAD once without alarming on a moved HEAD", async () => {
   const { db } = memoryDb();
   let head = BASE_HEAD;
   let workers: WorkerSnapshot[] = [];
@@ -2007,14 +2003,13 @@ test("listWorkers verifies a finished worker's base HEAD once and alarms BASE_HE
   const listed = await hub.listWorkers({ factoryId: FACTORY });
   expect(listed).toMatchObject({ ok: true, value: { workers: [{ state: "finished" }] } });
   expect(headCalls()).toBe(2);
-  expect(hub.listAlarms()).toHaveLength(1);
-  expect(hub.listAlarms()[0]).toMatchObject({ factoryId: FACTORY, reason: "BASE_HEAD_CHANGED" });
-  expect(alarms).toEqual(hub.listAlarms());
+  expect(hub.listAlarms()).toEqual([]);
+  expect(alarms).toEqual([]);
 
   await hub.listWorkers({ factoryId: FACTORY });
   expect(headCalls()).toBe(2);
-  expect(hub.listAlarms()).toHaveLength(1);
-  expect(alarms).toHaveLength(1);
+  expect(hub.listAlarms()).toEqual([]);
+  expect(alarms).toEqual([]);
   await hub.dispose();
 });
 
@@ -2099,12 +2094,8 @@ test("a settled Foreman reply with one mstar-intent dispatch block creates the w
 
   // The A-13 check reads the base head recorded for the turn-driven dispatch id.
   head = MOVED_HEAD;
-  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, `${id}/${id}/main/1`)).toEqual({
-    ok: false,
-    code: "BASE_HEAD_CHANGED",
-  });
-  expect(hub.listAlarms()).toHaveLength(1);
-  expect(hub.listAlarms()[0]).toMatchObject({ factoryId: id, reason: "BASE_HEAD_CHANGED" });
+  expect(await hub.verifyWorkerHead(WORKTREE_HANDLE, `${id}/${id}/main/1`)).toEqual({ ok: true });
+  expect(hub.listAlarms()).toEqual([]);
   await hub.dispose();
 });
 
