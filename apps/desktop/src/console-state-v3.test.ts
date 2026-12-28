@@ -15,6 +15,13 @@ import {
 } from "./console-state-ports";
 import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
 import {
+  buildFactorySceneIR,
+  derivePetCueFromScene,
+  toSceneEventIR,
+  type SceneDecisionIR,
+  type SceneMachineIR,
+} from "./components/scene-ir-contract";
+import {
   DEFAULT_ASSISTANT_NAME,
   HARNESS_ENGINE_OPTIONS,
   MAX_ASSISTANT_NAME_LENGTH,
@@ -35,6 +42,7 @@ import {
   projectContextSegments,
   projectFactoryClusters,
   projectL2Cards,
+  projectUnifiedL2Cards,
   readAssistantName,
   writeAssistantName,
   type AssistantMetaIo,
@@ -442,6 +450,242 @@ test("buildPetBubbleState syncs with assistantName and alarm tone", () => {
   const calm = buildPetBubbleState({ assistantName: "  ", pendingL2Cards: [], runningCount: 3 });
   expect(calm).toMatchObject({ badgeCount: 0, badgeTone: "zero", bubbleTone: "calm" });
   expect(calm.bubbleText).toContain("小星");
+});
+
+test("projectUnifiedL2Cards merges alarms and scene decisions by id with zero preselection and honest fields", () => {
+  const alarms = [
+    alarm("a-open", "f1", "触发越界目录写入阻塞", "2026-12-29T10:00:00.000Z"),
+    alarm("a-only", "f1", "普通告警提醒", "2026-12-29T09:00:00.000Z"),
+  ];
+  const sceneDecisions: readonly SceneDecisionIR[] = [
+    {
+      id: "a-open",
+      factoryId: "f1",
+      title: "重复告警不应覆盖 alarm 卡",
+      summary: "duplicate alarm projection",
+      options: [{ id: "other", label: "不应出现的重复选项" }],
+      createdMs: Date.parse("2026-12-29T10:00:00.000Z"),
+      source: "alarm",
+    },
+    {
+      id: "d-outbox",
+      factoryId: "f1",
+      actorId: "actor-orche",
+      targetAlias: "pm-alpha",
+      source: "outbox",
+      title: "是否合并这批改动？",
+      summary: "Orche 请求确认合并方案",
+      options: [
+        { id: "approve", label: "同意合并", impactSummary: "将创建合并提交" },
+        { id: "reject", label: "驳回修改" },
+      ],
+      createdMs: Date.parse("2026-12-29T11:00:00.000Z"),
+      key: "bundle-merge-1",
+      revision: 3,
+      bundleId: "bundle-123",
+      prRef: "PR#9",
+    },
+    {
+      id: "d-view",
+      factoryId: "f1",
+      source: "mstar_view",
+      title: "确认视图发布窗口",
+      summary: "mstar-view 待确认发布窗口",
+      options: [{ id: "window-a", label: "窗口 A" }],
+      createdMs: Date.parse("2026-12-29T10:30:00.000Z"),
+    },
+    {
+      id: "d-dup-self",
+      factoryId: "f1",
+      source: "outbox",
+      title: "第一条同 id 决策",
+      summary: "first wins",
+      options: [{ id: "ok", label: "好" }],
+      createdMs: Date.parse("2026-12-29T08:00:00.000Z"),
+    },
+    {
+      id: "d-dup-self",
+      title: "第二条同 id 决策应去重",
+      summary: "duplicate",
+      options: [],
+      createdMs: Date.parse("2026-12-29T08:01:00.000Z"),
+    },
+  ];
+  const factoriesById = { f1: factory("f1", "一号项目") };
+
+  const initial = projectUnifiedL2Cards(alarms, sceneDecisions, {}, {}, factoriesById);
+  expect(initial.map((card) => card.id).sort()).toEqual(
+    ["a-open", "a-only", "d-dup-self", "d-outbox", "d-view"].sort(),
+  );
+  for (const card of initial) {
+    expect(card.selectedOptionId).toBeNull();
+  }
+
+  const alarmCard = initial.find((card) => card.id === "a-open")!;
+  expect(alarmCard).toMatchObject({
+    tone: "blocked",
+    rawReason: "触发越界目录写入阻塞",
+    source: "alarm",
+  });
+  expect(alarmCard.options.map((opt) => opt.id)).toEqual(["acknowledge", "hold-takeover"]);
+
+  const outboxCard = initial.find((card) => card.id === "d-outbox")!;
+  expect(outboxCard).toMatchObject({
+    source: "outbox",
+    targetAlias: "pm-alpha",
+    factoryId: "f1",
+    nodeId: "actor-orche",
+    decisionKey: "bundle-merge-1",
+    revision: 3,
+  });
+  expect(outboxCard.options).toEqual([
+    { id: "approve", label: "同意合并", detail: "将创建合并提交" },
+    { id: "reject", label: "驳回修改", detail: "" },
+  ]);
+  expect("bundle" in outboxCard).toBe(false);
+  expect("prRef" in outboxCard).toBe(false);
+
+  const viewCard = initial.find((card) => card.id === "d-view")!;
+  expect(viewCard).toMatchObject({ source: "mstar_view", title: "确认视图发布窗口" });
+  expect(viewCard.targetAlias).toBeUndefined();
+  const selfDeduped = initial.find((card) => card.id === "d-dup-self")!;
+  expect(selfDeduped.title).toBe("第一条同 id 决策");
+  expect(selfDeduped.source).toBe("outbox");
+  expect(selfDeduped.targetAlias).toBeUndefined();
+
+  const invalid = projectUnifiedL2Cards(alarms, sceneDecisions, { "d-outbox": "not-an-option" });
+  expect(invalid.find((card) => card.id === "d-outbox")?.selectedOptionId).toBeNull();
+
+  const chosen = projectUnifiedL2Cards(
+    alarms,
+    sceneDecisions,
+    { "d-outbox": "approve", "a-only": "acknowledge" },
+    { "d-outbox": { optionId: "approve", resolvedAt: "11:05", synced: true } },
+    factoriesById,
+  );
+  expect(chosen.find((card) => card.id === "d-outbox")).toMatchObject({
+    selectedOptionId: "approve",
+    resolvedOptionId: "approve",
+    resolvedAt: "11:05",
+    synced: true,
+  });
+  expect(chosen.find((card) => card.id === "a-only")?.selectedOptionId).toBe("acknowledge");
+  expect(chosen.find((card) => card.id === "a-open")?.selectedOptionId).toBeNull();
+});
+
+test("scene-ir-contract stub preserves builder/event/cue behavior and passes v0.8 optional fields without fabrication", () => {
+  const bareScene = buildFactorySceneIR({
+    generatedAtMs: 1_735_000_000_000,
+    machines: [],
+    factories: [
+      {
+        id: "f1",
+        name: "项目一",
+        activeActorCount: 0,
+        pendingDecisionCount: 0,
+        takingOverCount: 0,
+      },
+    ],
+    actors: [],
+    decisions: [
+      {
+        id: "d1",
+        title: "待确认",
+        summary: "摘要",
+        options: [],
+        createdMs: 1_735_000_000_000,
+      },
+    ],
+    memories: [
+      {
+        scope: "hub",
+        label: "hub",
+        rev: 1,
+        rememberedCount: 0,
+        pendingCount: 0,
+        notes: [],
+        candidates: [],
+        liveConnected: false,
+      },
+    ],
+  });
+  expect("repos" in bareScene.factories[0]!).toBe(false);
+  expect("harnessSummary" in bareScene.factories[0]!).toBe(false);
+  expect("source" in bareScene.decisions[0]!).toBe(false);
+  expect("mcpBinaryAvailable" in bareScene.memories[0]!).toBe(false);
+
+  const machines: readonly SceneMachineIR[] = [];
+  const richScene = buildFactorySceneIR({
+    generatedAtMs: 1_735_000_001_000,
+    machines,
+    factories: [
+      {
+        id: "f1",
+        name: "项目一",
+        activeActorCount: 1,
+        pendingDecisionCount: 1,
+        takingOverCount: 0,
+        repos: [{ repoHandle: "repo-a", displayName: "仓库 A", defaultBranch: "main", path: "/tmp/a" }],
+        harnessSummary: {
+          activeWorkflows: 2,
+          pendingBundleCount: 1,
+          pendingDecisionCount: 1,
+          updatedAtMs: 1_735_000_000_500,
+          source: "snapshot",
+        },
+      },
+    ],
+    actors: [],
+    decisions: [
+      {
+        id: "d1",
+        title: "待确认",
+        summary: "摘要",
+        options: [{ id: "ok", label: "确认" }],
+        createdMs: 1_735_000_000_000,
+        source: "outbox",
+        targetAlias: "orche-a",
+      },
+    ],
+    memories: [
+      {
+        scope: "hub",
+        label: "hub",
+        rev: 2,
+        rememberedCount: 1,
+        pendingCount: 0,
+        notes: [],
+        candidates: [],
+        liveConnected: true,
+        mcpBinaryAvailable: true,
+        mcpCommandHint: "mstar-factory-mind --stdio",
+      },
+    ],
+    exchanges: [],
+    recentExchanges: [],
+    collapsedShellCount: 3,
+    hcLabelSyncEnabled: true,
+  });
+  expect(richScene.factories[0]?.repos?.[0]?.repoHandle).toBe("repo-a");
+  expect(richScene.factories[0]?.harnessSummary?.source).toBe("snapshot");
+  expect(richScene.decisions[0]).toMatchObject({ source: "outbox", targetAlias: "orche-a" });
+  expect(richScene.memories[0]).toMatchObject({
+    mcpBinaryAvailable: true,
+    mcpCommandHint: "mstar-factory-mind --stdio",
+  });
+  expect(richScene.collapsedShellCount).toBe(3);
+  expect(richScene.hcLabelSyncEnabled).toBe(true);
+
+  const evt = toSceneEventIR({
+    kind: "exchange_observed",
+    occurredAtMs: 1_735_000_001_000,
+    fromActorId: "a1",
+    toActorId: "a2",
+    exchangeKind: "task",
+    protocol: "chief_route",
+  });
+  expect(evt.exchangeKind).toBe("task");
+  expect(derivePetCueFromScene(richScene, [evt]).kind).toBe("needs_control");
 });
 
 test("formatElapsed, clampZoom and buildGateEventLines behave strictly", () => {

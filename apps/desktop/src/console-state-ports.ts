@@ -1546,12 +1546,14 @@ export interface UpsertActorIdentityInput {
   readonly alias?: string;
   readonly duty?: string;
   readonly machineId?: string;
+  readonly factoryId?: string;
 }
 
 export interface AdoptExternalActorInput {
   readonly address: string;
   readonly alias?: string;
   readonly duty?: string;
+  readonly factoryId?: string;
 }
 
 export interface ListActorExchangesFilter {
@@ -1586,6 +1588,38 @@ export interface CollabHubExtensions {
   readonly getHcLabelSyncEnabled?: () => boolean;
   readonly setHcLabelSyncEnabled?: (enabled: boolean) => Promise<boolean>;
 }
+
+/** Structural optional hub extensions landed by W1 for the v0.8 command loop; guarded with typeof at call sites. */
+export interface SceneHubV08Extensions {
+  acknowledgeDecision?(input: {
+    decisionId: string;
+    optionId: string;
+    source: "outbox" | "alarm" | "mstar_view";
+    targetActorId?: string;
+    note?: string;
+  }): Promise<{
+    ok: boolean;
+    acknowledged: boolean;
+    deliveredToOrche: boolean;
+    deliveryCode?: string;
+    message: string;
+  }>;
+  readActorTail?(input: {
+    address: string;
+    lines?: number;
+  }): Promise<FactoryExecResult<{ address: string; text: string }>>;
+  launchFactoryOrche?(input: {
+    factoryId: FactoryId;
+    repoHandle?: string;
+    task: string;
+    name?: string;
+    parentAddress?: string;
+  }): Promise<unknown>;
+  refreshProjectHarnessState?(factoryId?: FactoryId): Promise<void>;
+}
+
+/** Combined structural hub extensions (v0.7 collaboration + v0.8 command loop). */
+export interface SceneHubExtensions extends CollabHubExtensions, SceneHubV08Extensions {}
 
 export const DEFAULT_HC_LABEL_SYNC_ENABLED = true;
 

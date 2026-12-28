@@ -13,6 +13,7 @@ import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import type { HandoffHeaderRecord } from "../../../packages/hub/src/handoff-header.ts";
+import type { SceneDecisionIR } from "./components/scene-ir-contract";
 import { appDataPaths } from "./app-data";
 import { formatClockTime, isTerminalWorkerState } from "./console-state";
 import type {
@@ -321,6 +322,8 @@ export interface L2DecisionCardItem {
   readonly bundle?: string;
   readonly decisionKey?: string;
   readonly revision?: string | number;
+  readonly source?: "outbox" | "alarm" | "mstar_view";
+  readonly targetAlias?: string;
 }
 
 export interface ContextSegmentSummary {
@@ -708,6 +711,93 @@ export function projectL2Cards(
         syncNote: resolvedOptionId !== null ? (resolvedEntry?.syncNote ?? null) : null,
       };
     });
+}
+
+/**
+ * Unified L2 projection merging factory `alarms` and hub `sceneDecisions` by `id`.
+ * Alarm cards keep their existing projection (`source: "alarm"`); scene decision
+ * cards preserve `source`/`targetAlias`/`options` without fabricating `bundleId`/`prRef`.
+ * Strictly zero preselection: `selectedOptionId` is null unless explicitly chosen.
+ */
+export function projectUnifiedL2Cards(
+  alarms: readonly ForemanAlarm[],
+  sceneDecisions: readonly SceneDecisionIR[] = [],
+  selections: Readonly<Record<string, string | null>> = {},
+  resolved: Readonly<Record<string, L2ResolvedRecord>> = {},
+  factoriesById: Readonly<Record<string, Factory>> = {},
+): readonly L2DecisionCardItem[] {
+  const alarmCards: L2DecisionCardItem[] = projectL2Cards(alarms, selections, resolved, factoriesById).map(
+    (card) => ({ ...card, source: "alarm" }),
+  );
+  const seen = new Set(alarmCards.map((card) => card.id));
+  const decisionCards: L2DecisionCardItem[] = [];
+
+  for (const decision of sceneDecisions) {
+    if (seen.has(decision.id)) continue;
+    seen.add(decision.id);
+
+    const factoryId = decision.factoryId ?? "";
+    const factoryName =
+      (factoryId !== "" ? factoriesById[factoryId]?.name ?? factoryId : null) ??
+      decision.targetAlias ??
+      "待拍板事项";
+    const options: readonly L2DecisionOption[] = decision.options.map((option) => ({
+      id: option.id,
+      label: option.label,
+      detail: option.impactSummary ?? "",
+    }));
+    const requestedSelection = selections[decision.id] ?? null;
+    const selectedOptionId =
+      requestedSelection !== null && options.some((opt) => opt.id === requestedSelection)
+        ? requestedSelection
+        : null;
+    const resolvedEntry = resolved[decision.id];
+    const resolvedOptionId =
+      resolvedEntry !== undefined && options.some((opt) => opt.id === resolvedEntry.optionId)
+        ? resolvedEntry.optionId
+        : null;
+    const badge =
+      decision.source === "outbox"
+        ? "L2 待拍板 · Orche 请示"
+        : decision.source === "mstar_view"
+          ? "L2 待拍板 · 提案确认"
+          : decision.source === "alarm"
+            ? "L2 待拍板 · 告警确认"
+            : "L2 待拍板";
+
+    decisionCards.push({
+      id: decision.id,
+      factoryId,
+      nodeId: decision.actorId ?? factoryId,
+      shortLabel: "等你拍板",
+      tone: "attention",
+      badge,
+      title: decision.title,
+      action: decision.summary || "确认拍板选项并回流给目标工头",
+      target: decision.targetAlias !== undefined ? `@${decision.targetAlias}` : factoryName,
+      scope:
+        decision.actorId !== undefined
+          ? `来源 ${decision.source ?? "场景"} · 关联执行体 ${decision.actorId}`
+          : `来源 ${decision.source ?? "场景"}`,
+      risk: "拍板结果将发送给目标 Orche 执行；未收到回执前不代表已生效",
+      reversible: "收到确认回执前可重新选择或取消",
+      options,
+      selectedOptionId,
+      resolvedOptionId,
+      resolvedAt: resolvedOptionId !== null ? (resolvedEntry?.resolvedAt ?? null) : null,
+      sortAtMs: decision.createdMs,
+      synced: resolvedOptionId !== null ? resolvedEntry?.synced === true : false,
+      syncNote: resolvedOptionId !== null ? (resolvedEntry?.syncNote ?? null) : null,
+      ...(decision.source !== undefined ? { source: decision.source } : {}),
+      ...(decision.targetAlias !== undefined ? { targetAlias: decision.targetAlias } : {}),
+      ...(decision.key !== undefined ? { decisionKey: decision.key } : {}),
+      ...(decision.revision !== undefined ? { revision: decision.revision } : {}),
+    });
+  }
+
+  return [...alarmCards, ...decisionCards].sort(
+    (a, b) => (b.sortAtMs ?? 0) - (a.sortAtMs ?? 0),
+  );
 }
 
 export interface ProjectContextSegmentsInput {

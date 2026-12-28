@@ -692,3 +692,87 @@ test("shared scene predicates match sceneAttentionSummary and routableMentionAli
   expect(routableMentionAlias("p2-orche 配色核对")).toBe("");
   expect(routableMentionAlias("has space")).toBe("");
 });
+
+test("projectSceneIr passes v0.8 optional fields only when provided and merges sceneDecisions by id", () => {
+  const bare = projectSceneIr(BASE_INPUT);
+  for (const factory of bare.factories) {
+    expect("repos" in factory).toBe(false);
+    expect("harnessSummary" in factory).toBe(false);
+  }
+  for (const memory of bare.memories) {
+    expect("mcpBinaryAvailable" in memory).toBe(false);
+    expect("mcpCommandHint" in memory).toBe(false);
+  }
+  for (const decision of bare.decisions) {
+    expect("source" in decision).toBe(false);
+    expect("targetAlias" in decision).toBe(false);
+  }
+
+  const enriched = projectSceneIr({
+    ...BASE_INPUT,
+    factoryRepos: {
+      "f-alpha": [
+        { repoHandle: "repo-1", displayName: "主仓", defaultBranch: "main" },
+        { repoHandle: "repo-2", displayName: "文档仓", defaultBranch: "trunk", path: "/docs" },
+      ],
+    },
+    factoryHarnessSummaries: {
+      "f-alpha": {
+        activeWorkflows: 3,
+        pendingBundleCount: 2,
+        pendingDecisionCount: 4,
+        updatedAtMs: NOW - 1000,
+        source: "fallback",
+      },
+    },
+    mcpBinaryAvailable: false,
+    mcpCommandHint: "mstar-factory-mind",
+    sceneDecisions: [
+      {
+        id: "alarm-1",
+        title: "带 source 的告警决策",
+        summary: "附带来源",
+        options: [{ id: "ack", label: "已知悉" }],
+        createdMs: NOW,
+        source: "alarm",
+        targetAlias: "chief-1",
+      },
+      {
+        id: "dec-outbox-1",
+        factoryId: "f-alpha",
+        title: "是否继续派单",
+        summary: "等待拍板",
+        options: [{ id: "yes", label: "继续", impactSummary: "派发下一任务" }],
+        createdMs: NOW - 500,
+        source: "outbox",
+        targetAlias: "orche-lead",
+      },
+    ],
+  });
+
+  const alphaFactory = enriched.factories.find((factory) => factory.id === "f-alpha")!;
+  expect(alphaFactory.repos?.map((repo) => repo.repoHandle)).toEqual(["repo-1", "repo-2"]);
+  expect(alphaFactory.harnessSummary).toEqual({
+    activeWorkflows: 3,
+    pendingBundleCount: 2,
+    pendingDecisionCount: 4,
+    updatedAtMs: NOW - 1000,
+    source: "fallback",
+  });
+  for (const memory of enriched.memories) {
+    expect(memory.mcpBinaryAvailable).toBe(false);
+    expect(memory.mcpCommandHint).toBe("mstar-factory-mind");
+  }
+
+  const ids = enriched.decisions.map((decision) => decision.id);
+  expect(ids.filter((id) => id === "alarm-1")).toHaveLength(1);
+  expect(ids).toContain("dec-outbox-1");
+  expect(enriched.decisions.find((decision) => decision.id === "alarm-1")).toMatchObject({
+    source: "alarm",
+    targetAlias: "chief-1",
+  });
+  expect(enriched.decisions.find((decision) => decision.id === "dec-outbox-1")).toMatchObject({
+    source: "outbox",
+    targetAlias: "orche-lead",
+  });
+});
