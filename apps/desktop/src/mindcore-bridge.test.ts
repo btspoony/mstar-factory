@@ -40,6 +40,8 @@ interface FakeState {
   recordsListCalls: unknown[];
   recallContextCalls: unknown[];
   knowledgeListPageCalls: unknown[];
+  listRetiredKnowledgeCalls: unknown[];
+  knowledgeHistoryCalls: unknown[];
   captureCalls: unknown[];
   reviewCalls: unknown[];
   absorbCalls: unknown[];
@@ -50,6 +52,8 @@ interface FakeState {
   assembleMindFrameCalls: unknown[];
   supersedeKnowledgeCalls: unknown[];
   revokeKnowledgeCalls: unknown[];
+  updateRecordCalls: unknown[];
+  deleteRecordCalls: unknown[];
   reviewOrder: string[];
   accessMode: "read_write" | "shared_sqlite" | "read_only";
 }
@@ -72,6 +76,8 @@ function makeFakeDeps(overrides?: {
     recordsListCalls: [],
     recallContextCalls: [],
     knowledgeListPageCalls: [],
+    listRetiredKnowledgeCalls: [],
+    knowledgeHistoryCalls: [],
     captureCalls: [],
     reviewCalls: [],
     absorbCalls: [],
@@ -82,6 +88,8 @@ function makeFakeDeps(overrides?: {
     assembleMindFrameCalls: [],
     supersedeKnowledgeCalls: [],
     revokeKnowledgeCalls: [],
+    updateRecordCalls: [],
+    deleteRecordCalls: [],
     reviewOrder: [],
     accessMode: "read_write",
   };
@@ -465,9 +473,12 @@ function makeFakeDeps(overrides?: {
             mDelta: 5,
             m2Remain: 6,
           },
+          retrievalReadiness: { lexical: "served", vector: "unavailable", truncated: 2 },
         },
         watermark: input.watermark ?? { v: 1 },
         hostExtKeys: ["correlation_id"],
+        cognition: { carrierEntryId: "carrier-1", version: 4 },
+        facts: [{ entryId: "k-fact", canonicalName: "fact one", body: { text: "fact body" } }],
       };
     },
     async supersedeKnowledge(input) {
@@ -518,6 +529,95 @@ function makeFakeDeps(overrides?: {
           outcomes: [],
         },
         replayed: false,
+      };
+    },
+    async listRetiredKnowledge(limit, cursor) {
+      state.listRetiredKnowledgeCalls.push(
+        cursor === undefined ? { limit } : { limit, cursor },
+      );
+      return {
+        entries: [
+          {
+            entryId: "k-retired",
+            revision: 4,
+            supersededBy: "k-successor",
+            revokedAt: null,
+            entry: {
+              entryId: "k-retired",
+              entryType: "note",
+              canonicalName: "retired note",
+              status: "superseded",
+              revision: 4,
+              body: { text: "retired body" },
+              modules: {},
+              extensions: {},
+            },
+          },
+        ],
+        nextCursor: "retired-cursor-2",
+      };
+    },
+    async knowledgeHistory(entryId) {
+      state.knowledgeHistoryCalls.push(entryId);
+      return {
+        entryId,
+        nodes: [
+          {
+            entryId,
+            revision: 2,
+            supersededBy: "k-successor",
+            revokedAt: null,
+            entry: {
+              entryId,
+              entryType: "note",
+              canonicalName: "history node",
+              status: "superseded",
+              revision: 2,
+              body: { text: "history body" },
+              modules: {},
+              extensions: {},
+            },
+            revisions: [1, 2],
+          },
+        ],
+        cycle: false,
+        truncated: true,
+      };
+    },
+    async updateRecord(input) {
+      state.updateRecordCalls.push(input);
+      return {
+        recordId: input.recordId,
+        revision: input.expectedRevision + 1,
+        receipt: {
+          receiptId: `rcpt-upd-${input.recordId}`,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest: "digest-upd",
+          operation: "memory.records.update",
+          state: "committed",
+          principalId: "hub-admin",
+          mindId: "factory-alpha",
+          createdAt: "2026-12-28T00:00:00Z",
+          completedAt: "2026-12-28T00:00:01Z",
+        },
+      };
+    },
+    async deleteRecord(input) {
+      state.deleteRecordCalls.push(input);
+      return {
+        recordId: input.recordId,
+        tombstoned: true,
+        receipt: {
+          receiptId: `rcpt-del-${input.recordId}`,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest: "digest-del",
+          operation: "memory.records.delete",
+          state: "committed",
+          principalId: "hub-admin",
+          mindId: "factory-alpha",
+          createdAt: "2026-12-28T00:00:00Z",
+          completedAt: "2026-12-28T00:00:01Z",
+        },
       };
     },
     close() {},
@@ -835,6 +935,245 @@ test("assembleMindFrame forwards fields verbatim and maps frame arrays and flags
   });
   expect(frame.value.watermark).toEqual({ version: 3 });
   expect(frame.value.hostExtKeys).toEqual(["correlation_id"]);
+  expect(frame.value.cognition).toEqual({ carrierEntryId: "carrier-1", version: 4 });
+  expect(frame.value.facts).toEqual([
+    { entryId: "k-fact", canonicalName: "fact one", body: { text: "fact body" } },
+  ]);
+  expect(frame.value.completenessFlags.retrievalReadiness).toEqual({
+    lexical: "served",
+    vector: "unavailable",
+    truncated: 2,
+  });
+});
+
+test("0.4.0: listRetiredKnowledge and knowledgeHistory validate input and map retired/history shapes", async () => {
+  const { state, handle } = await openHandle();
+  for (const badLimit of [0, 513, 1.5, Number.NaN]) {
+    const res = await handle.listRetiredKnowledge?.({ limit: badLimit });
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.listRetiredKnowledgeCalls).toHaveLength(0);
+
+  const defaulted = await handle.listRetiredKnowledge?.();
+  expect(defaulted?.ok).toBe(true);
+  if (!defaulted?.ok) return;
+  expect(state.listRetiredKnowledgeCalls[0]).toEqual({ limit: 64 });
+  expect(defaulted.value).toEqual({
+    entries: [
+      {
+        entryId: "k-retired",
+        revision: 4,
+        supersededBy: "k-successor",
+        revokedAt: null,
+        entry: {
+          entryId: "k-retired",
+          key: "retired note",
+          title: "retired note",
+          content: "retired body",
+          status: "superseded",
+          revision: 4,
+          provenance: undefined,
+          extensions: {},
+        },
+      },
+    ],
+    nextCursor: "retired-cursor-2",
+  });
+
+  const paged = await handle.listRetiredKnowledge?.({ limit: 16, cursor: "cur-r" });
+  expect(paged?.ok).toBe(true);
+  expect(state.listRetiredKnowledgeCalls[1]).toEqual({ limit: 16, cursor: "cur-r" });
+
+  for (const bad of ["", "  "]) {
+    const res = await handle.knowledgeHistory?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.knowledgeHistoryCalls).toHaveLength(0);
+
+  const history = await handle.knowledgeHistory?.("k-retired");
+  expect(history?.ok).toBe(true);
+  if (!history?.ok) return;
+  expect(state.knowledgeHistoryCalls).toEqual(["k-retired"]);
+  expect(history.value).toEqual({
+    entryId: "k-retired",
+    nodes: [
+      {
+        entryId: "k-retired",
+        revision: 2,
+        supersededBy: "k-successor",
+        revokedAt: null,
+        entry: {
+          entryId: "k-retired",
+          key: "history node",
+          title: "history node",
+          content: "history body",
+          status: "superseded",
+          revision: 2,
+          provenance: undefined,
+          extensions: {},
+        },
+        revisions: [1, 2],
+      },
+    ],
+    cycle: false,
+    truncated: true,
+  });
+});
+
+test("0.4.0: updateRecord and deleteRecord validate input, default keys, forward revision, and map results", async () => {
+  const { state, handle } = await openHandle();
+  const badUpdates = [
+    { recordId: " ", expectedRevision: 1, content: "x" },
+    { recordId: "r-1", expectedRevision: -1, content: "x" },
+    { recordId: "r-1", expectedRevision: 1.5, content: "x" },
+    { recordId: "r-1", expectedRevision: Number.NaN, content: "x" },
+    { recordId: "r-1", expectedRevision: 1, content: undefined },
+  ];
+  for (const bad of badUpdates) {
+    const res = await handle.updateRecord?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  const badDeletes = [
+    { recordId: "", expectedRevision: 1 },
+    { recordId: "r-1", expectedRevision: -1 },
+    { recordId: "r-1", expectedRevision: Number.POSITIVE_INFINITY },
+    { recordId: "r-1", expectedRevision: 1, reason: 7 as unknown as string },
+  ];
+  for (const bad of badDeletes) {
+    const res = await handle.deleteRecord?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.updateRecordCalls).toHaveLength(0);
+  expect(state.deleteRecordCalls).toHaveLength(0);
+
+  const updated = await handle.updateRecord?.({
+    recordId: "r-1",
+    expectedRevision: 3,
+    content: { text: "new content" },
+  });
+  expect(updated?.ok).toBe(true);
+  if (!updated?.ok) return;
+  expect(state.updateRecordCalls[0]).toEqual({
+    idempotencyKey: "update-1",
+    recordId: "r-1",
+    expectedRevision: 3,
+    content: { text: "new content" },
+  });
+  expect(updated.value).toMatchObject({ recordId: "r-1", revision: 4 });
+
+  const updatedExplicit = await handle.updateRecord?.({
+    idempotencyKey: "upd-explicit",
+    recordId: "r-2",
+    expectedRevision: 0,
+    content: "plain",
+  });
+  expect(updatedExplicit?.ok).toBe(true);
+  expect(state.updateRecordCalls[1]).toEqual({
+    idempotencyKey: "upd-explicit",
+    recordId: "r-2",
+    expectedRevision: 0,
+    content: "plain",
+  });
+
+  const deleted = await handle.deleteRecord?.({ recordId: "r-1", expectedRevision: 4 });
+  expect(deleted?.ok).toBe(true);
+  if (!deleted?.ok) return;
+  expect(state.deleteRecordCalls[0]).toEqual({
+    idempotencyKey: "delete-2",
+    recordId: "r-1",
+    expectedRevision: 4,
+  });
+  expect(deleted.value).toMatchObject({ recordId: "r-1", tombstoned: true });
+
+  const deletedWithReason = await handle.deleteRecord?.({
+    idempotencyKey: "del-explicit",
+    recordId: "r-2",
+    expectedRevision: 1,
+    reason: "duplicate",
+  });
+  expect(deletedWithReason?.ok).toBe(true);
+  expect(state.deleteRecordCalls[1]).toEqual({
+    idempotencyKey: "del-explicit",
+    recordId: "r-2",
+    expectedRevision: 1,
+    reason: "duplicate",
+  });
+});
+
+test("0.4.0: maps READ_ONLY_SECONDARY and REVISION_CONFLICT refusals from record writes", async () => {
+  const readOnly = {
+    code: "NOT_AUTHORIZED" as const,
+    message: "secret /Users/alice/store",
+    details: { reason: "READ_ONLY_SECONDARY" },
+  };
+  const { handle: readOnlyHandle } = await openHandle({
+    refusal: readOnly,
+    handleOverrides: {
+      async updateRecord() {
+        throw readOnly;
+      },
+    },
+  });
+  const readOnlyRes = await readOnlyHandle.updateRecord?.({
+    recordId: "r-1",
+    expectedRevision: 1,
+    content: "x",
+  });
+  expect(readOnlyRes?.ok).toBe(false);
+  if (readOnlyRes && !readOnlyRes.ok) {
+    expect(readOnlyRes.code).toBe("READ_ONLY_SECONDARY");
+    expect(readOnlyRes.message).not.toContain("/Users/alice");
+  }
+
+  const conflict = {
+    code: "REVISION_CONFLICT" as const,
+    message: "stale revision",
+  };
+  const { handle: conflictHandle } = await openHandle({
+    refusal: conflict,
+    handleOverrides: {
+      async deleteRecord() {
+        throw conflict;
+      },
+    },
+  });
+  const conflictRes = await conflictHandle.deleteRecord?.({
+    recordId: "r-1",
+    expectedRevision: 1,
+  });
+  expect(conflictRes?.ok).toBe(false);
+  if (conflictRes && !conflictRes.ok) expect(conflictRes.code).toBe("CONFLICT");
+});
+
+test("0.4.0: legacy 0.3.0 native handle without the new methods reports UNAVAILABLE", async () => {
+  const { state, handle } = await openHandle({
+    handleOverrides: {
+      listRetiredKnowledge: undefined,
+      knowledgeHistory: undefined,
+      updateRecord: undefined,
+      deleteRecord: undefined,
+    } as unknown as Partial<MindcoreNativeHandle>,
+  });
+  const retired = await handle.listRetiredKnowledge?.();
+  const history = await handle.knowledgeHistory?.("k-1");
+  const updated = await handle.updateRecord?.({
+    recordId: "r-1",
+    expectedRevision: 1,
+    content: "x",
+  });
+  const deleted = await handle.deleteRecord?.({ recordId: "r-1", expectedRevision: 1 });
+  for (const res of [retired, history, updated, deleted]) {
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("UNAVAILABLE");
+  }
+  expect(state.listRetiredKnowledgeCalls).toHaveLength(0);
+  expect(state.knowledgeHistoryCalls).toHaveLength(0);
+  expect(state.updateRecordCalls).toHaveLength(0);
+  expect(state.deleteRecordCalls).toHaveLength(0);
 });
 
 test("supersedeKnowledge and revokeKnowledge validate input, default keys, and map results", async () => {

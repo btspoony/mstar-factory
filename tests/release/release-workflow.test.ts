@@ -479,7 +479,7 @@ it("keeps the signing stages in order and pins NSH", () => {
     }
     expect(new Set(perFile.flat()).size).toBe(1);
   }
-  expect(text).toContain("version: v0.11.0");
+  expect(text).toContain("version: v0.11.1");
   // One publication at a time across tags, so two pushed versions cannot race `latest`.
   expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
   // Dependencies and the local release tests run before any signing material is unlocked.
