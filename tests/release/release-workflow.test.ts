@@ -509,7 +509,13 @@ const BASE_CAPABILITIES = {
   network: { hosts: [], http: [] },
 };
 
-function bundleFixture(capabilities: Record<string, unknown> = BASE_CAPABILITIES): Fixture {
+const THIN_MACHO = Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 0]);
+
+function bundleFixture(
+  capabilities: Record<string, unknown> = BASE_CAPABILITIES,
+  extraMachO: string[] = [],
+  options: { includeCompanion?: boolean } = {},
+): Fixture {
   const f = fixture();
   const app = join(f.root, APP);
   const resources = join(app, "Contents/Resources/nsh");
@@ -523,12 +529,20 @@ function bundleFixture(capabilities: Record<string, unknown> = BASE_CAPABILITIES
 <dict>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleIdentifier</key><string>dev.42ch.mstar-factory</string>
+  <key>CFBundleExecutable</key><string>MorningStarFactory</string>
 </dict>
 </plist>
 `,
   );
-  // One thin Mach-O header is all the compliance check reads from the app executable.
-  writeFileSync(join(app, "Contents/MacOS/Morning Star Factory"), Buffer.from([0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 0]));
+  // A thin Mach-O header is all the compliance check reads from a binary.
+  writeFileSync(join(app, "Contents/MacOS/MorningStarFactory"), THIN_MACHO);
+  if (options.includeCompanion !== false) {
+    writeFileSync(join(app, "Contents/MacOS/mstar-factory-mind"), THIN_MACHO);
+  }
+  for (const relative of extraMachO) {
+    mkdirSync(join(app, relative, ".."), { recursive: true });
+    writeFileSync(join(app, relative), THIN_MACHO);
+  }
   writeFileSync(join(resources, "bundle.nshc"), "// Copyright (c) 2026 DesignMe\n");
   writeFileSync(join(resources, "capabilities.json"), JSON.stringify(capabilities));
   return f;
@@ -550,6 +564,54 @@ it("checks the packaged bundle compliance after packaging and before archiving",
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("FAIL capabilities.fs");
   });
+  // Exactly two allowlisted Mach-Os pass; a third or a forbidden runtime binary fails.
+  withFixture(bundleFixture(BASE_CAPABILITIES, ["Contents/MacOS/extra-tool"]), (f) => {
+    const result = f.run(RUN_BUNDLE);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("FAIL bundle.macho");
+  });
+  for (const forbidden of ["node", "dsh", "hc"]) {
+    withFixture(bundleFixture(BASE_CAPABILITIES, [`Contents/MacOS/${forbidden}`]), (f) => {
+      const result = f.run(RUN_BUNDLE);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("FAIL bundle.macho");
+    });
+  }
+  // A missing companion binary fails the allowlist too.
+  withFixture(bundleFixture(BASE_CAPABILITIES, [], { includeCompanion: false }), (f) => {
+    const result = f.run(RUN_BUNDLE);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("FAIL bundle.macho");
+  });
+}, 60_000);
+
+it("builds, bundles and re-signs mstar-factory-mind before the 2-Mach-O compliance check", () => {
+  const releaseText = readFileSync(WORKFLOW, "utf8");
+  const macosText = readFileSync(join(WORKFLOWS, "macos.yml"), "utf8");
+  const packageStep = stepStart("Package, sign, notarize, staple and assess the app");
+  const complianceStep = stepStart("Check packaged bundle compliance");
+  expect(RUN_PACKAGE).toContain("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
+  expect(RUN_PACKAGE).toContain('cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"');
+  const buildIndex = RUN_PACKAGE.indexOf("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
+  const copyIndex = RUN_PACKAGE.indexOf('cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"');
+  const resignIndex = RUN_PACKAGE.indexOf('codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"');
+  expect(buildIndex).toBeGreaterThan(-1);
+  expect(copyIndex).toBeGreaterThan(buildIndex);
+  expect(resignIndex).toBeGreaterThan(copyIndex);
+  expect(packageStep).toBeLessThan(complianceStep);
+  // Both workflows enforce the strict 2-Mach-O allowlist and reject Node/dsh/hc.
+  for (const text of [releaseText, macosText]) {
+    expect(text).toContain("Contents/MacOS/mstar-factory-mind");
+    expect(text).toContain("CFBundleExecutable");
+    expect(text).toContain('for forbidden in ("node", "dsh", "hc")');
+    expect(text).not.toContain("if len(macho) != 1:");
+  }
+  const macBuild = macosText.indexOf("cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml");
+  const macCopy = macosText.indexOf('cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"');
+  const macResign = macosText.indexOf('codesign --force --deep --sign - "$APP"');
+  expect(macBuild).toBeGreaterThan(-1);
+  expect(macCopy).toBeGreaterThan(macBuild);
+  expect(macResign).toBeGreaterThan(macCopy);
 }, 60_000);
 
 /** `uname -m` is stubbed per machine; the archive step must map it to the updater's key. */
