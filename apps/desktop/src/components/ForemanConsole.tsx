@@ -85,7 +85,9 @@ import type {
   SceneActorIR,
   SceneEventIR,
   SceneExchangePairIR,
+  SceneMemoryIR,
   SceneRefusalNoticeIR,
+  SceneRepoRefIR,
 } from "./scene-ir-contract";
 import {
   dashboardSubCanvasActorId,
@@ -256,6 +258,48 @@ function isSceneRefusalNotice(value: unknown): value is SceneRefusalNoticeIR {
     "retryable" in value &&
     typeof value.retryable === "boolean"
   );
+}
+
+export function buildConsoleIdentityUpsertRequest(
+  input: {
+    readonly actorId: string;
+    readonly alias: string;
+    readonly duty: string;
+    readonly factoryId?: string;
+  },
+  address?: string,
+): UpsertActorIdentityInput {
+  return {
+    actorId: input.actorId,
+    ...(address ? { address } : {}),
+    alias: input.alias,
+    duty: input.duty,
+    ...(input.factoryId !== undefined ? { factoryId: input.factoryId } : {}),
+  };
+}
+
+export function buildConsoleAdoptExternalRequest(input: {
+  readonly address: string;
+  readonly alias?: string;
+  readonly duty?: string;
+  readonly factoryId?: string;
+}): AdoptExternalActorInput {
+  return {
+    address: input.address,
+    ...(input.alias !== undefined ? { alias: input.alias } : {}),
+    ...(input.duty !== undefined ? { duty: input.duty } : {}),
+    ...(input.factoryId !== undefined ? { factoryId: input.factoryId } : {}),
+  };
+}
+
+export function projectOrchestratorCounts(actors: readonly SceneActorIR[]): Readonly<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const actor of actors) {
+    if (actor.factoryId === undefined) continue;
+    if (actor.kind !== "managed_orche" && actor.role !== "orche") continue;
+    counts[actor.factoryId] = (counts[actor.factoryId] ?? 0) + 1;
+  }
+  return counts;
 }
 
 function readHubRefusalNotice(hub: SingleProcessHub | null): SceneRefusalNoticeIR | null {
@@ -1229,6 +1273,20 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     } else {
       const hub = props.hub;
       const hcStats = hub?.hcEvents != null ? hub.hcEvents.stats() : null;
+      const factoryRepos: Record<string, SceneRepoRefIR[]> = {};
+      if (hub !== null && typeof hub.listMountedRepos === "function") {
+        for (const repo of hub.listMountedRepos()) {
+          const boundFactoryId = hub.repoBindingFor?.(repo.repoHandle) ?? null;
+          if (boundFactoryId === null) continue;
+          const bucket = factoryRepos[boundFactoryId] ?? [];
+          bucket.push({
+            repoHandle: repo.repoHandle,
+            displayName: repo.displayName,
+            defaultBranch: repo.defaultBranch,
+          });
+          factoryRepos[boundFactoryId] = bucket;
+        }
+      }
       base = projectSceneIr({
         clusters: clusters(),
         alarms: alarms(),
@@ -1236,6 +1294,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         machines: hcMachines(),
         terminals: hcTerminals(),
         filteredNoiseCount: hcStats !== null ? hcStats.titleNoiseFiltered : gateSources().length,
+        factoryRepos,
       });
     }
     const overlayLocal = Object.keys(takingMap).length > 0;
@@ -1454,6 +1513,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (factoryId === null) return null;
     if (factoryId === "hub") return mindsByFactory()["hub"] ?? null;
     return clusters().find((cluster) => cluster.id === factoryId)?.mind ?? null;
+  };
+
+  const inspectedSceneMemory = (): SceneMemoryIR | null => {
+    const factoryId = inspectedActor()?.factoryId ?? inspectedNode()?.factoryId;
+    if (factoryId === undefined || factoryId === "" || factoryId === "hub") return null;
+    return sceneIr().memories.find((m) => m.scope === "factory" && m.factoryId === factoryId) ?? null;
   };
 
   const inspectedL2Card = () => {
@@ -2002,6 +2067,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     readonly actorId: string;
     readonly alias: string;
     readonly duty: string;
+    readonly factoryId?: string;
   }): Promise<void> => {
     const hub = props.hub;
     const upsert = hub ? (hub as unknown as SceneHubExtensions).upsertActorIdentity : undefined;
@@ -2009,12 +2075,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       throw new Error("upsertActorIdentity unavailable");
     }
     const actor = sceneIr().actors.find((item) => item.id === input.actorId);
-    const request: UpsertActorIdentityInput = {
-      actorId: input.actorId,
-      ...(actor?.address ? { address: actor.address } : {}),
-      alias: input.alias,
-      duty: input.duty,
-    };
+    const request = buildConsoleIdentityUpsertRequest(input, actor?.address);
     const result = await upsert.call(hub, request);
     if (disposed || props.hub !== hub) return;
     if (!result.ok) throw new Error(result.code ?? "upsert_failed");
@@ -2026,17 +2087,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     readonly address: string;
     readonly alias?: string;
     readonly duty?: string;
+    readonly factoryId?: string;
   }): Promise<void> => {
     const hub = props.hub;
     const adopt = hub ? (hub as unknown as SceneHubExtensions).adoptExternalActor : undefined;
     if (hub === null || typeof adopt !== "function") {
       throw new Error("adoptExternalActor unavailable");
     }
-    const request: AdoptExternalActorInput = {
-      address: input.address,
-      ...(input.alias !== undefined ? { alias: input.alias } : {}),
-      ...(input.duty !== undefined ? { duty: input.duty } : {}),
-    };
+    const request = buildConsoleAdoptExternalRequest(input);
     const result = await adopt.call(hub, request);
     if (disposed || props.hub !== hub) return;
     if (!result.ok) throw new Error(result.code ?? "adopt_failed");
@@ -3437,6 +3495,16 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             open={true}
             factories={factories()}
             selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
+            orchestratorCounts={projectOrchestratorCounts(sceneIr().actors)}
+            onFactoryCreated={async () => {
+              const hub = props.hub;
+              if (hub !== null) await loadSnapshot(hub, isDisposed);
+            }}
+            onFallbackLaunchOrche={(factoryId) => {
+              const projectName = factories().find((f) => f.id === factoryId)?.name ?? factoryId;
+              fillAssistantDraft(`新开工头推进项目「${projectName}」任务`, "已填入派活草稿，确认后发送");
+              activeView.set("canvas");
+            }}
             onClose={() => selectModuleView("canvas")}
           />
         </View>
@@ -3559,6 +3627,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 takingOver={isNodeTakingOver(inspectedNode())}
                 hub={props.hub}
                 actor={inspectedActor()}
+                factories={factories().map((f) => ({ id: f.id, name: f.name }))}
+                sceneMemory={inspectedSceneMemory()}
                 refusalNotice={props.refusalNotice}
                 onRetryRefusal={retryLatestRefusal}
                 refusalRetryAvailable={lastDispatchAttempt() !== null}

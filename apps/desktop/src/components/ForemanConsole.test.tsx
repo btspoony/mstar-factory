@@ -1,5 +1,11 @@
 import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
+import {
+  buildConsoleAdoptExternalRequest,
+  buildConsoleIdentityUpsertRequest,
+  projectOrchestratorCounts,
+} from "./ForemanConsole";
+import type { SceneActorIR } from "./scene-ir-contract";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -1786,4 +1792,77 @@ test("alias mention falls back to existing chief send when hub lacks sendToAlias
   });
   expect(app.texts("id:probe-console-send-log").join("")).toContain("@harness 继续核对");
   expect(app.shows("id:route-notice-direct")).toBe(false);
+});
+
+test("console identity and adopt handlers build hub requests with explicit factoryId only when provided", () => {
+  const withFactory = buildConsoleIdentityUpsertRequest(
+    { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "f-9" },
+    "hc://local/a-1",
+  );
+  expect(withFactory).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-9",
+  });
+  const withoutFactory = buildConsoleIdentityUpsertRequest(
+    { actorId: "a-1", alias: "lead", duty: "统筹" },
+    "hc://local/a-1",
+  );
+  expect(withoutFactory).toEqual({ actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹" });
+  expect("factoryId" in withoutFactory).toBe(false);
+
+  expect(buildConsoleAdoptExternalRequest({ address: "hc://x", alias: "ext", factoryId: "f-8" })).toEqual({
+    address: "hc://x", alias: "ext", factoryId: "f-8",
+  });
+  const unbound = buildConsoleAdoptExternalRequest({ address: "hc://x" });
+  expect(unbound).toEqual({ address: "hc://x" });
+  expect("factoryId" in unbound).toBe(false);
+
+  const actor = (id: string, factoryId: string, kind: SceneActorIR["kind"], role: SceneActorIR["role"]): SceneActorIR => ({
+    id, address: id, machineId: "local", factoryId, kind, role, title: id, statusSummary: "",
+    state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+  });
+  expect(projectOrchestratorCounts([
+    actor("o1", "f-1", "managed_orche", "orche"),
+    actor("o2", "f-1", "external_hc", "orche"),
+    actor("w1", "f-1", "managed_subagent", "pm"),
+    actor("o3", "f-2", "managed_orche", "orche"),
+  ])).toEqual({ "f-1": 2, "f-2": 1 });
+});
+
+test("repos page binds directories to projects and canvas additively renders project card with v0.7 cards intact", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "多目录项目");
+  await app.waitUntil(() => app.shows(ACTOR), { timeout: 10000 });
+
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
+  expect(app.shows("id:repo-project-group-factory-1")).toBe(true);
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 目录");
+
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(
+    () => app.value("id:hub-composer-input") === "新开工头推进项目「多目录项目」任务",
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("0|");
+  expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
+
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 10000 });
+  await app.press("id:repo-attach-target-factory-1");
+  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
+  await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
+
+  await app.press("id:repo-panel-close");
+  await app.waitUntil(() => app.shows("id:scene-project-card-factory-1"), { timeout: 10000 });
+  expect(app.texts("id:scene-project-card-factory-1").join("\n")).toContain("多目录项目");
+  expect(app.texts("id:scene-project-counts-factory-1").join("")).toContain("1 目录");
+  expect(app.texts("id:scene-project-repos-factory-1").join("")).toContain("repo-alpha");
+  expect(app.shows("id:scene-project-harness-factory-1")).toBe(false);
+  expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
+  expectLayer1NoJargon(app.texts());
+  expectCleanCopy(app.texts());
 });

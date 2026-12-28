@@ -19,6 +19,7 @@ import {
   SUB_CANVAS_TRANSITION_MS,
   actorDisplayTitle,
   buildCollabArcModels,
+  buildLevel0ProjectCards,
   buildLevel1Model,
   collabPairKey,
   canvasFocusLinkSet,
@@ -1882,4 +1883,52 @@ test("populated multi-machine fixture keeps labels clear of all cards and endpoi
   expect(innerPill.y).toBeGreaterThanOrEqual(0);
   expect(innerPill.x + innerPill.width).toBeLessThanOrEqual(stage.width);
   expect(innerPill.y + innerPill.height).toBeLessThanOrEqual(stage.height);
+});
+
+test("Level 0 project cards render repos and harnessSummary only from IR fields without fabrication", () => {
+  const ir: FactorySceneIR = {
+    schemaVersion: 1,
+    generatedAtMs: 1_000_000,
+    machines: [],
+    factories: [
+      {
+        id: "p-full", name: "全量项目", activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0,
+        repos: [
+          { repoHandle: "r-core", displayName: "core-app", defaultBranch: "main" },
+          { repoHandle: "r-docs", displayName: "docs-site", defaultBranch: "main" },
+        ],
+        harnessSummary: {
+          activeWorkflows: 3, pendingBundleCount: 1, pendingDecisionCount: 2,
+          updatedAtMs: 999_000, source: "snapshot",
+        },
+      },
+      {
+        id: "p-repos", name: "仅目录项目", activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0,
+        repos: [{ repoHandle: "r-web", displayName: "web-app", defaultBranch: "dev" }],
+      },
+      { id: "p-bare", name: "无扩展项目", activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0 },
+    ],
+    actors: [
+      buildActor("o-1", { factoryId: "p-full", kind: "managed_orche", role: "orche" }),
+      buildActor("o-2", { factoryId: "p-full", kind: "external_hc", role: "orche", adoptionMode: "adopted_external" }),
+      buildActor("c-1", { factoryId: "p-full", kind: "managed_subagent", role: "pm" }),
+      buildActor("o-3", { factoryId: "p-bare", kind: "managed_orche", role: "orche" }),
+    ],
+    exchanges: [], recentExchanges: [], decisions: [], memories: [], summary: EMPTY_SUMMARY,
+  };
+
+  const cards = buildLevel0ProjectCards(ir);
+  expect(cards.map((card) => card.factoryId)).toEqual(["p-full", "p-repos"]);
+  expect(cards[0]).toEqual({
+    factoryId: "p-full",
+    name: "全量项目",
+    repoCount: 2,
+    repoNames: ["core-app", "docs-site"],
+    orchestratorCount: 2,
+    harness: { activeWorkflows: 3, pendingBundleCount: 1, pendingDecisionCount: 2 },
+  });
+  expect(cards[1]!.repoCount).toBe(1);
+  expect(cards[1]!.repoNames).toEqual(["web-app"]);
+  expect(cards[1]!.harness).toBeNull();
+  expect(buildLevel0ProjectCards(ir, new Set(["p-bare"]))).toEqual([]);
 });

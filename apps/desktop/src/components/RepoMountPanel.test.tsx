@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+import { groupMountedReposByProject } from "./RepoMountPanel";
 
 const ENTRY = "./RepoMountPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
@@ -77,4 +78,72 @@ test("defaults binding to the selected factory, supports choosing another or non
     await app.waitUntil(() => app.texts("id:repo-attach-log").join("").includes(logText), { timeout: 10000 });
     await app.waitUntil(() => app.texts(`id:repo-binding-${handle}`).join("").includes(bindingText), { timeout: 10000 });
   }
+});
+
+test("groups mounted directories under each project with orchestrator counts and keeps unbound rows visible", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+
+  await fillAndAttach(app, "/tmp/alpha");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  await fillAndAttach(app, "/tmp/beta");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
+  await app.press("id:repo-bind-factory-none");
+  await fillAndAttach(app, "/tmp/locked");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_locked"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-unbound").join("\n")).toContain("locked");
+
+  await app.press("id:repo-bind-factory-factory-1");
+  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("2 目录"), { timeout: 10000 });
+  const factory1Text = app.texts("id:repo-project-group-factory-1").join("\n");
+  expect(factory1Text).toContain("alpha");
+  expect(factory1Text).toContain("beta");
+  expect(factory1Text).not.toContain("locked");
+  expect(app.texts("id:repo-project-counts-factory-2").join("")).toContain("0 目录");
+
+  const groupBox = app.layout("id:repo-project-group-factory-1")!;
+  const alphaBox = app.layout("id:repo-row-repo_alpha")!;
+  expect(alphaBox.y).toBeGreaterThanOrEqual(groupBox.y);
+  expect(alphaBox.y + alphaBox.height).toBeLessThanOrEqual(groupBox.y + groupBox.height);
+
+  await app.press("id:repo-detach-repo_beta");
+  await app.waitUntil(() => !app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("1 目录");
+
+  await app.press("id:repo-attach-target-factory-2");
+  expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
+});
+
+test("orphan bindings stay listed under unbound instead of disappearing from the panel", () => {
+  const repo = { repoHandle: "r_orphan", displayName: "orphan", defaultBranch: "main", ignoresMstar: true, headCommit: "abc" };
+  const grouped = groupMountedReposByProject({
+    repos: [repo],
+    factories: [{ id: "f-live", name: "在用项目" }],
+    bindingFor: () => "f-deleted",
+  });
+  expect(grouped.groups).toHaveLength(1);
+  expect(grouped.groups[0]!.repos).toEqual([]);
+  expect(grouped.unboundRepos).toEqual([repo]);
+});
+
+test("new-project failure and missing launch capability report honestly without fabricating projects or orchestrators", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+
+  await app.press("id:repo-create-project");
+  await app.waitUntil(() => app.texts("id:repo-project-notice").join("").includes("请输入项目名称"), { timeout: 10000 });
+
+  await app.paste("id:repo-new-project-input", { text: "新项目甲" });
+  await app.press("id:repo-create-project");
+  await app.waitUntil(() => app.texts("id:repo-project-notice").join("").includes("新建项目未完成"), { timeout: 10000 });
+  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
+  expect(app.count("id:repo-project-counts-factory-1")).toBe(1);
+
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(
+    () => app.texts("id:repo-project-notice").join("").includes("一键新开工头暂不可用"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 工头");
+  expect(FORBIDDEN_COPY.every((word) => !app.texts().join("\n").includes(word))).toBe(true);
 });

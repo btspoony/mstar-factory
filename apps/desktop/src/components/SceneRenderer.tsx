@@ -1263,6 +1263,88 @@ export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidt
 
 const lastForemanPressMs = new Map<string, number>();
 
+export interface Level0ProjectCardModel {
+  readonly factoryId: string;
+  readonly name: string;
+  readonly repoCount: number | null;
+  readonly repoNames: readonly string[];
+  readonly orchestratorCount: number;
+  readonly harness: {
+    readonly activeWorkflows: number;
+    readonly pendingBundleCount: number;
+    readonly pendingDecisionCount: number;
+  } | null;
+}
+
+export function buildLevel0ProjectCards(
+  ir: FactorySceneIR,
+  factoryIds?: ReadonlySet<string>,
+): readonly Level0ProjectCardModel[] {
+  const cards: Level0ProjectCardModel[] = [];
+  for (const factory of ir.factories) {
+    if (factoryIds !== undefined && !factoryIds.has(factory.id)) continue;
+    const repos = factory.repos !== undefined && factory.repos.length > 0 ? factory.repos : undefined;
+    const summary = factory.harnessSummary;
+    if (repos === undefined && summary === undefined) continue;
+    cards.push({
+      factoryId: factory.id,
+      name: factory.name,
+      repoCount: repos?.length ?? null,
+      repoNames: (repos ?? []).map((repo) => repo.displayName),
+      orchestratorCount: ir.actors.filter(
+        (actor) => actor.factoryId === factory.id && (actor.kind === "managed_orche" || actor.role === "orche"),
+      ).length,
+      harness: summary === undefined
+        ? null
+        : {
+            activeWorkflows: summary.activeWorkflows,
+            pendingBundleCount: summary.pendingBundleCount,
+            pendingDecisionCount: summary.pendingDecisionCount,
+          },
+    });
+  }
+  return cards;
+}
+
+function renderProjectSummaryCard(card: Level0ProjectCardModel): JSX.Element {
+  const counts = [
+    card.repoCount !== null ? `${card.repoCount} 目录` : null,
+    `${card.orchestratorCount} 工头`,
+  ].filter((part): part is string => part !== null).join(" · ");
+  return (
+    <View
+      testID={`scene-project-card-${card.factoryId}`}
+      class="w-full gap-1"
+      style={{
+        borderWidth: 1,
+        borderColor: token("edge"),
+        borderRadius: 12,
+        padding: 10,
+        backgroundColor: withAlpha(token("surface"), 0.88),
+      }}
+    >
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <Text style={{ fontSize: 11.5 }} class="min-w-0 flex-1 font-semibold text-ink">
+          {card.name}
+        </Text>
+        <Text testID={`scene-project-counts-${card.factoryId}`} style={{ fontSize: 10.5 }} class="text-ink-dim">
+          {counts}
+        </Text>
+      </View>
+      {card.repoNames.length > 0 ? (
+        <Text testID={`scene-project-repos-${card.factoryId}`} style={{ fontSize: 10.5, numberOfLines: 2 }} class="text-ink-dim">
+          {card.repoNames.join("、")}
+        </Text>
+      ) : null}
+      {card.harness !== null ? (
+        <Text testID={`scene-project-harness-${card.factoryId}`} style={{ fontSize: 10.5 }} class="text-ink-faint">
+          {`工作流 ${card.harness.activeWorkflows} · 待审交付 ${card.harness.pendingBundleCount} · 待拍板 ${card.harness.pendingDecisionCount}`}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 function Level0ForemanCard(props: {
   readonly actor: SceneActorIR;
   readonly allActors: readonly SceneActorIR[];
@@ -2038,6 +2120,14 @@ function FactoryDashboardCanvas(props: {
     const models = arcModels();
     const linked = focusLinkedIds(models, activeFocusId());
     const emptyZoneMemory = foremen.length === 0 ? zoneMemory(zone.actors, ir().memories) : null;
+    const projectCards = buildLevel0ProjectCards(
+      ir(),
+      new Set(
+        foremen
+          .map((actor) => actor.factoryId)
+          .filter((id): id is string => typeof id === "string" && id !== ""),
+      ),
+    );
 
     return (
       <View
@@ -2091,6 +2181,11 @@ function FactoryDashboardCanvas(props: {
             </Button>
           ) : null}
         </View>
+        {projectCards.length > 0 ? (
+          <View testID={`scene-project-cards-${zoneId}`} class="mb-2.5 flex-col gap-1.5">
+            {projectCards.map((card) => renderProjectSummaryCard(card))}
+          </View>
+        ) : null}
         {shellsOpen && shellCount > 0 ? (
           <View
             testID={`scene-shell-list-${zoneId}`}

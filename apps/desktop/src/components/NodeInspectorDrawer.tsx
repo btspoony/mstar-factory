@@ -33,6 +33,7 @@ import type {
   SceneExchangePairIR,
   SceneExchangeProtocol,
   SceneExchangeRecordIR,
+  SceneMemoryIR,
   SceneRefusalNoticeIR,
 } from "./scene-ir-contract";
 
@@ -46,12 +47,14 @@ interface UpsertActorIdentityInput {
   readonly alias?: string;
   readonly duty?: string;
   readonly machineId?: string;
+  readonly factoryId?: string;
 }
 
 interface AdoptExternalActorInput {
   readonly address: string;
   readonly alias?: string;
   readonly duty?: string;
+  readonly factoryId?: string;
 }
 
 interface ListActorExchangesFilterInput {
@@ -152,11 +155,13 @@ interface NodeInspectorDrawerProps {
     readonly address: string;
     readonly alias?: string;
     readonly duty?: string;
+    readonly factoryId?: string;
   }) => void | Promise<void>;
   readonly onUpdateActorIdentity?: (input: {
     readonly actorId: string;
     readonly alias: string;
     readonly duty: string;
+    readonly factoryId?: string;
   }) => void | Promise<void>;
   readonly onOpenActorSubCanvas?: (actorId: string) => void;
   readonly onOpenSettings?: () => void;
@@ -186,6 +191,8 @@ interface NodeInspectorDrawerProps {
   readonly adoptSourceFactoryIds?: readonly string[];
   readonly hub?: SingleProcessHub | null;
   readonly actor?: SceneActorIR | null;
+  readonly factories?: readonly { readonly id: string; readonly name: string }[];
+  readonly sceneMemory?: SceneMemoryIR | null;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
   readonly onRetryRefusal?: () => boolean | Promise<boolean>;
   readonly refusalRetryAvailable?: boolean;
@@ -206,6 +213,61 @@ const REFUSAL_LAYER1_COPY: Readonly<Record<string, string>> = {
 
 export function refusalLayer1Copy(code: string): string {
   return REFUSAL_LAYER1_COPY[code] ?? "本次请求未完成，进度已保留。";
+}
+
+export function drawerFactoryChoices(
+  factories: readonly { readonly id: string; readonly name: string }[] | undefined,
+  currentFactoryId: string | null,
+): readonly { readonly id: string | null; readonly label: string }[] {
+  const choices: { readonly id: string | null; readonly label: string }[] = [
+    { id: null, label: "不归属 / 未认领只读" },
+  ];
+  const seen = new Set<string>();
+  for (const factory of factories ?? []) {
+    if (seen.has(factory.id)) continue;
+    seen.add(factory.id);
+    choices.push({ id: factory.id, label: `${factory.name} (${factory.id})` });
+  }
+  if (currentFactoryId !== null && currentFactoryId !== "" && !seen.has(currentFactoryId)) {
+    choices.push({ id: currentFactoryId, label: currentFactoryId });
+  }
+  return choices;
+}
+
+export function buildIdentityUpsertInput(input: {
+  readonly actorId: string;
+  readonly address?: string;
+  readonly alias: string;
+  readonly duty: string;
+  readonly factoryId: string | null;
+}): UpsertActorIdentityInput {
+  return {
+    actorId: input.actorId,
+    ...(input.address !== undefined ? { address: input.address } : {}),
+    alias: input.alias,
+    duty: input.duty,
+    ...(input.factoryId !== null && input.factoryId.trim() !== "" ? { factoryId: input.factoryId } : {}),
+  };
+}
+
+export function buildAdoptExternalInput(input: {
+  readonly address: string;
+  readonly alias?: string;
+  readonly duty?: string;
+  readonly factoryId: string | null;
+}): AdoptExternalActorInput {
+  return {
+    address: input.address,
+    ...(input.alias !== undefined && input.alias !== "" ? { alias: input.alias } : {}),
+    ...(input.duty !== undefined && input.duty !== "" ? { duty: input.duty } : {}),
+    ...(input.factoryId !== null && input.factoryId.trim() !== "" ? { factoryId: input.factoryId } : {}),
+  };
+}
+
+export function factoryMcpStatusText(memory: SceneMemoryIR | null | undefined): string {
+  if (memory?.mcpBinaryAvailable === true) return "mstar-factory-mind MCP：可用（stdio）";
+  if (memory?.mcpBinaryAvailable === false) return "mstar-factory-mind MCP：未就绪";
+  return "mstar-factory-mind MCP：状态未提供";
 }
 
 const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
@@ -320,6 +382,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   const refusalRetryError = signal<string | null>(null);
   const identityAliasDraft = linkedSignal(() => bareAlias(props.actor?.alias ?? ""));
   const identityDutyDraft = linkedSignal(() => props.actor?.duty ?? "");
+  const identityFactoryDraft = linkedSignal<string | null>(() => props.actor?.factoryId ?? null);
   const identitySaving = signal(false);
   const adoptingExternal = signal(false);
   const identityError = signal<string | null>(null);
@@ -606,6 +669,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const duty = identityDutyDraft().trim();
     const actorId = props.actor?.id ?? node.id;
     const address = props.actor?.address?.trim() || node.addr;
+    const factoryId = identityFactoryDraft();
     const hub = (props.hub ?? null) as (SingleProcessHub & HubDrawerExtensions) | null;
     const upsert = hub?.upsertActorIdentity;
     if (props.onUpdateActorIdentity === undefined && typeof upsert !== "function") {
@@ -615,10 +679,16 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     identitySaving.set(true);
     identityNotice.set(null);
     try {
+      const request = buildIdentityUpsertInput({ actorId, address, alias, duty, factoryId });
       if (props.onUpdateActorIdentity !== undefined) {
-        await props.onUpdateActorIdentity({ actorId, alias, duty });
+        await props.onUpdateActorIdentity({
+          actorId,
+          alias,
+          duty,
+          ...(request.factoryId !== undefined ? { factoryId: request.factoryId } : {}),
+        });
       } else if (typeof upsert === "function" && hub !== null) {
-        const result = await upsert.call(hub, { actorId, address, alias, duty });
+        const result = await upsert.call(hub, request);
         if (!result.ok) {
           identityNotice.set(`身份保存失败（${result.code}），请稍后重试。`);
           return;
@@ -639,6 +709,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const address = props.actor?.address?.trim() || node.addr;
     const alias = bareAlias(identityAliasDraft()) || bareAlias(props.actor?.alias ?? "");
     const duty = identityDutyDraft().trim() || props.actor?.duty;
+    const factoryId = identityFactoryDraft();
     const hub = (props.hub ?? null) as (SingleProcessHub & HubDrawerExtensions) | null;
     const adoptFn = hub?.adoptExternalActor;
     if (props.onAdoptExternalActor === undefined && typeof adoptFn !== "function") {
@@ -648,19 +719,16 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     adoptingExternal.set(true);
     identityNotice.set(null);
     try {
+      const request = buildAdoptExternalInput({
+        address,
+        ...(alias ? { alias } : {}),
+        ...(duty ? { duty } : {}),
+        factoryId,
+      });
       if (props.onAdoptExternalActor !== undefined) {
-        await props.onAdoptExternalActor({
-          actorId,
-          address,
-          ...(alias ? { alias } : {}),
-          ...(duty ? { duty } : {}),
-        });
+        await props.onAdoptExternalActor({ actorId, ...request });
       } else if (typeof adoptFn === "function" && hub !== null) {
-        const result = await adoptFn.call(hub, {
-          address,
-          ...(alias ? { alias } : {}),
-          ...(duty ? { duty } : {}),
-        });
+        const result = await adoptFn.call(hub, request);
         if (!result.ok) {
           identityNotice.set(`认领未完成（${result.code}），请稍后重试。`);
           return;
@@ -1146,6 +1214,29 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               {props.actor?.machineId ?? node.factoryId}
             </Text>
           </View>
+          <View testID="identity-factory-section" class="gap-1.5">
+            <Text class="text-(length:--text-label) text-ink-faint">归属项目（共享项目记忆与团队分工）</Text>
+            <View class="flex-row flex-wrap gap-1.5">
+              {drawerFactoryChoices(props.factories, props.actor?.factoryId ?? null).map((choice) => {
+                const selected = identityFactoryDraft() === choice.id;
+                const testId = choice.id === null ? "identity-factory-none" : `identity-factory-${safeDomId(choice.id)}`;
+                return (
+                  <Button
+                    testID={testId}
+                    accessibilityState={{ selected }}
+                    onPress={() => identityFactoryDraft.set(choice.id)}
+                    class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
+                      selected ? "border-accent bg-bubble" : "border-edge bg-surface"
+                    }`}
+                  >
+                    <Text class={`text-(length:--text-label) ${selected ? "font-semibold text-accent" : "text-ink-dim"}`}>
+                      {choice.label}
+                    </Text>
+                  </Button>
+                );
+              })}
+            </View>
+          </View>
           <View class="gap-1">
             <Text class="text-(length:--text-label) text-ink-faint">@别名</Text>
             <Input
@@ -1198,6 +1289,26 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           {identityNotice() !== null ? (
             <Text testID="identity-save-notice" class="text-(length:--text-label) text-ink-dim">
               {identityNotice()}
+            </Text>
+          ) : null}
+        </View>
+
+        <View
+          testID="project-mind-mcp-section"
+          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+        >
+          <Text class="text-(length:--text-label) font-semibold text-ink-dim">共享项目记忆与 MCP</Text>
+          <Text testID="project-shared-memory" class="text-(length:--text-label) text-ink">
+            {props.mind !== null
+              ? `共享项目记忆：已加载 ${props.mind.cognitionCount} 条偏好与判断`
+              : "共享项目记忆：未提供"}
+          </Text>
+          <Text testID="project-mcp-status" class="text-(length:--text-label) text-ink">
+            {factoryMcpStatusText(props.sceneMemory)}
+          </Text>
+          {props.sceneMemory?.mcpCommandHint !== undefined && props.sceneMemory.mcpCommandHint.trim() !== "" ? (
+            <Text testID="project-mcp-hint" class="text-(length:--text-label) font-mono text-ink-faint">
+              {props.sceneMemory.mcpCommandHint}
             </Text>
           ) : null}
         </View>

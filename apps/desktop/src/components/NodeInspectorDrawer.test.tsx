@@ -1,5 +1,11 @@
 import { expect, open, test } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
+import {
+  buildAdoptExternalInput,
+  buildIdentityUpsertInput,
+  drawerFactoryChoices,
+  factoryMcpStatusText,
+} from "./NodeInspectorDrawer";
 
 const ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 820 } as const;
@@ -703,5 +709,65 @@ test("brief mention action requires a routable alias and never falls back to nod
   await app.press("id:harness-actor-no-alias");
   await app.waitUntil(() => app.shows("id:brief-footer-mention"), { timeout: 10000 });
   expect(app.texts("id:brief-footer-mention").join("")).toContain("@factory-lead 发消息");
+  expectCleanCopy(app.texts());
+});
+
+test("identity and adopt request payloads carry factoryId only when a project is chosen", () => {
+  const withProject = buildIdentityUpsertInput({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-1",
+  });
+  expect(withProject).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-1",
+  });
+  const withoutProject = buildIdentityUpsertInput({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: null,
+  });
+  expect(withoutProject).toEqual({ actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹" });
+  expect("factoryId" in withoutProject).toBe(false);
+
+  expect(buildAdoptExternalInput({ address: "hc://x", alias: "ext", factoryId: "f-2" })).toEqual({
+    address: "hc://x", alias: "ext", factoryId: "f-2",
+  });
+  const unboundAdopt = buildAdoptExternalInput({ address: "hc://x", factoryId: null });
+  expect(unboundAdopt).toEqual({ address: "hc://x" });
+  expect("factoryId" in unboundAdopt).toBe(false);
+
+  const choices = drawerFactoryChoices([{ id: "f-1", name: "一号项目" }], "f-1");
+  expect(choices[0]).toEqual({ id: null, label: "不归属 / 未认领只读" });
+  expect(choices[1]?.id).toBe("f-1");
+  expect(drawerFactoryChoices(undefined, "c-f1").map((item) => item.id)).toEqual([null, "c-f1"]);
+});
+
+test("MCP status copy reflects binary availability honestly and never invents a ready state", () => {
+  const base = {
+    scope: "factory" as const, factoryId: "f-1", label: "m", rev: 1, rememberedCount: 0,
+    pendingCount: 0, notes: [], candidates: [], liveConnected: true,
+  };
+  expect(factoryMcpStatusText({ ...base, mcpBinaryAvailable: true })).toContain("可用");
+  expect(factoryMcpStatusText({ ...base, mcpBinaryAvailable: false })).toContain("未就绪");
+  expect(factoryMcpStatusText(base)).toBe("mstar-factory-mind MCP：状态未提供");
+  expect(factoryMcpStatusText(null)).toBe("mstar-factory-mind MCP：状态未提供");
+});
+
+test("brief shows project ownership selector, shared memory and honest MCP status", async () => {
+  const app = await ready();
+  expect(app.shows("id:identity-factory-section")).toBe(true);
+  expect(app.accessibility("id:identity-factory-mstar-factory")).toMatchObject({ selected: true });
+
+  await app.press("id:identity-factory-none");
+  expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
+  await app.press("id:identity-factory-mstar-factory");
+  expect(app.accessibility("id:identity-factory-mstar-factory")).toMatchObject({ selected: true });
+
+  expect(app.texts("id:project-shared-memory").join("")).toContain("共享项目记忆：已加载 2 条偏好与判断");
+  expect(app.texts("id:project-mcp-status").join("")).toBe("mstar-factory-mind MCP：状态未提供");
+  expect(app.shows("id:project-mcp-hint")).toBe(false);
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  await app.press("id:identity-factory-none");
+  expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("已认领"), { timeout: 10000 });
   expectCleanCopy(app.texts());
 });
