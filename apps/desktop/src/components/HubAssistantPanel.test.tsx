@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
@@ -31,6 +31,18 @@ async function ready() {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 15000 });
   return app;
+}
+
+function candidateInsideMenu(app: App, testID: string): boolean {
+  const menu = app.layout("id:hub-mention-menu");
+  const item = app.layout(testID);
+  if (menu === null || item === null) return false;
+  return (
+    !item.hidden &&
+    !item.clipped &&
+    item.y >= menu.y - 1 &&
+    item.y + item.height <= menu.y + menu.height + 1
+  );
 }
 
 test("renders single persistent thread with no New Chat action and Layer 1 boss copy", async () => {
@@ -295,6 +307,60 @@ test("@ autocomplete lists candidate fields and supports ArrowDown/ArrowUp/Enter
   await app.waitUntil(() => app.value("id:hub-composer-input") === "检查 @guest-shell ", { timeout: 10000 });
   await app.waitUntil(() => app.texts().includes("mention:guest-shell"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+
+  await app.clear("id:hub-composer-input");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+  await app.keyboard.press("up");
+  await app.waitUntil(
+    () => app.accessibility("id:mention-candidate-vps-relay")?.selected === true,
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () =>
+      app.shows("id:mention-candidate-vps-relay") &&
+      app.shows("id:mention-dot-vps-relay") &&
+      app.shows("id:mention-duty-vps-relay") &&
+      app.shows("id:mention-meta-vps-relay") &&
+      candidateInsideMenu(app, "id:mention-candidate-vps-relay"),
+    { timeout: 10000 },
+  );
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@vps-relay ", { timeout: 10000 });
+});
+
+test("mention menu scrolls and keeps the 7th candidate vps-relay visible for pointer selection", async () => {
+  const app = await ready();
+  await app.press("id:probe-focus-composer");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+
+  for (const alias of [
+    "factory-ui",
+    "mini-runner",
+    "guest-shell",
+    "ops-lead",
+    "mini-visual",
+    "mgr-review",
+    "vps-relay",
+  ]) {
+    expect(app.count(`id:mention-candidate-${alias}`)).toBe(1);
+  }
+
+  await app.scroll("id:hub-mention-menu", 300);
+  await app.waitUntil(
+    () =>
+      app.shows("id:mention-candidate-vps-relay") &&
+      app.shows("id:mention-dot-vps-relay") &&
+      app.shows("id:mention-duty-vps-relay") &&
+      app.shows("id:mention-meta-vps-relay") &&
+      candidateInsideMenu(app, "id:mention-candidate-vps-relay"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:mention-candidate-vps-relay")?.selected).toBe(false);
+  await app.press("id:mention-candidate-vps-relay");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@vps-relay ", { timeout: 10000 });
+  expect(app.shows("id:hub-mention-menu")).toBe(false);
 });
 
 test("four-path safe routing feedback renders direct pulse, inline claim, takeover defer and explicit rejection", async () => {

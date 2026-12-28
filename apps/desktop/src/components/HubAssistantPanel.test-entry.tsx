@@ -60,6 +60,37 @@ const ALIAS_CANDIDATES: readonly AliasCandidate[] = [
     machineId: "local-mac",
     workspaceLabel: "本机电脑",
   },
+  {
+    alias: "mini-visual",
+    id: "m2vs",
+    duty: "远程预览联调",
+    adoptionMode: "adopted_external",
+    state: "working",
+    repoDisplayName: "mstar-factory",
+    machineId: "studio-mini",
+    workspaceLabel: "工作室 Mini",
+  },
+  {
+    alias: "mgr-review",
+    id: "r4mg",
+    duty: "跨引擎复核",
+    adoptionMode: "managed",
+    state: "done",
+    repoDisplayName: "mstar-factory",
+    machineId: "local-mac",
+    workspaceLabel: "本机电脑",
+  },
+  {
+    alias: "vps-relay",
+    id: "v7rl",
+    duty: "跨机中继值守",
+    adoptionMode: "adopted_external",
+    state: "taking_over",
+    takingOver: true,
+    repoDisplayName: "mstar-factory",
+    machineId: "gcp-vps",
+    workspaceLabel: "云端主机",
+  },
 ];
 
 const GATE_EVENTS: readonly HubGateEventLine[] = [

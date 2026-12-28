@@ -1,4 +1,4 @@
-import { Scroll, Text, View, createMotion, effect, keymap, signal, untracked, type InputRef } from "nsh";
+import { Scroll, Text, View, createMotion, effect, keymap, signal, untracked, type InputRef, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
 import type { SceneActorAdoptionMode, SceneActorState } from "./scene-ir-contract";
@@ -218,6 +218,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   const cursorPos = signal<number | null>(null);
   const mentionIndex = signal(0);
   const dismissedToken = signal<string | null>(null);
+  const candidateRefs = new Map<string, ViewRef>();
   const routePulseMotion = createMotion();
 
   const composerCursor = () => Math.min(cursorPos() ?? props.draft.length, props.draft.length);
@@ -275,6 +276,13 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     if (length === 0) return;
     mentionIndex.set((activeMentionIndex() + delta + length) % length);
   };
+
+  effect(() => {
+    if (!mentionOpen()) return;
+    const active = mentionItems()[activeMentionIndex()];
+    if (active === undefined) return;
+    candidateRefs.get(bareAliasName(active.alias))?.reveal({ vertical: "nearest", animated: false });
+  });
 
   effect(() => {
     if (props.routeNotice?.kind !== "direct") return;
@@ -430,11 +438,12 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     const items = mentionItems();
     const activeIdx = activeMentionIndex();
     return (
-      <View
+      <Scroll
         testID="hub-mention-menu"
         role="listbox"
         accessibilityLabel="目标候选列表"
-        class="max-h-64 gap-0.5 rounded-(--radius-md) border border-edge-strong bg-surface p-1"
+        class="max-h-64 rounded-(--radius-md) border border-edge-strong bg-surface"
+        contentClass="gap-0.5 p-1"
       >
         <View class="flex-row items-center justify-between px-2 py-1">
           <Text class="text-(length:--text-label) text-ink-faint">选择目标</Text>
@@ -448,12 +457,18 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
             .join(" · ");
           const active = index === activeIdx;
           return (
-            <Button
-              testID={`mention-candidate-${bare}`}
-              accessibilityState={{ selected: active }}
-              onPress={() => insertMention(candidate)}
-              class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left ${active ? "bg-surface-raised border border-accent" : "border border-transparent"}`}
+            <View
+              ref={(node: ViewRef) => {
+                candidateRefs.set(bare, node);
+              }}
+              class="w-full"
             >
+              <Button
+                testID={`mention-candidate-${bare}`}
+                accessibilityState={{ selected: active }}
+                onPress={() => insertMention(candidate)}
+                class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left ${active ? "bg-surface-raised border border-accent" : "border border-transparent"}`}
+              >
               <View class="w-full flex-row items-center gap-2">
                 <View
                   testID={`mention-dot-${bare}`}
@@ -474,10 +489,11 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                   {meta}
                 </Text>
               ) : null}
-            </Button>
+              </Button>
+            </View>
           );
         })}
-      </View>
+      </Scroll>
     );
   };
 
