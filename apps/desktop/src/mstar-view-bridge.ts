@@ -73,7 +73,7 @@ export function buildMstarViewDeeplink(
   return `${base}&file=${encodeURIComponent(file)}`;
 }
 
-interface MstarStatusSnapshot {
+export interface MstarStatusSnapshot {
   readonly source: "snapshot" | "fallback";
   readonly refreshedAt: number;
   readonly execution: unknown;
@@ -177,9 +177,16 @@ function normalizeSnapshotPayload(
 export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarViewBridge {
   const now = options.now ?? Date.now;
   const lang = options.lang ?? "zh";
-  const targetArgs = {
-    ...(options.repoHandle !== undefined ? { repoHandle: options.repoHandle } : {}),
-    ...(options.harnessPath !== undefined ? { harnessPath: options.harnessPath } : {}),
+  const resolveTargetArgs = (): { readonly repoHandle?: string; readonly harnessPath?: string } => {
+    const dynamicRepoHandle = options.resolveRepoHandle?.();
+    return {
+      ...(options.repoHandle !== undefined
+        ? { repoHandle: options.repoHandle }
+        : dynamicRepoHandle !== undefined && dynamicRepoHandle.trim() !== ""
+          ? { repoHandle: dynamicRepoHandle }
+          : {}),
+      ...(options.harnessPath !== undefined ? { harnessPath: options.harnessPath } : {}),
+    };
   };
 
   interface ActiveMstarServer {
@@ -193,6 +200,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     MstarViewBridgeResult<{ readonly ok: true; readonly server: ActiveMstarServer }>
   > | null = null;
   let watchId: string | null = null;
+  let watchStarting: Promise<{ readonly ok: boolean; readonly watchId: string | null }> | null = null;
   let snapshot: MstarStatusSnapshot | null = null;
   let disposed = false;
 
@@ -219,7 +227,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     const startCall = (async () => {
       const dynamicRepoHandle = target?.repoHandle ?? options.resolveRepoHandle?.();
       const started = await options.factoryExec.mstarViewServeStart!({
-        ...targetArgs,
+        ...resolveTargetArgs(),
         ...(dynamicRepoHandle !== undefined && dynamicRepoHandle.trim() !== ""
           ? { repoHandle: dynamicRepoHandle }
           : {}),
@@ -293,17 +301,26 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
 
   const attachWatch = async (): Promise<{ readonly ok: boolean; readonly watchId: string | null }> => {
     if (watchId !== null) return { ok: true, watchId };
+    if (watchStarting !== null) return watchStarting;
     if (options.factoryExec.startMstarWatch === undefined) {
       return { ok: false, watchId: null };
     }
-    const started = await options.factoryExec.startMstarWatch(targetArgs);
-    if (!started.ok) return { ok: false, watchId: null };
-    if (disposed) {
-      await options.factoryExec.stopWatch?.({ watchId: started.value.watchId });
-      return { ok: false, watchId: null };
+    const starting = (async (): Promise<{ readonly ok: boolean; readonly watchId: string | null }> => {
+      const started = await options.factoryExec.startMstarWatch!(resolveTargetArgs());
+      if (!started.ok) return { ok: false, watchId: null };
+      if (disposed) {
+        await options.factoryExec.stopWatch?.({ watchId: started.value.watchId });
+        return { ok: false, watchId: null };
+      }
+      watchId = started.value.watchId;
+      return { ok: true, watchId };
+    })();
+    watchStarting = starting;
+    try {
+      return await starting;
+    } finally {
+      if (watchStarting === starting) watchStarting = null;
     }
-    watchId = started.value.watchId;
-    return { ok: true, watchId };
   };
 
   const refresh = async (): Promise<
@@ -313,7 +330,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       return { ok: false, code: "IO_FAILED", message: "mstarStatusSnapshot is unavailable" };
     }
     const res = await options.factoryExec.mstarStatusSnapshot({
-      ...targetArgs,
+      ...resolveTargetArgs(),
       ...(options.root !== undefined ? { root: options.root } : {}),
       ...(options.pending !== undefined ? { pending: options.pending } : {}),
     });
@@ -336,12 +353,12 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       }
       const [listRes, decisionsRes] = await Promise.all([
         options.factoryExec.mstarViewList({
-          ...targetArgs,
+          ...resolveTargetArgs(),
           ...(options.root !== undefined ? { root: options.root } : {}),
           ...(options.pending !== undefined ? { pending: options.pending } : {}),
         }),
         options.factoryExec.mstarViewDecisions({
-          ...targetArgs,
+          ...resolveTargetArgs(),
           ...(options.pending !== undefined ? { pending: options.pending } : {}),
         }),
       ]);
@@ -426,7 +443,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       };
     }
     const res = await options.factoryExec.mstarViewDecide({
-      ...targetArgs,
+      ...resolveTargetArgs(),
       ...request,
       revision: String(request.revision),
     });
@@ -452,7 +469,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     if (server !== null && options.factoryExec.mstarViewServeStop !== undefined) {
       await options.factoryExec.mstarViewServeStop({
         serverKey: server.serverKey,
-        ...targetArgs,
+        ...resolveTargetArgs(),
       });
     }
   };

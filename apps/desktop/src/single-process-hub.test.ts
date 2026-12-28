@@ -16,7 +16,11 @@ import type {
   ExternalBrainSession,
 } from "../../../packages/hub/src/external-brain-port.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
-import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
+import {
+  ensureForemanAlarmSchema,
+  recordForemanAlarm,
+  type ForemanAlarm,
+} from "../../../packages/hub/src/foreman-alarms.ts";
 import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import { HANDOFF_MAX_BYTES, type HandoffCompactionRequest } from "../../../packages/hub/src/handoff-header.ts";
 import {
@@ -41,7 +45,7 @@ import {
   type HubInboxEvent,
 } from "../../../packages/hub/src/hub-events.ts";
 import type { SceneEventIR } from "../../../packages/hub/src/scene-ir.ts";
-import { listActorIdentityRows } from "../../../packages/hub/src/actor-collab.ts";
+import { listActorIdentityRows, recordActorExchange } from "../../../packages/hub/src/actor-collab.ts";
 import type { PreferencesIo } from "./preferences";
 import type { HcTerminal, ReadHcTerminalTailRequest, SendToAdoptedTerminalRequest, SetHcTerminalLabelsRequest } from "./factory-exec";
 import { ensureRepoMountSchema, upsertRepoMount } from "../../../packages/hub/src/repo-mounts.ts";
@@ -8888,6 +8892,669 @@ test("getSceneSnapshot projects multi-repo, harnessSummary, outbox source/target
     });
     expect(listActorIdentityRows(shared).find((row) => row.actorId === "local/t3")?.factoryId).toBe(created!.id);
     await second.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("buildChiefPrompt injects live decisions, alarms, machines, repos, active orchestrators and exchanges within budget", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const brain = fakeBrain({ reply: "收到" });
+    let managedFactoryId = "";
+    const fake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: { ...ATTACHED_REPO, repoHandle: `repo_${path.slice(-1).repeat(2)}`, displayName: `repo-${path.slice(-1)}` },
+      }),
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [
+            { name: "local", state: "connected" },
+            { name: "gcp-vps", state: "offline" },
+          ],
+          terminals: [
+            { address: "local/t1", name: "alpha-orche", state: "live", status: "working" },
+            { address: "local/t2", name: "beta-orche", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => {
+        if (address === "local/t1") {
+          return {
+            ok: true,
+            value: {
+              address,
+              created_ms: null,
+              finished_ms: null,
+              status_ms: null,
+              foreground: null,
+              labels: {
+                factory_id: managedFactoryId,
+                session_role: "orche",
+                pr_ref: "org/repo#42",
+                "mstar.alias": "alpha-orch",
+              },
+              keep: true,
+              title: "alpha-orche",
+            },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            address,
+            created_ms: null,
+            finished_ms: null,
+            status_ms: null,
+            foreground: null,
+            labels: { "mstar.alias": "beta-orch" },
+            keep: true,
+            title: "beta-orche",
+          },
+        };
+      },
+    });
+    const hub = await mountedHubOn(shared, {
+      brain: brain.port,
+      factoryExec: fake.port,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    const beta = await hub.createFactory("Beta");
+    expect(alpha).not.toBeNull();
+    expect(beta).not.toBeNull();
+    managedFactoryId = alpha!.id;
+    await hub.attachRepo("/fixture/a", alpha!.id);
+    await hub.attachRepo("/fixture/b", beta!.id);
+    await hub.adoptExternalActor?.({ address: "local/t2", alias: "beta-orch", factoryId: beta!.id });
+    appendOutboxCard(shared, {
+      cardId: "card-a",
+      factoryId: alpha!.id,
+      tier: "L2",
+      conclusion: "Approve release token=supersecret123",
+      body: "Checks green.",
+      options: [{ id: "approve", label: "Approve" }],
+      now: 1_000,
+    });
+    appendOutboxCard(shared, {
+      cardId: "card-b",
+      factoryId: beta!.id,
+      tier: "L2",
+      conclusion: "Ship beta?",
+      body: "Ready.",
+      options: [{ id: "yes", label: "Yes" }],
+      now: 1_001,
+    });
+    ensureForemanAlarmSchema(shared);
+    recordForemanAlarm(shared, { factoryId: alpha!.id, reason: "HC_UNAVAILABLE", now: 1_002 });
+    const oldExchange = recordActorExchange(shared, {
+      fromActorId: "local/t1",
+      toActorId: "local/t2",
+      fromAlias: "alpha-orch",
+      toAlias: "beta-orch",
+      protocol: "hc_envelope",
+      kind: "report",
+      summary: "old status",
+      body: "old status",
+      occurredAtMs: 1_003,
+      source: "hc",
+    });
+    recordActorExchange(shared, {
+      fromActorId: "local/t1",
+      toActorId: "local/t2",
+      fromAlias: "alpha-orch",
+      toAlias: "beta-orch",
+      protocol: "hc_envelope",
+      kind: "sync",
+      summary: "PR#42 ready for beta review",
+      body: "PR#42 ready for beta review",
+      occurredAtMs: 1_004,
+      source: "hc",
+    });
+    expect(oldExchange.inserted).toBe(true);
+    await hub.setTakingOver?.("local/t1", true);
+
+    expect((await hub.sendChiefMessage?.("汇报当前产线状态"))?.status).toBe("admitted");
+    await chiefConversationWith(hub, 2);
+    const prompt = brain.prompts()[0] ?? "";
+    expect(prompt).toContain("### Pending Decisions");
+    expect(prompt).toContain("card-a");
+    expect(prompt).toContain("card-b");
+    expect(prompt).toContain("### Unconfirmed Alarms");
+    expect(prompt).toContain("HC_UNAVAILABLE");
+    expect(prompt).toContain("### Machines");
+    expect(prompt).toContain("local | local | connected");
+    expect(prompt).toContain("gcp-vps | tailscale | offline");
+    expect(prompt).toContain("repos: repo-a");
+    expect(prompt).toContain("repos: repo-b");
+    expect(prompt).toContain("### Live Foremen & Aliases");
+    expect(prompt).toContain("- @alpha-orch | taking_over |");
+    expect(prompt).toContain(`factory: ${alpha!.id}`);
+    expect(prompt).toContain("PR: org/repo#42");
+    expect(prompt).toContain("- @beta-orch |");
+    expect(prompt).toContain(`factory: ${beta!.id}`);
+    expect(prompt).toContain("### Recent Collaborations");
+    expect(prompt).toContain("alpha-orch -> beta-orch [hc_envelope/sync]: PR#42 ready for beta review");
+    expect(prompt).not.toContain("supersecret123");
+    expect(prompt.indexOf("PR#42 ready for beta review")).toBeLessThan(prompt.indexOf("old status"));
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view decide only with exact bundle, and delivers to waiting orchestrator", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const detailLabels: Record<string, Record<string, string>> = {
+      t1: {},
+      t2: { "mstar.alias": "beta-orch" },
+    };
+    const decideCalls: unknown[] = [];
+    const sentTexts: string[] = [];
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "t1", name: "alpha-orch", state: "live", status: "idle" },
+            { address: "t2", name: "beta-orch", state: "live", status: "idle" },
+            { address: "t3", name: "ro-orch", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: detailLabels[address] ?? {},
+          keep: true,
+          title: address,
+        },
+      }),
+      sendToAdoptedTerminal: async (request) => {
+        sentTexts.push(request.text);
+        return { ok: true, value: { sent: true } };
+      },
+      mstarViewDecide: async (request) => {
+        decideCalls.push(request);
+        return { ok: true, value: { data: { ok: true } } };
+      },
+      mstarStatusSnapshot: async () => ({
+        ok: true,
+        value: {
+          supported: true,
+          fallbackRequired: false,
+          data: {
+            execution: { available: true, workflows: [] },
+            review: {
+              bundles: [],
+              pendingDecisions: [
+                {
+                  id: "view::approve",
+                  bundleId: "bundle-exact-1",
+                  decisionKey: "approve",
+                  targetRevision: 2,
+                  title: "Approve view bundle",
+                  prompt: "Approve?",
+                  options: [{ id: "approve", label: "Approve" }],
+                },
+              ],
+            },
+          },
+        },
+      }),
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_mstar", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
+      }),
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "alpha-orch" }))?.ok).toBe(true);
+    expect((await hub.adoptExternalActor?.({ address: "t2", alias: "beta-orch" }))?.ok).toBe(true);
+    expect((await hub.upsertActorIdentity?.({ address: "t3", alias: "ro-orch", adoptionMode: "readonly_external" }))?.ok).toBe(true);
+    appendOutboxCard(shared, {
+      cardId: "card-1",
+      tier: "L2",
+      conclusion: "Ship release?",
+      body: "All green.",
+      bundleId: "bundle-exact-1",
+      options: [{ id: "approve", label: "Approve" }, { id: "hold", label: "Hold" }],
+      now: 2_000,
+    });
+    enqueueInboxEvent(shared, {
+      dedupeKey: "card-1",
+      sessionKey: "main",
+      source: "worker",
+      eventType: "decision.required",
+      tier: "L2",
+      payload: { card_id: "card-1", targetAlias: "@alpha-orch" },
+      now: 2_000,
+    });
+    await hub.refreshProjectHarnessState?.();
+
+    const delivered = await hub.acknowledgeDecision?.({
+      decisionId: "card-1",
+      optionId: "approve",
+      source: "outbox",
+      note: "go ahead",
+    });
+    expect(delivered).toMatchObject({
+      ok: true,
+      acknowledged: true,
+      deliveredToOrche: true,
+    });
+    expect(delivered?.message).toContain("@alpha-orch");
+    expect(delivered?.deliveryCode).toBeUndefined();
+    expect(sentTexts).toHaveLength(1);
+    expect(sentTexts[0]).toContain("Ship release?");
+    expect(sentTexts[0]).toContain("approve（Approve）");
+    expect(sentTexts[0]).toContain("go ahead");
+    expect(decideCalls).toHaveLength(1);
+    expect(decideCalls[0]).toMatchObject({
+      bundle: "bundle-exact-1",
+      key: "card-1",
+      revision: "1",
+      action: "approve",
+      option: "approve",
+      humanConfirmed: true,
+      source: "owner_click",
+    });
+    const row = shared.connection.prepare("SELECT status FROM hub_outbox WHERE card_id = ?").get("card-1") as { status: string };
+    expect(row.status).toBe("acknowledged");
+
+    expect(await hub.acknowledgeDecision?.({ decisionId: "card-1", optionId: "approve", source: "outbox" })).toMatchObject({
+      ok: false,
+      acknowledged: false,
+      deliveredToOrche: false,
+      deliveryCode: "NOT_FOUND",
+    });
+    expect(await hub.acknowledgeDecision?.({ decisionId: "card-1", optionId: "bogus", source: "outbox" })).toMatchObject({
+      ok: false,
+      deliveryCode: "NOT_FOUND",
+    });
+
+    ensureForemanAlarmSchema(shared);
+    const alarm = recordForemanAlarm(shared, { reason: "HC_UNAVAILABLE", now: 2_100 });
+    const acked = await hub.acknowledgeDecision?.({
+      decisionId: alarm.alarmId,
+      optionId: "acknowledge",
+      source: "alarm",
+    });
+    expect(acked).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "NO_ORCH" });
+    expect(await hub.acknowledgeDecision?.({ decisionId: alarm.alarmId, optionId: "acknowledge", source: "alarm" })).toMatchObject({
+      ok: false,
+      deliveryCode: "ALREADY_ACKNOWLEDGED",
+    });
+
+    const viewAcked = await hub.acknowledgeDecision?.({
+      decisionId: "view::approve",
+      optionId: "approve",
+      source: "mstar_view",
+    });
+    expect(viewAcked).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "NO_ORCH" });
+    expect(decideCalls).toHaveLength(2);
+    expect(decideCalls[1]).toMatchObject({
+      bundle: "bundle-exact-1",
+      key: "approve",
+      revision: "2",
+      humanConfirmed: true,
+      source: "owner_click",
+    });
+    expect(await hub.acknowledgeDecision?.({ decisionId: "missing", optionId: "approve", source: "mstar_view" })).toMatchObject({
+      ok: false,
+      deliveryCode: "NOT_FOUND",
+    });
+
+    appendOutboxCard(shared, {
+      cardId: "card-wildcard",
+      tier: "L2",
+      conclusion: "Wildcard bundle",
+      body: "x",
+      bundleId: "bundle-*",
+      now: 2_200,
+    });
+    const wildcard = await hub.acknowledgeDecision?.({ decisionId: "card-wildcard", optionId: "x", source: "outbox" });
+    expect(wildcard).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "NO_ORCH" });
+    expect(wildcard?.message).toContain("INVALID_BUNDLE");
+    expect(decideCalls).toHaveLength(2);
+
+    appendOutboxCard(shared, { cardId: "card-bad-option", tier: "L2", conclusion: "Choose", body: "x", options: [{ id: "a", label: "A" }], now: 2_300 });
+    expect(await hub.acknowledgeDecision?.({ decisionId: "card-bad-option", optionId: "z", source: "outbox" })).toMatchObject({
+      ok: false,
+      acknowledged: false,
+      deliveryCode: "INVALID_OPTION",
+    });
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("acknowledgeDecision blocks TAKING_OVER, unclaimed and readonly targets with zero sends while keeping ledger ack", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let sendCalls = 0;
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "t1", name: "alpha", state: "live", status: "idle" },
+            { address: "t2", name: "beta", state: "live", status: "idle" },
+            { address: "t3", name: "ro", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: address,
+        },
+      }),
+      sendToAdoptedTerminal: async () => {
+        sendCalls += 1;
+        return { ok: true, value: { sent: true } };
+      },
+    });
+    const hub = await mountedHubOn(shared, { factoryExec: fake.port, hubMind: null, factoryMindFor: () => null });
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "alpha" }))?.ok).toBe(true);
+    expect((await hub.upsertActorIdentity?.({ address: "t3", alias: "ro", adoptionMode: "readonly_external" }))?.ok).toBe(true);
+    await hub.setTakingOver?.("t1", true);
+
+    appendOutboxCard(shared, { cardId: "card-takeover", tier: "L2", conclusion: "A", body: "x", now: 3_000 });
+    const takeover = await hub.acknowledgeDecision?.({
+      decisionId: "card-takeover",
+      optionId: "approve",
+      source: "outbox",
+      targetActorId: "t1",
+    });
+    expect(takeover).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "TAKING_OVER" });
+
+    appendOutboxCard(shared, { cardId: "card-unclaimed", tier: "L2", conclusion: "B", body: "x", now: 3_001 });
+    const unclaimed = await hub.acknowledgeDecision?.({
+      decisionId: "card-unclaimed",
+      optionId: "approve",
+      source: "outbox",
+      targetActorId: "t2",
+    });
+    expect(unclaimed).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "UNCLAIMED" });
+
+    appendOutboxCard(shared, { cardId: "card-readonly", tier: "L2", conclusion: "C", body: "x", now: 3_002 });
+    const readonly = await hub.acknowledgeDecision?.({
+      decisionId: "card-readonly",
+      optionId: "approve",
+      source: "outbox",
+      targetActorId: "t3",
+    });
+    expect(readonly).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "UNADOPTED_EXTERNAL" });
+
+    // Retryable send failure keeps the ledger ack and reports honest code.
+    const failing = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t4", name: "gamma", state: "live", status: "idle" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: address,
+        },
+      }),
+      sendToAdoptedTerminal: async () => ({ ok: false, code: "IO_FAILED" }),
+    });
+    const hub2 = await mountedHubOn(shared, { factoryExec: failing.port, hubMind: null, factoryMindFor: () => null });
+    expect((await hub2.adoptExternalActor?.({ address: "t4", alias: "gamma" }))?.ok).toBe(true);
+    appendOutboxCard(shared, { cardId: "card-fail-send", tier: "L2", conclusion: "D", body: "x", now: 3_003 });
+    const failed = await hub2.acknowledgeDecision?.({
+      decisionId: "card-fail-send",
+      optionId: "approve",
+      source: "outbox",
+      targetActorId: "t4",
+    });
+    expect(failed).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "IO_FAILED" });
+    expect(failed?.message).toContain("可稍后重试");
+    expect(sendCalls).toBe(0);
+    await hub2.dispose();
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("readActorTail clamps lines, redacts secrets, caps length and reports honest errors", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const seenRequests: ReadHcTerminalTailRequest[] = [];
+    const rawText = [
+      ...Array.from({ length: 300 }, (_, i) => `line-${i + 1}`),
+      "\u001b[32mok end\u001b[0m token=supersecret123 sk-abcdefghijklmnop1234567890",
+    ].join("\n");
+    let failNext = false;
+    const fake = fakeFactoryExec({
+      readHcTerminalTail: async (request) => {
+        seenRequests.push(request);
+        if (failNext) return { ok: false, code: "WORKER_NOT_FOUND" };
+        return { ok: true, value: { address: request.address, text: rawText } };
+      },
+    });
+    const hub = await mountedHubOn(shared, { factoryExec: fake.port, hubMind: null, factoryMindFor: () => null });
+
+    expect(await hub.readActorTail?.({ address: "   " })).toEqual({ ok: false, code: "INVALID_INPUT" });
+    const tail = await hub.readActorTail?.({ address: " t1 ", lines: 9999 });
+    expect(tail?.ok).toBe(true);
+    if (tail?.ok) {
+      expect(tail.value.address).toBe("t1");
+      expect(tail.value.text).toContain("ok end");
+      expect(tail.value.text).toContain("[redacted]");
+      expect(tail.value.text).not.toContain("supersecret123");
+      expect(tail.value.text).not.toContain("sk-abcdefghijklmnop");
+      expect(tail.value.text).not.toContain("\u001b");
+      expect(tail.value.text.split("\n").length).toBeLessThanOrEqual(200);
+      expect(tail.value.text.length).toBeLessThanOrEqual(4_000);
+    }
+    const capped = await hub.readActorTail?.({ address: "t2", lines: 5 });
+    expect(capped?.ok).toBe(true);
+    expect(seenRequests[1]).toEqual({ address: "t2", lines: 5 });
+    if (capped?.ok) expect(capped.value.text.split("\n")).toHaveLength(5);
+
+    failNext = true;
+    expect(await hub.readActorTail?.({ address: "t1" })).toEqual({ ok: false, code: "WORKER_NOT_FOUND" });
+    await hub.dispose();
+
+    const noTail = fakeFactoryExec({ readHcTerminalTail: undefined });
+    const { db: db2 } = memoryDb();
+    const hub2 = await mountedHubOn(db2, { factoryExec: noTail.port, hubMind: null, factoryMindFor: () => null });
+    expect(await hub2.readActorTail?.({ address: "t1" })).toEqual({ ok: false, code: "HC_UNAVAILABLE" });
+    await hub2.dispose();
+    db2.close();
+  } finally {
+    db.close();
+  }
+});
+
+test("launchFactoryOrche dispatches through the T5 path with repo, name and parent address and reports honest failures", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const sentTasks: string[] = [];
+    let runFail = false;
+    const fake = fakeFactoryExec({
+      runSession: async (request) => {
+        if (runFail) return { ok: false, code: "HC_UNAVAILABLE" };
+        return { ok: true, value: runSessionOk(request, request.name ?? "mf-orche") };
+      },
+      sendToWorker: async (request) => {
+        sentTasks.push(request.text);
+        return { ok: true, value: { sent: true } };
+      },
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const created = await hub.createFactory("Alpha");
+    expect(created).not.toBeNull();
+    await hub.attachRepo("/fixture/a", created!.id);
+
+    const outcome = await hub.launchFactoryOrche?.({
+      factoryId: created!.id,
+      repoHandle: REPO_HANDLE,
+      task: "推进当前项目任务",
+      name: "alpha-lead",
+      parentAddress: "t-parent",
+    });
+    expect(outcome).toMatchObject({ ok: true, dispatched: true, workerAddress: "t7" });
+    expect(sentTasks).toHaveLength(1);
+    expect(sentTasks[0]).toContain("推进当前项目任务");
+    expect(sentTasks[0]).toContain("## Factory Mindcore 规矩/决策摘要");
+    expect(sentTasks[0]).toContain("## 团队分工配置");
+    const runCall = fake.calls.find((call) => call.method === "runSession");
+    expect(runCall?.args[0]).toMatchObject({
+      repoHandle: REPO_HANDLE,
+      name: "alpha-lead",
+      parentAddress: "t-parent",
+      labels: { factory_id: created!.id, session_role: "orche" },
+    });
+    expect(hub.listAlarms()).toEqual([]);
+
+    expect(await hub.launchFactoryOrche?.({ factoryId: created!.id, task: "   " })).toEqual({
+      ok: false,
+      code: "INVALID_INPUT",
+    });
+    expect(await hub.launchFactoryOrche?.({ factoryId: OTHER_FACTORY, task: "x" })).toEqual({
+      ok: false,
+      code: "INVALID_INPUT",
+    });
+
+    runFail = true;
+    const failed = await hub.launchFactoryOrche?.({ factoryId: created!.id, task: "second task" });
+    expect(failed).toMatchObject({ ok: false, code: "HC_UNAVAILABLE" });
+    expect(hub.listAlarms().some((alarm) => alarm.reason === "HC_UNAVAILABLE")).toBe(true);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("refreshProjectHarnessState refreshes + watches bridges, projects snapshot harnessSummary and disposes bridges cleanly", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const watchStarts: string[] = [];
+    let watchStops = 0;
+    const fake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: { ...ATTACHED_REPO, repoHandle: path.endsWith("b") ? "repo_bbbbbbbbbbbbbbbb" : "repo_aaaaaaaaaaaaaaaa" },
+      }),
+      mstarStatusSnapshot: async (request) => {
+        const isBeta = request?.repoHandle === "repo_bbbbbbbbbbbbbbbb";
+        return {
+          ok: true,
+          value: {
+            supported: true,
+            fallbackRequired: false,
+            data: {
+              execution: {
+                available: true,
+                workflows: isBeta
+                  ? [{ id: "wf-1", status: "running" }, { id: "wf-2", status: "completed" }]
+                  : [{ id: "wf-0", status: "running" }],
+              },
+              review: {
+                bundles: isBeta
+                  ? [{ bundleId: "b1", pendingCount: 1 }, { bundleId: "b2", pendingCount: 0 }, { bundleId: "b3", pendingCount: 2 }]
+                  : [],
+                pendingDecisions: isBeta
+                  ? [{ id: "d1", bundleId: "b1", decisionKey: "approve" }, { id: "d2", bundleId: "b3", decisionKey: "hold" }]
+                  : [],
+              },
+            },
+          },
+        };
+      },
+      startMstarWatch: async (request) => {
+        watchStarts.push(request?.repoHandle ?? "");
+        return { ok: true, value: { watchId: `w_${watchStarts.length}`, kind: "mstar", watchedSubdirs: ["notes", "evidence"] } };
+      },
+      stopWatch: async () => {
+        watchStops += 1;
+        return { ok: true, value: { stopped: true, count: 1 } };
+      },
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      now: () => 9_000,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    const beta = await hub.createFactory("Beta");
+    expect(alpha).not.toBeNull();
+    expect(beta).not.toBeNull();
+    await hub.attachRepo("/fixture/a", alpha!.id);
+    await hub.attachRepo("/fixture/b", beta!.id);
+    await waitUntil(() => watchStarts.includes("repo_bbbbbbbbbbbbbbbb"));
+
+    await hub.refreshProjectHarnessState?.(beta!.id);
+    expect(watchStarts).toContain("repo_bbbbbbbbbbbbbbbb");
+    const snapshot = await hub.getSceneSnapshot?.();
+    const betaSummary = snapshot?.factories.find((factory) => factory.id === beta!.id)?.harnessSummary;
+    expect(betaSummary).toEqual({
+      activeWorkflows: 1,
+      pendingBundleCount: 2,
+      pendingDecisionCount: 2,
+      updatedAtMs: 9_000,
+      source: "snapshot",
+    });
+    // A second refresh reuses the same bridge and does not duplicate the watch.
+    const startsBefore = watchStarts.length;
+    await hub.refreshProjectHarnessState?.(beta!.id);
+    expect(watchStarts.length).toBe(startsBefore);
+
+    await hub.dispose();
+    expect(watchStops).toBeGreaterThanOrEqual(1);
   } finally {
     db.close();
   }

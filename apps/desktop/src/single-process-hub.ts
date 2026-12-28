@@ -124,6 +124,7 @@ import {
   listChiefMessages,
   listInboxEvents,
   listTrackedDispatches,
+  acknowledgeOutboxCard,
   listUnacknowledgedOutboxCards,
   markOutboxDelivered,
   readOutboxFromCursor,
@@ -234,6 +235,8 @@ import {
 } from "./preferences";
 import {
   createMstarViewBridge,
+  isValidExactBundle,
+  type MstarStatusSnapshot,
   type MstarViewBridge,
   type MstarViewBridgeOptions,
 } from "./mstar-view-bridge";
@@ -279,6 +282,7 @@ interface IntentDispatchContext extends IntentContext {
   readonly charterText?: string;
   readonly workerProfile: WorkerProfile;
   readonly workerName?: string;
+  readonly parentAddress?: string;
   readonly worktreeRequest?: IntentWorktreeRequest;
 }
 
@@ -542,6 +546,31 @@ export interface SingleProcessHub {
   adoptExternalActor?(input: AdoptExternalActorRequest): Promise<FactoryExecResult<ActorIdentityView>>;
   listActorExchanges?(filter?: ListActorExchangesFilter): Promise<readonly SceneExchangeRecordIR[]>;
   sendToAlias?(input: SendToAliasRequest): Promise<AliasRouteResult<SendToAliasResult>>;
+  acknowledgeDecision?(input: {
+    decisionId: string;
+    optionId: string;
+    source: "outbox" | "alarm" | "mstar_view";
+    targetActorId?: string;
+    note?: string;
+  }): Promise<{
+    ok: boolean;
+    acknowledged: boolean;
+    deliveredToOrche: boolean;
+    deliveryCode?: string;
+    message: string;
+  }>;
+  readActorTail?(input: {
+    address: string;
+    lines?: number;
+  }): Promise<FactoryExecResult<{ address: string; text: string }>>;
+  launchFactoryOrche?(input: {
+    factoryId: FactoryId;
+    repoHandle?: string;
+    task: string;
+    name?: string;
+    parentAddress?: string;
+  }): Promise<IntentDispatchOutcome>;
+  refreshProjectHarnessState?(factoryId?: FactoryId): Promise<void>;
   getHcLabelSyncEnabled?(): boolean;
   setHcLabelSyncEnabled?(enabled: boolean): Promise<boolean>;
 }
@@ -1267,6 +1296,38 @@ async function ensureMindHandle(
   return client.openMind(targetMindId);
 }
 
+interface ChiefLiveFacts {
+  readonly alarms: readonly ForemanAlarm[];
+  readonly decisions: readonly SceneDecisionIR[];
+  readonly factories: readonly SceneFactoryIR[];
+  readonly machines: readonly SceneMachineIR[];
+  readonly recentExchanges: readonly SceneExchangeRecordIR[];
+}
+
+const CHIEF_FACTS_MAX_BYTES = 6_144;
+const CHIEF_FACT_LINE_MAX_CHARS = 240;
+const TERMINAL_WORKFLOW_STATUSES: Record<string, true> = {
+  completed: true,
+  complete: true,
+  closed: true,
+  archived: true,
+  done: true,
+  cancelled: true,
+  canceled: true,
+  failed: true,
+};
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function clipFactText(value: string, maxChars = CHIEF_FACT_LINE_MAX_CHARS): string {
+  const cleaned = redact(value).replace(/\s+/g, " ").trim();
+  return cleaned.length > maxChars ? `${cleaned.slice(0, Math.max(0, maxChars - 3))}...` : cleaned;
+}
+
 function buildChiefPrompt(
   history: readonly ConversationEntry[],
   text: string,
@@ -1274,31 +1335,119 @@ function buildChiefPrompt(
   factories: readonly Factory[],
   speaker: string,
   actors: readonly SceneActorIR[] = [],
+  live: ChiefLiveFacts | null = null,
 ): string {
   const parts = [HUB_CHIEF_SYSTEM_PROMPT];
   if (recallContext !== null && recallContext.length > 0) {
     parts.push("", "### Hub memory context", recallContext);
   }
-  parts.push(
-    "",
-    "### Factories",
-    ...(factories.length === 0
-      ? ["(none)"]
-      : factories.map((factory) => `- id: ${factory.id} | name: ${factory.name}`)),
+  const sceneFactoryById = new Map<string, SceneFactoryIR>();
+  for (const factory of live?.factories ?? []) sceneFactoryById.set(factory.id, factory);
+  const facts: string[] = [];
+  let factBytes = 0;
+  let truncated = false;
+  const pushFact = (line: string): boolean => {
+    const next = facts.length === 0 ? line : `\n${line}`;
+    const size = utf8ByteLength(next);
+    if (factBytes + size > CHIEF_FACTS_MAX_BYTES) return false;
+    facts.push(line);
+    factBytes += size;
+    return true;
+  };
+  const pushSection = (title: string, items: readonly string[]): void => {
+    if (truncated) return;
+    if (!pushFact(title)) {
+      truncated = true;
+      return;
+    }
+    if (items.length === 0) {
+      if (!pushFact("(none)")) truncated = true;
+      return;
+    }
+    for (const item of items) {
+      if (!pushFact(item)) {
+        truncated = true;
+        break;
+      }
+    }
+  };
+  const factoryLines = factories.slice(0, 24).map((factory) => {
+    const repos = sceneFactoryById.get(factory.id)?.repos ?? [];
+    const repoLabel =
+      repos.length === 0
+        ? "(none)"
+        : repos
+            .slice(0, 12)
+            .map((repo) => clipFactText(repo.displayName, 80))
+            .join(", ");
+    return `- id: ${factory.id} | name: ${clipFactText(factory.name, 120)} | repos: ${repoLabel}`;
+  });
+  pushSection("### Factories", factoryLines);
+  pushSection(
+    "### Pending Decisions",
+    (live?.decisions ?? []).slice(0, 12).map((decision) => {
+      const optionsText =
+        decision.options.length === 0
+          ? "(none)"
+          : decision.options
+              .map((option) => `${clipFactText(option.id, 40)}=${clipFactText(option.label, 80)}`)
+              .join(", ");
+      const meta = [
+        clipFactText(decision.source ?? "outbox", 20),
+        ...(decision.factoryId !== undefined ? [`factory: ${clipFactText(decision.factoryId, 80)}`] : []),
+        ...(decision.targetAlias !== undefined ? [`@${clipFactText(decision.targetAlias, 80)}`] : []),
+        ...(decision.bundleId !== undefined ? [`bundle: ${clipFactText(decision.bundleId, 80)}`] : []),
+      ].join(" | ");
+      return `- ${clipFactText(decision.id, 120)} | ${meta} | ${clipFactText(decision.title, 160)} | options: ${optionsText}`;
+    }),
+  );
+  const unconfirmedAlarms = (live?.alarms ?? []).filter((alarm) => alarm.acknowledgedAt === null);
+  pushSection(
+    "### Unconfirmed Alarms",
+    unconfirmedAlarms
+      .slice(0, 12)
+      .map(
+        (alarm) =>
+          `- ${clipFactText(alarm.alarmId, 120)} | factory: ${clipFactText(alarm.factoryId ?? "global", 80)} | ${clipFactText(alarm.reason, 200)}`,
+      ),
+  );
+  pushSection(
+    "### Machines",
+    (live?.machines ?? [])
+      .slice(0, 12)
+      .map(
+        (machine) =>
+          `- ${clipFactText(machine.id, 80)} | ${clipFactText(machine.kind, 20)} | ${clipFactText(machine.status, 20)}`,
+      ),
   );
   const roster = actors
     .filter((actor) => actor.alias !== undefined && actor.alias.length > 0)
     .sort((a, b) => ((a.alias ?? "") < (b.alias ?? "") ? -1 : (a.alias ?? "") > (b.alias ?? "") ? 1 : 0))
     .slice(0, 20)
-    .map(
-      (actor) =>
-        `- @${redact(actor.alias ?? "")} | ${actor.state} | ${actor.adoptionMode ?? "readonly_external"} | ${redact(actor.duty ?? "")}`,
-    );
-  parts.push(
-    "",
-    "### Live Foremen & Aliases",
-    ...(roster.length === 0 ? ["(none)"] : roster),
+    .map((actor) => {
+      const extras: string[] = [];
+      if (actor.factoryId !== undefined) extras.push(`factory: ${clipFactText(actor.factoryId, 80)}`);
+      extras.push(`role: ${clipFactText(actor.role, 20)}`);
+      if (actor.takingOver) extras.push("takingOver: true");
+      if (actor.currentStep !== undefined) extras.push(`step: ${clipFactText(actor.currentStep, 120)}`);
+      if (actor.prRef !== undefined) extras.push(`PR: ${clipFactText(actor.prRef, 80)}`);
+      const duty = clipFactText(actor.duty ?? "", 120);
+      const head = `- @${clipFactText(actor.alias ?? "", 80)} | ${actor.state} | ${actor.adoptionMode ?? "readonly_external"} |`;
+      return `${head}${duty.length > 0 ? ` ${duty}` : ""} | ${extras.join(" | ")}`;
+    });
+  pushSection("### Live Foremen & Aliases", roster);
+  pushSection(
+    "### Recent Collaborations",
+    [...(live?.recentExchanges ?? [])]
+      .sort((a, b) => b.occurredAtMs - a.occurredAtMs)
+      .slice(0, 10)
+      .map(
+        (exchange) =>
+          `- ${clipFactText(exchange.fromAlias, 60)} -> ${clipFactText(exchange.toAlias, 60)} [${exchange.protocol}/${exchange.kind}]: ${clipFactText(exchange.summary, 160)}`,
+      ),
   );
+  if (truncated) pushFact("- (truncated by budget)");
+  if (facts.length > 0) parts.push("", ...facts);
   if (history.length > 0) {
     parts.push(
       "",
@@ -1308,6 +1457,151 @@ function buildChiefPrompt(
   }
   parts.push("", `${speaker}: ${text}`);
   return parts.join("\n");
+}
+
+interface MstarPendingDecisionInfo {
+  readonly id: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly bundleId?: string;
+  readonly key?: string;
+  readonly revision?: string | number;
+  readonly options: readonly { readonly id: string; readonly label: string }[];
+}
+
+function readMstarPendingDecisions(
+  snapshot: MstarStatusSnapshot | null,
+): readonly MstarPendingDecisionInfo[] {
+  if (snapshot === null) return [];
+  const review = asRecord(snapshot.review);
+  if (review === null || !Array.isArray(review.pendingDecisions)) return [];
+  const out: MstarPendingDecisionInfo[] = [];
+  for (const item of review.pendingDecisions) {
+    const rec = asRecord(item);
+    if (rec === null) continue;
+    const bundleId = typeof rec.bundleId === "string" ? nonEmptyText(rec.bundleId) : undefined;
+    const key = typeof rec.decisionKey === "string" ? nonEmptyText(rec.decisionKey) : undefined;
+    const idRaw = typeof rec.id === "string" ? nonEmptyText(rec.id) : undefined;
+    const id = idRaw ?? (bundleId !== undefined && key !== undefined ? `${bundleId}::${key}` : undefined);
+    if (id === undefined) continue;
+    const revisionRaw = rec.targetRevision;
+    const revision =
+      typeof revisionRaw === "string" && revisionRaw.trim() !== ""
+        ? revisionRaw.trim()
+        : typeof revisionRaw === "number" && Number.isFinite(revisionRaw)
+          ? revisionRaw
+          : undefined;
+    const options: { id: string; label: string }[] = [];
+    if (Array.isArray(rec.options)) {
+      for (const opt of rec.options) {
+        const o = asRecord(opt);
+        if (o === null) continue;
+        const oid = typeof o.id === "string" ? nonEmptyText(o.id) : undefined;
+        if (oid === undefined) continue;
+        const label = typeof o.label === "string" && o.label.trim() !== "" ? o.label : oid;
+        options.push({ id: oid, label });
+      }
+    }
+    const title = typeof rec.title === "string" && rec.title.trim() !== "" ? rec.title.trim() : id;
+    const prompt = typeof rec.prompt === "string" ? rec.prompt : "";
+    out.push({
+      id,
+      title,
+      prompt,
+      ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(key !== undefined ? { key } : {}),
+      ...(revision !== undefined ? { revision } : {}),
+      options,
+    });
+  }
+  return out;
+}
+
+function countActiveWorkflows(execution: unknown): number {
+  const rec = asRecord(execution);
+  if (rec === null || rec.available === false) return 0;
+  const workflows = rec.workflows;
+  if (!Array.isArray(workflows)) return 0;
+  let active = 0;
+  for (const item of workflows) {
+    const wf = asRecord(item);
+    if (wf === null) continue;
+    const status = typeof wf.status === "string" ? wf.status.toLowerCase() : "";
+    if (TERMINAL_WORKFLOW_STATUSES[status] !== true) active += 1;
+  }
+  return active;
+}
+
+function countPendingBundles(review: unknown): number {
+  const rec = asRecord(review);
+  if (rec === null || !Array.isArray(rec.bundles)) return 0;
+  let count = 0;
+  for (const item of rec.bundles) {
+    const bundle = asRecord(item);
+    if (bundle === null) continue;
+    if (typeof bundle.pendingCount === "number" && bundle.pendingCount > 0) count += 1;
+  }
+  return count;
+}
+
+function countPendingDecisions(review: unknown): number {
+  const rec = asRecord(review);
+  if (rec === null || !Array.isArray(rec.pendingDecisions)) return 0;
+  return rec.pendingDecisions.length;
+}
+
+const ACTOR_TAIL_DEFAULT_LINES = 40;
+const ACTOR_TAIL_MAX_LINES = 200;
+const ACTOR_TAIL_MAX_CHARS = 4_000;
+const TAIL_ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g;
+
+function sanitizeActorTail(raw: string, lines: number): string {
+  const plain = redact(raw.replace(TAIL_ANSI_RE, "").replace(/\r\n/g, "\n"));
+  const kept = plain
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0)
+    .slice(-lines)
+    .map((line) => (line.length > 400 ? `${line.slice(0, 397)}...` : line));
+  const joined = kept.join("\n");
+  return joined.length > ACTOR_TAIL_MAX_CHARS
+    ? joined.slice(joined.length - ACTOR_TAIL_MAX_CHARS)
+    : joined;
+}
+
+function readPayloadString(
+  payload: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | undefined {
+  if (payload === null) return undefined;
+  const sources = [payload, asRecord(payload.payload)].filter(
+    (item): item is Record<string, unknown> => item !== null,
+  );
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = source[key];
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed.length > 0) return trimmed;
+      }
+    }
+  }
+  return undefined;
+}
+
+function readPayloadRevision(payload: Record<string, unknown> | null): string | number | undefined {
+  if (payload === null) return undefined;
+  const sources = [payload, asRecord(payload.payload)].filter(
+    (item): item is Record<string, unknown> => item !== null,
+  );
+  for (const source of sources) {
+    for (const key of ["targetRevision", "target_revision", "revision"]) {
+      const value = source[key];
+      if (typeof value === "string" && value.trim().length > 0) return value.trim();
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+    }
+  }
+  return undefined;
 }
 
 const INTENT_FENCE_OPEN = /^[ \t]*(`{3,})[ \t]*mstar-intent[ \t]*$/;
@@ -1616,6 +1910,44 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefSelectedFactoryId: FactoryId | null = null;
   let chiefAbort: AbortController | null = null;
   let mstarViewBridge: MstarViewBridge | null = null;
+  const mstarViewBridgesByFactory = new Map<string, MstarViewBridge>();
+  const resolveFactoryRepoHandle = (factoryIdValue: string): string | undefined => {
+    if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
+      return options.mstarView.repoHandle;
+    }
+    for (const repo of mountedRepos.values()) {
+      if (repoFactories.get(repo.repoHandle) === factoryIdValue) return repo.repoHandle;
+    }
+    return undefined;
+  };
+  const ensureFactoryMstarViewBridge = (factoryIdValue: string): MstarViewBridge => {
+    const existing = mstarViewBridgesByFactory.get(factoryIdValue);
+    if (existing !== undefined) return existing;
+    const repoHandle = resolveFactoryRepoHandle(factoryIdValue);
+    const created = createMstarViewBridge({
+      ...(options.mstarView ?? {}),
+      factoryExec,
+      now,
+      ...(repoHandle !== undefined ? { repoHandle } : {}),
+      resolveRepoHandle:
+        options.mstarView?.resolveRepoHandle ?? (() => resolveFactoryRepoHandle(factoryIdValue)),
+    });
+    mstarViewBridgesByFactory.set(factoryIdValue, created);
+    return created;
+  };
+  const activeMstarViewBridge = (factoryIdValue?: string): MstarViewBridge | null => {
+    if (mstarViewBridge !== null) return mstarViewBridge;
+    if (factoryIdValue !== undefined) {
+      const scoped = mstarViewBridgesByFactory.get(factoryIdValue);
+      if (scoped !== undefined) return scoped;
+    }
+    for (const bridge of mstarViewBridgesByFactory.values()) {
+      if (bridge.lastSnapshot() !== null) return bridge;
+    }
+    const legacy = ensureMstarViewBridge();
+    if (legacy !== null) return legacy;
+    return factoryIdValue === undefined ? null : ensureFactoryMstarViewBridge(factoryIdValue);
+  };
   const resolveMstarViewRepoHandle = (): string | undefined => {
     if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
       return options.mstarView.repoHandle;
@@ -3104,6 +3436,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         if (!disposed) {
           for (const factory of store.listFactories()) openDefaultFactoryMind(factory.id);
         }
+        if (!disposed && options.mstarView != null) {
+          void refreshProjectHarnessState().catch((cause) => {
+            report("harness state refresh failed", cause);
+          });
+        }
       }
     }
   })();
@@ -3250,6 +3587,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           await mstarViewBridge.dispose();
         } catch (cause) {
           report("mstar view bridge dispose failed", cause);
+        }
+        mstarViewBridge = null;
+      }
+      for (const [factoryIdValue, bridge] of [...mstarViewBridgesByFactory.entries()]) {
+        mstarViewBridgesByFactory.delete(factoryIdValue);
+        try {
+          await bridge.dispose();
+        } catch (cause) {
+          report(`mstar view bridge dispose failed for ${factoryIdValue}`, cause);
         }
       }
       try {
@@ -3457,6 +3803,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           instances: [
             {
               ...(context.workerName !== undefined ? { name: context.workerName } : {}),
+              ...(context.parentAddress !== undefined ? { parentAddress: context.parentAddress } : {}),
               principalId: binding.principalId,
               orderId: ctx.orderId,
               cellId: ctx.cellId,
@@ -3863,12 +4210,44 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         text: mode === "event" ? `[event] ${trimmed}` : trimmed,
         occurredAt: new Date(now()).toISOString(),
       });
-      let rosterActors: readonly SceneActorIR[] = [];
+      let sceneSnapshot: FactorySceneIR | null = null;
       try {
-        rosterActors = (await getSceneSnapshot()).actors;
+        sceneSnapshot = await getSceneSnapshot();
       } catch {
-        rosterActors = [];
+        sceneSnapshot = null;
       }
+      const rosterActors: readonly SceneActorIR[] = sceneSnapshot?.actors ?? [];
+      let liveAlarms: readonly ForemanAlarm[] = [];
+      try {
+        liveAlarms = listForemanAlarms(handle);
+      } catch {
+        liveAlarms = [];
+      }
+      const pendingDecisions: SceneDecisionIR[] = [...(sceneSnapshot?.decisions ?? [])];
+      const viewPending = readMstarPendingDecisions(
+        activeMstarViewBridge()?.lastSnapshot() ?? null,
+      );
+      for (const item of viewPending) {
+        if (pendingDecisions.some((decision) => decision.id === item.id)) continue;
+        pendingDecisions.push({
+          id: item.id,
+          title: item.title,
+          summary: item.prompt,
+          options: item.options,
+          createdMs: 0,
+          source: "mstar_view",
+          ...(item.bundleId !== undefined ? { bundleId: item.bundleId } : {}),
+          ...(item.key !== undefined ? { key: item.key } : {}),
+          ...(item.revision !== undefined ? { revision: item.revision } : {}),
+        });
+      }
+      const liveFacts: ChiefLiveFacts = {
+        alarms: liveAlarms,
+        decisions: pendingDecisions,
+        factories: sceneSnapshot?.factories ?? [],
+        machines: sceneSnapshot?.machines ?? [],
+        recentExchanges: sceneSnapshot?.recentExchanges ?? [],
+      };
       const prompt = buildChiefPrompt(
         history,
         trimmed,
@@ -3876,6 +4255,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         store.listFactories(),
         mode === "event" ? "事件" : "用户",
         rosterActors,
+        liveFacts,
       );
       const controller = new AbortController();
       chiefAbort = controller;
@@ -4596,6 +4976,321 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     };
   };
 
+  async function refreshProjectHarnessState(factoryIdValue?: FactoryId): Promise<void> {
+    await ready;
+    const handle = db;
+    if (disposed || handle === null) return;
+    const targetIds =
+      factoryIdValue !== undefined
+        ? [factoryIdValue]
+        : store.listFactories().map((factory) => factory.id);
+    if (targetIds.length === 0) {
+      const legacy = ensureMstarViewBridge();
+      if (legacy !== null) {
+        try {
+          await legacy.refresh();
+          await legacy.attachWatch();
+        } catch (cause) {
+          report("harness state refresh failed", cause);
+        }
+      }
+      return;
+    }
+    for (const targetId of targetIds) {
+      if (disposed) return;
+      const bridge = ensureFactoryMstarViewBridge(targetId);
+      try {
+        const refreshed = await bridge.refresh();
+        await bridge.attachWatch();
+        if (!refreshed.ok || refreshed.snapshot.source !== "snapshot") continue;
+        const snapshot = refreshed.snapshot;
+        harnessSummaryByFactory.set(targetId, {
+          activeWorkflows: countActiveWorkflows(snapshot.execution),
+          pendingBundleCount: countPendingBundles(snapshot.review),
+          pendingDecisionCount: countPendingDecisions(snapshot.review),
+          updatedAtMs: snapshot.refreshedAt,
+          source: "snapshot",
+        });
+      } catch (cause) {
+        report(`harness state refresh failed for ${targetId}`, cause);
+      }
+    }
+  }
+
+  const readActorTail = async (input: {
+    address: string;
+    lines?: number;
+  }): Promise<FactoryExecResult<{ address: string; text: string }>> => {
+    await ready;
+    const rawAddress = typeof input.address === "string" ? input.address.trim() : "";
+    if (rawAddress.length === 0) return { ok: false, code: "INVALID_INPUT" };
+    const address = rawAddress;
+    const requested = input.lines;
+    const lines =
+      typeof requested === "number" && Number.isFinite(requested)
+        ? Math.max(1, Math.min(ACTOR_TAIL_MAX_LINES, Math.trunc(requested)))
+        : ACTOR_TAIL_DEFAULT_LINES;
+    const fn = factoryExec.readHcTerminalTail;
+    if (typeof fn !== "function") return { ok: false, code: "HC_UNAVAILABLE" };
+    try {
+      const result = await fn.call(factoryExec, { address, lines });
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        value: {
+          address: nonEmptyText(result.value.address) ?? address,
+          text: sanitizeActorTail(result.value.text, lines),
+        },
+      };
+    } catch (cause) {
+      report(`readActorTail failed for ${address}`, cause);
+      return { ok: false, code: "HC_UNAVAILABLE" };
+    }
+  };
+
+  const launchFactoryOrche = async (input: {
+    factoryId: FactoryId;
+    repoHandle?: string;
+    task: string;
+    name?: string;
+    parentAddress?: string;
+  }): Promise<IntentDispatchOutcome> => {
+    await ready;
+    if (disposed) return { ok: false, code: "IO_FAILED" };
+    const task = input.task.trim();
+    if (task.length === 0 || store.getFactory(input.factoryId) === undefined) {
+      return { ok: false, code: "INVALID_INPUT" };
+    }
+    const ids = nextIntentContext(input.factoryId);
+    const base = options.intentContext?.(input.factoryId, ids) ?? null;
+    if (options.intentContext !== undefined && base === null) {
+      onAlarm("WORKER_PROFILE_UNSUPPORTED", input.factoryId);
+      return { ok: false, code: "WORKER_PROFILE_UNSUPPORTED" };
+    }
+    const context: IntentDispatchContext = {
+      ...(base ?? ids),
+      workerProfile: base?.workerProfile ?? "omp",
+      ...(input.repoHandle !== undefined ? { repoHandle: input.repoHandle } : {}),
+      ...(input.name !== undefined ? { workerName: input.name } : {}),
+      ...(input.parentAddress !== undefined ? { parentAddress: input.parentAddress } : {}),
+    };
+    const text = [
+      "```mstar-intent",
+      JSON.stringify({ v: 1, action: "dispatch", cell_id: context.cellId, task }),
+      "```",
+    ].join("\n");
+    const outcome = await dispatchIntent(input.factoryId, context, text);
+    if (!outcome.ok && outcome.code.startsWith("INTENT_")) onAlarm(outcome.code, input.factoryId);
+    return outcome;
+  };
+
+  const acknowledgeDecision = async (input: {
+    decisionId: string;
+    optionId: string;
+    source: "outbox" | "alarm" | "mstar_view";
+    targetActorId?: string;
+    note?: string;
+  }): Promise<{
+    ok: boolean;
+    acknowledged: boolean;
+    deliveredToOrche: boolean;
+    deliveryCode?: string;
+    message: string;
+  }> => {
+    await ready;
+    const handle = db;
+    const fail = (deliveryCode: string, message: string) => ({
+      ok: false,
+      acknowledged: false,
+      deliveredToOrche: false,
+      deliveryCode,
+      message,
+    });
+    if (handle === null) return fail("IO_FAILED", "Hub 存储不可用，未记录拍板");
+    const decisionId = nonEmptyText(input.decisionId);
+    const optionId = nonEmptyText(input.optionId);
+    if (decisionId === undefined || optionId === undefined) {
+      return fail("INVALID_INPUT", "缺少 decisionId 或 optionId，未记录拍板");
+    }
+    if (input.source !== "outbox" && input.source !== "alarm" && input.source !== "mstar_view") {
+      return fail("INVALID_INPUT", "未知的决策来源，未记录拍板");
+    }
+    let acknowledged = false;
+    let title = decisionId;
+    let optionLabel: string | undefined;
+    let targetAlias: string | undefined;
+    let targetActorId = nonEmptyText(input.targetActorId);
+    let viewFailure: { readonly code: string; readonly message: string } | null = null;
+    try {
+      if (input.source === "outbox") {
+        const card = listUnacknowledgedOutboxCards(handle, 500).find(
+          (item) => item.cardId === decisionId,
+        );
+        if (card === undefined) {
+          return fail("NOT_FOUND", "未找到待拍板决策（可能已处理），未记录拍板");
+        }
+        const chosen = card.options?.find((item) => item.id === optionId);
+        if (card.options !== null && card.options !== undefined && card.options.length > 0 && chosen === undefined) {
+          return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+        }
+        title = card.conclusion;
+        optionLabel = chosen?.label;
+        const inbox = listInboxEvents(handle, { limit: 200 }).find((event) =>
+          inboxPayloadMatchesCard(
+            parseEventPayload(event.payloadJson),
+            card.cardId,
+            event.eventId,
+            event.dedupeKey,
+          ),
+        );
+        const payload = inbox === undefined ? null : parseEventPayload(inbox.payloadJson);
+        targetAlias = targetAliasFromPayload(payload);
+        if (targetActorId === undefined) {
+          targetActorId = readPayloadString(payload, [
+            "targetActorId",
+            "target_actor_id",
+            "actorId",
+            "actor_id",
+          ]);
+        }
+        const cardBundleId =
+          nonEmptyText(card.bundleId ?? undefined) ??
+          readPayloadString(payload, ["bundleId", "bundle_id"]);
+        const key =
+          readPayloadString(payload, ["decisionKey", "decision_key", "key"]) ?? card.cardId;
+        const revision = readPayloadRevision(payload) ?? "1";
+        acknowledged = acknowledgeOutboxCard(handle, card.cardId, now());
+        if (!acknowledged) {
+          return fail("ALREADY_ACKNOWLEDGED", "该决策已被处理，未重复落账");
+        }
+        if (cardBundleId !== undefined) {
+          if (!isValidExactBundle(cardBundleId)) {
+            viewFailure = { code: "INVALID_BUNDLE", message: "bundleId 非精确标识，未回写 MStar View" };
+          } else {
+            // Owner-confirmed L2 path: acknowledgeDecision is only invoked from the owner click flow.
+            const bridge = activeMstarViewBridge(card.factoryId ?? "hub") ?? ensureFactoryMstarViewBridge("hub");
+            const decided = await bridge.decide({
+              bundle: cardBundleId,
+              key,
+              revision,
+              action: optionId,
+              option: optionId,
+              ...(input.note !== undefined ? { note: redact(input.note) } : {}),
+              humanConfirmed: true,
+              source: "owner_click",
+            });
+            if (!decided.ok) viewFailure = { code: decided.code, message: decided.message };
+          }
+        }
+      } else if (input.source === "alarm") {
+        const alarm = listForemanAlarms(handle).find((item) => item.alarmId === decisionId);
+        if (alarm === undefined) {
+          return fail("NOT_FOUND", "未找到对应告警，未记录确认");
+        }
+        title = alarm.reason;
+        if (alarm.acknowledgedAt !== null) {
+          return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
+        }
+        acknowledged = acknowledgeForemanAlarm(handle, decisionId, now());
+        if (!acknowledged) {
+          return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
+        }
+      } else {
+        const bridge = activeMstarViewBridge() ?? ensureFactoryMstarViewBridge("hub");
+        if (bridge.lastSnapshot() === null) {
+          const refreshed = await bridge.refresh();
+          if (!refreshed.ok) {
+            return fail(refreshed.code, `MStar View 刷新失败：${redact(refreshed.message)}`);
+          }
+        }
+        const item = readMstarPendingDecisions(bridge.lastSnapshot()).find(
+          (entry) => entry.id === decisionId,
+        );
+        if (item === undefined) {
+          return fail("NOT_FOUND", "MStar View 中未找到该待拍板决策（请先刷新），未记录拍板");
+        }
+        if (item.options.length > 0 && !item.options.some((entry) => entry.id === optionId)) {
+          return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+        }
+        title = item.title;
+        optionLabel = item.options.find((entry) => entry.id === optionId)?.label;
+        if (item.bundleId === undefined || !isValidExactBundle(item.bundleId)) {
+          return fail("INVALID_BUNDLE", "该决策缺少精确的 bundleId，未回写 MStar View");
+        }
+        const decided = await bridge.decide({
+          bundle: item.bundleId,
+          key: item.key ?? item.id,
+          revision: item.revision ?? "1",
+          action: optionId,
+          option: optionId,
+          ...(input.note !== undefined ? { note: redact(input.note) } : {}),
+          humanConfirmed: true,
+          source: "owner_click",
+        });
+        if (!decided.ok) return fail(decided.code, `MStar View 回写失败：${redact(decided.message)}`);
+        acknowledged = true;
+      }
+
+      const normalizedAlias = targetAlias !== undefined ? normalizeAlias(targetAlias) : "";
+      let identity: ActorIdentity | null = null;
+      if (targetActorId !== undefined) identity = findActorIdentityForActor(handle, targetActorId);
+      if (identity === null && normalizedAlias.length > 0) {
+        identity = findActorIdentityByAlias(handle, normalizedAlias);
+      }
+      let deliveredToOrche = false;
+      let deliveryCode: string | undefined;
+      let deliveryMessage: string;
+      if (identity === null) {
+        if (targetActorId !== undefined) {
+          deliveryCode = "UNCLAIMED";
+          deliveryMessage = `已落账；目标工头 ${redact(targetActorId)} 未认领，未发送回流消息`;
+        } else if (normalizedAlias.length > 0) {
+          deliveryCode = "UNKNOWN_ALIAS";
+          deliveryMessage = `已落账；未找到别名 @${redact(normalizedAlias)} 对应的工头，未发送回流消息`;
+        } else {
+          deliveryCode = "NO_ORCH";
+          deliveryMessage = "已落账；该决策未关联等待中的工头，未发送回流消息";
+        }
+      } else {
+        const note = input.note?.trim();
+        const sendText = [
+          `老板已拍板：${redact(title)}`,
+          `选项：${optionId}${optionLabel !== undefined && optionLabel !== optionId ? `（${redact(optionLabel)}）` : ""}`,
+          `决策：${redact(decisionId)}`,
+          ...(note !== undefined && note.length > 0 ? [`备注：${redact(note)}`] : []),
+        ].join("\n");
+        const sent = await sendToAlias({ alias: identity.alias, text: sendText });
+        if (sent.ok && sent.value.sent) {
+          deliveredToOrche = true;
+          deliveryMessage = `已落账并送达 @${redact(identity.alias)}`;
+        } else {
+          deliveryCode = sent.ok ? "IO_FAILED" : sent.code;
+          deliveryMessage = `已落账；发送到 @${redact(identity.alias)} 暂缓（${deliveryCode}），可稍后重试`;
+        }
+      }
+      if (viewFailure !== null) {
+        deliveryMessage = `${deliveryMessage}；MStar View 回写失败（${viewFailure.code}）：${redact(viewFailure.message)}`;
+      }
+      return {
+        ok: true,
+        acknowledged,
+        deliveredToOrche,
+        ...(deliveredToOrche || deliveryCode === undefined ? {} : { deliveryCode }),
+        message: deliveryMessage,
+      };
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      report("acknowledgeDecision failed", cause);
+      return {
+        ok: false,
+        acknowledged,
+        deliveredToOrche: false,
+        deliveryCode: "IO_FAILED",
+        message: `拍板处理异常：${redact(detail)}`,
+      };
+    }
+  };
+
   const setHcLabelSyncEnabled = async (enabled: boolean): Promise<boolean> => {
     hcLabelSyncEnabled = enabled;
     const dataDir = resolveDataDir();
@@ -4795,6 +5490,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             path,
             factoryId: factoryIdValue ?? null,
             now: now(),
+          });
+        }
+        if (options.mstarView != null && factoryIdValue !== undefined && !disposed) {
+          void refreshProjectHarnessState(factoryIdValue).catch((cause) => {
+            report("harness state refresh failed", cause);
           });
         }
       }
@@ -5223,6 +5923,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     adoptExternalActor,
     listActorExchanges,
     sendToAlias,
+    acknowledgeDecision,
+    readActorTail,
+    launchFactoryOrche,
+    refreshProjectHarnessState,
     getHcLabelSyncEnabled: () => hcLabelSyncEnabled,
     setHcLabelSyncEnabled,
   };

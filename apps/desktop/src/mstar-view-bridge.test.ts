@@ -263,3 +263,44 @@ test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to 
   expect(target.startArgs[0]).toEqual({ repoHandle: "repo_target", lang: "zh" });
   await targetBridge.dispose();
 });
+
+test("refresh + attachWatch lifecycle dedupes watch start, records snapshot and disposes cleanly", async () => {
+  let watchStarts = 0;
+  let watchStops = 0;
+  let stops = 0;
+  const exec = fakeServe({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: {
+        supported: true,
+        fallbackRequired: false,
+        data: { execution: { workflows: [{ id: "w1", status: "running" }] }, review: { bundles: [], pendingDecisions: [] } },
+      },
+    }),
+    startMstarWatch: async () => {
+      watchStarts += 1;
+      return { ok: true, value: { watchId: "w_live", kind: "mstar", watchedSubdirs: ["notes", "evidence"] } };
+    },
+    stopWatch: async () => {
+      watchStops += 1;
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+    mstarViewServeStop: async () => {
+      stops += 1;
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+  });
+  const bridge = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", now: () => 7_000 });
+
+  const refreshed = await bridge.refresh();
+  expect(refreshed.ok).toBe(true);
+  expect(bridge.lastSnapshot()).toMatchObject({ source: "snapshot", refreshedAt: 7_000 });
+  const [first, second] = await Promise.all([bridge.attachWatch(), bridge.attachWatch()]);
+  expect(first).toEqual({ ok: true, watchId: "w_live" });
+  expect(second).toEqual(first);
+  expect(watchStarts).toBe(1);
+
+  await bridge.dispose();
+  expect(watchStops).toBe(1);
+  expect(stops).toBe(0);
+});
