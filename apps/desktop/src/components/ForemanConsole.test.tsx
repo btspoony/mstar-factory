@@ -312,6 +312,7 @@ test("module rail routes team, list, memory, settings and canvas views with boss
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.shows("id:settings-persona-card")).toBe(true);
+  expect(app.shows("id:settings-hc-label-sync")).toBe(true);
   expect(app.shows("id:settings-engine-card")).toBe(true);
   expect(app.shows("id:settings-engine-name")).toBe(false);
   expect(app.shows("id:settings-model-summary")).toBe(false);

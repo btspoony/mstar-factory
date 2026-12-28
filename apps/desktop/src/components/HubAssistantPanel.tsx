@@ -1,6 +1,7 @@
-import { Scroll, Text, View, effect, signal, untracked, type InputRef } from "nsh";
+import { Scroll, Text, View, createMotion, effect, keymap, signal, untracked, type InputRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
+import type { SceneActorAdoptionMode, SceneActorState } from "./scene-ir-contract";
 import {
   MAX_ASSISTANT_NAME_LENGTH,
   normalizeAssistantName,
@@ -39,7 +40,74 @@ export type HubTimelineItem =
       readonly lines?: readonly string[];
     };
 
-interface HubAssistantPanelProps {
+export interface AliasCandidate {
+  readonly alias: string;
+  readonly id?: string;
+  readonly duty?: string;
+  readonly adoptionMode?: SceneActorAdoptionMode;
+  readonly state?: SceneActorState;
+  readonly takingOver?: boolean;
+  readonly repoDisplayName?: string;
+  readonly machineId?: string;
+  readonly workspaceLabel?: string;
+}
+
+export type RouteNoticeKind = "direct" | "unadopted" | "taking_over" | "unknown" | "ambiguous";
+
+export interface RouteFeedback {
+  readonly kind: RouteNoticeKind;
+  readonly alias?: string;
+  readonly actorId?: string;
+  readonly title?: string;
+  readonly text?: string;
+  readonly suggestions?: readonly string[];
+  readonly seq?: number;
+}
+
+/** Formats a composer draft for `@alias ` insertion or follow-up fill (shared with Task 6). */
+export function formatMentionDraft(alias: string, tail = ""): string {
+  const cleanTail = tail.trim();
+  return cleanTail === "" ? `@${bareAliasName(alias)} ` : `@${bareAliasName(alias)} ${cleanTail} `;
+}
+
+function bareAliasName(alias: string): string {
+  return alias.trim().replace(/^@+/, "");
+}
+
+interface MentionToken {
+  readonly start: number;
+  readonly query: string;
+}
+
+function mentionTokenAt(text: string, cursor: number): MentionToken | null {
+  const match = /(?:^|\s)@([a-z0-9_-]*)$/i.exec(text.slice(0, cursor));
+  if (match === null) return null;
+  const query = match[1] ?? "";
+  return { start: cursor - query.length - 1, query };
+}
+
+function candidateBadge(candidate: AliasCandidate): { text: string; badgeClass: string; textClass: string } {
+  if (candidate.takingOver || candidate.state === "taking_over") {
+    return { text: "接管中", badgeClass: "border-warn", textClass: "text-warn" };
+  }
+  if (candidate.adoptionMode === "readonly_external") {
+    return { text: "只读", badgeClass: "border-edge-strong", textClass: "text-ink-dim" };
+  }
+  if (candidate.adoptionMode === "adopted_external") {
+    return { text: "已认领", badgeClass: "border-positive", textClass: "text-positive" };
+  }
+  return { text: "受管", badgeClass: "border-accent", textClass: "text-accent" };
+}
+
+function candidateDotClass(candidate: AliasCandidate): string {
+  if (candidate.takingOver || candidate.state === "taking_over") return "bg-warn";
+  if (candidate.state === "working") return "bg-positive";
+  if (candidate.state === "waiting_decision") return "bg-warn";
+  if (candidate.state === "blocked") return "bg-danger";
+  return "bg-ink-faint";
+}
+
+export interface HubAssistantPanelProps {
   readonly assistantName: string;
   readonly engineLabel: string;
   readonly gateEvents: readonly HubGateEventLine[];
@@ -66,6 +134,15 @@ interface HubAssistantPanelProps {
   readonly onSend: () => void;
   readonly onCancel?: () => void;
   readonly onQuickChip?: (text: string) => void;
+  /** Candidates projected from SceneActorIR by the host (Task 6). */
+  readonly aliasCandidates?: readonly AliasCandidate[];
+  /** Called with the bare alias (no leading `@`) after a mention is inserted. */
+  readonly onMentionSelect?: (alias: string) => void;
+  readonly routeNotice?: RouteFeedback;
+  /** Inline claim-and-send for a readonly external target; receives bare alias. */
+  readonly onAdoptAndSend?: (alias: string) => void;
+  /** Follow-up fill callback; receives bare alias. */
+  readonly onFollowUpAlias?: (alias: string) => void;
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -129,9 +206,280 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     if (seq === 0 || seq === lastFocusSeq) return;
     lastFocusSeq = seq;
     restoreComposerFocus();
+    const end = untracked(() => props.draft.length);
+    setTimeout(() => {
+      composerInput?.setSelection(end, end);
+      cursorPos.set(end);
+    }, 0);
   });
 
   const detailMode = () => props.detailMode === true;
+
+  const cursorPos = signal<number | null>(null);
+  const mentionIndex = signal(0);
+  const dismissedToken = signal<string | null>(null);
+  const routePulseMotion = createMotion();
+
+  const composerCursor = () => Math.min(cursorPos() ?? props.draft.length, props.draft.length);
+  const mentionToken = (): MentionToken | null =>
+    mentionTokenAt(props.draft, composerCursor());
+  const mentionItems = (): readonly AliasCandidate[] => {
+    const token = mentionToken();
+    if (token === null) return [];
+    const query = token.query.toLowerCase();
+    return (props.aliasCandidates ?? []).filter((candidate) => {
+      const alias = bareAliasName(candidate.alias).toLowerCase();
+      return (
+        query === "" ||
+        alias.includes(query) ||
+        (candidate.duty ?? "").toLowerCase().includes(query) ||
+        (candidate.id ?? "").toLowerCase().includes(query)
+      );
+    });
+  };
+  const activeMentionIndex = () => {
+    const items = mentionItems();
+    if (items.length === 0) return 0;
+    return Math.min(mentionIndex(), items.length - 1);
+  };
+  const mentionOpen = () => {
+    const token = mentionToken();
+    return (
+      token !== null &&
+      mentionItems().length > 0 &&
+      dismissedToken() !== `${token.start}:${token.query}`
+    );
+  };
+
+  const insertMention = (candidate: AliasCandidate) => {
+    const token = mentionToken();
+    if (token === null) return;
+    const bare = bareAliasName(candidate.alias);
+    if (bare === "") return;
+    const inserted = `@${bare} `;
+    const next =
+      props.draft.slice(0, token.start) + inserted + props.draft.slice(composerCursor());
+    const nextCursor = token.start + inserted.length;
+    cursorPos.set(nextCursor);
+    mentionIndex.set(0);
+    props.onChangeDraft(next);
+    restoreComposerFocus();
+    setTimeout(() => {
+      composerInput?.setSelection(nextCursor, nextCursor);
+    }, 0);
+    props.onMentionSelect?.(bare);
+  };
+
+  const moveMention = (delta: number) => {
+    const length = mentionItems().length;
+    if (length === 0) return;
+    mentionIndex.set((activeMentionIndex() + delta + length) % length);
+  };
+
+  effect(() => {
+    if (props.routeNotice?.kind !== "direct") return;
+    void routePulseMotion.play("pulse");
+  });
+  effect(() => () => routePulseMotion.stop());
+
+  effect(() => {
+    if (!mentionOpen()) return;
+    return keymap.bind(
+      {
+        up: () => moveMention(-1),
+        down: () => moveMention(1),
+        enter: () => {
+          const candidate = mentionItems()[activeMentionIndex()];
+          if (candidate !== undefined) insertMention(candidate);
+        },
+        escape: () => {
+          const token = mentionToken();
+          if (token !== null) dismissedToken.set(`${token.start}:${token.query}`);
+        },
+      },
+      { when: "always" },
+    );
+  });
+
+  const fillComposer = (text: string) => {
+    props.onChangeDraft(text);
+    cursorPos.set(text.length);
+    restoreComposerFocus();
+    setTimeout(() => {
+      composerInput?.setSelection(text.length, text.length);
+    }, 0);
+  };
+
+  const followUpAlias = (bare: string) => {
+    if (props.onFollowUpAlias !== undefined) props.onFollowUpAlias(bare);
+    else fillComposer(formatMentionDraft(bare, "跟进"));
+  };
+
+  const renderRouteNotice = () => {
+    const notice = props.routeNotice;
+    if (notice === undefined) return null;
+    const bare = bareAliasName(notice.alias ?? "");
+    const tag = notice.kind === "taking_over" ? "taking-over" : notice.kind;
+    const fallbackTitle = (): string => {
+      switch (notice.kind) {
+        case "direct":
+          return bare ? `已送达 @${bare}` : "已直发送至目标";
+        case "unadopted":
+          return `已拦截：@${bare} 尚未认领（只读）`;
+        case "taking_over":
+          return `已暂缓发送至 @${bare}`;
+        case "unknown":
+          return bare ? `未发送：找不到 @${bare}` : "未发送：未找到目标别名";
+        case "ambiguous":
+          return `未发送：@${bare} 存在多个匹配目标`;
+      }
+    };
+    const fallbackText = (): string => {
+      switch (notice.kind) {
+        case "direct":
+          return "已写入协作记录并触发画布脉冲。";
+        case "unadopted":
+          return "外部终端默认只读，禁止盲写。认领后可立即发送。";
+        case "taking_over":
+          return "对方正在被接管，已暂缓发送（TAKING_OVER 保护，写入 0 次）。";
+        case "unknown":
+          return "不会猜测目标，避免误发。请从候选列表选择明确的 @别名。";
+        case "ambiguous":
+          return "无法确定唯一目标，不会猜测发送对象。请补充完整别名或仓库名后重试。";
+      }
+    };
+    const suggestions = (
+      notice.suggestions ??
+      (notice.kind === "unknown"
+        ? (props.aliasCandidates ?? []).slice(0, 3).map((candidate) => bareAliasName(candidate.alias))
+        : [])
+    ).filter((item) => bareAliasName(item) !== "");
+    const toneClass =
+      notice.kind === "direct"
+        ? "border-accent bg-bubble"
+        : notice.kind === "unadopted" || notice.kind === "taking_over"
+          ? "border-warn bg-surface"
+          : "border-danger bg-surface";
+
+    return (
+      <View
+        testID={`route-notice-${tag}`}
+        accessibilityLiveRegion="polite"
+        style={notice.kind === "direct" ? routePulseMotion.style : undefined}
+        class={`gap-2 rounded-(--radius-md) border px-2.5 py-2 ${toneClass}`}
+      >
+        <View class="flex-row items-center justify-between gap-2">
+          <Text testID="route-notice-title" class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink">
+            {notice.title ?? fallbackTitle()}
+          </Text>
+          {notice.kind === "direct" ? (
+            <View
+              testID="route-notice-pulse"
+              accessibilityLabel="协作脉冲已触发"
+              class="h-2 w-2 shrink-0 rounded-(--radius-full) bg-accent"
+            />
+          ) : null}
+        </View>
+        <Text testID="route-notice-text" class="text-(length:--text-label) text-ink-dim">
+          {notice.text ?? fallbackText()}
+        </Text>
+        {notice.kind === "unadopted" && bare !== "" ? (
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button
+              testID="route-adopt-and-send"
+              onPress={() => props.onAdoptAndSend?.(bare)}
+              class={`min-h-7 items-center justify-center rounded-(--radius-sm) bg-accent px-2.5 py-0.5 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-primary-ink">认领后发送</Text>
+            </Button>
+          </View>
+        ) : null}
+        {notice.kind === "taking_over" && bare !== "" ? (
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Button
+              testID="route-follow-up-alias"
+              onPress={() => followUpAlias(bare)}
+              class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-0.5 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) text-accent">{`@${bare} 跟进`}</Text>
+            </Button>
+          </View>
+        ) : null}
+        {(notice.kind === "unknown" || notice.kind === "ambiguous") && suggestions.length > 0 ? (
+          <View testID="route-notice-suggestions" class="flex-row flex-wrap items-center gap-1.5">
+            {suggestions.map((item) => {
+              const suggestionBare = bareAliasName(item);
+              return (
+                <Button
+                  testID={`route-suggest-${suggestionBare}`}
+                  onPress={() => fillComposer(`@${suggestionBare} `)}
+                  class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2 py-0.5 ${focusRing}`}
+                >
+                  <Text class="text-(length:--text-label) text-accent">{`@${suggestionBare}`}</Text>
+                </Button>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
+  const renderMentionMenu = () => {
+    if (!mentionOpen()) return null;
+    const items = mentionItems();
+    const activeIdx = activeMentionIndex();
+    return (
+      <View
+        testID="hub-mention-menu"
+        role="listbox"
+        accessibilityLabel="目标候选列表"
+        class="max-h-64 gap-0.5 rounded-(--radius-md) border border-edge-strong bg-surface p-1"
+      >
+        <View class="flex-row items-center justify-between px-2 py-1">
+          <Text class="text-(length:--text-label) text-ink-faint">选择目标</Text>
+          <Text class="text-(length:--text-label) text-ink-faint">↑↓ · Enter · Esc</Text>
+        </View>
+        {items.map((candidate, index) => {
+          const bare = bareAliasName(candidate.alias);
+          const badge = candidateBadge(candidate);
+          const meta = [candidate.id, candidate.repoDisplayName, candidate.workspaceLabel || candidate.machineId]
+            .filter((part): part is string => typeof part === "string" && part.trim() !== "")
+            .join(" · ");
+          const active = index === activeIdx;
+          return (
+            <Button
+              testID={`mention-candidate-${bare}`}
+              accessibilityState={{ selected: active }}
+              onPress={() => insertMention(candidate)}
+              class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left ${active ? "bg-surface-raised border border-accent" : "border border-transparent"}`}
+            >
+              <View class="w-full flex-row items-center gap-2">
+                <View
+                  testID={`mention-dot-${bare}`}
+                  class={`h-2 w-2 shrink-0 rounded-(--radius-full) ${candidateDotClass(candidate)}`}
+                />
+                <Text class="text-(length:--text-label) font-semibold text-accent">{`@${bare}`}</Text>
+                <View class={`rounded-(--radius-full) border bg-surface px-1.5 py-0.5 ${badge.badgeClass}`}>
+                  <Text class={`text-(length:--text-label) font-semibold ${badge.textClass}`}>
+                    {badge.text}
+                  </Text>
+                </View>
+              </View>
+              <Text testID={`mention-duty-${bare}`} class="w-full text-(length:--text-label) text-ink-dim">
+                {candidate.duty || "未填写职责"}
+              </Text>
+              {meta !== "" ? (
+                <Text testID={`mention-meta-${bare}`} class="w-full text-(length:--text-label) text-ink-faint">
+                  {meta}
+                </Text>
+              ) : null}
+            </Button>
+          );
+        })}
+      </View>
+    );
+  };
 
   const timelineItems = (): readonly HubTimelineItem[] => {
     if (props.timeline !== undefined) return orderedTimeline(props.timeline);
@@ -524,7 +872,9 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
       </Scroll>
 
       {/* Composer */}
-      <View class="gap-2 border-t border-edge bg-surface-raised px-3 py-2.5">
+      <View class="relative gap-2 border-t border-edge bg-surface-raised px-3 py-2.5">
+        {renderRouteNotice()}
+        {renderMentionMenu()}
         {props.quickChips && props.quickChips.length > 0 && props.onQuickChip ? (
           <View testID="hub-quick-chips" class="flex-row flex-wrap gap-1.5">
             {props.quickChips.map((chip, index) => (
@@ -556,8 +906,17 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
             readonly={Boolean(props.sending)}
             placeholder={`对${props.assistantName}说说你的想法或偏好……`}
             class="min-h-[44px] w-full px-1 py-1 text-(length:--text-copy) text-ink"
-            onChange={(event) => props.onChangeDraft(event.value)}
-            onFocus={() => composerFocused.set(true)}
+            onChange={(event) => {
+              cursorPos.set(event.value.length);
+              mentionIndex.set(0);
+              dismissedToken.set(null);
+              props.onChangeDraft(event.value);
+            }}
+            onSelectionChange={(event) => cursorPos.set(event.start)}
+            onFocus={() => {
+              composerFocused.set(true);
+              if (cursorPos() === null) cursorPos.set(props.draft.length);
+            }}
             onBlur={() => composerFocused.set(false)}
             onCompositionChange={(event) => composing.set(event.composing)}
             onSubmit={send}
