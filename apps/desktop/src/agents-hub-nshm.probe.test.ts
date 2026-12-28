@@ -1,6 +1,13 @@
 import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type { FrameView, ReclaimProofView } from "agents-hub";
+import type {
+  ContractView,
+  FrameView,
+  ProfileBindingView,
+  ReclaimProofView,
+  RecoveryClass,
+  TrustFailureReason,
+} from "agents-hub";
 import { resolve } from "path";
 
 const TARGET_TIMEOUT_MS = 60_000;
@@ -81,3 +88,81 @@ test(
   },
   TARGET_TIMEOUT_MS,
 );
+
+test("the real 0.5.1 agents-hub surface exposes new contract/profile fields, recovery and trust enums, and static refusal helpers", () => {
+  const contract: ContractView = {
+    profile: "agentic",
+    approvalTimeoutMs: 5_000,
+    persistSession: true,
+  };
+  const nullableContract: ContractView = {
+    profile: "agentic",
+    approvalTimeoutMs: null,
+    persistSession: null,
+  };
+  expect(contract.approvalTimeoutMs).toBe(5_000);
+  expect(contract.persistSession).toBe(true);
+  expect(nullableContract.approvalTimeoutMs).toBe(null);
+  expect(nullableContract.persistSession).toBe(null);
+
+  const binding: ProfileBindingView = {} as ProfileBindingView;
+  const capabilityFlags: (boolean | null | undefined)[] = [
+    binding.supportsMultimodal,
+    binding.supportsSteering,
+    binding.supportsSandboxPolicy,
+    binding.supportsInstructions,
+    binding.supportsMaxTurns,
+    binding.supportsSessionEnv,
+    binding.supportsSetModel,
+    binding.supportsInteractiveApproval,
+  ];
+  expect(capabilityFlags.length).toBe(8);
+
+  const recoveryClasses: RecoveryClass[] = [
+    "retry",
+    "caller_action",
+    "external_action",
+    "permanent",
+  ];
+  expect(recoveryClasses.length).toBe(4);
+
+  const trustReasons: TrustFailureReason[] = [
+    "unreadable",
+    "not_regular_file",
+    "not_executable",
+    "world_writable",
+    "foreign_owner",
+    "identity_unobservable",
+    "identity_changed",
+    "shebang_chain_too_deep",
+    "shebang_line_too_long",
+    "shebang_not_utf8",
+    "empty_shebang",
+    "shebang_not_absolute",
+    "dacl_unreadable",
+    "untrusted_dacl",
+    "untrusted_owner",
+    "unsupported_platform",
+  ];
+  expect(trustReasons).toContain("world_writable");
+
+  // Positive cases
+  expect(AgentsHub.refusalRetryable({ code: "RATE_LIMITED" })).toBe(true);
+  expect(AgentsHub.refusalRetryable({ code: "QUOTA_EXCEEDED" })).toBe(false);
+  expect(AgentsHub.refusalRecoveryClass({ code: "RATE_LIMITED" })).toBe("retry");
+  expect(AgentsHub.refusalRecoveryClass({ code: "INVALID_INPUT" })).toBe("caller_action");
+  expect(AgentsHub.refusalRecoveryClass({ code: "NOT_INSTALLED" })).toBe("external_action");
+  expect(AgentsHub.refusalRecoveryClass({ code: "HANDLE_CLOSED" })).toBe("permanent");
+  expect(
+    AgentsHub.refusalTrustReason({ code: "UNTRUSTED_FILE", trustReason: "world_writable" }),
+  ).toBe("world_writable");
+
+  // Negative cases
+  expect(AgentsHub.refusalTrustReason({ code: "UNTRUSTED_FILE" })).toBe(null);
+  expect(
+    AgentsHub.refusalTrustReason({ code: "RATE_LIMITED", trustReason: "world_writable" }),
+  ).toBe(null);
+  expect(AgentsHub.refusalTrustReason(new Error("x"))).toBe(null);
+  expect(AgentsHub.refusalRetryable(new Error("x"))).toBe(false);
+  expect(AgentsHub.refusalRecoveryClass(new Error("x"))).toBe("permanent");
+});
