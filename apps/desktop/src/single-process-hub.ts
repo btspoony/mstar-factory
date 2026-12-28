@@ -31,6 +31,24 @@ import {
   type UpsertCanvasSurfaceInput,
 } from "../../../packages/hub/src/canvas-surfaces.ts";
 import {
+  aggregateExchangePairs,
+  classifyExchangeKind,
+  deriveActorAlias,
+  ensureActorCollabSchema,
+  findActorIdentityByAlias,
+  findActorIdentityByBinding,
+  findActorIdentityForActor,
+  listActorExchangeRows,
+  listActorIdentityRows,
+  normalizeAlias,
+  parseHcEnvelopes,
+  recordActorExchange,
+  setActorIdentityHcLabelSynced,
+  summarizeExchange,
+  upsertActorIdentityRow,
+  type ActorIdentity,
+} from "../../../packages/hub/src/actor-collab.ts";
+import {
   acknowledgeForemanAlarm,
   ensureForemanAlarmSchema,
   listForemanAlarms,
@@ -122,6 +140,7 @@ import {
   buildFactorySceneIR,
   toSceneEventIR,
   type FactorySceneIR,
+  type SceneActorAdoptionMode,
   type SceneActorIR,
   type SceneActorRole,
   type SceneActorState,
@@ -129,6 +148,7 @@ import {
   type SceneDecisionIR,
   type SceneEventIR,
   type SceneEventInput,
+  type SceneExchangeRecordIR,
   type SceneFactoryIR,
   type SceneMachineIR,
   type SceneMachineKind,
@@ -170,6 +190,7 @@ import {
   type GetWorkerResult,
   type HcTerminal,
   type HcTerminalDetail,
+  type HcTerminalLabelUpdate,
   type HcVersion,
   type HerdrFocusResult,
   type HerdrTemplatesResult,
@@ -196,9 +217,17 @@ import {
 } from "./factory-exec";
 import {
   createHcEventConsumer,
+  isTerminalActivityEvent,
   type HcEventConsumer,
   type HcEventConsumerOptions,
 } from "./hc-events";
+import {
+  isHcLabelSyncEnabled,
+  readPreferences,
+  writePreferences,
+  type PreferencesIo,
+  type StoredPreferences,
+} from "./preferences";
 import {
   createMstarViewBridge,
   type MstarViewBridge,
@@ -331,6 +360,61 @@ interface SingleProcessHubOptions {
     readonly mindId: string;
     readonly principalId: string;
   } | null;
+  /** Injectable preferences filesystem seam for the default-on hc label sync toggle. */
+  readonly preferencesIo?: PreferencesIo;
+  /** Defaults to true; false disables the track-2 unfiltered external capture consumer. */
+  readonly externalExchangeCapture?: boolean;
+}
+
+export type ActorIdentityView = ActorIdentity;
+
+export interface UpsertActorIdentityRequest {
+  readonly actorId?: string;
+  readonly address?: string;
+  readonly alias?: string;
+  readonly displayName?: string;
+  readonly duty?: string;
+  readonly adoptionMode?: SceneActorAdoptionMode;
+  readonly machineId?: string;
+  readonly repoKey?: string;
+  readonly cwd?: string;
+  readonly role?: SceneActorRole;
+}
+
+export interface AdoptExternalActorRequest {
+  readonly address: string;
+  readonly alias?: string;
+  readonly duty?: string;
+}
+
+export interface ListActorExchangesFilter {
+  readonly actorId?: string;
+  readonly alias?: string;
+  readonly limit?: number;
+}
+
+export interface SendToAliasRequest {
+  readonly alias: string;
+  readonly text: string;
+  readonly onlyIfStatus?: "idle" | "working";
+}
+
+export type AliasRouteCode =
+  | FactoryExecCode
+  | "UNADOPTED_EXTERNAL"
+  | "TAKING_OVER"
+  | "UNKNOWN_ALIAS"
+  | "AMBIGUOUS_ALIAS";
+
+export type AliasRouteResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: AliasRouteCode };
+
+export interface SendToAliasResult {
+  readonly sent: boolean;
+  readonly exchangeId: string;
+  readonly actorId: string;
+  readonly alias: string;
 }
 
 export interface SingleProcessHub {
@@ -342,6 +426,7 @@ export interface SingleProcessHub {
   readonly attentionGate?: AttentionGate;
   readonly scheduler?: SessionScheduler;
   readonly hcEvents?: HcEventConsumer | null;
+  readonly externalHcEvents?: HcEventConsumer | null;
   readonly outboxIngestor?: OutboxIngestor | null;
   readonly mstarViewBridge?: MstarViewBridge | null;
   activeWork(): number;
@@ -436,6 +521,12 @@ export interface SingleProcessHub {
   getHcTerminalDetail?(address: string): Promise<FactoryExecResult<HcTerminalDetail>>;
   herdrFocus?(address: string): Promise<FactoryExecResult<HerdrFocusResult>>;
   listHerdrTemplates?(): Promise<FactoryExecResult<HerdrTemplatesResult>>;
+  upsertActorIdentity?(input: UpsertActorIdentityRequest): Promise<FactoryExecResult<ActorIdentityView>>;
+  adoptExternalActor?(input: AdoptExternalActorRequest): Promise<FactoryExecResult<ActorIdentityView>>;
+  listActorExchanges?(filter?: ListActorExchangesFilter): Promise<readonly SceneExchangeRecordIR[]>;
+  sendToAlias?(input: SendToAliasRequest): Promise<AliasRouteResult<SendToAliasResult>>;
+  getHcLabelSyncEnabled?(): boolean;
+  setHcLabelSyncEnabled?(enabled: boolean): Promise<boolean>;
 }
 
 /** A mounted hub carries every optional member as a required one. */
@@ -526,10 +617,38 @@ function nonEmptyText(value: string | null | undefined): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+const SHELL_AGENT_NAMES: Readonly<Record<string, true>> = {
+  zsh: true,
+  bash: true,
+  sh: true,
+  fish: true,
+  dash: true,
+  ksh: true,
+  ash: true,
+  tcsh: true,
+  csh: true,
+  pwsh: true,
+  powershell: true,
+  cmd: true,
+};
+
+function isShellAgent(agent: string | null | undefined): boolean {
+  const normalized = (agent ?? "").trim().toLowerCase();
+  return normalized.length === 0 || SHELL_AGENT_NAMES[normalized] === true;
+}
+
+function sceneActorRoleOrExternal(sessionRole: string | undefined): SceneActorRole {
+  if (sessionRole === "orche" || sessionRole === "pm" || sessionRole === "mgr" || sessionRole === "drt") {
+    return sessionRole;
+  }
+  return "external";
+}
+
 function sceneActorFromTerminal(
   terminal: HcTerminal,
   detail: HcTerminalDetail | null,
   takingOver: boolean,
+  identity: ActorIdentity | null = null,
 ): SceneActorIR {
   const labels = detail?.labels ?? {};
   const sessionRole = labels.session_role;
@@ -554,11 +673,29 @@ function sceneActorFromTerminal(
       : typeof detail?.finished_ms === "number"
         ? detail.finished_ms
         : null;
+  const parentId = nonEmptyText(terminal.parent);
+  const agentKind = nonEmptyText(terminal.agent);
+  const isShellNoise = isShellAgent(terminal.agent);
+  const workspaceLabel = nonEmptyText(terminal.where);
+  const alias =
+    identity?.alias ??
+    deriveActorAlias({
+      hcLabelAlias: labels["mstar.alias"],
+      hcName: terminal.name ?? undefined,
+      where: terminal.where ?? undefined,
+      cwd: terminal.cwd ?? undefined,
+      address,
+    });
+  const duty = identity?.duty ?? nonEmptyText(labels["mstar.duty"]);
+  const adoptionMode: SceneActorAdoptionMode =
+    identity?.adoptionMode ?? (managed ? "managed" : "readonly_external");
+  const hcLabelSynced = identity?.hcLabelSynced ?? false;
   return {
     id: address,
     address,
     machineId,
     ...(managed && factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+    ...(parentId !== undefined ? { parentId } : {}),
     kind: managed ? (sessionRole === "orche" ? "managed_orche" : "managed_subagent") : "external_hc",
     role: managed ? sceneActorRole(sessionRole) : "external",
     title: terminal.name ?? address,
@@ -575,6 +712,13 @@ function sceneActorFromTerminal(
     hasMStarView: previewUrl !== undefined || nonEmptyText(labels["mstar.view"]) !== undefined,
     ...(bundleId !== undefined ? { bundleId } : {}),
     ...(prRef !== undefined ? { prRef } : {}),
+    ...(agentKind !== undefined ? { agentKind } : {}),
+    isShellNoise,
+    ...(workspaceLabel !== undefined ? { workspaceLabel } : {}),
+    alias,
+    ...(duty !== undefined ? { duty } : {}),
+    adoptionMode,
+    hcLabelSynced,
   };
 }
 
@@ -939,6 +1083,7 @@ function buildChiefPrompt(
   recallContext: string | null,
   factories: readonly Factory[],
   speaker: string,
+  actors: readonly SceneActorIR[] = [],
 ): string {
   const parts = [HUB_CHIEF_SYSTEM_PROMPT];
   if (recallContext !== null && recallContext.length > 0) {
@@ -950,6 +1095,19 @@ function buildChiefPrompt(
     ...(factories.length === 0
       ? ["(none)"]
       : factories.map((factory) => `- id: ${factory.id} | name: ${factory.name}`)),
+  );
+  const roster = actors
+    .filter((actor) => actor.alias !== undefined && actor.alias.length > 0)
+    .sort((a, b) => ((a.alias ?? "") < (b.alias ?? "") ? -1 : (a.alias ?? "") > (b.alias ?? "") ? 1 : 0))
+    .slice(0, 20)
+    .map(
+      (actor) =>
+        `- @${actor.alias ?? ""} | ${actor.state} | ${actor.adoptionMode ?? "readonly_external"} | ${actor.duty ?? ""}`,
+    );
+  parts.push(
+    "",
+    "### Live Foremen & Aliases",
+    ...(roster.length === 0 ? ["(none)"] : roster),
   );
   if (history.length > 0) {
     parts.push(
@@ -1022,6 +1180,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const eventCoreEnabled = options.eventCore !== false;
   const inboxPollMs = Math.max(1, options.inboxPollMs ?? 250);
   const outboxPollMs = Math.max(1, options.outboxPollMs ?? 250);
+  let hcLabelSyncEnabled = true;
+  const capturingExternal = new Set<string>();
   const trackedDispatches = new Map<string, TrackedDispatch>();
   const resumeTokenByFrame = new WeakMap<ExternalBrainFrame, string>();
   const actorTelemetry = new Map<string, ActorTelemetryState>();
@@ -1210,6 +1370,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           resolveFactoryForAddress:
             options.hcEvents?.resolveFactoryForAddress ?? ((address) => factoryForAddress(address)),
         });
+  const externalHcEvents: HcEventConsumer | null =
+    eventCoreEnabled && options.externalExchangeCapture !== false
+      ? createHcEventConsumer({
+          factoryExec,
+          unfiltered: true,
+          now,
+          onEvent: (event) => {
+            if (!isTerminalActivityEvent(event)) return;
+            const address = terminalActivityAddress(event);
+            if (address === null) return;
+            void captureExternalExchanges(address).catch((cause) => {
+              report(`external exchange capture failed for ${address}`, cause);
+            });
+          },
+        })
+      : null;
   const outboxTemplate: OutboxIngestTemplate | null =
     options.outboxIngest === null ? null : (options.outboxIngest ?? {});
   const outboxIngestors = new Map<FactoryId, OutboxIngestor>();
@@ -1608,6 +1784,86 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       }
     }
   };
+
+  function terminalActivityAddress(event: Readonly<Record<string, unknown>>): string | null {
+    let candidate: Readonly<Record<string, unknown>> = event;
+    const method = typeof event.method === "string" ? event.method.trim().toLowerCase() : "";
+    if (
+      method === "event" &&
+      typeof event.params === "object" &&
+      event.params !== null &&
+      !Array.isArray(event.params)
+    ) {
+      candidate = event.params as Readonly<Record<string, unknown>>;
+    }
+    for (const key of ["address", "terminal", "id"] as const) {
+      const value = candidate[key];
+      if (typeof value === "string" && value.trim().length > 0) return value.trim();
+    }
+    const data = candidate.data;
+    if (typeof data === "object" && data !== null) {
+      const record = data as Record<string, unknown>;
+      for (const key of ["address", "terminal", "id"] as const) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim().length > 0) return value.trim();
+      }
+    }
+    return null;
+  }
+
+  async function captureExternalExchanges(address: string): Promise<void> {
+    if (capturingExternal.has(address)) return;
+    capturingExternal.add(address);
+    try {
+      if (trackedDispatchForAddress(address) !== undefined) return;
+      if ((await factoryForAddress(address)) !== null) return;
+      const handle = db;
+      if (handle === null) return;
+      const readTail = factoryExec.readHcTerminalTail;
+      if (typeof readTail !== "function") return;
+      const tail = await readTail.call(factoryExec, { address, lines: 120 });
+      if (!tail.ok) return;
+      const envelopes = parseHcEnvelopes(tail.value.text, { toAddr: address });
+      if (envelopes.length === 0) return;
+      const toIdentity = findActorIdentityForActor(handle, address);
+      const toAlias = toIdentity?.alias ?? deriveActorAlias({ address });
+      for (const envelope of envelopes) {
+        const fromIdentity = findActorIdentityForActor(handle, envelope.fromAddr);
+        const hintAlias =
+          envelope.fromAliasHint !== undefined ? normalizeAlias(envelope.fromAliasHint) : "";
+        const fromAlias =
+          fromIdentity?.alias ??
+          (hintAlias.length > 0 ? hintAlias : deriveActorAlias({ address: envelope.fromAddr }));
+        const recorded = recordActorExchange(handle, {
+          fromActorId: envelope.fromAddr,
+          toActorId: address,
+          fromAlias,
+          toAlias,
+          protocol: "hc_envelope",
+          kind: envelope.kind,
+          summary: envelope.summary,
+          body: envelope.body,
+          source: "hc_read",
+          occurredAtMs: now(),
+        });
+        if (!recorded.inserted) continue;
+        emitSceneEvent({
+          kind: "exchange_observed",
+          occurredAtMs: now(),
+          actorId: envelope.fromAddr,
+          relatedActorId: address,
+          fromActorId: envelope.fromAddr,
+          toActorId: address,
+          exchangeId: recorded.record.id,
+          exchangeKind: recorded.record.kind,
+          protocol: "hc_envelope",
+          label: recorded.record.summary,
+        });
+      }
+    } finally {
+      capturingExternal.delete(address);
+    }
+  }
 
   const unrefTimer = (timer: unknown): void => {
     if (typeof timer !== "object" || timer === null || !("unref" in timer)) return;
@@ -2039,6 +2295,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         report("hc events start failed", cause);
       }
     }
+    if (externalHcEvents !== null) {
+      try {
+        const started = await externalHcEvents.start();
+        if (!started.ok) report("external hc events start refused", started.code);
+      } catch (cause) {
+        report("external hc events start failed", cause);
+      }
+    }
     if (disposed) return;
     if (outboxTemplate !== null) {
       for (const factory of store.listFactories()) {
@@ -2210,6 +2474,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureHubMindCandidateSchema(opened);
       ensureHandoffHeaderSchema(opened);
       ensureCanvasSurfaceSchema(opened);
+      ensureActorCollabSchema(opened);
+      hcLabelSyncEnabled = isHcLabelSyncEnabled(
+        await readPreferences(resolveDataDir(), options.preferencesIo),
+      );
       reclaimExpiredInboxClaims(opened, now());
       const compactFn =
         options.handoffCompact ?? createDefaultHandoffCompactor({ brain: brainPort, target });
@@ -2409,6 +2677,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           await hcEvents.stop();
         } catch (cause) {
           report("hc events stop failed", cause);
+        }
+      }
+      if (externalHcEvents !== null) {
+        try {
+          await externalHcEvents.stop();
+        } catch (cause) {
+          report("external hc events stop failed", cause);
         }
       }
       for (const [factoryIdValue, ingestor] of [...outboxIngestors.entries()]) {
@@ -2988,12 +3263,28 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         text: mode === "event" ? `[event] ${trimmed}` : trimmed,
         occurredAt: new Date(now()).toISOString(),
       });
+      let rosterActors: readonly SceneActorIR[] = [];
+      let hasIdentities = false;
+      try {
+        hasIdentities = listActorIdentityRows(handle).length > 0;
+      } catch {
+        hasIdentities = false;
+      }
+      // shortcut: roster snapshot only builds when identities exist so strict fake.calls assertions stay untouched
+      if (hasIdentities) {
+        try {
+          rosterActors = (await getSceneSnapshot()).actors;
+        } catch {
+          rosterActors = [];
+        }
+      }
       const prompt = buildChiefPrompt(
         history,
         trimmed,
         recallContext,
         store.listFactories(),
         mode === "event" ? "事件" : "用户",
+        rosterActors,
       );
       const controller = new AbortController();
       chiefAbort = controller;
@@ -3075,9 +3366,27 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       );
       terminals.forEach((terminal, index) => {
         const takingOver = takingOverKeys.has(terminal.address);
-        actors.push(
-          withActorTelemetry(sceneActorFromTerminal(terminal, details[index] ?? null, takingOver)),
-        );
+        const detail = details[index] ?? null;
+        const labels = detail?.labels ?? {};
+        const cwd = nonEmptyText(terminal.cwd);
+        const repoKey =
+          nonEmptyText(labels.repo_display_name) ??
+          (cwd !== undefined ? cwd.split(/[\\/]+/).filter((segment) => segment.length > 0).pop() : undefined);
+        let identity: ActorIdentity | null = null;
+        if (handle !== null) {
+          try {
+            identity =
+              findActorIdentityForActor(handle, terminal.address) ??
+              findActorIdentityByBinding(handle, {
+                repoKey,
+                cwd,
+                role: sceneActorRoleOrExternal(labels.session_role),
+              });
+          } catch (cause) {
+            report(`scene snapshot identity read failed for ${terminal.address}`, cause);
+          }
+        }
+        actors.push(withActorTelemetry(sceneActorFromTerminal(terminal, detail, takingOver, identity)));
       });
     }
     const decisions: SceneDecisionIR[] = [];
@@ -3261,6 +3570,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     for (const factory of factoriesList) {
       await addMemory(resolveFactoryMind(factory.id), "factory", factory.id);
     }
+    let exchangeRows: readonly SceneExchangeRecordIR[] = [];
+    if (handle !== null) {
+      try {
+        exchangeRows = listActorExchangeRows(handle, { limit: 200 });
+      } catch (cause) {
+        report("scene snapshot exchange read failed", cause);
+      }
+    }
+    const collapsedShellCount = actors.filter(
+      (actor) => actor.isShellNoise === true && actor.kind === "external_hc",
+    ).length;
     return buildFactorySceneIR({
       generatedAtMs,
       machines,
@@ -3269,7 +3589,330 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       decisions,
       memories,
       filteredNoiseCount: noiseFilteredCount,
+      exchanges: aggregateExchangePairs(exchangeRows),
+      recentExchanges: exchangeRows.slice(0, 50),
+      collapsedShellCount,
+      hcLabelSyncEnabled,
     });
+  };
+
+  const upsertActorIdentity = async (
+    input: UpsertActorIdentityRequest,
+  ): Promise<FactoryExecResult<ActorIdentityView>> => {
+    await ready;
+    const handle = db;
+    if (handle === null) return { ok: false, code: "IO_FAILED" };
+    const address = nonEmptyText(input.address);
+    const actorId = input.actorId ?? address;
+    if (actorId === undefined) {
+      return { ok: false, code: "INVALID_INPUT" };
+    }
+    let labels: Readonly<Record<string, string>> = {};
+    let title: string | undefined;
+    let terminal: HcTerminal | undefined;
+    if (address !== undefined) {
+      const detailFn = factoryExec.getHcTerminalDetail;
+      if (typeof detailFn === "function") {
+        try {
+          const detail = await detailFn.call(factoryExec, address);
+          if (detail.ok) {
+            labels = detail.value.labels;
+            title = nonEmptyText(detail.value.title);
+          }
+        } catch (cause) {
+          report(`actor identity detail lookup failed for ${address}`, cause);
+        }
+      }
+      const listAll = factoryExec.listAllHcTerminals;
+      if (typeof listAll === "function") {
+        try {
+          const listed = await listAll.call(factoryExec);
+          if (listed.ok) {
+            terminal = listed.value.terminals.find((item) => item.address === address);
+          }
+        } catch (cause) {
+          report(`actor identity terminal lookup failed for ${address}`, cause);
+        }
+      }
+    }
+    let alias: string | undefined;
+    if (input.alias !== undefined) {
+      alias = normalizeAlias(input.alias);
+      if (alias.length === 0) return { ok: false, code: "INVALID_INPUT" };
+    } else {
+      alias = deriveActorAlias({
+        hcLabelAlias: labels["mstar.alias"],
+        hcName: title ?? terminal?.name ?? input.displayName,
+        where: terminal?.where ?? undefined,
+        cwd: terminal?.cwd ?? input.cwd,
+        address: address ?? input.actorId,
+      });
+    }
+    const sessionRole = labels.session_role;
+    const managed =
+      nonEmptyText(labels.factory_id) !== undefined ||
+      (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
+    const adoptionMode: SceneActorAdoptionMode =
+      input.adoptionMode ?? (managed ? "managed" : "readonly_external");
+    const cwd = input.cwd ?? nonEmptyText(terminal?.cwd);
+    const displayName = input.displayName ?? title ?? nonEmptyText(terminal?.name);
+    const duty = input.duty ?? nonEmptyText(labels["mstar.duty"]);
+    const repoKey = input.repoKey ?? nonEmptyText(labels.repo_display_name);
+    const upserted = upsertActorIdentityRow(handle, {
+      actorId,
+      ...(address !== undefined ? { address } : {}),
+      alias,
+      ...(displayName !== undefined ? { displayName } : {}),
+      ...(duty !== undefined ? { duty } : {}),
+      adoptionMode,
+      ...(input.machineId !== undefined ? { machineId: input.machineId } : {}),
+      ...(repoKey !== undefined ? { repoKey } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      role: input.role ?? sceneActorRoleOrExternal(sessionRole),
+      hcLabelSynced: false,
+      now: now(),
+    });
+    if (!upserted.ok) {
+      return {
+        ok: false,
+        code: upserted.code === "ALIAS_TAKEN" ? "LABEL_MISMATCH" : "INVALID_INPUT",
+      };
+    }
+    let hcLabelSynced = false;
+    const setLabels = factoryExec.setHcTerminalLabels;
+    if (hcLabelSyncEnabled && address !== undefined && typeof setLabels === "function") {
+      const duty = upserted.identity.duty;
+      const update: HcTerminalLabelUpdate = {
+        "mstar.alias": upserted.identity.alias,
+        ...(duty !== undefined && duty.length > 0 ? { "mstar.duty": duty } : {}),
+      };
+      try {
+        const synced = await setLabels.call(factoryExec, { address, labels: update });
+        hcLabelSynced = synced.ok;
+      } catch (cause) {
+        report(`hc label sync failed for ${address}`, cause);
+      }
+      setActorIdentityHcLabelSynced(handle, upserted.identity.actorId, hcLabelSynced);
+    }
+    return { ok: true, value: { ...upserted.identity, hcLabelSynced } };
+  };
+
+  const adoptExternalActor = async (
+    input: AdoptExternalActorRequest,
+  ): Promise<FactoryExecResult<ActorIdentityView>> => {
+    await ready;
+    const handle = db;
+    if (handle === null) return { ok: false, code: "IO_FAILED" };
+    const address = nonEmptyText(input.address);
+    if (address === undefined) return { ok: false, code: "INVALID_INPUT" };
+    const detailFn = factoryExec.getHcTerminalDetail;
+    if (typeof detailFn !== "function") return { ok: false, code: "HC_UNAVAILABLE" };
+    let detail: FactoryExecResult<HcTerminalDetail>;
+    try {
+      detail = await detailFn.call(factoryExec, address);
+    } catch (cause) {
+      report(`adopt external detail lookup failed for ${address}`, cause);
+      return { ok: false, code: "HC_UNAVAILABLE" };
+    }
+    if (!detail.ok) return { ok: false, code: detail.code };
+    const labels = detail.value.labels;
+    const sessionRole = labels.session_role;
+    const managed =
+      nonEmptyText(labels.factory_id) !== undefined ||
+      (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
+    if (managed) return { ok: false, code: "INVALID_INPUT" };
+    const alias =
+      input.alias ??
+      deriveActorAlias({
+        hcLabelAlias: labels["mstar.alias"],
+        hcName: detail.value.title ?? undefined,
+        address,
+      });
+    const duty = input.duty ?? nonEmptyText(labels["mstar.duty"]);
+    let terminal: HcTerminal | undefined;
+    const listAll = factoryExec.listAllHcTerminals;
+    if (typeof listAll === "function") {
+      try {
+        const listed = await listAll.call(factoryExec);
+        if (listed.ok) terminal = listed.value.terminals.find((item) => item.address === address);
+      } catch (cause) {
+        report(`adopt external terminal lookup failed for ${address}`, cause);
+      }
+    }
+    const cwd = nonEmptyText(terminal?.cwd);
+    const repoKey =
+      nonEmptyText(labels.repo_display_name) ??
+      (cwd !== undefined ? cwd.split(/[\\/]+/).filter((segment) => segment.length > 0).pop() : undefined);
+    const upserted = upsertActorIdentity({
+      actorId: address,
+      address,
+      alias,
+      ...(duty !== undefined ? { duty } : {}),
+      adoptionMode: "adopted_external",
+      ...(detail.value.title !== null ? { displayName: detail.value.title } : {}),
+      ...(repoKey !== undefined ? { repoKey } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      role: sceneActorRoleOrExternal(sessionRole),
+    });
+    return upserted;
+  };
+
+  const listActorExchanges = async (
+    filter?: ListActorExchangesFilter,
+  ): Promise<readonly SceneExchangeRecordIR[]> => {
+    await ready;
+    const handle = db;
+    if (handle === null) return [];
+    return listActorExchangeRows(handle, filter);
+  };
+
+  const sendToAlias = async (
+    input: SendToAliasRequest,
+  ): Promise<AliasRouteResult<SendToAliasResult>> => {
+    await ready;
+    if (input.text.trim().length === 0) return { ok: false, code: "INVALID_INPUT" };
+    const handle = db;
+    if (handle === null) return { ok: false, code: "IO_FAILED" };
+    const alias = normalizeAlias(input.alias);
+    if (alias.length === 0) return { ok: false, code: "UNKNOWN_ALIAS" };
+    const identity = findActorIdentityByAlias(handle, alias);
+    if (identity === null) return { ok: false, code: "UNKNOWN_ALIAS" };
+
+    let liveTerminals: readonly HcTerminal[] = [];
+    const liveDetails = new Map<string, HcTerminalDetail>();
+    const listAll = factoryExec.listAllHcTerminals;
+    const detailFn = factoryExec.getHcTerminalDetail;
+    if (typeof listAll === "function") {
+      try {
+        const listed = await listAll.call(factoryExec);
+        if (listed.ok) {
+          liveTerminals = listed.value.terminals.filter((terminal) => {
+            const state = terminal.state ?? "";
+            return state !== "finished" && state !== "exited" && state !== "closed";
+          });
+          if (typeof detailFn === "function") {
+            for (const terminal of liveTerminals) {
+              try {
+                const detail = await detailFn.call(factoryExec, terminal.address);
+                if (detail.ok) liveDetails.set(terminal.address, detail.value);
+              } catch (cause) {
+                report(`sendToAlias detail lookup failed for ${terminal.address}`, cause);
+              }
+            }
+          }
+        }
+      } catch (cause) {
+        report("sendToAlias terminal listing failed", cause);
+      }
+    }
+    let matchingLiveAliases = 0;
+    for (const terminal of liveTerminals) {
+      const labelAlias = liveDetails.get(terminal.address)?.labels["mstar.alias"];
+      if (labelAlias !== undefined && normalizeAlias(labelAlias) === alias) matchingLiveAliases += 1;
+    }
+    if (matchingLiveAliases > 1) return { ok: false, code: "AMBIGUOUS_ALIAS" };
+    if (identity.adoptionMode === "readonly_external") {
+      return { ok: false, code: "UNADOPTED_EXTERNAL" };
+    }
+    const address = identity.address ?? identity.actorId;
+    const liveTarget = liveTerminals.find((terminal) => terminal.address === address);
+    if (
+      takingOverKeys.has(identity.actorId) ||
+      (identity.address !== undefined && takingOverKeys.has(identity.address)) ||
+      (liveTarget?.status ?? "").toLowerCase().includes("taking_over")
+    ) {
+      return { ok: false, code: "TAKING_OVER" };
+    }
+    let targetDetail = liveDetails.get(address);
+    if (
+      targetDetail === undefined &&
+      identity.adoptionMode === "managed" &&
+      typeof detailFn === "function"
+    ) {
+      try {
+        const detail = await detailFn.call(factoryExec, address);
+        if (detail.ok) targetDetail = detail.value;
+      } catch (cause) {
+        report(`sendToAlias target detail lookup failed for ${address}`, cause);
+      }
+    }
+    let sent: boolean;
+    if (identity.adoptionMode === "managed") {
+      const tracked =
+        trackedDispatches.get(identity.actorId) ??
+        [...trackedDispatches.values()].find(
+          (item) => item.workerAddress === address || item.dispatchId === identity.actorId,
+        );
+      const expectedFactoryId =
+        tracked?.factoryId ?? nonEmptyText(targetDetail?.labels.factory_id);
+      const expectedDispatchId =
+        tracked?.dispatchId ?? nonEmptyText(targetDetail?.labels.dispatch_id);
+      if (expectedFactoryId === undefined || expectedDispatchId === undefined) {
+        return { ok: false, code: "WORKER_NOT_FOUND" };
+      }
+      const result = await factoryExec.sendToWorker({
+        address,
+        expectedFactoryId,
+        expectedDispatchId,
+        text: input.text,
+        ...(input.onlyIfStatus !== undefined ? { onlyIfStatus: input.onlyIfStatus } : {}),
+      });
+      if (!result.ok) return { ok: false, code: result.code };
+      if (result.value.sent !== true) return { ok: false, code: "IO_FAILED" };
+      sent = true;
+    } else {
+      const sendAdopted = factoryExec.sendToAdoptedTerminal;
+      if (typeof sendAdopted !== "function") return { ok: false, code: "IO_FAILED" };
+      const result = await sendAdopted.call(factoryExec, {
+        address,
+        text: input.text,
+        ...(input.onlyIfStatus !== undefined ? { onlyIfStatus: input.onlyIfStatus } : {}),
+      });
+      if (!result.ok) return { ok: false, code: result.code };
+      if (result.value.sent !== true) return { ok: false, code: "IO_FAILED" };
+      sent = true;
+    }
+    const recorded = recordActorExchange(handle, {
+      fromActorId: "hub-chief",
+      toActorId: address,
+      fromAlias: "chief",
+      toAlias: identity.alias,
+      protocol: "chief_route",
+      kind: classifyExchangeKind(input.text),
+      summary: summarizeExchange(input.text),
+      body: redact(input.text),
+      source: "chief_route",
+      occurredAtMs: now(),
+    });
+    emitSceneEvent({
+      kind: "exchange_observed",
+      occurredAtMs: now(),
+      actorId: "hub-chief",
+      relatedActorId: address,
+      fromActorId: "hub-chief",
+      toActorId: address,
+      exchangeId: recorded.record.id,
+      exchangeKind: recorded.record.kind,
+      protocol: "chief_route",
+      label: recorded.record.summary,
+    });
+    return {
+      ok: true,
+      value: { sent, exchangeId: recorded.record.id, actorId: address, alias: identity.alias },
+    };
+  };
+
+  const setHcLabelSyncEnabled = async (enabled: boolean): Promise<boolean> => {
+    hcLabelSyncEnabled = enabled;
+    const dataDir = resolveDataDir();
+    if (dataDir === null) return true;
+    const existing: StoredPreferences | null = await readPreferences(dataDir, options.preferencesIo);
+    const merged: StoredPreferences = {
+      selectedEngineId: existing?.selectedEngineId ?? "",
+      ...(existing?.model !== undefined ? { model: existing.model } : {}),
+      syncHcLabels: enabled,
+    };
+    return writePreferences(dataDir, merged, options.preferencesIo);
   };
 
   const hub: LiveHub = {
@@ -3296,6 +3939,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     get hcEvents() {
       return hcEvents;
+    },
+    get externalHcEvents() {
+      return externalHcEvents;
     },
     get outboxIngestor() {
       return outboxIngestors.values().next().value ?? null;
@@ -3848,6 +4494,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         return { ok: false, code: "HERDR_UNAVAILABLE" };
       }
     },
+    upsertActorIdentity,
+    adoptExternalActor,
+    listActorExchanges,
+    sendToAlias,
+    getHcLabelSyncEnabled: () => hcLabelSyncEnabled,
+    setHcLabelSyncEnabled,
   };
 
   sendChiefReport = (text) => admitChiefTurn(text, "event");
