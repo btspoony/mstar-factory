@@ -5,6 +5,8 @@ import type {
   FactoryClusterItem,
 } from "./console-state-v3";
 import type { MindcoreCandidateItem, MindcoreNodeSnapshot } from "./console-state-ports";
+import { bossMachineLabel } from "./console-state-copy";
+import type { SceneActorAdoptionMode } from "./components/scene-ir-contract";
 import type {
   FactorySceneIR,
   PetCue,
@@ -428,6 +430,155 @@ export function petCueFromSceneEvent(event: SceneEventIR | null, fallback?: PetC
   if (event === null) return fallback ?? idleCue();
   const kind = mappedCueKind(event);
   return kind === null ? (fallback ?? idleCue()) : cueForKind(kind, event);
+}
+
+const SHELL_AGENT_KINDS: Readonly<Record<string, true>> = {
+  zsh: true,
+  bash: true,
+  sh: true,
+  fish: true,
+  shell: true,
+};
+
+export interface SceneAliasCandidate {
+  readonly alias: string;
+  readonly id: string;
+  readonly duty?: string;
+  readonly adoptionMode?: SceneActorAdoptionMode;
+  readonly state: SceneActorState;
+  readonly takingOver: boolean;
+  readonly repoDisplayName?: string;
+  readonly machineId: string;
+  readonly workspaceLabel?: string;
+}
+
+function bareSceneAlias(value: string | undefined): string {
+  return (value ?? "").trim().replace(/^@+/, "");
+}
+
+function isShellNoiseSceneActor(actor: SceneActorIR): boolean {
+  if (actor.isShellNoise === true) return true;
+  const kind = (actor.agentKind ?? "").trim().toLowerCase();
+  return kind !== "" && SHELL_AGENT_KINDS[kind] === true;
+}
+
+function isAttentionSceneActor(actor: SceneActorIR): boolean {
+  return (
+    actor.takingOver ||
+    actor.state === "taking_over" ||
+    actor.state === "waiting_decision" ||
+    actor.state === "blocked"
+  );
+}
+
+function sceneRootActorId(ir: FactorySceneIR, actorId: string): string {
+  const byId = new Map(ir.actors.map((actor) => [actor.id, actor]));
+  let current = byId.get(actorId);
+  const visited = new Set<string>();
+  while (current !== undefined && current.parentId !== undefined && !visited.has(current.id)) {
+    visited.add(current.id);
+    const parent = byId.get(current.parentId);
+    if (parent === undefined) break;
+    current = parent;
+  }
+  return current?.id ?? actorId;
+}
+
+/** Projects `@alias` autocomplete candidates from a scene snapshot. */
+export function aliasCandidatesFromScene(ir: FactorySceneIR): readonly SceneAliasCandidate[] {
+  const candidates: SceneAliasCandidate[] = [];
+  for (const actor of ir.actors) {
+    const alias = bareSceneAlias(actor.alias);
+    if (alias === "") continue;
+    candidates.push({
+      alias,
+      id: actor.id,
+      ...(actor.duty !== undefined && actor.duty.trim() !== "" ? { duty: actor.duty } : {}),
+      ...(actor.adoptionMode !== undefined ? { adoptionMode: actor.adoptionMode } : {}),
+      state: actor.state,
+      takingOver: actor.takingOver,
+      ...(actor.repoDisplayName !== undefined && actor.repoDisplayName.trim() !== ""
+        ? { repoDisplayName: actor.repoDisplayName }
+        : {}),
+      machineId: actor.machineId,
+      workspaceLabel: actor.workspaceLabel ?? bossMachineLabel(actor.machineId, false),
+    });
+  }
+  return candidates.sort((a, b) => a.alias.localeCompare(b.alias));
+}
+
+export interface SceneAttentionSummary {
+  readonly count: number;
+  readonly foremanIds: readonly string[];
+  readonly drillTargetId: string | null;
+}
+
+/** Counts Level 0 attention Foremen (own or sub-team attention) plus unattached decisions. */
+export function sceneAttentionSummary(ir: FactorySceneIR): SceneAttentionSummary {
+  const level0 = ir.actors.filter((actor) => {
+    if (isShellNoiseSceneActor(actor)) return false;
+    const parentId = actor.parentId?.trim() ?? "";
+    return parentId === "" || parentId === actor.id || !ir.actors.some((item) => item.id === parentId);
+  });
+  const hasAttentionChild = (id: string): boolean =>
+    ir.actors.some(
+      (actor) => actor.id !== id && actor.parentId === id && !isShellNoiseSceneActor(actor) && isAttentionSceneActor(actor),
+    );
+  const attentionForemen = level0.filter(
+    (actor) => isAttentionSceneActor(actor) || hasAttentionChild(actor.id),
+  );
+  const foremanIds = attentionForemen.map((actor) => actor.id);
+  const foremanSet = new Set(foremanIds);
+  const extraDecisionIds: string[] = [];
+  for (const decision of ir.decisions) {
+    if (decision.actorId === undefined) {
+      extraDecisionIds.push(decision.id);
+      continue;
+    }
+    if (!foremanSet.has(sceneRootActorId(ir, decision.actorId))) extraDecisionIds.push(decision.id);
+  }
+  const drillTargetId =
+    attentionForemen.find((actor) => hasAttentionChild(actor.id))?.id ?? foremanIds[0] ?? null;
+  return {
+    count: foremanIds.length + extraDecisionIds.length,
+    foremanIds,
+    drillTargetId,
+  };
+}
+
+/** Keeps only attention Foremen (with their sub-teams and folded shells) for focus mode. */
+export function focusSceneIrForAttention(ir: FactorySceneIR): FactorySceneIR {
+  const summary = sceneAttentionSummary(ir);
+  if (summary.count === 0) return ir;
+  const foremanSet = new Set(summary.foremanIds);
+  const kept = new Set<string>();
+  for (const actor of ir.actors) {
+    if (foremanSet.has(actor.id) || isShellNoiseSceneActor(actor)) kept.add(actor.id);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const actor of ir.actors) {
+      if (kept.has(actor.id)) continue;
+      if (actor.parentId !== undefined && kept.has(actor.parentId)) {
+        kept.add(actor.id);
+        changed = true;
+      }
+    }
+  }
+  const actors = ir.actors.filter((actor) => kept.has(actor.id));
+  const exchanges = ir.exchanges?.filter(
+    (pair) => kept.has(pair.actorAId) && kept.has(pair.actorBId),
+  );
+  const recentExchanges = ir.recentExchanges?.filter(
+    (record) => kept.has(record.fromActorId) && kept.has(record.toActorId),
+  );
+  return {
+    ...ir,
+    actors,
+    ...(exchanges !== undefined ? { exchanges } : {}),
+    ...(recentExchanges !== undefined ? { recentExchanges } : {}),
+  };
 }
 
 export function petCueFromSceneEvents(events: readonly SceneEventIR[], fallback?: PetCue): PetCue {

@@ -1,8 +1,11 @@
 import { expect, test } from "nsh/test";
 import {
+  HC_LABEL_SYNC_UNAVAILABLE_NOTICE,
+  attentionLocateLabel,
   bossMachineLabel,
   bossRoleLabel,
   bossStatusLabel,
+  exchangeCategoryLabel,
   navTabLabel,
   stripMstarIntentBlock,
 } from "./console-state-copy";
@@ -165,4 +168,28 @@ test("FORBIDDEN_UI_COPY covers legacy, spec-leak and jargon terms without false 
   ]) {
     expect(findForbiddenUiCopy(clean)).toEqual([]);
   }
+});
+
+test("attention bar, exchange category and hc label sync helpers keep R-COPY-MINIMAL copy", () => {
+  expect(attentionLocateLabel(2)).toBe("2 项需关注 · 点击定位");
+  expect(attentionLocateLabel(0)).toBe("0 项需关注 · 全部平稳");
+  expect(attentionLocateLabel(-3)).toBe("0 项需关注 · 全部平稳");
+  const labels = [
+    attentionLocateLabel(2),
+    attentionLocateLabel(0),
+    HC_LABEL_SYNC_UNAVAILABLE_NOTICE,
+    ...(["sync", "verdict", "task", "report", "memo", "question"] as const).map(exchangeCategoryLabel),
+  ];
+  expect(labels).toEqual([
+    "2 项需关注 · 点击定位",
+    "0 项需关注 · 全部平稳",
+    "当前连接暂不支持切换 hc label 同步开关。",
+    "同步",
+    "结论",
+    "任务",
+    "结论",
+    "同步",
+    "核验",
+  ]);
+  expect(findForbiddenUiCopy(labels.join("\n"))).toEqual([]);
 });

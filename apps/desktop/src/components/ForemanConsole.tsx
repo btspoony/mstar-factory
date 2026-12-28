@@ -23,26 +23,36 @@ import {
 import {
   createDefaultV3Ports,
   isFactoryMindConnected,
+  readHcLabelSyncEnabled,
+  type AdoptExternalActorInput,
   type CanonicalLeafRoleId,
+  type AliasRouteResult,
+  type CollabHubExtensions,
   type ConsoleViewId,
   type DynamicSurfaceContext,
   type LeafRoleOverride,
+  type ListActorExchangesFilter,
   type MindcoreAdoptPreview,
   type MindcoreNodeSnapshot,
   type RoleCardConfig,
   type RoleCardId,
+  type SendToAliasRequest,
+  type UpsertActorIdentityInput,
   type V3UiPorts,
   type WorkTemplateSnapshot,
 } from "../console-state-ports";
 import {
   DEFAULT_ASSISTANT_NAME,
+  aliasRouteOutcomeKind,
   buildGateEventLines,
   createDefaultWorkTemplateSnapshot,
   hydratePinnedCanvasSurfaces,
   normalizeAssistantName,
+  parseAliasMention,
   projectContextSegments,
   projectFactoryClusters,
   projectL2Cards,
+  type AliasMentionDirective,
   type CanvasNodeItem,
   type CanvasNodeRealDetails,
   type FactoryClusterItem,
@@ -50,23 +60,40 @@ import {
   type HydratedCanvasSurface,
   type L2ResolvedRecord,
 } from "../console-state-v3";
-import { bossMachineLabel, bossRoleLabel, bossStatusLabel, navTabLabel, stripMstarIntentBlock } from "../console-state-copy";
+import {
+  HC_LABEL_SYNC_UNAVAILABLE_NOTICE,
+  attentionLocateLabel,
+  bossMachineLabel,
+  bossRoleLabel,
+  bossStatusLabel,
+  navTabLabel,
+  stripMstarIntentBlock,
+} from "../console-state-copy";
 import {
   PET_CUE_LABELS,
   actorTakeoverKeys,
+  aliasCandidatesFromScene,
+  focusSceneIrForAttention,
   formatSceneElapsed,
   hydrateMindsFromScene,
   petCueFromSceneEvent,
   projectSceneIr,
+  sceneAttentionSummary,
 } from "../console-state-scene";
 import type {
   PetCue,
   FactorySceneIR,
   SceneActorIR,
   SceneEventIR,
+  SceneExchangePairIR,
   SceneRefusalNoticeIR,
 } from "./scene-ir-contract";
-import { sceneRendererById, type SceneRenderActions } from "./SceneRenderer";
+import {
+  dashboardSubCanvasActorId,
+  sceneRendererById,
+  subCanvasRootActorId,
+  type SceneRenderActions,
+} from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
 import {
@@ -98,9 +125,11 @@ import { DynamicSurfaceSlot } from "./DynamicSurfaceSlot";
 import { EngineSwitcher } from "./EngineSwitcher";
 import {
   HubAssistantPanel,
+  formatMentionDraft,
   type HubAssistantL1Item,
   type HubAssistantUserItem,
   type HubTimelineItem,
+  type RouteFeedback,
 } from "./HubAssistantPanel";
 import { HubSettingsView } from "./HubSettingsView";
 import { ListFallbackView } from "./ListFallbackView";
@@ -112,7 +141,11 @@ import {
   type MemoryPanelScope,
 } from "./MemoryPanel";
 import { ModelDrawer } from "./ModelDrawer";
-import { NodeInspectorDrawer, refusalLayer1Copy } from "./NodeInspectorDrawer";
+import {
+  NodeInspectorDrawer,
+  refusalLayer1Copy,
+  type NodeInspectorDrawerTab,
+} from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
 import { RepoMountPanel } from "./RepoMountPanel";
 import { DEFAULT_PET_SKIN_RENDERER, DEFAULT_PET_THEMES } from "./pet-skin";
@@ -153,7 +186,7 @@ export interface ForemanConsoleProps {
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
 }
 
-interface SceneHubExtensions {
+interface SceneHubExtensions extends CollabHubExtensions {
   getSceneSnapshot?: () => Promise<FactorySceneIR>;
   subscribeSceneEvents?: (listener: (event: SceneEventIR) => void) => () => void;
   setTakingOver?: (
@@ -165,6 +198,10 @@ interface SceneHubExtensions {
   ) => Promise<{ readonly ok: boolean; readonly value?: { readonly created_ms?: number | null } }>;
   getLatestRefusal?: () => SceneRefusalNoticeIR | null;
   clearLatestRefusal?: () => void;
+  steerActor?: (
+    actorId: string,
+    prompt: string,
+  ) => Promise<{ readonly ok: boolean; readonly code?: string; readonly value?: { readonly sent?: boolean } }>;
 }
 
 const MAX_DETAIL_WORKERS_PER_LOAD = 24;
@@ -368,10 +405,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const drawerMode = signal<"node" | "memory" | null>(null);
   const inspectorMode = signal<"brief" | "mind">("brief");
+  const drawerTab = signal<NodeInspectorDrawerTab>("brief");
+  const selectedExchangePair = signal<SceneExchangePairIR | null>(null);
   const selectedNodeId = signal<string | null>(null);
   const externalInspectedNode = signal<CanvasNodeItem | null>(null);
   const selectedMindFactoryId = signal<string | null>(null);
   const inspectorActionNotice = signal<string | null>(null);
+  const routeNotice = signal<RouteFeedback | null>(null);
+  const hcLabelSyncEnabled = signal(true);
+  const consoleFocusAttention = signal(false);
+  const collabFlowEnabled = signal(true);
+  const reduceMotionEnabled = signal(false);
 
   const contextModalOpen = signal(false);
   const hubDraft = signal("");
@@ -426,6 +470,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   let modelLoadSeq = 0;
   let localMsgSeq = 0;
   let localSceneEventSeq = 0;
+  let routeNoticeSeq = 0;
   let lastPetJumpSeq = untracked(() => props.petJumpSeq?.() ?? 0);
 
   const assistantName = () =>
@@ -471,6 +516,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (stale() || props.hub !== hub || snapshot === null) return false;
       untracked(() => {
         sceneSnapshot.set(snapshot);
+        if (snapshot.hcLabelSyncEnabled !== undefined) {
+          hcLabelSyncEnabled.set(snapshot.hcLabelSyncEnabled);
+        }
         if (snapshot.memories.length > 0) {
           mindsByFactory.set(hydrateMindsFromScene(snapshot.memories, mindsByFactory()));
         }
@@ -737,6 +785,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       hubReady.set(false);
       hubFailed.set(false);
       inspectorActionNotice.set(null);
+      drawerTab.set("brief");
+      selectedExchangePair.set(null);
+      routeNotice.set(null);
+      consoleFocusAttention.set(false);
+      collabFlowEnabled.set(true);
+      reduceMotionEnabled.set(false);
+      dashboardSubCanvasActorId.set(null);
+      hcLabelSyncEnabled.set(readHcLabelSyncEnabled(hub as unknown as SceneHubExtensions | null));
     });
     if (hub === null) {
       untracked(() => {
@@ -1578,6 +1634,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const openInspector = (nodeId: string, mode: "brief" | "mind"): void => {
     externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
+    selectedExchangePair.set(null);
     if (mode === "mind" && (nodeId === "hub" || nodeId === "mind:hub")) {
       selectedMindFactoryId.set("hub");
       selectedNodeId.set(null);
@@ -1599,6 +1656,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       selectedNodeId.set(null);
       memoryScope.set(scopeKey);
       inspectorMode.set("mind");
+      drawerTab.set("mind");
       drawerMode.set("memory");
       if (cluster !== null) {
         foreman.set(selectFactory(foreman(), cluster.id));
@@ -1614,6 +1672,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           selectedNodeId.set(nodeId);
           selectedMindFactoryId.set(cluster.id);
           inspectorMode.set("brief");
+          drawerTab.set("brief");
           drawerMode.set("node");
           foreman.set(selectFactory(foreman(), cluster.id));
           activeView.set("canvas");
@@ -1629,6 +1688,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       selectedMindFactoryId.set(fallbackCluster.id);
       selectedNodeId.set(fallbackCluster.lanes[0]?.orche.id ?? null);
       inspectorMode.set(fallbackCluster.lanes.length > 0 ? "brief" : "mind");
+      drawerTab.set(fallbackCluster.lanes.length > 0 ? "brief" : "mind");
       drawerMode.set("node");
       foreman.set(selectFactory(foreman(), fallbackCluster.id));
       activeView.set("canvas");
@@ -1636,7 +1696,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
   };
 
-  const openExternalActorInspector = (actor: SceneActorIR): void => {
+  const synthesizeNodeFromActor = (actor: SceneActorIR): CanvasNodeItem => {
     const status: CanvasNodeItem["status"] =
       actor.state === "blocked"
         ? "blocked"
@@ -1645,7 +1705,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           : actor.state === "waiting_decision" || actor.state === "taking_over"
             ? "attention"
             : "running";
-    const node: CanvasNodeItem = {
+    return {
       id: actor.id,
       factoryId: actor.factoryId || actor.machineId,
       parentId: null,
@@ -1669,11 +1729,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       snippet: actor.snippet ?? "",
       diff: actor.diffSummary ?? "",
     };
+  };
+
+  const openExternalActorInspector = (actor: SceneActorIR): void => {
+    const node = synthesizeNodeFromActor(actor);
     externalInspectedNode.set(node);
     selectedNodeId.set(node.id);
     selectedMindFactoryId.set(actor.factoryId ?? null);
     inspectorMode.set("brief");
     inspectorActionNotice.set(null);
+    selectedExchangePair.set(null);
+    drawerTab.set("brief");
     drawerMode.set("node");
     activeView.set("canvas");
     if (isNarrow()) hubOpen.set(false);
@@ -1751,6 +1817,253 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     await loadSnapshot(hub, isDisposed);
   };
 
+
+  const nextRouteNoticeSeq = (): number => {
+    routeNoticeSeq += 1;
+    return routeNoticeSeq;
+  };
+
+  const setRouteFailure = (alias: string, code: string): void => {
+    const kind = aliasRouteOutcomeKind(code);
+    routeNotice.set({ kind, alias, seq: nextRouteNoticeSeq() });
+    if (kind === "unadopted") composerStatus.set(`@${alias} 尚未认领，只读保护已拦截。`);
+    else if (kind === "taking_over") composerStatus.set(`@${alias} 正在被接管，已暂缓发送。`);
+    else if (kind === "ambiguous") composerStatus.set(`@${alias} 存在多个匹配目标，未发送。`);
+    else composerStatus.set(`未找到 @${alias}，未发送。`);
+  };
+
+  const recordExchangePulse = (actorId: string | undefined, exchangeId: string, alias: string): void => {
+    const ir = sceneIr();
+    const actorById = new Map(ir.actors.map((actor) => [actor.id, actor]));
+    const rootIdOf = (id: string): string => {
+      let current = actorById.get(id);
+      const visited = new Set<string>();
+      while (current !== undefined && current.parentId !== undefined && !visited.has(current.id)) {
+        visited.add(current.id);
+        const parent = actorById.get(current.parentId);
+        if (parent === undefined) break;
+        current = parent;
+      }
+      return current?.id ?? id;
+    };
+    const targetId =
+      actorId !== undefined && actorById.has(actorId)
+        ? actorId
+        : ir.actors.find((actor) => (actor.alias ?? "").trim().replace(/^@+/, "").toLowerCase() === alias)?.id;
+    const targetRootId = targetId !== undefined ? rootIdOf(targetId) : undefined;
+    const peer = ir.actors.find(
+      (actor) =>
+        actor.isShellNoise !== true &&
+        actor.id !== targetId &&
+        actor.parentId === undefined &&
+        rootIdOf(actor.id) !== targetRootId,
+    )?.id ?? ir.actors.find(
+      (actor) =>
+        actor.isShellNoise !== true &&
+        actor.id !== targetId &&
+        rootIdOf(actor.id) !== targetRootId,
+    )?.id;
+    const pulseEvent: SceneEventIR = {
+      id: `local-exchange-${++localSceneEventSeq}`,
+      kind: "exchange_observed",
+      occurredAtMs: Date.now(),
+      ...(peer !== undefined ? { fromActorId: peer } : {}),
+      ...(targetId !== undefined ? { toActorId: targetId } : { actorId: alias }),
+      exchangeId,
+      exchangeKind: "task",
+      protocol: "chief_route",
+    };
+    const hub = props.hub;
+    const hasHubSubscription =
+      hub !== null && typeof (hub as unknown as SceneHubExtensions).subscribeSceneEvents === "function";
+    untracked(() => {
+      if (hasHubSubscription) {
+        hubSceneEvents.set([...hubSceneEvents(), pulseEvent].slice(-50));
+      } else {
+        localSceneEvents.set([...localSceneEvents(), pulseEvent].slice(-50));
+      }
+    });
+  };
+
+  const applyDirectAliasRoute = async (
+    hub: SingleProcessHub,
+    alias: string,
+    actorId: string,
+    exchangeId: string,
+  ): Promise<void> => {
+    hubDraft.set("");
+    routeNotice.set({ kind: "direct", alias, actorId, seq: nextRouteNoticeSeq() });
+    composerStatus.set(`已送达 @${alias}`);
+    recordExchangePulse(actorId, exchangeId, alias);
+    await refreshSceneSnapshot(hub, isDisposed);
+  };
+
+  const sendAliasMessage = async (
+    hub: SingleProcessHub,
+    alias: string,
+    text: string,
+  ): Promise<boolean> => {
+    const extensions = hub as unknown as SceneHubExtensions;
+    const sendToAlias = extensions.sendToAlias;
+    if (typeof sendToAlias !== "function") {
+      const actor = sceneIr().actors.find(
+        (item) => (item.alias ?? "").trim().replace(/^@+/, "").toLowerCase() === alias,
+      );
+      const steer = extensions.steerActor;
+      if (actor === undefined || typeof steer !== "function") return false;
+      try {
+        const result = await steer.call(hub, actor.id, text);
+        if (disposed || props.hub !== hub) return true;
+        if (result.ok && result.value?.sent !== false) {
+          await applyDirectAliasRoute(hub, alias, actor.id, `steer-${Date.now()}`);
+        } else {
+          setRouteFailure(alias, result.code ?? "UNKNOWN_ALIAS");
+        }
+      } catch {
+        if (!disposed && props.hub === hub) composerStatus.set("发送未完成，请稍后重试");
+      }
+      return true;
+    }
+    try {
+      const result: AliasRouteResult = await sendToAlias.call(hub, { alias, text } satisfies SendToAliasRequest);
+      if (disposed || props.hub !== hub) return true;
+      if (result.ok) {
+        await applyDirectAliasRoute(hub, alias, result.value.actorId, result.value.exchangeId);
+      } else {
+        setRouteFailure(alias, result.code);
+      }
+    } catch {
+      if (!disposed && props.hub === hub) composerStatus.set("发送未完成，请稍后重试");
+    }
+    return true;
+  };
+
+  const adoptAndSendAlias = async (alias: string): Promise<void> => {
+    const hub = props.hub;
+    if (hub === null) {
+      composerStatus.set("当前未连接团队，无法认领外部终端。");
+      return;
+    }
+    const extensions = hub as unknown as SceneHubExtensions;
+    const adopt = extensions.adoptExternalActor;
+    if (typeof adopt !== "function") {
+      composerStatus.set("当前连接暂不支持认领外部终端。");
+      return;
+    }
+    const actor = sceneIr().actors.find(
+      (item) => (item.alias ?? "").trim().replace(/^@+/, "").toLowerCase() === alias,
+    );
+    const address = actor?.address ?? alias;
+    const input: AdoptExternalActorInput = {
+      address,
+      alias,
+      ...(actor?.duty !== undefined && actor.duty.trim() !== "" ? { duty: actor.duty } : {}),
+    };
+    try {
+      const adopted = await adopt.call(hub, input);
+      if (disposed || props.hub !== hub) return;
+      if (!adopted.ok) {
+        composerStatus.set(`@${alias} 认领未完成，请稍后重试。`);
+        return;
+      }
+    } catch {
+      if (!disposed && props.hub === hub) composerStatus.set(`@${alias} 认领未完成，请稍后重试。`);
+      return;
+    }
+    const text = hubDraft().trim();
+    if (typeof extensions.sendToAlias !== "function" || text === "") {
+      composerStatus.set(`已认领 @${alias}，可以继续发送。`);
+      await refreshSceneSnapshot(hub, isDisposed);
+      return;
+    }
+    await sendAliasMessage(hub, alias, text);
+  };
+
+  const fillAssistantDraft = (text: string, status: string): void => {
+    hubDraft.set(text);
+    composerStatus.set(status);
+    hubOpen.set(true);
+    focusComposerSeq.set(focusComposerSeq() + 1);
+  };
+
+  const handleMentionActor = (alias: string): void => {
+    const bare = alias.trim().replace(/^@+/, "");
+    if (bare === "") return;
+    fillAssistantDraft(formatMentionDraft(bare, "跟进"), `已填入 @${bare} 跟进指令，确认后发送`);
+  };
+
+  const handleQuickAtMention = (actorId: string): void => {
+    const actor = sceneIr().actors.find((item) => item.id === actorId);
+    const bare =
+      (actor?.alias ?? "").trim().replace(/^@+/, "") ||
+      (actor?.title ?? actorId).trim().replace(/^@+/, "");
+    if (bare === "") return;
+    fillAssistantDraft(formatMentionDraft(bare), `已填入 @${bare}，确认后发送`);
+  };
+
+  const changeHcLabelSync = async (enabled: boolean): Promise<void> => {
+    const hub = props.hub;
+    const setEnabled = hub ? (hub as unknown as SceneHubExtensions).setHcLabelSyncEnabled : undefined;
+    if (hub === null || typeof setEnabled !== "function") {
+      settingsNotice.set(HC_LABEL_SYNC_UNAVAILABLE_NOTICE);
+      return;
+    }
+    settingsNotice.set(null);
+    try {
+      const applied = await setEnabled.call(hub, enabled);
+      if (disposed || props.hub !== hub) return;
+      hcLabelSyncEnabled.set(typeof applied === "boolean" ? applied : enabled);
+    } catch {
+      if (disposed || props.hub !== hub) return;
+      settingsNotice.set("hc label 同步开关更新未完成，请稍后重试。");
+    }
+  };
+
+  const handleUpdateActorIdentity = async (input: {
+    readonly actorId: string;
+    readonly alias: string;
+    readonly duty: string;
+  }): Promise<void> => {
+    const hub = props.hub;
+    const upsert = hub ? (hub as unknown as SceneHubExtensions).upsertActorIdentity : undefined;
+    if (hub === null || typeof upsert !== "function") {
+      throw new Error("upsertActorIdentity unavailable");
+    }
+    const actor = sceneIr().actors.find((item) => item.id === input.actorId);
+    const request: UpsertActorIdentityInput = {
+      actorId: input.actorId,
+      ...(actor?.address ? { address: actor.address } : {}),
+      alias: input.alias,
+      duty: input.duty,
+    };
+    const result = await upsert.call(hub, request);
+    if (disposed || props.hub !== hub) return;
+    if (!result.ok) throw new Error(result.code ?? "upsert_failed");
+    await loadSnapshot(hub, isDisposed);
+  };
+
+  const handleAdoptExternalActor = async (input: {
+    readonly actorId: string;
+    readonly address: string;
+    readonly alias?: string;
+    readonly duty?: string;
+  }): Promise<void> => {
+    const hub = props.hub;
+    const adopt = hub ? (hub as unknown as SceneHubExtensions).adoptExternalActor : undefined;
+    if (hub === null || typeof adopt !== "function") {
+      throw new Error("adoptExternalActor unavailable");
+    }
+    const request: AdoptExternalActorInput = {
+      address: input.address,
+      ...(input.alias !== undefined ? { alias: input.alias } : {}),
+      ...(input.duty !== undefined ? { duty: input.duty } : {}),
+    };
+    const result = await adopt.call(hub, request);
+    if (disposed || props.hub !== hub) return;
+    if (!result.ok) throw new Error(result.code ?? "adopt_failed");
+    await loadSnapshot(hub, isDisposed);
+  };
+
   const sendHubMessage = async (): Promise<void> => {
     const text = hubDraft().trim();
     if (text === "") return;
@@ -1785,6 +2098,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       hubDraft.set("");
       composerStatus.set("尚未创建工厂，消息仅保留在当前会话");
       return;
+    }
+
+    routeNotice.set(null);
+    const aliasDirective: AliasMentionDirective | null = parseAliasMention(text);
+    if (aliasDirective !== null) {
+      const handled = await sendAliasMessage(hub, aliasDirective.alias, aliasDirective.text);
+      if (handled) return;
     }
 
     lastDispatchAttempt.set({ text, targetFactoryId });
@@ -2748,6 +3068,74 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     void performHandBack(actorId);
   };
 
+  const canvasSceneIr = (): FactorySceneIR => {
+    const full = sceneIr();
+    return consoleFocusAttention() ? focusSceneIrForAttention(full) : full;
+  };
+
+  const attentionSummary = () => sceneAttentionSummary(sceneIr());
+
+  const handleAttentionLocate = (): void => {
+    activeView.set("canvas");
+    const summary = attentionSummary();
+    if (summary.count === 0) {
+      composerStatus.set("当前无待处理事项。");
+      return;
+    }
+    const next = !consoleFocusAttention();
+    consoleFocusAttention.set(next);
+    if (next) {
+      dashboardSubCanvasActorId.set(null);
+      if (isNarrow()) hubOpen.set(true);
+    }
+  };
+
+  const handleAttentionDrill = (): void => {
+    const targetId = attentionSummary().drillTargetId;
+    if (targetId === null) return;
+    activeView.set("canvas");
+    drawerMode.set(null);
+    externalInspectedNode.set(null);
+    selectedExchangePair.set(null);
+    consoleFocusAttention.set(false);
+    dashboardSubCanvasActorId.set(targetId);
+  };
+
+  const resolveActorDrawerTarget = (
+    actorId: string,
+  ): { readonly node: CanvasNodeItem; readonly actor: SceneActorIR | null; readonly external: boolean } | null => {
+    const actor = sceneIr().actors.find((item) => item.id === actorId || item.address === actorId) ?? null;
+    const managed = findNodeForActor(actorId);
+    if (managed !== null) return { node: managed, actor, external: false };
+    if (actor !== null) return { node: synthesizeNodeFromActor(actor), actor, external: true };
+    return null;
+  };
+
+  const handleSelectExchange = (pair: SceneExchangePairIR): void => {
+    const target = resolveActorDrawerTarget(pair.actorAId) ?? resolveActorDrawerTarget(pair.actorBId);
+    if (target === null) return;
+    externalInspectedNode.set(target.external ? target.node : null);
+    selectedNodeId.set(target.node.id);
+    selectedMindFactoryId.set(target.actor?.factoryId ?? null);
+    inspectorMode.set("brief");
+    inspectorActionNotice.set(null);
+    drawerTab.set("collab");
+    selectedExchangePair.set(pair);
+    drawerMode.set("node");
+    activeView.set("canvas");
+    if (isNarrow()) hubOpen.set(false);
+  };
+
+  const openActorSubCanvas = (actorId: string): void => {
+    const rootId = subCanvasRootActorId(actorId, sceneIr().actors) ?? actorId;
+    externalInspectedNode.set(null);
+    drawerMode.set(null);
+    selectedExchangePair.set(null);
+    activeView.set("canvas");
+    consoleFocusAttention.set(false);
+    dashboardSubCanvasActorId.set(rootId);
+  };
+
   const sceneActions = (): SceneRenderActions => ({
     onSelectActor: (actorId) => {
       const actor = sceneIr().actors.find((item) => item.id === actorId);
@@ -2769,6 +3157,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onHandBack: handleSceneHandBack,
     onJumpDecision: (decisionId) => jumpToL2(decisionId),
     onZoomChange: (zoomPercent) => canvasZoomPct.set(zoomPercent),
+    onSelectExchange: handleSelectExchange,
+    onEnterSubCanvas: (actorId) => {
+      dashboardSubCanvasActorId.set(actorId);
+    },
+    onExitSubCanvas: () => {
+      dashboardSubCanvasActorId.set(null);
+    },
+    onFocusAttentionChange: (enabled) => consoleFocusAttention.set(enabled),
+    onCollabFlowChange: (enabled) => collabFlowEnabled.set(enabled),
+    onReduceMotionChange: (enabled) => reduceMotionEnabled.set(enabled),
+    onQuickAtMention: handleQuickAtMention,
   });
 
   const selectModuleView = (view: ConsoleViewId): void => {
@@ -2776,6 +3175,44 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     petPopoverOpen.set(false);
     if (view !== "canvas") canvasZoomPct.set(100);
     if (isNarrow()) hubOpen.set(false);
+  };
+
+  const renderAttentionStrip = () => {
+    const summary = attentionSummary();
+    const focused = consoleFocusAttention();
+    return (
+      <View
+        testID="console-attention-bar"
+        class="shrink-0 flex-row flex-wrap items-center gap-1.5 border-b border-edge bg-surface-raised px-3 py-1.5"
+      >
+        <Button
+          testID="attention-locate"
+          accessibilityLabel={attentionLocateLabel(summary.count)}
+          accessibilityState={{ selected: focused, pressed: focused }}
+          onPress={handleAttentionLocate}
+          class={`min-h-7 flex-1 items-center justify-start rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING} ${
+            focused ? "border-warn bg-surface" : "border-edge bg-surface"
+          }`}
+        >
+          <Text
+            class={`text-(length:--text-label) font-semibold ${
+              focused ? "text-warn" : "text-ink-dim"
+            }`}
+          >
+            {attentionLocateLabel(summary.count)}
+          </Text>
+        </Button>
+        {summary.drillTargetId !== null ? (
+          <Button
+            testID="attention-drill"
+            onPress={handleAttentionDrill}
+            class={`min-h-7 shrink-0 items-center justify-center rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-0.5 ${FOCUS_RING}`}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-accent">深入子画布 ↗</Text>
+          </Button>
+        ) : null}
+      </View>
+    );
   };
 
   const renderAssistantPanel = () => (
@@ -2794,6 +3231,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       detailMode={detailMode()}
       focusComposerSeq={focusComposerSeq()}
       timeline={assistantTimeline()}
+      aliasCandidates={aliasCandidatesFromScene(sceneIr())}
+      routeNotice={routeNotice() ?? undefined}
       onRename={renameAssistant}
       onOpenSettings={() => {
         activeView.set("settings");
@@ -2808,6 +3247,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       onSend={() => void sendHubMessage()}
       onCancel={activeCancelHandler()}
       onQuickChip={(chip) => hubDraft.set(chip)}
+      onAdoptAndSend={(alias) => void adoptAndSendAlias(alias)}
+      onFollowUpAlias={handleMentionActor}
     />
   );
 
@@ -3047,6 +3488,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           onOpenFullSettings={props.onToggleSettings}
           mindcoreLiveConnected={anyMindLive()}
           detailMode={detailMode()}
+          hcLabelSyncEnabled={hcLabelSyncEnabled()}
+          onChangeHcLabelSync={(enabled) => void changeHcLabelSync(enabled)}
         />
       );
     }
@@ -3072,7 +3515,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             </View>
           ) : null}
           <View class="min-h-0 flex-1">
-            {sceneRendererById("factory-soft-dashboard").render(sceneIr(), sceneEvents(), sceneActions(), detailMode())}
+            {sceneRendererById("factory-soft-dashboard").render(canvasSceneIr(), sceneEvents(), sceneActions(), detailMode())}
           </View>
           {renderStageRefusalBanner()}
           {dynamicSurfaces().length > 0 ? (
@@ -3106,6 +3549,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               <NodeInspectorDrawer
                 open={drawerMode() !== null}
                 mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
+                activeTab={drawerTab()}
+                pair={selectedExchangePair()}
+                exchanges={sceneIr().recentExchanges}
+                hcLabelSyncEnabled={hcLabelSyncEnabled()}
                 node={drawerMode() === "memory" ? null : inspectedNode()}
                 mind={inspectedMind()}
                 memoryPanelProps={drawerMode() === "memory" ? buildMemoryPanelProps(true) : undefined}
@@ -3124,8 +3571,24 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   .map((factory) => factory.id)
                   .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
                 onChangeMode={(mode) => inspectorMode.set(mode)}
+                onChangeTab={(tab) => {
+                  drawerTab.set(tab);
+                  if (tab !== "collab") selectedExchangePair.set(null);
+                }}
+                onMentionActor={handleMentionActor}
+                onAdoptExternalActor={handleAdoptExternalActor}
+                onUpdateActorIdentity={handleUpdateActorIdentity}
+                onOpenActorSubCanvas={openActorSubCanvas}
+                onOpenSettings={() => {
+                  externalInspectedNode.set(null);
+                  drawerMode.set(null);
+                  selectedExchangePair.set(null);
+                  activeView.set("settings");
+                  if (isNarrow()) hubOpen.set(false);
+                }}
                 onClose={() => {
                   externalInspectedNode.set(null);
+                  selectedExchangePair.set(null);
                   drawerMode.set(null);
                 }}
                 onOpenMStarView={(node) => void handleOpenMStarView(node)}
@@ -3408,6 +3871,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             />
             {isNarrow() && hubOpen() ? (
               <View testID="assistant-dock" class="min-h-0 min-w-0 flex-1 flex-col border-l border-edge bg-surface">
+                {renderAttentionStrip()}
                 {renderAssistantPanel()}
               </View>
             ) : (
@@ -3420,6 +3884,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     testID="assistant-dock"
                     class="h-full w-[352px] shrink-0 flex-col border-l border-edge bg-surface"
                   >
+                    {renderAttentionStrip()}
                     {renderAssistantPanel()}
                   </View>
                 ) : null}

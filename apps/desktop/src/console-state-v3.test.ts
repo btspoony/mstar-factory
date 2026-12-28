@@ -20,6 +20,7 @@ import {
   MAX_ASSISTANT_NAME_LENGTH,
   MODEL_OPTIONS_BY_ENGINE,
   TASK_ROUTING_ROWS,
+  aliasRouteOutcomeKind,
   buildGateEventLines,
   buildPetBubbleState,
   clampZoom,
@@ -30,6 +31,7 @@ import {
   findForbiddenUiCopy,
   formatElapsed,
   normalizeAssistantName,
+  parseAliasMention,
   projectContextSegments,
   projectFactoryClusters,
   projectL2Cards,
@@ -808,6 +810,25 @@ test("HcObservationUiPort maps hub and factoryExec observations and reports miss
   expect(await empty.hcObservation!.listAllHcTerminals()).toMatchObject({ ok: false, machines: [] });
   const emptyDetail = await empty.hcObservation!.getHcTerminalDetail("t1");
   expect(emptyDetail).toMatchObject({ ok: false, createdMs: null });
+});
+
+test("parseAliasMention extracts the first @alias directive and aliasRouteOutcomeKind maps rejections", () => {
+  expect(parseAliasMention("  @MindCore 继续打包构建 ")).toEqual({
+    alias: "mindcore",
+    text: "@MindCore 继续打包构建",
+  });
+  expect(parseAliasMention("请让 @harness 只读核对")).toEqual({
+    alias: "harness",
+    text: "请让 @harness 只读核对",
+  });
+  expect(parseAliasMention("普通消息没有目标")).toBeNull();
+  expect(parseAliasMention("@")).toBeNull();
+  expect(parseAliasMention("邮箱 a@b.com")).toBeNull();
+  expect(aliasRouteOutcomeKind("UNADOPTED_EXTERNAL")).toBe("unadopted");
+  expect(aliasRouteOutcomeKind("TAKING_OVER")).toBe("taking_over");
+  expect(aliasRouteOutcomeKind("AMBIGUOUS_ALIAS")).toBe("ambiguous");
+  expect(aliasRouteOutcomeKind("UNKNOWN_ALIAS")).toBe("unknown");
+  expect(aliasRouteOutcomeKind("IO_FAILED")).toBe("unknown");
 });
 
 test("mindcore review/absorbAll call live handle with exact args and persist snapshots", async () => {

@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
 import { openUrl as nshOpenUrl } from "nsh";
 import type { FactoryId } from "../../../packages/node/src/domain/ids.ts";
+import type { SceneExchangeRecordIR } from "./components/scene-ir-contract";
 import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import { appDataPaths } from "./app-data";
 import type {
@@ -1531,4 +1532,72 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
   };
 
   return { templates, mstarView, herdr, mindcore, openUrl: openExternal, hcObservation };
+}
+
+export interface ActorCollabActionResult {
+  readonly ok: boolean;
+  readonly code?: string;
+  readonly message?: string;
+}
+
+export interface UpsertActorIdentityInput {
+  readonly actorId?: string;
+  readonly address?: string;
+  readonly alias?: string;
+  readonly duty?: string;
+  readonly machineId?: string;
+}
+
+export interface AdoptExternalActorInput {
+  readonly address: string;
+  readonly alias?: string;
+  readonly duty?: string;
+}
+
+export interface ListActorExchangesFilter {
+  readonly actorId?: string;
+  readonly alias?: string;
+  readonly limit?: number;
+}
+
+export interface SendToAliasRequest {
+  readonly alias: string;
+  readonly text: string;
+  readonly onlyIfStatus?: "idle" | "working";
+}
+
+export interface SendToAliasResult {
+  readonly sent: boolean;
+  readonly exchangeId: string;
+  readonly actorId: string;
+  readonly alias: string;
+}
+
+export type AliasRouteResult =
+  | { readonly ok: true; readonly value: SendToAliasResult }
+  | { readonly ok: false; readonly code: string };
+
+/** Structural optional hub extensions landed by the collaboration kernel (W1); guarded with typeof at call sites. */
+export interface CollabHubExtensions {
+  readonly upsertActorIdentity?: (input: UpsertActorIdentityInput) => Promise<ActorCollabActionResult>;
+  readonly adoptExternalActor?: (input: AdoptExternalActorInput) => Promise<ActorCollabActionResult>;
+  readonly listActorExchanges?: (filter?: ListActorExchangesFilter) => Promise<readonly SceneExchangeRecordIR[]>;
+  readonly sendToAlias?: (input: SendToAliasRequest) => Promise<AliasRouteResult>;
+  readonly getHcLabelSyncEnabled?: () => boolean;
+  readonly setHcLabelSyncEnabled?: (enabled: boolean) => Promise<boolean>;
+}
+
+export const DEFAULT_HC_LABEL_SYNC_ENABLED = true;
+
+/** Reads the default-on hc label sync preference; absent or failing accessors keep the default on. */
+export function readHcLabelSyncEnabled(
+  hub: { readonly getHcLabelSyncEnabled?: () => boolean } | null | undefined,
+): boolean {
+  const getter = hub?.getHcLabelSyncEnabled;
+  if (typeof getter !== "function") return DEFAULT_HC_LABEL_SYNC_ENABLED;
+  try {
+    return getter.call(hub) !== false;
+  } catch {
+    return DEFAULT_HC_LABEL_SYNC_ENABLED;
+  }
 }

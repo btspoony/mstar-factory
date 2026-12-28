@@ -1428,3 +1428,182 @@ test("drawer retry through real console retry wiring clears hub refusal exactly 
   );
   expectCleanCopy(app.texts());
 });
+
+test("attention bar locates attention, drills into sub-canvas and card @他 fills assistant composer", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(
+    () => app.shows("id:scene-actor-select-c-orche") && app.shows("id:console-attention-bar"),
+    { timeout: 15000 },
+  );
+  expect(app.texts("id:attention-locate").join("")).toContain("2 项需关注 · 点击定位");
+  expect(app.shows("id:attention-drill")).toBe(true);
+  expect(app.texts("id:attention-drill").join("")).toContain("深入子画布 ↗");
+  expect(app.shows("id:scene-actor-c-mind")).toBe(true);
+
+  await app.press("id:attention-locate");
+  await app.waitUntil(
+    () => !app.shows("id:scene-actor-c-mind") && app.shows("id:scene-actor-c-orche"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:attention-locate")?.selected).toBe(true);
+  expect(app.shows("id:scene-actor-c-taking")).toBe(true);
+  expect(app.shows("id:scene-subteam-pill-c-orche")).toBe(true);
+
+  await app.press("id:attention-locate");
+  await app.waitUntil(() => app.shows("id:scene-actor-c-mind"), { timeout: 10000 });
+
+  await app.hover("id:scene-actor-c-mind");
+  await app.waitUntil(() => app.shows("id:scene-actor-at-c-mind"), { timeout: 5000 });
+  await app.press("id:scene-actor-at-c-mind");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@mindcore ", { timeout: 10000 });
+
+  await app.press("id:attention-drill");
+  await app.waitUntil(
+    () => app.shows("id:scene-subcanvas-breadcrumb") && app.shows("id:scene-crumb-current"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:scene-crumb-current").join("")).toContain("@factory");
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(
+    () => app.shows("id:scene-zones-grid") && !app.shows("id:scene-subcanvas-breadcrumb"),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+  expectLayer1NoJargon(app.texts());
+});
+
+test("collab arc opens drawer collaboration tab and follow fills composer; settings sync toggle wires through hub", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-collab-pill-c-mind-c-orche"), { timeout: 15000 });
+  await app.press("id:scene-collab-pill-c-mind-c-orche");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer") && app.shows("id:exchange-list"), {
+    timeout: 10000,
+  });
+  expect(app.accessibility("id:inspector-tab-collab")?.selected).toBe(true);
+  expect(app.texts("id:exchange-list").join("\n")).toContain("检索快照进度同步");
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  await app.waitUntil(() => app.shows("id:collab-follow"), { timeout: 10000 });
+  await app.press("id:collab-follow");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@factory 跟进 ", { timeout: 10000 });
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+
+  await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.accessibility("id:settings-hc-label-sync")).toMatchObject({
+    role: "switch",
+    checked: "true",
+  });
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(
+    () => app.accessibility("id:settings-hc-label-sync")?.checked === "false",
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("hc-sync:false");
+  expectCleanCopy(app.texts());
+});
+
+test("drawer identity edit, external claim and sub-canvas entry wire through hub extensions", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-harness"), { timeout: 15000 });
+  await app.press("id:scene-actor-select-c-harness");
+  await app.waitUntil(
+    () => app.shows("id:node-inspector-drawer") && app.shows("id:adopt-external-section"),
+    { timeout: 10000 },
+  );
+  await app.clear("id:identity-duty-input");
+  await app.paste("id:identity-duty-input", { text: "只读桥接" });
+  await app.press("id:identity-save");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes("identity:c-harness:harness:只读桥接"),
+    { timeout: 10000 },
+  );
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes("adopt:harness"),
+    { timeout: 10000 },
+  );
+  await app.press("id:brief-open-subcanvas");
+  await app.waitUntil(
+    () => app.shows("id:scene-subcanvas-breadcrumb") && !app.shows("id:node-inspector-drawer"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:scene-crumb-current").join("")).toContain("@harness");
+  await app.keyboard.press("escape");
+  await app.waitUntil(
+    () => app.shows("id:scene-zones-grid") && !app.shows("id:scene-subcanvas-breadcrumb"),
+    { timeout: 10000 },
+  );
+});
+
+test("@alias composer sends map four safe routing paths and fall back when W1 methods are absent", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-orche"), { timeout: 15000 });
+
+  await sendComposer(app, "@mindcore 继续打包构建");
+  await app.waitUntil(() => app.shows("id:route-notice-direct"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("已送达 @mindcore");
+  expect(app.shows("id:route-notice-pulse")).toBe(true);
+  expect(app.value("id:hub-composer-input")).toBe("");
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("send:mindcore:@mindcore 继续打包构建");
+
+  await sendComposer(app, "@harness 触发一轮桥接自检");
+  await app.waitUntil(() => app.shows("id:route-notice-unadopted"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("尚未认领");
+  expect(app.value("id:hub-composer-input")).toBe("@harness 触发一轮桥接自检");
+  await app.press("id:route-adopt-and-send");
+  await app.waitUntil(() => app.shows("id:route-notice-direct"), { timeout: 10000 });
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("adopt:harness");
+  expect(app.value("id:hub-composer-input")).toBe("");
+
+  await sendComposer(app, "@vps-relay 同步状态");
+  await app.waitUntil(() => app.shows("id:route-notice-taking-over"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("已暂缓发送至 @vps-relay");
+  expect(app.value("id:hub-composer-input")).toBe("@vps-relay 同步状态");
+  await app.press("id:route-follow-up-alias");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@vps-relay 跟进 ", {
+    timeout: 10000,
+  });
+
+  await app.clear("id:hub-composer-input");
+  await sendComposer(app, "@ghost 同步状态");
+  await app.waitUntil(() => app.shows("id:route-notice-unknown"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("未发送：找不到 @ghost");
+  expect(app.shows("id:route-suggest-mindcore")).toBe(true);
+  await app.press("id:route-suggest-mindcore");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@mindcore ", { timeout: 10000 });
+
+  await app.clear("id:hub-composer-input");
+  await sendComposer(app, "@dup 同步状态");
+  await app.waitUntil(() => app.shows("id:route-notice-ambiguous"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("存在多个匹配目标");
+  expectCleanCopy(app.texts());
+});
+
+test("settings hc label sync defaults on and shows unavailable notice when hub lacks the toggle", async () => {
+  const app = await openWide();
+  await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.accessibility("id:settings-hc-label-sync")?.checked).toBe("true");
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
+  expect(app.texts("id:hub-unready-settings-notice").join("")).toContain(
+    "当前连接暂不支持切换 hc label 同步开关。",
+  );
+  expect(app.accessibility("id:settings-hc-label-sync")?.checked).toBe("true");
+});
+
+test("alias mention falls back to existing chief send when hub lacks sendToAlias", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "回退发送工厂");
+  await sendComposer(app, "@harness 继续核对");
+  await app.waitUntil(() => app.texts("id:probe-console-send-log").join("").startsWith("1|"), {
+    timeout: 10000,
+  });
+  expect(app.texts("id:probe-console-send-log").join("")).toContain("@harness 继续核对");
+  expect(app.shows("id:route-notice-direct")).toBe(false);
+});

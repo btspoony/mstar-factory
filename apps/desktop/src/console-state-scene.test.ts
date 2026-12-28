@@ -5,11 +5,14 @@ import type { CanvasNodeItem, FactoryClusterItem } from "./console-state-v3";
 import type { MindcoreNodeSnapshot } from "./console-state-ports";
 import {
   PET_CUE_LABELS,
+  aliasCandidatesFromScene,
   bossMachineName,
+  focusSceneIrForAttention,
   hydrateMindsFromScene,
   petCueFromSceneEvent,
   petCueFromSceneEvents,
   projectSceneIr,
+  sceneAttentionSummary,
   type SceneProjectionInput,
 } from "./console-state-scene";
 import type { PetCue, SceneEventIR, SceneEventKind } from "./components/scene-ir-contract";
@@ -237,6 +240,100 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
   for (const key of keys) {
     expect(/percent|percentage|^eta/i.test(key)).toBe(false);
   }
+});
+
+test("sceneAttentionSummary, focusSceneIrForAttention and aliasCandidatesFromScene follow Level 0 semantics", () => {
+  const base = projectSceneIr(BASE_INPUT);
+  const withIdentity: typeof base = {
+    ...base,
+    actors: base.actors.map((actor) => {
+      if (actor.id === "n-orche") {
+        return { ...actor, alias: "factory", duty: "总控与协作编排", adoptionMode: "managed" };
+      }
+      if (actor.id === "n-pm") return { ...actor, alias: "@pm-color", adoptionMode: "managed" };
+      if (actor.id === "external:local-mini:t-ext-2") {
+        return { ...actor, alias: "vps-relay", adoptionMode: "adopted_external" };
+      }
+      return actor;
+    }),
+    exchanges: [
+      {
+        pairKey: "n-orche::n-mini-orche",
+        actorAId: "n-orche",
+        actorBId: "n-mini-orche",
+        count: 1,
+        bidirectional: false,
+        latestDirection: "a_to_b",
+        latestAtMs: NOW,
+        latestKind: "sync",
+        latestSummary: "同步进度",
+        crossSpace: true,
+      },
+    ],
+    recentExchanges: [
+      {
+        id: "ex-1",
+        fromActorId: "n-orche",
+        toActorId: "n-mini-orche",
+        fromAlias: "factory",
+        toAlias: "mini",
+        protocol: "hc_envelope",
+        kind: "sync",
+        summary: "同步进度",
+        body: "<hc from=\"factory\">sync: 同步进度</hc>",
+        occurredAtMs: NOW,
+      },
+    ],
+  };
+
+  const summary = sceneAttentionSummary(withIdentity);
+  // n-orche owns an attention child (n-pm waiting_decision), t-ext-2 is taking_over,
+  // and the global alarm decision is not attached to any attention Foreman.
+  expect(summary.count).toBe(3);
+  expect(summary.foremanIds).toEqual(["n-orche", "external:local-mini:t-ext-2"]);
+  expect(summary.drillTargetId).toBe("n-orche");
+  expect(
+    sceneAttentionSummary({
+      ...withIdentity,
+      decisions: withIdentity.decisions.filter((decision) => decision.actorId !== undefined),
+    }).count,
+  ).toBe(2);
+
+  const focused = focusSceneIrForAttention(withIdentity);
+  const focusedIds = focused.actors.map((actor) => actor.id);
+  for (const keptId of ["n-orche", "n-pm", "external:local-mini:t-ext-2"]) {
+    expect(focusedIds.includes(keptId)).toBe(true);
+  }
+  expect(focusedIds.includes("n-mini-orche")).toBe(false);
+  expect(focused.exchanges).toEqual([]);
+  expect(focused.recentExchanges).toEqual([]);
+  const calm: typeof base = {
+    ...base,
+    actors: base.actors.map((actor) => ({ ...actor, state: "working" as const, takingOver: false })),
+    decisions: [],
+  };
+  expect(focusSceneIrForAttention(calm)).toBe(calm);
+
+  const candidates = aliasCandidatesFromScene(withIdentity);
+  expect(candidates.map((candidate) => candidate.alias)).toEqual(["factory", "pm-color", "vps-relay"]);
+  expect(candidates.find((candidate) => candidate.alias === "factory")).toMatchObject({
+    id: "n-orche",
+    duty: "总控与协作编排",
+    adoptionMode: "managed",
+    state: "working",
+    machineId: "local",
+    workspaceLabel: "本机电脑",
+  });
+  expect(candidates.find((candidate) => candidate.alias === "vps-relay")?.takingOver).toBe(true);
+});
+
+test("exchange_observed scene events keep the previous pet cue", () => {
+  const fallback: PetCue = { kind: "collaborating", label: PET_CUE_LABELS.collaborating };
+  expect(petCueFromSceneEvent(sceneEvent("exchange_observed"), fallback)).toBe(fallback);
+  expect(petCueFromSceneEvent(sceneEvent("exchange_observed"))).toEqual({
+    kind: "idle",
+    label: "悠闲待命",
+  });
 });
 
 test("projectSceneIr keeps technical English alarm reasons out of Layer 1 decisions", () => {
