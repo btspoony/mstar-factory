@@ -2996,6 +2996,7 @@ function fakeMindcoreClient(
     readonly handle?: MindcoreHandlePort | ((mindId: string) => MindcoreHandlePort);
     readonly saveProfile?: MindcoreClientPort["saveProfile"];
     readonly onClose?: () => void | Promise<void>;
+    readonly accessMode?: "read_write" | "shared_sqlite" | "read_only";
   } = {},
 ): MindcoreClientPort {
   const calls = options.calls ?? [];
@@ -3005,7 +3006,7 @@ function fakeMindcoreClient(
       ? options.handle(mindId)
       : options.handle ?? fakeMindcoreHandle(mindId);
   return {
-    accessMode: () => "read_write",
+    accessMode: () => options.accessMode ?? "read_write",
     async tryPromoteWriter() {
       calls.push({ method: "tryPromoteWriter", args: [] });
       return { ok: true, value: "read_write" };
@@ -5897,6 +5898,66 @@ test("management writes borrow a short-lived read_write client and close it afte
   expect(writeEvents.at(-2)).toBe("handle.close");
   expect(writeEvents.at(-1)).toBe("client.close");
   expect(writeEvents.filter((event) => event === "client.close")).toHaveLength(2);
+  await hub.dispose();
+});
+
+test("hub default read handle reaches read_only and management write borrow reaches read_write then closes", async () => {
+  const { db } = memoryDb();
+  const readClient = fakeMindcoreClient({
+    accessMode: "read_only",
+    handle: fakeMindcoreHandle("hub", {
+      recallContext: async () => ({ ok: true, value: { records: [], knowledge: [] } }),
+    }),
+  });
+  expect(readClient.accessMode()).toBe("read_only");
+  let observedWriteMode: string | null = null;
+  let writeCloses = 0;
+  const writeClient = fakeMindcoreClient({
+    accessMode: "read_write",
+    minds: [{ mindId: "hub", label: "Hub Mind" }],
+    onClose: () => {
+      writeCloses += 1;
+    },
+    handle: fakeMindcoreHandle("hub", {
+      review: async () => {
+        observedWriteMode = writeClient.accessMode();
+        return { ok: true, value: undefined };
+      },
+    }),
+  });
+  let writeOpens = 0;
+  const hub = hubOn(db, {
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: readClient }),
+      writeHub: async () => {
+        writeOpens += 1;
+        return { ok: true, value: writeClient };
+      },
+    },
+  });
+  await hub.whenReady();
+  const readHandle = hub.hubMind();
+  expect(readHandle).not.toBeNull();
+  if (readHandle === null) return;
+  expect((await readHandle.recallContext({ query: "rules" })).ok).toBe(true);
+  expect(writeOpens).toBe(0);
+
+  expect(await hub.reviewChiefCandidate?.("cnd-mode-1", "promote")).toEqual({
+    ok: true,
+    value: { candidateId: "cnd-mode-1", status: "promoted" },
+  });
+  expect(writeOpens).toBe(1);
+  expect(observedWriteMode).toBe("read_write");
+  expect(writeCloses).toBe(1);
+
+  expect(await hub.reviewChiefCandidate?.("cnd-mode-2", "drop")).toEqual({
+    ok: true,
+    value: { candidateId: "cnd-mode-2", status: "dropped" },
+  });
+  expect(writeOpens).toBe(2);
+  expect(observedWriteMode).toBe("read_write");
+  expect(writeCloses).toBe(2);
   await hub.dispose();
 });
 

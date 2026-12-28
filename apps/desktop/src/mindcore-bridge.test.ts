@@ -1863,6 +1863,232 @@ async function seedKnowledgeFacts(
   throw new Error(`Ingest ${runId} did not complete within 16 steps`);
 }
 
+test("reached accessMode: default read_only reader stays non-exclusive under a writer, short write borrow releases the writer lock, and concurrent auto clients are not starved", async () => {
+  const base = makeFakeDeps();
+  const baseClient = await base.native.open({
+    authorityRoot: "/safe/data/hub/mind",
+    tenant: "mstar",
+    principalId: "seed",
+    mode: "read_write",
+  });
+  let writerHeld = false;
+  let writerCloses = 0;
+  const clientFor = (mode: "read_write" | "shared_sqlite" | "read_only"): MindcoreNativeClient => ({
+    ...baseClient,
+    accessMode: () => mode,
+    close: async () => {
+      if (mode === "read_write") {
+        writerHeld = false;
+        writerCloses += 1;
+      }
+    },
+  });
+  const openModes: Array<string | null | undefined> = [];
+  const native: MindcoreNativeBinding = {
+    async open(options) {
+      openModes.push(options.mode);
+      const requested = options.mode ?? "read_write";
+      if (requested === "read_only") return clientFor("read_only");
+      if (requested === "auto") {
+        if (writerHeld) return clientFor("shared_sqlite");
+        writerHeld = true;
+        return clientFor("read_write");
+      }
+      if (writerHeld) throw { code: "STORE_ALREADY_OPEN", message: "writer locked" };
+      writerHeld = true;
+      return clientFor("read_write");
+    },
+    parseRefusal: (error) => base.native.parseRefusal(error),
+  };
+  const options = {
+    dataDir: "/safe/data",
+    scope: { kind: "hub" as const },
+    tenant: "mstar",
+    principalId: "hub-chief",
+    io: base.io,
+    native,
+  };
+
+  // External writer holds the exclusive lock while the desktop default read_only opens.
+  const writer = await createMindcoreBridge({ ...options, mode: "read_write" });
+  expect(writer.ok).toBe(true);
+  if (!writer.ok) return;
+  expect(writer.value.accessMode()).toBe("read_write");
+
+  const desktop = await createMindcoreBridge({ ...options, mode: "read_only" });
+  expect(desktop.ok).toBe(true);
+  if (!desktop.ok) return;
+  expect(desktop.value.accessMode()).toBe("read_only");
+  const readOpened = await desktop.value.openMind("factory-alpha");
+  expect(readOpened.ok).toBe(true);
+  if (!readOpened.ok) return;
+  expect((await readOpened.value.recallContext({ query: "rule" })).ok).toBe(true);
+  expect((await readOpened.value.listProfileRecords({ limit: 10 })).ok).toBe(true);
+  expect((await writer.value.close()).ok).toBe(true);
+  expect(writerCloses).toBe(1);
+  expect(writerHeld).toBe(false);
+
+  // Management write borrow reaches read_write and releases the writer lock on close.
+  const borrowed = await borrowMindcoreWrite(options, async (client) => client.accessMode());
+  expect(borrowed).toEqual({ ok: true, value: "read_write" });
+  expect(writerHeld).toBe(false);
+
+  // A fresh auto open after the borrow reaches read_write (lock released).
+  const auto = await createMindcoreBridge({ ...options, mode: "auto" });
+  expect(auto.ok).toBe(true);
+  if (!auto.ok) return;
+  expect(auto.value.accessMode()).toBe("read_write");
+
+  // Two concurrent auto clients while the desktop default reader runs fall back to
+  // shared_sqlite, never read_only, and allowed operations never report READ_ONLY_SECONDARY.
+  const [autoA, autoB] = await Promise.all([
+    createMindcoreBridge({ ...options, mode: "auto", principalId: "auto-a" }),
+    createMindcoreBridge({ ...options, mode: "auto", principalId: "auto-b" }),
+  ]);
+  expect(autoA.ok).toBe(true);
+  expect(autoB.ok).toBe(true);
+  if (!autoA.ok || !autoB.ok) return;
+  expect(autoA.value.accessMode()).toBe("shared_sqlite");
+  expect(autoB.value.accessMode()).toBe("shared_sqlite");
+  for (const client of [autoA.value, autoB.value]) {
+    const opened = await client.openMind("factory-alpha");
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) continue;
+    const recalled = await opened.value.recallContext({ query: "rule" });
+    expect(recalled.ok).toBe(true);
+    if (!recalled.ok) expect(recalled.code).not.toBe("READ_ONLY_SECONDARY");
+    const captured = await opened.value.capture({ content: "concurrent auto capture" });
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) expect(captured.code).not.toBe("READ_ONLY_SECONDARY");
+  }
+  await autoB.value.close();
+  await autoA.value.close();
+  await auto.value.close();
+  await desktop.value.close();
+  expect(openModes).toContain("read_only");
+  expect(openModes).toContain("read_write");
+  expect(openModes).toContain("auto");
+});
+
+test("live reached accessMode: default read_only stays non-exclusive under a writer, short write borrow releases the lock, and concurrent auto opens avoid READ_ONLY_SECONDARY (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm reached accessMode test: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = liveRoot(process.dataDir, "reached-mode");
+  const openLive = (mode: "read_write" | "read_only" | "auto", principalId: string) =>
+    createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "reached-test",
+      principalId,
+      mode,
+    });
+  try {
+    const seeded = await borrowMindcoreWrite(
+      {
+        dataDir: testRoot,
+        scope: { kind: "hub" },
+        tenant: "reached-test",
+        principalId: "seed-admin",
+      },
+      async (client) => {
+        const created = await client.createMind({ mindId: "reach-mind", label: "Reached Mode Mind" });
+        expect(created.ok).toBe(true);
+        const saved = await client.saveProfile("reach-mind", {
+          name: "Reached Mode Mind",
+          tags: ["reached"],
+          description: "reached-state access mode",
+          aliases: [],
+        });
+        expect(saved.ok).toBe(true);
+        return client.accessMode();
+      },
+    );
+    expect(seeded).toEqual({ ok: true, value: "read_write" });
+
+    const writer = await openLive("read_write", "external-writer");
+    expect(writer.ok).toBe(true);
+    if (!writer.ok) return;
+    try {
+      expect(writer.value.accessMode()).toBe("read_write");
+      const desktop = await openLive("read_only", "hub-chief");
+      expect(desktop.ok).toBe(true);
+      if (!desktop.ok) return;
+      try {
+        expect(desktop.value.accessMode()).toBe("read_only");
+        const readOpened = await desktop.value.openMind("reach-mind");
+        expect(readOpened.ok).toBe(true);
+        if (!readOpened.ok) return;
+        const recalled = await readOpened.value.recallContext({ query: "reached" });
+        expect(recalled.ok).toBe(true);
+        if (!recalled.ok) expect(recalled.code).not.toBe("READ_ONLY_SECONDARY");
+        const listed = await readOpened.value.listProfileRecords({ limit: 10 });
+        expect(listed.ok).toBe(true);
+        if (!listed.ok) expect(listed.code).not.toBe("READ_ONLY_SECONDARY");
+        expect((await readOpened.value.close()).ok).toBe(true);
+      } finally {
+        expect((await desktop.value.close()).ok).toBe(true);
+      }
+    } finally {
+      expect((await writer.value.close()).ok).toBe(true);
+    }
+
+    const borrowed = await borrowMindcoreWrite(
+      {
+        dataDir: testRoot,
+        scope: { kind: "hub" },
+        tenant: "reached-test",
+        principalId: "hub-chief",
+      },
+      async (client) => client.accessMode(),
+    );
+    expect(borrowed).toEqual({ ok: true, value: "read_write" });
+
+    const auto = await openLive("auto", "external-auto");
+    expect(auto.ok).toBe(true);
+    if (!auto.ok) return;
+    try {
+      expect(auto.value.accessMode()).toBe("read_write");
+      const desktopReader = await openLive("read_only", "hub-chief");
+      expect(desktopReader.ok).toBe(true);
+      if (!desktopReader.ok) return;
+      try {
+        expect(desktopReader.value.accessMode()).toBe("read_only");
+        const [autoA, autoB] = await Promise.all([
+          openLive("auto", "external-auto-a"),
+          openLive("auto", "external-auto-b"),
+        ]);
+        expect(autoA.ok).toBe(true);
+        expect(autoB.ok).toBe(true);
+        if (!autoA.ok || !autoB.ok) return;
+        try {
+          for (const client of [autoA.value, autoB.value]) {
+            expect(client.accessMode()).not.toBe("read_only");
+            const opened = await client.openMind("reach-mind");
+            expect(opened.ok).toBe(true);
+            if (!opened.ok) continue;
+            const recalled = await opened.value.recallContext({ query: "reached" });
+            expect(recalled.ok).toBe(true);
+            if (!recalled.ok) expect(recalled.code).not.toBe("READ_ONLY_SECONDARY");
+            expect((await opened.value.close()).ok).toBe(true);
+          }
+        } finally {
+          expect((await autoB.value.close()).ok).toBe(true);
+          expect((await autoA.value.close()).ok).toBe(true);
+        }
+      } finally {
+        expect((await desktopReader.value.close()).ok).toBe(true);
+      }
+    } finally {
+      expect((await auto.value.close()).ok).toBe(true);
+    }
+  } finally {
+    await removeTree(testRoot);
+  }
+});
+
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
     console.log("SKIP live mindcore-nshm wire-contract test: process.dataDir is null");
