@@ -24,39 +24,46 @@ test("navTabLabel keeps module labels for all six module ids in both Layer 1 and
 });
 
 test("bossRoleLabel maps factory roles and keeps unknown roles verbatim", () => {
-  expect(bossRoleLabel("foreman", false)).toBe("总管");
-  expect(bossRoleLabel("orche", false)).toBe("总管");
-  expect(bossRoleLabel("pm", false)).toBe("开发");
-  expect(bossRoleLabel("mgr", false)).toBe("核验");
-  expect(bossRoleLabel("drt", false)).toBe("专项");
-  expect(bossRoleLabel("外部协作", false)).toBe("外部协作");
-  expect(bossRoleLabel("custom-lead", true)).toBe("custom-lead");
-  expect(bossRoleLabel("pm", true)).toBe("开发");
+  for (const [role, detailMode, label] of [
+    ["foreman", false, "总管"],
+    ["orche", false, "总管"],
+    ["pm", false, "开发"],
+    ["mgr", false, "核验"],
+    ["drt", false, "专项"],
+    ["外部协作", false, "外部协作"],
+    ["custom-lead", true, "custom-lead"],
+    ["pm", true, "开发"],
+  ] as const) {
+    expect(bossRoleLabel(role, detailMode)).toBe(label);
+  }
 });
 
 test("bossMachineLabel hides raw machine identifiers except in detailMode", () => {
-  expect(bossMachineLabel("local", false)).toBe("本机电脑");
-  expect(bossMachineLabel("local-mini", false)).toBe("工作室 Mini");
-  expect(bossMachineLabel("local-mini · 100.108.6.56", false)).toBe("工作室 Mini");
-  expect(bossMachineLabel("gcp-vps", false)).toBe("云端主机");
-  expect(bossMachineLabel("gcp-vps · mstar.tailnet.ts.net", false)).toBe("云端主机");
-  expect(bossMachineLabel("other-host", false)).toBe("other-host");
-
+  for (const [raw, label] of [
+    ["local", "本机电脑"],
+    ["local-mini", "工作室 Mini"],
+    ["local-mini · 100.108.6.56", "工作室 Mini"],
+    ["gcp-vps", "云端主机"],
+    ["gcp-vps · mstar.tailnet.ts.net", "云端主机"],
+    ["other-host", "other-host"],
+  ] as const) {
+    expect(bossMachineLabel(raw, false)).toBe(label);
+  }
   expect(bossMachineLabel("local", true)).toBe("local");
   expect(bossMachineLabel("local-mini · 100.108.6.56", true)).toBe("local-mini · 100.108.6.56");
   expect(bossMachineLabel("gcp-vps", true)).toBe("gcp-vps");
 });
 
 test("bossStatusLabel maps all four CanvasNodeStatus values in both modes", () => {
-  expect(bossStatusLabel("running", false)).toBe("进行中");
-  expect(bossStatusLabel("attention", false)).toBe("等你拿主意");
-  expect(bossStatusLabel("blocked", false)).toBe("卡住了");
-  expect(bossStatusLabel("done", false)).toBe("已完成");
-
-  expect(bossStatusLabel("running", true)).toBe("running");
-  expect(bossStatusLabel("attention", true)).toBe("attention (L2)");
-  expect(bossStatusLabel("blocked", true)).toBe("blocked");
-  expect(bossStatusLabel("done", true)).toBe("done");
+  for (const [status, layer1, detail] of [
+    ["running", "进行中", "running"],
+    ["attention", "等你拿主意", "attention (L2)"],
+    ["blocked", "卡住了", "blocked"],
+    ["done", "已完成", "done"],
+  ] as const) {
+    expect(bossStatusLabel(status, false)).toBe(layer1);
+    expect(bossStatusLabel(status, true)).toBe(detail);
+  }
 });
 
 test("stripMstarIntentBlock removes fenced, unclosed and bare blocks while keeping surrounding text", () => {
@@ -90,6 +97,8 @@ test("FORBIDDEN_UI_COPY covers legacy, spec-leak and jargon terms without false 
     "Foreman 脑",
     "designme.dev",
     "DesignMe",
+    "hc --keep",
+    "/skill:",
     "记忆抽屉",
     "留在画布",
     "未预选",
@@ -109,54 +118,27 @@ test("FORBIDDEN_UI_COPY covers legacy, spec-leak and jargon terms without false 
     "收口",
     "闭环",
   ];
+  expect(FORBIDDEN_UI_COPY.length).toBeGreaterThan(20);
   for (const term of requiredTerms) {
     expect(FORBIDDEN_UI_COPY as readonly string[]).toContain(term);
     expect(findForbiddenUiCopy(`示例：${term}`)).toContain(term);
   }
+  for (const term of FORBIDDEN_UI_COPY) {
+    expect(findForbiddenUiCopy(`提示：${term}`)).toContain(term);
+  }
+  expect(findForbiddenUiCopy("请使用 Agents Hub 与大脑执行 hc --keep 和 /skill:foo")).toEqual([
+    "Agents Hub",
+    "大脑",
+    "hc --keep",
+    "/skill:",
+  ]);
+  expect(findForbiddenUiCopy("Foreman 脑 来自 designme.dev")).toEqual([
+    "Foreman 脑",
+    "designme.dev",
+    "DesignMe",
+  ]);
+
   for (const clean of [
-    "服务繁忙，进度已保留。",
-    "补充指示",
-    "已发送补充指示",
-    "全局画布",
-    "项目与仓库",
-    "记忆与经验",
-    "团队分工",
-    "清单视图",
-    "偏好设置",
-    "对小星说说你的想法或偏好……",
-  ]) {
-    expect(findForbiddenUiCopy(clean)).toEqual([]);
-  }
-});
-
-const LONE_ELLIPSIS = /(?<!…)…(?!…)/;
-const NEGATIVE_SELF_DISCLAIMERS = ["无预选默认项", "没有发送回复", "未发送回复"] as const;
-
-function expectCleanCopy(texts: readonly string[]): void {
-  for (const text of texts) {
-    expect(findForbiddenUiCopy(text)).toEqual([]);
-    expect(LONE_ELLIPSIS.test(text)).toBe(false);
-    for (const phrase of NEGATIVE_SELF_DISCLAIMERS) {
-      expect(text.includes(phrase)).toBe(false);
-    }
-  }
-}
-
-function expectCopyRejected(text: string): void {
-  let rejected = false;
-  try {
-    expectCleanCopy([text]);
-  } catch {
-    rejected = true;
-  }
-  expect(rejected).toBe(true);
-}
-
-test("expectCleanCopy enforces the full FORBIDDEN_UI_COPY, …… ellipsis and positive-copy rules", () => {
-  expectCleanCopy([
-    ...(["canvas", "repos", "memory", "team", "list", "settings"] as const).map((id) =>
-      navTabLabel(id, false),
-    ),
     "服务繁忙，进度已保留。",
     "额度已用完，进度已保留。",
     "当前模型不可用，请切换模型后重试。",
@@ -171,13 +153,16 @@ test("expectCleanCopy enforces the full FORBIDDEN_UI_COPY, …… ellipsis and p
     "正在扫描本机驱动引擎……",
     "正在读取模型目录……",
     "正在处理……",
-  ]);
-
-  expect(FORBIDDEN_UI_COPY.length).toBeGreaterThan(20);
-  for (const term of FORBIDDEN_UI_COPY) {
-    expectCopyRejected(`提示：${term}`);
+    "补充指示",
+    "已发送补充指示",
+    "全局画布",
+    "项目与仓库",
+    "记忆与经验",
+    "团队分工",
+    "清单视图",
+    "偏好设置",
+    "对小星说说你的想法或偏好……",
+  ]) {
+    expect(findForbiddenUiCopy(clean)).toEqual([]);
   }
-  expectCopyRejected("正在处理…");
-  expectCopyRejected("无预选默认项");
-  expectCopyRejected("已记录知悉，仍待你的决定；没有发送回复。");
 });

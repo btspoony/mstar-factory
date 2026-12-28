@@ -87,6 +87,19 @@ const SHARED_TITLES = [
 
 const hex8 = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
 
+const EMPTY_SUMMARY = {
+  activeFactories: 0, runningActors: 0, externalActors: 0, pendingDecisions: 0,
+  takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+} as const;
+
+function buildActor(id: string, overrides: Partial<SceneActorIR> = {}): SceneActorIR {
+  return {
+    id, address: `local/${id}`, machineId: "local", kind: "managed_orche", role: "orche",
+    title: id, statusSummary: "", state: "working", takingOver: false,
+    createdMs: null, updatedMs: null, hasMStarView: false, ...overrides,
+  };
+}
+
 function expectUnclippedVisualColumns(app: App) {
   const vp = app.layout("id:scene-canvas-viewport");
   const world = app.layout("id:scene-canvas-world");
@@ -142,14 +155,8 @@ test("scene renderer registry exposes both themes and supports extensible regist
 test("factory-soft-dashboard renders the p2 spatial Canvas structure without View 1 list dumps", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
-  await app.waitUntil(
-    () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("mem:local>actor:a-orche"),
-    { timeout: 10000 },
-  );
-  await app.waitUntil(
-    () => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("actor:a-orche>actor:a-done"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("mem:local>actor:a-orche"), { timeout: 10000 });
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("actor:a-orche>actor:a-done"), { timeout: 10000 });
 
   // Floating HUD: top-left location filter capsule, no old flat toolbar.
   expect(app.count("id:scene-canvas-toolbar")).toBe(0);
@@ -168,10 +175,7 @@ test("factory-soft-dashboard renders the p2 spatial Canvas structure without Vie
   expect(vpBox).not.toBeNull();
   const initFitScale = Math.min(1.02, Math.max(0.55, Math.min((vpBox!.width - 30) / 1100, (vpBox!.height - 36) / 620)));
   const initFitZoom = Math.min(1.6, Math.max(0.45, Math.round(initFitScale * 100) / 100));
-  await app.waitUntil(
-    () => app.texts("id:scene-zoom-readout").join("").includes(`${Math.round(initFitZoom * 100)}%`),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.texts("id:scene-zoom-readout").join("").includes(`${Math.round(initFitZoom * 100)}%`), { timeout: 10000 });
 
   // Dot-grid Canvas background and transform world.
   const gridBox = app.layout("id:scene-canvas-dot-grid");
@@ -309,10 +313,7 @@ test("location capsule and zoom/fit/reset/wheel update transform and onZoomChang
 
   // Auto-fit keeps both columns visually unclipped when canvas width shrinks to dock-open size (~1030px).
   await app.setViewport(1030, 960);
-  await app.waitUntil(
-    () => app.accessibility("id:scene-canvas-viewport")?.value?.includes("zoom 91%") === true,
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value?.includes("zoom 91%") === true, { timeout: 5000 });
   expect(app.accessibility("id:scene-zones-grid")?.label).toBe("空间分区 双列");
   expectUnclippedVisualColumns(app);
   await app.press("id:scene-reset-canvas");
@@ -327,10 +328,7 @@ test("location capsule and zoom/fit/reset/wheel update transform and onZoomChang
   expect(app.accessibility("id:scene-canvas-viewport")?.value).toBe("zoom 100%; pan 16,16");
 
   await app.drag("id:scene-canvas-viewport", { x: 70, y: 45 });
-  await app.waitUntil(
-    () => app.accessibility("id:scene-canvas-viewport")?.value !== "zoom 100%; pan 16,16",
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value !== "zoom 100%; pan 16,16", { timeout: 5000 });
   const pannedValue = app.accessibility("id:scene-canvas-viewport")?.value ?? "";
   expect(pannedValue).toContain("pan ");
   expect(pannedValue).not.toContain("pan 16,16");
@@ -343,10 +341,7 @@ test("location capsule and zoom/fit/reset/wheel update transform and onZoomChang
     x: Math.max(8, Math.round((vpLayout.width - 1100 * fitZoom) / 2)),
     y: Math.max(8, Math.round((vpLayout.height - 620 * fitZoom) / 2)),
   };
-  await app.waitUntil(
-    () => app.accessibility("id:scene-canvas-viewport")?.value === `zoom ${Math.round(fitZoom * 100)}%; pan ${fitPan.x},${fitPan.y}`,
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value === `zoom ${Math.round(fitZoom * 100)}%; pan ${fitPan.x},${fitPan.y}`, { timeout: 5000 });
 
   await app.press("id:scene-reset-canvas");
   await app.wheel("id:scene-canvas-viewport", { y: -100 });
@@ -376,23 +371,14 @@ test("Mini-map collapse/restore/jump and hover/selected focus dim update Canvas"
 
   await app.press("id:scene-reset-canvas");
   await app.press("id:scene-minimap-interactive", { position: { x: 150, y: 25 } });
-  await app.waitUntil(
-    () => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan -128,296",
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan -128,296", { timeout: 5000 });
   await app.press("id:scene-reset-canvas");
-  await app.waitUntil(
-    () => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan 16,16",
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:scene-canvas-viewport")?.value === "zoom 100%; pan 16,16", { timeout: 5000 });
 
   // Hover focus dims siblings/unrelated nodes (~0.25) while keeping upstream parent bright.
   await app.hover("id:scene-zoom-in");
   await app.hover("id:scene-actor-select-a-worker");
-  await app.waitUntil(
-    () => (app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 1) < 0.5,
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
   expect(app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity).toBeCloseTo(0.25, 5);
@@ -400,17 +386,11 @@ test("Mini-map collapse/restore/jump and hover/selected focus dim update Canvas"
   expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(0.25, 5);
 
   await app.hover("id:scene-zoom-in");
-  await app.waitUntil(
-    () => Math.abs((app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 0) - 1) < 0.001,
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => Math.abs((app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity ?? 0) - 1) < 0.001, { timeout: 5000 });
 
   // Selected card focus: accent border and linked-only dim.
   await app.press("id:scene-actor-select-a-verify");
-  await app.waitUntil(
-    () => (app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity ?? 1) < 0.5,
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-worker")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
   expect(app.viewStyle("id:scene-actor-a-verify")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-select-a-verify")?.borderColors?.[0]?.toLowerCase()).toBe(
@@ -555,20 +535,9 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
 });
 
 test("actorDisplayTitle falls back to boss role labels in Layer 1 without raw hc addresses", () => {
-  const base: SceneActorIR = {
-    id: "a-1",
-    address: "hc-addr-1",
-    machineId: "local",
-    kind: "managed_subagent",
-    role: "pm",
-    title: "hc-addr-1",
-    statusSummary: "",
-    state: "working",
-    takingOver: false,
-    createdMs: null,
-    updatedMs: null,
-    hasMStarView: false,
-  };
+  const base = buildActor("a-1", {
+    address: "hc-addr-1", kind: "managed_subagent", role: "pm", title: "hc-addr-1",
+  });
   expect(actorDisplayTitle({ ...base, title: "看板主线" }, false)).toBe("看板主线");
   expect(actorDisplayTitle(base, false)).toBe("开发");
   expect(actorDisplayTitle({ ...base, title: "  " }, false)).toBe("开发");
@@ -578,12 +547,9 @@ test("actorDisplayTitle falls back to boss role labels in Layer 1 without raw hc
 });
 
 test("actorDisplayTitle hides raw mf ids on managed_orche Layer 1 and uses external session names", () => {
-  const base: SceneActorIR = {
-    id: "o-1", address: "local/mf-79f212aceb66ea21", machineId: "local",
-    factoryId: "f-gamma", kind: "managed_orche", role: "orche",
-    title: "mf-79f212aceb66ea21", statusSummary: "", state: "working",
-    takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
-  };
+  const base = buildActor("o-1", {
+    address: "local/mf-79f212aceb66ea21", factoryId: "f-gamma", title: "mf-79f212aceb66ea21",
+  });
   expect(actorDisplayTitle(base, false, "Gamma 产线")).toBe("Gamma 产线");
   expect(actorDisplayTitle(base, false)).not.toContain("mf-79f212aceb66ea21");
   expect(actorDisplayTitle(base, false)).toBe("总管");
@@ -624,7 +590,7 @@ test("canvasTopologySpecs never draws orche-to-external starburst edges or exter
     ],
     decisions: [],
     memories: [{ scope: "hub", label: "hub", rev: 1, rememberedCount: 1, pendingCount: 0, notes: [], candidates: [], liveConnected: true }],
-    summary: { activeFactories: 1, runningActors: 3, externalActors: 22, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    summary: { ...EMPTY_SUMMARY, activeFactories: 1, runningActors: 3, externalActors: 22 },
   };
   const specs = canvasTopologySpecs(ir);
   expect(specs.some((s) => s.fromKey === "actor:o-1" && s.toKey.startsWith("actor:ext-"))).toBe(false);
@@ -635,11 +601,7 @@ test("canvasTopologySpecs never draws orche-to-external starburst edges or exter
 });
 
 test("canvasTopologySpecs routes cross-machine parentId to global cross-zone wires without local fallback", () => {
-  const base: SceneActorIR = {
-    id: "o-local", address: "local/o", machineId: "local", kind: "managed_orche", role: "orche",
-    title: "本机总管", statusSummary: "", state: "working", takingOver: false,
-    createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
-  };
+  const base = buildActor("o-local", { address: "local/o", title: "本机总管", engineProfile: "OMP" });
   const ir: FactorySceneIR = {
     schemaVersion: 1, generatedAtMs: 1000,
     machines: [
@@ -653,7 +615,7 @@ test("canvasTopologySpecs routes cross-machine parentId to global cross-zone wir
       { ...base, id: "w-remote", machineId: "mini", address: "mini/w", kind: "managed_subagent", role: "pm", parentId: "o-local", engineProfile: "Codex" },
     ],
     decisions: [], memories: [],
-    summary: { activeFactories: 0, runningActors: 3, externalActors: 0, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    summary: { ...EMPTY_SUMMARY, runningActors: 3 },
   };
   const specs = canvasTopologySpecs(ir);
   const cross = specs.find((s) => s.crossZone);
@@ -677,18 +639,14 @@ test("visibleZoneExternalActors slices top 3 until expanded", () => {
 });
 
 test("orderedSceneZones unions actor machineIds and keeps local zone for location filter pills", () => {
-  const baseActor: SceneActorIR = {
-    id: "a-local", address: "local/a-1", machineId: "local", kind: "managed_orche", role: "orche",
-    title: "本机主线", statusSummary: "", state: "working", takingOver: false,
-    createdMs: null, updatedMs: null, hasMStarView: false,
-  };
+  const baseActor = buildActor("a-local", { address: "local/a-1", title: "本机主线" });
   const ir: FactorySceneIR = {
     schemaVersion: 1, generatedAtMs: 1000,
     machines: [{ id: "gcp-vps", ownerLabel: "云端主机", rawName: "gcp-vps", kind: "tailscale", status: "connected" }],
     factories: [],
     actors: [baseActor, { ...baseActor, id: "a-cloud", machineId: "gcp-vps" }],
     decisions: [], memories: [],
-    summary: { activeFactories: 0, runningActors: 2, externalActors: 0, pendingDecisions: 0, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    summary: { ...EMPTY_SUMMARY, runningActors: 2 },
   };
   const zones = orderedSceneZones(ir);
   expect(zones.map((z) => z.machine.id)).toEqual(["local", "gcp-vps"]);
@@ -705,21 +663,7 @@ test("switching away from dashboard with pending edge measure timer cleans up wi
 });
 
 test("isCrossEnginePair marks cross-engine workers dashed and same-engine workers solid", () => {
-  const base: SceneActorIR = {
-    id: "p-1",
-    address: "local/hc-1",
-    machineId: "local",
-    kind: "managed_orche",
-    role: "orche",
-    title: "主线",
-    statusSummary: "",
-    state: "working",
-    takingOver: false,
-    createdMs: null,
-    updatedMs: null,
-    engineProfile: "OMP",
-    hasMStarView: false,
-  };
+  const base = buildActor("p-1", { address: "local/hc-1", title: "主线", engineProfile: "OMP" });
   expect(isCrossEnginePair(base, { ...base, id: "w-1", engineProfile: "Codex" })).toBe(true);
   expect(isCrossEnginePair(base, { ...base, id: "w-2", engineProfile: "OMP" })).toBe(false);
   expect(isCrossEnginePair(undefined, { ...base, id: "w-3", engineProfile: "Codex" })).toBe(false);
@@ -809,10 +753,7 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   const app = await open(ENTRY, { ...DESKTOP, storage: { "mstar.p2.pureCapture": "1" } });
   await app.setViewport(1440, 960);
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
-  await app.waitUntil(
-    () => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:a-orche>actor:a-worker(d)"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:a-orche>actor:a-worker(d)"), { timeout: 10000 });
 
   // Structural probe: 3 machines, Memory cards, primary orche + 2-col workers, cross-engine
   // and external hc dashed, pending L2 action, TAKING_OVER banner, legend.

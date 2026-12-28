@@ -12,10 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { Result } from "../domain/index.js";
 import {
   factoryContextEnv,
   readFactoryRuntimeContextFromEnv,
   resolveFactoryRuntimeContext,
+  type FactoryRuntimeContext,
 } from "./factory-runtime-context.js";
 
 const dirs: string[] = [];
@@ -25,6 +27,20 @@ function newStateDir(): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-context-")));
   dirs.push(dir);
   return dir;
+}
+
+function envFor(
+  stateDir: string,
+  factoryId = "factory-1",
+): { readonly env: NodeJS.ProcessEnv; readonly dir: string } {
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  return { env: { ...factoryContextEnv(resolved.value) }, dir: resolved.value.factoryDir };
+}
+
+function expectRootUnsafe(result: Result<FactoryRuntimeContext>): void {
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
 }
 
 afterEach(() => {
@@ -61,11 +77,7 @@ describe("resolveFactoryRuntimeContext", () => {
   });
 
   it("refuses a relative state directory before creating anything", () => {
-    const result = resolveFactoryRuntimeContext({ stateDir: "relative/state", factoryId: "factory-1" });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expectRootUnsafe(resolveFactoryRuntimeContext({ stateDir: "relative/state", factoryId: "factory-1" }));
   });
 
   it("refuses a state directory that does not exist", () => {
@@ -73,9 +85,8 @@ describe("resolveFactoryRuntimeContext", () => {
 
     const result = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
 
-    expect(result.ok).toBe(false);
+    expectRootUnsafe(result);
     if (result.ok) return;
-    expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
     // Public refusal copy: no OS text, no path, no details object carrying either.
     expect(result.error.message).toBe("The Hub state directory does not resolve");
     expect(result.error.details).toEqual({});
@@ -88,8 +99,7 @@ describe("resolveFactoryRuntimeContext", () => {
     for (const factoryId of ["", ".", "..", "a/b", "a\\b", "a\0b"]) {
       const result = resolveFactoryRuntimeContext({ stateDir, factoryId });
       expect(result.ok, JSON.stringify(factoryId)).toBe(false);
-      if (result.ok) continue;
-      expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
+      if (!result.ok) expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
     }
     expect(readdirSync(stateDir)).toEqual([]);
   });
@@ -103,39 +113,28 @@ describe("resolveFactoryRuntimeContext", () => {
 
     const result = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
 
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toEqual({
-      code: "FACTORY_ROOT_UNSAFE",
-      message: "The factory directory must be a real directory, not a symlink or file",
-      details: {},
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: "FACTORY_ROOT_UNSAFE",
+        message: "The factory directory must be a real directory, not a symlink or file",
+        details: {},
+      },
     });
-    expect(JSON.stringify(result.error)).not.toContain(stateDir);
+    expect(JSON.stringify(result)).not.toContain(stateDir);
   });
 
-  it("refuses a symlinked factories parent", () => {
+  it("refuses a symlinked factories parent or a file at the factory root", () => {
     const stateDir = newStateDir();
     const target = join(stateDir, "factories-real");
     mkdirSync(target, { mode: 0o700 });
     symlinkSync(target, join(stateDir, "factories"));
+    expectRootUnsafe(resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" }));
 
-    const result = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
-  });
-
-  it("refuses a file at the factory root", () => {
-    const stateDir = newStateDir();
-    mkdirSync(join(stateDir, "factories"), { mode: 0o700 });
-    writeFileSync(join(stateDir, "factories", "factory-1"), "");
-
-    const result = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    const fileState = newStateDir();
+    mkdirSync(join(fileState, "factories"), { mode: 0o700 });
+    writeFileSync(join(fileState, "factories", "factory-1"), "");
+    expectRootUnsafe(resolveFactoryRuntimeContext({ stateDir: fileState, factoryId: "factory-1" }));
   });
 
   it("derives a distinct root for the same id under another state directory", () => {
@@ -149,15 +148,9 @@ describe("resolveFactoryRuntimeContext", () => {
 });
 
 describe("readFactoryRuntimeContextFromEnv", () => {
-  function envFor(stateDir: string, factoryId = "factory-1"): NodeJS.ProcessEnv {
-    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
-    if (!resolved.ok) throw new Error(resolved.error.message);
-    return { ...factoryContextEnv(resolved.value) };
-  }
-
   it("round-trips the guarded environment values", () => {
     const stateDir = newStateDir();
-    const env = envFor(stateDir);
+    const { env } = envFor(stateDir);
 
     const read = readFactoryRuntimeContextFromEnv(env);
 
@@ -169,65 +162,41 @@ describe("readFactoryRuntimeContextFromEnv", () => {
 
   it("refuses missing and relative values", () => {
     expect(readFactoryRuntimeContextFromEnv({}).ok).toBe(false);
-    const relative = readFactoryRuntimeContextFromEnv({
-      MSTAR_FACTORY_ID: "factory-1",
-      MSTAR_FACTORY_DIR: "factories/factory-1",
-    });
-    expect(relative.ok).toBe(false);
-    if (relative.ok) return;
-    expect(relative.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expectRootUnsafe(
+      readFactoryRuntimeContextFromEnv({
+        MSTAR_FACTORY_ID: "factory-1",
+        MSTAR_FACTORY_DIR: "factories/factory-1",
+      }),
+    );
   });
 
   it("refuses a directory that belongs to another factory id", () => {
-    const stateDir = newStateDir();
-    const env = envFor(stateDir, "factory-a");
+    const { env } = envFor(newStateDir(), "factory-a");
 
-    const read = readFactoryRuntimeContextFromEnv({ ...env, MSTAR_FACTORY_ID: "factory-b" });
-
-    expect(read.ok).toBe(false);
-    if (read.ok) return;
-    expect(read.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expectRootUnsafe(readFactoryRuntimeContextFromEnv({ ...env, MSTAR_FACTORY_ID: "factory-b" }));
   });
 
-  it("refuses a non-canonical directory", () => {
+  it("refuses a non-canonical or symlinked directory", () => {
     const stateDir = newStateDir();
-    const env = envFor(stateDir);
-    const rawDir = env["MSTAR_FACTORY_DIR"];
-    if (rawDir === undefined) return;
+    const { env, dir } = envFor(stateDir);
 
-    const tampered = `${stateDir}/factories/../factories/factory-1`;
-    const read = readFactoryRuntimeContextFromEnv({ ...env, MSTAR_FACTORY_DIR: tampered });
+    expectRootUnsafe(
+      readFactoryRuntimeContextFromEnv({
+        ...env,
+        MSTAR_FACTORY_DIR: `${stateDir}/factories/../factories/factory-1`,
+      }),
+    );
 
-    expect(read.ok).toBe(false);
-    if (read.ok) return;
-    expect(read.error.code).toBe("FACTORY_ROOT_UNSAFE");
-  });
-
-  it("refuses a symlinked directory", () => {
-    const stateDir = newStateDir();
-    const env = envFor(stateDir);
-    const rawDir = env["MSTAR_FACTORY_DIR"];
-    if (rawDir === undefined) return;
     const target = join(stateDir, "target");
     mkdirSync(target, { mode: 0o700 });
-    rmSync(rawDir, { recursive: true, force: true });
-    symlinkSync(target, rawDir);
-
-    const read = readFactoryRuntimeContextFromEnv(env);
-
-    expect(read.ok).toBe(false);
-    if (read.ok) return;
-    expect(read.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    rmSync(dir, { recursive: true, force: true });
+    symlinkSync(target, dir);
+    expectRootUnsafe(readFactoryRuntimeContextFromEnv(env));
   });
 
   it("refuses an invalid id even when the directory shape matches", () => {
-    const stateDir = newStateDir();
-    const env = envFor(stateDir);
+    const { env } = envFor(newStateDir());
 
-    const read = readFactoryRuntimeContextFromEnv({ ...env, MSTAR_FACTORY_ID: ".." });
-
-    expect(read.ok).toBe(false);
-    if (read.ok) return;
-    expect(read.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expectRootUnsafe(readFactoryRuntimeContextFromEnv({ ...env, MSTAR_FACTORY_ID: ".." }));
   });
 });

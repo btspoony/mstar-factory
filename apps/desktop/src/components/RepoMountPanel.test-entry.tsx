@@ -12,33 +12,13 @@ const attachLog = signal<readonly string[]>([]);
 function createRepoHub(): SingleProcessHub {
   const mounted: AttachedRepo[] = [];
   const bindings = new Map<string, FactoryId | null>();
-  const makeRepo = (path: string): AttachedRepo => {
-    if (path.includes("beta")) {
-      return {
-        repoHandle: "repo_beta",
-        displayName: "beta",
-        defaultBranch: "develop",
-        headCommit: "444455556666",
-        ignoresMstar: false,
-      };
-    }
-    if (path.includes("locked")) {
-      return {
-        repoHandle: "repo_locked",
-        displayName: "locked",
-        defaultBranch: "main",
-        headCommit: "777788889999",
-        ignoresMstar: true,
-      };
-    }
-    return {
-      repoHandle: "repo_alpha",
-      displayName: "alpha",
-      defaultBranch: "main",
-      headCommit: "111122223333",
-      ignoresMstar: true,
-    };
+  const repos: Record<string, AttachedRepo> = {
+    alpha: { repoHandle: "repo_alpha", displayName: "alpha", defaultBranch: "main", headCommit: "111122223333", ignoresMstar: true },
+    beta: { repoHandle: "repo_beta", displayName: "beta", defaultBranch: "develop", headCommit: "444455556666", ignoresMstar: false },
+    locked: { repoHandle: "repo_locked", displayName: "locked", defaultBranch: "main", headCommit: "777788889999", ignoresMstar: true },
   };
+  const makeRepo = (path: string): AttachedRepo =>
+    repos[path.includes("beta") ? "beta" : path.includes("locked") ? "locked" : "alpha"]!;
 
   return {
     bus: createBus(),
@@ -118,10 +98,7 @@ mount(() => (
       <RepoMountPanel
         hub={hub}
         open={open()}
-        factories={[
-          { id: "factory-1", name: "一号工厂" },
-          { id: "factory-2", name: "二号工厂" },
-        ]}
+        factories={[{ id: "factory-1", name: "一号工厂" }, { id: "factory-2", name: "二号工厂" }]}
         selectedFactoryId={boundFactory()}
         onClose={() => open.set(false)}
       />

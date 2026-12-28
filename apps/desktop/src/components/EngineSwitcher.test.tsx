@@ -33,10 +33,7 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.shows("id:engine-switcher-row-gemini")).toBe(false);
   expect(app.shows("id:engine-switcher-row-kimi")).toBe(true);
   expect(app.accessibility("id:engine-switcher-row-kimi")?.label).toBe("Kimi Code：未通过信任");
-  await app.waitUntil(
-    () => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪",
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
   expect(app.texts()).toContain("‹ 返回");
   expectCleanCopy(app.texts());
 });
@@ -44,10 +41,7 @@ test("scan lists agentic runtimes with official names and status copy, excluding
 test("selecting probes, apply enables only when ready and calls onApply", async () => {
   const app = await ready();
   await app.press("id:engine-switcher-row-codex");
-  await app.waitUntil(
-    () => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录",
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
   expect(stateText(app.texts())).toContain("probed:codex");
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
@@ -57,12 +51,7 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
   expect(stateText(app.texts())).toContain("applied:none");
 
   await app.press("id:engine-switcher-row-dsh");
-  await app.waitUntil(
-    () =>
-      app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪" &&
-      app.accessibility("id:engine-switcher-row-dsh")?.selected === true,
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪" && app.accessibility("id:engine-switcher-row-dsh")?.selected === true, { timeout: 10000 });
   expect(stateText(app.texts())).toContain("probed:dsh");
   expect(app.enabled("id:engine-switcher-apply")).toBe(true);
   await app.press("id:engine-switcher-apply");
@@ -73,10 +62,7 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
 
 test("clicking the already-selected row re-runs runtime probe", async () => {
   const app = await ready();
-  await app.waitUntil(
-    () => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪",
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
   const countClaudeProbes = () => {
     const text = app.texts().find((item) => item.startsWith("applied:")) ?? "";
     const match = /probes:([^ ]*)/.exec(text);

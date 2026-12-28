@@ -42,6 +42,14 @@ const cell = (n: number): { factoryId: FactoryId; cellId: CellId; pid: number } 
   pid: 4000 + n,
 });
 
+function slot(db: LeaseDb, n: number, slotCap = 1, ttlMs = 60_000) {
+  return acquireLease(db, { kind: "slot", ...cell(n), slotCap, ttlMs });
+}
+
+function portSlice(db: LeaseDb, n: number, basePort: number, portCount = 10, ttlMs = 60_000) {
+  return acquireLease(db, { kind: "port_slice", ...cell(n), basePort, portCount, ttlMs });
+}
+
 /** The eval'd worker source: a raw second connection, because the holder runs outside vitest. */
 const RIVAL_WORKER = readFileSync(
   new URL("../../test/fixtures/lease-rival-worker.js", import.meta.url),
@@ -80,9 +88,7 @@ async function holdWriteLock(
 /** `Promise.withResolvers` is es2024; this package targets es2023. */
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((settle) => {
-    resolve = settle;
-  });
+  const promise = new Promise<T>((settle) => { resolve = settle; });
   return { promise, resolve };
 }
 
@@ -98,10 +104,7 @@ describe("openLeaseDb", () => {
     openDbs.push(db);
 
     const raw = openStore(join(dir, "hub-state.sqlite"));
-    const tables = raw
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all()
-      .map((row) => row.name);
+    const tables = raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name);
     raw.close();
 
     expect(tables).toEqual(expect.arrayContaining(["leases", "mounts"]));
@@ -131,9 +134,7 @@ describe("openLeaseDb", () => {
     openDbs.push(db);
 
     expect(
-      db.connection
-        .prepare("SELECT sequence, kind, text FROM foreman_archive ORDER BY sequence")
-        .all(),
+      db.connection.prepare("SELECT sequence, kind, text FROM foreman_archive ORDER BY sequence").all(),
     ).toEqual([
       { sequence: 1, kind: "event", text: "entry 1" },
       { sequence: 2, kind: "reply", text: "entry 2" },
@@ -150,11 +151,9 @@ describe("openLeaseDb", () => {
 describe("acquireLease slots", () => {
   it("grants the first slot and refuses a second at slotCap 1", async () => {
     const db = await newDb();
-    const first = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 });
-    expect(first.ok).toBe(true);
+    expect(slot(db, 1).ok).toBe(true);
 
-    const second = acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 });
-    expect(second).toMatchObject({
+    expect(slot(db, 2)).toMatchObject({
       ok: false,
       error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
     });
@@ -162,12 +161,12 @@ describe("acquireLease slots", () => {
 
   it("frees the slot on release and grants the next with a strictly higher epoch", async () => {
     const db = await newDb();
-    const first = granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }));
+    const first = granted(slot(db, 1));
 
     expect(releaseLease(db, first.leaseId).ok).toBe(true);
     expect(readLease(db, first.leaseId)).toEqual({ ok: true, value: undefined });
 
-    const second = granted(acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 }));
+    const second = granted(slot(db, 2));
     expect(second.epoch).toBeGreaterThan(first.epoch);
   });
 });
@@ -175,37 +174,13 @@ describe("acquireLease slots", () => {
 describe("acquireLease port slices", () => {
   it("refuses an overlapping slice and grants disjoint ranges", async () => {
     const db = await newDb();
-    granted(
-      acquireLease(db, {
-        kind: "port_slice",
-        ...cell(1),
-        basePort: 4100,
-        portCount: 10,
-        ttlMs: 60_000,
-      }),
-    );
+    granted(portSlice(db, 1, 4100));
 
-    const overlap = acquireLease(db, {
-      kind: "port_slice",
-      ...cell(2),
-      basePort: 4105,
-      portCount: 10,
-      ttlMs: 60_000,
-    });
-    expect(overlap).toMatchObject({
-      ok: false,
-      error: { code: "LEASE_REFUSED", details: { reason: "waiting_port_slice" } },
+    expect(portSlice(db, 2, 4105)).toMatchObject({
+      ok: false, error: { code: "LEASE_REFUSED", details: { reason: "waiting_port_slice" } },
     });
 
-    const disjoint = granted(
-      acquireLease(db, {
-        kind: "port_slice",
-        ...cell(3),
-        basePort: 4110,
-        portCount: 10,
-        ttlMs: 60_000,
-      }),
-    );
+    const disjoint = granted(portSlice(db, 3, 4110));
     expect(disjoint.basePort).toBe(4110);
     expect(disjoint.portCount).toBe(10);
   });
@@ -214,16 +189,9 @@ describe("acquireLease port slices", () => {
 describe("acquireLease validation", () => {
   it("refuses a NaN basePort and leaves the table unchanged", async () => {
     const db = await newDb();
-    const kept = granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 5, ttlMs: 60_000 }));
+    const kept = granted(slot(db, 1, 5));
 
-    const refused = acquireLease(db, {
-      kind: "port_slice",
-      ...cell(9),
-      basePort: Number.NaN,
-      portCount: 2,
-      ttlMs: 60_000,
-    });
-    expect(refused.ok).toBe(false);
+    expect(portSlice(db, 9, Number.NaN, 2).ok).toBe(false);
 
     expect(listLeases(db, cellId("cell-9"))).toEqual([]);
     expect(readLease(db, kept.leaseId)).toMatchObject({ ok: true, value: { leaseId: kept.leaseId } });
@@ -232,22 +200,16 @@ describe("acquireLease validation", () => {
   it("refuses a sub-millisecond TTL instead of granting an already-dead lease", async () => {
     const db = await newDb();
 
-    const grant = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 0.5 });
-    expect(grant).toMatchObject({
-      ok: false,
-      error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
+    expect(slot(db, 1, 1, 0.5)).toMatchObject({
+      ok: false, error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
     });
 
     // Nothing was written, so the same slot is still free for the next caller.
-    const live = granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }));
-    expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(
-      new Date(live.lastHeartbeat).getTime(),
-    );
-
+    const live = granted(slot(db, 1));
+    expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(new Date(live.lastHeartbeat).getTime());
     // An immediately following acquire on the same slot is refused: the grant is live.
-    expect(acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 })).toMatchObject({
-      ok: false,
-      error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
+    expect(slot(db, 2)).toMatchObject({
+      ok: false, error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
     });
   });
 });
@@ -262,16 +224,15 @@ describe("acquireLease contention", () => {
     rival.exec("BEGIN IMMEDIATE");
     db.connection.exec("PRAGMA busy_timeout = 10");
     try {
-      expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 })).toMatchObject({
-        ok: false,
-        error: { code: "LEASE_REFUSED", details: { busy: true } },
+      expect(slot(db, 1)).toMatchObject({
+        ok: false, error: { code: "LEASE_REFUSED", details: { busy: true } },
       });
     } finally {
       rival.exec("ROLLBACK");
       rival.close();
     }
 
-    expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }).ok).toBe(true);
+    expect(slot(db, 1).ok).toBe(true);
   });
 
   it("never grants a lease whose deadline already passed while waiting for the lock", async () => {
@@ -285,7 +246,7 @@ describe("acquireLease contention", () => {
       // Whether the grant is refused or granted, the contract is checked against the real clock
       // at the moment of return — not against the record's own two timestamps.
       lock.startCountdown();
-      const grant = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 50 });
+      const grant = slot(db, 1, 1, 50);
       await lock.released;
       if (grant.ok) {
         expect(Date.parse(grant.value.expiresAt)).toBeGreaterThan(Date.now());
@@ -299,11 +260,10 @@ describe("acquireLease contention", () => {
 
       // Whatever happened, the slot is free again for a normal grant that stays live.
       if (grant.ok) releaseLease(db, grant.value.leaseId);
-      const live = granted(acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 }));
+      const live = granted(slot(db, 2));
       expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(Date.now());
-      expect(acquireLease(db, { kind: "slot", ...cell(3), slotCap: 1, ttlMs: 60_000 })).toMatchObject({
-        ok: false,
-        error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
+      expect(slot(db, 3)).toMatchObject({
+        ok: false, error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
       });
     } finally {
       await lock.stop();
@@ -334,14 +294,13 @@ describe("acquireLease return contract", () => {
 
     // The 40 ms stall is spent many times over by a 5 ms TTL, so this must be refused:
     // returning ok here would hand back a lease that was already dead at the return.
-    expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 5 })).toMatchObject({
-      ok: false,
-      error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
+    expect(slot(db, 1, 1, 5)).toMatchObject({
+      ok: false, error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
     });
 
     // The dead row was expired in place, so the slot is free again and no row stays live.
     expect(listLeases(db, cellId("cell-1"))).toEqual([]);
-    expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }).ok).toBe(true);
+    expect(slot(db, 1).ok).toBe(true);
   });
 });
 
@@ -353,12 +312,10 @@ describe("acquireLease rollback", () => {
       "CREATE TRIGGER boom BEFORE INSERT ON leases WHEN NEW.pid = 4009 BEGIN SELECT RAISE(ABORT, 'boom'); END",
     );
 
-    expect(() =>
-      acquireLease(db, { kind: "slot", ...cell(9), slotCap: 5, ttlMs: 60_000 }),
-    ).toThrow();
+    expect(() => slot(db, 9, 5)).toThrow();
 
     expect(db.connection.isTransaction).toBe(false);
     expect(listLeases(db, cellId("cell-9"))).toEqual([]);
-    expect(granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 5, ttlMs: 60_000 })).epoch).toBe(1);
+    expect(granted(slot(db, 1, 5)).epoch).toBe(1);
   });
 });

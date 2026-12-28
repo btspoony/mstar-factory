@@ -26,6 +26,32 @@ const openFullCount = signal(0);
 const renamedLog = signal("none");
 const detailMode = signal(false);
 
+const PROBE_BUTTON = "min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5";
+const PROBE_TEXT = "text-(length:--text-label) text-ink";
+const PROBE_OUTPUT = "text-(length:--text-label) text-ink-faint";
+
+const PROBE_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly onPress: () => void;
+}[] = [
+  { testID: "tab-templates", label: "模板", onPress: () => activeTab.set("templates") },
+  { testID: "tab-settings", label: "设置", onPress: () => activeTab.set("settings") },
+  {
+    testID: "probe-set-imported",
+    label: "模拟导入",
+    onPress: () =>
+      snapshot.set({
+        ...snapshot(),
+        importedFiles: [
+          "mstar-orche.md -> Foreman 默认模板",
+          "cross-qc-codex.md -> 安全审查交叉复核",
+        ],
+      }),
+  },
+  { testID: "probe-toggle-mindcore", label: "切换心智连接", onPress: () => mindcoreConnected.set(!mindcoreConnected()) },
+];
+
 mount(() => (
   <Window
     id="work-templates-test"
@@ -35,63 +61,22 @@ mount(() => (
   >
     <View class="h-full w-full flex-col bg-surface">
       <View class="flex-row flex-wrap items-center gap-2 border-b border-edge bg-surface-raised px-3 py-2">
-        <Button
-          testID="tab-templates"
-          onPress={() => activeTab.set("templates")}
-          class="min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">模板</Text>
-        </Button>
-        <Button
-          testID="tab-settings"
-          onPress={() => activeTab.set("settings")}
-          class="min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">设置</Text>
-        </Button>
-        <Button
-          testID="probe-set-imported"
-          onPress={() =>
-            snapshot.set({
-              ...snapshot(),
-              importedFiles: [
-                "mstar-orche.md -> Foreman 默认模板",
-                "cross-qc-codex.md -> 安全审查交叉复核",
-              ],
-            })
-          }
-          class="min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">模拟导入</Text>
-        </Button>
-        <Button
-          testID="probe-toggle-mindcore"
-          onPress={() => mindcoreConnected.set(!mindcoreConnected())}
-          class="min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">切换心智连接</Text>
-        </Button>
-
-        <Text class="text-(length:--text-label) text-ink-faint">
-          {`role:${lastRoleEvent()}`}
-        </Text>
-        <Text class="text-(length:--text-label) text-ink-faint">
-          {`leaf:${lastLeafEvent()}`}
-        </Text>
-        <Text class="text-(length:--text-label) text-ink-faint">
-          {`saved:${saveCount()}`}
-        </Text>
-        <Text class="text-(length:--text-label) text-ink-faint">
-          {`renamed:${renamedLog()}`}
-        </Text>
+        {PROBE_BUTTONS.map((item) => (
+          <Button testID={item.testID} onPress={item.onPress} class={PROBE_BUTTON}>
+            <Text class={PROBE_TEXT}>{item.label}</Text>
+          </Button>
+        ))}
+        {[`role:${lastRoleEvent()}`, `leaf:${lastLeafEvent()}`, `saved:${saveCount()}`, `renamed:${renamedLog()}`].map((text) => (
+          <Text class={PROBE_OUTPUT}>{text}</Text>
+        ))}
         <Button
           testID="toggle-detail-mode"
           onPress={() => detailMode.set(!detailMode())}
-          class="min-h-7 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-0.5"
+          class={PROBE_BUTTON}
         >
-          <Text class="text-(length:--text-label) text-ink">详情开关</Text>
+          <Text class={PROBE_TEXT}>详情开关</Text>
         </Button>
-        <Text class="text-(length:--text-label) text-ink-faint">
+        <Text class={PROBE_OUTPUT}>
           {`engine:${changeEngineCount()}|model:${openModelCount()}|full:${openFullCount()}`}
         </Text>
       </View>

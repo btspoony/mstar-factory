@@ -22,15 +22,11 @@ test("attaches repos, surfaces gitignore warnings, verifies, detaches and closes
   expect(app.texts()).toContain("无法挂载：不是 Git 仓库根目录");
 
   await fillAndAttach(app, "/tmp/missing-ignore");
-  await app.waitUntil(() => app.texts().includes("无法继续：请先在 .gitignore 中忽略 .mstar/"), {
-    timeout: 10000,
-  });
+  await app.waitUntil(() => app.texts().includes("无法继续：请先在 .gitignore 中忽略 .mstar/"), { timeout: 10000 });
 
   await fillAndAttach(app, "/tmp/alpha");
   await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
-  expect(app.texts()).toContain("alpha");
-  expect(app.texts()).toContain("main");
-  expect(app.texts()).toContain("111122223333");
+  for (const text of ["alpha", "main", "111122223333"]) expect(app.texts()).toContain(text);
   expect(app.shows("id:repo-gitignore-ok")).toBe(true);
   expect(app.shows("id:repo-gitignore-missing")).toBe(false);
 
@@ -67,37 +63,18 @@ test("defaults binding to the selected factory, supports choosing another or non
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
   expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
 
-  await fillAndAttach(app, "/tmp/alpha");
-  await app.waitUntil(
-    () => app.texts("id:repo-attach-log").join("").includes("repo_alpha:factory-1"),
-    { timeout: 10000 },
-  );
-  await app.waitUntil(
-    () => app.texts("id:repo-binding-repo_alpha").join("").includes("绑定工厂：一号工厂 (factory-1)"),
-    { timeout: 10000 },
-  );
-
-  await app.press("id:repo-bind-factory-factory-2");
-  expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
-  await fillAndAttach(app, "/tmp/beta");
-  await app.waitUntil(
-    () => app.texts("id:repo-attach-log").join("").includes("repo_beta:factory-2"),
-    { timeout: 10000 },
-  );
-  await app.waitUntil(
-    () => app.texts("id:repo-binding-repo_beta").join("").includes("绑定工厂：二号工厂 (factory-2)"),
-    { timeout: 10000 },
-  );
-
-  await app.press("id:repo-bind-factory-none");
-  expect(app.accessibility("id:repo-bind-factory-none")).toMatchObject({ selected: true });
-  await fillAndAttach(app, "/tmp/locked");
-  await app.waitUntil(
-    () => app.texts("id:repo-attach-log").join("").includes("repo_locked:none"),
-    { timeout: 10000 },
-  );
-  await app.waitUntil(
-    () => app.texts("id:repo-binding-repo_locked").join("").includes("未绑定工厂"),
-    { timeout: 10000 },
-  );
+  const cases = [
+    [null, "/tmp/alpha", "repo_alpha", "repo_alpha:factory-1", "绑定工厂：一号工厂 (factory-1)"],
+    ["id:repo-bind-factory-factory-2", "/tmp/beta", "repo_beta", "repo_beta:factory-2", "绑定工厂：二号工厂 (factory-2)"],
+    ["id:repo-bind-factory-none", "/tmp/locked", "repo_locked", "repo_locked:none", "未绑定工厂"],
+  ] as const;
+  for (const [bind, path, handle, logText, bindingText] of cases) {
+    if (bind !== null) {
+      await app.press(bind);
+      expect(app.accessibility(bind)).toMatchObject({ selected: true });
+    }
+    await fillAndAttach(app, path);
+    await app.waitUntil(() => app.texts("id:repo-attach-log").join("").includes(logText), { timeout: 10000 });
+    await app.waitUntil(() => app.texts(`id:repo-binding-${handle}`).join("").includes(bindingText), { timeout: 10000 });
+  }
 });

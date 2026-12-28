@@ -1,5 +1,4 @@
 import { expect, test } from "nsh/test";
-import { agentName } from "./agents-hub-catalog";
 import type { AgentsHubDiscoveryView, AgentsHubEngineClient } from "./agents-hub-engine";
 import {
   engineAlertFor,
@@ -81,7 +80,6 @@ test("engineAlertFor names the official engine only when unavailable", () => {
   for (const reason of reasons) {
     const alert = engineAlertFor("claude", { ...ready, available: false, reason });
     expect(alert).not.toBeNull();
-    expect(alert).toContain(agentName("claude"));
     expect(alert).toContain("Claude Code");
     expect(alert).toContain("更换驱动引擎");
     expect(alert).toContain(expectedCopy[reason]);

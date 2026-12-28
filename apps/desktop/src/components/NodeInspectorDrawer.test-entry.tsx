@@ -8,31 +8,14 @@ import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 import type { SceneActorIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
 
 const SAMPLE_NODE: CanvasNodeItem = {
-  id: "mstar-factory:t3a1",
-  factoryId: "mstar-factory",
-  parentId: "mind:mstar-factory",
-  kind: "orche",
-  roleLabel: "研发主管",
-  title: "inbox 原子写入",
-  addr: "hc://local/mstar-factory/t3a1",
-  harness: "OMP (oh-my-pi)",
-  model: "reasoning-pro",
-  worktree: "feat/inbox-atomic",
-  status: "running",
-  statusText: "运行中",
-  elapsed: "12:34",
-  hetero: false,
-  brief:
-    "已完成 inbox 原子写入接口草案，研发席位正在补齐幂等重放单测。\n安全审查同步核对 Windows 覆盖语义，当前无阻塞。",
-  l2CardId: "card-ci",
-  hasMStarView: true,
-  mstarViewLabel: "CI 审查工作台",
-  files: [
-    "packages/hub/src/inbox-store.ts",
-    "packages/hub/src/inbox-store.test.ts",
-  ],
-  snippet:
-    "[t3a1] outbox: write tmp -> rename inbox-004.json (atomic)\n[t3a1] mindcore-mcp: capture cand-1 accepted",
+  id: "mstar-factory:t3a1", factoryId: "mstar-factory", parentId: "mind:mstar-factory", kind: "orche",
+  roleLabel: "研发主管", title: "inbox 原子写入", addr: "hc://local/mstar-factory/t3a1",
+  harness: "OMP (oh-my-pi)", model: "reasoning-pro", worktree: "feat/inbox-atomic",
+  status: "running", statusText: "运行中", elapsed: "12:34", hetero: false,
+  brief: "已完成 inbox 原子写入接口草案，研发席位正在补齐幂等重放单测。\n安全审查同步核对 Windows 覆盖语义，当前无阻塞。",
+  l2CardId: "card-ci", hasMStarView: true, mstarViewLabel: "CI 审查工作台",
+  files: ["packages/hub/src/inbox-store.ts", "packages/hub/src/inbox-store.test.ts"],
+  snippet: "[t3a1] outbox: write tmp -> rename inbox-004.json (atomic)\n[t3a1] mindcore-mcp: capture cand-1 accepted",
   diff: " M packages/hub/src/inbox-store.ts\n?? packages/hub/src/inbox-store.test.ts",
 };
 
@@ -50,64 +33,31 @@ const BLOCKED_NODE: CanvasNodeItem = {
 };
 
 const INITIAL_MIND: MindcoreNodeSnapshot = {
-  id: "mind:mstar-factory",
-  factoryId: "mstar-factory",
-  label: "Mindcore · factory:mstar-factory",
-  rev: 4,
-  cognitionCount: 2,
+  id: "mind:mstar-factory", factoryId: "mstar-factory", label: "Mindcore · factory:mstar-factory",
+  rev: 4, cognitionCount: 2,
   cognitionNotes: [
     "判断 #1：hub_inbox 采用 tmp + rename 原子写入保证幂等。",
     "判断 #2：knowledge_write 仅允许 Hub 串行提交。",
   ],
   candidates: [
-    {
-      id: "cand-1",
-      principal: "orche/t3a1",
-      source: "mindcore-mcp",
-      kind: "fact",
-      text: "Windows 下 rename 覆盖目标前需确认无读句柄锁定。",
-      status: "pending",
-    },
-    {
-      id: "cand-2",
-      principal: "review/t3b2",
-      source: "mindcore-cli",
-      kind: "decision",
-      text: "CI 缓存键包含 lockfile 哈希与操作系统标识。",
-      status: "pending",
-    },
-    {
-      id: "cand-3",
-      principal: "orche/t2a9",
-      source: "mindcore-mcp",
-      kind: "note",
-      text: "已完成的历史记录样例。",
-      status: "promoted",
-    },
+    { id: "cand-1", principal: "orche/t3a1", source: "mindcore-mcp", kind: "fact", text: "Windows 下 rename 覆盖目标前需确认无读句柄锁定。", status: "pending" },
+    { id: "cand-2", principal: "review/t3b2", source: "mindcore-cli", kind: "decision", text: "CI 缓存键包含 lockfile 哈希与操作系统标识。", status: "pending" },
+    { id: "cand-3", principal: "orche/t2a9", source: "mindcore-mcp", kind: "note", text: "已完成的历史记录样例。", status: "promoted" },
   ],
   liveConnected: false,
 };
 
 const INITIAL_L2_CARD: L2DecisionCardItem = {
-  id: "card-ci",
-  factoryId: "mstar-factory",
-  nodeId: "mstar-factory:t3a1",
-  shortLabel: "CI 缓存交付已就绪",
-  tone: "attention",
-  badge: "L2 待拍板 · 交付确认",
-  title: "合并 CI 缓存键隔离补丁",
-  action: "合并到主干分支",
-  target: "mstar-factory",
-  scope: "仅更新 .github/workflows/ci.yml",
-  risk: "首次冷启动会重建缓存",
+  id: "card-ci", factoryId: "mstar-factory", nodeId: "mstar-factory:t3a1",
+  shortLabel: "CI 缓存交付已就绪", tone: "attention", badge: "L2 待拍板 · 交付确认",
+  title: "合并 CI 缓存键隔离补丁", action: "合并到主干分支", target: "mstar-factory",
+  scope: "仅更新 .github/workflows/ci.yml", risk: "首次冷启动会重建缓存",
   reversible: "可一键 revert 该 commit",
   options: [
     { id: "merge", label: "批准合并", detail: "立即记录并推进交付" },
     { id: "hold", label: "暂缓观察", detail: "保持现场等待人工复核" },
   ],
-  selectedOptionId: null,
-  resolvedOptionId: null,
-  resolvedAt: null,
+  selectedOptionId: null, resolvedOptionId: null, resolvedAt: null,
 };
 
 const open = signal(true);
@@ -128,46 +78,14 @@ const refusalRetryAvailable = signal(true);
 const clearedRefusalCount = signal(0);
 
 const SAMPLE_ACTOR: SceneActorIR = {
-  id: SAMPLE_NODE.id,
-  address: SAMPLE_NODE.addr,
-  machineId: "local",
-  factoryId: SAMPLE_NODE.factoryId,
-  kind: "managed_orche",
-  role: "orche",
-  title: SAMPLE_NODE.title,
-  statusSummary: SAMPLE_NODE.statusText,
-  state: "working",
-  takingOver: false,
-  createdMs: Date.now() - 754_000,
-  updatedMs: Date.now(),
-  branch: "feat/inbox-atomic",
-  hasMStarView: true,
-  currentStep: "正在补齐幂等重放单测",
-  resumeToken: "rt-inbox-42",
-  usage: {
-    inputTokens: 12000,
-    outputTokens: 3400,
-    cacheReadTokens: 48000,
-    cacheWriteTokens: 1200,
-    reasoningTokens: 800,
-    costUsd: 0.42,
-    contextWindowUsed: 64000,
-    contextWindowSize: 200000,
-  },
+  id: SAMPLE_NODE.id, address: SAMPLE_NODE.addr, machineId: "local", factoryId: SAMPLE_NODE.factoryId,
+  kind: "managed_orche", role: "orche", title: SAMPLE_NODE.title, statusSummary: SAMPLE_NODE.statusText,
+  state: "working", takingOver: false, createdMs: Date.now() - 754_000, updatedMs: Date.now(),
+  branch: "feat/inbox-atomic", hasMStarView: true, currentStep: "正在补齐幂等重放单测", resumeToken: "rt-inbox-42",
+  usage: { inputTokens: 12000, outputTokens: 3400, cacheReadTokens: 48000, cacheWriteTokens: 1200, reasoningTokens: 800, costUsd: 0.42, contextWindowUsed: 64000, contextWindowSize: 200000 },
   recentToolCalls: [
-    {
-      id: "tc-1",
-      name: "Edit",
-      status: "completed",
-      exitCode: 0,
-      diff: "@@ -1 +1 @@\n- const old = 0;\n+ const next = 1;",
-    },
-    {
-      id: "tc-2",
-      name: "Bash",
-      status: "running",
-      diff: "+ nsh test inbox",
-    },
+    { id: "tc-1", name: "Edit", status: "completed", exitCode: 0, diff: "@@ -1 +1 @@\n- const old = 0;\n+ const next = 1;" },
+    { id: "tc-2", name: "Bash", status: "running", diff: "+ nsh test inbox" },
   ],
 };
 
@@ -193,6 +111,61 @@ const fakeHub = {
   clearLatestRefusal,
 } as unknown as SingleProcessHub;
 
+const PROBE_BUTTON = "rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5";
+const PROBE_TEXT = "text-(length:--text-label) text-ink";
+
+const TOP_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: () => string;
+  readonly onPress: () => void;
+}[] = [
+  { testID: "harness-toggle-open", label: () => (open() ? "close" : "open"), onPress: () => open.set(!open()) },
+  {
+    testID: "harness-switch-blocked",
+    label: () => "blocked",
+    onPress: () => { activeNode.set(BLOCKED_NODE); l2Card.set(null); mode.set("brief"); },
+  },
+  {
+    testID: "harness-mind-only",
+    label: () => "mind-only",
+    onPress: () => { activeNode.set(null); mode.set("mind"); },
+  },
+  { testID: "harness-toggle-detail", label: () => "detail", onPress: () => detailMode.set(!detailMode()) },
+  { testID: "harness-toggle-takeover", label: () => "takeover", onPress: () => takingOver.set(!takingOver()) },
+  {
+    testID: "harness-toggle-mstar",
+    label: () => "preview",
+    onPress: () => {
+      const current = activeNode();
+      if (current !== null) activeNode.set({ ...current, hasMStarView: !current.hasMStarView });
+    },
+  },
+  { testID: "harness-toggle-steer-fail", label: () => "steer-fail", onPress: () => steerShouldFail.set(!steerShouldFail()) },
+  { testID: "harness-actor-empty-address", label: () => "empty-addr", onPress: () => actorEmptyAddress.set(!actorEmptyAddress()) },
+];
+
+const REFUSAL_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly notice: SceneRefusalNoticeIR;
+}[] = [
+  { testID: "harness-inject-refusal", label: "refusal", notice: { code: "RATE_LIMITED", retryable: true, message: "上游服务限流，可稍后重试" } },
+  { testID: "harness-inject-refusal-quota", label: "quota", notice: { code: "QUOTA_EXCEEDED", retryable: true, message: "上游额度已用完" } },
+  { testID: "harness-inject-refusal-model", label: "model", notice: { code: "MODEL_NOT_FOUND", retryable: false, message: "所选模型不存在或已下线" } },
+  { testID: "harness-inject-refusal-overflow", label: "overflow", notice: { code: "CONTEXT_OVERFLOW", retryable: true, message: "上下文长度超出模型窗口" } },
+  { testID: "harness-inject-refusal-other", label: "other-refusal", notice: { code: "PROVIDER_FAILED", retryable: true, message: "上游连接异常" } },
+];
+
+const TOGGLE_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly onPress: () => void;
+}[] = [
+  { testID: "harness-toggle-refusal-fail", label: "refusal-fail", onPress: () => refusalShouldFail.set(!refusalShouldFail()) },
+  { testID: "harness-toggle-refusal-handler", label: "refusal-handler", onPress: () => refusalWithHandler.set(!refusalWithHandler()) },
+  { testID: "harness-toggle-refusal-availability", label: "refusal-avail", onPress: () => refusalRetryAvailable.set(!refusalRetryAvailable()) },
+];
+
 mount(() => (
   <Window
     id="node-inspector-test"
@@ -202,160 +175,21 @@ mount(() => (
   >
     <View class="h-full w-full flex-col bg-surface">
       <View class="flex-row flex-wrap items-center gap-1.5 border-b border-edge bg-surface-raised px-2 py-1.5">
-        <Button
-          testID="harness-toggle-open"
-          onPress={() => open.set(!open())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">
-            {open() ? "close" : "open"}
-          </Text>
-        </Button>
-        <Button
-          testID="harness-switch-blocked"
-          onPress={() => {
-            activeNode.set(BLOCKED_NODE);
-            l2Card.set(null);
-            mode.set("brief");
-          }}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">blocked</Text>
-        </Button>
-        <Button
-          testID="harness-mind-only"
-          onPress={() => {
-            activeNode.set(null);
-            mode.set("mind");
-          }}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">mind-only</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-detail"
-          onPress={() => detailMode.set(!detailMode())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">detail</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-takeover"
-          onPress={() => takingOver.set(!takingOver())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">takeover</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-mstar"
-          onPress={() => {
-            const current = activeNode();
-            if (current !== null) activeNode.set({ ...current, hasMStarView: !current.hasMStarView });
-          }}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">preview</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-steer-fail"
-          onPress={() => steerShouldFail.set(!steerShouldFail())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">steer-fail</Text>
-        </Button>
-        <Button
-          testID="harness-actor-empty-address"
-          onPress={() => actorEmptyAddress.set(!actorEmptyAddress())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">empty-addr</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal"
-          onPress={() =>
-            refusal.set({
-              code: "RATE_LIMITED",
-              retryable: true,
-              message: "上游服务限流，可稍后重试",
-            })
-          }
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">refusal</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal-quota"
-          onPress={() =>
-            refusal.set({
-              code: "QUOTA_EXCEEDED",
-              retryable: true,
-              message: "上游额度已用完",
-            })
-          }
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">quota</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal-model"
-          onPress={() =>
-            refusal.set({
-              code: "MODEL_NOT_FOUND",
-              retryable: false,
-              message: "所选模型不存在或已下线",
-            })
-          }
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">model</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal-overflow"
-          onPress={() =>
-            refusal.set({
-              code: "CONTEXT_OVERFLOW",
-              retryable: true,
-              message: "上下文长度超出模型窗口",
-            })
-          }
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">overflow</Text>
-        </Button>
-        <Button
-          testID="harness-inject-refusal-other"
-          onPress={() =>
-            refusal.set({
-              code: "PROVIDER_FAILED",
-              retryable: true,
-              message: "上游连接异常",
-            })
-          }
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">other-refusal</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-refusal-fail"
-          onPress={() => refusalShouldFail.set(!refusalShouldFail())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">refusal-fail</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-refusal-handler"
-          onPress={() => refusalWithHandler.set(!refusalWithHandler())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">refusal-handler</Text>
-        </Button>
-        <Button
-          testID="harness-toggle-refusal-availability"
-          onPress={() => refusalRetryAvailable.set(!refusalRetryAvailable())}
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
-        >
-          <Text class="text-(length:--text-label) text-ink">refusal-avail</Text>
-        </Button>
+        {TOP_BUTTONS.map((item) => (
+          <Button testID={item.testID} onPress={item.onPress} class={PROBE_BUTTON}>
+            <Text class={PROBE_TEXT}>{item.label()}</Text>
+          </Button>
+        ))}
+        {REFUSAL_BUTTONS.map((item) => (
+          <Button testID={item.testID} onPress={() => refusal.set({ ...item.notice })} class={PROBE_BUTTON}>
+            <Text class={PROBE_TEXT}>{item.label}</Text>
+          </Button>
+        ))}
+        {TOGGLE_BUTTONS.map((item) => (
+          <Button testID={item.testID} onPress={item.onPress} class={PROBE_BUTTON}>
+            <Text class={PROBE_TEXT}>{item.label}</Text>
+          </Button>
+        ))}
         <Text testID="probe-refusal-state" class="text-(length:--text-label) text-ink-faint">
           {`cleared:${clearedRefusalCount()} live:${refusal() === null ? 0 : 1}`}
         </Text>
@@ -380,9 +214,9 @@ mount(() => (
               },
             })
           }
-          class="rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5"
+          class={PROBE_BUTTON}
         >
-          <Text class="text-(length:--text-label) text-ink">null-usage</Text>
+          <Text class={PROBE_TEXT}>null-usage</Text>
         </Button>
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}

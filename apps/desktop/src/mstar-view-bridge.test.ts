@@ -7,24 +7,31 @@ import {
 } from "./mstar-view-bridge";
 
 function fakeExec(overrides: Partial<FactoryExecPort> = {}): FactoryExecPort {
+  const failed = async () => ({ ok: false as const, code: "IO_FAILED" as const });
   return {
-    attachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    rehydrateRepos: async () => ({ ok: false, code: "IO_FAILED" }),
-    verifyRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    detachRepo: async () => ({ ok: false, code: "IO_FAILED" }),
-    createWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    openWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    worktreeStatus: async () => ({ ok: false, code: "IO_FAILED" }),
-    diffSummary: async () => ({ ok: false, code: "IO_FAILED" }),
-    worktreeHead: async () => ({ ok: false, code: "IO_FAILED" }),
-    removeWorktree: async () => ({ ok: false, code: "IO_FAILED" }),
-    probeHcVersion: async () => ({ ok: false, code: "IO_FAILED" }),
-    sendToWorker: async () => ({ ok: false, code: "IO_FAILED" }),
-    listWorkers: async () => ({ ok: false, code: "IO_FAILED" }),
-    readWorker: async () => ({ ok: false, code: "IO_FAILED" }),
-    killWorker: async () => ({ ok: false, code: "IO_FAILED" }),
+    attachRepo: failed, rehydrateRepos: failed, verifyRepo: failed, detachRepo: failed,
+    createWorktree: failed, openWorktree: failed, worktreeStatus: failed, diffSummary: failed,
+    worktreeHead: failed, removeWorktree: failed, probeHcVersion: failed, sendToWorker: failed,
+    listWorkers: failed, readWorker: failed, killWorker: failed,
     ...overrides,
   };
+}
+
+function fakeServe(overrides: Partial<FactoryExecPort> = {}) {
+  const startArgs: unknown[] = [];
+  let stopCount = 0;
+  const exec = fakeExec({
+    mstarViewServeStart: async (req) => {
+      startArgs.push(req);
+      return { ok: true, value: { serverKey: "srv_1", origin: "http://127.0.0.1:45555", token: "tok_secret", reused: false } };
+    },
+    mstarViewServeStop: async () => {
+      stopCount += 1;
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+    ...overrides,
+  });
+  return { exec, startArgs, stops: () => stopCount };
 }
 
 test("buildMstarViewDeeplink enforces loopback origin, safe path, and token encoding", () => {
@@ -57,29 +64,8 @@ test("isValidExactBundle rejects empty, whitespace, traversal, and wildcard patt
 });
 
 test("bridge lazy-starts single view serve instance with lang=zh, falls back from snapshot, and cleans up", async () => {
-  let startCount = 0;
-  let stopCount = 0;
   let watchStopped = "";
-  const startArgs: unknown[] = [];
-
-  const exec = fakeExec({
-    mstarViewServeStart: async (req) => {
-      startCount += 1;
-      startArgs.push(req);
-      return {
-        ok: true,
-        value: {
-          serverKey: "srv_1",
-          origin: "http://127.0.0.1:45555",
-          token: "tok_secret",
-          reused: false,
-        },
-      };
-    },
-    mstarViewServeStop: async () => {
-      stopCount += 1;
-      return { ok: true, value: { stopped: true, count: 1 } };
-    },
+  const { exec, startArgs, stops } = fakeServe({
     startMstarWatch: async () => ({
       ok: true,
       value: { watchId: "w_mstar", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
@@ -111,11 +97,11 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
   });
 
   // Never starts on bridge creation.
-  expect(startCount).toBe(0);
+  expect(startArgs).toHaveLength(0);
 
   const open1 = await bridge.openNode({ deeplinkPath: "/bundles/b1" });
   const open2 = await bridge.openNode({ deeplinkPath: "/bundles/b2", file: "spec.md" });
-  expect(startCount).toBe(1);
+  expect(startArgs).toHaveLength(1);
   expect(startArgs[0]).toEqual({ repoHandle: "repo_1", lang: "zh" });
   expect(open1).toEqual({
     ok: true,
@@ -144,7 +130,7 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
 
   await bridge.dispose();
   expect(watchStopped).toBe("w_mstar");
-  expect(stopCount).toBe(1);
+  expect(stops()).toBe(1);
 });
 
 test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards before reaching native", async () => {
@@ -219,33 +205,18 @@ test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards 
 });
 
 test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to mstarViewServeStart", async () => {
-  const startArgs: unknown[] = [];
-  const exec = fakeExec({
-    mstarViewServeStart: async (req) => {
-      startArgs.push(req);
-      return {
-        ok: true,
-        value: {
-          serverKey: "srv_1",
-          origin: "http://127.0.0.1:45555",
-          token: "tok_secret",
-          reused: false,
-        },
-      };
-    },
-    mstarViewServeStop: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
-  });
+  const dynamic = fakeServe();
   const dynamicBridge = createMstarViewBridge({
-    factoryExec: exec,
+    factoryExec: dynamic.exec,
     resolveRepoHandle: () => "repo_dynamic",
   });
   expect((await dynamicBridge.openNode({ deeplinkPath: "/bundles/b1" })).ok).toBe(true);
-  expect(startArgs[0]).toEqual({ repoHandle: "repo_dynamic", lang: "zh" });
+  expect(dynamic.startArgs[0]).toEqual({ repoHandle: "repo_dynamic", lang: "zh" });
   await dynamicBridge.dispose();
 
-  startArgs.length = 0;
+  const target = fakeServe();
   const targetBridge = createMstarViewBridge({
-    factoryExec: exec,
+    factoryExec: target.exec,
     repoHandle: "repo_option",
     resolveRepoHandle: () => "repo_dynamic",
   });
@@ -257,6 +228,6 @@ test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to 
       })
     ).ok,
   ).toBe(true);
-  expect(startArgs[0]).toEqual({ repoHandle: "repo_target", lang: "zh" });
+  expect(target.startArgs[0]).toEqual({ repoHandle: "repo_target", lang: "zh" });
   await targetBridge.dispose();
 });

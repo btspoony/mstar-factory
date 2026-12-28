@@ -40,6 +40,14 @@ function intent(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function recordedIntent(db: FactoryNotepadDb, overrides: Record<string, unknown> = {}) {
+  const result = recordIntent(db, intent(overrides));
+  if (!result.ok || result.value.outcome !== "recorded") {
+    throw new Error(`recordIntent did not record: ${JSON.stringify(result)}`);
+  }
+  return result.value;
+}
+
 const domainIntentTypes: readonly IntentType[] = [
   "create_worktree",
   "spawn_hc_session",
@@ -61,13 +69,11 @@ describe("openFactoryNotepadDb", () => {
 
     const db = open(dir);
     expect(db.path).toBe(join(dir, "notepad.sqlite"));
-    const recorded = recordIntent(db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "tool:read:abc",
-      idempotencyKey: "key-tool",
-    });
-    expect(recorded.ok).toBe(true);
+    expect(
+      recordIntent(db, {
+        cellId: null, intentType: "tool_call", resourceRef: "tool:read:abc", idempotencyKey: "key-tool",
+      }).ok,
+    ).toBe(true);
     db.close();
 
     expect(await readFile(hubPath, "utf8")).toBe("hub-owned");
@@ -79,28 +85,21 @@ describe("recordIntent", () => {
   it("records a pending intent and replays an identical one without re-recording it", async () => {
     const db = open(await newFactoryDir());
 
-    const first = recordIntent(db, intent());
-    expect(first.ok).toBe(true);
-    if (!first.ok) return;
-    expect(first.value.outcome).toBe("recorded");
-    expect(first.value.intent).toMatchObject({ state: "pending", idempotencyKey: "key-1" });
+    const first = recordedIntent(db, intent());
+    expect(first.intent).toMatchObject({ state: "pending", idempotencyKey: "key-1" });
 
     const duplicate = recordIntent(db, intent());
 
     expect(duplicate.ok).toBe(true);
     if (!duplicate.ok) return;
     expect(duplicate.value.outcome).toBe("duplicate");
-    expect(duplicate.value.intent).toEqual(first.value.intent);
+    expect(duplicate.value.intent).toEqual(first.intent);
   });
 
   it("keeps the original state when a duplicate arrives after a terminal transition", async () => {
     const db = open(await newFactoryDir());
-    const first = recordIntent(db, intent());
-    expect(first.ok).toBe(true);
-    if (!first.ok || first.value.outcome !== "recorded") return;
-
-    const committed = markIntentCommitted(db, first.value.intent.intentId, first.value.claimToken);
-    expect(committed.ok).toBe(true);
+    const first = recordedIntent(db);
+    expect(markIntentCommitted(db, first.intent.intentId, first.claimToken).ok).toBe(true);
 
     const duplicate = recordIntent(db, intent());
 
@@ -108,13 +107,12 @@ describe("recordIntent", () => {
     if (!duplicate.ok) return;
     expect(duplicate.value.outcome).toBe("duplicate");
     expect(duplicate.value.intent.state).toBe("committed");
-    expect(duplicate.value.intent.intentId).toBe(first.value.intent.intentId);
+    expect(duplicate.value.intent.intentId).toBe(first.intent.intentId);
   });
 
   it("refuses a changed identity behind the same key", async () => {
     const db = open(await newFactoryDir());
-    const first = recordIntent(db, intent());
-    expect(first.ok).toBe(true);
+    recordedIntent(db);
 
     const conflicts = [
       intent({ cellId: cellId("cell-2") }),
@@ -125,34 +123,24 @@ describe("recordIntent", () => {
     for (const conflicting of conflicts) {
       const result = recordIntent(db, conflicting);
       expect(result.ok).toBe(false);
-      if (result.ok) continue;
-      expect(result.error.code).toBe("INTENT_IDEMPOTENCY_CONFLICT");
+      if (!result.ok) expect(result.error.code).toBe("INTENT_IDEMPOTENCY_CONFLICT");
     }
   });
 
   it("accepts a null cell only for a factory-level tool_call", async () => {
     const db = open(await newFactoryDir());
 
-    const toolCall = recordIntent(db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "tool:read:abc",
-      idempotencyKey: "key-tool",
+    const toolCall = recordedIntent(db, {
+      cellId: null, intentType: "tool_call", resourceRef: "tool:read:abc", idempotencyKey: "key-tool",
     });
-    expect(toolCall.ok).toBe(true);
-    if (!toolCall.ok) return;
-    expect(toolCall.value.intent.cellId).toBeNull();
+    expect(toolCall.intent.cellId).toBeNull();
 
     for (const intentType of domainIntentTypes) {
       const result = recordIntent(db, {
-        cellId: null,
-        intentType,
-        resourceRef: "resource",
-        idempotencyKey: `key-${intentType}`,
+        cellId: null, intentType, resourceRef: "resource", idempotencyKey: `key-${intentType}`,
       });
       expect(result.ok, intentType).toBe(false);
-      if (result.ok) continue;
-      expect(result.error.code).toBe("INTENT_INVALID");
+      if (!result.ok) expect(result.error.code).toBe("INTENT_INVALID");
     }
   });
 });
@@ -164,72 +152,52 @@ describe("pending lifecycle", () => {
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 
     const first = open(dir);
-    const sameTimeIds: string[] = [];
-    for (let index = 0; index < 3; index += 1) {
-      const recorded = recordIntent(
-        first,
-        intent({ idempotencyKey: `same-time-${index}`, resourceRef: `resource-${index}` }),
-      );
-      expect(recorded.ok).toBe(true);
-      if (!recorded.ok) return;
-      sameTimeIds.push(recorded.value.intent.intentId);
-    }
+    const sameTimeIds = [0, 1, 2].map((index) =>
+      recordedIntent(first, { idempotencyKey: `same-time-${index}`, resourceRef: `resource-${index}` }).intent.intentId,
+    );
 
     vi.setSystemTime(new Date("2026-01-01T00:00:01.000Z"));
-    const later = recordIntent(first, intent({ idempotencyKey: "later", resourceRef: "resource-later" }));
-    expect(later.ok).toBe(true);
-    if (!later.ok) return;
+    const later = recordedIntent(first, { idempotencyKey: "later", resourceRef: "resource-later" });
 
-    const expected = [...sameTimeIds].sort().concat(later.value.intent.intentId);
+    const expected = [...sameTimeIds].sort().concat(later.intent.intentId);
     const pending = listPendingIntents(first);
     expect(pending.map((row) => row.intentId)).toEqual(expected);
-    expect(
-      pending.slice(0, 3).every((row) => row.createdAt === "2026-01-01T00:00:00.000Z"),
-    ).toBe(true);
+    expect(pending.slice(0, 3).every((row) => row.createdAt === "2026-01-01T00:00:00.000Z")).toBe(true);
     first.close();
 
     const reopened = open(dir);
     expect(listPendingIntents(reopened).map((row) => row.intentId)).toEqual(expected);
+    const finalized = markIntentCommitted(reopened, later.intent.intentId, later.claimToken);
+    expect(finalized.ok).toBe(true);
+    expect(listPendingIntents(reopened).map((row) => row.intentId)).toEqual(expected.slice(0, -1));
   });
 
   it("allows only pending to committed or rolled_back and replays a terminal state idempotently", async () => {
     const db = open(await newFactoryDir());
-    const toCommit = recordIntent(db, intent({ idempotencyKey: "commit" }));
-    const toRollBack = recordIntent(db, intent({ idempotencyKey: "rollback" }));
-    expect(toCommit.ok).toBe(true);
-    expect(toRollBack.ok).toBe(true);
-    if (
-      !toCommit.ok ||
-      !toRollBack.ok ||
-      toCommit.value.outcome !== "recorded" ||
-      toRollBack.value.outcome !== "recorded"
-    ) {
-      return;
-    }
-    const commitToken = toCommit.value.claimToken;
-    const rollbackToken = toRollBack.value.claimToken;
+    const toCommit = recordedIntent(db, { idempotencyKey: "commit" });
+    const toRollBack = recordedIntent(db, { idempotencyKey: "rollback" });
 
-    const committed = markIntentCommitted(db, toCommit.value.intent.intentId, commitToken);
+    const committed = markIntentCommitted(db, toCommit.intent.intentId, toCommit.claimToken);
     expect(committed.ok).toBe(true);
     if (!committed.ok) return;
     expect(committed.value.state).toBe("committed");
 
-    const committedAgain = markIntentCommitted(db, toCommit.value.intent.intentId, commitToken);
+    const committedAgain = markIntentCommitted(db, toCommit.intent.intentId, toCommit.claimToken);
     expect(committedAgain.ok).toBe(true);
     if (!committedAgain.ok) return;
     expect(committedAgain.value).toEqual(committed.value);
 
-    const reversed = markIntentRolledBack(db, toCommit.value.intent.intentId, commitToken);
+    const reversed = markIntentRolledBack(db, toCommit.intent.intentId, toCommit.claimToken);
     expect(reversed.ok).toBe(false);
     if (reversed.ok) return;
     expect(reversed.error.code).toBe("INVALID_TRANSITION");
 
-    const rolledBack = markIntentRolledBack(db, toRollBack.value.intent.intentId, rollbackToken);
+    const rolledBack = markIntentRolledBack(db, toRollBack.intent.intentId, toRollBack.claimToken);
     expect(rolledBack.ok).toBe(true);
     if (!rolledBack.ok) return;
     expect(rolledBack.value.state).toBe("rolled_back");
-    expect(markIntentRolledBack(db, toRollBack.value.intent.intentId, rollbackToken).ok).toBe(true);
-    expect(markIntentCommitted(db, toRollBack.value.intent.intentId, rollbackToken).ok).toBe(false);
+    expect(markIntentRolledBack(db, toRollBack.intent.intentId, toRollBack.claimToken).ok).toBe(true);
+    expect(markIntentCommitted(db, toRollBack.intent.intentId, toRollBack.claimToken).ok).toBe(false);
 
     const unknown = markIntentCommitted(db, "missing-intent", "missing-claim");
     expect(unknown.ok).toBe(false);
@@ -314,30 +282,5 @@ describe("writer lock budget", () => {
     // A tighter remaining budget is honored, and the configured value is restored afterwards.
     expect(withBusyTimeout(db, 120, read)).toBe(120);
     expect(read()).toBe(5_000);
-  });
-});
-
-describe("pending intents over a reopened notepad", () => {
-  it("replays a pending intent after reopen and clears it once finalized", async () => {
-    const dir = await newFactoryDir();
-    const writer = open(dir);
-    const recorded = recordIntent(writer, intent({ idempotencyKey: "sleep-key" }));
-    expect(recorded.ok).toBe(true);
-    if (!recorded.ok) return;
-    writer.close();
-
-    const reopened = open(dir);
-    expect(listPendingIntents(reopened).map((row) => row.intentId)).toEqual([
-      recorded.value.intent.intentId,
-    ]);
-
-    const finalized = markIntentCommitted(
-      reopened,
-      recorded.value.intent.intentId,
-      recorded.value.outcome === "recorded" ? recorded.value.claimToken : "",
-    );
-    expect(finalized.ok).toBe(true);
-
-    expect(listPendingIntents(reopened)).toEqual([]);
   });
 });

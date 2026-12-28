@@ -8,27 +8,38 @@ import {
   upsertRepoMount,
 } from "./repo-mounts.js";
 
-function memoryDb(): LeaseDb {
-  const connection = openStore(":memory:");
-  const db: LeaseDb = { path: ":memory:", connection, close: () => connection.close() };
-  ensureRepoMountSchema(db);
-  return db;
-}
-
 function rawMemoryDb(): LeaseDb {
   const connection = openStore(":memory:");
   return { path: ":memory:", connection, close: () => connection.close() };
 }
 
+function memoryDb(): LeaseDb {
+  const db = rawMemoryDb();
+  ensureRepoMountSchema(db);
+  return db;
+}
+
+function withDb(run: (db: LeaseDb) => void): void {
+  const db = memoryDb();
+  try {
+    run(db);
+  } finally {
+    db.close();
+  }
+}
+
+function mount(db: LeaseDb, repoHandle: string, overrides: Partial<Parameters<typeof upsertRepoMount>[1]> = {}) {
+  return upsertRepoMount(db, { repoHandle, path: `/repos/${repoHandle}`, now: 1_000, ...overrides });
+}
+
+function handles(db: LeaseDb, factoryId?: string): string[] {
+  return listRepoMounts(db, factoryId).map((row) => row.repoHandle);
+}
+
 describe("repo mounts", () => {
   it("upserts a mount and updates path and timestamp on conflict", () => {
-    const db = memoryDb();
-    try {
-      const inserted = upsertRepoMount(db, {
-        repoHandle: "repo_a",
-        path: "/repos/a-v1",
-        now: 1_000,
-      });
+    withDb((db) => {
+      const inserted = mount(db, "repo_a", { path: "/repos/a-v1", now: 1_000 });
       expect(inserted).toEqual({
         repoHandle: "repo_a",
         path: "/repos/a-v1",
@@ -36,11 +47,7 @@ describe("repo mounts", () => {
         updatedAt: new Date(1_000).toISOString(),
       });
 
-      const updated = upsertRepoMount(db, {
-        repoHandle: "repo_a",
-        path: "/repos/a-v2",
-        now: 5_000,
-      });
+      const updated = mount(db, "repo_a", { path: "/repos/a-v2", now: 5_000 });
       expect(updated).toEqual({
         repoHandle: "repo_a",
         path: "/repos/a-v2",
@@ -48,52 +55,35 @@ describe("repo mounts", () => {
         updatedAt: new Date(5_000).toISOString(),
       });
       expect(listRepoMounts(db)).toEqual([updated]);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("lists mounts ordered by repoHandle", () => {
-    const db = memoryDb();
-    try {
-      upsertRepoMount(db, { repoHandle: "repo_z", path: "/repos/z", now: 1_000 });
-      upsertRepoMount(db, { repoHandle: "repo_a", path: "/repos/a", now: 2_000 });
-      upsertRepoMount(db, { repoHandle: "repo_m", path: "/repos/m", now: 3_000 });
-
-      expect(listRepoMounts(db).map((mount) => mount.repoHandle)).toEqual([
-        "repo_a",
-        "repo_m",
-        "repo_z",
-      ]);
-    } finally {
-      db.close();
-    }
+    withDb((db) => {
+      mount(db, "repo_z", { now: 1_000 });
+      mount(db, "repo_a", { now: 2_000 });
+      mount(db, "repo_m", { now: 3_000 });
+      expect(handles(db)).toEqual(["repo_a", "repo_m", "repo_z"]);
+    });
   });
 
   it("deletes an existing mount once and answers false when missing", () => {
-    const db = memoryDb();
-    try {
-      upsertRepoMount(db, { repoHandle: "repo_a", path: "/repos/a", now: 1_000 });
-
+    withDb((db) => {
+      mount(db, "repo_a");
       expect(deleteRepoMount(db, "repo_a")).toBe(true);
       expect(deleteRepoMount(db, "repo_a")).toBe(false);
       expect(deleteRepoMount(db, "repo_missing")).toBe(false);
       expect(listRepoMounts(db)).toEqual([]);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("keeps schema creation idempotent", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       ensureRepoMountSchema(db);
       ensureRepoMountSchema(db);
-      upsertRepoMount(db, { repoHandle: "repo_kept", path: "/repos/kept", now: 1_000 });
+      mount(db, "repo_kept");
       expect(listRepoMounts(db)).toHaveLength(1);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("migrates a legacy repo_mounts table without factory_id and keeps old rows NULL", () => {
@@ -128,84 +118,28 @@ describe("repo mounts", () => {
   });
 
   it("upserts factory bindings and lists by factory while including legacy NULL rows", () => {
-    const db = memoryDb();
-    try {
-      upsertRepoMount(db, {
-        repoHandle: "repo_legacy",
-        path: "/repos/legacy",
-        now: 1_000,
-      });
-      upsertRepoMount(db, {
-        repoHandle: "repo_a",
-        path: "/repos/a",
-        factoryId: "factory-1",
-        now: 2_000,
-      });
-      upsertRepoMount(db, {
-        repoHandle: "repo_b",
-        path: "/repos/b",
-        factoryId: "factory-2",
-        now: 3_000,
-      });
+    withDb((db) => {
+      mount(db, "repo_legacy", { now: 1_000 });
+      mount(db, "repo_a", { factoryId: "factory-1", now: 2_000 });
+      mount(db, "repo_b", { factoryId: "factory-2", now: 3_000 });
 
-      expect(listRepoMounts(db).map((mount) => mount.repoHandle)).toEqual([
-        "repo_a",
-        "repo_b",
-        "repo_legacy",
-      ]);
-      expect(listRepoMounts(db, "factory-1").map((mount) => mount.repoHandle)).toEqual([
-        "repo_a",
-        "repo_legacy",
-      ]);
-      expect(listRepoMounts(db, "factory-2").map((mount) => mount.repoHandle)).toEqual([
-        "repo_b",
-        "repo_legacy",
-      ]);
+      expect(handles(db)).toEqual(["repo_a", "repo_b", "repo_legacy"]);
+      expect(handles(db, "factory-1")).toEqual(["repo_a", "repo_legacy"]);
+      expect(handles(db, "factory-2")).toEqual(["repo_b", "repo_legacy"]);
 
-      const rebound = upsertRepoMount(db, {
-        repoHandle: "repo_a",
-        path: "/repos/a",
-        factoryId: "factory-2",
-        now: 4_000,
-      });
-      expect(rebound.factoryId).toBe("factory-2");
-      expect(listRepoMounts(db, "factory-1").map((mount) => mount.repoHandle)).toEqual([
-        "repo_legacy",
-      ]);
-      expect(listRepoMounts(db, "factory-2").map((mount) => mount.repoHandle)).toEqual([
-        "repo_a",
-        "repo_b",
-        "repo_legacy",
-      ]);
-    } finally {
-      db.close();
-    }
+      expect(mount(db, "repo_a", { factoryId: "factory-2", now: 4_000 }).factoryId).toBe("factory-2");
+      expect(handles(db, "factory-1")).toEqual(["repo_legacy"]);
+      expect(handles(db, "factory-2")).toEqual(["repo_a", "repo_b", "repo_legacy"]);
+    });
   });
 
   it("orders exact factory-bound mounts before legacy NULL mounts even when their handles sort later", () => {
-    const db = memoryDb();
-    try {
-      upsertRepoMount(db, { repoHandle: "repo_a", path: "/repos/a", now: 1_000 });
-      upsertRepoMount(db, {
-        repoHandle: "repo_z",
-        path: "/repos/z",
-        factoryId: "factory-1",
-        now: 2_000,
-      });
-      upsertRepoMount(db, {
-        repoHandle: "repo_m",
-        path: "/repos/m",
-        factoryId: "factory-1",
-        now: 3_000,
-      });
+    withDb((db) => {
+      mount(db, "repo_a", { now: 1_000 });
+      mount(db, "repo_z", { factoryId: "factory-1", now: 2_000 });
+      mount(db, "repo_m", { factoryId: "factory-1", now: 3_000 });
 
-      expect(listRepoMounts(db, "factory-1").map((mount) => mount.repoHandle)).toEqual([
-        "repo_m",
-        "repo_z",
-        "repo_a",
-      ]);
-    } finally {
-      db.close();
-    }
+      expect(handles(db, "factory-1")).toEqual(["repo_m", "repo_z", "repo_a"]);
+    });
   });
 });

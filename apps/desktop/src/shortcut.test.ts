@@ -4,27 +4,18 @@ import { createShortcutRegistration, registerShortcut, shortcutState } from "./s
 const noop = () => {};
 
 test("records accepted and refused registrations and clears their timer", async () => {
-  let cancelled = false;
-  registerShortcut("mod+alt+m", noop, {
-    register: () => Promise.resolve(true),
-    schedule: () => () => {
-      cancelled = true;
-    },
-  });
-  await Promise.resolve();
-  expect(shortcutState()).toBe("registered");
-  expect(cancelled).toBe(true);
-
-  cancelled = false;
-  registerShortcut("mod+alt+m", noop, {
-    register: () => Promise.resolve(false),
-    schedule: () => () => {
-      cancelled = true;
-    },
-  });
-  await Promise.resolve();
-  expect(shortcutState()).toBe("unavailable");
-  expect(cancelled).toBe(true);
+  for (const [taken, expected] of [[true, "registered"], [false, "unavailable"]] as const) {
+    let cancelled = false;
+    registerShortcut("mod+alt+m", noop, {
+      register: () => Promise.resolve(taken),
+      schedule: () => () => {
+        cancelled = true;
+      },
+    });
+    await Promise.resolve();
+    expect(shortcutState()).toBe(expected);
+    expect(cancelled).toBe(true);
+  }
 });
 
 test("reports a timeout, then adopts a late answer and clears its timer", async () => {

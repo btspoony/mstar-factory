@@ -26,16 +26,10 @@ test("catalog tier renders real selectable rows, disabled host-managed rows, met
   const app: App = await ready();
   expect(app.layout("id:model-drawer")?.width).toBe(364);
   expect(app.accessibility("id:model-drawer")?.role).toBe("dialog");
-  expect(app.texts()).toContain("模型与 Provider");
-  expect(app.texts()).toContain("驱动引擎：Claude Code · 完整模型目录");
-  expect(app.texts()).toContain("可选 Provider");
-  expect(app.texts()).toContain("宿主账号托管 · 只读");
-  expect(app.texts()).toContain("不可选为覆盖 ID");
-  expect(app.texts()).toContain("只读元信息 · 当前版本暂不支持覆盖");
-  expect(app.texts()).toContain("上下文：200000");
-  expect(app.texts()).toContain("工具调用");
-  expect(app.texts()).toContain("推理强度：low / high");
-  expect(app.texts()).toContain("已保存偏好");
+  for (const text of [
+    "模型与 Provider", "驱动引擎：Claude Code · 完整模型目录", "可选 Provider", "宿主账号托管 · 只读",
+    "不可选为覆盖 ID", "只读元信息 · 当前版本暂不支持覆盖", "上下文：200000", "工具调用", "推理强度：low / high", "已保存偏好",
+  ]) expect(app.texts()).toContain(text);
 
   const managedId = "id:model-option-claude-host-sonnet-managed";
   expect(app.enabled(managedId)).toBe(false);
@@ -44,9 +38,7 @@ test("catalog tier renders real selectable rows, disabled host-managed rows, met
   expect(app.texts()).toContain("none");
 
   await app.press("id:model-option-openai-gpt-5.2-mini");
-  await app.waitUntil(() => app.texts().includes('{"provider":"openai","modelId":"gpt-5.2-mini"}'), {
-    timeout: 10000,
-  });
+  await app.waitUntil(() => app.texts().includes('{"provider":"openai","modelId":"gpt-5.2-mini"}'), { timeout: 10000 });
   expectCleanCopy(app.texts());
 
   await app.press("id:model-drawer-close");
@@ -84,45 +76,24 @@ test("catalog tier renders loading and error states instead of blank provider gr
 
 test("host_managed provider is never selectable or passed as model.provider", async () => {
   const hostProvider: ExternalBrainProvider = {
-    id: "claude-host",
-    kind: "host_managed",
-    displayName: "Claude 宿主账号",
-    isDefault: false,
-    models: [
-      {
-        modelId: "sonnet-managed",
-        displayName: "Sonnet 托管",
-        isDefault: true,
-        capabilities: ["文本"],
-        reasoningEfforts: [],
-      },
-    ],
+    id: "claude-host", kind: "host_managed", displayName: "Claude 宿主账号", isDefault: false,
+    models: [{
+      modelId: "sonnet-managed", displayName: "Sonnet 托管", isDefault: true,
+      capabilities: ["文本"], reasoningEfforts: [],
+    }],
   };
   const realProvider: ExternalBrainProvider = {
-    id: "openai",
-    kind: "real",
-    displayName: "OpenAI",
-    isDefault: true,
-    models: hostProvider.models,
+    id: "openai", kind: "real", displayName: "OpenAI", isDefault: true, models: hostProvider.models,
   };
   expect(selectableModel({ provider: hostProvider, model: hostProvider.models[0] })).toBeNull();
-  expect(selectableModel({ provider: realProvider, model: hostProvider.models[0] })).toEqual({
-    provider: "openai",
-    modelId: "sonnet-managed",
-  });
+  expect(selectableModel({ provider: realProvider, model: hostProvider.models[0] })).toEqual({ provider: "openai", modelId: "sonnet-managed" });
   const view = modelDrawerState({
     tier: "catalog",
     catalog: {
       providers: [realProvider, hostProvider],
-      defaultProvider: "openai",
-      defaultModel: "sonnet-managed",
-      customizable: true,
-      source: "test",
+      defaultProvider: "openai", defaultModel: "sonnet-managed", customizable: true, source: "test",
     },
-    selected: null,
-    sessionOpen: false,
-    advertised: [],
-    current: null,
+    selected: null, sessionOpen: false, advertised: [], current: null,
   });
   expect(view.kind).toBe("catalog");
   if (view.kind !== "catalog") return;
@@ -142,14 +113,11 @@ test("default_only renders calm default configuration copy without error styling
   const app = await ready();
   await app.press("id:scenario-default");
   await app.waitUntil(() => app.shows("id:model-default-only"), { timeout: 10000 });
-  expect(app.texts()).toContain("驱动引擎：Claude Code · 仅默认模型");
-  expect(app.texts()).toContain("deepseek-chat");
-  expect(app.texts()).toContain("默认");
-  expect(app.texts()).toContain("Provider：deepseek");
-  expect(app.texts()).toContain(
+  for (const text of [
+    "驱动引擎：Claude Code · 仅默认模型", "deepseek-chat", "默认", "Provider：deepseek",
     "当前驱动引擎直接沿用宿主默认配置运行，无需在此另行切换模型。这不是故障或异常状态。",
-  );
-  expect(app.texts()).toContain("使用默认：deepseek-chat");
+    "使用默认：deepseek-chat",
+  ]) expect(app.texts()).toContain(text);
   expect(app.texts().join("\n")).not.toContain("错误");
   expectCleanCopy(app.texts());
 });
@@ -158,10 +126,10 @@ test("session_advertised renders pre-open calm copy and open-session advertised 
   const app = await ready();
   await app.press("id:scenario-session-closed");
   await app.waitUntil(() => app.shows("id:model-session-closed"), { timeout: 10000 });
-  expect(app.texts()).toContain("驱动引擎：Claude Code · 会话通告");
-  expect(app.texts()).toContain("会话尚未建立");
-  expect(app.texts()).toContain("会话建立后自动读取模型");
-  expect(app.texts()).toContain("Claude Code 会在打开会话后通告当前可用的模型列表与默认选择。");
+  for (const text of [
+    "驱动引擎：Claude Code · 会话通告", "会话尚未建立", "会话建立后自动读取模型",
+    "Claude Code 会在打开会话后通告当前可用的模型列表与默认选择。",
+  ]) expect(app.texts()).toContain(text);
   expectCleanCopy(app.texts());
 
   await app.press("id:scenario-session-open");
@@ -177,11 +145,10 @@ test("unavailable renders clean engine-default copy with no model options", asyn
   const app = await ready();
   await app.press("id:scenario-unavailable");
   await app.waitUntil(() => app.shows("id:model-unavailable"), { timeout: 10000 });
-  expect(app.texts()).toContain("驱动引擎：Claude Code · 引擎默认");
-  expect(app.texts()).toContain("使用引擎默认模型");
-  expect(app.texts()).toContain(
+  for (const text of [
+    "驱动引擎：Claude Code · 引擎默认", "使用引擎默认模型",
     "Claude Code 当前未向控制台公开可选模型列表，任务将直接按引擎自身的默认模型配置执行。",
-  );
+  ]) expect(app.texts()).toContain(text);
   expect(app.count("role:radio")).toBe(0);
   expectCleanCopy(app.texts());
 });

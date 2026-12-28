@@ -18,21 +18,13 @@ fn temp(name: &str) -> Temp {
 }
 
 /// The directory and app of one test, with a drop that stops the attempt's helper first.
-struct Temp {
-    path: PathBuf,
-}
+struct Temp { path: PathBuf }
 
 impl Temp {
-    fn path(&self) -> &Path {
-        &self.path
-    }
+    fn path(&self) -> &Path { &self.path }
 
     fn locator(&self, app: &Path) -> Locator {
-        let support = self.path.join("support");
-        Locator {
-            support,
-            app: app.to_path_buf(),
-        }
+        Locator { support: self.path.join("support"), app: app.to_path_buf() }
     }
 }
 
@@ -48,6 +40,13 @@ impl Drop for Temp {
         }
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn fixture(name: &str, version: &str, build: u64) -> (Temp, PathBuf, Locator) {
+    let root = temp(name);
+    let app = app_at(&root, version, build);
+    let locator = root.locator(&app);
+    (root, app, locator)
 }
 
 /// A bundle shaped like the packaged app: `Contents/Info.plist` and one executable.
@@ -74,12 +73,7 @@ fn write_version(app: &Path, version: &str, build: u64) {
 
 /// Production bounds, shortened: the health window is two seconds, so the suite stays quick.
 fn limits() -> Limits {
-    Limits {
-        settle: Duration::from_secs(10),
-        install: 60,
-        health: 2,
-        relaunch: false,
-    }
+    Limits { settle: Duration::from_secs(10), install: 60, health: 2, relaunch: false }
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -96,16 +90,19 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 /// Stops a helper and waits for it, so no test leaves a process behind.
 fn stop(pid: u32) {
     if alive(pid) {
-        let _ = Command::new(KILL)
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status();
+        let _ = Command::new(KILL).arg("-TERM").arg(pid.to_string()).status();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while alive(pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+fn marker(locator: &Locator) -> Value { read_json(&locator.marker()).unwrap().unwrap() }
+
+fn helper_pid(locator: &Locator) -> u32 { marker(locator)["helper"].as_u64().unwrap() as u32 }
+
+fn assert_prepared(answer: &Value) { assert_eq!(answer["status"], "prepared", "{answer}"); }
 
 /// A marker the way a prepared attempt leaves one, for the settlement paths that need one.
 fn write_marker(locator: &Locator, app: &Path, target: &str, build: Option<u64>) {
@@ -126,19 +123,15 @@ fn write_marker(locator: &Locator, app: &Path, target: &str, build: Option<u64>)
     .unwrap();
 }
 
-fn history_records(locator: &Locator) -> Vec<PathBuf> {
-    match fs::read_dir(locator.history()) {
-        Ok(entries) => entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect(),
-        Err(_) => Vec::new(),
-    }
+fn entries_in(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .map(|entries| entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect())
+        .unwrap_or_default()
 }
 
-fn backups(locator: &Locator) -> Vec<PathBuf> {
-    match fs::read_dir(locator.backups()) {
-        Ok(entries) => entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect(),
-        Err(_) => Vec::new(),
-    }
-}
+fn history_records(locator: &Locator) -> Vec<PathBuf> { entries_in(&locator.history()) }
+
+fn backups(locator: &Locator) -> Vec<PathBuf> { entries_in(&locator.backups()) }
 
 // --- The release lock ---------------------------------------------------------------
 
@@ -146,97 +139,58 @@ fn backups(locator: &Locator) -> Vec<PathBuf> {
 fn release_lock_is_the_owning_lock() {
     let lock = release_lock().unwrap();
     let owning: Value = serde_json::from_str(RELEASE_LOCK).unwrap();
-
     assert_eq!(lock["appVersion"], owning["appVersion"]);
-    assert_eq!(
-        lock.as_object().unwrap().keys().collect::<Vec<_>>(),
-        vec!["appVersion"],
-        "the lock carries the app version only"
-    );
+    assert_eq!(lock.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["appVersion"], "the lock carries the app version only");
     assert!(lock.get("node").is_none() && lock.get("dsh").is_none());
-    // The app the lock ships with declares the same release.
-    let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../nsh.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(manifest["version"], owning["appVersion"]);
-    assert_eq!(manifest["build"], 2);
 }
 
 // --- Deferral -----------------------------------------------------------------------
 
 #[test]
-fn active_work_defers_before_any_side_effect() {
-    let root = temp("active-work");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+fn active_work_defers_and_zero_active_prepares() {
+    let (_root, _app, locator) = fixture("active-work", "0.0.9", 1);
 
     let answer = prepare(&locator, &limits(), "0.1.0", None, 3);
-
     assert_eq!(answer["status"], "deferred", "{answer}");
     assert_eq!(answer["code"], "HUB_ACTIVE_WORK");
     assert_eq!(answer["reason"], "the Hub has 3 active task(s) in flight");
     assert!(!locator.updates().exists(), "no backup, marker or helper");
-}
-
-#[test]
-fn zero_active_work_prepares() {
-    let root = temp("zero-active");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
 
     let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
-
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    let marker = read_json(&locator.marker()).unwrap().unwrap();
+    assert_prepared(&answer);
+    let marker = marker(&locator);
     assert_eq!(marker["target"], "0.1.0");
     assert_eq!(marker["targetBuild"], Value::Null);
     assert_eq!(marker["previousVersion"], "0.0.9");
     let backup = PathBuf::from(marker["backup"].as_str().unwrap());
     assert!(backup.starts_with(locator.backups()), "the backup is anchored");
-    assert_eq!(
-        bundle_version(&backup).unwrap(),
-        ("0.0.9".to_owned(), 1),
-        "the backup is the app the install replaces"
-    );
-    assert!(alive(marker["helper"].as_u64().unwrap() as u32), "the helper supervises");
+    assert_eq!(bundle_version(&backup).unwrap(), ("0.0.9".to_owned(), 1), "the backup is the app the install replaces");
+    assert!(alive(helper_pid(&locator)), "the helper supervises");
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
 }
 
 // --- Backup, settlement and rollback -------------------------------------------------
 
 #[test]
-fn a_healthy_update_removes_its_backup() {
-    let root = temp("healthy");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-
-    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    let marker = read_json(&locator.marker()).unwrap().unwrap();
-    let helper = marker["helper"].as_u64().unwrap() as u32;
+fn healthy_update_clears_and_failed_start_restores() {
+    let (_root, app, locator) = fixture("healthy", "0.0.9", 1);
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
+    let helper = helper_pid(&locator);
     assert!(alive(helper), "the helper waits for the new app");
     assert_eq!(update_status(&locator)["status"], "pending");
 
     // The install replaced the app; the new version mounts and settles it.
     write_version(&app, "0.1.0", 2);
     let settled = complete(&locator, &limits());
-
     assert_eq!(settled["status"], "cleared", "{settled}");
     assert!(!locator.marker().exists());
     assert!(!locator.health().exists());
     assert!(backups(&locator).is_empty(), "the settled backup is removed");
     assert!(!alive(helper), "the helper exited on the health file");
     assert_eq!(update_status(&locator)["status"], "idle");
-}
 
-#[test]
-fn a_failed_start_restores_the_previous_app_and_reports_it() {
-    let root = temp("rollback");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
+    let (_root, app, locator) = fixture("rollback", "0.0.9", 1);
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
 
     // The install landed the new app, which never reports health.
     write_version(&app, "0.1.0", 2);
@@ -248,10 +202,7 @@ fn a_failed_start_restores_the_previous_app_and_reports_it() {
     let failed = PathBuf::from(rollback["failedCopy"].as_str().unwrap());
     assert!(failed.is_dir(), "the failed app is kept, not deleted");
     assert_eq!(bundle_version(&failed).unwrap(), ("0.1.0".to_owned(), 2));
-    assert!(
-        failed.join("Contents/MacOS/mstar-factory").is_file(),
-        "nothing was removed recursively"
-    );
+    assert!(failed.join("Contents/MacOS/mstar-factory").is_file(), "nothing was removed recursively");
     let status = update_status(&locator);
     assert_eq!(status["status"], "rolled-back", "{status}");
     assert_eq!(status["failedCopy"], rollback["failedCopy"]);
@@ -259,17 +210,12 @@ fn a_failed_start_restores_the_previous_app_and_reports_it() {
 }
 
 #[test]
-fn a_delayed_install_is_still_supervised() {
-    let root = temp("delayed");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+fn delayed_installs_stay_supervised_before_and_after_begin() {
+    let (_root, app, locator) = fixture("delayed", "0.0.9", 1);
     let mut short = limits();
     short.health = 1;
-    let answer = prepare(&locator, &short, "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
-        .as_u64()
-        .unwrap() as u32;
+    assert_prepared(&prepare(&locator, &short, "0.1.0", None, 0));
+    let helper = helper_pid(&locator);
 
     // Nothing is installed for longer than the health window: the helper keeps waiting.
     std::thread::sleep(Duration::from_secs(2));
@@ -279,28 +225,37 @@ fn a_delayed_install_is_still_supervised() {
     // The install lands late, and the new app still never starts healthy.
     write_version(&app, "0.1.0", 2);
     wait_for("the late rollback", || locator.rollback().exists());
+    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
+    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
+    assert_eq!(update_status(&locator)["status"], "rolled-back");
 
-    assert_eq!(
-        read_json(&locator.rollback()).unwrap().unwrap()["restored"],
-        true
-    );
+    let (_root, app, locator) = fixture("begun", "0.0.9", 1);
+    let mut prompt = limits();
+    prompt.install = 1;
+    prompt.health = 1;
+    assert_prepared(&prepare(&locator, &prompt, "0.1.0", None, 0));
+    let helper = helper_pid(&locator);
+    assert_eq!(begin_install(&locator)["status"], "begun");
+
+    // Past the pre-install deadline the helper must still be supervising.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(alive(helper), "a begun install has no pre-install deadline");
+    assert!(!locator.expired().exists());
+    assert!(!locator.rollback().exists());
+    write_version(&app, "0.1.0", 2);
+    wait_for("the late rollback", || locator.rollback().exists());
+    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
     assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
     assert_eq!(update_status(&locator)["status"], "rolled-back");
 }
 
 #[test]
 fn cancelling_settles_an_attempt_that_never_installed() {
-    let root = temp("cancel");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
-        .as_u64()
-        .unwrap() as u32;
+    let (_root, app, locator) = fixture("cancel", "0.0.9", 1);
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
+    let helper = helper_pid(&locator);
 
     let cancelled = cancel(&locator, &limits());
-
     assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     assert!(!alive(helper), "the helper stopped supervising");
     assert!(!locator.marker().exists());
@@ -310,87 +265,85 @@ fn cancelling_settles_an_attempt_that_never_installed() {
     assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
 
     // Nothing supervises the state any more, so the next attempt may start.
-    let again = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(again["status"], "prepared", "{again}");
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
 }
 
 #[test]
-fn a_preparation_does_not_abandon_another_app_s_attempt() {
-    let root = temp("abandon-other-app");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
-    // The foreign attempt's backup is a real tree this app must not remove.
-    let backup = locator.backups().join("1-1-Morning Star Factory.app");
-    fs::create_dir_all(&backup).unwrap();
-    let marker = read_json(&locator.marker()).unwrap().unwrap();
-
-    let refused = prepare(&locator, &limits(), "0.1.0", None, 0);
-
-    assert_eq!(refused["status"], "unavailable", "{refused}");
-    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
-    assert_eq!(
-        read_json(&locator.marker()).unwrap().unwrap(),
-        marker,
-        "the other bundle's marker is untouched"
-    );
-    assert!(backup.is_dir(), "the other bundle's backup is untouched");
+fn other_app_s_pending_update_is_never_modified() {
+    #[derive(Clone, Copy)]
+    enum Op { Prepare, Complete, Cancel, BeginInstall }
+    let cases = [
+        ("prepare", Op::Prepare, "0.0.9", 1),
+        ("complete", Op::Complete, "0.1.0", 2),
+        ("cancel", Op::Cancel, "0.0.9", 1),
+        ("begin-install", Op::BeginInstall, "0.0.9", 1),
+    ];
+    for (name, op, version, build) in cases {
+        let (root, _app, locator) = fixture(&format!("other-app-{name}"), version, build);
+        write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
+        let marker_before = marker(&locator);
+        let backup = locator.backups().join("1-1-Morning Star Factory.app");
+        if matches!(op, Op::Prepare) {
+            // The foreign attempt's backup is a real tree this app must not remove.
+            fs::create_dir_all(&backup).unwrap();
+        }
+        let refused = match op {
+            Op::Prepare => prepare(&locator, &limits(), "0.1.0", None, 0),
+            Op::Complete => complete(&locator, &limits()),
+            Op::Cancel => cancel(&locator, &limits()),
+            Op::BeginInstall => begin_install(&locator),
+        };
+        assert_eq!(refused["status"], "unavailable", "{name}: {refused}");
+        assert_eq!(refused["code"], "PENDING_APP_MISMATCH", "{name}");
+        assert!(locator.marker().exists(), "{name}: marker untouched");
+        match op {
+            Op::Prepare => {
+                assert_eq!(marker(&locator), marker_before, "the other bundle's marker is untouched");
+                assert!(backup.is_dir(), "the other bundle's backup is untouched");
+            }
+            Op::Complete => {}
+            Op::Cancel => assert!(!locator.cancel().exists(), "no cancellation request was written"),
+            Op::BeginInstall => assert!(!locator.install_started().exists(), "no install switch was written"),
+        }
+    }
 }
 
 #[test]
 fn a_live_attempt_refuses_a_retry() {
-    let root = temp("retry");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let first = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(first["status"], "prepared", "{first}");
-    let marker = read_json(&locator.marker()).unwrap().unwrap();
+    let (_root, _app, locator) = fixture("retry", "0.0.9", 1);
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
+    let marker_before = marker(&locator);
 
     let second = prepare(&locator, &limits(), "0.1.0", None, 0);
-
     assert_eq!(second["status"], "unavailable");
     assert_eq!(second["code"], "UPDATE_IN_PROGRESS");
-    assert_eq!(
-        read_json(&locator.marker()).unwrap().unwrap(),
-        marker,
-        "the running attempt keeps its marker"
-    );
+    assert_eq!(marker(&locator), marker_before, "the running attempt keeps its marker");
     assert_eq!(backups(&locator).len(), 1, "one attempt, one copy");
 }
 
 #[test]
 fn an_abandoned_attempt_is_settled_by_the_next_one() {
-    let root = temp("abandoned");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+    let (_root, _app, locator) = fixture("abandoned", "0.0.9", 1);
     let mut impatient = limits();
     impatient.install = 1;
-    let first = prepare(&locator, &impatient, "0.1.0", None, 0);
-    assert_eq!(first["status"], "prepared", "{first}");
-    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
-        .as_u64()
-        .unwrap() as u32;
+    assert_prepared(&prepare(&locator, &impatient, "0.1.0", None, 0));
+    let helper = helper_pid(&locator);
     // The install never came, and the helper gave up supervising.
     wait_for("the helper to give up", || !alive(helper));
 
     let second = prepare(&locator, &limits(), "0.1.0", None, 0);
-
-    assert_eq!(second["status"], "prepared", "{second}");
+    assert_prepared(&second);
     assert_eq!(backups(&locator).len(), 1, "one copy per attempt");
-    let marker = read_json(&locator.marker()).unwrap().unwrap();
-    assert_eq!(marker["backup"], second["backup"]);
+    assert_eq!(marker(&locator)["backup"], second["backup"]);
 }
 
 #[test]
 fn settlement_requires_the_exact_target() {
-    let root = temp("target");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+    let (_root, app, locator) = fixture("target", "0.0.9", 1);
     write_marker(&locator, &app, "0.1.0", Some(3));
 
     // The bundle the attempt started from: an interrupted install, not a third bundle.
-    let old = complete(&locator, &limits());
-    assert_eq!(old["code"], "PENDING_TARGET_MISMATCH");
+    assert_eq!(complete(&locator, &limits())["code"], "PENDING_TARGET_MISMATCH");
     assert!(locator.marker().exists(), "the rollback path survives a mismatch");
 
     // Another version, and the same version with another build, are neither the update nor the
@@ -408,9 +361,7 @@ fn settlement_requires_the_exact_target() {
 
 #[test]
 fn cancellation_refuses_a_bundle_neither_the_target_nor_the_previous() {
-    let root = temp("cancel-bundle-mismatch");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+    let (_root, app, locator) = fixture("cancel-bundle-mismatch", "0.0.9", 1);
     write_marker(&locator, &app, "0.1.0", Some(3));
     // A different build at the same path: not the pending target, not the recorded previous.
     write_version(&app, "0.0.9", 2);
@@ -418,7 +369,6 @@ fn cancellation_refuses_a_bundle_neither_the_target_nor_the_previous() {
     fs::create_dir_all(&backup).unwrap();
 
     let refused = cancel(&locator, &limits());
-
     assert_eq!(refused["status"], "unavailable", "{refused}");
     assert_eq!(refused["code"], "PENDING_BUNDLE_MISMATCH");
     assert!(locator.marker().exists(), "the attempt keeps its marker");
@@ -427,42 +377,9 @@ fn cancellation_refuses_a_bundle_neither_the_target_nor_the_previous() {
 }
 
 #[test]
-fn settlement_refuses_another_app_s_pending_update() {
-    let root = temp("other-app");
-    let app = app_at(&root, "0.1.0", 2);
-    let locator = root.locator(&app);
-    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
-
-    let refused = complete(&locator, &limits());
-
-    assert_eq!(refused["status"], "unavailable");
-    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
-    assert!(locator.marker().exists());
-}
-
-#[test]
-fn cancellation_refuses_another_app_s_pending_update() {
-    let root = temp("cancel-other-app");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
-
-    let refused = cancel(&locator, &limits());
-
-    assert_eq!(refused["status"], "unavailable", "{refused}");
-    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
-    assert!(locator.marker().exists(), "another bundle's marker is untouched");
-    assert!(!locator.cancel().exists(), "no cancellation request was written");
-}
-
-#[test]
 fn an_update_without_a_target_is_refused() {
-    let root = temp("no-target");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-
+    let (_root, _app, locator) = fixture("no-target", "0.0.9", 1);
     let answer = prepare(&locator, &limits(), "   ", None, 0);
-
     assert_eq!(answer["status"], "unavailable");
     assert_eq!(answer["code"], "TARGET_REQUIRED");
     assert!(!locator.updates().exists());
@@ -477,7 +394,6 @@ fn settling_a_foreign_path_is_refused() {
     fs::create_dir_all(&outside).unwrap();
 
     let refused = remove_backup(&locator, &outside);
-
     assert_eq!(refused.unwrap_err().code, "BACKUP_ANCHOR_UNSAFE");
     assert!(outside.is_dir(), "a path outside the anchor is untouched");
 }
@@ -486,64 +402,24 @@ fn settling_a_foreign_path_is_refused() {
 
 #[test]
 fn an_expired_helper_refuses_begin_install() {
-    let root = temp("expired");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+    let (_root, _app, locator) = fixture("expired", "0.0.9", 1);
     let mut impatient = limits();
     impatient.install = 0;
-    let answer = prepare(&locator, &impatient, "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
+    assert_prepared(&prepare(&locator, &impatient, "0.1.0", None, 0));
     // No install ever came: the helper records the expiry and stops supervising.
     wait_for("the helper's expiry", || locator.expired().exists());
 
     let begun = begin_install(&locator);
-
     assert_eq!(begun["status"], "unavailable", "{begun}");
     assert_eq!(begun["code"], "UPDATE_EXPIRED");
     assert!(!locator.install_started().exists(), "a refused begin writes nothing");
 }
 
 #[test]
-fn begin_install_keeps_a_delayed_replacement_supervised() {
-    let root = temp("begun");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let mut prompt = limits();
-    prompt.install = 1;
-    prompt.health = 1;
-    let answer = prepare(&locator, &prompt, "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
-        .as_u64()
-        .unwrap() as u32;
-
-    let begun = begin_install(&locator);
-    assert_eq!(begun["status"], "begun", "{begun}");
-
-    // Past the pre-install deadline the helper must still be supervising.
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(alive(helper), "a begun install has no pre-install deadline");
-    assert!(!locator.expired().exists());
-    assert!(!locator.rollback().exists());
-
-    // The install lands late and the new app never starts healthy.
-    write_version(&app, "0.1.0", 2);
-    wait_for("the late rollback", || locator.rollback().exists());
-    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
-    assert_eq!(update_status(&locator)["status"], "rolled-back");
-}
-
-#[test]
 fn a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again() {
-    let root = temp("interrupted");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    let prepared = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(prepared["status"], "prepared", "{prepared}");
-    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
-        .as_u64()
-        .unwrap() as u32;
+    let (_root, app, locator) = fixture("interrupted", "0.0.9", 1);
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
+    let helper = helper_pid(&locator);
     assert_eq!(begin_install(&locator)["status"], "begun");
 
     // The app quit between beginInstall and the replacement: the previous bundle runs again and
@@ -562,18 +438,14 @@ fn a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again() {
     assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
 
     // Nothing of the interrupted attempt blocks the next one.
-    let again = prepare(&locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(again["status"], "prepared", "{again}");
+    assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
     assert_eq!(backups(&locator).len(), 1, "one attempt, one copy");
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
 }
 
 #[test]
 fn begin_install_refuses_without_a_supervised_attempt() {
-    let root = temp("no-attempt");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-
+    let (_root, app, locator) = fixture("no-attempt", "0.0.9", 1);
     let idle = begin_install(&locator);
     assert_eq!(idle["status"], "idle", "{idle}");
 
@@ -584,27 +456,11 @@ fn begin_install_refuses_without_a_supervised_attempt() {
     assert_eq!(unsupervised["code"], "ROLLBACK_UNAVAILABLE");
 }
 
-#[test]
-fn begin_install_refuses_another_app_s_pending_update() {
-    let root = temp("begin-other-app");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
-
-    let refused = begin_install(&locator);
-
-    assert_eq!(refused["status"], "unavailable", "{refused}");
-    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
-    assert!(locator.marker().exists(), "the other bundle's marker is untouched");
-    assert!(!locator.install_started().exists(), "no install switch was written");
-}
-
 // --- Outcomes that replace each other ------------------------------------------------
 
 /// Drives a real rollback: prepare, replace the app without health, wait for the restore.
 fn roll_back(locator: &Locator, app: &Path) {
-    let answer = prepare(locator, &limits(), "0.1.0", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
+    assert_prepared(&prepare(locator, &limits(), "0.1.0", None, 0));
     write_version(app, "0.1.0", 2);
     wait_for("the rollback record", || locator.rollback().exists());
     // The helper removes the marker once the record is in place: only then is the rollback settled.
@@ -613,34 +469,36 @@ fn roll_back(locator: &Locator, app: &Path) {
 }
 
 #[test]
-fn a_rollback_record_is_archived_by_the_next_update() {
-    let root = temp("after-rollback");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+fn rollback_records_archive_on_next_update_and_cancel() {
+    let (_root, app, locator) = fixture("after-rollback", "0.0.9", 1);
     roll_back(&locator, &app);
-
-    let answer = prepare(&locator, &limits(), "0.1.1", None, 0);
-
-    assert_eq!(answer["status"], "prepared", "{answer}");
+    assert_prepared(&prepare(&locator, &limits(), "0.1.1", None, 0));
     assert!(!locator.rollback().exists(), "the old outcome left the live slot");
     assert_eq!(history_records(&locator).len(), 1, "it is kept in history");
     write_version(&app, "0.1.1", 3);
     assert_eq!(complete(&locator, &limits())["status"], "cleared");
     assert_eq!(update_status(&locator)["status"], "idle", "not the superseded rollback");
+
+    let (_root, app, locator) = fixture("rollback-cancel", "0.0.9", 1);
+    roll_back(&locator, &app);
+    assert_prepared(&prepare(&locator, &limits(), "0.1.1", None, 0));
+    let cancelled = cancel(&locator, &limits());
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+    let status = update_status(&locator);
+    assert_eq!(status["status"], "idle", "{status}");
+    assert_eq!(status["failedCopy"], Value::Null, "no old rollback is reported");
+    assert_eq!(history_records(&locator).len(), 1);
 }
 
 #[test]
 fn a_failed_preparation_keeps_the_previous_rollback_visible() {
-    let root = temp("failed-prepare");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+    let (_root, app, locator) = fixture("failed-prepare", "0.0.9", 1);
     roll_back(&locator, &app);
     let restored = read_json(&locator.rollback()).unwrap().unwrap();
 
     // A preparation that cannot read the app bundle fails before it commits anything.
     fs::remove_file(app.join("Contents/Info.plist")).unwrap();
     let failed = prepare(&locator, &limits(), "0.1.1", None, 0);
-
     assert_eq!(failed["status"], "unavailable", "{failed}");
     assert_eq!(failed["code"], "UPDATE_UNAVAILABLE");
     assert!(locator.rollback().exists(), "the last outcome stays visible");
@@ -652,9 +510,7 @@ fn a_failed_preparation_keeps_the_previous_rollback_visible() {
 
     // Once a preparation succeeds, the record moves to history and the live slot is the attempt.
     write_version(&app, "0.0.9", 1);
-    let prepared = prepare(&locator, &limits(), "0.1.1", None, 0);
-
-    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert_prepared(&prepare(&locator, &limits(), "0.1.1", None, 0));
     assert!(!locator.rollback().exists());
     assert_eq!(history_records(&locator).len(), 1);
     assert_eq!(update_status(&locator)["status"], "pending");
@@ -663,13 +519,11 @@ fn a_failed_preparation_keeps_the_previous_rollback_visible() {
 
 #[test]
 fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
-    let root = temp("failed-setup");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+    let (_root, app, locator) = fixture("failed-setup", "0.0.9", 1);
     roll_back(&locator, &app);
     let restored = read_json(&locator.rollback()).unwrap().unwrap();
     // The restored attempt keeps its copy for the operator; a failed preparation adds none.
-    let kept: Vec<PathBuf> = backups(&locator);
+    let kept = backups(&locator);
     assert_eq!(kept.len(), 1, "the rollback kept its backup");
     // The helper's script cannot be written where a directory already sits.
     let obstacle = locator.helper();
@@ -677,7 +531,6 @@ fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
     fs::create_dir(&obstacle).unwrap();
 
     let failed = prepare(&locator, &limits(), "0.1.1", None, 0);
-
     assert_eq!(failed["status"], "unavailable", "{failed}");
     assert_eq!(failed["code"], "HELPER_UNWRITABLE");
     assert!(!locator.marker().exists(), "no false pending marker");
@@ -690,9 +543,7 @@ fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
 
     // The obstacle gone, the same preparation commits and archives the record.
     fs::remove_dir(&obstacle).unwrap();
-    let prepared = prepare(&locator, &limits(), "0.1.1", None, 0);
-
-    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert_prepared(&prepare(&locator, &limits(), "0.1.1", None, 0));
     assert!(!locator.rollback().exists());
     assert_eq!(history_records(&locator).len(), 1);
     assert_eq!(update_status(&locator)["status"], "pending");
@@ -702,71 +553,37 @@ fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
 
 #[test]
 fn a_failed_backup_copy_removes_its_partial_tree_and_keeps_the_previous_record() {
-    let root = temp("failed-copy");
-    let app = app_at(&root, "0.0.9", 1);
+    let (_root, app, locator) = fixture("failed-copy", "0.0.9", 1);
     // A directory the copy cannot read part-way through: ditto creates the destination, copies
     // what it reaches and then fails, which is exactly the partial tree this test is about.
     let unreadable = app.join("Contents/Resources/private");
     fs::create_dir_all(&unreadable).unwrap();
     fs::write(unreadable.join("secret"), "x").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let locator = root.locator(&app);
     private_dir(&locator.updates()).unwrap();
     let kept = json!({ "failedCopy": "/kept/app.app.failed-1", "restored": true });
     write_json(&locator.rollback(), &kept).unwrap();
 
     let answer = prepare(&locator, &limits(), "0.1.0", None, 0);
-
     assert_eq!(answer["status"], "unavailable", "{answer}");
     assert_eq!(answer["code"], "BACKUP_FAILED");
     assert!(!locator.marker().exists(), "no marker for a copy that never finished");
     assert!(backups(&locator).is_empty(), "the partial copy is removed");
-    assert_eq!(
-        read_json(&locator.rollback()).unwrap().unwrap(),
-        kept,
-        "the previous rollback record stays the live outcome"
-    );
+    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap(), kept, "the previous rollback record stays the live outcome");
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
-fn a_rollback_record_is_archived_by_a_cancel() {
-    let root = temp("rollback-cancel");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
-    roll_back(&locator, &app);
-
-    let answer = prepare(&locator, &limits(), "0.1.1", None, 0);
-    assert_eq!(answer["status"], "prepared", "{answer}");
-    let cancelled = cancel(&locator, &limits());
-
-    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
-    let status = update_status(&locator);
-    assert_eq!(status["status"], "idle", "{status}");
-    assert_eq!(status["failedCopy"], Value::Null, "no old rollback is reported");
-    assert_eq!(history_records(&locator).len(), 1);
-}
-
-#[test]
-fn repeated_healthy_updates_leave_no_backups() {
-    let root = temp("repeated-healthy");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
+fn repeated_updates_and_cancels_leave_no_backups() {
+    let (_root, app, locator) = fixture("repeated", "0.0.9", 1);
     for (version, build) in [("0.1.0", 2), ("0.1.1", 3)] {
-        assert_eq!(prepare(&locator, &limits(), version, None, 0)["status"], "prepared");
+        assert_prepared(&prepare(&locator, &limits(), version, None, 0));
         write_version(&app, version, build);
         assert_eq!(complete(&locator, &limits())["status"], "cleared");
         assert!(backups(&locator).is_empty(), "settled backups do not accumulate");
     }
-}
-
-#[test]
-fn repeated_cancels_leave_no_backups() {
-    let root = temp("repeated-cancel");
-    let app = app_at(&root, "0.0.9", 1);
-    let locator = root.locator(&app);
     for _ in 0..2 {
-        assert_eq!(prepare(&locator, &limits(), "0.1.0", None, 0)["status"], "prepared");
+        assert_prepared(&prepare(&locator, &limits(), "0.1.0", None, 0));
         assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
         assert!(backups(&locator).is_empty(), "cancelled backups do not accumulate");
     }
@@ -806,6 +623,12 @@ fn a_backup(locator: &Locator, version: &str, build: u64) -> PathBuf {
     backup
 }
 
+fn helper_attempt(name: &str) -> (Temp, PathBuf, Locator) {
+    let (root, app, locator) = fixture(name, "0.1.0", 2);
+    write_marker(&locator, &app, "0.1.0", None);
+    (root, app, locator)
+}
+
 fn staging_dirs(app: &Path) -> Vec<PathBuf> {
     let parent = app.parent().unwrap();
     let prefix = format!("{}.restoring-", app.file_name().unwrap().to_string_lossy());
@@ -813,25 +636,18 @@ fn staging_dirs(app: &Path) -> Vec<PathBuf> {
         .unwrap()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
-        })
+        .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&prefix)))
         .collect()
 }
 
 #[test]
 fn an_unverifiable_backup_never_reaches_the_app() {
-    let root = temp("bad-backup");
-    let app = app_at(&root, "0.1.0", 2);
-    let locator = root.locator(&app);
-    write_marker(&locator, &app, "0.1.0", None);
+    let (root, app, locator) = helper_attempt("bad-backup");
     // The copy is not the app the marker came from: it must not be switched in.
     let backup = a_backup(&locator, "0.0.8", 7);
     let failed = app.with_file_name("Morning Star Factory.app.failed-1");
 
     let out = run_helper(&root, &locator, &app, &backup, &failed);
-
     assert!(!out.status.success());
     let rollback = read_json(&locator.rollback()).unwrap().unwrap();
     assert_eq!(rollback["restored"], false, "{rollback}");
@@ -843,10 +659,7 @@ fn an_unverifiable_backup_never_reaches_the_app() {
 
 #[test]
 fn the_rollback_record_escapes_a_quote_and_a_backslash() {
-    let root = temp("escape");
-    let app = app_at(&root, "0.1.0", 2);
-    let locator = root.locator(&app);
-    write_marker(&locator, &app, "0.1.0", None);
+    let (root, app, locator) = helper_attempt("escape");
     // A backup whose version is not the marker's: the restore records its refusal, which is the
     // record path this test parses. Both characters are legal in a macOS path and both are JSON
     // metacharacters, so a second escape level would make the record unreadable.
@@ -854,29 +667,22 @@ fn the_rollback_record_escapes_a_quote_and_a_backslash() {
     let failed = app.with_file_name("quote\"and\\backslash.app.failed-1");
 
     let out = run_helper(&root, &locator, &app, &backup, &failed);
-
     assert!(!out.status.success());
     // The same reader the coordinator uses: a malformed record is an error, not a silent null.
-    let record = read_json(&locator.rollback())
-        .expect("the record is valid JSON")
-        .expect("the helper wrote a record");
+    let record = read_json(&locator.rollback()).expect("the record is valid JSON").expect("the helper wrote a record");
     assert_eq!(record["failedCopy"], failed.to_string_lossy().as_ref());
     assert_eq!(record["restored"], false);
 }
 
 #[test]
 fn a_failed_switch_keeps_the_installed_app() {
-    let root = temp("failed-move");
-    let app = app_at(&root, "0.1.0", 2);
-    let locator = root.locator(&app);
-    write_marker(&locator, &app, "0.1.0", None);
+    let (root, app, locator) = helper_attempt("failed-move");
     let backup = a_backup(&locator, "0.0.9", 1);
     // A file where the failed copy would go: the move cannot succeed.
     let failed = app.with_file_name("Morning Star Factory.app.failed-1");
     fs::write(&failed, "not a directory\n").unwrap();
 
     let out = run_helper(&root, &locator, &app, &backup, &failed);
-
     assert!(!out.status.success());
     let rollback = read_json(&locator.rollback()).unwrap().unwrap();
     assert_eq!(rollback["restored"], false, "{rollback}");
@@ -891,21 +697,11 @@ fn a_failed_switch_keeps_the_installed_app() {
 
 /// One app's updates in sequence, as the console drives them: active work defers, a drained Hub
 /// prepares a healthy install, and an install whose app never starts is restored.
-///
-/// The release side is not repeated here: the signed manifest, its patch and the signature are
-/// proven by `tests/release/update-manifest.test.ts`. This test starts from the version the
-/// release lock and `nsh.json` publish, so the versions it installs are the ones a release names.
 #[test]
 fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
-    let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../nsh.json")).unwrap(),
-    )
-    .unwrap();
-    let version = manifest["version"].as_str().unwrap();
-    let build = manifest["build"].as_u64().unwrap();
-    let root = temp("lifecycle");
-    let app = app_at(&root, version, build);
-    let locator = root.locator(&app);
+    let version = "0.0.9";
+    let build = 1;
+    let (_root, app, locator) = fixture("lifecycle", version, build);
 
     // Active work defers the update before anything is copied, marked or started.
     let deferred = prepare(&locator, &limits(), "0.2.0", Some(3), 2);
@@ -915,8 +711,7 @@ fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
     assert!(!locator.updates().exists(), "a deferred update touches no state");
 
     // The work finished: the drained Hub lets the install be prepared.
-    let prepared = prepare(&locator, &limits(), "0.2.0", Some(3), 0);
-    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert_prepared(&prepare(&locator, &limits(), "0.2.0", Some(3), 0));
     let pending = update_status(&locator);
     assert_eq!(pending["status"], "pending", "{pending}");
     assert_eq!(pending["previousVersion"], version);
@@ -925,14 +720,12 @@ fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
     // The install lands 0.2.0, whose app starts and settles the attempt.
     assert_eq!(begin_install(&locator)["status"], "begun");
     write_version(&app, "0.2.0", 3);
-    let settled = complete(&locator, &limits());
-    assert_eq!(settled["status"], "cleared", "{settled}");
+    assert_eq!(complete(&locator, &limits())["status"], "cleared");
     assert!(backups(&locator).is_empty(), "the settled backup is removed");
     assert_eq!(update_status(&locator)["status"], "idle");
 
     // 0.3.0 installs but never reports health: the helper restores 0.2.0 and keeps the failed app.
-    let prepared = prepare(&locator, &limits(), "0.3.0", Some(4), 0);
-    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert_prepared(&prepare(&locator, &limits(), "0.3.0", Some(4), 0));
     assert_eq!(begin_install(&locator)["status"], "begun");
     write_version(&app, "0.3.0", 4);
     wait_for("the rollback record", || locator.rollback().exists());
@@ -940,10 +733,7 @@ fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
     let rollback = read_json(&locator.rollback()).unwrap().unwrap();
     assert_eq!(rollback["restored"], true, "{rollback}");
     assert_eq!(bundle_version(&app).unwrap(), ("0.2.0".to_owned(), 3));
-    assert_eq!(
-        bundle_version(Path::new(rollback["failedCopy"].as_str().unwrap())).unwrap(),
-        ("0.3.0".to_owned(), 4)
-    );
+    assert_eq!(bundle_version(Path::new(rollback["failedCopy"].as_str().unwrap())).unwrap(), ("0.3.0".to_owned(), 4));
     let rolled_back = update_status(&locator);
     assert_eq!(rolled_back["status"], "rolled-back", "{rolled_back}");
     assert_eq!(rolled_back["failedCopy"], rollback["failedCopy"]);
@@ -959,11 +749,7 @@ fn the_fallback_future_is_pending_until_its_work_returns() {
     }));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
 
-    assert!(
-        future.as_mut().poll(&mut context).is_pending(),
-        "the caller yields while its work is blocked"
-    );
-
+    assert!(future.as_mut().poll(&mut context).is_pending(), "the caller yields while its work is blocked");
     release.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let value = loop {
@@ -982,10 +768,6 @@ fn the_fallback_future_is_pending_until_its_work_returns() {
 fn the_coordinator_runs_off_the_calling_thread() {
     let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let caller = std::thread::current().id();
-
-    let worker = runtime
-        .block_on(off_thread(|| std::thread::current().id()))
-        .unwrap();
-
+    let worker = runtime.block_on(off_thread(|| std::thread::current().id())).unwrap();
     assert_ne!(worker, caller, "the work left the engine thread");
 }

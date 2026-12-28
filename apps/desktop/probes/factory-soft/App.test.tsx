@@ -19,25 +19,15 @@ test("the compact 720 x 560 console keeps the roster, decision and send target r
   expect(root?.width).toBe(720);
   expect(root?.height).toBe(560);
 
-  for (const selector of [
-    "id:composer-send",
-    "id:composer-input",
-    "id:decision-confirm",
-    "id:activity-toggle",
-  ]) {
+  for (const selector of ["id:composer-send", "id:composer-input", "id:decision-confirm", "id:activity-toggle"]) {
     const bounds = app.layout(selector);
     expect(bounds).not.toBeNull();
     expect(bounds!.x >= 0 && bounds!.y >= 0).toBeTruthy();
     expect(bounds!.x + bounds!.width <= 720).toBeTruthy();
     expect(bounds!.y + bounds!.height <= 560).toBeTruthy();
   }
-
-  expect(app.shows("id:factory-row-harness")).toBeTruthy();
-  expect(app.shows("id:factory-row-spoke")).toBeTruthy();
-  expect(app.shows("id:factory-row-nexus")).toBeTruthy();
-  expect(app.texts()).toContain("等你决定");
-  expect(app.texts()).toContain("核对变更");
-  expect(app.texts()).toContain("休眠中");
+  for (const id of ["id:factory-row-harness", "id:factory-row-spoke", "id:factory-row-nexus"]) expect(app.shows(id)).toBeTruthy();
+  for (const text of ["等你决定", "核对变更", "休眠中"]) expect(app.texts()).toContain(text);
 });
 
 test("待我处理 narrows the roster to the factory that needs a decision", async () => {

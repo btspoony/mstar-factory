@@ -24,10 +24,11 @@ async function removeTree(target: string): Promise<void> {
   }
   await rmdir(target);
 }
-import type { MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
+import type { MindcoreClientPort, MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import {
   createMindcoreBridge,
   type MindcoreBridgeIo,
+  type MindcoreBridgeOptions,
   type MindcoreNativeBinding,
   type MindcoreNativeClient,
   type MindcoreNativeHandle,
@@ -53,16 +54,18 @@ interface FakeState {
   accessMode: "read_write" | "shared_sqlite" | "read_only";
 }
 
+interface FakeDeps {
+  readonly state: FakeState;
+  readonly io: MindcoreBridgeIo;
+  readonly native: MindcoreNativeBinding;
+}
+
 function makeFakeDeps(overrides?: {
   refusal?: ReturnType<MindcoreNativeBinding["parseRefusal"]>;
   steps?: unknown[];
   handleOverrides?: Partial<MindcoreNativeHandle>;
   mkdirError?: Error;
-}): {
-  state: FakeState;
-  io: MindcoreBridgeIo;
-  native: MindcoreNativeBinding;
-} {
+}): FakeDeps {
   const state: FakeState = {
     mkdirCalls: [],
     openCalls: [],
@@ -589,139 +592,97 @@ function makeFakeDeps(overrides?: {
   return { state, io, native };
 }
 
-test("rejects scope escapes before calling mkdir or MindcoreClient.open", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const res = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "factory", factoryId: "../escape" },
-    tenant: "t1",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
+type BridgeOptions = Pick<Partial<MindcoreBridgeOptions>, "scope" | "mode" | "maxIngestOutputBytes">;
 
-  expect(res.ok).toBe(false);
-  if (!res.ok) expect(res.code).toBe("SCOPE_DENIED");
-  expect(state.mkdirCalls.length).toBe(0);
-  expect(state.openCalls.length).toBe(0);
-});
-
-test("read_write and omitted modes pre-create journalDir and pass it to MindcoreClient.open", async () => {
-  const readWrite = makeFakeDeps();
-  const rwRes = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "factory", factoryId: "alpha" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    mode: "read_write",
-    io: readWrite.io,
-    native: readWrite.native,
-  });
-
-  expect(rwRes.ok).toBe(true);
-  expect(readWrite.state.mkdirCalls).toEqual([
-    { path: "/safe/data/factories/alpha/mind/journal", recursive: true },
-  ]);
-  expect(readWrite.state.openCalls).toEqual([
-    {
-      authorityRoot: "/safe/data/factories/alpha/mind",
-      tenant: "mstar",
-      principalId: "hub-admin",
-      journalDir: "/safe/data/factories/alpha/mind/journal",
-      mode: "read_write",
-    },
-  ]);
-
-  const omitted = makeFakeDeps();
-  const omittedRes = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "factory", factoryId: "alpha" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io: omitted.io,
-    native: omitted.native,
-  });
-
-  expect(omittedRes.ok).toBe(true);
-  expect(omitted.state.mkdirCalls).toEqual([
-    { path: "/safe/data/factories/alpha/mind/journal", recursive: true },
-  ]);
-  expect(omitted.state.openCalls).toEqual([
-    {
-      authorityRoot: "/safe/data/factories/alpha/mind",
-      tenant: "mstar",
-      principalId: "hub-admin",
-      journalDir: "/safe/data/factories/alpha/mind/journal",
-    },
-  ]);
-});
-
-test("read_only and auto open without io.mkdir and omit journalDir", async () => {
-  for (const mode of ["read_only", "auto"] as const) {
-    const { state, io, native } = makeFakeDeps();
-    const res = await createMindcoreBridge({
-      dataDir: "/safe/data",
-      scope: { kind: "factory", factoryId: "alpha" },
-      tenant: "mstar",
-      principalId: "hub-admin",
-      mode,
-      io,
-      native,
-    });
-
-    expect(res.ok).toBe(true);
-    expect(state.mkdirCalls).toEqual([]);
-    expect(state.openCalls).toEqual([
-      {
-        authorityRoot: "/safe/data/factories/alpha/mind",
-        tenant: "mstar",
-        principalId: "hub-admin",
-        mode,
-      },
-    ]);
-  }
-});
-
-test("returns JOURNAL_DIR_REQUIRED when mkdir fails without calling open", async () => {
-  const { state, io, native } = makeFakeDeps({ mkdirError: new Error("EACCES /secret") });
-  const res = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-
-  expect(res.ok).toBe(false);
-  if (!res.ok) {
-    expect(res.code).toBe("JOURNAL_DIR_REQUIRED");
-    expect(res.message.includes("/secret")).toBe(false);
-  }
-  expect(state.openCalls.length).toBe(0);
-});
-
-test("listProfileRecords uses profileSubject: true without subjectId and filters superseded records", async () => {
-  const { state, io, native } = makeFakeDeps();
+async function openResult(deps: FakeDeps, options: BridgeOptions = {}) {
   const opened = await createMindcoreBridge({
     dataDir: "/safe/data",
     scope: { kind: "hub" },
     tenant: "mstar",
     principalId: "hub-admin",
-    io,
-    native,
+    io: deps.io,
+    native: deps.native,
+    ...options,
   });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
+  return { state: deps.state, opened };
+}
 
+async function openFromDeps(deps: FakeDeps, options: BridgeOptions = {}) {
+  const { state, opened } = await openResult(deps, options);
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) throw new Error("bridge open failed");
   const handle = await opened.value.openMind("factory-alpha");
   expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
+  if (!handle.ok) throw new Error("openMind failed");
+  return { state, client: opened.value, handle: handle.value };
+}
 
-  const records = await handle.value.listProfileRecords({ limit: 25 });
+async function openHandle(
+  overrides: Parameters<typeof makeFakeDeps>[0] = {},
+  options: BridgeOptions = {},
+) {
+  return openFromDeps(makeFakeDeps(overrides), options);
+}
+
+test("rejects scope escapes before calling mkdir or MindcoreClient.open", async () => {
+  const { state, opened } = await openResult(makeFakeDeps(), { scope: { kind: "factory", factoryId: "../escape" } });
+  expect(opened.ok).toBe(false);
+  if (!opened.ok) expect(opened.code).toBe("SCOPE_DENIED");
+  expect(state.mkdirCalls.length).toBe(0);
+  expect(state.openCalls.length).toBe(0);
+});
+
+test("read_write and omitted modes pre-create journalDir and pass it to MindcoreClient.open", async () => {
+  for (const mode of ["read_write", undefined] as const) {
+    const { state, opened } = await openResult(makeFakeDeps(), {
+      scope: { kind: "factory", factoryId: "alpha" },
+      ...(mode === undefined ? {} : { mode }),
+    });
+    expect(opened.ok).toBe(true);
+    expect(state.mkdirCalls).toEqual([
+      { path: "/safe/data/factories/alpha/mind/journal", recursive: true },
+    ]);
+    expect(state.openCalls).toEqual([
+      {
+        authorityRoot: "/safe/data/factories/alpha/mind",
+        tenant: "mstar",
+        principalId: "hub-admin",
+        journalDir: "/safe/data/factories/alpha/mind/journal",
+        ...(mode === undefined ? {} : { mode }),
+      },
+    ]);
+  }
+});
+
+test("read_only and auto open without io.mkdir and omit journalDir", async () => {
+  for (const mode of ["read_only", "auto"] as const) {
+    const { state, opened } = await openResult(makeFakeDeps(), {
+      scope: { kind: "factory", factoryId: "alpha" },
+      mode,
+    });
+    expect(opened.ok).toBe(true);
+    expect(state.mkdirCalls).toEqual([]);
+    expect(state.openCalls).toEqual([
+      { authorityRoot: "/safe/data/factories/alpha/mind", tenant: "mstar", principalId: "hub-admin", mode },
+    ]);
+  }
+});
+
+test("returns JOURNAL_DIR_REQUIRED when mkdir fails without calling open", async () => {
+  const { state, opened } = await openResult(makeFakeDeps({ mkdirError: new Error("EACCES /secret") }));
+  expect(opened.ok).toBe(false);
+  if (!opened.ok) {
+    expect(opened.code).toBe("JOURNAL_DIR_REQUIRED");
+    expect(opened.message.includes("/secret")).toBe(false);
+  }
+  expect(state.openCalls.length).toBe(0);
+});
+
+test("listProfileRecords uses profileSubject: true without subjectId and filters superseded records", async () => {
+  const { state, handle } = await openHandle();
+  const records = await handle.listProfileRecords({ limit: 25 });
   expect(records.ok).toBe(true);
   if (!records.ok) return;
-
   expect(state.recordsListCalls[0]).toEqual({
     profileSubject: true,
     includeTombstoned: false,
@@ -731,23 +692,8 @@ test("listProfileRecords uses profileSubject: true without subjectId and filters
 });
 
 test("recallContext maps maxBytes to maxTokens and filters/ranks superseded records and knowledge", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "factory", factoryId: "alpha" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const filtered = await handle.value.recallContext({ query: "rule", maxBytes: 4096 });
+  const { state, handle } = await openHandle({}, { scope: { kind: "factory", factoryId: "alpha" } });
+  const filtered = await handle.recallContext({ query: "rule", maxBytes: 4096 });
   expect(filtered.ok).toBe(true);
   if (!filtered.ok) return;
   expect((state.recallContextCalls[0] as { maxTokens: number }).maxTokens).toBe(4096);
@@ -757,7 +703,7 @@ test("recallContext maps maxBytes to maxTokens and filters/ranks superseded reco
   expect(filtered.value.records.map((r) => r.recordId)).toEqual(["r-live"]);
   expect(filtered.value.knowledge.map((k) => k.entryId)).toEqual(["k-live"]);
 
-  const ranked = await handle.value.recallContext({
+  const ranked = await handle.recallContext({
     query: "rule",
     maxBytes: 2048,
     includeSuperseded: true,
@@ -769,107 +715,48 @@ test("recallContext maps maxBytes to maxTokens and filters/ranks superseded reco
 });
 
 test("serializes concurrent review, absorb, and adopt writes per mindId", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
+  const { state, handle } = await openHandle();
   await Promise.all([
-    handle.value.review({ candidateId: "c1", decision: "accept" }),
-    handle.value.review({ candidateId: "c2", decision: "accept" }),
-    handle.value.absorb({ payload: { idempotencyKey: "a1", text: "note" } }),
-    handle.value.adopt({ sourceMindId: "hub", entryId: "e1" }),
+    handle.review({ candidateId: "c1", decision: "accept" }),
+    handle.review({ candidateId: "c2", decision: "accept" }),
+    handle.absorb({ payload: { idempotencyKey: "a1", text: "note" } }),
+    handle.adopt({ sourceMindId: "hub", entryId: "e1" }),
   ]);
-
   expect(state.reviewOrder).toEqual([
-    "start:c1",
-    "end:c1",
-    "start:c2",
-    "end:c2",
-    "start:absorb:a1",
-    "end:absorb:a1",
-    "start:adopt:e1",
-    "end:adopt:e1",
+    "start:c1", "end:c1", "start:c2", "end:c2",
+    "start:absorb:a1", "end:absorb:a1", "start:adopt:e1", "end:adopt:e1",
   ]);
 });
 
 test("I-000491: rejects non-object extensions for capture and absorb with INVALID_INPUT", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
+  const { state, handle } = await openHandle();
   const badValues: unknown[] = [
-    [],
-    "extensions",
-    42,
-    true,
-    { mindcore: "flat" },
-    { mindcore: [] },
-    { mindcore: 7 },
-    { mindcore: false },
+    [], "extensions", 42, true,
+    { mindcore: "flat" }, { mindcore: [] }, { mindcore: 7 }, { mindcore: false },
   ];
   for (const bad of badValues) {
-    const cap = await handle.value.capture({ content: "bad", extensions: bad });
+    const cap = await handle.capture({ content: "bad", extensions: bad });
     expect(cap.ok).toBe(false);
     if (!cap.ok) {
       expect(cap.code).toBe("INVALID_INPUT");
       expect(cap.message.startsWith("Mindcore extensions")).toBe(true);
     }
-    const abs = await handle.value.absorb({
-      payload: { text: "bad" },
-      extensions: bad,
-    });
+    const abs = await handle.absorb({ payload: { text: "bad" }, extensions: bad });
     expect(abs.ok).toBe(false);
     if (!abs.ok) expect(abs.code).toBe("INVALID_INPUT");
   }
   expect(state.captureCalls).toHaveLength(0);
   expect(state.absorbCalls).toHaveLength(0);
 
-  const nullCap = await handle.value.capture({ content: "ok", extensions: null });
+  const nullCap = await handle.capture({ content: "ok", extensions: null });
   expect(nullCap.ok).toBe(true);
-  const absentAbsorb = await handle.value.absorb({ payload: { text: "ok" } });
+  const absentAbsorb = await handle.absorb({ payload: { text: "ok" } });
   expect(absentAbsorb.ok).toBe(true);
 });
 
 test("listCandidates forwards filters, defaults subjectId to profileSubjectIdFor, and maps candidates", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const defaulted = await handle.value.listCandidates?.();
+  const { state, handle } = await openHandle();
+  const defaulted = await handle.listCandidates?.();
   expect(defaulted?.ok).toBe(true);
   if (!defaulted?.ok) return;
   expect(state.listCandidatesCalls[0]).toEqual({ subjectId: "subj_factory-alpha" });
@@ -892,41 +779,21 @@ test("listCandidates forwards filters, defaults subjectId to profileSubjectIdFor
     nextCursor: "cursor-2",
   });
 
-  const explicit = await handle.value.listCandidates?.({
-    subjectId: "subj_custom",
-    status: "pending",
-    limit: 5,
-    cursor: "cur-0",
+  const explicit = await handle.listCandidates?.({
+    subjectId: "subj_custom", status: "pending", limit: 5, cursor: "cur-0",
   });
   expect(explicit?.ok).toBe(true);
   expect(state.listCandidatesCalls[1]).toEqual({
-    subjectId: "subj_custom",
-    status: "pending",
-    limit: 5,
-    cursor: "cur-0",
+    subjectId: "subj_custom", status: "pending", limit: 5, cursor: "cur-0",
   });
 
-  const byProfile = await handle.value.listCandidates?.({ profileSubject: true });
+  const byProfile = await handle.listCandidates?.({ profileSubject: true });
   expect(byProfile?.ok).toBe(true);
   expect(state.listCandidatesCalls[2]).toEqual({ profileSubject: true });
 });
 
 test("assembleMindFrame forwards fields verbatim and maps frame arrays and flags", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
+  const { state, handle } = await openHandle();
   const request = {
     recall: {
       subject: "subj_factory-alpha",
@@ -945,7 +812,7 @@ test("assembleMindFrame forwards fields verbatim and maps frame arrays and flags
     hostExt: { correlation_id: "corr-1" },
     watermark: { version: 3 },
   };
-  const frame = await handle.value.assembleMindFrame?.(request);
+  const frame = await handle.assembleMindFrame?.(request);
   expect(frame?.ok).toBe(true);
   if (!frame?.ok) return;
   expect(state.assembleMindFrameCalls[0]).toEqual(request);
@@ -964,35 +831,14 @@ test("assembleMindFrame forwards fields verbatim and maps frame arrays and flags
   expect(frame.value.mDelta).toBe("scene body");
   expect(frame.value.modHints).toEqual(["hint-1"]);
   expect(frame.value.completenessFlags.tokenMeter).toEqual({
-    total: 4096,
-    minReserve: 512,
-    m0: 1,
-    m1Hard: 2,
-    m1Proc: 3,
-    m2: 4,
-    mDelta: 5,
-    m2Remain: 6,
+    total: 4096, minReserve: 512, m0: 1, m1Hard: 2, m1Proc: 3, m2: 4, mDelta: 5, m2Remain: 6,
   });
   expect(frame.value.watermark).toEqual({ version: 3 });
   expect(frame.value.hostExtKeys).toEqual(["correlation_id"]);
 });
 
 test("supersedeKnowledge and revokeKnowledge validate input, default keys, and map results", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
+  const { state, handle } = await openHandle();
   const badSupersedeInputs = [
     { entryId: " ", expectedBaseRevision: 1, supersedingEntryId: "e2" },
     { entryId: "e1", expectedBaseRevision: 1, supersedingEntryId: "" },
@@ -1001,7 +847,7 @@ test("supersedeKnowledge and revokeKnowledge validate input, default keys, and m
     { entryId: "e1", expectedBaseRevision: Number.NaN, supersedingEntryId: "e2" },
   ];
   for (const bad of badSupersedeInputs) {
-    const res = await handle.value.supersedeKnowledge?.(bad);
+    const res = await handle.supersedeKnowledge?.(bad);
     expect(res?.ok).toBe(false);
     if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
   }
@@ -1012,116 +858,57 @@ test("supersedeKnowledge and revokeKnowledge validate input, default keys, and m
     { entryId: "e1", expectedBaseRevision: Number.POSITIVE_INFINITY },
   ];
   for (const bad of badRevokeInputs) {
-    const res = await handle.value.revokeKnowledge?.(bad);
+    const res = await handle.revokeKnowledge?.(bad);
     expect(res?.ok).toBe(false);
     if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
   }
   expect(state.supersedeKnowledgeCalls).toHaveLength(0);
   expect(state.revokeKnowledgeCalls).toHaveLength(0);
 
-  const superseded = await handle.value.supersedeKnowledge?.({
-    entryId: "e1",
-    expectedBaseRevision: 1,
-    supersedingEntryId: "e2",
+  const superseded = await handle.supersedeKnowledge?.({
+    entryId: "e1", expectedBaseRevision: 1, supersedingEntryId: "e2",
   });
   expect(superseded?.ok).toBe(true);
   if (!superseded?.ok) return;
   expect(state.supersedeKnowledgeCalls[0]).toEqual({
-    idempotencyKey: "supersede-1",
-    entryId: "e1",
-    expectedBaseRevision: 1,
-    supersedingEntryId: "e2",
+    idempotencyKey: "supersede-1", entryId: "e1", expectedBaseRevision: 1, supersedingEntryId: "e2",
   });
   expect(superseded.value).toMatchObject({
-    entryId: "e1",
-    revision: 2,
-    supersededBy: "e2",
-    replayed: false,
+    entryId: "e1", revision: 2, supersededBy: "e2", replayed: false,
   });
 
-  const revoked = await handle.value.revokeKnowledge?.({
-    entryId: "e3",
-    idempotencyKey: "rev-explicit",
-  });
+  const revoked = await handle.revokeKnowledge?.({ entryId: "e3", idempotencyKey: "rev-explicit" });
   expect(revoked?.ok).toBe(true);
   if (!revoked?.ok) return;
-  expect(state.revokeKnowledgeCalls[0]).toEqual({
-    idempotencyKey: "rev-explicit",
-    entryId: "e3",
-  });
+  expect(state.revokeKnowledgeCalls[0]).toEqual({ idempotencyKey: "rev-explicit", entryId: "e3" });
   expect(revoked.value).toMatchObject({
-    entryId: "e3",
-    revision: 3,
-    supersededBy: null,
-    replayed: false,
+    entryId: "e3", revision: 3, supersededBy: null, replayed: false,
   });
 });
 
 test("serializes concurrent supersedeKnowledge and revokeKnowledge writes per mindId", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
+  const { state, handle } = await openHandle();
   await Promise.all([
-    handle.value.supersedeKnowledge?.({
-      entryId: "e1",
-      expectedBaseRevision: 1,
-      supersedingEntryId: "e2",
-      idempotencyKey: "sup-1",
-    }),
-    handle.value.revokeKnowledge?.({
-      entryId: "e3",
-      expectedBaseRevision: 2,
-      idempotencyKey: "rev-1",
-    }),
-    handle.value.supersedeKnowledge?.({
-      entryId: "e4",
-      expectedBaseRevision: 0,
-      supersedingEntryId: "e5",
-      idempotencyKey: "sup-2",
-    }),
+    handle.supersedeKnowledge?.({ entryId: "e1", expectedBaseRevision: 1, supersedingEntryId: "e2", idempotencyKey: "sup-1" }),
+    handle.revokeKnowledge?.({ entryId: "e3", expectedBaseRevision: 2, idempotencyKey: "rev-1" }),
+    handle.supersedeKnowledge?.({ entryId: "e4", expectedBaseRevision: 0, supersedingEntryId: "e5", idempotencyKey: "sup-2" }),
   ]);
-
   expect(state.reviewOrder).toEqual([
-    "start:supersede:e1",
-    "end:supersede:e1",
-    "start:revoke:e3",
-    "end:revoke:e3",
-    "start:supersede:e4",
-    "end:supersede:e4",
+    "start:supersede:e1", "end:supersede:e1",
+    "start:revoke:e3", "end:revoke:e3",
+    "start:supersede:e4", "end:supersede:e4",
   ]);
 });
 
 test("maps 0.3.0 refusal reasons to INVALID_INPUT even when the base code maps elsewhere", async () => {
   const reasons = [
-    "PROFILE_ABSENT",
-    "SOURCE_PATH_INVALID",
-    "PASSAGE_INVALID",
-    "SUBJECT_SELECTION_INVALID",
-    "SUBJECT_INVALID",
-    "CANDIDATES_LIST_INVALID",
-    "CANDIDATE_ID_INVALID",
-    "NOW_INVALID",
+    "PROFILE_ABSENT", "SOURCE_PATH_INVALID", "PASSAGE_INVALID", "SUBJECT_SELECTION_INVALID",
+    "SUBJECT_INVALID", "CANDIDATES_LIST_INVALID", "CANDIDATE_ID_INVALID", "NOW_INVALID",
     "VECTOR_QUERY_INVALID",
   ];
   for (const reason of reasons) {
-    const refusal = {
-      code: "NOT_AUTHORIZED" as const,
-      message: "secret /Users/alice/path",
-      details: { reason },
-    };
-    const { io, native } = makeFakeDeps({
+    const refusal = { code: "NOT_AUTHORIZED" as const, message: "secret /Users/alice/path", details: { reason } };
+    const { handle } = await openHandle({
       refusal,
       handleOverrides: {
         async listCandidates() {
@@ -1129,20 +916,7 @@ test("maps 0.3.0 refusal reasons to INVALID_INPUT even when the base code maps e
         },
       },
     });
-    const opened = await createMindcoreBridge({
-      dataDir: "/safe/data",
-      scope: { kind: "hub" },
-      tenant: "mstar",
-      principalId: "hub-admin",
-      io,
-      native,
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-    const handle = await opened.value.openMind("factory-alpha");
-    expect(handle.ok).toBe(true);
-    if (!handle.ok) return;
-    const res = await handle.value.listCandidates?.();
+    const res = await handle.listCandidates?.();
     expect(res?.ok).toBe(false);
     if (res && !res.ok) {
       expect(res.code).toBe("INVALID_INPUT");
@@ -1162,59 +936,35 @@ test("ingestStep forwards both Reviewer outputSchema variants verbatim with low 
     properties: { verdict: { type: "string" } },
     required: ["verdict"],
   };
-
-  const { io, native } = makeFakeDeps({
-    steps: [
-      {
-        kind: "needs",
-        request: {
-          callId: "call-1",
-          documentId: "doc-1",
-          role: "reviewer",
-          systemPrompt: "doc review",
-          outputSchema: schemaWithKind,
-          payload: "{}",
+  const { handle } = await openHandle(
+    {
+      steps: [
+        {
+          kind: "needs",
+          request: {
+            callId: "call-1", documentId: "doc-1", role: "reviewer", systemPrompt: "doc review",
+            outputSchema: schemaWithKind, payload: "{}",
+          },
         },
-      },
-      {
-        kind: "needs",
-        request: {
-          callId: "call-2",
-          documentId: null,
-          role: "reviewer",
-          systemPrompt: "judgment review",
-          outputSchema: schemaWithoutKind,
-          payload: "{}",
+        {
+          kind: "needs",
+          request: {
+            callId: "call-2", documentId: null, role: "reviewer", systemPrompt: "judgment review",
+            outputSchema: schemaWithoutKind, payload: "{}",
+          },
         },
-      },
-    ],
-  });
-
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    maxIngestOutputBytes: 4096,
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const s1 = await handle.value.ingestStep("run-1");
+      ],
+    },
+    { maxIngestOutputBytes: 4096 },
+  );
+  const s1 = await handle.ingestStep("run-1");
   expect(s1.ok).toBe(true);
   if (s1.ok && s1.value.kind === "request") {
     expect(s1.value.request.outputSchema).toBe(schemaWithKind);
     expect(s1.value.request.reasoningBudget).toBe("low");
     expect(s1.value.request.maxOutputBytes).toBe(4096);
   }
-
-  const s2 = await handle.value.ingestStep("run-1");
+  const s2 = await handle.ingestStep("run-1");
   expect(s2.ok).toBe(true);
   if (s2.ok && s2.value.kind === "request") {
     expect(s2.value.request.outputSchema).toBe(schemaWithoutKind);
@@ -1225,7 +975,7 @@ test("ingestStep forwards both Reviewer outputSchema variants verbatim with low 
 });
 
 test("maps MindcoreClient.parseRefusal to closed error codes without leaking raw paths", async () => {
-  const { io, native } = makeFakeDeps({
+  const { client, handle } = await openHandle({
     handleOverrides: {
       async capture() {
         throw {
@@ -1236,50 +986,19 @@ test("maps MindcoreClient.parseRefusal to closed error codes without leaking raw
       },
     },
   });
-
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const captureRes = await handle.value.capture({ content: "hello" });
+  const captureRes = await handle.capture({ content: "hello" });
   expect(captureRes.ok).toBe(false);
   if (!captureRes.ok) {
     expect(captureRes.code).toBe("READ_ONLY_SECONDARY");
     expect(captureRes.message.includes("/Users/alice")).toBe(false);
   }
-
-  const missing = await opened.value.getMind("missing");
-  expect(missing).toEqual({ ok: true, value: null });
+  expect(await client.getMind("missing")).toEqual({ ok: true, value: null });
 });
 
 test("sends selection.mode, review action enum, nested extensions.mindcore, and exposes new port methods", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
-  const saved = await opened.value.saveProfile("factory-alpha", {
-    name: "Alpha",
-    tags: ["kernel"],
-    aliases: ["alpha-mind"],
+  const { state, client, handle } = await openHandle();
+  const saved = await client.saveProfile("factory-alpha", {
+    name: "Alpha", tags: ["kernel"], aliases: ["alpha-mind"],
   });
   expect(saved.ok).toBe(true);
   expect(state.saveProfileCalls).toEqual([
@@ -1289,53 +1008,44 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
     },
   ]);
 
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
   // B1: default selection.mode and default maxBytes (16_384).
-  const recalledDefault = await handle.value.recallContext({ query: "rule" });
+  const recalledDefault = await handle.recallContext({ query: "rule" });
   expect(recalledDefault.ok).toBe(true);
   expect(state.recallContextCalls[0]).toMatchObject({
     maxTokens: 16_384,
-    recall: {
-      selection: { mode: "subject_all" },
-      maxBytes: 16_384,
-    },
+    recall: { selection: { mode: "subject_all" }, maxBytes: 16_384 },
   });
 
-  const recalledSelected = await handle.value.recallContext({
+  const recalledSelected = await handle.recallContext({
     query: "rule",
     selectionMode: "selected_contexts",
     contextIds: ["ctx-1", "ctx-2"],
   });
   expect(recalledSelected.ok).toBe(true);
   expect(state.recallContextCalls[1]).toMatchObject({
-    recall: {
-      selection: { mode: "selected_contexts", context_ids: ["ctx-1", "ctx-2"] },
-    },
+    recall: { selection: { mode: "selected_contexts", context_ids: ["ctx-1", "ctx-2"] } },
   });
 
   // B2: review maps caller decisions strictly to { action: "promote" | "drop" }
   // and requires explicit non-empty fragments for "fragment" (memo-003).
-  await handle.value.review({ candidateId: "c1", decision: "accept", reason: "ignored" });
-  const bareFragment = await handle.value.review({ candidateId: "c2", decision: "fragment" });
+  await handle.review({ candidateId: "c1", decision: "accept", reason: "ignored" });
+  const bareFragment = await handle.review({ candidateId: "c2", decision: "fragment" });
   expect(bareFragment.ok).toBe(false);
   if (!bareFragment.ok) expect(bareFragment.code).toBe("INVALID_INPUT");
-  const emptyFragment = await handle.value.review({
+  const emptyFragment = await handle.review({
     candidateId: "c2",
     decision: "fragment",
     payload: { decision: { action: "fragment", fragments: [] } },
   });
   expect(emptyFragment.ok).toBe(false);
   if (!emptyFragment.ok) expect(emptyFragment.code).toBe("INVALID_INPUT");
-  await handle.value.review({
+  await handle.review({
     candidateId: "c2",
     decision: "fragment",
     payload: { decision: { action: "fragment", fragments: [{ text: "part 1" }] } },
   });
-  await handle.value.review({ candidateId: "c3", decision: "reject" });
-  await handle.value.review({ candidateId: "c4", decision: "defer" });
+  await handle.review({ candidateId: "c3", decision: "reject" });
+  await handle.review({ candidateId: "c4", decision: "defer" });
   expect(state.reviewCalls.map((call) => (call as { decision: unknown }).decision)).toEqual([
     { action: "promote" },
     { action: "fragment", fragments: [{ text: "part 1" }] },
@@ -1344,44 +1054,38 @@ test("sends selection.mode, review action enum, nested extensions.mindcore, and 
   ]);
 
   // B3: capture/absorb build nested extensions.mindcore and reject flat dotted keys.
-  const badCapture = await handle.value.capture({
+  const badCapture = await handle.capture({
     content: "bad",
     extensions: { "mindcore.source_id": "doc-1" },
   });
   expect(badCapture.ok).toBe(false);
   if (!badCapture.ok) expect(badCapture.code).toBe("INVALID_INPUT");
 
-  const okCapture = await handle.value.capture({
+  const okCapture = await handle.capture({
     content: "good",
     sourceAnchor: { sourceId: "doc-1", start: 0, end: 4 },
   });
   expect(okCapture.ok).toBe(true);
   expect((state.captureCalls[0] as { extensions: unknown }).extensions).toEqual({
-    mindcore: {
-      source_id: "doc-1",
-      quote_span: { start: 0, end: 4 },
-    },
+    mindcore: { source_id: "doc-1", quote_span: { start: 0, end: 4 } },
   });
 
-  const okAbsorb = await handle.value.absorb({
+  const okAbsorb = await handle.absorb({
     sourceAnchor: { sourceId: "doc-2", start: 2, end: 10 },
     payload: { idempotencyKey: "abs-1", text: "note" },
   });
   expect(okAbsorb.ok).toBe(true);
   expect((state.absorbCalls[0] as { extensions: unknown }).extensions).toEqual({
-    mindcore: {
-      source_id: "doc-2",
-      quote_span: { start: 2, end: 10 },
-    },
+    mindcore: { source_id: "doc-2", quote_span: { start: 2, end: 10 } },
   });
 
   // B3: runContributions and knowledgeListPage.
-  const contrib = await handle.value.runContributions("run-1");
+  const contrib = await handle.runContributions("run-1");
   expect(contrib.ok && contrib.value.knowledgeEntryIds).toEqual(["k-1"]);
-  const badLimit = await handle.value.knowledgeListPage({ limit: 513 });
+  const badLimit = await handle.knowledgeListPage({ limit: 513 });
   expect(badLimit.ok).toBe(false);
   if (!badLimit.ok) expect(badLimit.code).toBe("INVALID_INPUT");
-  const page = await handle.value.knowledgeListPage({ limit: 32, cursor: "cur-1" });
+  const page = await handle.knowledgeListPage({ limit: 32, cursor: "cur-1" });
   expect(page.ok).toBe(true);
   expect(state.knowledgeListPageCalls).toEqual([{ limit: 32, cursor: "cur-1" }]);
 });
@@ -1401,38 +1105,23 @@ test("recallContext falls back to knowledgeListPage when memory starves knowledg
     updatedAt: "2026-12-25T00:00:00Z",
     extensions: {},
   }));
-
-  const { state, io, native } = makeFakeDeps({
+  const deps = makeFakeDeps({
     handleOverrides: {
       async recallContext(input) {
-        state.recallContextCalls.push(input);
-        return {
-          tokensUsed: 8_192,
-          records: verboseRecords,
-          knowledge: [],
-        };
+        deps.state.recallContextCalls.push(input);
+        return { tokensUsed: 8_192, records: verboseRecords, knowledge: [] };
       },
       async knowledgeListPage(options) {
-        state.knowledgeListPageCalls.push(options);
+        deps.state.knowledgeListPageCalls.push(options);
         return {
           entries: [
             {
-              entryId: "k-old",
-              entryType: "note",
-              canonicalName: "old",
-              status: "superseded",
-              body: { text: "obsolete" },
-              modules: {},
-              extensions: {},
+              entryId: "k-old", entryType: "note", canonicalName: "old", status: "superseded",
+              body: { text: "obsolete" }, modules: {}, extensions: {},
             },
             {
-              entryId: "k-c1",
-              entryType: "note",
-              canonicalName: "C1-exact",
-              status: "active",
-              body: { text: "Exact literal C1 rule" },
-              modules: {},
-              extensions: {},
+              entryId: "k-c1", entryType: "note", canonicalName: "C1-exact", status: "active",
+              body: { text: "Exact literal C1 rule" }, modules: {}, extensions: {},
             },
           ],
           nextCursor: null,
@@ -1440,26 +1129,10 @@ test("recallContext falls back to knowledgeListPage when memory starves knowledg
       },
     },
   });
-
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const packed = await handle.value.recallContext({ query: "C1", maxBytes: 8_192 });
+  const { state, handle } = await openFromDeps(deps);
+  const packed = await handle.recallContext({ query: "C1", maxBytes: 8_192 });
   expect(packed.ok).toBe(true);
   if (!packed.ok) return;
-
   expect(state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
   expect(packed.value.knowledge.map((k) => k.entryId)).toEqual(["k-c1"]);
   expect(packed.value.records.length).toBeGreaterThan(0);
@@ -1468,71 +1141,32 @@ test("recallContext falls back to knowledgeListPage when memory starves knowledg
 });
 
 test("recallContext filters records by request.kinds and computes fallback truncated against active count", async () => {
-  const { state, io, native } = makeFakeDeps({
+  const record = (recordId: string, kind: string, text: string, extensions: Record<string, unknown> = {}) => ({
+    recordId, spaceId: "factory-alpha", subjectId: "subj_factory-alpha", kind, revision: 1, scope: {},
+    content: { text }, provenance: {}, tombstone: null,
+    createdAt: "2026-12-25T00:00:00Z", updatedAt: "2026-12-25T00:00:00Z", extensions,
+  });
+  const deps = makeFakeDeps({
     handleOverrides: {
       async recallContext(input) {
-        state.recallContextCalls.push(input);
+        deps.state.recallContextCalls.push(input);
         return {
           tokensUsed: 1_500,
           records: [
-            {
-              recordId: "mem-keep",
-              spaceId: "factory-alpha",
-              subjectId: "subj_factory-alpha",
-              kind: "constraint",
-              revision: 1,
-              scope: {},
-              content: { text: "k".repeat(900) },
-              provenance: {},
-              tombstone: null,
-              createdAt: "2026-12-25T00:00:00Z",
-              updatedAt: "2026-12-25T00:00:00Z",
-              extensions: {},
-            },
-            {
-              recordId: "mem-drop-kind",
-              spaceId: "factory-alpha",
-              subjectId: "subj_factory-alpha",
-              kind: "note",
-              revision: 1,
-              scope: {},
-              content: { text: "n".repeat(900) },
-              provenance: {},
-              tombstone: null,
-              createdAt: "2026-12-25T00:00:00Z",
-              updatedAt: "2026-12-25T00:00:00Z",
-              extensions: {},
-            },
-            {
-              recordId: "mem-superseded",
-              spaceId: "factory-alpha",
-              subjectId: "subj_factory-alpha",
-              kind: "constraint",
-              revision: 1,
-              scope: {},
-              content: { text: "s".repeat(900) },
-              provenance: {},
-              tombstone: null,
-              createdAt: "2026-12-25T00:00:00Z",
-              updatedAt: "2026-12-25T00:00:00Z",
-              extensions: { status: "superseded" },
-            },
+            record("mem-keep", "constraint", "k".repeat(900)),
+            record("mem-drop-kind", "note", "n".repeat(900)),
+            record("mem-superseded", "constraint", "s".repeat(900), { status: "superseded" }),
           ],
           knowledge: [],
         };
       },
       async knowledgeListPage(options) {
-        state.knowledgeListPageCalls.push(options);
+        deps.state.knowledgeListPageCalls.push(options);
         return {
           entries: [
             {
-              entryId: "k-1",
-              entryType: "note",
-              canonicalName: "k1",
-              status: "active",
-              body: { text: "x".repeat(600) },
-              modules: {},
-              extensions: {},
+              entryId: "k-1", entryType: "note", canonicalName: "k1", status: "active",
+              body: { text: "x".repeat(600) }, modules: {}, extensions: {},
             },
           ],
           nextCursor: null,
@@ -1540,26 +1174,8 @@ test("recallContext filters records by request.kinds and computes fallback trunc
       },
     },
   });
-
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const packed = await handle.value.recallContext({
-    query: "constraint",
-    kinds: ["constraint"],
-    maxBytes: 1_550,
-  });
+  const { handle } = await openFromDeps(deps);
+  const packed = await handle.recallContext({ query: "constraint", kinds: ["constraint"], maxBytes: 1_550 });
   expect(packed.ok).toBe(true);
   if (!packed.ok) return;
   expect(packed.value.records.map((r) => r.recordId)).toEqual(["mem-keep"]);
@@ -1569,45 +1185,22 @@ test("recallContext filters records by request.kinds and computes fallback trunc
 });
 
 test("forwards shared_sqlite accessMode and validates/forwards knowledgeReserve", async () => {
-  const { state, io, native } = makeFakeDeps();
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    mode: "auto",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-
+  const { state, client, handle } = await openHandle({}, { mode: "auto" });
   state.accessMode = "shared_sqlite";
-  expect(opened.value.accessMode()).toBe("shared_sqlite");
-
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
+  expect(client.accessMode()).toBe("shared_sqlite");
 
   for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-    const res = await handle.value.recallContext({
-      query: "rule",
-      knowledgeReserve: bad,
-    });
+    const res = await handle.recallContext({ query: "rule", knowledgeReserve: bad });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe("INVALID_INPUT");
   }
   expect(state.recallContextCalls).toHaveLength(0);
 
-  const omitted = await handle.value.recallContext({ query: "rule", maxBytes: 4_096 });
+  const omitted = await handle.recallContext({ query: "rule", maxBytes: 4_096 });
   expect(omitted.ok).toBe(true);
   expect("knowledgeReserve" in (state.recallContextCalls[0] as Record<string, unknown>)).toBe(false);
 
-  const reserved = await handle.value.recallContext({
-    query: "rule",
-    maxBytes: 4_096,
-    knowledgeReserve: 2_048,
-  });
+  const reserved = await handle.recallContext({ query: "rule", maxBytes: 4_096, knowledgeReserve: 2_048 });
   expect(reserved.ok).toBe(true);
   expect((state.recallContextCalls[1] as { knowledgeReserve?: number }).knowledgeReserve).toBe(2_048);
 });
@@ -1643,182 +1236,78 @@ test("recallContext fallback honors knowledgeReserve boundaries (0, > maxBytes, 
       extensions: {},
     },
   ];
+  type KnowledgeEntry = {
+    readonly entryId: string;
+    readonly entryType: "note";
+    readonly canonicalName: string;
+    readonly status: "active";
+    readonly body: { readonly text: string };
+    readonly modules: Record<string, never>;
+    readonly extensions: Record<string, never>;
+  };
+  const entry = (entryId: string, canonicalName: string, text: string): KnowledgeEntry => ({
+    entryId, entryType: "note", canonicalName, status: "active",
+    body: { text }, modules: {}, extensions: {},
+  });
+  const openFallback = async (entries: KnowledgeEntry[]) => {
+    const deps = makeFakeDeps({
+      handleOverrides: {
+        async recallContext(input) {
+          deps.state.recallContextCalls.push(input);
+          return { tokensUsed: 2_000, records: verboseRecords, knowledge: [] };
+        },
+        async knowledgeListPage(options) {
+          deps.state.knowledgeListPageCalls.push(options);
+          return { entries, nextCursor: null };
+        },
+      },
+    });
+    return openFromDeps(deps);
+  };
 
   // Case 1: knowledgeReserve: 0 skips knowledgeListPage and preserves native records/totalBytes/truncated.
-  const zeroDeps = makeFakeDeps({
-    handleOverrides: {
-      async recallContext(input) {
-        zeroDeps.state.recallContextCalls.push(input);
-        return {
-          tokensUsed: 2_000,
-          records: verboseRecords,
-          knowledge: [],
-        };
-      },
-      async knowledgeListPage(options) {
-        zeroDeps.state.knowledgeListPageCalls.push(options);
-        return {
-          entries: [
-            {
-              entryId: "k-should-skip",
-              entryType: "note",
-              canonicalName: "k",
-              status: "active",
-              body: { text: "should not be fetched" },
-              modules: {},
-              extensions: {},
-            },
-          ],
-          nextCursor: null,
-        };
-      },
-    },
-  });
-  const zeroClient = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io: zeroDeps.io,
-    native: zeroDeps.native,
-  });
-  expect(zeroClient.ok).toBe(true);
-  if (!zeroClient.ok) return;
-  const zeroHandle = await zeroClient.value.openMind("factory-alpha");
-  expect(zeroHandle.ok).toBe(true);
-  if (!zeroHandle.ok) return;
-
-  const zeroPack = await zeroHandle.value.recallContext({
+  const zero = await openFallback([entry("k-should-skip", "k", "should not be fetched")]);
+  const zeroPack = await zero.handle.recallContext({
     query: "rule",
     maxBytes: 2_000,
     knowledgeReserve: 0,
   });
   expect(zeroPack.ok).toBe(true);
   if (!zeroPack.ok) return;
-  expect(zeroDeps.state.knowledgeListPageCalls).toHaveLength(0);
+  expect(zero.state.knowledgeListPageCalls).toHaveLength(0);
   expect(zeroPack.value.records.map((r) => r.recordId)).toEqual(["mem-1", "mem-2"]);
   expect(zeroPack.value.knowledge).toEqual([]);
   expect(zeroPack.value.totalBytes).toBe(2_000);
   expect(zeroPack.value.truncated).toBeUndefined();
 
   // Case 2: knowledgeReserve > maxBytes clamps knowledgeShare to maxTokens.
-  const overDeps = makeFakeDeps({
-    handleOverrides: {
-      async recallContext(input) {
-        overDeps.state.recallContextCalls.push(input);
-        return {
-          tokensUsed: 2_000,
-          records: verboseRecords,
-          knowledge: [],
-        };
-      },
-      async knowledgeListPage(options) {
-        overDeps.state.knowledgeListPageCalls.push(options);
-        return {
-          entries: [
-            {
-              entryId: "k-too-big",
-              entryType: "note",
-              canonicalName: "big",
-              status: "active",
-              body: { text: "b".repeat(1_500) },
-              modules: {},
-              extensions: {},
-            },
-            {
-              entryId: "k-fits",
-              entryType: "note",
-              canonicalName: "fit",
-              status: "active",
-              body: { text: "f".repeat(900) },
-              modules: {},
-              extensions: {},
-            },
-          ],
-          nextCursor: null,
-        };
-      },
-    },
-  });
-  const overClient = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io: overDeps.io,
-    native: overDeps.native,
-  });
-  expect(overClient.ok).toBe(true);
-  if (!overClient.ok) return;
-  const overHandle = await overClient.value.openMind("factory-alpha");
-  expect(overHandle.ok).toBe(true);
-  if (!overHandle.ok) return;
-
-  const overPack = await overHandle.value.recallContext({
+  const over = await openFallback([
+    entry("k-too-big", "big", "b".repeat(1_500)),
+    entry("k-fits", "fit", "f".repeat(900)),
+  ]);
+  const overPack = await over.handle.recallContext({
     query: "rule",
     maxBytes: 1_200,
     knowledgeReserve: 5_000,
   });
   expect(overPack.ok).toBe(true);
   if (!overPack.ok) return;
-  expect((overDeps.state.recallContextCalls[0] as { knowledgeReserve?: number }).knowledgeReserve).toBe(
+  expect((over.state.recallContextCalls[0] as { knowledgeReserve?: number }).knowledgeReserve).toBe(
     5_000,
   );
   expect(overPack.value.knowledge.map((k) => k.entryId)).toEqual(["k-fits"]);
   expect(overPack.value.totalBytes ?? 0).toBeLessThanOrEqual(1_200);
 
   // Case 3: small positive knowledgeReserve forbids firstFit from exceeding knowledgeShare.
-  const smallDeps = makeFakeDeps({
-    handleOverrides: {
-      async recallContext(input) {
-        smallDeps.state.recallContextCalls.push(input);
-        return {
-          tokensUsed: 2_000,
-          records: verboseRecords,
-          knowledge: [],
-        };
-      },
-      async knowledgeListPage(options) {
-        smallDeps.state.knowledgeListPageCalls.push(options);
-        return {
-          entries: [
-            {
-              entryId: "k-exceeds-reserve",
-              entryType: "note",
-              canonicalName: "k",
-              status: "active",
-              body: { text: "x".repeat(400) },
-              modules: {},
-              extensions: {},
-            },
-          ],
-          nextCursor: null,
-        };
-      },
-    },
-  });
-  const smallClient = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io: smallDeps.io,
-    native: smallDeps.native,
-  });
-  expect(smallClient.ok).toBe(true);
-  if (!smallClient.ok) return;
-  const smallHandle = await smallClient.value.openMind("factory-alpha");
-  expect(smallHandle.ok).toBe(true);
-  if (!smallHandle.ok) return;
-
-  const smallPack = await smallHandle.value.recallContext({
+  const small = await openFallback([entry("k-exceeds-reserve", "k", "x".repeat(400))]);
+  const smallPack = await small.handle.recallContext({
     query: "rule",
     maxBytes: 2_000,
     knowledgeReserve: 100,
   });
   expect(smallPack.ok).toBe(true);
   if (!smallPack.ok) return;
-  expect(smallDeps.state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
+  expect(small.state.knowledgeListPageCalls).toEqual([{ limit: 64 }]);
   expect(smallPack.value.knowledge).toEqual([]);
   expect(smallPack.value.records.map((r) => r.recordId)).toEqual(["mem-1", "mem-2"]);
   expect(smallPack.value.totalBytes).toBe(2_000);
@@ -1840,37 +1329,23 @@ test("recallContext fallback honors explicit knowledgeReserve when remaining > 0
     extensions: {},
   }));
 
-  const { state, io, native } = makeFakeDeps({
+  const deps = makeFakeDeps({
     handleOverrides: {
       async recallContext(input) {
-        state.recallContextCalls.push(input);
-        return {
-          tokensUsed: 3_000,
-          records,
-          knowledge: [],
-        };
+        deps.state.recallContextCalls.push(input);
+        return { tokensUsed: 3_000, records, knowledge: [] };
       },
       async knowledgeListPage(options) {
-        state.knowledgeListPageCalls.push(options);
+        deps.state.knowledgeListPageCalls.push(options);
         return {
           entries: [
             {
-              entryId: "k-1",
-              entryType: "note",
-              canonicalName: "k1",
-              status: "active",
-              body: { text: "a".repeat(898) },
-              modules: {},
-              extensions: {},
+              entryId: "k-1", entryType: "note", canonicalName: "k1", status: "active",
+              body: { text: "a".repeat(898) }, modules: {}, extensions: {},
             },
             {
-              entryId: "k-2",
-              entryType: "note",
-              canonicalName: "k2",
-              status: "active",
-              body: { text: "b".repeat(898) },
-              modules: {},
-              extensions: {},
+              entryId: "k-2", entryType: "note", canonicalName: "k2", status: "active",
+              body: { text: "b".repeat(898) }, modules: {}, extensions: {},
             },
           ],
           nextCursor: null,
@@ -1878,22 +1353,8 @@ test("recallContext fallback honors explicit knowledgeReserve when remaining > 0
       },
     },
   });
-
-  const opened = await createMindcoreBridge({
-    dataDir: "/safe/data",
-    scope: { kind: "hub" },
-    tenant: "mstar",
-    principalId: "hub-admin",
-    io,
-    native,
-  });
-  expect(opened.ok).toBe(true);
-  if (!opened.ok) return;
-  const handle = await opened.value.openMind("factory-alpha");
-  expect(handle.ok).toBe(true);
-  if (!handle.ok) return;
-
-  const packed = await handle.value.recallContext({
+  const { state, handle } = await openFromDeps(deps);
+  const packed = await handle.recallContext({
     query: "rule",
     maxBytes: 4_096,
     knowledgeReserve: 2_048,
@@ -1910,17 +1371,55 @@ test("recallContext fallback honors explicit knowledgeReserve when remaining > 0
   expect(packed.value.truncated).toBe(true);
 });
 
+function liveRoot(dataDir: string, prefix: string): string {
+  return `${dataDir}/hub/mind/.${prefix}-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+}
+
+async function liveBridge(root: string, mode: "read_write" | "auto" = "read_write"): Promise<MindcoreClientPort> {
+  const opened = await createMindcoreBridge({
+    dataDir: root,
+    scope: { kind: "hub" },
+    tenant: "wire-test",
+    principalId: "hub-admin",
+    mode,
+  });
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) throw new Error("live bridge open failed");
+  return opened.value;
+}
+
+async function liveMind(
+  client: MindcoreClientPort,
+  mindId: string,
+  profile: {
+    readonly name: string;
+    readonly tags: string[];
+    readonly description: string;
+    readonly aliases: string[];
+  },
+): Promise<MindcoreHandlePort> {
+  expect((await client.createMind({ mindId, label: profile.name })).ok).toBe(true);
+  expect((await client.saveProfile(mindId, profile)).ok).toBe(true);
+  const opened = await client.openMind(mindId);
+  expect(opened.ok).toBe(true);
+  if (!opened.ok) throw new Error("live openMind failed");
+  return opened.value;
+}
+
 async function seedKnowledgeFacts(
   handle: MindcoreHandlePort,
   runId: string,
   facts: readonly string[],
+  options: { readonly anchor?: string; readonly date?: string; readonly source?: string; readonly title?: string } = {},
 ): Promise<void> {
-  const doc = `Policy (2026-12-27).\n${facts.join("\n")}\nEnd policy.`;
+  const anchor = options.anchor ?? "Policy (2026-12-27).";
+  const date = options.date ?? "2026-12-27";
+  const doc = `${anchor}\n${facts.join("\n")}\nEnd policy.`;
   const started = await handle.startIngest({
     runId,
     content: doc,
-    source: `docs/${runId}.md`,
-    title: runId,
+    source: options.source ?? `docs/${runId}.md`,
+    title: options.title ?? runId,
   });
   expect(started.ok).toBe(true);
   if (!started.ok) return;
@@ -1933,14 +1432,14 @@ async function seedKnowledgeFacts(
     const req = step.value.request;
     let output: unknown;
     if (req.role === "access") {
-      output = { access: "learned", anchors: ["Policy (2026-12-27)."], date_quote: "2026-12-27" };
+      output = { access: "learned", anchors: [anchor], date_quote: date };
     } else if (req.role === "extractor") {
       output = {
         claims: facts.map((fact) => ({
           family: "knowledge",
           kind: "note",
           text: fact,
-          as_of: "2026-12-27",
+          as_of: date,
           facts: [fact],
           prior: [],
         })),
@@ -1979,41 +1478,18 @@ test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir 
     return;
   }
 
-  const testRoot = `${process.dataDir}/hub/mind/.wire-contract-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const testRoot = liveRoot(process.dataDir, "wire-contract");
   let clientClosed = false;
   try {
-    const opened = await createMindcoreBridge({
-      dataDir: testRoot,
-      scope: { kind: "hub" },
-      tenant: "wire-test",
-      principalId: "hub-admin",
-      mode: "read_write",
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-
+    const client = await liveBridge(testRoot);
     try {
-      const created = await opened.value.createMind({
-        mindId: "wire-mind",
-        label: "Wire Contract Mind",
-      });
-      expect(created.ok).toBe(true);
-      if (!created.ok) return;
-
-      const profile = await opened.value.saveProfile("wire-mind", {
+      const handle = await liveMind(client, "wire-mind", {
         name: "Wire Contract Mind",
         tags: ["wire-test"],
         description: "Live wire-contract verification",
         aliases: ["wire"],
       });
-      expect(profile.ok).toBe(true);
-      if (!profile.ok) return;
-
-      const handleRes = await opened.value.openMind("wire-mind");
-      expect(handleRes.ok).toBe(true);
-      if (!handleRes.ok) return;
-
-      const captureRes = await handleRes.value.capture({
+      const captureRes = await handle.capture({
         idempotencyKey: "wire-cap-1",
         content: "Live wire contract literal C1-TOKEN-99",
         sourceAnchor: { sourceId: "src-wire-1", start: 0, end: 18 },
@@ -2021,9 +1497,9 @@ test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir 
       expect(captureRes.ok).toBe(true);
       if (!captureRes.ok) return;
 
-      const candidateIds = (captureRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+      const candidateIds = capturedCandidateIds(captureRes.value);
       if (candidateIds.length > 0) {
-        const reviewRes = await handleRes.value.review({
+        const reviewRes = await handle.review({
           candidateId: candidateIds[0]!,
           decision: "promote",
           payload: { idempotencyKey: "wire-rev-1" },
@@ -2031,22 +1507,14 @@ test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir 
         expect(reviewRes.ok).toBe(true);
       }
 
-      const recordsRes = await handleRes.value.listProfileRecords({ limit: 20 });
-      expect(recordsRes.ok).toBe(true);
-
-      const recalled = await handleRes.value.recallContext({
-        query: "C1-TOKEN-99",
-        selectionMode: "subject_all",
-      });
-      expect(recalled.ok).toBe(true);
-
-      const page = await handleRes.value.knowledgeListPage({ limit: 16 });
-      expect(page.ok).toBe(true);
-
-      const handleClose = await handleRes.value.close();
-      expect(handleClose.ok).toBe(true);
+      expect((await handle.listProfileRecords({ limit: 20 })).ok).toBe(true);
+      expect(
+        (await handle.recallContext({ query: "C1-TOKEN-99", selectionMode: "subject_all" })).ok,
+      ).toBe(true);
+      expect((await handle.knowledgeListPage({ limit: 16 })).ok).toBe(true);
+      expect((await handle.close()).ok).toBe(true);
     } finally {
-      const closed = await opened.value.close();
+      const closed = await client.close();
       clientClosed = closed.ok;
       expect(closed.ok).toBe(true);
     }
@@ -2062,41 +1530,18 @@ test("live mindcore-nshm 0.3.0 regression: extensions persistence round-trip (sk
     return;
   }
 
-  const testRoot = `${process.dataDir}/hub/mind/.rc2-ext-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const testRoot = liveRoot(process.dataDir, "rc2-ext");
   try {
-    const opened = await createMindcoreBridge({
-      dataDir: testRoot,
-      scope: { kind: "hub" },
-      tenant: "wire-test",
-      principalId: "hub-admin",
-      mode: "read_write",
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-
+    const client = await liveBridge(testRoot);
     try {
-      const created = await opened.value.createMind({
-        mindId: "ext-mind",
-        label: "Extensions Regression Mind",
-      });
-      expect(created.ok).toBe(true);
-      if (!created.ok) return;
-
-      const profile = await opened.value.saveProfile("ext-mind", {
+      const handle = await liveMind(client, "ext-mind", {
         name: "Extensions Regression Mind",
         tags: ["rc2"],
         description: "Verify nested extensions.mindcore round-trip",
         aliases: ["ext"],
       });
-      expect(profile.ok).toBe(true);
-      if (!profile.ok) return;
-
-      const handleRes = await opened.value.openMind("ext-mind");
-      expect(handleRes.ok).toBe(true);
-      if (!handleRes.ok) return;
-
       const capText = "Extensions round-trip payload EXT-MARKER-42";
-      const captureRes = await handleRes.value.capture({
+      const captureRes = await handle.capture({
         idempotencyKey: "rc2-ext-cap-1",
         content: capText,
         sourceAnchor: { sourceId: "docs/ext-src-1", start: 0, end: 20 },
@@ -2108,17 +1553,17 @@ test("live mindcore-nshm 0.3.0 regression: extensions persistence round-trip (sk
       expect(captureRes.ok).toBe(true);
       if (!captureRes.ok) return;
 
-      const candidateIds = (captureRes.value as { candidateIds?: string[] }).candidateIds ?? [];
+      const candidateIds = capturedCandidateIds(captureRes.value);
       expect(candidateIds.length).toBeGreaterThan(0);
 
-      const reviewRes = await handleRes.value.review({
+      const reviewRes = await handle.review({
         candidateId: candidateIds[0]!,
         decision: "promote",
         payload: { idempotencyKey: "rc2-ext-rev-1" },
       });
       expect(reviewRes.ok).toBe(true);
 
-      const listed = await handleRes.value.listProfileRecords({ limit: 20 });
+      const listed = await handle.listProfileRecords({ limit: 20 });
       expect(listed.ok).toBe(true);
       if (!listed.ok) return;
       expect(listed.value.length).toBeGreaterThan(0);
@@ -2134,7 +1579,7 @@ test("live mindcore-nshm 0.3.0 regression: extensions persistence round-trip (sk
       expect(listedExt.viewer).toEqual({ pinned: true, color: "amber" });
       expect(listedExt.mindcore).toEqual(expectedMindcoreExt);
 
-      const recalled = await handleRes.value.recallContext({
+      const recalled = await handle.recallContext({
         query: "EXT-MARKER-42",
         selectionMode: "subject_all",
         includeKnowledgeFallback: false,
@@ -2149,11 +1594,9 @@ test("live mindcore-nshm 0.3.0 regression: extensions persistence round-trip (sk
       expect(recalledExt.viewer).toEqual({ pinned: true, color: "amber" });
       expect(recalledExt.mindcore).toEqual(expectedMindcoreExt);
 
-      const handleClose = await handleRes.value.close();
-      expect(handleClose.ok).toBe(true);
+      expect((await handle.close()).ok).toBe(true);
     } finally {
-      const closed = await opened.value.close();
-      expect(closed.ok).toBe(true);
+      expect((await client.close()).ok).toBe(true);
     }
   } finally {
     await removeTree(testRoot);
@@ -2166,129 +1609,45 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
     return;
   }
 
-  const testRoot = `${process.dataDir}/hub/mind/.rc2-reserve-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const testRoot = liveRoot(process.dataDir, "rc2-reserve");
   try {
-    const opened = await createMindcoreBridge({
-      dataDir: testRoot,
-      scope: { kind: "hub" },
-      tenant: "wire-test",
-      principalId: "hub-admin",
-      mode: "read_write",
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-
+    const client = await liveBridge(testRoot);
     try {
-      const created = await opened.value.createMind({
-        mindId: "reserve-mind",
-        label: "Budget Reserve Mind",
-      });
-      expect(created.ok).toBe(true);
-      if (!created.ok) return;
-
-      const profile = await opened.value.saveProfile("reserve-mind", {
+      const handle = await liveMind(client, "reserve-mind", {
         name: "Budget Reserve Mind",
         tags: ["rc2"],
         description: "Verify native 50/50 split and knowledgeReserve",
         aliases: ["reserve"],
       });
-      expect(profile.ok).toBe(true);
-      if (!profile.ok) return;
-
-      const handleRes = await opened.value.openMind("reserve-mind");
-      expect(handleRes.ok).toBe(true);
-      if (!handleRes.ok) return;
-
       // Seed 4 active Knowledge entries via startIngest so Knowledge and Memory genuinely contend.
       const kFacts = Array.from(
         { length: 4 },
         (_, i) => `reserve-knowledge-${i} ${"k".repeat(900)}`,
       );
-      const doc = `Alpha reserve policy (2026-12-26).\n${kFacts.join("\n")}\nEnd policy.`;
-      const started = await handleRes.value.startIngest({
-        runId: "rc2-kr-ing-1",
-        content: doc,
+      await seedKnowledgeFacts(handle, "rc2-kr-ing-1", kFacts, {
+        anchor: "Alpha reserve policy (2026-12-26).",
+        date: "2026-12-26",
         source: "docs/reserve-policy.md",
         title: "reserve-policy",
       });
-      expect(started.ok).toBe(true);
-      if (!started.ok) return;
 
-      let ingestCompleted = false;
-      for (let i = 0; i < 16; i += 1) {
-        const step = await handleRes.value.ingestStep("rc2-kr-ing-1");
-        expect(step.ok).toBe(true);
-        if (!step.ok) return;
-        if (step.value.kind === "completed") {
-          ingestCompleted = true;
-          break;
-        }
-        expect(step.value.kind).toBe("request");
-        if (step.value.kind !== "request") return;
-
-        const req = step.value.request;
-        let output: unknown;
-        if (req.role === "access") {
-          output = {
-            access: "learned",
-            anchors: ["Alpha reserve policy (2026-12-26)."],
-            date_quote: "2026-12-26",
-          };
-        } else if (req.role === "extractor") {
-          output = {
-            claims: kFacts.map((fact) => ({
-              family: "knowledge",
-              kind: "note",
-              text: fact,
-              as_of: "2026-12-26",
-              facts: [fact],
-              prior: [],
-            })),
-          };
-        } else if (req.role === "reviewer") {
-          const payload = JSON.parse(String(req.payload)) as { claims?: unknown[] };
-          const count = payload.claims?.length ?? 0;
-          output = {
-            decisions: Array.from({ length: count }, (_, index) => ({
-              index,
-              action: "accept",
-              reason: "grounded",
-              kind: null,
-              content: null,
-            })),
-          };
-        } else if (req.role === "synthesis") {
-          output = { judgments: [] };
-        } else {
-          throw new Error(`Unexpected ingest role: ${req.role}`);
-        }
-        const ans = await handleRes.value.ingestAnswer("rc2-kr-ing-1", {
-          callId: req.callId,
-          role: req.role,
-          output,
-        });
-        expect(ans.ok).toBe(true);
-        if (!ans.ok) return;
-      }
-      expect(ingestCompleted).toBe(true);
-
-      const seededKnowledge = await handleRes.value.knowledgeListPage({ limit: 16 });
+      const seededKnowledge = await handle.knowledgeListPage({ limit: 16 });
       expect(seededKnowledge.ok).toBe(true);
       if (!seededKnowledge.ok) return;
       expect(seededKnowledge.value.entries.length).toBeGreaterThanOrEqual(5);
 
       // Seed verbose memory records exceeding the 4,096B tight recall budget.
       for (let i = 0; i < 6; i += 1) {
-        const cap = await handleRes.value.capture({
+        const cap = await handle.capture({
           idempotencyKey: `rc2-kr-cap-${i}`,
           content: `reserve-record-${i} ${"m".repeat(950)}`,
           sourceAnchor: { sourceId: `docs/kr-${i}`, start: 0, end: 16 },
         });
         expect(cap.ok).toBe(true);
         if (!cap.ok) return;
-        const ids = (cap.value as { candidateIds?: string[] }).candidateIds ?? [];
+        const ids = capturedCandidateIds(cap.value);
         expect(ids.length).toBeGreaterThan(0);
-        const rev = await handleRes.value.review({
+        const rev = await handle.review({
           candidateId: ids[0]!,
           decision: "promote",
           payload: { idempotencyKey: `rc2-kr-rev-${i}` },
@@ -2299,7 +1658,7 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       const maxBytes = 4_096;
 
       // Default 50/50 split (no JS fallback): neither knowledge nor memory starves.
-      const defaultPack = await handleRes.value.recallContext({
+      const defaultPack = await handle.recallContext({
         query: "reserve",
         maxBytes,
         includeKnowledgeFallback: false,
@@ -2311,7 +1670,7 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       expect(defaultPack.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
 
       // Explicit knowledgeReserve = maxBytes guarantees Knowledge priority first.
-      const knowledgeFirst = await handleRes.value.recallContext({
+      const knowledgeFirst = await handle.recallContext({
         query: "reserve",
         maxBytes,
         knowledgeReserve: maxBytes,
@@ -2323,7 +1682,7 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
       expect(knowledgeFirst.value.totalBytes ?? 0).toBeLessThanOrEqual(maxBytes);
 
       // Explicit knowledgeReserve = 0 gives Memory priority first.
-      const memoryFirst = await handleRes.value.recallContext({
+      const memoryFirst = await handle.recallContext({
         query: "reserve",
         maxBytes,
         knowledgeReserve: 0,
@@ -2347,11 +1706,9 @@ test("live mindcore-nshm 0.3.0 regression: recallContext 50/50 split and explici
         defaultPack.value.records.length,
       );
 
-      const handleClose = await handleRes.value.close();
-      expect(handleClose.ok).toBe(true);
+      expect((await handle.close()).ok).toBe(true);
     } finally {
-      const closed = await opened.value.close();
-      expect(closed.ok).toBe(true);
+      expect((await client.close()).ok).toBe(true);
     }
   } finally {
     await removeTree(testRoot);
@@ -2364,47 +1721,25 @@ test("live mindcore-nshm 0.3.0 regression: recallContext ranks knowledge by CJK+
     return;
   }
 
-  const testRoot = `${process.dataDir}/hub/mind/.rc3-cjk-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const testRoot = liveRoot(process.dataDir, "rc3-cjk");
   try {
-    const opened = await createMindcoreBridge({
-      dataDir: testRoot,
-      scope: { kind: "hub" },
-      tenant: "wire-test",
-      principalId: "hub-admin",
-      mode: "read_write",
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-
+    const client = await liveBridge(testRoot);
     try {
-      const created = await opened.value.createMind({
-        mindId: "cjk-mind",
-        label: "CJK Relevance Mind",
-      });
-      expect(created.ok).toBe(true);
-      if (!created.ok) return;
-
-      const profile = await opened.value.saveProfile("cjk-mind", {
+      const handle = await liveMind(client, "cjk-mind", {
         name: "CJK Relevance Mind",
         tags: ["rc3"],
         description: "Verify CJK+ASCII relevance ordering",
         aliases: ["cjk"],
       });
-      expect(profile.ok).toBe(true);
-      if (!profile.ok) return;
-
-      const handleRes = await opened.value.openMind("cjk-mind");
-      expect(handleRes.ok).toBe(true);
-      if (!handleRes.ok) return;
 
       // The matching fact is not first in document order so ranking is proven.
-      await seedKnowledgeFacts(handleRes.value, "rc3-cjk-ing-1", [
+      await seedKnowledgeFacts(handle, "rc3-cjk-ing-1", [
         "部署流程 deploy-beta 仅需灰度检查",
         "回滚策略 rollback-alpha 必须保留审计日志",
         "预算审批 budget-gamma 需要财务确认",
       ]);
 
-      const recalled = await handleRes.value.recallContext({
+      const recalled = await handle.recallContext({
         query: "回滚 rollback-alpha",
         maxBytes: 4_096,
         includeKnowledgeFallback: false,
@@ -2415,11 +1750,9 @@ test("live mindcore-nshm 0.3.0 regression: recallContext ranks knowledge by CJK+
       expect(recalled.value.knowledge[0]?.content).toContain("rollback-alpha");
       expect(recalled.value.knowledge[0]?.content).toContain("回滚");
 
-      const handleClose = await handleRes.value.close();
-      expect(handleClose.ok).toBe(true);
+      expect((await handle.close()).ok).toBe(true);
     } finally {
-      const closed = await opened.value.close();
-      expect(closed.ok).toBe(true);
+      expect((await client.close()).ok).toBe(true);
     }
   } finally {
     await removeTree(testRoot);
@@ -2432,39 +1765,16 @@ test("live mindcore-nshm 0.3.0 regression: listCandidates, assembleMindFrame, su
     return;
   }
 
-  const testRoot = `${process.dataDir}/hub/mind/.rc3-api-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const testRoot = liveRoot(process.dataDir, "rc3-api");
   try {
-    const opened = await createMindcoreBridge({
-      dataDir: testRoot,
-      scope: { kind: "hub" },
-      tenant: "wire-test",
-      principalId: "hub-admin",
-      mode: "read_write",
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-
+    const client = await liveBridge(testRoot);
     try {
-      const created = await opened.value.createMind({
-        mindId: "api-mind",
-        label: "API 0.3.0 Mind",
-      });
-      expect(created.ok).toBe(true);
-      if (!created.ok) return;
-
-      const profile = await opened.value.saveProfile("api-mind", {
+      const handle = await liveMind(client, "api-mind", {
         name: "API 0.3.0 Mind",
         tags: ["rc3"],
         description: "Verify 0.3.0 methods end to end",
         aliases: ["api"],
       });
-      expect(profile.ok).toBe(true);
-      if (!profile.ok) return;
-
-      const handleRes = await opened.value.openMind("api-mind");
-      expect(handleRes.ok).toBe(true);
-      if (!handleRes.ok) return;
-      const handle = handleRes.value;
 
       // listCandidates: capture defaults to subj_${mindId}; default listing finds it pending.
       const captured = await handle.capture({
@@ -2549,11 +1859,9 @@ test("live mindcore-nshm 0.3.0 regression: listCandidates, assembleMindFrame, su
       expect(revoked.value.entryId).toBe(second.entryId);
       expect(revoked.value.supersededBy).toBeNull();
 
-      const handleClose = await handle.close();
-      expect(handleClose.ok).toBe(true);
+      expect((await handle.close()).ok).toBe(true);
     } finally {
-      const closed = await opened.value.close();
-      expect(closed.ok).toBe(true);
+      expect((await client.close()).ok).toBe(true);
     }
   } finally {
     await removeTree(testRoot);
@@ -2566,68 +1874,38 @@ test("live mindcore-nshm 0.3.0 regression: auto shared_sqlite Option 2a pure-SQL
     return;
   }
 
-  const testRoot = `${process.dataDir}/hub/mind/.rc2-shared-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const testRoot = liveRoot(process.dataDir, "rc2-shared");
   try {
-    const primary = await createMindcoreBridge({
-      dataDir: testRoot,
-      scope: { kind: "hub" },
-      tenant: "wire-test",
-      principalId: "hub-admin",
-      mode: "read_write",
-    });
-    expect(primary.ok).toBe(true);
-    if (!primary.ok) return;
-
+    const primary = await liveBridge(testRoot, "read_write");
     try {
-      expect(primary.value.accessMode()).toBe("read_write");
-      const created = await primary.value.createMind({
-        mindId: "shared-mind",
-        label: "Shared SQLite Mind",
-      });
-      expect(created.ok).toBe(true);
-      if (!created.ok) return;
-
-      const profile = await primary.value.saveProfile("shared-mind", {
+      expect(primary.accessMode()).toBe("read_write");
+      const primHandle = await liveMind(primary, "shared-mind", {
         name: "Shared SQLite Mind",
         tags: ["rc2", "shared_sqlite"],
         description: "Verify Route A-lite shared_sqlite concurrent writes",
         aliases: ["shared"],
       });
-      expect(profile.ok).toBe(true);
-      if (!profile.ok) return;
 
-      const secondary = await createMindcoreBridge({
-        dataDir: testRoot,
-        scope: { kind: "hub" },
-        tenant: "wire-test",
-        principalId: "hub-admin",
-        mode: "auto",
-      });
-      expect(secondary.ok).toBe(true);
-      if (!secondary.ok) return;
-
+      const secondary = await liveBridge(testRoot, "auto");
       try {
-        expect(secondary.value.accessMode()).toBe("shared_sqlite");
-        const primHandleRes = await primary.value.openMind("shared-mind");
-        expect(primHandleRes.ok).toBe(true);
-        if (!primHandleRes.ok) return;
-
-        const secHandleRes = await secondary.value.openMind("shared-mind");
+        expect(secondary.accessMode()).toBe("shared_sqlite");
+        const secHandleRes = await secondary.openMind("shared-mind");
         expect(secHandleRes.ok).toBe(true);
         if (!secHandleRes.ok) {
-          await primHandleRes.value.close();
+          await primHandle.close();
           return;
         }
+        const secHandle = secHandleRes.value;
 
         try {
           // Concurrent pure SQLite atomic writes (`capture`) succeed on both primary and secondary.
           const [primCapRes, secCapRes] = await Promise.all([
-            primHandleRes.value.capture({
+            primHandle.capture({
               idempotencyKey: "rc2-shared-prim-cap-1",
               content: "Primary concurrent capture marker PRIMARY-CONCURRENT-1",
               sourceAnchor: { sourceId: "docs/shared-prim-1", start: 0, end: 20 },
             }),
-            secHandleRes.value.capture({
+            secHandle.capture({
               idempotencyKey: "rc2-shared-sec-cap-1",
               content: "Secondary concurrent capture marker SECONDARY-CONCURRENT-2",
               sourceAnchor: { sourceId: "docs/shared-sec-1", start: 0, end: 20 },
@@ -2644,7 +1922,7 @@ test("live mindcore-nshm 0.3.0 regression: auto shared_sqlite Option 2a pure-SQL
 
           // Option 2a: auto omits journalDir, so shared_sqlite executes pure-SQLite
           // review atomically on the secondary handle.
-          const secRevRes = await secHandleRes.value.review({
+          const secRevRes = await secHandle.review({
             candidateId: secCandidateIds[0]!,
             decision: "promote",
             payload: { idempotencyKey: "rc2-shared-sec-rev-1" },
@@ -2652,7 +1930,7 @@ test("live mindcore-nshm 0.3.0 regression: auto shared_sqlite Option 2a pure-SQL
           expect(secRevRes.ok).toBe(true);
 
           // Journaled multi-step ingest writes still fail closed on secondary.
-          const ingRes = await secHandleRes.value.startIngest({
+          const ingRes = await secHandle.startIngest({
             runId: "rc2-shared-ing-1",
             content: "Blocked ingest under shared_sqlite",
           });
@@ -2662,32 +1940,28 @@ test("live mindcore-nshm 0.3.0 regression: auto shared_sqlite Option 2a pure-SQL
           }
 
           // Primary promotes its candidate and reads both back to prove shared visibility.
-          const primRevPrim = await primHandleRes.value.review({
+          const primRevPrim = await primHandle.review({
             candidateId: primCandidateIds[0]!,
             decision: "promote",
             payload: { idempotencyKey: "rc2-shared-prim-rev-1" },
           });
           expect(primRevPrim.ok).toBe(true);
 
-          const visible = await primHandleRes.value.listProfileRecords({ limit: 50 });
+          const visible = await primHandle.listProfileRecords({ limit: 50 });
           expect(visible.ok).toBe(true);
           if (!visible.ok) return;
           const contents = visible.value.map((r) => r.content);
           expect(contents.some((c) => c.includes("PRIMARY-CONCURRENT-1"))).toBe(true);
           expect(contents.some((c) => c.includes("SECONDARY-CONCURRENT-2"))).toBe(true);
         } finally {
-          const secHandleClose = await secHandleRes.value.close();
-          const primHandleClose = await primHandleRes.value.close();
-          expect(secHandleClose.ok).toBe(true);
-          expect(primHandleClose.ok).toBe(true);
+          expect((await secHandle.close()).ok).toBe(true);
+          expect((await primHandle.close()).ok).toBe(true);
         }
       } finally {
-        const secClosed = await secondary.value.close();
-        expect(secClosed.ok).toBe(true);
+        expect((await secondary.close()).ok).toBe(true);
       }
     } finally {
-      const primClosed = await primary.value.close();
-      expect(primClosed.ok).toBe(true);
+      expect((await primary.close()).ok).toBe(true);
     }
   } finally {
     await removeTree(testRoot);

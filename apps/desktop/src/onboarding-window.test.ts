@@ -111,7 +111,7 @@ function adapter() {
 
 // --- fitRequest ------------------------------------------------------------------------
 
-test("keeps the frame when the content already fits it", () => {
+test("keeps the frame when the content fits, expands and contracts keeping the top left", () => {
   const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
   expect(
     fitRequest({
@@ -123,10 +123,6 @@ test("keeps the frame when the content already fits it", () => {
       target: null,
     }),
   ).toBeNull();
-});
-
-test("expands and contracts to the measured content, keeping the top left", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
   const request = fitRequest({
     contentHeight: 612.4,
     bounds: fake.state.bounds,
@@ -232,20 +228,12 @@ test("an identical opening measurement asks for nothing, and the first expansion
   window.dispose();
 });
 
-test("that first expansion is immediate under reduced motion", () => {
+test("reduced motion makes every frame change, including the first expansion, immediate", () => {
   const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
   const still = createOnboardingWindow({ hide: () => {}, motionReduced: () => true });
   still.attach(fake.ref);
   still.measureContent(MIN_CONTENT.height);
-  still.measureContent(640);
-  expect(fake.calls.map((call) => call.animated)).toEqual([false]);
-  still.dispose();
-});
-
-test("reduced motion makes every frame change immediate", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const still = createOnboardingWindow({ hide: () => {}, motionReduced: () => true });
-  still.attach(fake.ref);
+  expect(fake.calls).toHaveLength(0);
   still.measureContent(640);
   still.measureContent(560);
   expect(fake.calls.map((call) => call.animated)).toEqual([false, false]);
@@ -460,7 +448,7 @@ test("dispose stops listening to the window", () => {
 
 // --- app activation --------------------------------------------------------------------
 
-test("delivers a leave and a return, and nothing for the same state", () => {
+test("delivers one leave across inactive and background and a return only on active", () => {
   let state: AppLifecycle = "active";
   const edges: boolean[] = [];
   const activation = createAppActivation({ lifecycle: () => state, onEdge: (active) => edges.push(active) });
@@ -468,26 +456,13 @@ test("delivers a leave and a return, and nothing for the same state", () => {
   expect(edges).toEqual([]);
   state = "inactive";
   activation.follow();
-  expect(edges).toEqual([false]);
   // A press on the Pet, or any redraw, reads the same state: no edge.
-  activation.follow();
-  expect(edges).toEqual([false]);
-  state = "active";
-  activation.follow();
-  expect(edges).toEqual([false, true]);
-});
-
-test("moving between inactive and background is still one leave", () => {
-  let state: AppLifecycle = "active";
-  const edges: boolean[] = [];
-  const activation = createAppActivation({ lifecycle: () => state, onEdge: (active) => edges.push(active) });
-  activation.follow();
-  state = "inactive";
   activation.follow();
   state = "background";
   activation.follow();
   expect(edges).toEqual([false]);
   state = "active";
+  activation.follow();
   activation.follow();
   expect(edges).toEqual([false, true]);
 });

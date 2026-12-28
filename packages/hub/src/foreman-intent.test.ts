@@ -56,12 +56,38 @@ const DISPATCH_INTENT: ForemanIntent = {
   task: "Add a badge to the README.",
 };
 
+const DISPATCH_TEXT = intentBlock({
+  v: 1,
+  action: "dispatch",
+  cell_id: "c1",
+  task: DISPATCH_INTENT.task,
+});
+
 function fence(body: string, info = "mstar-intent"): string {
   return "```" + info + "\n" + body + "\n```";
 }
 
 function intentBlock(value: unknown): string {
   return fence(JSON.stringify(value));
+}
+
+function validBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { v: 1, action: "dispatch", cell_id: "c1", task: "x", ...overrides };
+}
+
+function legacyRow(
+  overrides: Partial<Parameters<typeof normalizeLegacyIntentRow>[0]> = {},
+): Parameters<typeof normalizeLegacyIntentRow>[0] {
+  return {
+    intent_id: "leg",
+    cell_id: null,
+    intent_type: "tool_call",
+    resource_ref: "tool:status",
+    idempotency_key: "key-1",
+    state: "pending",
+    created_at: "2026-12-25T10:00:00.000Z",
+    ...overrides,
+  };
 }
 
 function failureOf(text: string): IntentParseFailure {
@@ -77,15 +103,28 @@ function memoryDb(): LeaseDb {
   return db;
 }
 
+function withDb(run: (db: LeaseDb) => void): void {
+  const db = memoryDb();
+  try {
+    run(db);
+  } finally {
+    db.close();
+  }
+}
+
+async function withAsyncDb(run: (db: LeaseDb) => Promise<void>): Promise<void> {
+  const db = memoryDb();
+  try {
+    await run(db);
+  } finally {
+    db.close();
+  }
+}
+
 describe("parseMstarIntent", () => {
   it("accepts one mstar-intent block with the closed schema for every action", () => {
     for (const action of INTENT_ACTIONS) {
-      const text = `Before the block\n${intentBlock({
-        v: 1,
-        action,
-        cell_id: "c1",
-        task: "Add a badge to the README.",
-      })}\nAfter the block`;
+      const text = `Before the block\n${intentBlock(validBody({ action, task: "Add a badge to the README." }))}\nAfter the block`;
       expect(parseMstarIntent(text)).toEqual({
         ok: true,
         intent: {
@@ -98,99 +137,49 @@ describe("parseMstarIntent", () => {
     }
   });
 
-  it("rejects missing blocks and JSON outside a fence", () => {
-    expect(parseMstarIntent("No fenced block here.")).toEqual({
-      ok: false,
-      code: "INTENT_MISSING",
-    });
-    expect(parseMstarIntent(JSON.stringify({ v: 1, action: "dispatch", cell_id: "c1", task: "x" }))).toEqual({
-      ok: false,
-      code: "INTENT_MISSING",
-    });
-  });
-
-  it("rejects multiple fenced blocks, including one intent block plus another block", () => {
-    const valid = { v: 1, action: "dispatch", cell_id: "c1", task: "x" };
-    expect(parseMstarIntent(`${intentBlock(valid)}\n${intentBlock(valid)}`)).toEqual({
-      ok: false,
-      code: "INTENT_MULTIPLE",
-    });
-    expect(parseMstarIntent(`${intentBlock(valid)}\n${fence("const x = 1;", "ts")}`)).toEqual({
-      ok: false,
-      code: "INTENT_MULTIPLE",
-    });
-  });
-
-  it("rejects wrong info strings and unclosed fences", () => {
-    const valid = { v: 1, action: "dispatch", cell_id: "c1", task: "x" };
-    for (const info of ["json", "", "mstar-intent extra", "MSTAR-INTENT"]) {
-      expect(parseMstarIntent(fence(JSON.stringify(valid), info))).toEqual({
-        ok: false,
-        code: "INTENT_FENCE_INVALID",
-      });
-    }
-    expect(parseMstarIntent("```mstar-intent\n" + JSON.stringify(valid) + "\n")).toEqual({
-      ok: false,
-      code: "INTENT_FENCE_INVALID",
-    });
-  });
-
-  it("rejects invalid JSON bodies", () => {
-    expect(parseMstarIntent(fence("{not json"))).toEqual({
-      ok: false,
-      code: "INTENT_JSON_INVALID",
-    });
-    expect(parseMstarIntent(fence(""))).toEqual({
-      ok: false,
-      code: "INTENT_JSON_INVALID",
-    });
-  });
-
-  it("rejects non-object JSON values", () => {
-    for (const body of ["[]", "null", '"text"', "42", "true"]) {
-      expect(parseMstarIntent(fence(body))).toEqual({
-        ok: false,
-        code: "INTENT_SCHEMA_INVALID",
-      });
+  it("rejects missing, multiple, or malformed fences and JSON bodies", () => {
+    const validText = intentBlock(validBody());
+    const cases: readonly (readonly [string, string])[] = [
+      ["No fenced block here.", "INTENT_MISSING"],
+      [JSON.stringify(validBody()), "INTENT_MISSING"],
+      [`${validText}\n${validText}`, "INTENT_MULTIPLE"],
+      [`${validText}\n${fence("const x = 1;", "ts")}`, "INTENT_MULTIPLE"],
+      ...["json", "", "mstar-intent extra", "MSTAR-INTENT"].map(
+        (info) => [fence(JSON.stringify(validBody()), info), "INTENT_FENCE_INVALID"] as const,
+      ),
+      ["```mstar-intent\n" + JSON.stringify(validBody()) + "\n", "INTENT_FENCE_INVALID"],
+      [fence("{not json"), "INTENT_JSON_INVALID"],
+      [fence(""), "INTENT_JSON_INVALID"],
+      ...["[]", "null", '"text"', "42", "true"].map(
+        (body) => [fence(body), "INTENT_SCHEMA_INVALID"] as const,
+      ),
+      [intentBlock(validBody({ dispatch_id: "o1/c1/1" })), "INTENT_SCHEMA_INVALID"],
+    ];
+    for (const [text, code] of cases) {
+      expect(parseMstarIntent(text), text).toEqual({ ok: false, code });
     }
   });
 
-  it("rejects unknown and missing keys", () => {
-    const valid = { v: 1, action: "dispatch", cell_id: "c1", task: "x" };
-    expect(parseMstarIntent(intentBlock({ ...valid, dispatch_id: "o1/c1/1" }))).toEqual({
-      ok: false,
-      code: "INTENT_SCHEMA_INVALID",
-    });
-    for (const key of ["v", "action", "cell_id", "task"] as const) {
-      const missing = { ...valid } as Record<string, unknown>;
+  it("rejects missing keys, wrong versions/actions, and empty or non-string fields", () => {
+    const cases: Record<string, unknown>[] = [
+      validBody({ v: 2 }),
+      validBody({ v: "1" }),
+      validBody({ v: null }),
+      validBody({ action: "launch" }),
+      validBody({ action: "" }),
+      validBody({ action: 1 }),
+      validBody({ cell_id: "" }),
+      validBody({ cell_id: 7 }),
+      validBody({ task: "" }),
+      validBody({ task: 7 }),
+    ];
+    for (const key of ["v", "action", "cell_id", "task"]) {
+      const missing = validBody();
       delete missing[key];
-      expect(parseMstarIntent(intentBlock(missing))).toEqual({
-        ok: false,
-        code: "INTENT_SCHEMA_INVALID",
-      });
+      cases.push(missing);
     }
-  });
-
-  it("rejects wrong versions, actions, and empty or non-string fields", () => {
-    const valid = { v: 1, action: "dispatch", cell_id: "c1", task: "x" };
-    for (const version of [2, "1", null]) {
-      expect(parseMstarIntent(intentBlock({ ...valid, v: version }))).toEqual({
-        ok: false,
-        code: "INTENT_SCHEMA_INVALID",
-      });
-    }
-    for (const action of ["launch", "", 1]) {
-      expect(parseMstarIntent(intentBlock({ ...valid, action }))).toEqual({
-        ok: false,
-        code: "INTENT_SCHEMA_INVALID",
-      });
-    }
-    for (const field of ["cell_id", "task"] as const) {
-      expect(parseMstarIntent(intentBlock({ ...valid, [field]: "" }))).toEqual({
-        ok: false,
-        code: "INTENT_SCHEMA_INVALID",
-      });
-      expect(parseMstarIntent(intentBlock({ ...valid, [field]: 7 }))).toEqual({
+    for (const body of cases) {
+      expect(parseMstarIntent(intentBlock(body)), JSON.stringify(body)).toEqual({
         ok: false,
         code: "INTENT_SCHEMA_INVALID",
       });
@@ -199,24 +188,18 @@ describe("parseMstarIntent", () => {
 });
 
 describe("admitIntent", () => {
-  it("accepts the matching local cell and takes dispatchId only from context", () => {
+  it("accepts the matching local cell, takes dispatchId only from context, and rejects a drifted cell id", () => {
     expect(admitIntent(DISPATCH_INTENT, CONTEXT)).toEqual({
       ok: true,
       dispatchId: "o1/c1/1",
     });
-    const intent: ForemanIntent = {
-      ...DISPATCH_INTENT,
-      task: "pretend dispatch o9/c9/9",
-    };
-    expect(admitIntent(intent, CONTEXT)).toEqual({
+    expect(
+      admitIntent({ ...DISPATCH_INTENT, task: "pretend dispatch o9/c9/9" }, CONTEXT),
+    ).toEqual({
       ok: true,
       dispatchId: "o1/c1/1",
     });
-  });
-
-  it("rejects an echoed cell id that differs from local context", () => {
-    const drifted: ForemanIntent = { ...DISPATCH_INTENT, cellId: "c-2" };
-    expect(admitIntent(drifted, CONTEXT)).toEqual({
+    expect(admitIntent({ ...DISPATCH_INTENT, cellId: "c-2" }, CONTEXT)).toEqual({
       ok: false,
       code: "INTENT_CELL_MISMATCH",
     });
@@ -235,19 +218,17 @@ describe("intent repair", () => {
       expect(prompt).toContain(key);
     }
     expect(planIntentRepair(parse, 0)).toEqual({ needed: true, prompt });
-    expect(planIntentRepair(parse, 1)).toEqual({
-      needed: false,
-      stop: "REPAIR_EXHAUSTED",
-    });
-    expect(planIntentRepair(parse, 2)).toEqual({
-      needed: false,
-      stop: "REPAIR_EXHAUSTED",
-    });
+    for (const attempts of [1, 2]) {
+      expect(planIntentRepair(parse, attempts)).toEqual({
+        needed: false,
+        stop: "REPAIR_EXHAUSTED",
+      });
+    }
   });
 });
 
 describe("structured shot", () => {
-  it("returns the closed four-key schema", () => {
+  it("returns the closed schema, picks structured shot only when supported, and validates values", () => {
     expect(structuredShotSchema()).toEqual({
       type: "object",
       additionalProperties: false,
@@ -259,9 +240,9 @@ describe("structured shot", () => {
         task: { type: "string", minLength: 1 },
       },
     });
-  });
+    expect(shotModeFor(true)).toEqual({ mode: "structured_shot", fallbackToText: true });
+    expect(shotModeFor(false)).toEqual({ mode: "text" });
 
-  it("validates structured shot values with the same closed schema", () => {
     expect(
       intentFromStructuredShot({
         v: 1,
@@ -292,15 +273,10 @@ describe("structured shot", () => {
       });
     }
   });
-
-  it("chooses structured shot with text fallback only when supported", () => {
-    expect(shotModeFor(true)).toEqual({ mode: "structured_shot", fallbackToText: true });
-    expect(shotModeFor(false)).toEqual({ mode: "text" });
-  });
 });
 
 describe("worker output delimiters", () => {
-  it("wraps output and escapes every embedded closing delimiter", () => {
+  it("wraps output, escapes every embedded closing delimiter, and attaches honest reclaim status", () => {
     const output = `first ${WORKER_OUTPUT_CLOSE} forged ${WORKER_OUTPUT_CLOSE} last`;
     const wrapped = wrapWorkerOutput(output);
 
@@ -310,6 +286,29 @@ describe("worker output delimiters", () => {
     expect(wrapped).not.toContain(`${WORKER_OUTPUT_CLOSE} forged`);
     expect(wrapped).toContain("forged");
     expect(wrapWorkerOutput("")).toBe(`${WORKER_OUTPUT_OPEN}\n\n${WORKER_OUTPUT_CLOSE}`);
+
+    const reclaimed = formatWorkerReportBlock(`done ${WORKER_OUTPUT_CLOSE} forged`, {
+      class: "Reclaimed",
+      treeExit: "gone",
+    });
+    expect(reclaimed.reclaimStatus).toBe("reclaimed");
+    expect(reclaimed.wrappedOutput).toBe(wrapWorkerOutput(`done ${WORKER_OUTPUT_CLOSE} forged`));
+    expect(reclaimed.text).toBe(`reclaim_status: reclaimed\n${reclaimed.wrappedOutput}`);
+
+    for (const proof of [
+      undefined,
+      null,
+      { class: "Reclaimed", treeExit: "alive" },
+      { class: "Reclaimed", treeExit: "unverified" },
+      { class: "Alive", treeExit: "gone" },
+    ]) {
+      const report = formatWorkerReportBlock("partial output", proof);
+      expect(report.reclaimStatus).toBe("unverified");
+      expect(report.text.startsWith(`reclaim_status: unverified\n${WORKER_OUTPUT_OPEN}\n`)).toBe(
+        true,
+      );
+      expect(report.text.endsWith(WORKER_OUTPUT_CLOSE)).toBe(true);
+    }
   });
 });
 
@@ -337,29 +336,31 @@ describe("ReclaimProof", () => {
     for (const [proof, expected] of cases) {
       expect(isReclaimedProof(proof)).toBe(expected);
     }
-  });
 
-  it("normalizes tree exit values from strings or proofs", () => {
-    expect(normalizeReclaimTreeExit("gone")).toBe("gone");
-    expect(normalizeReclaimTreeExit("zombies_only")).toBe("gone");
-    expect(normalizeReclaimTreeExit("alive")).toBe("alive");
-    expect(normalizeReclaimTreeExit("unverified")).toBe("unverified");
-    expect(normalizeReclaimTreeExit("unknown")).toBe("unverified");
-    expect(normalizeReclaimTreeExit(null)).toBe("unverified");
-    expect(normalizeReclaimTreeExit(undefined)).toBe("unverified");
-    expect(normalizeReclaimTreeExit({ class: "Reclaimed", treeExit: "zombies_only" })).toBe("gone");
-    expect(normalizeReclaimTreeExit({ treeExit: "alive" })).toBe("alive");
-    expect(normalizeReclaimTreeExit({ treeExit: { state: "zombies_only" } })).toBe("gone");
-    expect(normalizeReclaimTreeExit({ tree_exit: { state: "gone" } })).toBe("gone");
-    expect(normalizeReclaimTreeExit({ treeExit: { state: "alive" } })).toBe("alive");
-    expect(normalizeReclaimTreeExit({ treeExit: {} })).toBe("unverified");
+    const normalizeCases: readonly (readonly [ReclaimProofLike | string | null | undefined, string])[] = [
+      ["gone", "gone"],
+      ["zombies_only", "gone"],
+      ["alive", "alive"],
+      ["unverified", "unverified"],
+      ["unknown", "unverified"],
+      [null, "unverified"],
+      [undefined, "unverified"],
+      [{ class: "Reclaimed", treeExit: "zombies_only" }, "gone"],
+      [{ treeExit: "alive" }, "alive"],
+      [{ treeExit: { state: "zombies_only" } }, "gone"],
+      [{ tree_exit: { state: "gone" } }, "gone"],
+      [{ treeExit: { state: "alive" } }, "alive"],
+      [{ treeExit: {} }, "unverified"],
+    ];
+    for (const [proof, expected] of normalizeCases) {
+      expect(normalizeReclaimTreeExit(proof)).toBe(expected);
+    }
   });
 });
 
 describe("intent persistence", () => {
   it("creates the schema idempotently and records pending intents", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       ensureIntentSchema(db);
       const recorded = recordIntent(db, {
         context: CONTEXT,
@@ -400,14 +401,11 @@ describe("intent persistence", () => {
       expect(recordIntent(db, { context: CONTEXT, intent: DISPATCH_INTENT, now: 9_000 })).toEqual(
         recorded,
       );
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("applies receipts idempotently and never rewrites a terminal row", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       recordIntent(db, { context: CONTEXT, intent: DISPATCH_INTENT, now: 1_000 });
       const intentId = intentIdFor(CONTEXT, "dispatch");
 
@@ -424,15 +422,15 @@ describe("intent persistence", () => {
       });
       expect(pendingIntents(db)).toHaveLength(0);
 
-      const lateFailure = applyIntentReceipt(db, intentId, {
-        ok: false,
-        code: "LATE_FAILURE",
-        now: 3_000,
-      });
-      expect(lateFailure).toEqual(applied);
+      expect(
+        applyIntentReceipt(db, intentId, { ok: false, code: "LATE_FAILURE", now: 3_000 }),
+      ).toEqual(applied);
 
-      const failedIntent: ForemanIntent = { ...DISPATCH_INTENT, action: "reply" };
-      recordIntent(db, { context: CONTEXT, intent: failedIntent, now: 4_000 });
+      recordIntent(db, {
+        context: CONTEXT,
+        intent: { ...DISPATCH_INTENT, action: "reply" },
+        now: 4_000,
+      });
       const failedId = intentIdFor(CONTEXT, "reply");
       const failed = applyIntentReceipt(db, failedId, {
         ok: false,
@@ -448,24 +446,15 @@ describe("intent persistence", () => {
       ).toEqual(failed);
 
       expect(() => applyIntentReceipt(db, "missing", { ok: true })).toThrow();
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
 describe("runIntentOutbox", () => {
   it("persists pending before dispatch and closes with an applied receipt", async () => {
-    const db = memoryDb();
-    try {
+    await withAsyncDb(async (db) => {
       const calls: string[] = [];
       const observed: RecordedIntent[] = [];
-      const text = intentBlock({
-        v: 1,
-        action: "dispatch",
-        cell_id: "c1",
-        task: DISPATCH_INTENT.task,
-      });
 
       const result = await runIntentOutbox(
         {
@@ -478,7 +467,7 @@ describe("runIntentOutbox", () => {
             return { ok: true, workerAddress: "w1" };
           },
         },
-        { context: CONTEXT, text },
+        { context: CONTEXT, text: DISPATCH_TEXT },
       );
 
       expect(calls).toEqual(["dispatch:c1:o1/c1/1"]);
@@ -495,14 +484,11 @@ describe("runIntentOutbox", () => {
         receipt: { ok: true, workerAddress: "w1" },
       });
       expect(pendingIntents(db)).toHaveLength(0);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   it("uses at most one repair turn and returns the second parse refusal", async () => {
-    const db = memoryDb();
-    try {
+    await withAsyncDb(async (db) => {
       const prompts: string[] = [];
       let dispatches = 0;
       const repaired = await runIntentOutbox(
@@ -518,12 +504,7 @@ describe("runIntentOutbox", () => {
           text: "not an intent",
           repair: async (prompt) => {
             prompts.push(prompt);
-            return intentBlock({
-              v: 1,
-              action: "dispatch",
-              cell_id: "c1",
-              task: DISPATCH_INTENT.task,
-            });
+            return DISPATCH_TEXT;
           },
         },
       );
@@ -531,45 +512,12 @@ describe("runIntentOutbox", () => {
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toContain("mstar-intent");
       expect(dispatches).toBe(1);
+    });
 
-      const secondDb = memoryDb();
-      try {
-        const repairPrompts: string[] = [];
-        let secondDispatches = 0;
-        const refused = await runIntentOutbox(
-          {
-            db: secondDb,
-            dispatch: async () => {
-              secondDispatches += 1;
-              return { ok: true };
-            },
-          },
-          {
-            context: CONTEXT,
-            text: "not an intent",
-            repair: async (prompt) => {
-              repairPrompts.push(prompt);
-              return "still not an intent";
-            },
-          },
-        );
-        expect(refused).toEqual({ ok: false, code: "INTENT_MISSING" });
-        expect(repairPrompts).toHaveLength(1);
-        expect(secondDispatches).toBe(0);
-        expect(listIntents(secondDb)).toHaveLength(0);
-      } finally {
-        secondDb.close();
-      }
-    } finally {
-      db.close();
-    }
-  });
-
-  it("rejects a cell mismatch with no row and no dispatch", async () => {
-    const db = memoryDb();
-    try {
+    await withAsyncDb(async (db) => {
+      const repairPrompts: string[] = [];
       let dispatches = 0;
-      const result = await runIntentOutbox(
+      const refused = await runIntentOutbox(
         {
           db,
           dispatch: async () => {
@@ -579,60 +527,58 @@ describe("runIntentOutbox", () => {
         },
         {
           context: CONTEXT,
-          text: intentBlock({
-            v: 1,
-            action: "dispatch",
-            cell_id: "c2",
-            task: DISPATCH_INTENT.task,
-          }),
-        },
-      );
-      expect(result).toEqual({ ok: false, code: "INTENT_CELL_MISMATCH" });
-      expect(dispatches).toBe(0);
-      expect(listIntents(db)).toHaveLength(0);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("never dispatches a pending intent twice", async () => {
-    const db = memoryDb();
-    try {
-      recordIntent(db, { context: CONTEXT, intent: DISPATCH_INTENT, now: 1_000 });
-      let dispatches = 0;
-      const result = await runIntentOutbox(
-        {
-          db,
-          dispatch: async () => {
-            dispatches += 1;
-            return { ok: true, workerAddress: "w1" };
+          text: "not an intent",
+          repair: async (prompt) => {
+            repairPrompts.push(prompt);
+            return "still not an intent";
           },
         },
-        {
-          context: CONTEXT,
-          text: intentBlock({
-            v: 1,
-            action: "dispatch",
-            cell_id: "c1",
-            task: DISPATCH_INTENT.task,
-          }),
-        },
       );
-      expect(result).toEqual({
-        ok: false,
-        code: "INTENT_PENDING",
-        intentId: "o1/c1/1:dispatch",
-      });
+      expect(refused).toEqual({ ok: false, code: "INTENT_MISSING" });
+      expect(repairPrompts).toHaveLength(1);
       expect(dispatches).toBe(0);
-      expect(listIntents(db)[0]?.status).toBe("pending");
-    } finally {
-      db.close();
-    }
+      expect(listIntents(db)).toHaveLength(0);
+    });
   });
 
-  it("does not re-dispatch an already applied intent", async () => {
-    const db = memoryDb();
-    try {
+  it("rejects a cell mismatch or an existing pending intent with no dispatch and no row change", async () => {
+    await withAsyncDb(async (db) => {
+      const cases = [
+        {
+          text: intentBlock({ v: 1, action: "dispatch", cell_id: "c2", task: DISPATCH_INTENT.task }),
+          seedPending: false,
+          expected: { ok: false, code: "INTENT_CELL_MISMATCH" },
+          statuses: [] as string[],
+        },
+        {
+          text: DISPATCH_TEXT,
+          seedPending: true,
+          expected: { ok: false, code: "INTENT_PENDING", intentId: "o1/c1/1:dispatch" },
+          statuses: ["pending"],
+        },
+      ] as const;
+      for (const item of cases) {
+        if (item.seedPending) recordIntent(db, { context: CONTEXT, intent: DISPATCH_INTENT, now: 1_000 });
+        let dispatches = 0;
+        const result = await runIntentOutbox(
+          {
+            db,
+            dispatch: async () => {
+              dispatches += 1;
+              return { ok: true, workerAddress: "w1" };
+            },
+          },
+          { context: CONTEXT, text: item.text },
+        );
+        expect(result, item.text).toEqual(item.expected);
+        expect(dispatches).toBe(0);
+        expect(listIntents(db).map((row) => row.status)).toEqual(item.statuses);
+      }
+    });
+  });
+
+  it("does not re-dispatch applied or failed intents and records DISPATCH_FAILED without retrying", async () => {
+    await withAsyncDb(async (db) => {
       let dispatches = 0;
       const deps = {
         db,
@@ -642,47 +588,26 @@ describe("runIntentOutbox", () => {
           return { ok: true, workerAddress: "w1" };
         },
       };
-      const input = {
-        context: CONTEXT,
-        text: intentBlock({
-          v: 1,
-          action: "dispatch",
-          cell_id: "c1",
-          task: DISPATCH_INTENT.task,
-        }),
-      };
+      const input = { context: CONTEXT, text: DISPATCH_TEXT };
       const first = await runIntentOutbox(deps, input);
       const second = await runIntentOutbox(deps, input);
       expect(first.ok).toBe(true);
       expect(second).toEqual(first);
       expect(dispatches).toBe(1);
       expect(listIntents(db)).toHaveLength(1);
-    } finally {
-      db.close();
-    }
-  });
+    });
 
-  it("records a failed receipt and returns the dispatch code without retrying", async () => {
-    const db = memoryDb();
-    try {
+    await withAsyncDb(async (db) => {
       let dispatches = 0;
       const deps = {
         db,
         now: () => 1_000,
         dispatch: async () => {
           dispatches += 1;
-          return { ok: false, code: "RUN_WORKER_FAILED" };
+          return { ok: false as const, code: "RUN_WORKER_FAILED" };
         },
       };
-      const input = {
-        context: CONTEXT,
-        text: intentBlock({
-          v: 1,
-          action: "dispatch",
-          cell_id: "c1",
-          task: DISPATCH_INTENT.task,
-        }),
-      };
+      const input = { context: CONTEXT, text: DISPATCH_TEXT };
       const first = await runIntentOutbox(deps, input);
       expect(first).toEqual({
         ok: false,
@@ -693,17 +618,11 @@ describe("runIntentOutbox", () => {
         status: "failed",
         receipt: { ok: false, code: "RUN_WORKER_FAILED" },
       });
-      const second = await runIntentOutbox(deps, input);
-      expect(second).toEqual(first);
+      expect(await runIntentOutbox(deps, input)).toEqual(first);
       expect(dispatches).toBe(1);
-    } finally {
-      db.close();
-    }
-  });
+    });
 
-  it("records DISPATCH_FAILED when the dispatch callback throws", async () => {
-    const db = memoryDb();
-    try {
+    await withAsyncDb(async (db) => {
       const result = await runIntentOutbox(
         {
           db,
@@ -711,15 +630,7 @@ describe("runIntentOutbox", () => {
             throw new Error("boom");
           },
         },
-        {
-          context: CONTEXT,
-          text: intentBlock({
-            v: 1,
-            action: "dispatch",
-            cell_id: "c1",
-            task: DISPATCH_INTENT.task,
-          }),
-        },
+        { context: CONTEXT, text: DISPATCH_TEXT },
       );
       expect(result).toEqual({
         ok: false,
@@ -730,9 +641,7 @@ describe("runIntentOutbox", () => {
         status: "failed",
         receipt: { ok: false, code: "DISPATCH_FAILED" },
       });
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
@@ -765,7 +674,6 @@ describe("dispatch_id and legacy intent reconciliation", () => {
       attemptNo: "2",
       dispatchId: "f1/o1/c1/2",
     });
-
     expect(parseDispatchId("o1/c1/2")).toEqual({
       kind: "legacy-3part",
       orderId: "o1",
@@ -805,15 +713,14 @@ describe("dispatch_id and legacy intent reconciliation", () => {
   });
 
   it("normalizes legacy factory_intent_log rows and preserves optional factoryId", () => {
-    const pending = normalizeLegacyIntentRow({
-      intent_id: "leg-1",
-      cell_id: "cell-1",
-      intent_type: "create_worktree",
-      resource_ref: "worktree:/repos/one/cell-1",
-      idempotency_key: "key-1",
-      state: "pending",
-      created_at: "2026-12-25T10:00:00.000Z",
-    });
+    const pending = normalizeLegacyIntentRow(
+      legacyRow({
+        intent_id: "leg-1",
+        cell_id: "cell-1",
+        intent_type: "create_worktree",
+        resource_ref: "worktree:/repos/one/cell-1",
+      }),
+    );
     expect(pending).toEqual({
       source: "factory_intent_log",
       intentId: "leg-1",
@@ -830,74 +737,58 @@ describe("dispatch_id and legacy intent reconciliation", () => {
       updatedAt: "2026-12-25T10:00:00.000Z",
     });
 
-    const committed3Part = normalizeLegacyIntentRow(
-      {
-        intent_id: "leg-2",
-        cell_id: null,
-        intent_type: "tool_call",
-        resource_ref: "tool:status",
-        idempotency_key: "o2/c2/3",
-        state: "committed",
-        created_at: "2026-12-25T10:01:00.000Z",
-      },
-      "f2",
+    const cases: readonly (readonly [Parameters<typeof normalizeLegacyIntentRow>[0], string | undefined, Record<string, unknown>])[] = [
+      [
+        legacyRow({ intent_id: "leg-2", idempotency_key: "o2/c2/3", state: "committed" }),
+        "f2",
+        {
+          source: "factory_intent_log",
+          factoryId: "f2",
+          orderId: "o2",
+          cellId: "c2",
+          dispatchId: "o2/c2/3",
+          status: "applied",
+          receipt: { ok: true },
+        },
+      ],
+      [
+        legacyRow({ intent_id: "leg-2c", idempotency_key: "f9/o9/c9/5", state: "committed" }),
+        undefined,
+        {
+          source: "factory_intent_log",
+          factoryId: "f9",
+          orderId: "o9",
+          cellId: "c9",
+          dispatchId: "f9/o9/c9/5",
+          status: "applied",
+        },
+      ],
+      [
+        legacyRow({
+          intent_id: "leg-2b",
+          resource_ref: "tool:diff",
+          idempotency_key: "f2/o2/c9/4",
+          state: "committed",
+        }),
+        "f2",
+        { factoryId: "f2", orderId: "o2", cellId: "c9", dispatchId: "f2/o2/c9/4" },
+      ],
+    ];
+    for (const [row, inferredFactoryId, expected] of cases) {
+      expect(normalizeLegacyIntentRow(row, inferredFactoryId)).toMatchObject(expected);
+    }
+
+    const rolledBack = normalizeLegacyIntentRow(
+      legacyRow({
+        intent_id: "leg-3",
+        cell_id: "cell-3",
+        intent_type: "teardown_cell",
+        resource_ref: "cell:cell-3",
+        idempotency_key: "key-3",
+        state: "rolled_back",
+        created_at: "2026-12-25T10:02:00.000Z",
+      }),
     );
-    expect(committed3Part).toMatchObject({
-      source: "factory_intent_log",
-      factoryId: "f2",
-      orderId: "o2",
-      cellId: "c2",
-      dispatchId: "o2/c2/3",
-      status: "applied",
-      receipt: { ok: true },
-    });
-
-    const committed4PartInferred = normalizeLegacyIntentRow({
-      intent_id: "leg-2c",
-      cell_id: null,
-      intent_type: "tool_call",
-      resource_ref: "tool:status",
-      idempotency_key: "f9/o9/c9/5",
-      state: "committed",
-      created_at: "2026-12-25T10:01:45.000Z",
-    });
-    expect(committed4PartInferred).toMatchObject({
-      source: "factory_intent_log",
-      factoryId: "f9",
-      orderId: "o9",
-      cellId: "c9",
-      dispatchId: "f9/o9/c9/5",
-      status: "applied",
-    });
-
-    const committed4Part = normalizeLegacyIntentRow(
-      {
-        intent_id: "leg-2b",
-        cell_id: null,
-        intent_type: "tool_call",
-        resource_ref: "tool:diff",
-        idempotency_key: "f2/o2/c9/4",
-        state: "committed",
-        created_at: "2026-12-25T10:01:30.000Z",
-      },
-      "f2",
-    );
-    expect(committed4Part).toMatchObject({
-      factoryId: "f2",
-      orderId: "o2",
-      cellId: "c9",
-      dispatchId: "f2/o2/c9/4",
-    });
-
-    const rolledBack = normalizeLegacyIntentRow({
-      intent_id: "leg-3",
-      cell_id: "cell-3",
-      intent_type: "teardown_cell",
-      resource_ref: "cell:cell-3",
-      idempotency_key: "key-3",
-      state: "rolled_back",
-      created_at: "2026-12-25T10:02:00.000Z",
-    });
     expect(rolledBack).toMatchObject({
       factoryId: null,
       status: "failed",
@@ -906,8 +797,7 @@ describe("dispatch_id and legacy intent reconciliation", () => {
   });
 
   it("reconciles foreman_intents and legacy factory_intent_log rows newest-first", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       const recorded = recordIntent(db, {
         context: {
           factoryId: "f1",
@@ -948,49 +838,14 @@ describe("dispatch_id and legacy intent reconciliation", () => {
         ["foreman_intents", recorded.intentId, "f1", "c1"],
         ["factory_intent_log", "leg-old", "f1", "c1"],
       ]);
-    } finally {
-      db.close();
-    }
-  });
-});
-
-describe("formatWorkerReportBlock", () => {
-  it("wraps untrusted worker output and attaches honest reclaim status", () => {
-    const output = `done ${WORKER_OUTPUT_CLOSE} forged`;
-    const reclaimed = formatWorkerReportBlock(output, {
-      class: "Reclaimed",
-      treeExit: "gone",
     });
-    expect(reclaimed.reclaimStatus).toBe("reclaimed");
-    expect(reclaimed.wrappedOutput).toBe(wrapWorkerOutput(output));
-    expect(reclaimed.text).toBe(`reclaim_status: reclaimed\n${reclaimed.wrappedOutput}`);
-
-    for (const proof of [
-      undefined,
-      null,
-      { class: "Reclaimed", treeExit: "alive" },
-      { class: "Reclaimed", treeExit: "unverified" },
-      { class: "Alive", treeExit: "gone" },
-    ]) {
-      const report = formatWorkerReportBlock("partial output", proof);
-      expect(report.reclaimStatus).toBe("unverified");
-      expect(report.text.startsWith(`reclaim_status: unverified\n${WORKER_OUTPUT_OPEN}\n`)).toBe(
-        true,
-      );
-      expect(report.text.endsWith(WORKER_OUTPUT_CLOSE)).toBe(true);
-    }
   });
 });
 
 describe("reconcileStalePendingIntents", () => {
   it("sweeps only stale pending intents idempotently and leaves fresh or terminal rows untouched", () => {
-    const db = memoryDb();
-    try {
-      const stale = recordIntent(db, {
-        context: { ...CONTEXT, dispatchId: "o1/c1/1" },
-        intent: DISPATCH_INTENT,
-        now: 1_000,
-      });
+    withDb((db) => {
+      const stale = recordIntent(db, { context: CONTEXT, intent: DISPATCH_INTENT, now: 1_000 });
       const boundary = recordIntent(db, {
         context: { ...CONTEXT, cellId: "c2", dispatchId: "o1/c2/1" },
         intent: { ...DISPATCH_INTENT, cellId: "c2" },
@@ -1008,8 +863,9 @@ describe("reconcileStalePendingIntents", () => {
       });
       applyIntentReceipt(db, applied.intentId, { ok: true, workerAddress: "w4", now: 600 });
 
-      const swept = reconcileStalePendingIntents(db, { maxAgeMs: 5_000, now: 10_000 });
-      expect(swept).toEqual([stale.intentId]);
+      expect(reconcileStalePendingIntents(db, { maxAgeMs: 5_000, now: 10_000 })).toEqual([
+        stale.intentId,
+      ]);
 
       const byId = new Map(listIntents(db).map((row) => [row.intentId, row]));
       expect(byId.get(stale.intentId)).toMatchObject({
@@ -1026,16 +882,13 @@ describe("reconcileStalePendingIntents", () => {
 
       expect(reconcileStalePendingIntents(db, { maxAgeMs: 5_000, now: 10_000 })).toEqual([]);
       expect(() => reconcileStalePendingIntents(db, { maxAgeMs: -1, now: 10_000 })).toThrow();
-    } finally {
-      db.close();
-    }
+    });
   });
 });
 
 describe("A-13 base HEAD", () => {
   it("records once, reads back, and detects any HEAD movement", () => {
-    const db = memoryDb();
-    try {
+    withDb((db) => {
       expect(readBaseHead(db, "o1/c1/1")).toBeNull();
       const record = recordBaseHead(db, {
         factoryId: "f1",
@@ -1069,8 +922,6 @@ describe("A-13 base HEAD", () => {
         baseHead: "abc123",
         observedHead: "def456",
       });
-    } finally {
-      db.close();
-    }
+    });
   });
 });

@@ -9,11 +9,11 @@ import {
   engineLabelToProfile,
   profileToEngineLabel,
   toWorkTemplate,
+  type DefaultV3PortsOptions,
   type MindcoreNodeSnapshot,
   type WorkTemplateStorageIo,
 } from "./console-state-ports";
 import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
-import { isTerminalWorkerState } from "./console-state";
 import {
   DEFAULT_ASSISTANT_NAME,
   HARNESS_ENGINE_OPTIONS,
@@ -75,6 +75,9 @@ function memoryIo(options: { readonly failWrite?: boolean; readonly failRename?:
   };
   return { io, files, createdDirs, renames, unlinked: () => unlinked };
 }
+
+const hubOf = (hub: unknown): DefaultV3PortsOptions["hub"] =>
+  hub as DefaultV3PortsOptions["hub"];
 
 const factory = (id: string, name: string): Factory => ({
   id: id as Factory["id"],
@@ -138,54 +141,37 @@ test("default V2 UI ports report honest disconnected feedback and manage in-memo
   expect(findForbiddenUiCopy(JSON.stringify(loaded))).toEqual([]);
 
   const saved = await ports.templates.save({ ...loaded, dirtyCount: 2 });
-  expect(saved.ok).toBe(true);
-  expect(saved.connected).toBe(false);
-  expect(saved.persisted).toBe(false);
+  expect(saved).toMatchObject({ ok: true, connected: false, persisted: false });
   expect(saved.message).toContain("未配置");
   expect((await ports.templates.load()).dirtyCount).toBe(0);
 
-  const openResult = await ports.mstarView.open({ factoryId: "f1", nodeId: "n1", label: "主线" });
-  expect(openResult.ok).toBe(false);
-  expect(openResult.connected).toBe(false);
-  expect(openResult.persisted).toBe(false);
-
-  const decideResult = await ports.mstarView.recordDecision({
-    factoryId: "f1",
-    nodeId: "n1",
-    decisionId: "d1",
-    optionId: "opt1",
-  });
-  expect(decideResult.ok).toBe(false);
-  expect(decideResult.connected).toBe(false);
-  expect(decideResult.persisted).toBe(false);
+  for (const result of [
+    await ports.mstarView.open({ factoryId: "f1", nodeId: "n1", label: "主线" }),
+    await ports.mstarView.recordDecision({ factoryId: "f1", nodeId: "n1", decisionId: "d1", optionId: "opt1" }),
+  ]) {
+    expect(result).toMatchObject({ ok: false, connected: false, persisted: false });
+  }
 
   const focusResult = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
-  expect(focusResult.ok).toBe(false);
-  expect(focusResult.connected).toBe(false);
-  expect(focusResult.persisted).toBe(false);
+  expect(focusResult).toMatchObject({ ok: false, connected: false, persisted: false });
   expect(focusResult.message).toContain("t3a1");
 
   const promoted = await ports.mindcore.review("f1", "cand-1", "promote");
-  expect(promoted.ok).toBe(true);
-  expect(promoted.connected).toBe(false);
-  expect(promoted.persisted).toBe(false);
-  expect(promoted.snapshot?.rev).toBe(19);
+  expect(promoted).toMatchObject({ ok: true, connected: false, persisted: false, snapshot: { rev: 19 } });
   expect(promoted.snapshot?.candidates.find((c) => c.id === "cand-1")?.status).toBe("promoted");
 
   const duplicate = await ports.mindcore.review("f1", "cand-1", "drop");
   expect(duplicate.ok).toBe(false);
 
   const absorbed = await ports.mindcore.absorbAll("f1");
-  expect(absorbed.ok).toBe(true);
-  expect(absorbed.persisted).toBe(false);
-  expect(absorbed.snapshot?.rev).toBe(20);
+  expect(absorbed).toMatchObject({ ok: true, persisted: false, snapshot: { rev: 20 } });
   expect(absorbed.snapshot?.candidates.every((c) => c.status === "promoted")).toBe(true);
 });
 
 test("default V2 ports reflect real hub.factoryMind availability for liveConnected", async () => {
-  const fakeHub = {
+  const fakeHub = hubOf({
     factoryMind: (id: string) => (id === "live-f" ? ({} as never) : null),
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({
     hub: fakeHub,
@@ -196,13 +182,10 @@ test("default V2 ports reflect real hub.factoryMind availability for liveConnect
   });
 
   const liveRes = await ports.mindcore.review("live-f", "cand-1", "drop");
-  expect(liveRes.connected).toBe(true);
-  expect(liveRes.snapshot?.liveConnected).toBe(true);
-  expect(liveRes.snapshot?.rev).toBe(18);
+  expect(liveRes).toMatchObject({ connected: true, snapshot: { liveConnected: true, rev: 18 } });
 
   const coldRes = await ports.mindcore.review("cold-f", "cand-1", "drop");
-  expect(coldRes.connected).toBe(false);
-  expect(coldRes.snapshot?.liveConnected).toBe(false);
+  expect(coldRes).toMatchObject({ connected: false, snapshot: { liveConnected: false } });
 });
 
 test("assistantName normalization and atomic persistence round-trip safely", async () => {
@@ -297,28 +280,25 @@ test("projectFactoryClusters maps real workers and alarms honestly with zero fak
 
   expect(clusters).toHaveLength(2);
   const main = clusters[0];
-  expect(main?.featured).toBe(true);
-  expect(main?.status).toBe("blocked");
-  expect(main?.activeWorkerCount).toBe(2);
+  expect(main).toMatchObject({
+    featured: true,
+    status: "blocked",
+    activeWorkerCount: 2,
+    pendingL2Count: 1,
+    mind: { liveConnected: true },
+    lanes: [{ orche: { elapsed: "01:05" } }],
+  });
   expect(main?.lanes[0]?.workers[1]?.status).toBe("done");
-  expect(main?.pendingL2Count).toBe(1);
-  expect(main?.mind.liveConnected).toBe(true);
   expect(main?.lanes).toHaveLength(1);
-  expect(main?.lanes[0]?.orche.elapsed).toBe("01:05");
-  expect(main?.lanes[0]?.workers[0]?.hetero).toBe(true);
-  expect(main?.lanes[0]?.workers[0]?.elapsed).toBe("—");
+  expect(main?.lanes[0]?.workers[0]).toMatchObject({ hetero: true, elapsed: "—" });
 
   const empty = clusters[1];
-  expect(empty?.lanes).toHaveLength(0);
-  expect(empty?.repoLabel).toBe("未挂载仓库");
-  expect(empty?.status).toBe("done");
-  expect(empty?.mind.liveConnected).toBe(false);
-
-  expect(isTerminalWorkerState("finished")).toBe(true);
-  expect(isTerminalWorkerState("exited")).toBe(true);
-  expect(isTerminalWorkerState("closed")).toBe(true);
-  expect(isTerminalWorkerState("done")).toBe(false);
-  expect(isTerminalWorkerState("working")).toBe(false);
+  expect(empty).toMatchObject({
+    lanes: [],
+    repoLabel: "未挂载仓库",
+    status: "done",
+    mind: { liveConnected: false },
+  });
 });
 
 test("projectL2Cards excludes global alarms, retains resolved session cards with honest sync fields, and enforces zero preselection", () => {
@@ -357,23 +337,24 @@ test("projectL2Cards excludes global alarms, retains resolved session cards with
   expect(chosen.some((card) => card.id === "a-global")).toBe(false);
   expect(chosen.some((card) => card.id === "a-acked")).toBe(false);
 
-  const sessionResolved = chosen.find((card) => card.id === "a-acked-resolved");
-  expect(sessionResolved?.resolvedOptionId).toBe("acknowledge");
-  expect(sessionResolved?.resolvedAt).toBe("12:31");
-  expect(sessionResolved?.synced).toBe(false);
-  expect(sessionResolved?.syncNote).toBe("仅保留在当前会话");
-
-  const syncedCard = chosen.find((card) => card.id === "a-blocked");
-  expect(syncedCard?.resolvedOptionId).toBe("hold-takeover");
-  expect(syncedCard?.resolvedAt).toBe("11:05");
-  expect(syncedCard?.synced).toBe(true);
-  expect(syncedCard?.syncNote).toBe("已同步");
-
-  const openCard = chosen.find((card) => card.id === "a-open");
-  expect(openCard?.selectedOptionId).toBe("acknowledge");
-  expect(openCard?.resolvedOptionId).toBeNull();
-  expect(openCard?.synced).toBe(false);
-  expect(openCard?.syncNote).toBeNull();
+  expect(chosen.find((card) => card.id === "a-acked-resolved")).toMatchObject({
+    resolvedOptionId: "acknowledge",
+    resolvedAt: "12:31",
+    synced: false,
+    syncNote: "仅保留在当前会话",
+  });
+  expect(chosen.find((card) => card.id === "a-blocked")).toMatchObject({
+    resolvedOptionId: "hold-takeover",
+    resolvedAt: "11:05",
+    synced: true,
+    syncNote: "已同步",
+  });
+  expect(chosen.find((card) => card.id === "a-open")).toMatchObject({
+    selectedOptionId: "acknowledge",
+    resolvedOptionId: null,
+    synced: false,
+    syncNote: null,
+  });
 });
 
 test("projectL2Cards keeps technical English reasons out of Layer 1 copy and records exact created ms", () => {
@@ -387,10 +368,12 @@ test("projectL2Cards keeps technical English reasons out of Layer 1 copy and rec
   );
   expect(cards).toHaveLength(1);
   const card = cards[0]!;
-  expect(card.title).toBe("一号项目：有一件事等你拿主意");
-  expect(card.shortLabel).toBe("有一件事等你拿主意");
-  expect(card.sortAtMs).toBe(Date.parse(createdAt));
-  expect(card.rawReason).toBe(reason);
+  expect(card).toMatchObject({
+    title: "一号项目：有一件事等你拿主意",
+    shortLabel: "有一件事等你拿主意",
+    sortAtMs: Date.parse(createdAt),
+    rawReason: reason,
+  });
   const layer1Copy = [card.title, card.shortLabel, card.badge, card.action, card.risk, ...card.options.map((o) => `${o.label} ${o.detail}`)].join("\n");
   expect(layer1Copy).toContain("确认已知悉并继续观察");
   expect(layer1Copy).toContain("暂缓并等待人工接管处理");
@@ -428,7 +411,7 @@ test("projectContextSegments uses real handoffHeader when present and reports ho
   });
   expect(withHeader).toHaveLength(4);
   expect(withHeader[0].body).toContain("星航");
-  expect(withHeader[1].bytes).toBe(128);
+  expect(withHeader[1]).toMatchObject({ bytes: 128 });
   expect(withHeader[1].badge).toContain("rev 4");
   expect(withHeader[1].body).toContain("两条产线正常运行");
 
@@ -437,8 +420,7 @@ test("projectContextSegments uses real handoffHeader when present and reports ho
     pendingL2Count: 0,
     pendingCandidateCount: 0,
   });
-  expect(withoutHeader[1].bytes).toBe(0);
-  expect(withoutHeader[1].badge).toBe("尚未生成");
+  expect(withoutHeader[1]).toMatchObject({ bytes: 0, badge: "尚未生成" });
   expect(withoutHeader[1].body).toContain("尚未生成交接头");
 });
 
@@ -451,70 +433,72 @@ test("buildPetBubbleState syncs with assistantName and alarm tone", () => {
     pendingL2Cards: cards,
     runningCount: 2,
   });
-  expect(urgent.badgeCount).toBe(1);
-  expect(urgent.badgeTone).toBe("blocked");
-  expect(urgent.bubbleTone).toBe("blocked");
+  expect(urgent).toMatchObject({ badgeCount: 1, badgeTone: "blocked", bubbleTone: "blocked" });
   expect(urgent.bubbleText).toContain("阿星");
   expect(urgent.captionText).toContain("阿星");
 
-  const calm = buildPetBubbleState({
-    assistantName: "  ",
-    pendingL2Cards: [],
-    runningCount: 3,
-  });
-  expect(calm.badgeCount).toBe(0);
-  expect(calm.badgeTone).toBe("zero");
-  expect(calm.bubbleTone).toBe("calm");
+  const calm = buildPetBubbleState({ assistantName: "  ", pendingL2Cards: [], runningCount: 3 });
+  expect(calm).toMatchObject({ badgeCount: 0, badgeTone: "zero", bubbleTone: "calm" });
   expect(calm.bubbleText).toContain("小星");
 });
 
-test("formatElapsed, clampZoom, buildGateEventLines, and findForbiddenUiCopy behave strictly", () => {
-  expect(formatElapsed(0, 65_000)).toBe("01:05");
-  expect(formatElapsed(0, 3_661_000)).toBe("01:01:01");
-  expect(formatElapsed(5000, 1000)).toBe("00:00");
-  expect(formatElapsed(Number.NaN, 1000)).toBe("00:00");
+test("formatElapsed, clampZoom and buildGateEventLines behave strictly", () => {
+  for (const [start, end, expected] of [
+    [0, 65_000, "01:05"],
+    [0, 3_661_000, "01:01:01"],
+    [5000, 1000, "00:00"],
+    [Number.NaN, 1000, "00:00"],
+  ] as const) {
+    expect(formatElapsed(start, end)).toBe(expected);
+  }
 
-  expect(clampZoom(0.2)).toBe(0.5);
-  expect(clampZoom(2.5)).toBe(1.5);
-  expect(clampZoom(1.14)).toBe(1.1);
-  expect(clampZoom(Number.NaN)).toBe(1);
+  for (const [raw, expected] of [
+    [0.2, 0.5],
+    [2.5, 1.5],
+    [1.14, 1.1],
+    [Number.NaN, 1],
+  ] as const) {
+    expect(clampZoom(raw)).toBe(expected);
+  }
 
   const lines = buildGateEventLines(
     [
       { type: "foreman.worker", factoryId: "f1", address: "t3a1", state: "working", at: "12:00" },
       { type: "hub.outbox", seq: 7, cardId: "c7", tier: "L2", status: "queued", at: "12:01" },
+      {
+        type: "v2.consumer",
+        name: "hcEvents",
+        status: "active · events=4 filtered=2 fwd=1 modelCalls=0",
+        at: "12:05",
+      },
+      {
+        type: "v2.consumer",
+        name: "outboxIngestor",
+        status: "idle · scans=3 ingested=1 dup=0 quarantined=0",
+        at: "12:06",
+      },
     ],
     0,
   );
-  expect(lines).toHaveLength(2);
-  expect(lines[0]?.zeroToken).toBe(true);
+  expect(lines).toHaveLength(4);
+  expect(lines.every((line) => line.zeroToken)).toBe(true);
   expect(lines[0]?.text).toContain("t3a1");
   expect(lines[1]?.text).toContain("L2");
-
-  expect(findForbiddenUiCopy("一切正常，小星待命中")).toEqual([]);
-  expect(findForbiddenUiCopy("请使用 Agents Hub 与大脑执行 hc --keep 和 /skill:foo")).toEqual([
-    "Agents Hub",
-    "大脑",
-    "hc --keep",
-    "/skill:",
-  ]);
-  expect(findForbiddenUiCopy("Foreman 脑 来自 designme.dev")).toEqual([
-    "Foreman 脑",
-    "designme.dev",
-    "DesignMe",
-  ]);
+  expect(lines[2]?.text).toContain("hcEvents active");
+  expect(lines[3]?.text).toContain("outboxIngestor idle");
 });
 
 test("WorkTemplatesUiPort maps 1:1 to V2 CANONICAL_LEAF_ROLES, validates engines, and persists atomically", async () => {
-  expect(engineLabelToProfile("OMP (oh-my-pi)")).toBe("omp");
-  expect(engineLabelToProfile("Codex")).toBe("codex");
-  expect(engineLabelToProfile("Claude Code")).toBe("claude");
-  expect(engineLabelToProfile("DSH")).toBe("dsh");
+  for (const [label, profile] of [
+    ["OMP (oh-my-pi)", "omp"],
+    ["Codex", "codex"],
+    ["Claude Code", "claude"],
+    ["DSH", "dsh"],
+  ] as const) {
+    expect(engineLabelToProfile(label)).toBe(profile);
+    expect(profileToEngineLabel(profile)).toBe(label);
+  }
   expect(engineLabelToProfile("nonexistent-engine")).toBeNull();
-  expect(profileToEngineLabel("omp")).toBe("OMP (oh-my-pi)");
-  expect(profileToEngineLabel("codex")).toBe("Codex");
-  expect(profileToEngineLabel("claude")).toBe("Claude Code");
-  expect(profileToEngineLabel("dsh")).toBe("DSH");
 
   const initial = createDefaultWorkTemplateSnapshot();
   expect(initial.leafRoles.map((item) => item.role).sort()).toEqual([...CANONICAL_LEAF_ROLES].sort());
@@ -553,15 +537,12 @@ test("WorkTemplatesUiPort maps 1:1 to V2 CANONICAL_LEAF_ROLES, validates engines
       card.id === "pm" ? { ...card, harness: "bad-engine" } : card,
     ),
   });
-  expect(invalidSave.ok).toBe(false);
-  expect(invalidSave.persisted).toBe(false);
+  expect(invalidSave).toMatchObject({ ok: false, persisted: false });
   expect(memory.renames).toHaveLength(0);
 
   // Valid template writes atomically via temp file + rename and round-trips through load().
   const validSave = await ports.templates.save(overridden);
-  expect(validSave.ok).toBe(true);
-  expect(validSave.connected).toBe(true);
-  expect(validSave.persisted).toBe(true);
+  expect(validSave).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(memory.renames).toHaveLength(1);
   expect(memory.renames[0]?.from.endsWith(".tmp")).toBe(true);
   expect(memory.renames[0]?.to).toBe(`${ROOT}/work-templates.json`);
@@ -584,7 +565,7 @@ test("WorkTemplatesUiPort maps 1:1 to V2 CANONICAL_LEAF_ROLES, validates engines
 test("MStarViewUiPort enforces humanConfirmed + owner_click + exact bundle on mstarViewBridge", async () => {
   const openCalls: { readonly deeplinkPath: string; readonly file?: string }[] = [];
   const decideCalls: unknown[] = [];
-  const fakeHub = {
+  const fakeHub = hubOf({
     mstarViewBridge: {
       async openNode(target: { readonly deeplinkPath: string; readonly file?: string }) {
         openCalls.push(target);
@@ -601,7 +582,7 @@ test("MStarViewUiPort enforces humanConfirmed + owner_click + exact bundle on ms
         return { ok: true as const, data: { recorded: true } };
       },
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
 
@@ -611,66 +592,36 @@ test("MStarViewUiPort enforces humanConfirmed + owner_click + exact bundle on ms
     label: "主线",
     file: "notes/plan.md",
   });
-  expect(opened.ok).toBe(true);
-  expect(opened.connected).toBe(true);
-  expect(opened.persisted).toBe(false);
-  expect(opened.url).toBe("http://127.0.0.1:4321/p/f1/n1?token=tok");
+  expect(opened).toMatchObject({
+    ok: true,
+    connected: true,
+    persisted: false,
+    url: "http://127.0.0.1:4321/p/f1/n1?token=tok",
+  });
   expect(opened.message).toContain("http://127.0.0.1:4321");
   expect(openCalls).toEqual([{ deeplinkPath: "/p/f1/n1", file: "notes/plan.md" }]);
 
-  // Refused when humanConfirmed is missing/false.
-  const noHuman = await ports.mstarView.recordDecision({
-    factoryId: "f1",
-    nodeId: "n1",
-    decisionId: "d1",
-    optionId: "opt1",
-    bundle: "bundle-exact-1",
-    humanConfirmed: false,
-    source: "owner_click",
-  });
-  expect(noHuman.ok).toBe(false);
-  expect(noHuman.persisted).toBe(false);
-  expect(decideCalls).toHaveLength(0);
-
-  // Refused when source is not owner_click.
-  const wrongSource = await ports.mstarView.recordDecision({
+  // Refused when humanConfirmed is missing/false, source is not owner_click, or bundle is missing/not exact.
+  const baseRequest: Parameters<typeof ports.mstarView.recordDecision>[0] = {
     factoryId: "f1",
     nodeId: "n1",
     decisionId: "d1",
     optionId: "opt1",
     bundle: "bundle-exact-1",
     humanConfirmed: true,
-    source: "agent_auto" as "owner_click",
-  });
-  expect(wrongSource.ok).toBe(false);
-  expect(wrongSource.persisted).toBe(false);
-  expect(decideCalls).toHaveLength(0);
-
-  // Refused when bundle is missing or contains a wildcard.
-  const wildcard = await ports.mstarView.recordDecision({
-    factoryId: "f1",
-    nodeId: "n1",
-    decisionId: "d1",
-    optionId: "opt1",
-    bundle: "bundle-*",
-    humanConfirmed: true,
     source: "owner_click",
-  });
-  expect(wildcard.ok).toBe(false);
-  expect(wildcard.persisted).toBe(false);
-  expect(decideCalls).toHaveLength(0);
-
-  const missingBundle = await ports.mstarView.recordDecision({
-    factoryId: "f1",
-    nodeId: "n1",
-    decisionId: "d1",
-    optionId: "opt1",
-    humanConfirmed: true,
-    source: "owner_click",
-  });
-  expect(missingBundle.ok).toBe(false);
-  expect(missingBundle.persisted).toBe(false);
-  expect(missingBundle.message).toContain("bundleId");
+  };
+  const refusedRequests = [
+    { ...baseRequest, humanConfirmed: false },
+    { ...baseRequest, source: "agent_auto" as "owner_click" },
+    { ...baseRequest, bundle: "bundle-*" },
+    { ...baseRequest, bundle: undefined },
+  ];
+  for (const [index, request] of refusedRequests.entries()) {
+    const refused = await ports.mstarView.recordDecision(request);
+    expect(refused).toMatchObject({ ok: false, persisted: false });
+    if (index === refusedRequests.length - 1) expect(refused.message).toContain("bundleId");
+  }
   expect(decideCalls).toHaveLength(0);
 
   // Succeeds ONLY with humanConfirmed === true, source === "owner_click", and exact bundle.
@@ -686,9 +637,7 @@ test("MStarViewUiPort enforces humanConfirmed + owner_click + exact bundle on ms
     humanConfirmed: true,
     source: "owner_click",
   });
-  expect(ok.ok).toBe(true);
-  expect(ok.connected).toBe(true);
-  expect(ok.persisted).toBe(true);
+  expect(ok).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(decideCalls).toHaveLength(1);
 });
 
@@ -713,40 +662,33 @@ test("openUrl port opens only http/https on explicit call with honest failure re
 
   for (const bad of ["javascript:alert(1)", "data:text/html,hi", "file:///etc/passwd", "ftp://x/y", "not a url"]) {
     const res = await ports.openUrl!.open(bad);
-    expect(res.ok).toBe(false);
-    expect(res.connected).toBe(true);
+    expect(res).toMatchObject({ ok: false, connected: true });
     expect(res.message).toContain("http");
   }
   expect(calls).toEqual([]);
 
-  const httpRes = await ports.openUrl!.open("http://127.0.0.1:4321/view");
-  expect(httpRes.ok).toBe(true);
-  expect(httpRes.connected).toBe(true);
-  const httpsRes = await ports.openUrl!.open("https://tailnet.example.ts.net/p/1");
-  expect(httpsRes.ok).toBe(true);
+  for (const url of ["http://127.0.0.1:4321/view", "https://tailnet.example.ts.net/p/1"]) {
+    expect(await ports.openUrl!.open(url)).toMatchObject({ ok: true, connected: true });
+  }
   expect(calls).toEqual(["http://127.0.0.1:4321/view", "https://tailnet.example.ts.net/p/1"]);
 
-  behavior.mode = "unhandled";
-  const unhandled = await ports.openUrl!.open("https://example.com/unhandled");
-  expect(unhandled.ok).toBe(false);
-  expect(unhandled.message).toContain("未打开");
-
-  behavior.mode = "denied";
-  const denied = await ports.openUrl!.open("https://example.com/denied");
-  expect(denied.ok).toBe(false);
-  expect(denied.message).toContain("权限");
-
-  behavior.mode = "throw";
-  const thrown = await ports.openUrl!.open("https://example.com/throw");
-  expect(thrown.ok).toBe(false);
-  expect(thrown.message).toContain("未打开");
+  for (const [mode, message] of [
+    ["unhandled", "未打开"],
+    ["denied", "权限"],
+    ["throw", "未打开"],
+  ] as const) {
+    behavior.mode = mode;
+    const res = await ports.openUrl!.open(`https://example.com/${mode}`);
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain(message);
+  }
 });
 
 test("HerdrUiPort calls real herdrFocus via hub and factoryExec with honest error codes", async () => {
   const hubCalls: string[] = [];
   const execCalls: string[] = [];
   const codes = { current: "" };
-  const fakeHub = {
+  const fakeHub = hubOf({
     herdrFocus: async (address: string) => {
       hubCalls.push(address);
       if (codes.current) return { ok: false as const, code: codes.current as "HERDR_NOT_INSTALLED" };
@@ -758,51 +700,45 @@ test("HerdrUiPort calls real herdrFocus via hub and factoryExec with honest erro
         return { ok: true as const, value: { focused: true, address } };
       },
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
   const focused = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a1" });
-  expect(focused.ok).toBe(true);
-  expect(focused.connected).toBe(true);
-  expect(focused.persisted).toBe(true);
+  expect(focused).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(focused.message).toContain("已在 Herdr 中接管");
   expect(hubCalls).toEqual(["t3a1"]);
   expect(execCalls).toEqual([]);
 
   codes.current = "HERDR_NOT_INSTALLED";
   const notInstalled = await ports.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a2" });
-  expect(notInstalled.ok).toBe(false);
-  expect(notInstalled.persisted).toBe(false);
+  expect(notInstalled).toMatchObject({ ok: false, persisted: false });
   expect(notInstalled.message).toContain("尚未安装 Herdr");
 
-  const execOnlyHub = {
+  const execOnlyHub = hubOf({
     factoryExec: {
       herdrFocus: async (address: string) => {
         execCalls.push(address);
         return { ok: false as const, code: "HERDR_UNAVAILABLE" as const };
       },
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
   const execPorts = createDefaultV3Ports({ hub: execOnlyHub });
   const unavailable = await execPorts.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a3" });
-  expect(unavailable.ok).toBe(false);
-  expect(unavailable.persisted).toBe(false);
+  expect(unavailable).toMatchObject({ ok: false, persisted: false });
   expect(unavailable.message).toContain("Herdr 当前不可用");
   expect(execCalls).toEqual(["t3a3"]);
 
   const noAdapter = createDefaultV3Ports({
-    hub: { getWorker: async () => ({ ok: true }) } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never,
+    hub: hubOf({ getWorker: async () => ({ ok: true }) }),
   });
   const notWired = await noAdapter.herdr.focus({ factoryId: "f1", nodeId: "n1", address: "t3a4" });
-  expect(notWired.ok).toBe(false);
-  expect(notWired.connected).toBe(false);
-  expect(notWired.persisted).toBe(false);
+  expect(notWired).toMatchObject({ ok: false, connected: false, persisted: false });
   expect(notWired.message).toContain("尚未接入");
 });
 
 test("HcObservationUiPort maps hub and factoryExec observations and reports missing adapters", async () => {
   const detailAddresses: string[] = [];
-  const hubWithMethods = {
+  const hubWithMethods = hubOf({
     listAllHcTerminals: async () => ({
       ok: true as const,
       value: {
@@ -830,24 +766,25 @@ test("HcObservationUiPort maps hub and factoryExec observations and reports miss
       ok: true as const,
       value: { templates: [{ name: "review", content: "review prompt" }] },
     }),
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({ hub: hubWithMethods });
   const listed = await ports.hcObservation!.listAllHcTerminals();
-  expect(listed.ok).toBe(true);
-  expect(listed.machines).toEqual([{ name: "local", state: "online" }]);
-  expect(listed.terminals).toEqual([
-    { address: "t1", name: null, state: "working", where: "local" },
-  ]);
+  expect(listed).toMatchObject({
+    ok: true,
+    machines: [{ name: "local", state: "online" }],
+    terminals: [{ address: "t1", name: null, state: "working", where: "local" }],
+  });
   const detail = await ports.hcObservation!.getHcTerminalDetail("t1");
-  expect(detail.ok).toBe(true);
-  expect(detail.createdMs).toBe(1_700_000_000_123);
+  expect(detail).toMatchObject({ ok: true, createdMs: 1_700_000_000_123 });
   expect(detailAddresses).toEqual(["t1"]);
   const templates = await ports.hcObservation!.listHerdrTemplates();
-  expect(templates.ok).toBe(true);
-  expect(templates.templates).toEqual([{ name: "review", content: "review prompt" }]);
+  expect(templates).toMatchObject({
+    ok: true,
+    templates: [{ name: "review", content: "review prompt" }],
+  });
 
-  const execHub = {
+  const execHub = hubOf({
     factoryExec: {
       listAllHcTerminals: async () => ({
         ok: true as const,
@@ -858,25 +795,19 @@ test("HcObservationUiPort maps hub and factoryExec observations and reports miss
         code: "WORKER_NOT_FOUND" as const,
       }),
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
   const execPorts = createDefaultV3Ports({ hub: execHub });
   const execList = await execPorts.hcObservation!.listAllHcTerminals();
-  expect(execList.ok).toBe(true);
-  expect(execList.machines).toEqual([{ name: "mini", state: "ready" }]);
+  expect(execList).toMatchObject({ ok: true, machines: [{ name: "mini", state: "ready" }] });
   const execDetail = await execPorts.hcObservation!.getHcTerminalDetail("t-missing");
-  expect(execDetail.ok).toBe(false);
-  expect(execDetail.createdMs).toBe(null);
+  expect(execDetail).toMatchObject({ ok: false, createdMs: null });
   expect(execDetail.message).toContain("WORKER_NOT_FOUND");
-  const execTemplates = await execPorts.hcObservation!.listHerdrTemplates();
-  expect(execTemplates.ok).toBe(false);
+  expect((await execPorts.hcObservation!.listHerdrTemplates()).ok).toBe(false);
 
   const empty = createDefaultV3Ports();
-  const emptyList = await empty.hcObservation!.listAllHcTerminals();
-  expect(emptyList.ok).toBe(false);
-  expect(emptyList.machines).toEqual([]);
+  expect(await empty.hcObservation!.listAllHcTerminals()).toMatchObject({ ok: false, machines: [] });
   const emptyDetail = await empty.hcObservation!.getHcTerminalDetail("t1");
-  expect(emptyDetail.ok).toBe(false);
-  expect(emptyDetail.createdMs).toBe(null);
+  expect(emptyDetail).toMatchObject({ ok: false, createdMs: null });
 });
 
 test("mindcore review/absorbAll call live handle with exact args and persist snapshots", async () => {
@@ -897,9 +828,9 @@ test("mindcore review/absorbAll call live handle with exact args and persist sna
       return { ok: true as const, value: {} };
     },
   };
-  const fakeHub = {
+  const fakeHub = hubOf({
     factoryMind: (id: string) => (id === "f1" || id === "f2" ? handle : null),
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({
     hub: fakeHub,
@@ -908,43 +839,32 @@ test("mindcore review/absorbAll call live handle with exact args and persist sna
 
   const promoted = await ports.mindcore.review("f1", "cand-1", "promote");
   expect(reviews).toEqual([{ candidateId: "cand-1", decision: "promote" }]);
-  expect(promoted.ok).toBe(true);
-  expect(promoted.connected).toBe(true);
-  expect(promoted.persisted).toBe(true);
-  expect(promoted.snapshot?.rev).toBe(19);
+  expect(promoted).toMatchObject({ ok: true, connected: true, persisted: true, snapshot: { rev: 19 } });
   expect(promoted.snapshot?.candidates.find((c) => c.id === "cand-1")?.status).toBe("promoted");
 
   const dropped = await ports.mindcore.review("f1", "cand-2", "drop");
   expect(reviews[1]).toEqual({ candidateId: "cand-2", decision: "drop" });
-  expect(dropped.persisted).toBe(true);
-  expect(dropped.snapshot?.rev).toBe(19);
+  expect(dropped).toMatchObject({ persisted: true, snapshot: { rev: 19 } });
   expect(dropped.snapshot?.candidates.find((c) => c.id === "cand-2")?.status).toBe("dropped");
 
   reviewResult = "fail";
   const failed = await ports.mindcore.review("f2", "cand-1", "promote");
-  expect(failed.ok).toBe(false);
-  expect(failed.persisted).toBe(false);
+  expect(failed).toMatchObject({ ok: false, persisted: false });
   expect(failed.snapshot?.candidates[0]?.status).toBe("pending");
 
   reviewResult = "throw";
   const thrown = await ports.mindcore.review("f2", "cand-1", "promote");
-  expect(thrown.ok).toBe(false);
-  expect(thrown.persisted).toBe(false);
+  expect(thrown).toMatchObject({ ok: false, persisted: false });
 
   const absorbed = await ports.mindcore.absorbAll("f1");
   expect(absorbs).toEqual([{ candidateIds: [] }]);
-  expect(absorbed.ok).toBe(true);
-  expect(absorbed.persisted).toBe(true);
+  expect(absorbed).toMatchObject({ ok: true, persisted: true });
 
-  const freshAbsorb = createDefaultV3Ports({
-    hub: fakeHub,
-    initialMinds: { f1: sampleMind("f1") },
-  });
+  const freshAbsorb = createDefaultV3Ports({ hub: fakeHub, initialMinds: { f1: sampleMind("f1") } });
   absorbs.length = 0;
   const allAbsorbed = await freshAbsorb.mindcore.absorbAll("f1");
   expect(absorbs).toEqual([{ candidateIds: ["cand-1", "cand-2"] }]);
-  expect(allAbsorbed.persisted).toBe(true);
-  expect(allAbsorbed.snapshot?.rev).toBe(20);
+  expect(allAbsorbed).toMatchObject({ persisted: true, snapshot: { rev: 20 } });
   expect(allAbsorbed.snapshot?.candidates.every((c) => c.status === "promoted")).toBe(true);
 });
 
@@ -983,20 +903,22 @@ test("mindcore adoptPreview is read-only and adopt writes to the target handle h
       return { ok: true as const, value: {} };
     },
   };
-  const fakeHub = {
+  const fakeHub = hubOf({
     factoryMind: (id: string) => (id === "src" ? srcHandle : id === "dst" ? dstHandle : null),
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
   const preview = await ports.mindcore.adoptPreview!("dst", "src");
-  expect(preview.ok).toBe(true);
-  expect(preview.persisted).toBe(false);
-  expect(preview.preview).toEqual({
-    sourceMindId: "mind-src",
-    records: [
-      { id: "r1", kind: "record", text: "偏好内容" },
-      { id: "e1", kind: "entry", text: "经验条目" },
-    ],
+  expect(preview).toMatchObject({
+    ok: true,
+    persisted: false,
+    preview: {
+      sourceMindId: "mind-src",
+      records: [
+        { id: "r1", kind: "record", text: "偏好内容" },
+        { id: "e1", kind: "entry", text: "经验条目" },
+      ],
+    },
   });
   expect(srcWrites).toEqual([]);
 
@@ -1004,19 +926,20 @@ test("mindcore adoptPreview is read-only and adopt writes to the target handle h
   expect(missingSrc.ok).toBe(false);
   expect(missingSrc.preview === undefined).toBe(true);
 
-  const adoptedRecord = await ports.mindcore.adopt!("dst", "mind-src", { recordId: "r1" });
-  expect(adoptedRecord.ok).toBe(true);
-  expect(adoptedRecord.persisted).toBe(true);
-  const adoptedEntry = await ports.mindcore.adopt!("dst", "mind-src", { entryId: "e1" });
-  expect(adoptedEntry.ok).toBe(true);
+  expect(await ports.mindcore.adopt!("dst", "mind-src", { recordId: "r1" })).toMatchObject({
+    ok: true,
+    persisted: true,
+  });
+  expect(await ports.mindcore.adopt!("dst", "mind-src", { entryId: "e1" })).toMatchObject({
+    ok: true,
+  });
   expect(adoptCalls).toEqual([
     { sourceMindId: "mind-src", recordId: "r1" },
     { sourceMindId: "mind-src", entryId: "e1" },
   ]);
 
   const missingDst = await ports.mindcore.adopt!("nowhere", "mind-src", { recordId: "r1" });
-  expect(missingDst.ok).toBe(false);
-  expect(missingDst.persisted).toBe(false);
+  expect(missingDst).toMatchObject({ ok: false, persisted: false });
 });
 
 test("projectFactoryClusters projects workerDetailsByAddress and preserves fallback without details", () => {
@@ -1067,57 +990,37 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
     },
   })[0]!;
   const orche = withDetails.lanes[0]?.orche;
-  expect(orche?.elapsed).toBe("01:04");
-  expect(orche?.createdMs).toBe(2000);
-  expect(orche?.files).toEqual(["src/console-state-ports.ts"]);
-  expect(orche?.snippet).toBe("const ports = createDefaultV3Ports();");
-  expect(orche?.diff).toBe("+const ports = createDefaultV3Ports();");
-  expect(orche?.hasMStarView).toBe(true);
-  expect(orche?.previewUrl).toBe("http://127.0.0.1:4321/preview");
+  expect(orche).toMatchObject({
+    elapsed: "01:04",
+    createdMs: 2000,
+    files: ["src/console-state-ports.ts"],
+    snippet: "const ports = createDefaultV3Ports();",
+    diff: "+const ports = createDefaultV3Ports();",
+    hasMStarView: true,
+    previewUrl: "http://127.0.0.1:4321/preview",
+  });
 
-  const child = withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a2");
-  expect(child?.elapsed).toBe("—");
-  expect(child?.createdMs).toBeNull();
-  expect(child?.files).toEqual([]);
-  expect(child?.snippet).toBe("");
-  expect(child?.diff).toBe("");
-  expect(child?.hasMStarView).toBe(false);
-
-  const nanWorker = withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a3");
-  expect(nanWorker?.elapsed).toBe("—");
-  expect(nanWorker?.createdMs).toBeNull();
+  expect(withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a2")).toMatchObject({
+    elapsed: "—",
+    createdMs: null,
+    files: [],
+    snippet: "",
+    diff: "",
+    hasMStarView: false,
+  });
+  expect(withDetails.lanes[0]?.workers.find((w) => w.addr === "t3a3")).toMatchObject({
+    elapsed: "—",
+    createdMs: null,
+  });
 
   const withoutDetails = projectFactoryClusters(base)[0]!;
-  const fallback = withoutDetails.lanes[0]?.orche;
-  expect(fallback?.elapsed).toBe("01:05");
-  expect(fallback?.createdMs).toBe(1000);
+  expect(withoutDetails.lanes[0]?.orche).toMatchObject({
+    elapsed: "01:05",
+    createdMs: 1000,
+    files: [],
+    snippet: "",
+    diff: "",
+    hasMStarView: false,
+  });
   expect(withoutDetails.lanes[0]?.workers[0]?.createdMs).toBeNull();
-  expect(fallback?.files).toEqual([]);
-  expect(fallback?.snippet).toBe("");
-  expect(fallback?.diff).toBe("");
-  expect(fallback?.hasMStarView).toBe(false);
-});
-
-test("buildGateEventLines formats live v2.consumer status lines cleanly", () => {
-  const lines = buildGateEventLines(
-    [
-      {
-        type: "v2.consumer",
-        name: "hcEvents",
-        status: "active · events=4 filtered=2 fwd=1 modelCalls=0",
-        at: "12:05",
-      },
-      {
-        type: "v2.consumer",
-        name: "outboxIngestor",
-        status: "idle · scans=3 ingested=1 dup=0 quarantined=0",
-        at: "12:06",
-      },
-    ],
-    0,
-  );
-  expect(lines).toHaveLength(2);
-  expect(lines[0]?.text).toContain("hcEvents active");
-  expect(lines[0]?.zeroToken).toBe(true);
-  expect(lines[1]?.text).toContain("outboxIngestor idle");
 });

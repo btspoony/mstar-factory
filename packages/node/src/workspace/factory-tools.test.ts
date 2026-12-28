@@ -62,17 +62,61 @@ function alarms(owner: FactoryNotepadOwner): readonly AlarmProjection[] {
   return listAlarms(owner.db, owner.factoryId).alarms;
 }
 
-const ENVELOPE_KEYS = [
-  "operation",
-  "status",
-  "code",
-  "factoryId",
-  "requestId",
-  "intentId",
-  "alarm",
-  "message",
-];
+function claimRow(owner: FactoryNotepadOwner, intentId: string) {
+  return owner.db.connection
+    .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
+    .get(intentId) as unknown as {
+    readonly claim_token: string | null;
+    readonly claim_expires_at: number | null;
+  };
+}
 
+function recordPending(owner: FactoryNotepadOwner, requestId: string) {
+  const recorded = recordIntent(owner.db, {
+    cellId: null,
+    intentType: "tool_call",
+    resourceRef: "escalate_to_human:BLOCKED",
+    idempotencyKey: `escalate_to_human:${requestId}`,
+  });
+  if (!recorded.ok || recorded.value.outcome !== "recorded") {
+    throw new Error("the pending intent was not recorded");
+  }
+  return { intent: recorded.value.intent, claimToken: recorded.value.claimToken };
+}
+
+function expectFailed(result: EscalationResult, intentId: string | null): void {
+  expect(result).toMatchObject({
+    status: "failed",
+    code: null,
+    intentId,
+    alarm: null,
+    message: FAILED_COPY,
+  });
+}
+
+function duringWriteLock<T>(owner: FactoryNotepadOwner, run: () => T): T {
+  const blocker = openStore(owner.db.path);
+  blocker.exec("BEGIN IMMEDIATE");
+  try {
+    return run();
+  } finally {
+    blocker.exec("ROLLBACK");
+    blocker.close();
+  }
+}
+
+function withQueryOnly<T>(owner: FactoryNotepadOwner, run: () => T): T {
+  owner.db.connection.exec("PRAGMA query_only = ON");
+  try {
+    return run();
+  } finally {
+    owner.db.connection.exec("PRAGMA query_only = OFF");
+  }
+}
+
+const ENVELOPE_KEYS = ["operation", "status", "code", "factoryId", "requestId", "intentId", "alarm", "message"];
+
+const FAILED_COPY = "The escalation could not be confirmed. Operator investigation is required.";
 const REFUSED_COPY = "The escalation was refused. No new alarm was recorded.";
 const RECONCILIATION_COPY =
   "A previous escalation is pending reconciliation. It was not replayed and still blocks sleep.";
@@ -167,37 +211,26 @@ describe("escalateToHuman", () => {
     const result = escalateToHuman(owner, { requestId: "req-1", reasonCode: "ACTION_REQUIRED" });
 
     expect(Object.keys(result).sort()).toEqual([...ENVELOPE_KEYS].sort());
-    expect(result.operation).toBe("escalate_to_human");
-    expect(result.status).toBe("escalated");
-    expect(result.code).toBeNull();
-    expect(result.factoryId).toBe(owner.factoryId);
-    expect(result.requestId).toBe("req-1");
-    expect(result.intentId).not.toBeNull();
-    expect(result.alarm).toMatchObject({
-      factoryId: owner.factoryId,
-      type: "ESCALATE_ALARM",
-      code: "HUMAN_ACTION_REQUIRED",
-      reasonCode: "ACTION_REQUIRED",
-      message: ALARM_MESSAGES.ACTION_REQUIRED,
-      state: "open",
-      occurrenceId: result.intentId,
-      intentId: result.intentId,
+    expect(result).toMatchObject({
+      operation: "escalate_to_human", status: "escalated", code: null, factoryId: owner.factoryId,
+      requestId: "req-1",
+      alarm: {
+        factoryId: owner.factoryId, type: "ESCALATE_ALARM", code: "HUMAN_ACTION_REQUIRED",
+        reasonCode: "ACTION_REQUIRED", message: ALARM_MESSAGES.ACTION_REQUIRED, state: "open",
+        occurrenceId: result.intentId, intentId: result.intentId,
+      },
     });
+    expect(result.intentId).not.toBeNull();
     expect(result.message).toBe(
       `Human action requested. Alarm ${result.alarm?.alarmId} is open; acknowledgement is not resolution.`,
     );
 
     const intent = owner.db.connection
-      .prepare(
-        "SELECT intent_type, cell_id, idempotency_key, resource_ref, state FROM factory_intent_log",
-      )
+      .prepare("SELECT intent_type, cell_id, idempotency_key, resource_ref, state FROM factory_intent_log")
       .get() as unknown as Record<string, unknown>;
     expect(intent).toMatchObject({
-      intent_type: "tool_call",
-      cell_id: null,
-      idempotency_key: "escalate_to_human:req-1",
-      resource_ref: "escalate_to_human:ACTION_REQUIRED",
-      state: "committed",
+      intent_type: "tool_call", cell_id: null, idempotency_key: "escalate_to_human:req-1",
+      resource_ref: "escalate_to_human:ACTION_REQUIRED", state: "committed",
     });
     expect(rowCount(owner, "factory_alarm_log")).toBe(1);
     expect(listPendingIntents(owner.db)).toEqual([]);
@@ -208,9 +241,7 @@ describe("escalateToHuman", () => {
     const first = escalateToHuman(owner, { requestId: "req-2", reasonCode: "OTHER" });
     const second = escalateToHuman(owner, { requestId: "req-2", reasonCode: "OTHER" });
 
-    expect(second.status).toBe("duplicate");
-    expect(second.code).toBeNull();
-    expect(second.intentId).toBe(first.intentId);
+    expect(second).toMatchObject({ status: "duplicate", code: null, intentId: first.intentId });
     expect(second.alarm).toEqual(first.alarm);
     expect(second.message).toBe(
       `This escalation was already recorded as alarm ${first.alarm?.alarmId}; no second alarm was created.`,
@@ -238,14 +269,10 @@ describe("escalateToHuman", () => {
     const first = escalateToHuman(owner, { requestId: "req-3", reasonCode: "ACTION_REQUIRED" });
     const conflict = escalateToHuman(owner, { requestId: "req-3", reasonCode: "BLOCKED" });
 
-    expect(conflict.status).toBe("refused");
-    expect(conflict.code).toBe("INTENT_IDEMPOTENCY_CONFLICT");
-    expect(conflict.requestId).toBe("req-3");
-    expect(conflict.intentId).toBeNull();
-    expect(conflict.alarm).toBeNull();
-    expect(conflict.message).toBe(
-      "Request req-3 was already used for a different escalation. No new alarm was recorded.",
-    );
+    expect(conflict).toMatchObject({
+      status: "refused", code: "INTENT_IDEMPOTENCY_CONFLICT", requestId: "req-3", intentId: null,
+      alarm: null, message: "Request req-3 was already used for a different escalation. No new alarm was recorded.",
+    });
     expect(rowCount(owner, "factory_intent_log")).toBe(1);
     expect(rowCount(owner, "factory_alarm_log")).toBe(1);
     expect(alarms(owner)).toEqual([first.alarm]);
@@ -278,11 +305,9 @@ describe("escalateToHuman", () => {
 
     for (const args of invalid) {
       const result = escalateToHuman(owner, args);
-      expect(result.status, JSON.stringify(args)).toBe("refused");
-      expect(result.code, JSON.stringify(args)).toBeNull();
-      expect(result.intentId, JSON.stringify(args)).toBeNull();
-      expect(result.alarm, JSON.stringify(args)).toBeNull();
-      expect(result.message, JSON.stringify(args)).toBe(REFUSED_COPY);
+      expect(result).toMatchObject({
+        status: "refused", code: null, intentId: null, alarm: null, message: REFUSED_COPY,
+      });
     }
     expect(rowCount(owner, "factory_intent_log")).toBe(0);
     expect(rowCount(owner, "factory_alarm_log")).toBe(0);
@@ -293,9 +318,7 @@ describe("escalateToHuman", () => {
     const invalid = ["", " req", "req ", "a\u0000b", "a\nb", "x".repeat(129), 123, null];
     for (const requestId of invalid) {
       const result = escalateToHuman(owner, { requestId, reasonCode: "REVIEW_REQUIRED" });
-      expect(result.status).toBe("refused");
-      expect(result.requestId).toBe("");
-      expect(result.message).toBe(REFUSED_COPY);
+      expect(result).toMatchObject({ status: "refused", requestId: "", message: REFUSED_COPY });
     }
     expect(rowCount(owner, "factory_alarm_log")).toBe(0);
 
@@ -311,10 +334,7 @@ describe("escalateToHuman", () => {
     const owner = open();
     owner.close();
     const result = escalateToHuman(owner, { requestId: "req-closed", reasonCode: "OTHER" });
-    expect(result.status).toBe("refused");
-    expect(result.message).toBe(REFUSED_COPY);
-    expect(result.intentId).toBeNull();
-    expect(result.alarm).toBeNull();
+    expect(result).toMatchObject({ status: "refused", message: REFUSED_COPY, intentId: null, alarm: null });
   });
 
   it("rolls the intent back when the alarm cannot be written", () => {
@@ -324,12 +344,7 @@ describe("escalateToHuman", () => {
     // instead of leaving an unreconcilable pending row that blocks sleep.
     owner.db.connection.exec("ALTER TABLE factory_alarm_log RENAME TO factory_alarm_log_hidden");
     const result = escalateToHuman(owner, { requestId: "req-order", reasonCode: "BLOCKED" });
-    expect(result.status).toBe("failed");
-    expect(result.intentId).toBeNull();
-    expect(result.alarm).toBeNull();
-    expect(result.message).toBe(
-      "The escalation could not be confirmed. Operator investigation is required.",
-    );
+    expectFailed(result, null);
     expect(intentStates(owner)).toEqual(["rolled_back"]);
     expect(listPendingIntents(owner.db)).toEqual([]);
     const hidden = owner.db.connection
@@ -340,9 +355,7 @@ describe("escalateToHuman", () => {
 
     // The identity recorded no effect, so a redelivery is refused rather than reported as pending.
     const redelivered = escalateToHuman(owner, { requestId: "req-order", reasonCode: "BLOCKED" });
-    expect(redelivered.status).toBe("refused");
-    expect(redelivered.intentId).toBeNull();
-    expect(redelivered.message).toBe(REFUSED_COPY);
+    expect(redelivered).toMatchObject({ status: "refused", intentId: null, message: REFUSED_COPY });
     expect(intentStates(owner)).toEqual(["rolled_back"]);
     expect(rowCount(owner, "factory_alarm_log")).toBe(0);
   });
@@ -369,9 +382,7 @@ describe("escalateToHuman", () => {
     expect(result.status).toBe("escalated");
     expect(result.intentId).not.toBeNull();
     expect(result.alarm).toMatchObject({
-      code: "HUMAN_ACTION_REQUIRED",
-      reasonCode: "BLOCKED",
-      intentId: result.intentId,
+      code: "HUMAN_ACTION_REQUIRED", reasonCode: "BLOCKED", intentId: result.intentId,
     });
     expect(inserts).toBe(2);
     const recorded = alarms(owner).filter((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
@@ -387,15 +398,11 @@ describe("pending escalation reconciliation", () => {
     const owner = open();
     const result = unconfirmedCommit(owner, "req-crash");
 
-    expect(result.status).toBe("reconciliation_required");
-    expect(result.code).toBe("PENDING_TOOL_CALL");
-    expect(result.message).toBe(RECONCILIATION_COPY);
-    expect(result.intentId).not.toBeNull();
-    expect(result.alarm).toMatchObject({
-      code: "HUMAN_ACTION_REQUIRED",
-      reasonCode: "BLOCKED",
-      intentId: result.intentId,
+    expect(result).toMatchObject({
+      status: "reconciliation_required", code: "PENDING_TOOL_CALL", message: RECONCILIATION_COPY,
+      alarm: { code: "HUMAN_ACTION_REQUIRED", reasonCode: "BLOCKED", intentId: result.intentId },
     });
+    expect(result.intentId).not.toBeNull();
     expect(intentStates(owner)).toEqual(["pending"]);
     expect(alarms(owner)).toHaveLength(1);
     expect(listPendingIntents(owner.db)[0]?.intentId).toBe(result.intentId);
@@ -410,9 +417,7 @@ describe("pending escalation reconciliation", () => {
     expect(reconcile(owner)).toEqual({ confirmed: 1, written: 1 });
     const reported = alarms(owner).find((alarm) => alarm.code === "PENDING_TOOL_CALL");
     expect(reported).toMatchObject({
-      code: "PENDING_TOOL_CALL",
-      reasonCode: "RECONCILIATION_REQUIRED",
-      intentId: crashed.intentId,
+      code: "PENDING_TOOL_CALL", reasonCode: "RECONCILIATION_REQUIRED", intentId: crashed.intentId,
     });
     expect(alarms(owner)).toHaveLength(2);
     expect(alarms(owner).find((alarm) => alarm.alarmId === originalAlarm?.alarmId)).toEqual(originalAlarm);
@@ -423,9 +428,9 @@ describe("pending escalation reconciliation", () => {
 
     // A redelivery of the same request id is reported, never replayed into a second effect.
     const redelivered = escalateToHuman(owner, { requestId: "req-restart", reasonCode: "BLOCKED" });
-    expect(redelivered.status).toBe("reconciliation_required");
-    expect(redelivered.intentId).toBe(crashed.intentId);
-    expect(redelivered.alarm?.alarmId).toBe(reported?.alarmId);
+    expect(redelivered).toMatchObject({
+      status: "reconciliation_required", intentId: crashed.intentId, alarm: { alarmId: reported?.alarmId },
+    });
     expect(rowCount(owner, "factory_intent_log")).toBe(1);
     expect(rowCount(owner, "factory_alarm_log")).toBe(2);
     expect(intentStates(owner)).toEqual(["pending"]);
@@ -436,9 +441,7 @@ describe("pending escalation reconciliation", () => {
     const crashed = unconfirmedCommit(owner, "req-sleep");
     reconcile(owner);
 
-    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([
-      crashed.intentId,
-    ]);
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
 
     for (const alarm of alarms(owner)) {
       const acknowledged = acknowledgeAlarm(owner.db, {
@@ -449,9 +452,7 @@ describe("pending escalation reconciliation", () => {
       expect(acknowledged.ok).toBe(true);
     }
     expect(intentStates(owner)).toEqual(["pending"]);
-    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([
-      crashed.intentId,
-    ]);
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
 
     expect(reconcile(owner)).toEqual({ confirmed: 1, written: 0 });
     expect(alarms(owner)).toHaveLength(2);
@@ -481,13 +482,9 @@ describe("pending escalation reconciliation", () => {
       "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
     );
     const redelivered = escalateToHuman(owner, { requestId: "req-unmarked", reasonCode: "BLOCKED" });
-    expect(redelivered.status).toBe("failed");
-    expect(redelivered.code).toBeNull();
-    expect(redelivered.intentId).toBe(crashed.intentId);
-    expect(redelivered.alarm).toBeNull();
-    expect(redelivered.message).toBe(
-      "The escalation could not be confirmed. Operator investigation is required.",
-    );
+    expect(redelivered).toMatchObject({
+      status: "failed", code: null, intentId: crashed.intentId, alarm: null, message: FAILED_COPY,
+    });
 
     const discovered = reconcilePendingEscalations(owner);
     expect(discovered.ok).toBe(false);
@@ -499,7 +496,7 @@ describe("pending escalation reconciliation", () => {
     expect(intentStates(owner)).toEqual(["pending"]);
   });
 
-  it("returns a controlled error when pending discovery cannot be read", () => {
+  it("returns a controlled error when pending discovery cannot be read or the owner is closed", () => {
     const owner = open();
     owner.db.connection.exec("ALTER TABLE factory_intent_log RENAME TO factory_intent_log_hidden");
     const failed = reconcilePendingEscalations(owner);
@@ -508,15 +505,12 @@ describe("pending escalation reconciliation", () => {
     expect(failed.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
     expect(rowCount(owner, "factory_alarm_log")).toBe(0);
     owner.db.connection.exec("ALTER TABLE factory_intent_log_hidden RENAME TO factory_intent_log");
-  });
 
-  it("returns a controlled error once the owner is closed", () => {
-    const owner = open();
     owner.close();
-    const result = reconcilePendingEscalations(owner);
-    expect(result.ok).toBe(false);
-    if (result.ok) throw new Error("a closed owner must not report an empty queue");
-    expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    const closed = reconcilePendingEscalations(owner);
+    expect(closed.ok).toBe(false);
+    if (closed.ok) throw new Error("a closed owner must not report an empty queue");
+    expect(closed.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
   });
 
   it("confirms an existing marker by read without starting a write transaction", () => {
@@ -527,13 +521,10 @@ describe("pending escalation reconciliation", () => {
     const alarmId = alarms(owner).find((alarm) => alarm.code === "PENDING_TOOL_CALL")?.alarmId;
 
     // A second open only reads: with writes impossible, a write transaction would fail here.
-    owner.db.connection.exec("PRAGMA query_only = ON");
-    try {
+    withQueryOnly(owner, () => {
       expect(reconcile(owner)).toEqual({ confirmed: 1, written: 0 });
       expect(alarms(owner).find((alarm) => alarm.code === "PENDING_TOOL_CALL")?.alarmId).toBe(alarmId);
-    } finally {
-      owner.db.connection.exec("PRAGMA query_only = OFF");
-    }
+    });
     expect(alarms(owner)).toHaveLength(2);
   });
 
@@ -574,26 +565,14 @@ describe("pending escalation reconciliation", () => {
     expect(rowCount(owner, "factory_alarm_log")).toBe(count * 2);
 
     // The next pass reads every confirmed marker instead of writing one per escalation.
-    owner.db.connection.exec("PRAGMA query_only = ON");
-    try {
+    withQueryOnly(owner, () => {
       expect(reconcile(owner)).toEqual({ confirmed: count, written: 0 });
-    } finally {
-      owner.db.connection.exec("PRAGMA query_only = OFF");
-    }
+    });
   });
 
   it("refuses the old owner's action alarm after recovery fenced its claim", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-stale-owner",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the paused owner's pending intent was not recorded");
-    }
-    const { intent, claimToken } = recorded.value;
+    const { intent, claimToken } = recordPending(owner, "req-stale-owner");
     const action = {
       factoryId: owner.factoryId,
       source: { code: "HUMAN_ACTION_REQUIRED" as const, intentId: intent.intentId, reasonCode: "BLOCKED" as const },
@@ -603,9 +582,7 @@ describe("pending escalation reconciliation", () => {
     expect(recordAlarm(owner.db, action).ok).toBe(true);
 
     // Its lease lapses; a recovery duplicate fences the claim and writes the pending marker.
-    owner.db.connection
-      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
-      .run(intent.intentId);
+    expireClaims(owner);
     const recovered = escalateToHuman(owner, {
       requestId: "req-stale-owner",
       reasonCode: "BLOCKED",
@@ -633,16 +610,7 @@ describe("pending escalation reconciliation", () => {
     expect(columns.find((column) => column.name === "claim_expires_at")?.type).toBe("INTEGER");
 
     // The migrated row keeps its claim grace: it is not takeover-eligible on arrival.
-    const readClaim = () =>
-      owner.db.connection
-        .prepare(
-          "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
-        )
-        .get() as unknown as {
-        readonly claim_token: string | null;
-        readonly claim_expires_at: number | null;
-      };
-    const migrated = readClaim();
+    const migrated = claimRow(owner, "legacy-intent");
     expect(migrated.claim_token).toEqual(expect.any(String));
     expect(migrated.claim_expires_at).toBeGreaterThan(Date.now());
     expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
@@ -705,18 +673,8 @@ describe("pending escalation reconciliation", () => {
 
   it("counts a marker written during the takeover as confirmed, not written", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-raced-marker",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the pending intent was not recorded");
-    }
-    owner.db.connection
-      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
-      .run(recorded.value.intent.intentId);
+    recordPending(owner, "req-raced-marker");
+    expireClaims(owner);
 
     // A rival writes the marker between this pass's confirming read and its takeover. The trigger
     // fires on the takeover fence itself, so the row exists before that transaction looks it up,
@@ -749,15 +707,7 @@ describe("pending escalation reconciliation", () => {
 
   it("refuses a live claim from the request path without sleeping, then settles it after expiry", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-live-claim",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the live-claim intent was not recorded");
-    }
+    recordPending(owner, "req-live-claim");
     const noSleep: EscalationClock = {
       now: Date.now,
       sleep: () => {
@@ -773,35 +723,24 @@ describe("pending escalation reconciliation", () => {
     expect(intentStates(owner)).toEqual(["pending"]);
 
     // The claim lapses; the same non-blocking path takes it over without replaying the escalation.
-    owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+    expireClaims(owner);
     const settled = reconcilePendingEscalations(owner, "refuse", noSleep);
     expect(settled.ok).toBe(true);
     if (!settled.ok) return;
     expect(settled.value).toEqual({ confirmed: 1, written: 1 });
     expect(intentStates(owner)).toEqual(["pending"]);
 
-    owner.db.connection.exec("PRAGMA query_only = ON");
-    try {
+    withQueryOnly(owner, () => {
       expect(reconcilePendingEscalations(owner, "refuse", noSleep)).toEqual({
         ok: true,
         value: { confirmed: 1, written: 0 },
       });
-    } finally {
-      owner.db.connection.exec("PRAGMA query_only = OFF");
-    }
+    });
   });
 
   it("waits out a live claim at startup and settles it once the claim lapses", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-startup-wait",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the live-claim intent was not recorded");
-    }
+    recordPending(owner, "req-startup-wait");
     let time = Date.now();
     let sleeps = 0;
     const clock: EscalationClock = {
@@ -810,7 +749,7 @@ describe("pending escalation reconciliation", () => {
         sleeps += 1;
         time += ms;
         // The crashed owner's claim lapses while this caller waits it out.
-        owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+        expireClaims(owner);
       },
     };
 
@@ -827,16 +766,8 @@ describe("pending escalation reconciliation", () => {
 describe("claim lease timing", () => {
   it("fails a duplicate at its own deadline without fencing or consuming a live claim", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-stalled-winner",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the winner's pending intent was not recorded");
-    }
-    const intentId = recorded.value.intent.intentId;
+    const recorded = recordPending(owner, "req-stalled-winner");
+    const intentId = recorded.intent.intentId;
     // The winner is already past the old 2 s lease but still inside the protected busy-timeout window.
     owner.db.connection
       .prepare("UPDATE factory_intent_log SET claim_expires_at = ? WHERE intent_id = ?")
@@ -848,89 +779,49 @@ describe("claim lease timing", () => {
       { requestId: "req-stalled-winner", reasonCode: "BLOCKED" },
       manualClock(),
     );
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(duplicate.message).toBe(
-      "The escalation could not be confirmed. Operator investigation is required.",
-    );
+    expectFailed(duplicate, intentId);
     expect(alarms(owner)).toEqual([]);
 
-    const claim = owner.db.connection
-      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
-      .get(intentId) as unknown as {
-      readonly claim_token: string;
-      readonly claim_expires_at: number;
-    };
-    expect(claim.claim_token).toBe(recorded.value.claimToken);
+    const claim = claimRow(owner, intentId);
+    expect(claim.claim_token).toBe(recorded.claimToken);
     expect(claim.claim_expires_at).toBeGreaterThan(Date.now());
 
     // The stalled winner still holds the claim and can commit; no marker was written for it.
-    const committed = markIntentCommitted(owner.db, intentId, recorded.value.claimToken);
+    const committed = markIntentCommitted(owner.db, intentId, recorded.claimToken);
     expect(committed.ok).toBe(true);
   });
 
   it("probes a live claim read-only while another writer holds the SQLite lock", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-read-only-probe",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the winner's pending intent was not recorded");
-    }
-    const intentId = recorded.value.intent.intentId;
+    const recorded = recordPending(owner, "req-read-only-probe");
+    const intentId = recorded.intent.intentId;
 
     // A concurrent writer holds the lock for the whole duplicate wait. A probe that took
     // `BEGIN IMMEDIATE` would block here for the full busy timeout on every poll.
-    const blocker = openStore(owner.db.path);
-    blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
-    try {
-      const duplicate = escalateToHuman(
+    const duplicate = duringWriteLock(owner, () =>
+      escalateToHuman(
         owner,
         { requestId: "req-read-only-probe", reasonCode: "BLOCKED" },
         manualClock(),
-      );
-      expect(duplicate.status).toBe("failed");
-      expect(Date.now() - started).toBeLessThan(2_000);
-    } finally {
-      blocker.exec("ROLLBACK");
-      blocker.close();
-    }
+      ),
+    );
+    expectFailed(duplicate, intentId);
+    expect(Date.now() - started).toBeLessThan(2_000);
 
     expect(alarms(owner)).toEqual([]);
-    const claim = owner.db.connection
-      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
-      .get(intentId) as unknown as {
-      readonly claim_token: string;
-      readonly claim_expires_at: number;
-    };
-    expect(claim.claim_token).toBe(recorded.value.claimToken);
+    const claim = claimRow(owner, intentId);
+    expect(claim.claim_token).toBe(recorded.claimToken);
     expect(claim.claim_expires_at).toBeGreaterThan(Date.now());
   });
 
   it("caps a contended takeover at the remaining deadline without a marker", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-lock-budget",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the lapsed intent was not recorded");
-    }
-    const intentId = recorded.value.intent.intentId;
+    const recorded = recordPending(owner, "req-lock-budget");
+    const intentId = recorded.intent.intentId;
     // An orphaned claim is takeover-eligible; only the duplicate deadline may stop the takeover.
-    owner.db.connection
-      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
-      .run(intentId);
+    expireClaims(owner);
 
-    const blocker = openStore(owner.db.path);
-    blocker.exec("BEGIN IMMEDIATE");
-    const started = Date.now();
     // Each read advances 1.6 s, so the takeover sees ~200 ms of budget left when it must wait. The
     // held writer lock is what refuses this attempt (SQLITE_BUSY against that remaining budget);
     // the under-lock deadline check has its own uncontended test below in this suite.
@@ -941,38 +832,23 @@ describe("claim lease timing", () => {
         throw new Error("an orphaned claim must be taken over or failed, never polled");
       },
     };
-    try {
-      const duplicate = escalateToHuman(
-        owner,
-        { requestId: "req-lock-budget", reasonCode: "BLOCKED" },
-        clock,
-      );
-      expect(duplicate.status).toBe("failed");
-      expect(duplicate.code).toBeNull();
-      expect(Date.now() - started).toBeLessThan(2_000);
-    } finally {
-      blocker.exec("ROLLBACK");
-      blocker.close();
-    }
+    const started = Date.now();
+    const duplicate = duringWriteLock(owner, () =>
+      escalateToHuman(owner, { requestId: "req-lock-budget", reasonCode: "BLOCKED" }, clock),
+    );
+    expectFailed(duplicate, intentId);
+    expect(Date.now() - started).toBeLessThan(2_000);
 
     expect(alarms(owner)).toEqual([]);
-    const claim = owner.db.connection
-      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
-      .get(intentId) as unknown as {
-      readonly claim_token: string;
-      readonly claim_expires_at: number;
-    };
+    const claim = claimRow(owner, intentId);
     // The budget expired before the takeover committed: no marker, no claim consumption.
-    expect(claim.claim_token).toBe(recorded.value.claimToken);
+    expect(claim.claim_token).toBe(recorded.claimToken);
     expect(claim.claim_expires_at).toBe(0);
   });
 
   it("caps a first-read-miss insert at the remaining deadline", () => {
     const owner = open();
     // Both first deliveries read before the competing insert exists; this one is left ~200 ms.
-    const blocker = openStore(owner.db.path);
-    blocker.exec("BEGIN IMMEDIATE");
-    const started = Date.now();
     let virtual = 0;
     const clock: EscalationClock = {
       now: () => (virtual += 4_800),
@@ -980,19 +856,12 @@ describe("claim lease timing", () => {
         throw new Error("a first-read miss must not poll");
       },
     };
-    try {
-      const duplicate = escalateToHuman(
-        owner,
-        { requestId: "req-first-read-miss", reasonCode: "BLOCKED" },
-        clock,
-      );
-      expect(duplicate.status).toBe("failed");
-      expect(duplicate.code).toBeNull();
-      expect(Date.now() - started).toBeLessThan(2_000);
-    } finally {
-      blocker.exec("ROLLBACK");
-      blocker.close();
-    }
+    const started = Date.now();
+    const duplicate = duringWriteLock(owner, () =>
+      escalateToHuman(owner, { requestId: "req-first-read-miss", reasonCode: "BLOCKED" }, clock),
+    );
+    expectFailed(duplicate, null);
+    expect(Date.now() - started).toBeLessThan(2_000);
 
     // The capped acquisition refused: no intent row and no effect were written after the deadline.
     expect(rowCount(owner, "factory_intent_log")).toBe(0);
@@ -1001,15 +870,7 @@ describe("claim lease timing", () => {
 
   it("fails a pending settlement whose probe read crosses the deadline", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-probe-expiry",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the winner's pending intent was not recorded");
-    }
+    const recorded = recordPending(owner, "req-probe-expiry");
     const start = Date.now();
     let reads = 0;
     const clock: EscalationClock = {
@@ -1029,25 +890,15 @@ describe("claim lease timing", () => {
     );
 
     expect(reads).toBe(4);
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.intentId).toBe(recorded.value.intent.intentId);
-    expect(duplicate.alarm).toBeNull();
+    expectFailed(duplicate, recorded.intent.intentId);
     expect(intentStates(owner)).toEqual(["pending"]);
     expect(alarms(owner)).toEqual([]);
   });
 
   it("fails a committed redelivery read after the deadline", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-late-direct",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the winner's intent was not recorded");
-    }
-    if (!markIntentCommitted(owner.db, recorded.value.intent.intentId, recorded.value.claimToken).ok) {
+    const recorded = recordPending(owner, "req-late-direct");
+    if (!markIntentCommitted(owner.db, recorded.intent.intentId, recorded.claimToken).ok) {
       throw new Error("the winner's intent was not committed");
     }
     let samples = 0;
@@ -1064,26 +915,14 @@ describe("claim lease timing", () => {
       clock,
     );
 
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(duplicate.intentId).toBe(recorded.value.intent.intentId);
-    expect(duplicate.alarm).toBeNull();
+    expectFailed(duplicate, recorded.intent.intentId);
     expect(intentStates(owner)).toEqual(["committed"]);
     expect(alarms(owner)).toEqual([]);
   });
 
   it("fails a committed redelivery whose action alarm read crosses the deadline", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-late-alarm",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the winner's intent was not recorded");
-    }
-    const { intent, claimToken } = recorded.value;
+    const { intent, claimToken } = recordPending(owner, "req-late-alarm");
     // The winner's action alarm is durable before the redelivery reads it.
     const written = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
@@ -1111,128 +950,57 @@ describe("claim lease timing", () => {
     );
 
     expect(samples).toBe(3);
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(duplicate.intentId).toBe(intent.intentId);
-    expect(duplicate.alarm).toBeNull();
+    expectFailed(duplicate, intent.intentId);
     expect(intentStates(owner)).toEqual(["committed"]);
     // The durable action alarm the late read found is untouched, not consumed or acknowledged.
     expect(before.map((alarm) => alarm.code)).toEqual(["HUMAN_ACTION_REQUIRED"]);
     expect(alarms(owner)).toEqual(before);
   });
 
-  it("fails a first-read miss that meets a committed rival under the lock at expiry", () => {
-    const owner = open();
-    const start = Date.now();
-    let reads = 0;
-    const clock: EscalationClock = {
-      // The rival commits between the first read and the lock; the under-lock sample is at expiry.
-      now: () => {
-        reads += 1;
-        if (reads === 2) {
-          const rival = recordIntent(owner.db, {
-            cellId: null,
-            intentType: "tool_call",
-            resourceRef: "escalate_to_human:BLOCKED",
-            idempotencyKey: "escalate_to_human:req-rival-at-expiry",
-          });
-          if (!rival.ok || rival.value.outcome !== "recorded") {
-            throw new Error("the rival's intent was not recorded");
+  it("refuses a first-read miss whose budget is spent before the lock or whose read crosses the deadline", () => {
+    const variants = [
+      { requestId: "req-spent-before-lock", reads: 2, spendAt: 2, rival: false },
+      { requestId: "req-expired-first-miss", reads: 3, spendAt: 3, rival: false },
+      { requestId: "req-rival-at-expiry", reads: 3, spendAt: 3, rival: true },
+    ] as const;
+
+    for (const variant of variants) {
+      const owner = open();
+      const start = Date.now();
+      let reads = 0;
+      const clock: EscalationClock = {
+        now: () => {
+          reads += 1;
+          if (variant.rival && reads === 2) {
+            // The rival commits between the first read and the lock; the under-lock sample is at expiry.
+            const rival = recordPending(owner, variant.requestId);
+            if (!markIntentCommitted(owner.db, rival.intent.intentId, rival.claimToken).ok) {
+              throw new Error("the rival's intent was not committed");
+            }
           }
-          if (!markIntentCommitted(owner.db, rival.value.intent.intentId, rival.value.claimToken).ok) {
-            throw new Error("the rival's intent was not committed");
-          }
-          return start;
-        }
-        return reads === 3 ? start + 5_000 : start;
-      },
-      sleep: () => {
-        throw new Error("a first-read miss must not poll");
-      },
-    };
-    const duplicate = escalateToHuman(
-      owner,
-      { requestId: "req-rival-at-expiry", reasonCode: "BLOCKED" },
-      clock,
-    );
+          return reads === variant.spendAt ? start + 5_000 : start;
+        },
+        sleep: () => {
+          throw new Error("a first-read miss must not poll");
+        },
+      };
+      const duplicate = escalateToHuman(
+        owner,
+        { requestId: variant.requestId, reasonCode: "BLOCKED" },
+        clock,
+      );
 
-    expect(reads).toBe(3);
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(duplicate.alarm).toBeNull();
-    // The committed rival is reported as a failure, not a late duplicate, and is left untouched.
-    expect(intentStates(owner)).toEqual(["committed"]);
-    expect(rowCount(owner, "factory_intent_log")).toBe(1);
-    expect(alarms(owner)).toEqual([]);
-  });
-
-  it("refuses an expired first-read miss before inserting a claim", () => {
-    const owner = open();
-    const start = Date.now();
-    let reads = 0;
-    const clock: EscalationClock = {
-      // Both pre-lock samples are on time; the fresh under-lock sample has spent the budget.
-      now: () => {
-        reads += 1;
-        return reads === 3 ? start + 5_000 : start;
-      },
-      sleep: () => {
-        throw new Error("a first-read miss must not poll");
-      },
-    };
-    const duplicate = escalateToHuman(
-      owner,
-      { requestId: "req-expired-first-miss", reasonCode: "BLOCKED" },
-      clock,
-    );
-
-    expect(reads).toBe(3);
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(duplicate.alarm).toBeNull();
-    expect(rowCount(owner, "factory_intent_log")).toBe(0);
-    expect(alarms(owner)).toEqual([]);
-  });
-
-  it("refuses a first-read miss whose budget is spent before the lock", () => {
-    const owner = open();
-    const start = Date.now();
-    let reads = 0;
-    const clock: EscalationClock = {
-      // The first read itself spends the budget; no writer attempt may follow on a zero remainder.
-      now: () => {
-        reads += 1;
-        return reads === 2 ? start + 5_000 : start;
-      },
-      sleep: () => {
-        throw new Error("a first-read miss must not poll");
-      },
-    };
-    const duplicate = escalateToHuman(
-      owner,
-      { requestId: "req-spent-before-lock", reasonCode: "BLOCKED" },
-      clock,
-    );
-
-    expect(reads).toBe(2);
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(rowCount(owner, "factory_intent_log")).toBe(0);
-    expect(alarms(owner)).toEqual([]);
+      expect(reads).toBe(variant.reads);
+      expectFailed(duplicate, null);
+      expect(rowCount(owner, "factory_intent_log")).toBe(variant.rival ? 1 : 0);
+      expect(intentStates(owner)).toEqual(variant.rival ? ["committed"] : []);
+      expect(alarms(owner)).toEqual([]);
+    }
   });
 
   it("caps its last poll at the deadline and fails a settlement observed after it", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-late-settlement",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the winner's pending intent was not recorded");
-    }
-    const { intent, claimToken } = recorded.value;
+    const { intent, claimToken } = recordPending(owner, "req-late-settlement");
     // The winner's action alarm is durable; only its terminal commit is still outstanding.
     const action = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
@@ -1268,32 +1036,14 @@ describe("claim lease timing", () => {
 
     expect(slept).toEqual([10]);
     expect(committed).toBe(true);
-    expect(duplicate.status).toBe("failed");
-    expect(duplicate.code).toBeNull();
-    expect(duplicate.alarm).toBeNull();
+    expectFailed(duplicate, intent.intentId);
     expect(intentStates(owner)).toEqual(["committed"]);
   });
 
   it("refuses an expired virtual deadline under the lock without a marker", () => {
     const owner = open();
-    const recorded = recordIntent(owner.db, {
-      cellId: null,
-      intentType: "tool_call",
-      resourceRef: "escalate_to_human:BLOCKED",
-      idempotencyKey: "escalate_to_human:req-under-lock-expiry",
-    });
-    if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the live-claim intent was not recorded");
-    }
-    const { intent } = recorded.value;
-    const readClaim = () =>
-      owner.db.connection
-        .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
-        .get(intent.intentId) as unknown as {
-        readonly claim_token: string | null;
-        readonly claim_expires_at: number | null;
-      };
-    const before = readClaim();
+    const { intent } = recordPending(owner, "req-under-lock-expiry");
+    const before = claimRow(owner, intent.intentId);
 
     // The lock is free and taken at once, and the claim is still live: only the under-lock deadline
     // check can refuse. Its virtual now is past the deadline while the wall clock is not, so a
@@ -1309,7 +1059,7 @@ describe("claim lease timing", () => {
     expect(recovered.value.outcome).toBe("expired");
 
     // No takeover, no marker, and no recovery token left behind.
-    expect(readClaim()).toEqual(before);
+    expect(claimRow(owner, intent.intentId)).toEqual(before);
     expect(alarms(owner)).toEqual([]);
   });
 
@@ -1321,18 +1071,11 @@ describe("claim lease timing", () => {
     expect(crashed.status).toBe("reconciliation_required");
 
     // The recovery window is ~30.5 s, but one SQLite write may wait only the configured 5 s.
-    const blocker = openStore(owner.db.path);
-    blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
-    try {
-      const result = reconcilePendingEscalations(owner);
-      expect(result.ok).toBe(false);
-      if (result.ok) throw new Error("a held writer must not consume the whole recovery window");
-      expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-    } finally {
-      blocker.exec("ROLLBACK");
-      blocker.close();
-    }
+    const result = duringWriteLock(owner, () => reconcilePendingEscalations(owner));
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("a held writer must not consume the whole recovery window");
+    expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 20_000);
 });

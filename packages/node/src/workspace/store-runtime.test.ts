@@ -37,13 +37,11 @@ afterEach(() => {
 describe("openStore", () => {
   it("opens read-write by default and forwards readOnly", () => {
     const path = tempPath();
-    const writer = open(path);
-    writer.exec("CREATE TABLE pairs (a, b)");
+    open(path).exec("CREATE TABLE pairs (a, b)");
 
     const reader = open(path, { readOnly: true });
     expect(reader.prepare("SELECT count(*) AS n FROM pairs").get()).toEqual({ n: 0 });
     expect(sqliteError(() => reader.exec("CREATE TABLE later (x)")).errcode).toBe(8);
-
     // A read-only open never creates the file, so a missing one is refused rather than made.
     expect(sqliteError(() => open(`${path}.missing`, { readOnly: true })).errcode).toBe(14);
   });
@@ -54,36 +52,25 @@ describe("openStore", () => {
     expect(open(path).prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 0 });
   });
 
-  it("answers the first matching row, and undefined when none matches", () => {
+  it("answers get/all in statement order and binds null, number and string parameters", () => {
     const store = open(tempPath());
     store.exec("CREATE TABLE pairs (a, b)");
-    store.prepare("INSERT INTO pairs VALUES (?, ?)").run(1, "one");
-    store.prepare("INSERT INTO pairs VALUES (?, ?)").run(2, "two");
+    const insert = store.prepare("INSERT INTO pairs VALUES (?, ?)");
 
-    expect(store.prepare("SELECT a, b FROM pairs ORDER BY a").get()).toEqual({ a: 1, b: "one" });
+    expect(insert.run(null, "text")).toEqual({ changes: 1 });
+    insert.run(2, "two");
+    for (const a of [2, 0, 1]) insert.run(a, "n");
+
+    expect(store.prepare("SELECT a, b FROM pairs WHERE a IS NULL").get()).toEqual({ a: null, b: "text" });
+    expect(store.prepare("SELECT a, b FROM pairs WHERE a IS NOT NULL ORDER BY a").get()).toEqual({ a: 0, b: "n" });
     expect(store.prepare("SELECT a FROM pairs WHERE a = ?").get(99)).toBeUndefined();
-  });
-
-  it("answers every matching row in the statement's order, and none as an empty array", () => {
-    const store = open(tempPath());
-    store.exec("CREATE TABLE pairs (a, b)");
-    for (const a of [2, 0, 1]) store.prepare("INSERT INTO pairs VALUES (?, ?)").run(a, `n`);
-
-    expect(store.prepare("SELECT a FROM pairs ORDER BY a").all()).toEqual([{ a: 0 }, { a: 1 }, { a: 2 }]);
+    expect(store.prepare("SELECT a FROM pairs WHERE a IS NOT NULL ORDER BY a").all()).toEqual([
+      { a: 0 }, { a: 1 }, { a: 2 }, { a: 2 },
+    ]);
     expect(store.prepare("SELECT a FROM pairs WHERE a > 9").all()).toEqual([]);
-  });
-
-  it("binds null, number and string parameters and answers the changed-row count", () => {
-    const store = open(tempPath());
-    store.exec("CREATE TABLE pairs (a, b)");
-
-    expect(store.prepare("INSERT INTO pairs VALUES (?, ?)").run(null, "text")).toEqual({ changes: 1 });
-    expect(store.prepare("SELECT a, b FROM pairs").get()).toEqual({ a: null, b: "text" });
-
-    store.prepare("INSERT INTO pairs VALUES (?, ?)").run(7, null);
-    expect(store.prepare("UPDATE pairs SET b = ?").run("both")).toEqual({ changes: 2 });
+    expect(store.prepare("UPDATE pairs SET b = ?").run("both")).toEqual({ changes: 5 });
     expect(store.prepare("UPDATE pairs SET b = ? WHERE a = ?").run("none", 99)).toEqual({ changes: 0 });
-    expect(store.prepare("DELETE FROM pairs WHERE a = ?").run(7)).toEqual({ changes: 1 });
+    expect(store.prepare("DELETE FROM pairs WHERE a = ?").run(2)).toEqual({ changes: 2 });
   });
 
   it("reports an open transaction as isTransaction", () => {
@@ -91,15 +78,12 @@ describe("openStore", () => {
     store.exec("CREATE TABLE pairs (a, b)");
 
     expect(store.isTransaction).toBe(false);
-    store.exec("BEGIN IMMEDIATE");
-    expect(store.isTransaction).toBe(true);
-    store.exec("ROLLBACK");
-    expect(store.isTransaction).toBe(false);
-
-    store.exec("BEGIN");
-    expect(store.isTransaction).toBe(true);
-    store.exec("COMMIT");
-    expect(store.isTransaction).toBe(false);
+    for (const [begin, end] of [["BEGIN IMMEDIATE", "ROLLBACK"], ["BEGIN", "COMMIT"]] as const) {
+      store.exec(begin);
+      expect(store.isTransaction).toBe(true);
+      store.exec(end);
+      expect(store.isTransaction).toBe(false);
+    }
   });
 
   it("closes idempotently and leaves a closed handle behind", () => {

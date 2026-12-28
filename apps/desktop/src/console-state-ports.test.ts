@@ -1,5 +1,11 @@
 import { expect, test } from "nsh/test";
-import { createDefaultV3Ports, type MindcoreNodeSnapshot } from "./console-state-ports";
+import {
+  createDefaultV3Ports,
+  type DefaultV3PortsOptions,
+  type MindcoreNodeSnapshot,
+} from "./console-state-ports";
+
+const hubOf = (hub: unknown): DefaultV3PortsOptions["hub"] => hub as DefaultV3PortsOptions["hub"];
 
 const hubMind = (): MindcoreNodeSnapshot => ({
   id: "mind:hub",
@@ -29,6 +35,26 @@ const hubMind = (): MindcoreNodeSnapshot => ({
   liveConnected: true,
 });
 
+const factoryMindSnapshot = (
+  candidates: ReadonlyArray<readonly [id: string, text: string]>,
+): MindcoreNodeSnapshot => ({
+  id: "mind:factory-alpha",
+  factoryId: "factory-alpha",
+  label: "factory-alpha",
+  rev: 1,
+  cognitionCount: 0,
+  cognitionNotes: [],
+  candidates: candidates.map(([id, text]) => ({
+    id,
+    principal: "factory:alpha",
+    source: "mindcore" as const,
+    kind: "conversation" as const,
+    text,
+    status: "pending" as const,
+  })),
+  liveConnected: true,
+});
+
 test("hub scope review and absorbAll resolve hub.hubMind with the factory mind contract", async () => {
   const reviews: unknown[] = [];
   const absorbs: unknown[] = [];
@@ -44,29 +70,23 @@ test("hub scope review and absorbAll resolve hub.hubMind with the factory mind c
       return { ok: true as const, value: {} };
     },
   };
-  const fakeHub = {
+  const fakeHub = hubOf({
     hubMind: () => hubHandle,
     factoryMind: () => null,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-
-  const ports = createDefaultV3Ports({
-    hub: fakeHub,
-    initialMinds: { hub: hubMind() },
   });
+
+  const ports = createDefaultV3Ports({ hub: fakeHub, initialMinds: { hub: hubMind() } });
 
   const promoted = await ports.mindcore.review("hub", "cand-hub-1", "promote");
   expect(reviews).toEqual([{ candidateId: "cand-hub-1", decision: "promote" }]);
-  expect(promoted.ok).toBe(true);
-  expect(promoted.connected).toBe(true);
-  expect(promoted.persisted).toBe(true);
+  expect(promoted).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(promoted.snapshot?.rev).toBe(2);
   expect(promoted.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
     "promoted",
   );
 
   const absorbed = await ports.mindcore.absorbAll("hub");
-  expect(absorbed.ok).toBe(true);
-  expect(absorbed.persisted).toBe(true);
+  expect(absorbed).toMatchObject({ ok: true, persisted: true });
   expect(absorbed.snapshot?.candidates.every((item) => item.status === "promoted")).toBe(true);
   expect(absorbed.snapshot?.rev).toBe(3);
   expect(absorbs).toEqual([{ candidateIds: ["cand-hub-2"] }]);
@@ -92,23 +112,17 @@ test("hub scope absorbAll reads pending candidate ids from the live handle when 
       return { ok: true as const, value: {} };
     },
   };
-  const fakeHub = {
-    hubMind: () => hubHandle,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-
-  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const ports = createDefaultV3Ports({ hub: hubOf({ hubMind: () => hubHandle }) });
   const absorbed = await ports.mindcore.absorbAll("hub");
   expect(absorbs).toEqual([{ candidateIds: ["cand-live-1", "cand-live-2"] }]);
-  expect(absorbed.ok).toBe(true);
-  expect(absorbed.connected).toBe(true);
-  expect(absorbed.persisted).toBe(true);
+  expect(absorbed).toMatchObject({ ok: true, connected: true, persisted: true });
 });
 
 test("hub scope review and absorbAll prefer hub candidate methods when available", async () => {
   const reviews: unknown[] = [];
   let absorbCalls = 0;
   let failReview = false;
-  const fakeHub = {
+  const fakeHub = hubOf({
     hubMind: () => {
       throw new Error("handle fallback should not be used");
     },
@@ -128,17 +142,12 @@ test("hub scope review and absorbAll prefer hub candidate methods when available
         promotedIds: ["cand-hub-1", "cand-hub-2"],
       };
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-
-  const ports = createDefaultV3Ports({
-    hub: fakeHub,
-    initialMinds: { hub: hubMind() },
   });
+
+  const ports = createDefaultV3Ports({ hub: fakeHub, initialMinds: { hub: hubMind() } });
   const promoted = await ports.mindcore.review("hub", "cand-hub-1", "promote");
   expect(reviews).toEqual([{ candidateId: "cand-hub-1", action: "promote" }]);
-  expect(promoted.ok).toBe(true);
-  expect(promoted.connected).toBe(true);
-  expect(promoted.persisted).toBe(true);
+  expect(promoted).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(promoted.snapshot?.rev).toBe(2);
   expect(promoted.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
     "promoted",
@@ -146,20 +155,18 @@ test("hub scope review and absorbAll prefer hub candidate methods when available
 
   const absorbed = await ports.mindcore.absorbAll("hub");
   expect(absorbCalls).toBe(1);
-  expect(absorbed.ok).toBe(true);
-  expect(absorbed.persisted).toBe(true);
+  expect(absorbed).toMatchObject({ ok: true, persisted: true });
   expect(absorbed.message).toContain("2");
   expect(absorbed.snapshot?.candidates.every((item) => item.status === "promoted")).toBe(true);
 
   failReview = true;
   const failed = await ports.mindcore.review("hub", "cand-hub-2", "drop");
-  expect(failed.ok).toBe(false);
-  expect(failed.persisted).toBe(false);
+  expect(failed).toMatchObject({ ok: false, persisted: false });
   expect(failed.message).toContain("UNAVAILABLE");
 });
 
 test("hub scope absorbAll updates only promotedIds and reports partial failure truthfully", async () => {
-  const fakeHub = {
+  const fakeHub = hubOf({
     hubMind: () => {
       throw new Error("handle fallback should not be used");
     },
@@ -170,15 +177,11 @@ test("hub scope absorbAll updates only promotedIds and reports partial failure t
       promoted: 1,
       promotedIds: ["cand-hub-1"],
     }),
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-
-  const ports = createDefaultV3Ports({
-    hub: fakeHub,
-    initialMinds: { hub: hubMind() },
   });
+
+  const ports = createDefaultV3Ports({ hub: fakeHub, initialMinds: { hub: hubMind() } });
   const result = await ports.mindcore.absorbAll("hub");
-  expect(result.ok).toBe(false);
-  expect(result.persisted).toBe(true);
+  expect(result).toMatchObject({ ok: false, persisted: true });
   expect(result.message).toContain("已记住 1 条");
   expect(result.message).toContain("UNAVAILABLE");
   expect(result.snapshot?.rev).toBe(2);
@@ -215,7 +218,12 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
       headCommit: "cccccccccccc",
     },
   ];
-  const fakeHub = {
+  const bindings: Readonly<Record<string, string | null>> = {
+    repo_beta: "f-beta",
+    repo_alpha: "f-alpha",
+    repo_unbound: null,
+  };
+  const fakeHub = hubOf({
     listMountedRepos: (factoryId?: string) => {
       if (factoryId === undefined) return repos;
       if (factoryId === "f-beta") return [repos[1]];
@@ -223,14 +231,7 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
       if (factoryId === "f-unbound") return [repos[2]];
       return [];
     },
-    repoBindingFor: (handle: string) =>
-      handle === "repo_beta"
-        ? "f-beta"
-        : handle === "repo_alpha"
-          ? "f-alpha"
-          : handle === "repo_unbound"
-            ? null
-            : null,
+    repoBindingFor: (handle: string) => bindings[handle] ?? null,
     mstarViewBridge: {
       openNode: async (target: unknown) => {
         openCalls.push(target);
@@ -243,7 +244,7 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
         };
       },
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
   expect((await ports.mstarView.open({ factoryId: "f-beta", nodeId: "n1" })).ok).toBe(true);
@@ -258,7 +259,7 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
 
 test("mstarView.open does not treat a partial hub without repoBindingFor as unbound", async () => {
   const openCalls: unknown[] = [];
-  const fakeHub = {
+  const fakeHub = hubOf({
     listMountedRepos: () => [],
     mstarViewBridge: {
       openNode: async (target: unknown) => {
@@ -272,26 +273,20 @@ test("mstarView.open does not treat a partial hub without repoBindingFor as unbo
         };
       },
     },
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
+  });
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
-  const result = await ports.mstarView.open({ factoryId: "f1", nodeId: "n1" });
-  expect(result.ok).toBe(true);
+  expect((await ports.mstarView.open({ factoryId: "f1", nodeId: "n1" })).ok).toBe(true);
   expect(openCalls).toEqual([{ deeplinkPath: "/p/f1/n1" }]);
 });
 
 test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {
-  const fakeHub = {
-    hubMind: () => null,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
   const ports = createDefaultV3Ports({
-    hub: fakeHub,
+    hub: hubOf({ hubMind: () => null }),
     initialMinds: { hub: hubMind() },
   });
   const dropped = await ports.mindcore.review("hub", "cand-hub-1", "drop");
-  expect(dropped.ok).toBe(true);
-  expect(dropped.connected).toBe(false);
-  expect(dropped.persisted).toBe(false);
+  expect(dropped).toMatchObject({ ok: true, connected: false, persisted: false });
   expect(dropped.snapshot?.candidates.find((item) => item.id === "cand-hub-1")?.status).toBe(
     "dropped",
   );
@@ -310,9 +305,7 @@ test("factory scope absorbAll promotes pending candidates from native listCandid
       if (cursor === "page-2") {
         return {
           ok: true as const,
-          value: {
-            candidates: [{ candidateId: "ext-2", status: "pending" }],
-          },
+          value: { candidates: [{ candidateId: "ext-2", status: "pending" }] },
         };
       }
       return {
@@ -338,11 +331,7 @@ test("factory scope absorbAll promotes pending candidates from native listCandid
       throw new Error("legacy listProfileRecords should not be used");
     },
   };
-  const fakeHub = {
-    factoryMind: () => factoryHandle,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-
-  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const ports = createDefaultV3Ports({ hub: hubOf({ factoryMind: () => factoryHandle }) });
   const absorbed = await ports.mindcore.absorbAll("factory-alpha");
   expect(listCalls).toEqual([
     { status: "pending", limit: 100 },
@@ -353,9 +342,7 @@ test("factory scope absorbAll promotes pending candidates from native listCandid
     { candidateId: "ext-2", decision: "promote" },
   ]);
   expect(absorbs).toEqual([]);
-  expect(absorbed.ok).toBe(true);
-  expect(absorbed.connected).toBe(true);
-  expect(absorbed.persisted).toBe(true);
+  expect(absorbed).toMatchObject({ ok: true, connected: true, persisted: true });
   expect(absorbed.message).toContain("2");
 });
 
@@ -383,29 +370,17 @@ test("factory scope absorbAll reports pagination exhaustion truthfully after pro
       throw new Error("legacy listProfileRecords should not be used");
     },
   };
-  const fakeHub = {
-    factoryMind: () => factoryHandle,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-  const initial: MindcoreNodeSnapshot = {
-    id: "mind:factory-alpha",
-    factoryId: "factory-alpha",
-    label: "factory-alpha",
-    rev: 1,
-    cognitionCount: 0,
-    cognitionNotes: [],
-    candidates: ["ext-1", "ext-2", "ext-3", "ext-4", "ext-5", "ext-6"].map((id) => ({
-      id,
-      principal: "factory:alpha",
-      source: "mindcore" as const,
-      kind: "conversation" as const,
-      text: id,
-      status: "pending" as const,
-    })),
-    liveConnected: true,
-  };
+  const initial = factoryMindSnapshot([
+    ["ext-1", "ext-1"],
+    ["ext-2", "ext-2"],
+    ["ext-3", "ext-3"],
+    ["ext-4", "ext-4"],
+    ["ext-5", "ext-5"],
+    ["ext-6", "ext-6"],
+  ]);
 
   const ports = createDefaultV3Ports({
-    hub: fakeHub,
+    hub: hubOf({ factoryMind: () => factoryHandle }),
     initialMinds: { "factory-alpha": initial },
   });
   const result = await ports.mindcore.absorbAll("factory-alpha");
@@ -416,9 +391,7 @@ test("factory scope absorbAll reports pagination exhaustion truthfully after pro
       decision: "promote",
     })),
   );
-  expect(result.ok).toBe(false);
-  expect(result.connected).toBe(true);
-  expect(result.persisted).toBe(true);
+  expect(result).toMatchObject({ ok: false, connected: true, persisted: true });
   expect(result.message).toBe("已记住 5 条，仍有更多待归并候选未处理，请再次执行以继续归并。");
   expect(result.snapshot?.rev).toBe(6);
   expect(result.snapshot?.candidates.map((item) => item.status)).toEqual([
@@ -464,40 +437,15 @@ test("factory scope absorbAll reports native review partial failure truthfully",
       return { ok: true as const, value: {} };
     },
   };
-  const fakeHub = {
-    factoryMind: () => factoryHandle,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-  const initial: MindcoreNodeSnapshot = {
-    id: "mind:factory-alpha",
-    factoryId: "factory-alpha",
-    label: "factory-alpha",
-    rev: 1,
-    cognitionCount: 0,
-    cognitionNotes: [],
-    candidates: [
-      {
-        id: "ext-1",
-        principal: "factory:alpha",
-        source: "mindcore",
-        kind: "conversation",
-        text: "一",
-        status: "pending",
-      },
-      {
-        id: "ext-2",
-        principal: "factory:alpha",
-        source: "mindcore",
-        kind: "conversation",
-        text: "二",
-        status: "pending",
-      },
-    ],
-    liveConnected: true,
-  };
 
   const ports = createDefaultV3Ports({
-    hub: fakeHub,
-    initialMinds: { "factory-alpha": initial },
+    hub: hubOf({ factoryMind: () => factoryHandle }),
+    initialMinds: {
+      "factory-alpha": factoryMindSnapshot([
+        ["ext-1", "一"],
+        ["ext-2", "二"],
+      ]),
+    },
   });
   const result = await ports.mindcore.absorbAll("factory-alpha");
   expect(reviewCalls).toEqual([
@@ -505,9 +453,7 @@ test("factory scope absorbAll reports native review partial failure truthfully",
     { candidateId: "ext-2", decision: "promote" },
   ]);
   expect(absorbs).toEqual([]);
-  expect(result.ok).toBe(false);
-  expect(result.connected).toBe(true);
-  expect(result.persisted).toBe(true);
+  expect(result).toMatchObject({ ok: false, connected: true, persisted: true });
   expect(result.message).toContain("已记住 1 条");
   expect(result.message).toContain("UNAVAILABLE");
   expect(result.snapshot?.rev).toBe(2);
@@ -532,14 +478,9 @@ test("factory scope absorbAll reports native listCandidates failure truthfully",
       return { ok: true as const, value: {} };
     },
   };
-  const fakeHub = {
-    factoryMind: () => factoryHandle,
-  } as unknown as Parameters<typeof createDefaultV3Ports>[0] extends { hub?: infer H } ? H : never;
-
-  const ports = createDefaultV3Ports({ hub: fakeHub });
+  const ports = createDefaultV3Ports({ hub: hubOf({ factoryMind: () => factoryHandle }) });
   const result = await ports.mindcore.absorbAll("factory-alpha");
-  expect(result.ok).toBe(false);
-  expect(result.persisted).toBe(false);
+  expect(result).toMatchObject({ ok: false, persisted: false });
   expect(result.message).toContain("UNAVAILABLE");
   expect(absorbCalls).toBe(0);
 });

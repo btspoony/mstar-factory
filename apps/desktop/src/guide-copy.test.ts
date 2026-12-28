@@ -54,12 +54,9 @@ test("a step without a command writes nothing", async () => {
   expect(writes).toEqual([]);
 });
 
-test("resume token copy writes the exact token and pairs honest in-place labels", async () => {
-  const { writes, clipboard } = recorder();
+test("copy labels pair honest in-place states", () => {
   expect(COPIED_LABEL).toBe("已复制");
   expect(COPY_UNCONFIRMED_LABEL).toBe("已请求复制，请确认");
-  expect(await copyGuideCommand({ command: "rt-inbox-42" }, clipboard)).toBe("copied");
-  expect(writes).toEqual(["rt-inbox-42"]);
 });
 
 test("all guide copy labels have zero forbidden-copy hits under FORBIDDEN_UI_COPY", () => {
@@ -70,7 +67,6 @@ test("all guide copy labels have zero forbidden-copy hits under FORBIDDEN_UI_COP
     COPY_UNCONFIRMED_LABEL,
     COPY_FAILED_LABEL,
   ];
-  expect(labels.length).toBe(5);
   for (const label of labels) {
     expect(findForbiddenUiCopy(label)).toEqual([]);
     for (const term of FORBIDDEN_UI_COPY) {

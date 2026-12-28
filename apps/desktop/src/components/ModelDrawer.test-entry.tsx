@@ -12,67 +12,25 @@ import { ModelDrawer } from "./ModelDrawer";
 const CATALOG: ExternalBrainModelCatalog = {
   providers: [
     {
-      id: "openai",
-      kind: "real",
-      displayName: "OpenAI",
-      isDefault: true,
+      id: "openai", kind: "real", displayName: "OpenAI", isDefault: true,
       models: [
-        {
-          modelId: "gpt-5.2",
-          displayName: "GPT-5.2",
-          isDefault: true,
-          contextWindow: 200000,
-          capabilities: ["文本", "工具调用"],
-          reasoningEfforts: ["low", "high"],
-        },
-        {
-          modelId: "gpt-5.2-mini",
-          displayName: "GPT-5.2 Mini",
-          isDefault: false,
-          contextWindow: 128000,
-          capabilities: ["文本"],
-          reasoningEfforts: ["medium"],
-        },
+        { modelId: "gpt-5.2", displayName: "GPT-5.2", isDefault: true, contextWindow: 200000, capabilities: ["文本", "工具调用"], reasoningEfforts: ["low", "high"] },
+        { modelId: "gpt-5.2-mini", displayName: "GPT-5.2 Mini", isDefault: false, contextWindow: 128000, capabilities: ["文本"], reasoningEfforts: ["medium"] },
       ],
     },
     {
-      id: "claude-host",
-      kind: "host_managed",
-      displayName: "Claude 宿主账号",
-      isDefault: false,
+      id: "claude-host", kind: "host_managed", displayName: "Claude 宿主账号", isDefault: false,
       models: [
-        {
-          modelId: "sonnet-managed",
-          displayName: "Sonnet 托管",
-          isDefault: false,
-          contextWindow: 200000,
-          capabilities: ["文本"],
-          reasoningEfforts: ["medium"],
-        },
+        { modelId: "sonnet-managed", displayName: "Sonnet 托管", isDefault: false, contextWindow: 200000, capabilities: ["文本"], reasoningEfforts: ["medium"] },
       ],
     },
   ],
-  defaultProvider: "deepseek",
-  defaultModel: "deepseek-chat",
-  customizable: true,
-  source: "fixture",
+  defaultProvider: "deepseek", defaultModel: "deepseek-chat", customizable: true, source: "fixture",
 };
 
 const ADVERTISED: readonly ExternalBrainModel[] = [
-  {
-    modelId: "session-model-a",
-    displayName: "Session Model A",
-    isDefault: true,
-    capabilities: ["文本"],
-    reasoningEfforts: [],
-  },
-  {
-    modelId: "session-model-b",
-    displayName: "Session Model B",
-    isDefault: false,
-    capabilities: ["文本"],
-    reasoningEfforts: [],
-  },
+  { modelId: "session-model-a", displayName: "Session Model A", isDefault: true, capabilities: ["文本"], reasoningEfforts: [] },
+  { modelId: "session-model-b", displayName: "Session Model B", isDefault: false, capabilities: ["文本"], reasoningEfforts: [] },
 ];
 
 type Scenario =
@@ -106,32 +64,30 @@ function tierOf(value: Scenario): CatalogTier {
   return value;
 }
 
+const SCENARIO_BUTTONS: readonly {
+  readonly testID: string;
+  readonly label: string;
+  readonly scenario: Scenario;
+}[] = [
+  { testID: "scenario-catalog", label: "catalog", scenario: "catalog" },
+  { testID: "scenario-default", label: "default", scenario: "default_only" },
+  { testID: "scenario-session-closed", label: "session off", scenario: "session_closed" },
+  { testID: "scenario-session-open", label: "session on", scenario: "session_open" },
+  { testID: "scenario-unavailable", label: "unavailable", scenario: "unavailable" },
+  { testID: "scenario-catalog-loading", label: "loading", scenario: "catalog_loading" },
+  { testID: "scenario-catalog-error", label: "error", scenario: "catalog_error" },
+];
+
 mount(() => (
   <Window id="console" title="ModelDrawer test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
     <View class="h-full w-full flex-col bg-surface">
       <View class="gap-1 border-b border-edge bg-surface px-2 py-1">
         <View class="flex-row gap-1">
-          <Button testID="scenario-catalog" onPress={() => switchScenario("catalog")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">catalog</Text>
-          </Button>
-          <Button testID="scenario-default" onPress={() => switchScenario("default_only")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">default</Text>
-          </Button>
-          <Button testID="scenario-session-closed" onPress={() => switchScenario("session_closed")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">session off</Text>
-          </Button>
-          <Button testID="scenario-session-open" onPress={() => switchScenario("session_open")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">session on</Text>
-          </Button>
-          <Button testID="scenario-unavailable" onPress={() => switchScenario("unavailable")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">unavailable</Text>
-          </Button>
-          <Button testID="scenario-catalog-loading" onPress={() => switchScenario("catalog_loading")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">loading</Text>
-          </Button>
-          <Button testID="scenario-catalog-error" onPress={() => switchScenario("catalog_error")} class="px-2 py-1">
-            <Text class="text-(length:--text-label) text-ink">error</Text>
-          </Button>
+          {SCENARIO_BUTTONS.map((item) => (
+            <Button testID={item.testID} onPress={() => switchScenario(item.scenario)} class="px-2 py-1">
+              <Text class="text-(length:--text-label) text-ink">{item.label}</Text>
+            </Button>
+          ))}
         </View>
         <View class="flex-row items-center gap-2">
           <Button testID="drawer-reopen" onPress={() => open.set(true)} class="px-2 py-1">

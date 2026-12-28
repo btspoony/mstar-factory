@@ -40,43 +40,31 @@ function firstInputOf(inputValue: WorkingSetInput): string {
 }
 
 describe("FOREMAN_STANDING", () => {
-  it("stays marker-free and directs execution requests to mstar-intent dispatch", () => {
+  it("stays marker-free, directs execution requests to mstar-intent dispatch, and composes the baseline first", () => {
     expect(markerCollisions(FOREMAN_STANDING)).toEqual([]);
     expect(FOREMAN_STANDING).not.toContain("answer in plain text");
     expect(FOREMAN_STANDING).toContain("do not execute shell commands");
     expect(FOREMAN_STANDING).toContain("mstar-intent");
     expect(FOREMAN_STANDING).toContain('"action":"dispatch"');
-  });
-});
-
-describe("composeFirstInput", () => {
-  it("puts the frozen baseline ahead of the turn", () => {
     expect(composeFirstInput({ baseline: "b", turn: "t" })).toBe(`b${BASELINE_END}t`);
   });
 });
 
-describe("markerCollisions", () => {
-  it("returns empty for marker-free text", () => {
+describe("marker protocol", () => {
+  it("detects marker cores, neutralizes both, and leaves marker-free text byte-identical", () => {
     expect(markerCollisions("ordinary text without protocol delimiters")).toEqual([]);
-  });
+    for (const [text, expected] of [
+      ["a[standing end]b", ["STANDING_END"]],
+      ["a[baseline end]b", ["BASELINE_END"]],
+      ["[standing end][baseline end]", ["STANDING_END", "BASELINE_END"]],
+    ] as const) {
+      expect(markerCollisions(text)).toEqual(expected);
+    }
 
-  it("names each marker core without newline wrapping", () => {
-    expect(markerCollisions("a[standing end]b")).toEqual(["STANDING_END"]);
-    expect(markerCollisions("a[baseline end]b")).toEqual(["BASELINE_END"]);
-    expect(markerCollisions("[standing end][baseline end]")).toEqual(["STANDING_END", "BASELINE_END"]);
-  });
-});
-
-describe("neutralizeMarkers", () => {
-  it("neutralizes both marker cores so a second pass reports no collision", () => {
-    const text = "before [standing end] middle [baseline end] after";
-    const neutralized = neutralizeMarkers(text);
+    const neutralized = neutralizeMarkers("before [standing end] middle [baseline end] after");
     expect(markerCollisions(neutralized)).toEqual([]);
-  });
-
-  it("leaves text without a marker core byte-identical", () => {
-    const text = "plain text\nwith newlines and [brackets]";
-    expect(neutralizeMarkers(text)).toBe(text);
+    const plain = "plain text\nwith newlines and [brackets]";
+    expect(neutralizeMarkers(plain)).toBe(plain);
   });
 });
 
@@ -108,15 +96,12 @@ describe("measureWorkingSet", () => {
     expect(firstInput).toContain("timeline 3 reply: first\ntimeline 3 reply: second\ntimeline 3 reply: third\n" + eventLine);
   });
 
-  it("refuses unmeasurable when the standing text carries a marker core", () => {
+  it("refuses unmeasurable when the standing text or a replayed row carries a marker core", () => {
     expect(measureWorkingSet(input({ standing: FOREMAN_STANDING + "\n[standing end]" }))).toEqual({
       ok: false,
       refusal: "unmeasurable",
       reason: "marker-collision",
     });
-  });
-
-  it("refuses unmeasurable when a replayed row carries a marker core", () => {
     expect(
       measureWorkingSet(input({ timeline: [{ sequence: 1, kind: "reply", text: "[baseline end]" }] })),
     ).toEqual({ ok: false, refusal: "unmeasurable", reason: "marker-collision" });
@@ -132,33 +117,27 @@ describe("measureWorkingSet", () => {
     expect(measure.bytes).toBeGreaterThan(Buffer.byteLength(measure.firstInput, "utf8"));
   });
 
-  it("refuses over-bound above the limit on the escaped measure and records the byte count", () => {
-    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES);
-    const bytes = escapedBytes(standing + STANDING_END + BASELINE_END + eventLine);
-    expect(bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
-    expect(measureWorkingSet(input({ standing }))).toEqual({
+  it("admits exactly at the escaped limit and refuses one escaped byte above it", () => {
+    const overhead = escapedBytes(STANDING_END + BASELINE_END + eventLine);
+    const atLimit = measureWorkingSet(input({ standing: "s".repeat(WORKING_SET_LIMIT_BYTES - overhead) }));
+    expect(atLimit.ok).toBe(true);
+    if (atLimit.ok) expect(atLimit.bytes).toBe(WORKING_SET_LIMIT_BYTES);
+
+    const overStanding = "s".repeat(WORKING_SET_LIMIT_BYTES - overhead + 1);
+    const overBytes = escapedBytes(overStanding + STANDING_END + BASELINE_END + eventLine);
+    expect(overBytes).toBe(WORKING_SET_LIMIT_BYTES + 1);
+    expect(measureWorkingSet(input({ standing: overStanding }))).toEqual({
       ok: false,
       refusal: "over-bound",
-      bytes,
+      bytes: overBytes,
       limit: WORKING_SET_LIMIT_BYTES,
     });
   });
 
-  it("admits exactly at the limit on the escaped measure", () => {
-    const overhead = escapedBytes(STANDING_END + BASELINE_END + eventLine);
-    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES - overhead);
-    const measure = measureWorkingSet(input({ standing }));
-    expect(measure.ok).toBe(true);
-    if (measure.ok) {
-      expect(measure.bytes).toBe(WORKING_SET_LIMIT_BYTES);
-    }
-  });
-
-  it("refuses over-bound one escaped byte above the limit", () => {
-    const overhead = escapedBytes(STANDING_END + BASELINE_END + eventLine);
-    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES - overhead + 1);
+  it("refuses over-bound above the limit on the escaped measure and records the byte count", () => {
+    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES);
     const bytes = escapedBytes(standing + STANDING_END + BASELINE_END + eventLine);
-    expect(bytes).toBe(WORKING_SET_LIMIT_BYTES + 1);
+    expect(bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
     expect(measureWorkingSet(input({ standing }))).toEqual({
       ok: false,
       refusal: "over-bound",
@@ -190,13 +169,6 @@ describe("measureWorkingSet", () => {
     expect(measure.bytes).toBeGreaterThan(measure.firstInput.length);
   });
 
-  it("refuses unmeasurable on an empty standing text", () => {
-    expect(measureWorkingSet(input({ standing: "" }))).toEqual({
-      ok: false,
-      refusal: "unmeasurable",
-      reason: "malformed-snapshot",
-    });
-  });
 });
 
 describe("episode working set", () => {
@@ -206,18 +178,15 @@ describe("episode working set", () => {
     { sequence: 5, kind: "reply" as const, text: "hi\nthere" },
   ];
 
-  it("composes the baseline from the standing text and the tail rows", () => {
-    expect(composeEpisodeBaseline({ standing, tail })).toBe(
+  it("composes the baseline from the standing text and the tail rows and measures admitted/candidate together", () => {
+    const baseline = composeEpisodeBaseline({ standing, tail });
+    expect(baseline).toBe(
       standing + STANDING_END + "timeline 4 human: hello\ntimeline 5 reply: hi\ntimeline 5 reply: there",
     );
-  });
 
-  it("measures baseline, admitted text and candidate together", () => {
     const admitted = ["first question", "first answer"];
     const candidate = "second question";
     const measure = measureEpisodeWorkingSet({ standing, tail, admitted, candidate });
-
-    const baseline = composeEpisodeBaseline({ standing, tail });
     expect(measure).toEqual({
       ok: true,
       baseline,

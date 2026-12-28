@@ -36,6 +36,7 @@ import {
 } from "./prompt";
 
 function sampleLiveSource(overrides: Partial<LiveRefDataSource> = {}): LiveRefDataSource {
+  const nodeDefaults = { hasMStarView: false, mstarViewLabel: null, files: [], snippet: "", diff: "" };
   const cluster: FactoryClusterItem = {
     id: "f-alpha",
     name: "Alpha 工厂",
@@ -51,22 +52,8 @@ function sampleLiveSource(overrides: Partial<LiveRefDataSource> = {}): LiveRefDa
       cognitionCount: 4,
       cognitionNotes: ["偏好严格零预选"],
       candidates: [
-        {
-          id: "cand-1",
-          principal: "owner",
-          source: "pr-42",
-          kind: "rule",
-          text: "ActionBar 禁止硬编码 optionId",
-          status: "pending",
-        },
-        {
-          id: "cand-2",
-          principal: "owner",
-          source: "pr-41",
-          kind: "note",
-          text: "已归并项",
-          status: "promoted",
-        },
+        { id: "cand-1", principal: "owner", source: "pr-42", kind: "rule", text: "ActionBar 禁止硬编码 optionId", status: "pending" },
+        { id: "cand-2", principal: "owner", source: "pr-41", kind: "note", text: "已归并项", status: "promoted" },
       ],
       liveConnected: true,
     },
@@ -74,6 +61,7 @@ function sampleLiveSource(overrides: Partial<LiveRefDataSource> = {}): LiveRefDa
       {
         id: "f-alpha:lane:pm-1",
         orche: {
+          ...nodeDefaults,
           id: "f-alpha:pm-1",
           factoryId: "f-alpha",
           parentId: "mind:f-alpha",
@@ -90,14 +78,10 @@ function sampleLiveSource(overrides: Partial<LiveRefDataSource> = {}): LiveRefDa
           hetero: false,
           brief: "等待 L2 拍板",
           l2CardId: "l2-1",
-          hasMStarView: false,
-          mstarViewLabel: null,
-          files: [],
-          snippet: "",
-          diff: "",
         },
         workers: [
           {
+            ...nodeDefaults,
             id: "f-alpha:dev-1",
             factoryId: "f-alpha",
             parentId: "f-alpha:pm-1",
@@ -114,11 +98,6 @@ function sampleLiveSource(overrides: Partial<LiveRefDataSource> = {}): LiveRefDa
             hetero: true,
             brief: "编写 schema 校验",
             l2CardId: null,
-            hasMStarView: false,
-            mstarViewLabel: null,
-            files: [],
-            snippet: "",
-            diff: "",
           },
         ],
       },
@@ -191,16 +170,12 @@ test("library schema defines exact 12 components with anyOf+$ref child slots", (
 
 test("authority guard rejects orche and outbox sources", () => {
   const sample = `\`\`\`openui\nroot = CanvasBoard("OK", [Callout("hi", "info")])\n\`\`\``;
-  const orcheRes = parseOpenUIReply({ text: sample, source: "orche" });
-  expect(orcheRes.kind).toBe("rejected");
-  if (orcheRes.kind === "rejected") {
-    expect(orcheRes.code).toBe("OPENUI_AUTHORITY_DENIED");
-  }
-
-  const outboxRes = parseOpenUIReply({ text: sample, source: "outbox" });
-  expect(outboxRes.kind).toBe("rejected");
-  if (outboxRes.kind === "rejected") {
-    expect(outboxRes.code).toBe("OPENUI_AUTHORITY_DENIED");
+  for (const source of ["orche", "outbox"] as const) {
+    const res = parseOpenUIReply({ text: sample, source });
+    expect(res.kind).toBe("rejected");
+    if (res.kind === "rejected") {
+      expect(res.code).toBe("OPENUI_AUTHORITY_DENIED");
+    }
   }
 });
 
@@ -408,35 +383,24 @@ test("action whitelist allows safe actions, blocks dangerous ones, and blocks Ac
     expect(parsed.warnings.some((w) => w.message.includes("ACTION_DECIDE_L2_PRESELECTION_FORBIDDEN"))).toBe(true);
   }
 
-  const mutation = validateOpenUIAction({ action: "Mutation" }, "ActionBar");
-  expect(mutation.ok).toBe(false);
-  if (!mutation.ok) expect(mutation.code).toBe("ACTION_MUTATION_FORBIDDEN");
-
-  const openUrl = validateOpenUIAction({ action: "@OpenUrl", params: { url: "https://evil.test" } }, "ActionBar");
-  expect(openUrl.ok).toBe(false);
-  if (!openUrl.ok) expect(openUrl.code).toBe("ACTION_URL_FORBIDDEN");
-
-  const httpParam = validateOpenUIAction(
-    { action: "open_mstar_view", params: { path: "http://evil.test/x" } },
-    "ActionBar",
-  );
-  expect(httpParam.ok).toBe(false);
-  if (!httpParam.ok) expect(httpParam.code).toBe("ACTION_URL_FORBIDDEN");
-
-  const evalRes = validateOpenUIAction({ action: "eval" }, "ActionBar");
-  expect(evalRes.ok).toBe(false);
-  if (!evalRes.ok) expect(evalRes.code).toBe("ACTION_INJECTION_FORBIDDEN");
-
-  const scriptRes = validateOpenUIAction(
-    { action: "@ToAssistant", params: { message: "<script>alert(1)</script>" } },
-    "ActionBar",
-  );
-  expect(scriptRes.ok).toBe(false);
-  if (!scriptRes.ok) expect(scriptRes.code).toBe("ACTION_INJECTION_FORBIDDEN");
-
-  const unknown = validateOpenUIAction({ action: "drop_database" }, "ActionBar");
-  expect(unknown.ok).toBe(false);
-  if (!unknown.ok) expect(unknown.code).toBe("ACTION_UNKNOWN");
+  for (const [action, code] of [
+    [{ action: "Mutation" }, "ACTION_MUTATION_FORBIDDEN"],
+    [{ action: "@OpenUrl", params: { url: "https://evil.test" } }, "ACTION_URL_FORBIDDEN"],
+    [
+      { action: "open_mstar_view", params: { path: "http://evil.test/x" } },
+      "ACTION_URL_FORBIDDEN",
+    ],
+    [{ action: "eval" }, "ACTION_INJECTION_FORBIDDEN"],
+    [
+      { action: "@ToAssistant", params: { message: "<script>alert(1)</script>" } },
+      "ACTION_INJECTION_FORBIDDEN",
+    ],
+    [{ action: "drop_database" }, "ACTION_UNKNOWN"],
+  ] as const) {
+    const res = validateOpenUIAction(action, "ActionBar");
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.code).toBe(code);
+  }
 });
 
 test("DecisionCard strips forbidden preselection fields during parsing", () => {
@@ -512,30 +476,20 @@ test("SEC-02: ActionBar decide_l2 rejects case-insensitive option keys and deep 
   }
 
   // Deep nesting > 6 must fail closed (rejected instead of silently returning ok).
-  let deepAt7: Record<string, unknown> = { cardId: "l2-1" };
-  for (let i = 0; i < 7; i++) {
-    deepAt7 = { nested: deepAt7 };
-  }
-  const deepRes7 = validateOpenUIAction(
-    { label: "deep", action: "decide_l2", params: deepAt7 },
-    "ActionBar",
-  );
-  expect(deepRes7.ok).toBe(false);
-  if (!deepRes7.ok) {
-    expect(deepRes7.code).toBe("ACTION_DECIDE_L2_PRESELECTION_FORBIDDEN");
-  }
-
-  let deepAt9: Record<string, unknown> = { cardId: "l2-1" };
-  for (let i = 0; i < 9; i++) {
-    deepAt9 = { nested: deepAt9 };
-  }
-  const deepRes9 = validateOpenUIAction(
-    { label: "deep9", action: "decide_l2", params: deepAt9 },
-    "ActionBar",
-  );
-  expect(deepRes9.ok).toBe(false);
-  if (!deepRes9.ok) {
-    expect(deepRes9.code).toBe("ACTION_INJECTION_FORBIDDEN");
+  for (const [depth, code] of [
+    [7, "ACTION_DECIDE_L2_PRESELECTION_FORBIDDEN"],
+    [9, "ACTION_INJECTION_FORBIDDEN"],
+  ] as const) {
+    let deep: Record<string, unknown> = { cardId: "l2-1" };
+    for (let i = 0; i < depth; i++) {
+      deep = { nested: deep };
+    }
+    const res = validateOpenUIAction(
+      { label: `deep${depth}`, action: "decide_l2", params: deep },
+      "ActionBar",
+    );
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.code).toBe(code);
   }
 
   // Parameterless ActionBar decide_l2 stays navigationOnly: true.
@@ -602,9 +556,9 @@ test("SEC-04: strips __proto__, constructor, and prototype without polluting Obj
   );
   expect(actionRes.ok).toBe(true);
   if (actionRes.ok) {
-    expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, "__proto__")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, "constructor")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, "prototype")).toBe(false);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(Object.prototype.hasOwnProperty.call(actionRes.value.params, key)).toBe(false);
+    }
     expect(actionRes.value.params.factoryId).toBe("f-alpha");
   }
   expect(({} as Record<string, unknown>).polluted).toBe(undefined);
@@ -621,9 +575,9 @@ test("SEC-04: strips __proto__, constructor, and prototype without polluting Obj
   expect(parsed.kind).toBe("board");
   if (parsed.kind === "board") {
     const bar = (parsed.root.props.children as { props: { actions: { params: Record<string, unknown> }[] } }[])[1];
-    expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, "__proto__")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, "constructor")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, "prototype")).toBe(false);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(Object.prototype.hasOwnProperty.call(bar.props.actions[0].params, key)).toBe(false);
+    }
   }
   expect(({} as Record<string, unknown>).polluted).toBe(undefined);
 });

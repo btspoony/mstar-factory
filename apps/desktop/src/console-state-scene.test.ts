@@ -13,10 +13,7 @@ import {
   type SceneProjectionInput,
 } from "./console-state-scene";
 import type { PetCue, SceneEventIR, SceneEventKind } from "./components/scene-ir-contract";
-import {
-  DEFAULT_PET_SKIN_RENDERER,
-  DEFAULT_PET_THEMES,
-} from "./components/pet-skin";
+import { DEFAULT_PET_SKIN_RENDERER, DEFAULT_PET_THEMES } from "./components/pet-skin";
 import { drawWorker } from "./components/worker-art";
 
 const NOW = 1_735_193_000_000;
@@ -163,7 +160,6 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
   const first = projectSceneIr(BASE_INPUT);
   const second = projectSceneIr(BASE_INPUT);
 
-  expect(first).toEqual(second);
   expect(JSON.stringify(first)).toBe(JSON.stringify(second));
   expect(JSON.stringify(BASE_INPUT)).toBe(inputSnapshot);
   expect(first.schemaVersion).toBe(1);
@@ -185,15 +181,16 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
 
   const externalActors = first.actors.filter((actor) => actor.kind === "external_hc");
   expect(externalActors.length).toBe(2);
-  const externalTakeover = externalActors.find((actor) => actor.address === "t-ext-2");
-  expect(externalTakeover).toMatchObject({ role: "external", state: "taking_over", takingOver: true, machineId: "local-mini" });
+  expect(externalActors.find((actor) => actor.address === "t-ext-2")).toMatchObject({
+    role: "external",
+    state: "taking_over",
+    takingOver: true,
+    machineId: "local-mini",
+  });
 
   const managedTakeoverInput: SceneProjectionInput = {
     ...BASE_INPUT,
-    terminals: [
-      ...(BASE_INPUT.terminals ?? []),
-      { address: "t-pm", state: "taking_over", where: "local" },
-    ],
+    terminals: [...(BASE_INPUT.terminals ?? []), { address: "t-pm", state: "taking_over", where: "local" }],
   };
   expect(projectSceneIr(managedTakeoverInput).actors.find((actor) => actor.id === "n-pm")).toMatchObject({
     state: "taking_over",
@@ -234,8 +231,7 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
     takingOverCount: 0,
   });
 
-  const serialized = JSON.stringify(first);
-  expect(serialized).not.toContain("%");
+  expect(JSON.stringify(first)).not.toContain("%");
   const keys = new Set<string>();
   collectJsonKeys(first, keys);
   for (const key of keys) {
@@ -283,9 +279,7 @@ test("projectSceneIr decision title uses generic boss copy when alarm factoryId 
 test("projectSceneIr memory projection uses resolved map key when snapshot factoryId is empty", () => {
   const ir = projectSceneIr({
     ...BASE_INPUT,
-    mindsByFactory: {
-      "f-from-key": { ...makeMind("f-from-key", 11), factoryId: "" },
-    },
+    mindsByFactory: { "f-from-key": { ...makeMind("f-from-key", 11), factoryId: "" } },
   });
   const memory = ir.memories.find((item) => item.rev === 11);
   expect(memory?.factoryId).toBe("f-from-key");
@@ -298,9 +292,7 @@ test("projectSceneIr memory projection uses resolved map key when snapshot facto
 test("projectSceneIr projects hub-keyed mind snapshots as hub-scope memories", () => {
   const ir = projectSceneIr({
     ...BASE_INPUT,
-    mindsByFactory: {
-      hub: { ...makeMind("hub", 13), factoryId: "hub" },
-    },
+    mindsByFactory: { hub: { ...makeMind("hub", 13), factoryId: "hub" } },
   });
   const memory = ir.memories.find((item) => item.rev === 13);
   expect(memory?.scope).toBe("hub");
@@ -364,9 +356,11 @@ test("hydrateMindsFromScene maps hub and factory memories into console mind snap
     ],
     liveConnected: true,
   });
-  expect(hydrated["f-alpha"]?.factoryId).toBe("f-alpha");
-  expect(hydrated["f-alpha"]?.cognitionCount).toBe(1);
-  expect(hydrated["f-alpha"]?.liveConnected).toBe(false);
+  expect(hydrated["f-alpha"]).toMatchObject({
+    factoryId: "f-alpha",
+    cognitionCount: 1,
+    liveConnected: false,
+  });
 });
 
 test("hydrateMindsFromScene merges into existing snapshots preserving prior id and metadata", () => {
@@ -379,22 +373,8 @@ test("hydrateMindsFromScene merges into existing snapshots preserving prior id a
       cognitionCount: 1,
       cognitionNotes: ["旧偏好"],
       candidates: [
-        {
-          id: "cnd-keep",
-          principal: "old-principal",
-          source: "old-source",
-          kind: "note",
-          text: "保留条目",
-          status: "pending",
-        },
-        {
-          id: "cnd-hub-1",
-          principal: "old-principal",
-          source: "old-source",
-          kind: "note",
-          text: "旧摘要",
-          status: "pending",
-        },
+        { id: "cnd-keep", principal: "old-principal", source: "old-source", kind: "note", text: "保留条目", status: "pending" },
+        { id: "cnd-hub-1", principal: "old-principal", source: "old-source", kind: "note", text: "旧摘要", status: "pending" },
       ],
       liveConnected: false,
     },
@@ -444,18 +424,16 @@ test("hydrateMindsFromScene merges into existing snapshots preserving prior id a
     existing,
   );
   const hub = hydrated["hub"]!;
-  expect(hub.id).toBe("custom-hub-mind");
-  expect(hub.factoryId).toBe("hub");
-  expect(hub.label).toBe("mind:hub");
-  expect(hub.rev).toBe(5);
-  expect(hub.cognitionCount).toBe(3);
-  expect(hub.cognitionNotes).toEqual(["新偏好"]);
-  expect(hub.liveConnected).toBe(true);
-  expect(hub.candidates.map((candidate) => candidate.id)).toEqual([
-    "cnd-keep",
-    "cnd-hub-1",
-    "cnd-new",
-  ]);
+  expect(hub).toMatchObject({
+    id: "custom-hub-mind",
+    factoryId: "hub",
+    label: "mind:hub",
+    rev: 5,
+    cognitionCount: 3,
+    cognitionNotes: ["新偏好"],
+    liveConnected: true,
+  });
+  expect(hub.candidates.map((candidate) => candidate.id)).toEqual(["cnd-keep", "cnd-hub-1", "cnd-new"]);
   expect(hub.candidates.find((candidate) => candidate.id === "cnd-keep")).toMatchObject({
     text: "保留条目",
     principal: "old-principal",
@@ -481,23 +459,25 @@ test("projectSceneIr maps node previewUrl onto managed actors and marks MStar Vi
   });
   const ir = projectSceneIr({
     ...BASE_INPUT,
-    clusters: [{
-      ...CLUSTER_ALPHA,
-      lanes: [{ id: "lane-preview", orche: node, workers: [] }],
-    }],
+    clusters: [{ ...CLUSTER_ALPHA, lanes: [{ id: "lane-preview", orche: node, workers: [] }] }],
     alarms: [],
   });
-  const actor = ir.actors.find((item) => item.id === "n-preview");
-  expect(actor?.previewUrl).toBe("http://127.0.0.1:4321/preview");
-  expect(actor?.hasMStarView).toBe(true);
+  expect(ir.actors.find((item) => item.id === "n-preview")).toMatchObject({
+    previewUrl: "http://127.0.0.1:4321/preview",
+    hasMStarView: true,
+  });
 });
 
 test("bossMachineName maps known machine ids and raw names to Layer 1 owner labels", () => {
-  expect(bossMachineName("local", "local")).toBe("本机电脑");
-  expect(bossMachineName("local-mini", "local-mini")).toBe("工作室 Mini");
-  expect(bossMachineName("gcp-vps", "gcp-vps")).toBe("云端主机");
-  expect(bossMachineName("mini-alias", "local-mini · 100.108.6.56")).toBe("工作室 Mini");
-  expect(bossMachineName("unknown-box", "我的另一台主机")).toBe("我的另一台主机");
+  for (const [id, raw, label] of [
+    ["local", "local", "本机电脑"],
+    ["local-mini", "local-mini", "工作室 Mini"],
+    ["gcp-vps", "gcp-vps", "云端主机"],
+    ["mini-alias", "local-mini · 100.108.6.56", "工作室 Mini"],
+    ["unknown-box", "我的另一台主机", "我的另一台主机"],
+  ] as const) {
+    expect(bossMachineName(id, raw)).toBe(label);
+  }
 });
 
 test("PET_CUE_LABELS and scene event mapping cover all 6 boss cues", () => {
@@ -510,7 +490,7 @@ test("PET_CUE_LABELS and scene event mapping cover all 6 boss cues", () => {
     taking_over: "你正在亲自处理",
   });
 
-  const expectedByEvent: readonly [SceneEventKind, string, string][] = [
+  for (const [kind, cueKind, label] of [
     ["actor_started", "working", "忙碌干活"],
     ["actor_progressed", "working", "忙碌干活"],
     ["actors_collaborating", "collaborating", "团队配合中"],
@@ -518,8 +498,7 @@ test("PET_CUE_LABELS and scene event mapping cover all 6 boss cues", () => {
     ["decision_requested", "needs_control", "想听你的看法"],
     ["actor_blocked", "needs_control", "想听你的看法"],
     ["takeover_changed", "taking_over", "你正在亲自处理"],
-  ];
-  for (const [kind, cueKind, label] of expectedByEvent) {
+  ] as const) {
     const cue = petCueFromSceneEvent(sceneEvent(kind, { actorId: "n-orche", count: 2 }));
     expect(cue).toMatchObject({ kind: cueKind, label, sourceNodeId: "n-orche", count: 2 });
   }
@@ -567,9 +546,9 @@ test("PetSkinRenderer keeps default+idle compatible with drawWorker and draws in
   }
   for (const theme of DEFAULT_PET_THEMES) {
     expect(theme.label.length).toBeGreaterThan(0);
-    expect(theme.accent).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(theme.hat).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(theme.body).toMatch(/^#[0-9a-f]{6}$/i);
+    for (const color of [theme.accent, theme.hat, theme.body]) {
+      expect(color).toMatch(/^#[0-9a-f]{6}$/i);
+    }
   }
 
   const defaultTheme = DEFAULT_PET_THEMES[0];
@@ -588,10 +567,7 @@ test("PetSkinRenderer keeps default+idle compatible with drawWorker and draws in
       DEFAULT_PET_SKIN_RENDERER.draw(canvas.cx, { width: 64, height: 64 }, cue, theme);
       expect(canvas.rects.length).toBeGreaterThan(0);
       for (const rect of canvas.rects) {
-        expect(Number.isInteger(rect.x)).toBe(true);
-        expect(Number.isInteger(rect.y)).toBe(true);
-        expect(Number.isInteger(rect.w)).toBe(true);
-        expect(Number.isInteger(rect.h)).toBe(true);
+        expect([rect.x, rect.y, rect.w, rect.h].every(Number.isInteger)).toBe(true);
       }
       if (theme.id === "default") signatures.add(JSON.stringify(canvas.rects));
     }

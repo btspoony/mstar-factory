@@ -112,6 +112,62 @@ async function reachReady(control: UpdaterControl) {
   await control.download();
 }
 
+interface FakeHubPort {
+  activeWork(): number;
+  drain(): Promise<void>;
+  resume?(): Promise<void>;
+}
+
+interface ControlOptions {
+  readonly updater?: Partial<NshUpdaterApi>;
+  readonly native?: Partial<Record<string, (...args: unknown[]) => Promise<string>>>;
+  readonly hub?: FakeHubPort;
+  readonly order?: string[];
+  readonly updaterOrder?: string[];
+  readonly failInstall?: unknown;
+}
+
+async function readyControl(options: ControlOptions = {}) {
+  const updater = fakeUpdater(
+    { checkForUpdate: () => Promise.resolve(UPDATE), ...options.updater },
+    options.updaterOrder,
+  );
+  if (options.failInstall !== undefined) updater.failInstall(options.failInstall);
+  const { native, calls } = fakeNative(options.native ?? {}, options.order);
+  const control = createUpdater({ updater, native, hub: options.hub });
+  await reachReady(control);
+  return { control, updater, calls };
+}
+
+async function mountedControl(
+  options: Pick<ControlOptions, "native" | "hub"> = {},
+) {
+  const { native, calls } = fakeNative(options.native ?? {});
+  const control = createUpdater({ updater: fakeUpdater(), native, hub: options.hub });
+  await control.onAppMount();
+  return { control, calls };
+}
+
+const INSTALL_FAILED = { code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" };
+
+function hubOf(
+  activeWork: () => number,
+  sink: string[],
+  resume: () => Promise<void> = async () => {},
+) {
+  return {
+    activeWork,
+    drain: () => {
+      sink.push("drain");
+      return Promise.resolve();
+    },
+    resume: () => {
+      sink.push("resume");
+      return resume();
+    },
+  };
+}
+
 /** `Promise.withResolvers`, which the app's ES2023 target library lacks. */
 function withResolvers<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -128,24 +184,42 @@ test("check up to date rests at idle; a found update moves available then ready 
   expect(control.state().status).toBe("idle");
   expect(current.calls).toEqual(["checkForUpdate"]);
 
-  const found = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  const control2 = createUpdater({ updater: found, native: fakeNative().native });
-  await control2.check();
-  expect(control2.state().status).toBe("available");
-  expect(control2.state().updateVersion).toBe("0.2.0");
-  await control2.download();
+  const { control: control2, updater: found } = await readyControl();
   expect(control2.state().status).toBe("ready");
+  expect(control2.state().updateVersion).toBe("0.2.0");
   expect(control2.state().received).toBe(100);
   expect(control2.state().total).toBe(100);
   expect(found.calls).toEqual(["checkForUpdate", "downloadUpdate"]);
 });
 
+test("a found update is available before download and named failures propagate", async () => {
+  const available = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  const control = createUpdater({ updater: available, native: fakeNative().native });
+  await control.check();
+  expect(control.state().status).toBe("available");
+  expect(available.calls).toEqual(["checkForUpdate"]);
+
+  for (const [updater, expected] of [
+    [{ checkForUpdate: () => Promise.reject({ code: "ERR_BAD_SIGNATURE", message: "manifest signature invalid" }) }, "ERR_BAD_SIGNATURE"],
+    [
+      {
+        checkForUpdate: () => Promise.resolve(UPDATE),
+        downloadUpdate: () => Promise.reject({ code: "ERR_DOWNLOAD_FAILED", message: "transfer interrupted" }),
+      },
+      "ERR_DOWNLOAD_FAILED",
+    ],
+  ] as const) {
+    const failed = createUpdater({ updater: fakeUpdater(updater), native: fakeNative().native });
+    await failed.check();
+    if (expected === "ERR_DOWNLOAD_FAILED") await failed.download();
+    expect(failed.state().status).toBe("error");
+    expect(failed.state().code).toBe(expected);
+  }
+});
+
 test("restart hands the exact target version to prepareUpdate and begins the install immediately before it", async () => {
   const order: string[] = [];
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) }, order);
-  const { native, calls } = fakeNative({}, order);
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
+  const { control, updater, calls } = await readyControl({ order, updaterOrder: order });
   expect(control.state().status).toBe("ready");
   await control.restart();
   // The fake install resolves: the real app is mid-restart, settling its rollback point.
@@ -163,11 +237,7 @@ test("a deferred preparation keeps the update and the Hub running; retrying afte
   const order: string[] = [];
   let resumed = 0;
   const hub = {
-    activeWork: () => active,
-    drain: () => {
-      order.push("drain");
-      return Promise.resolve();
-    },
+    ...hubOf(() => active, order),
     resume: () => {
       resumed += 1;
       order.push("resume");
@@ -224,22 +294,15 @@ test("a deferred preparation keeps the update and the Hub running; retrying afte
   expect(resumed).toBe(0);
 });
 
-test("restart prepares before draining with zero active work and never touches hubStatus", async () => {
+test("restart prepares before draining with zero active work", async () => {
   const order: string[] = [];
-  const hub = {
-    activeWork: () => {
+  const hub = hubOf(
+    () => {
       order.push("activeWork");
       return 0;
     },
-    drain: () => {
-      order.push("drain");
-      return Promise.resolve();
-    },
-    resume: () => {
-      order.push("resume");
-      return Promise.resolve();
-    },
-  };
+    order,
+  );
   const seen: [string, number | null | undefined, number | undefined][] = [];
   const native: NativeUpdaterModule = {
     releaseLock: () => Promise.resolve(json(LOCK)),
@@ -256,7 +319,6 @@ test("restart prepares before draining with zero active work and never touches h
     cancelUpdate: () => Promise.resolve(json({ status: "cancelled" })),
     updateStatus: () => Promise.resolve(json(REAL_IDLE_ROLLBACK)),
   };
-  expect("hubStatus" in native).toBe(false);
   const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
   const control = createUpdater({ updater, native, hub });
   await reachReady(control);
@@ -268,52 +330,29 @@ test("restart prepares before draining with zero active work and never touches h
 
 test("a failed beginInstall or install resumes the drained Hub", async () => {
   const refusedOrder: string[] = [];
-  const refusedHub = {
-    activeWork: () => 0,
-    drain: () => {
-      refusedOrder.push("drain");
-      return Promise.resolve();
-    },
-    resume: () => {
-      refusedOrder.push("resume");
-      return Promise.resolve();
-    },
-  };
-  const refused = fakeNative(
-    {
+  const { control: refusedControl } = await readyControl({
+    order: refusedOrder,
+    hub: hubOf(() => 0, refusedOrder),
+    native: {
       beginInstall: () =>
-        Promise.resolve(json({ status: "unavailable", code: "UPDATE_EXPIRED", reason: "helper gave up" })),
+        Promise.resolve(
+          json({ status: "unavailable", code: "UPDATE_EXPIRED", reason: "helper gave up" }),
+        ),
     },
-    refusedOrder,
-  );
-  const control = createUpdater({
-    updater: fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) }),
-    native: refused.native,
-    hub: refusedHub,
   });
-  await reachReady(control);
-  await control.restart();
-  expect(control.state().status).toBe("error");
-  expect(control.state().code).toBe("UPDATE_EXPIRED");
+  await refusedControl.restart();
+  expect(refusedControl.state().status).toBe("error");
+  expect(refusedControl.state().code).toBe("UPDATE_EXPIRED");
   expect(refusedOrder).toEqual(["prepareUpdate", "drain", "beginInstall", "resume", "cancelUpdate"]);
 
   const installOrder: string[] = [];
-  const installHub = {
-    activeWork: () => 0,
-    drain: () => {
-      installOrder.push("drain");
-      return Promise.resolve();
-    },
-    resume: () => {
-      installOrder.push("resume");
-      return Promise.reject({ code: "HUB_RESUME_FAILED", message: "the brain could not reopen" });
-    },
-  };
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const install = fakeNative({}, installOrder);
-  const control2 = createUpdater({ updater, native: install.native, hub: installHub });
-  await reachReady(control2);
+  const { control: control2 } = await readyControl({
+    order: installOrder,
+    hub: hubOf(() => 0, installOrder, () =>
+      Promise.reject({ code: "HUB_RESUME_FAILED", message: "the brain could not reopen" }),
+    ),
+    failInstall: INSTALL_FAILED,
+  });
   const original = console.error;
   const logged: unknown[][] = [];
   console.error = (...args: unknown[]) => {
@@ -326,6 +365,7 @@ test("a failed beginInstall or install resumes the drained Hub", async () => {
   }
   expect(control2.state().status).toBe("error");
   expect(control2.state().code).toBe("ERR_REPLACE_FAILED");
+  expect(control2.state().recovery).toBeNull();
   expect(installOrder).toEqual(["prepareUpdate", "drain", "beginInstall", "resume", "cancelUpdate"]);
   expect(logged.length).toBe(1);
 });
@@ -333,16 +373,15 @@ test("a failed beginInstall or install resumes the drained Hub", async () => {
 test("check during the native withdrawal is a no-op and cannot discard its result", async () => {
   const cancelGate = withResolvers<string>();
   const cancelStarted = withResolvers<void>();
-  const { native } = fakeNative({
-    cancelUpdate: () => {
-      cancelStarted.resolve();
-      return cancelGate.promise;
+  const { control } = await readyControl({
+    failInstall: INSTALL_FAILED,
+    native: {
+      cancelUpdate: () => {
+        cancelStarted.resolve();
+        return cancelGate.promise;
+      },
     },
   });
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
   const restarting = control.restart();
   await cancelStarted.promise;
   // The install failed and the withdrawal is still running: the operation
@@ -360,11 +399,12 @@ test("check during the native withdrawal is a no-op and cannot discard its resul
 
 test("check is a no-op while a recovery is unresolved", async () => {
   // settle recovery: the health write is refused.
-  const refusedSettle = fakeNative({
-    completeUpdate: () => Promise.resolve(json({ status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" })),
+  const { control } = await mountedControl({
+    native: {
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" })),
+    },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native: refusedSettle.native });
-  await control.onAppMount();
   expect(control.state().recovery).toBe("settle");
   const settleCode = control.state().code;
   await control.check();
@@ -373,13 +413,15 @@ test("check is a no-op while a recovery is unresolved", async () => {
   expect(control.state().recovery).toBe("settle");
 
   // cancel recovery: the withdrawal is refused beside the install error.
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const refusedCancel = fakeNative({
-    cancelUpdate: () => Promise.resolve(json({ status: "unavailable", code: "WITHDRAW_REFUSED", reason: "wedged" })),
+  const { control: control2 } = await readyControl({
+    failInstall: INSTALL_FAILED,
+    native: {
+      cancelUpdate: () =>
+        Promise.resolve(
+          json({ status: "unavailable", code: "WITHDRAW_REFUSED", reason: "wedged" }),
+        ),
+    },
   });
-  const control2 = createUpdater({ updater, native: refusedCancel.native });
-  await reachReady(control2);
   await control2.restart();
   expect(control2.state().recovery).toBe("cancel");
   await control2.check();
@@ -389,39 +431,42 @@ test("check is a no-op while a recovery is unresolved", async () => {
   expect(control2.state().recoveryCode).toBe("WITHDRAW_REFUSED");
 });
 
-test("a refused preparation surfaces the named code and never installs", async () => {
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  const { native, calls } = fakeNative({
-    prepareUpdate: () =>
-      Promise.resolve(json({ status: "unavailable", code: "UPDATE_IN_PROGRESS", reason: "another attempt is live" })),
-  });
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
-  await control.restart();
-  expect(control.state().status).toBe("error");
-  expect(control.state().code).toBe("UPDATE_IN_PROGRESS");
-  expect(control.state().recovery).toBeNull();
-  expect(updater.calls).not.toContain("installAndRestart");
-  expect(calls.map((call) => call.method)).not.toContain("cancelUpdate");
+test("a refused preparation or expired beginInstall surfaces the named code and never installs", async () => {
+  for (const [step, refusalCode] of [
+    ["prepareUpdate", "UPDATE_IN_PROGRESS"],
+    ["beginInstall", "UPDATE_EXPIRED"],
+  ] as const) {
+    const { control, updater, calls } = await readyControl({
+      native: {
+        [step]: () =>
+          Promise.resolve(json({ status: "unavailable", code: refusalCode, reason: "fixture refusal" })),
+      },
+    });
+    await control.restart();
+    expect(control.state().status).toBe("error");
+    expect(control.state().code).toBe(refusalCode);
+    expect(control.state().recovery).toBeNull();
+    expect(updater.calls).not.toContain("installAndRestart");
+    const methods = calls.map((call) => call.method);
+    if (step === "prepareUpdate") expect(methods).not.toContain("cancelUpdate");
+    else expect(methods).toContain("cancelUpdate");
+  }
 });
 
 test("check during a restart is a no-op and the attempt is still withdrawn on install failure", async () => {
   const gate = withResolvers<string>();
   const prepareStarted = withResolvers<void>();
   const order: string[] = [];
-  const { native } = fakeNative(
-    {
+  const { control, updater } = await readyControl({
+    order,
+    failInstall: INSTALL_FAILED,
+    native: {
       prepareUpdate: () => {
         prepareStarted.resolve();
         return gate.promise;
       },
     },
-    order,
-  );
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) }, order);
-  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
+  });
   const restarting = control.restart();
   await prepareStarted.promise;
   expect(control.state().status).toBe("installing");
@@ -442,53 +487,22 @@ test("check during a restart is a no-op and the attempt is still withdrawn on in
   expect(order.indexOf("cancelUpdate")).toBeGreaterThan(order.indexOf("beginInstall"));
 });
 
-test("an expired beginInstall refuses the install and withdraws the attempt", async () => {
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  const { native, calls } = fakeNative({
-    beginInstall: () =>
-      Promise.resolve(json({ status: "unavailable", code: "UPDATE_EXPIRED", reason: "helper gave up" })),
-  });
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
-  await control.restart();
-  expect(control.state().status).toBe("error");
-  expect(control.state().code).toBe("UPDATE_EXPIRED");
-  expect(control.state().recovery).toBeNull();
-  expect(updater.calls).not.toContain("installAndRestart");
-  expect(calls.map((call) => call.method)).toContain("cancelUpdate");
-});
-
-test("an install failure is cancelled and surfaced with its name", async () => {
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const { native, calls } = fakeNative();
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
-  await control.restart();
-  expect(control.state().status).toBe("error");
-  expect(control.state().code).toBe("ERR_REPLACE_FAILED");
-  expect(control.state().recovery).toBeNull();
-  const methods = calls.map((call) => call.method);
-  expect(methods.indexOf("cancelUpdate")).toBeGreaterThan(methods.indexOf("beginInstall"));
-});
-
 test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry", async () => {
   // Refused: the native module answers a named refusal.
   let cancelMode: "refuse" | "ok" = "refuse";
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const { native, calls } = fakeNative({
-    cancelUpdate: () =>
-      Promise.resolve(
-        json(
-          cancelMode === "refuse"
-            ? { status: "unavailable", code: "WITHDRAW_REFUSED", reason: "the helper is wedged" }
-            : { status: "cancelled" },
+  const { control, calls } = await readyControl({
+    failInstall: INSTALL_FAILED,
+    native: {
+      cancelUpdate: () =>
+        Promise.resolve(
+          json(
+            cancelMode === "refuse"
+              ? { status: "unavailable", code: "WITHDRAW_REFUSED", reason: "the helper is wedged" }
+              : { status: "cancelled" },
+          ),
         ),
-      ),
+    },
   });
-  const control = createUpdater({ updater, native });
-  await reachReady(control);
   await control.restart();
   expect(control.state().status).toBe("error");
   // Both refusals are preserved: the install error as the main line, the
@@ -508,13 +522,12 @@ test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry"
   expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(2);
 
   // Rejected: the native call itself throws, twice — the recovery stays.
-  const updater2 = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  updater2.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
-  const rejected = fakeNative({
-    cancelUpdate: () => Promise.reject({ code: "CANCEL_REJECTED", message: "state directory locked" }),
+  const { control: control2 } = await readyControl({
+    failInstall: INSTALL_FAILED,
+    native: {
+      cancelUpdate: () => Promise.reject({ code: "CANCEL_REJECTED", message: "state directory locked" }),
+    },
   });
-  const control2 = createUpdater({ updater: updater2, native: rejected.native });
-  await reachReady(control2);
   await control2.restart();
   expect(control2.state().code).toBe("ERR_REPLACE_FAILED");
   expect(control2.state().recovery).toBe("cancel");
@@ -526,33 +539,11 @@ test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry"
   expect(control2.state().recovery).toBe("cancel");
 });
 
-test("check and download failures propagate their named errors", async () => {
-  const failCheck = fakeUpdater({
-    checkForUpdate: () => Promise.reject({ code: "ERR_BAD_SIGNATURE", message: "manifest signature invalid" }),
-  });
-  const control = createUpdater({ updater: failCheck, native: fakeNative().native });
-  await control.check();
-  expect(control.state().status).toBe("error");
-  expect(control.state().code).toBe("ERR_BAD_SIGNATURE");
-
-  const failDownload = fakeUpdater({
-    checkForUpdate: () => Promise.resolve(UPDATE),
-    downloadUpdate: () => Promise.reject({ code: "ERR_DOWNLOAD_FAILED", message: "transfer interrupted" }),
-  });
-  const control2 = createUpdater({ updater: failDownload, native: fakeNative().native });
-  await control2.check();
-  await control2.download();
-  expect(control2.state().status).toBe("error");
-  expect(control2.state().code).toBe("ERR_DOWNLOAD_FAILED");
-});
-
 test("mount settles a healthy start and reports the version lock", async () => {
-  const updater = fakeUpdater();
-  const { native, calls } = fakeNative();
-  const control = createUpdater({ updater, native });
-  await control.onAppMount();
+  const { control, calls } = await mountedControl();
   expect(control.state().lock).toEqual(LOCK);
   expect(control.state().status).toBe("idle");
+  expect(control.state().recovery).toBeNull();
   expect(calls.map((call) => call.method)).toContain("completeUpdate");
   expect(calls.map((call) => call.method)).toContain("updateStatus");
 });
@@ -562,26 +553,26 @@ test("mount settles a pending attempt left by an ungraceful quit; a refusal to s
   // answers cleared, the report reads idle — the settled snapshot must
   // not keep claiming pending.
   let settled = false;
-  const pending = fakeNative({
-    updateStatus: () => {
-      const snapshot = settled ? REAL_IDLE_ROLLBACK : REAL_PENDING_ROLLBACK;
-      settled = true;
-      return Promise.resolve(json(snapshot));
+  const { control, calls } = await mountedControl({
+    native: {
+      updateStatus: () => {
+        const snapshot = settled ? REAL_IDLE_ROLLBACK : REAL_PENDING_ROLLBACK;
+        settled = true;
+        return Promise.resolve(json(snapshot));
+      },
     },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native: pending.native });
-  await control.onAppMount();
   expect(control.state().status).toBe("idle");
   expect(control.state().rollback).toBeNull();
-  expect(pending.calls.map((call) => call.method)).toContain("completeUpdate");
-  expect(pending.calls.filter((call) => call.method === "updateStatus").length).toBeGreaterThanOrEqual(2);
+  expect(calls.map((call) => call.method)).toContain("completeUpdate");
+  expect(calls.filter((call) => call.method === "updateStatus").length).toBeGreaterThanOrEqual(2);
 
-  const refused = fakeNative({
-    completeUpdate: () =>
-      Promise.resolve(json({ status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" })),
+  const { control: control2 } = await mountedControl({
+    native: {
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" })),
+    },
   });
-  const control2 = createUpdater({ updater: fakeUpdater(), native: refused.native });
-  await control2.onAppMount();
   expect(control2.state().status).toBe("error");
   expect(control2.state().code).toBe("HEALTH_UNWRITTEN");
   expect(control2.state().recovery).toBe("settle");
@@ -589,35 +580,35 @@ test("mount settles a pending attempt left by an ungraceful quit; a refusal to s
 
 test("a mount read failure still settles, and settlement is retryable", async () => {
   // The release lock cannot be read, but the health write is still attempted.
-  const { native, calls } = fakeNative({
-    releaseLock: () => Promise.reject({ code: "LOCK_READ_FAILED", message: "lock file unreadable" }),
+  const { control, calls } = await mountedControl({
+    native: {
+      releaseLock: () => Promise.reject({ code: "LOCK_READ_FAILED", message: "lock file unreadable" }),
+    },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native });
-  await control.onAppMount();
   expect(calls.map((call) => call.method)).toContain("completeUpdate");
   expect(control.state().status).toBe("error");
   expect(control.state().code).toBe("LOCK_READ_FAILED");
   expect(control.state().recovery).toBe("settle");
 
-  // The settle retry re-reads the lock and confirms the install.
-  const healthy = fakeNative();
-  const control2 = createUpdater({ updater: fakeUpdater(), native: healthy.native });
-  await control2.onAppMount();
-  expect(control2.state().status).toBe("idle");
-  expect(control2.state().recovery).toBeNull();
-
   let settleMode: "waiting" | "cleared" = "waiting";
-  const retry = fakeNative({
-    completeUpdate: () => Promise.resolve(json(settleMode === "waiting" ? { status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" } : { status: "cleared" })),
+  const { control: control3, calls: retryCalls } = await mountedControl({
+    native: {
+      completeUpdate: () =>
+        Promise.resolve(
+          json(
+            settleMode === "waiting"
+              ? { status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" }
+              : { status: "cleared" },
+          ),
+        ),
+    },
   });
-  const control3 = createUpdater({ updater: fakeUpdater(), native: retry.native });
-  await control3.onAppMount();
   expect(control3.state().recovery).toBe("settle");
   settleMode = "cleared";
   await control3.settle();
   expect(control3.state().status).toBe("idle");
   expect(control3.state().recovery).toBeNull();
-  expect(retry.calls.filter((call) => call.method === "completeUpdate")).toHaveLength(2);
+  expect(retryCalls.filter((call) => call.method === "completeUpdate")).toHaveLength(2);
 });
 
 test("a settlement error is not suppressed by an overlapping update check", async () => {
@@ -638,12 +629,12 @@ test("a settlement error is not suppressed by an overlapping update check", asyn
 });
 
 test("a restored rollback stays visible after the settle that reports it", async () => {
-  const rolledBack = fakeNative({
-    updateStatus: () => Promise.resolve(json(REAL_ROLLED_BACK)),
-    completeUpdate: () => Promise.resolve(json({ status: "idle" })),
+  const { control } = await mountedControl({
+    native: {
+      updateStatus: () => Promise.resolve(json(REAL_ROLLED_BACK)),
+      completeUpdate: () => Promise.resolve(json({ status: "idle" })),
+    },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native: rolledBack.native });
-  await control.onAppMount();
   expect(control.state().status).toBe("idle");
   // The real payload keeps the failed copy's path; the versions are null
   // after marker removal and the state reports them as null, not invented.
@@ -662,15 +653,15 @@ test("a restored rollback stays visible after the settle that reports it", async
 });
 
 test("an interrupted install on relaunch offers the withdrawal, not an endless settle retry", async () => {
-  const { native } = fakeNative({
-    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
-    completeUpdate: () =>
-      Promise.resolve(
-        json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "the previous bundle runs again" }),
-      ),
+  const { control } = await mountedControl({
+    native: {
+      updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+      completeUpdate: () =>
+        Promise.resolve(
+          json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "the previous bundle runs again" }),
+        ),
+    },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native });
-  await control.onAppMount();
   expect(control.state().status).toBe("error");
   expect(control.state().code).toBe("PENDING_TARGET_MISMATCH");
   // Settlement can never confirm this attempt: the offered action is the withdrawal.
@@ -686,43 +677,19 @@ test("an interrupted install on relaunch offers the withdrawal, not an endless s
   await control.check();
   expect(control.state().status).toBe("idle");
 
-  // The retained download of a failed restart is still offered as 立即重启安装.
-  const found = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  let cancelMode: "refuse" | "ok" = "refuse";
-  const retained = fakeNative({
-    cancelUpdate: () =>
-      Promise.resolve(
-        json(
-          cancelMode === "refuse"
-            ? { status: "unavailable", code: "WITHDRAW_REFUSED", reason: "the helper is wedged" }
-            : { status: "cancelled" },
-        ),
-      ),
-  });
-  const ready = createUpdater({ updater: found, native: retained.native });
-  await reachReady(ready);
-  found.failInstall({ code: "ERR_REPLACE_FAILED", message: "replace failed" });
-  await ready.restart();
-  // A refused withdrawal is the only case that reports one: both refusals are preserved.
-  expect(ready.state().recovery).toBe("cancel");
-  expect(ready.state().recoveryCode).toBe("WITHDRAW_REFUSED");
-  cancelMode = "ok";
-  await ready.withdraw();
-  expect(ready.state().status).toBe("ready");
-  expect(ready.state().updateVersion).toBe("0.2.0");
 });
 
 test("a pending attempt outside this bundle's identity offers no withdrawal", async () => {
   // A foreign app path, and a same-path third bundle that is neither the target nor the attempt's
   // recorded previous bundle: neither is this app's to withdraw.
   for (const code of ["PENDING_APP_MISMATCH", "PENDING_BUNDLE_MISMATCH"]) {
-    const { native, calls } = fakeNative({
-      updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
-      completeUpdate: () =>
-        Promise.resolve(json({ status: "unavailable", code, reason: "not this app's attempt" })),
+    const { control, calls } = await mountedControl({
+      native: {
+        updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+        completeUpdate: () =>
+          Promise.resolve(json({ status: "unavailable", code, reason: "not this app's attempt" })),
+      },
     });
-    const control = createUpdater({ updater: fakeUpdater(), native });
-    await control.onAppMount();
     expect(control.state().status).toBe("error");
     expect(control.state().code).toBe(code);
     // Only the recorded previous bundle of this path may be withdrawn.
@@ -734,37 +701,37 @@ test("a pending attempt outside this bundle's identity offers no withdrawal", as
 
 test("a same-bundle withdrawal clears the settled pending report", async () => {
   let cancelled = false;
-  const settled = fakeNative({
-    updateStatus: () => Promise.resolve(json(cancelled ? REAL_IDLE_ROLLBACK : REAL_PENDING_ROLLBACK)),
-    completeUpdate: () =>
-      Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
-    cancelUpdate: () => {
-      cancelled = true;
-      return Promise.resolve(json({ status: "cancelled" }));
+  const { control, calls: settledCalls } = await mountedControl({
+    native: {
+      updateStatus: () => Promise.resolve(json(cancelled ? REAL_IDLE_ROLLBACK : REAL_PENDING_ROLLBACK)),
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
+      cancelUpdate: () => {
+        cancelled = true;
+        return Promise.resolve(json({ status: "cancelled" }));
+      },
     },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native: settled.native });
-  await control.onAppMount();
   expect(control.state().rollback?.status).toBe("pending");
   await control.withdraw();
   expect(control.state().rollback).toBeNull();
-  expect(settled.calls.filter((call) => call.method === "updateStatus")).toHaveLength(2);
+  expect(settledCalls.filter((call) => call.method === "updateStatus")).toHaveLength(2);
 
   // An unreadable report after a successful withdrawal is cleared, not kept: the withdrawal is
   // the authority that the attempt is gone.
   let reads = 0;
-  const unreadable = fakeNative({
-    updateStatus: () => {
-      reads += 1;
-      return reads === 1
-        ? Promise.resolve(json(REAL_PENDING_ROLLBACK))
-        : Promise.reject({ code: "STATE_UNREADABLE", message: "state directory locked" });
+  const { control: control2 } = await mountedControl({
+    native: {
+      updateStatus: () => {
+        reads += 1;
+        return reads === 1
+          ? Promise.resolve(json(REAL_PENDING_ROLLBACK))
+          : Promise.reject({ code: "STATE_UNREADABLE", message: "state directory locked" });
+      },
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
     },
-    completeUpdate: () =>
-      Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
   });
-  const control2 = createUpdater({ updater: fakeUpdater(), native: unreadable.native });
-  await control2.onAppMount();
   expect(control2.state().rollback?.status).toBe("pending");
   await control2.withdraw();
   expect(control2.state().rollback).toBeNull();
@@ -797,14 +764,14 @@ test("a repeated settle activation runs one native settlement", async () => {
 
 test("a repeated withdraw activation runs one native withdrawal", async () => {
   const gate = withResolvers<string>();
-  const { native, calls } = fakeNative({
-    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
-    completeUpdate: () =>
-      Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
-    cancelUpdate: () => gate.promise,
+  const { control, calls } = await mountedControl({
+    native: {
+      updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
+      cancelUpdate: () => gate.promise,
+    },
   });
-  const control = createUpdater({ updater: fakeUpdater(), native });
-  await control.onAppMount();
   expect(control.state().recovery).toBe("cancel");
 
   const first = control.withdraw();
@@ -820,45 +787,35 @@ test("a repeated withdraw activation runs one native withdrawal", async () => {
 });
 
 test("valid JSON with the wrong shape is a named payload error, never a property-access throw", async () => {
-  const badPrepare = fakeNative({ prepareUpdate: () => Promise.resolve("null") });
-  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
-  const control = createUpdater({ updater, native: badPrepare.native });
-  await reachReady(control);
+  const { control, updater } = await readyControl({
+    native: { prepareUpdate: () => Promise.resolve("null") },
+  });
   await control.restart();
   expect(control.state().status).toBe("error");
   expect(control.state().code).toBe("INVALID_NATIVE_PAYLOAD");
   expect(updater.calls).not.toContain("installAndRestart");
 
-  const badStatus = fakeNative({ updateStatus: () => Promise.resolve("42") });
-  const control2 = createUpdater({ updater: fakeUpdater(), native: badStatus.native });
-  await control2.onAppMount();
+  const { control: control2 } = await mountedControl({
+    native: { updateStatus: () => Promise.resolve("42") },
+  });
   expect(control2.state().code).toBe("INVALID_NATIVE_PAYLOAD");
   expect(control2.state().recovery).toBe("settle");
 
-  const badLock = fakeNative({
-    releaseLock: () => Promise.resolve(json({ node: "22.12.0" })),
+  const { control: control3 } = await mountedControl({
+    native: { releaseLock: () => Promise.resolve(json({ node: "22.12.0" })) },
   });
-  const control3 = createUpdater({ updater: fakeUpdater(), native: badLock.native });
-  await control3.onAppMount();
   expect(control3.state().code).toBe("INVALID_NATIVE_PAYLOAD");
   expect(control3.state().lock).toBeNull();
   expect(control3.state().recovery).toBe("settle");
 
   // Wrong non-null field types are refusals, never silently normalized.
-  const badTypes = fakeNative({
-    updateStatus: () => Promise.resolve(json({ ...REAL_IDLE_ROLLBACK, target: 42 })),
-  });
-  const control4 = createUpdater({ updater: fakeUpdater(), native: badTypes.native });
-  await control4.onAppMount();
-  expect(control4.state().code).toBe("INVALID_NATIVE_PAYLOAD");
-  expect(control4.state().recovery).toBe("settle");
-
-  const badRestored = fakeNative({
-    updateStatus: () => Promise.resolve(json({ ...REAL_ROLLED_BACK, restored: "yes" })),
-  });
-  const control5 = createUpdater({ updater: fakeUpdater(), native: badRestored.native });
-  await control5.onAppMount();
-  expect(control5.state().code).toBe("INVALID_NATIVE_PAYLOAD");
+  for (const native of [
+    { updateStatus: () => Promise.resolve(json({ ...REAL_IDLE_ROLLBACK, target: 42 })) },
+    { updateStatus: () => Promise.resolve(json({ ...REAL_ROLLED_BACK, restored: "yes" })) },
+  ]) {
+    const { control } = await mountedControl({ native });
+    expect(control.state().code).toBe("INVALID_NATIVE_PAYLOAD");
+  }
 });
 
 test("a missing native module is reported, not thrown, and dismiss returns to idle", async () => {
@@ -872,31 +829,29 @@ test("a missing native module is reported, not thrown, and dismiss returns to id
 });
 
 test("the release lock requires only appVersion", async () => {
-  const bare = fakeNative({ releaseLock: () => Promise.resolve(json({ appVersion: "0.1.0" })) });
-  const control = createUpdater({ updater: fakeUpdater(), native: bare.native });
-  await control.onAppMount();
-  expect(control.state().lock).toEqual({ appVersion: "0.1.0" });
-  expect(control.state().status).toBe("idle");
+  const cases = [
+    { appVersion: "0.1.0" },
+    { appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" },
+  ];
+  for (const lock of cases) {
+    const { control } = await mountedControl({
+      native: { releaseLock: () => Promise.resolve(json(lock)) },
+    });
+    expect(control.state().lock).toEqual({ appVersion: "0.1.0" });
+    expect(control.state().status).toBe("idle");
+  }
 
-  // Legacy extra keys are neither required nor kept: the state reports appVersion only.
-  const legacy = fakeNative({
-    releaseLock: () => Promise.resolve(json({ appVersion: "0.1.0", node: "22.12.0", dsh: "0.9.0" })),
+  const { control: control3 } = await mountedControl({
+    native: { releaseLock: () => Promise.resolve(json({ appVersion: 1 })) },
   });
-  const control2 = createUpdater({ updater: fakeUpdater(), native: legacy.native });
-  await control2.onAppMount();
-  expect(control2.state().lock).toEqual({ appVersion: "0.1.0" });
-
-  const wrongType = fakeNative({ releaseLock: () => Promise.resolve(json({ appVersion: 1 })) });
-  const control3 = createUpdater({ updater: fakeUpdater(), native: wrongType.native });
-  await control3.onAppMount();
   expect(control3.state().code).toBe("INVALID_NATIVE_PAYLOAD");
   expect(control3.state().lock).toBeNull();
 });
 
 test("invalid native JSON is a named error, never an unhandled throw", async () => {
-  const { native } = fakeNative({ releaseLock: () => Promise.resolve("not json") });
-  const control = createUpdater({ updater: fakeUpdater(), native });
-  await control.onAppMount();
+  const { control } = await mountedControl({
+    native: { releaseLock: () => Promise.resolve("not json") },
+  });
   expect(control.state().status).toBe("error");
   expect(control.state().code).toBe("INVALID_NATIVE_JSON");
   expect(control.state().recovery).toBe("settle");

@@ -51,6 +51,10 @@ interface UpdateManifest {
   readonly platforms: Record<string, { readonly sha256: string; readonly size: number }>;
 }
 
+function readJson<T>(path: string): T {
+  return JSON.parse(readFileSync(path, "utf8")) as T;
+}
+
 function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
@@ -65,15 +69,9 @@ function files(dir: string): string[] {
  * comparison.
  */
 const EXPECTED_FILES = [
-  "Contents/Info.plist",
-  "Contents/MacOS/MorningStarFactory",
-  "Contents/Resources/AppIcon.icns",
-  "Contents/Resources/nsh/app.json",
-  "Contents/Resources/nsh/assets/assets/status-helmet.svg",
-  "Contents/Resources/nsh/assets/nsh-updater.json",
-  "Contents/Resources/nsh/bundle.nshc",
-  "Contents/Resources/nsh/capabilities.json",
-  "Contents/_CodeSignature/CodeResources",
+  "Contents/Info.plist", "Contents/MacOS/MorningStarFactory", "Contents/Resources/AppIcon.icns",
+  "Contents/Resources/nsh/app.json", "Contents/Resources/nsh/assets/assets/status-helmet.svg", "Contents/Resources/nsh/assets/nsh-updater.json",
+  "Contents/Resources/nsh/bundle.nshc", "Contents/Resources/nsh/capabilities.json", "Contents/_CodeSignature/CodeResources",
 ];
 
 describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
@@ -91,12 +89,8 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
     );
     expect(macho).toEqual(["Contents/MacOS/MorningStarFactory"]);
 
-    for (const name of [
-      "Contents/Resources/nsh/app.json",
-      "Contents/Resources/nsh/capabilities.json",
-      "Contents/Resources/nsh/assets/nsh-updater.json",
-    ]) {
-      expect(() => JSON.parse(readFileSync(join(APP, name), "utf8"))).not.toThrow();
+    for (const name of ["Contents/Resources/nsh/app.json", "Contents/Resources/nsh/capabilities.json", "Contents/Resources/nsh/assets/nsh-updater.json"]) {
+      expect(() => readJson(join(APP, name))).not.toThrow();
     }
     for (const name of ["Contents/Info.plist", "Contents/_CodeSignature/CodeResources"]) {
       execFileSync("/usr/bin/plutil", ["-lint", join(APP, name)]);
@@ -111,10 +105,10 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
   });
 
   it("carries the updater config and public key a release is verified with", () => {
-    const manifest = JSON.parse(readFileSync(join(DESKTOP, "nsh.json"), "utf8")) as DesktopManifest;
-    const updater = JSON.parse(readFileSync(join(RESOURCES, "assets/nsh-updater.json"), "utf8")) as PackagedUpdater;
-    const app = JSON.parse(readFileSync(join(RESOURCES, "app.json"), "utf8")) as { readonly version: string };
-    const lock = JSON.parse(readFileSync(join(DESKTOP, "../../packages/hub/src/release-lock.json"), "utf8")) as { readonly appVersion: string };
+    const manifest = readJson<DesktopManifest>(join(DESKTOP, "nsh.json"));
+    const updater = readJson<PackagedUpdater>(join(RESOURCES, "assets/nsh-updater.json"));
+    const app = readJson<{ readonly version: string }>(join(RESOURCES, "app.json"));
+    const lock = readJson<{ readonly appVersion: string }>(join(DESKTOP, "../../packages/hub/src/release-lock.json"));
 
     expect(updater).toEqual({
       id: manifest.id,
@@ -135,7 +129,7 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
   });
 
   it(`generates a signed manifest keyed by macos-${ARCH} from the packaged archive`, async () => {
-    const manifest = JSON.parse(readFileSync(join(DESKTOP, "nsh.json"), "utf8")) as DesktopManifest;
+    const manifest = readJson<DesktopManifest>(join(DESKTOP, "nsh.json"));
     const archive = join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${ARCH}.tar.gz`);
     expect(existsSync(archive)).toBe(true);
 
@@ -149,33 +143,18 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
       mkdirSync(entry);
       copyFileSync(join(DESKTOP, "App.tsx"), join(entry, "App.tsx"));
       const publicKey = readFileSync(join(temp, "test.pub"), "utf8").trim();
-      writeFileSync(
-        join(entry, "nsh.json"),
-        JSON.stringify({ ...manifest, updater: { ...manifest.updater, publicKey } }, null, 2),
-      );
+      writeFileSync(join(entry, "nsh.json"), JSON.stringify({ ...manifest, updater: { ...manifest.updater, publicKey } }, null, 2));
       const notes = join(temp, "notes.md");
       writeFileSync(notes, `- Test notes for ${manifest.version}\n`);
       const out = join(temp, "out");
-      await execFileAsync(
-        "nsh",
-        [
-          "update-manifest",
-          archive,
-          "--entry",
-          entry,
-          "--notes",
-          notes,
-          "--base-url",
-          `https://github.com/btspoony/mstar-factory/releases/download/v${manifest.version}`,
-          "--key",
-          join(temp, "test.secret"),
-          "-o",
-          out,
-        ],
-        { cwd: ROOT },
-      );
+      const args = [
+        "update-manifest", archive, "--entry", entry, "--notes", notes,
+        "--base-url", `https://github.com/btspoony/mstar-factory/releases/download/v${manifest.version}`,
+        "--key", join(temp, "test.secret"), "-o", out,
+      ];
+      await execFileAsync("nsh", args, { cwd: ROOT });
 
-      const generated = JSON.parse(readFileSync(join(out, "latest.json"), "utf8")) as UpdateManifest;
+      const generated = readJson<UpdateManifest>(join(out, "latest.json"));
       // Only the archive's platform key exists; a `uname -m` name would break updater lookup.
       expect(Object.keys(generated.platforms)).toEqual([`macos-${ARCH}`]);
       const platform = generated.platforms[`macos-${ARCH}`];
@@ -188,7 +167,7 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
   }, 120_000);
 
   it("keeps the TSX capabilities", () => {
-    expect(JSON.parse(readFileSync(join(RESOURCES, "capabilities.json"), "utf8"))).toEqual({
+    expect(readJson(join(RESOURCES, "capabilities.json"))).toEqual({
       network: { hosts: [], http: [] },
       process: { execute: [], exit: false, env: [] },
       fs: { read: ["${dataDir}"], write: ["${dataDir}"] },

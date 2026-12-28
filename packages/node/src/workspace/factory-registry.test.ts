@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { factoryId, type Factory } from "../domain/index.js";
 import { isRegisteredFactory, readFactories, writeFactory } from "./factory-registry.js";
 import { openLeaseDb, type LeaseDb } from "./lease.js";
-import { openStore } from "./store-runtime.js";
+import { openStore, type StoreConnection } from "./store-runtime.js";
 
 const dirs: string[] = [];
 const openDbs: LeaseDb[] = [];
@@ -14,6 +14,20 @@ async function newStateDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-factory-registry-"));
   dirs.push(dir);
   return dir;
+}
+
+/** Opens a raw hub-state handle outside the lease and registry modules. */
+function rawStore(dir: string): StoreConnection {
+  return openStore(join(dir, "hub-state.sqlite"));
+}
+
+async function captureFailure(run: () => Promise<unknown>): Promise<Error | undefined> {
+  try {
+    await run();
+  } catch (cause) {
+    return cause as Error;
+  }
+  return undefined;
 }
 
 async function open(dir: string): Promise<LeaseDb> {
@@ -36,7 +50,7 @@ function writeLegacyRegistry(
   dir: string,
   rows: readonly (readonly [string, string, string | null, "running" | "sleeping"])[],
 ): void {
-  const connection = openStore(join(dir, "hub-state.sqlite"));
+  const connection = rawStore(dir);
   connection.exec(LEGACY_SCHEMA);
   const insert = connection.prepare(
     "INSERT INTO factories (factory_id, name, charter_path, run_state) VALUES (?, ?, ?, ?)",
@@ -88,19 +102,11 @@ describe("factory registry", () => {
     ]);
     // The upgraded table carries the current key: later factories take their place after these.
     writeFactory(upgraded, factory({ id: factoryId("factory-0"), name: "Cell Zero" }));
-    expect(readFactories(upgraded).map((entry) => entry.id)).toEqual([
-      "factory-z",
-      "factory-a",
-      "factory-0",
-    ]);
+    expect(readFactories(upgraded).map((entry) => entry.id)).toEqual(["factory-z", "factory-a", "factory-0"]);
     upgraded.close();
 
     // A second open finds the current shape and changes nothing.
-    expect(readFactories(await open(dir)).map((entry) => entry.id)).toEqual([
-      "factory-z",
-      "factory-a",
-      "factory-0",
-    ]);
+    expect(readFactories(await open(dir)).map((entry) => entry.id)).toEqual(["factory-z", "factory-a", "factory-0"]);
   });
 
   it("replaces one factory's row and keeps creation order", async () => {
@@ -118,23 +124,14 @@ describe("factory registry", () => {
   it("closes the handle and keeps the original error when the upgrade cannot read the legacy table", async () => {
     const dir = await newStateDir();
     // Drifted from the four released columns: the rebuild's copy cannot resolve `charter_path`.
-    const legacy = openStore(join(dir, "hub-state.sqlite"));
+    const legacy = rawStore(dir);
     legacy.exec(`
-      CREATE TABLE factories (
-        factory_id TEXT PRIMARY KEY,
-        name       TEXT NOT NULL,
-        run_state  TEXT NOT NULL
-      );
+      CREATE TABLE factories (factory_id TEXT PRIMARY KEY, name TEXT NOT NULL, run_state TEXT NOT NULL);
       INSERT INTO factories (factory_id, name, run_state) VALUES ('factory-a', 'Cell Alpha', 'running');
     `);
     legacy.close();
 
-    let failure: Error | undefined;
-    try {
-      await openLeaseDb(dir, openStore);
-    } catch (cause) {
-      failure = cause as Error;
-    }
+    const failure = await captureFailure(() => openLeaseDb(dir, openStore));
     expect(failure?.message).toMatch(/no such column: charter_path/);
     // Not the `cannot rollback - no transaction is active` an unguarded rollback would substitute.
     expect(failure?.message).not.toMatch(/rollback/);
@@ -143,12 +140,10 @@ describe("factory registry", () => {
     expect(await readdir(dir)).toEqual(["hub-state.sqlite"]);
 
     // The failed upgrade rolled back: the legacy table and its row are untouched.
-    const kept = openStore(join(dir, "hub-state.sqlite"));
-    const columns = kept
-      .prepare("SELECT name FROM pragma_table_info('factories')")
-      .all()
-      .map((column) => column.name);
-    expect(columns).toEqual(["factory_id", "name", "run_state"]);
+    const kept = rawStore(dir);
+    expect(kept.prepare("SELECT name FROM pragma_table_info('factories')").all().map((column) => column.name)).toEqual([
+      "factory_id", "name", "run_state",
+    ]);
     expect(kept.prepare("SELECT COUNT(*) AS rows FROM factories").get()).toEqual({ rows: 1 });
     kept.close();
   });
@@ -163,11 +158,8 @@ describe("factory registry", () => {
     // in reverse physical order and take fresh rowids, while `seq` alone says when they were made.
     db.connection.exec(`
       CREATE TABLE factories_rebuilt (
-        factory_id   TEXT NOT NULL UNIQUE,
-        name         TEXT NOT NULL,
-        charter_path TEXT,
-        run_state    TEXT NOT NULL CHECK (run_state IN ('running', 'sleeping')),
-        seq          INTEGER NOT NULL
+        factory_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, charter_path TEXT,
+        run_state TEXT NOT NULL CHECK (run_state IN ('running', 'sleeping')), seq INTEGER NOT NULL
       );
       INSERT INTO factories_rebuilt (factory_id, name, charter_path, run_state, seq)
         SELECT factory_id, name, charter_path, run_state, seq FROM factories ORDER BY factory_id DESC;
@@ -175,11 +167,9 @@ describe("factory registry", () => {
       ALTER TABLE factories_rebuilt RENAME TO factories;
     `);
 
-    expect(readFactories(db)).toEqual([
-      { id: "factory-1", name: "Cell One", charterPath: null, runState: "running" },
-      { id: "factory-2", name: "Cell Two", charterPath: null, runState: "running" },
-      { id: "factory-3", name: "Cell Three", charterPath: null, runState: "running" },
-    ]);
+    expect(readFactories(db).map((entry) => entry.name)).toEqual(["Cell One", "Cell Two", "Cell Three"]);
+    expect(readFactories(db).map((entry) => entry.id)).toEqual(["factory-1", "factory-2", "factory-3"]);
+    expect(readFactories(db).every((entry) => entry.charterPath === null && entry.runState === "running")).toBe(true);
   });
 });
 
@@ -188,7 +178,7 @@ describe("registry membership", () => {
     const dir = await newStateDir();
     expect(isRegisteredFactory(dir, "factory-1", openStore)).toEqual({ ok: true, value: false });
 
-    const unshaped = openStore(join(dir, "hub-state.sqlite"));
+    const unshaped = rawStore(dir);
     unshaped.exec("CREATE TABLE other (x TEXT)");
     unshaped.close();
 
@@ -210,23 +200,22 @@ describe("registry membership", () => {
 
     // A regular file as the state directory resolves, but probing its database fails with ENOTDIR:
     // an access error, never proof that nothing is registered.
-    const notADirectory = await newStateDir();
-    const stateFile = join(notADirectory, "state-file");
+    const stateFile = join(await newStateDir(), "state-file");
     await writeFile(stateFile, "");
     const misdirected = isRegisteredFactory(stateFile, "factory-1", openStore);
     expect(misdirected.ok).toBe(false);
     if (!misdirected.ok) {
-      expect(misdirected.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
-      expect(misdirected.error.message).toBe("The Hub registry could not be read");
+      expect(misdirected.error).toMatchObject({
+        code: "FACTORY_REGISTRY_UNAVAILABLE", message: "The Hub registry could not be read",
+      });
     }
 
     // A table whose columns drifted from the registry schema fails the membership query.
     const unreadable = await newStateDir();
-    const drifted = openStore(join(unreadable, "hub-state.sqlite"));
+    const drifted = rawStore(unreadable);
     drifted.exec("CREATE TABLE factories (junk TEXT)");
     drifted.close();
     const unread = isRegisteredFactory(unreadable, "factory-1", openStore);
-    expect(unread.ok).toBe(false);
-    if (!unread.ok) expect(unread.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
+    expect(unread).toMatchObject({ ok: false, error: { code: "FACTORY_REGISTRY_UNAVAILABLE" } });
   });
 });

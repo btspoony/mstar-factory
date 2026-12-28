@@ -36,7 +36,7 @@ const EXPECTED: readonly (readonly [string, string, readonly string[]])[] = [
   ["prime-agent", "Prime Agent", ["acp"]],
 ];
 
-test("the registry carries all 26 official entries in contract order with exact transport facts", () => {
+test("the registry carries all 26 official entries in contract order with exact transport facts and labels", () => {
   expect(AGENT_CATALOG).toHaveLength(26);
   expect(AGENT_CATALOG.map((entry) => entry.entry)).toEqual(EXPECTED.map(([entry]) => entry));
   EXPECTED.forEach(([entry, name, transports], index) => {
@@ -44,23 +44,23 @@ test("the registry carries all 26 official entries in contract order with exact 
     expect(AGENT_CATALOG[index].transportLabel.length).toBeGreaterThan(0);
     expect(AGENT_CATALOG[index].guidance.length).toBeGreaterThan(0);
   });
-});
 
-test("protocol labels stay accurate and never mislabel Claude Code, Codex or Pi as ACP", () => {
   const labels = Object.fromEntries(AGENT_CATALOG.map((entry) => [entry.entry, entry.transportLabel]));
-  expect(labels.claude).toBe("原生 SDK");
-  expect(labels.codex).toBe("原生 SDK");
-  expect(labels.dsh).toBe("原生 SDK / ACP");
-  expect(labels.omp).toBe("ACP / RPC / Headless");
-  expect(labels.pi).toBe("RPC");
-  expect(labels.opencode).toBe("ACP");
-  expect(labels["cursor-agent"]).toBe("ACP");
+  expect(labels).toMatchObject({
+    claude: "原生 SDK",
+    codex: "原生 SDK",
+    dsh: "原生 SDK / ACP",
+    omp: "ACP / RPC / Headless",
+    pi: "RPC",
+    opencode: "ACP",
+    "cursor-agent": "ACP",
+  });
   for (const entry of ["claude", "codex", "pi", "omp"]) {
     expect(labels[entry]).not.toBe("ACP");
   }
 });
 
-test("the curated six keep the owner-confirmed order and official names", () => {
+test("the curated six keep the owner-confirmed order and lookup helpers resolve official names", () => {
   expect(POPULAR_ENTRIES).toEqual(["claude", "codex", "dsh", "opencode", "kimi", "cursor-agent"]);
   expect(POPULAR_AGENTS.map((entry) => entry.name)).toEqual([
     "Claude Code",
@@ -70,9 +70,6 @@ test("the curated six keep the owner-confirmed order and official names", () => 
     "Kimi Code",
     "Cursor Agent",
   ]);
-});
-
-test("lookup helpers resolve official names and fall back to the entry id", () => {
   expect(agentByEntry("claude")?.name).toBe("Claude Code");
   expect(agentByEntry("missing")).toBeUndefined();
   expect(agentName("cursor-agent")).toBe("Cursor Agent");
@@ -81,10 +78,7 @@ test("lookup helpers resolve official names and fall back to the entry id", () =
 
 test("the catalog carries no host paths, credential requests or forbidden terminology", () => {
   const text = JSON.stringify(AGENT_CATALOG);
-  expect(text).not.toContain("/Users/");
-  expect(text).not.toContain("/tmp/");
-  expect(text).not.toContain("API Key");
-  expect(text).not.toContain("Agents Hub");
-  expect(text).not.toContain("大脑");
-  expect(text).not.toContain("Foreman 脑");
+  for (const forbidden of ["/Users/", "/tmp/", "API Key", "Agents Hub", "大脑", "Foreman 脑"]) {
+    expect(text).not.toContain(forbidden);
+  }
 });

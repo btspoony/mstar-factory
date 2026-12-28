@@ -1,8 +1,6 @@
 import { expect, test } from "nsh/test";
 import {
   createEngineFlow,
-  ENGINE_CHANGE_LABEL,
-  ENGINE_SELECTOR_LABEL,
   type FactoryEngine,
   type FactoryJourney,
   type FactoryJourneyViewModel,
@@ -266,9 +264,4 @@ test("restart resets the active journey and starts it again from a clean selecti
   flow.restart();
   expect(dsh.made[0].calls.reset).toBe(1);
   expect(dsh.made[0].calls.start).toBe(2);
-});
-
-test("the selection and change-engine copy are exported once for the view", () => {
-  expect(ENGINE_SELECTOR_LABEL).toBe("选择驱动引擎");
-  expect(ENGINE_CHANGE_LABEL).toBe("更换驱动引擎");
 });

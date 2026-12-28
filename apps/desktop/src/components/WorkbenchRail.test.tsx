@@ -11,10 +11,7 @@ const NARROW = { platform: "macos", width: 720, height: 560 } as const;
 
 async function openConsole(size: { platform: "macos"; width: number; height: number } = WIDE) {
   const app = await open(ENTRY, size);
-  await app.waitUntil(
-    () => app.shows("id:workbench-rail") && app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"),
-    { timeout: 15000 },
-  );
+  await app.waitUntil(() => app.shows("id:workbench-rail") && app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), { timeout: 15000 });
   return app;
 }
 
@@ -93,10 +90,7 @@ test("56px pure-icon rail renders ordered groups, active bar, labels, and hover 
   expect(app.shows("id:rail-active-bar-repos")).toBe(false);
 
   await app.hover("id:rail-item-repos");
-  await app.waitUntil(
-    () => app.shows("id:rail-tooltip-repos") || app.texts().includes("项目与仓库"),
-    { timeout: 5000 },
-  );
+  await app.waitUntil(() => app.shows("id:rail-tooltip-repos") || app.texts().includes("项目与仓库"), { timeout: 5000 });
 });
 
 test("rail selection switches modules, updates active highlight, and toggles pet popover", async () => {

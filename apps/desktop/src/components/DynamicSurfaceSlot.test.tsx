@@ -29,28 +29,17 @@ test("Full 12-component board renders with 0-Token Live-Ref hydration and live s
   await app.press("id:mode-full");
   await app.waitUntil(() => app.shows("id:openui-board-surf-full"), { timeout: 15000 });
 
-  expect(app.shows("id:openui-liveref-pill-surf-full")).toBe(true);
-  expect(app.shows("id:openui-warnings-surf-full")).toBe(true);
-  expect(app.shows("id:openui-metric-strip")).toBe(true);
-  expect(app.shows("id:openui-split-grid")).toBe(true);
-  expect(app.shows("id:openui-factory-live-mstar")).toBe(true);
-  expect(app.shows("id:openui-mind-card-mstar")).toBe(true);
-  expect(app.shows("id:openui-compare-table")).toBe(true);
-  expect(app.shows("id:openui-decision-card-card-l2-1")).toBe(true);
-  expect(app.shows("id:openui-checklist")).toBe(true);
-  expect(app.shows("id:openui-timeline")).toBe(true);
-  expect(app.shows("id:openui-callout-info")).toBe(true);
-  expect(app.shows("id:openui-artifact-link-mstar_view")).toBe(true);
-  expect(app.shows("id:openui-action-bar")).toBe(true);
+  for (const id of [
+    "id:openui-liveref-pill-surf-full", "id:openui-warnings-surf-full", "id:openui-metric-strip",
+    "id:openui-split-grid", "id:openui-factory-live-mstar", "id:openui-mind-card-mstar",
+    "id:openui-compare-table", "id:openui-decision-card-card-l2-1", "id:openui-checklist",
+    "id:openui-timeline", "id:openui-callout-info", "id:openui-artifact-link-mstar_view", "id:openui-action-bar",
+  ]) expect(app.shows(id)).toBe(true);
 
   const initialBody = app.texts().join("\n");
-  expect(initialBody).toContain("Live-Ref · 0 Token");
-  expect(initialBody).toContain("已拦截 1 项不安全或越界内容");
-  expect(initialBody).toContain("待确认");
-  expect(initialBody).toContain("03:12");
-  expect(initialBody).toContain("rev 7");
-  expect(initialBody).toContain("仅使用语义令牌");
-  expect(initialBody).toContain("无预选默认项");
+  for (const text of ["Live-Ref · 0 Token", "已拦截 1 项不安全或越界内容", "待确认", "03:12", "rev 7", "仅使用语义令牌", "无预选默认项"]) {
+    expect(initialBody).toContain(text);
+  }
   expect(initialBody).not.toContain("LLM旧值");
   expect(initialBody).not.toContain("99:99");
   for (const banned of FORBIDDEN_COPY) {
@@ -61,9 +50,7 @@ test("Full 12-component board renders with 0-Token Live-Ref hydration and live s
   await app.press("id:bump-live");
   await app.waitUntil(() => app.texts().join("\n").includes("09:45"), { timeout: 10000 });
   const updatedBody = app.texts().join("\n");
-  expect(updatedBody).toContain("运行中");
-  expect(updatedBody).toContain("rev 12");
-  expect(updatedBody).toContain("活跃 Worker 4");
+  for (const text of ["运行中", "rev 12", "活跃 Worker 4"]) expect(updatedBody).toContain(text);
 });
 
 test("DecisionCard enforces zero preselection and switches to resolved state on live sync", async () => {

@@ -36,39 +36,21 @@ const alarm = (
 });
 
 test("frameActivity maps all five frame kinds, with status failed as a plain info row", () => {
-  expect(frameActivity({ kind: "text", text: "你好" }, "14:01")).toEqual({
-    kind: "text",
-    at: "14:01",
-    summary: "你好",
-  });
-  expect(frameActivity({ kind: "thought", text: "核对范围" }, "14:02")).toEqual({
-    kind: "thought",
-    at: "14:02",
-    summary: "思考：核对范围",
-  });
-  expect(
-    frameActivity({ kind: "tool_call", callId: "c1", name: "rg" }, "14:03"),
-  ).toEqual({
-    kind: "tool_call",
-    at: "14:03",
-    summary: "调用工具：rg",
-  });
-  expect(
-    frameActivity(
+  const cases = [
+    [{ kind: "text", text: "你好" }, "14:01", "text", "你好"],
+    [{ kind: "thought", text: "核对范围" }, "14:02", "thought", "思考：核对范围"],
+    [{ kind: "tool_call", callId: "c1", name: "rg" }, "14:03", "tool_call", "调用工具：rg"],
+    [
       { kind: "tool_call_update", callId: "c1", status: "completed" },
       "14:04",
-    ),
-  ).toEqual({
-    kind: "tool_call_update",
-    at: "14:04",
-    summary: "工具结果：completed",
-  });
-  const failedStatus = frameActivity({ kind: "status", status: "failed" }, "14:05");
-  expect(failedStatus).toEqual({
-    kind: "status",
-    at: "14:05",
-    summary: "状态：failed",
-  });
+      "tool_call_update",
+      "工具结果：completed",
+    ],
+    [{ kind: "status", status: "failed" }, "14:05", "status", "状态：failed"],
+  ] as const;
+  for (const [frame, at, kind, summary] of cases) {
+    expect(frameActivity(frame, at)).toEqual({ kind, at, summary });
+  }
 });
 
 test("alarmDecision maps an alarm to one explicit acknowledge option", () => {
@@ -181,14 +163,18 @@ test("petAggregate and petActivityFor cover needs-attention, working and idle", 
 });
 
 test("isTerminalWorkerState matches the canonical 3-state terminal set case-insensitively", () => {
-  expect(isTerminalWorkerState("finished")).toBe(true);
-  expect(isTerminalWorkerState("exited")).toBe(true);
-  expect(isTerminalWorkerState("closed")).toBe(true);
-  expect(isTerminalWorkerState("FINISHED")).toBe(true);
-  expect(isTerminalWorkerState("Exited")).toBe(true);
-  expect(isTerminalWorkerState("done")).toBe(false);
-  expect(isTerminalWorkerState("working")).toBe(false);
-  expect(isTerminalWorkerState("idle")).toBe(false);
+  for (const [state, expected] of [
+    ["finished", true],
+    ["exited", true],
+    ["closed", true],
+    ["FINISHED", true],
+    ["Exited", true],
+    ["done", false],
+    ["working", false],
+    ["idle", false],
+  ] as const) {
+    expect(isTerminalWorkerState(state)).toBe(expected);
+  }
 });
 
 test("workerActivityFor counts active workers and petActivityFor prefers attention then workers", () => {
@@ -211,25 +197,17 @@ test("workerActivityFor counts active workers and petActivityFor prefers attenti
 });
 
 test("workerProfileForEngine maps the closed whitelist and returns null for unknown or missing engines", () => {
-  expect(workerProfileForEngine("omp")).toBe("omp");
-  expect(workerProfileForEngine("codex")).toBe("codex");
-  expect(workerProfileForEngine("claude")).toBe("claude");
-  expect(workerProfileForEngine("dsh")).toBe("dsh");
-  expect(workerProfileForEngine("pi")).toBe("pi");
-  expect(workerProfileForEngine("opencode")).toBe("opencode");
-  expect(workerProfileForEngine("unknown")).toBeNull();
-  expect(workerProfileForEngine("")).toBeNull();
-  expect(workerProfileForEngine("__proto__")).toBeNull();
-  expect(workerProfileForEngine("toString")).toBeNull();
-  expect(workerProfileForEngine(null)).toBeNull();
-  expect(workerProfileForEngine(undefined)).toBeNull();
+  for (const profile of ["omp", "codex", "claude", "dsh", "pi", "opencode"]) {
+    expect(workerProfileForEngine(profile)).toBe(profile);
+  }
+  for (const unknown of ["unknown", "", "__proto__", "toString", null, undefined]) {
+    expect(workerProfileForEngine(unknown)).toBeNull();
+  }
 });
 
 test("factoryRefusalText maps codes to calm Chinese messages without raw code or path leakage", () => {
   expect(factoryRefusalText("REPO_INVALID")).toBe("无法挂载：不是 Git 仓库根目录");
   expect(factoryRefusalText("LABEL_MISMATCH")).toContain("标签");
   expect(factoryRefusalText("GITIGNORE_MISSING_MSTAR")).toContain(".mstar/");
-  const unknown = factoryRefusalText("/tmp/secret-path FAILED");
-  expect(unknown).toBe("操作未完成，请稍后重试");
-  expect(unknown).not.toContain("secret");
+  expect(factoryRefusalText("/tmp/secret-path FAILED")).toBe("操作未完成，请稍后重试");
 });
