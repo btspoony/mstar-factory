@@ -282,6 +282,20 @@ fn set_hc_terminal_labels_whitelists_labels_and_records_argv() {
         assert_eq!(value, json!({"address": "machine/t7", "labels": {"mstar.alias": "ops"}}));
         assert_eq!(args_of(&args_file), "label\nmachine/t7\nmstar.alias=ops\n--json\n");
 
+        let exact_alias = "a".repeat(64);
+        let value = value_of(hc::set_hc_terminal_labels(
+            &json!({"address": "t7", "labels": {"mstar.alias": exact_alias}}).to_string(),
+        ));
+        assert_eq!(value, json!({"address": "t7", "labels": {"mstar.alias": exact_alias}}));
+        assert_eq!(args_of(&args_file), format!("label\nt7\nmstar.alias={exact_alias}\n--json\n"));
+        let exact_duty = "d".repeat(200);
+        let value = value_of(hc::set_hc_terminal_labels(
+            &json!({"address": "t7", "labels": {"mstar.duty": exact_duty}}).to_string(),
+        ));
+        assert_eq!(value, json!({"address": "t7", "labels": {"mstar.duty": exact_duty}}));
+        assert_eq!(args_of(&args_file), format!("label\nt7\nmstar.duty={exact_duty}\n--json\n"));
+
+        let _ = std::fs::remove_file(&args_file);
         let long_alias = "a".repeat(65);
         let long_duty = "d".repeat(201);
         for labels in [
@@ -302,6 +316,7 @@ fn set_hc_terminal_labels_whitelists_labels_and_records_argv() {
                 "LABEL_INVALID",
                 "{labels}"
             );
+            assert!(!args_file.exists(), "rejected labels invoked hc: {labels}");
         }
         assert_eq!(
             code_of(hc::set_hc_terminal_labels(&json!({"labels": {"mstar.alias": "a"}}).to_string())),
@@ -311,6 +326,7 @@ fn set_hc_terminal_labels_whitelists_labels_and_records_argv() {
             code_of(hc::set_hc_terminal_labels(&json!({"address": "-t7", "labels": {"mstar.alias": "a"}}).to_string())),
             "INVALID_INPUT"
         );
+        assert!(!args_file.exists(), "invalid input invoked hc");
     });
 
     let bin = hc_bin(&dir.path, "#!/bin/sh\nprintf '%s\\n' '{\"error\":{\"kind\":\"not_found\"}}' >&2\nexit 1\n");

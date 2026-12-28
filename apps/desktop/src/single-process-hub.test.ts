@@ -7189,6 +7189,15 @@ test("scene snapshot projects terminal parent/agent/where fields and collapses e
             state: "live",
             status: "idle",
           },
+          {
+            address: "gcp-vps/t11",
+            name: "zsh-shell",
+            parent: "t1",
+            agent: "zsh",
+            where: "gcp-vps",
+            state: "live",
+            status: "idle",
+          },
         ],
       },
     }),
@@ -7217,8 +7226,18 @@ test("scene snapshot projects terminal parent/agent/where fields and collapses e
     kind: "external_hc",
   });
   const shell = scene?.actors.find((actor) => actor.id === "gcp-vps/t10");
-  expect(shell).toMatchObject({ isShellNoise: true, kind: "external_hc" });
-  expect(scene?.collapsedShellCount).toBe(1);
+  expect(shell).toMatchObject({ isShellNoise: true, kind: "external_hc", workspaceLabel: "gcp-vps" });
+  expect("parentId" in (shell as object)).toBe(false);
+  expect("agentKind" in (shell as object)).toBe(false);
+  expect(scene?.collapsedShellCount).toBe(2);
+  const zsh = scene?.actors.find((actor) => actor.id === "gcp-vps/t11");
+  expect(zsh).toMatchObject({
+    isShellNoise: true,
+    kind: "external_hc",
+    workspaceLabel: "gcp-vps",
+    parentId: "t1",
+    agentKind: "zsh",
+  });
   await hub.dispose();
 });
 
