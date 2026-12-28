@@ -1708,6 +1708,62 @@ test("@alias composer sends map four safe routing paths and fall back when W1 me
   expectCleanCopy(app.texts());
 });
 
+test("drawer and settings hc label sync share one host-owned state", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-orche"), { timeout: 15000 });
+  await app.press("id:scene-actor-select-c-orche");
+  await app.waitUntil(
+    () => app.shows("id:node-inspector-drawer") && app.shows("id:hc-label-sync-status"),
+    { timeout: 10000 },
+  );
+  await app.press("id:inspector-tab-brief");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "开启", { timeout: 10000 });
+
+  await app.press("id:hc-label-sync-toggle");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "关闭", { timeout: 10000 });
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("hc-sync:false");
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
+  expect(app.accessibility("id:settings-hc-label-sync")?.checked).toBe("false");
+
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "true", { timeout: 10000 });
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-orche"), { timeout: 10000 });
+  await app.press("id:scene-actor-select-c-orche");
+  await app.waitUntil(() => app.shows("id:hc-label-sync-status"), { timeout: 10000 });
+  expect(app.texts("id:hc-label-sync-status")[0]).toBe("开启");
+  expectCleanCopy(app.texts());
+});
+
+test("actors without routable alias do not offer or fill bogus title mentions", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-no-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-mind"), { timeout: 15000 });
+
+  await app.hover("id:scene-actor-c-mind");
+  await app.press("id:scene-actor-select-c-mind");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:inspector-tab-brief");
+  await app.waitUntil(() => app.texts("id:inspector-title").join("").length > 0, { timeout: 10000 });
+  expect(app.shows("id:brief-footer-mention")).toBe(false);
+  expect(app.shows("id:scene-actor-at-c-mind")).toBe(false);
+  expect(app.value("id:hub-composer-input") ?? "").toBe("");
+  expect(app.texts().join("\n")).not.toContain("@记忆库维护 发消息");
+
+  await app.press("id:inspector-close");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.hover("id:scene-actor-c-orche");
+  await app.waitUntil(() => app.shows("id:scene-actor-at-c-orche"), { timeout: 5000 });
+  await app.press("id:scene-actor-at-c-orche");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@factory ", { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
 test("settings hc label sync defaults on and shows unavailable notice when hub lacks the toggle", async () => {
   const app = await openWide();
   await app.press("id:rail-item-settings");

@@ -297,6 +297,9 @@ const composerDraft = signal("");
 const hcSyncEnabled = signal(true);
 const useIdentityCallbacks = signal(true);
 const usePropsExchanges = signal(true);
+const controlledHcMode = signal(false);
+const controlledHcValue = signal(true);
+const noAliasMode = signal(false);
 
 const fakeHub = {
   steerActor: async (actorId: string, _prompt: string) => {
@@ -489,6 +492,28 @@ const TOGGLE_BUTTONS: readonly {
   { testID: "harness-toggle-refusal-fail", label: "refusal-fail", onPress: () => refusalShouldFail.set(!refusalShouldFail()) },
   { testID: "harness-toggle-refusal-handler", label: "refusal-handler", onPress: () => refusalWithHandler.set(!refusalWithHandler()) },
   { testID: "harness-toggle-refusal-availability", label: "refusal-avail", onPress: () => refusalRetryAvailable.set(!refusalRetryAvailable()) },
+  {
+    testID: "harness-controlled-hc",
+    label: "controlled-hc",
+    onPress: () => {
+      controlledHcValue.set(hcSyncEnabled());
+      controlledHcMode.set(!controlledHcMode());
+    },
+  },
+  {
+    testID: "harness-external-hc",
+    label: "external-hc",
+    onPress: () => {
+      const next = !controlledHcValue();
+      controlledHcValue.set(next);
+      hcSyncEnabled.set(next);
+    },
+  },
+  {
+    testID: "harness-actor-no-alias",
+    label: "no-alias",
+    onPress: () => noAliasMode.set(!noAliasMode()),
+  },
 ];
 
 mount(() => (
@@ -564,6 +589,15 @@ mount(() => (
           exchanges={previewOverride() ?? (usePropsExchanges() ? EXCHANGES : undefined)}
           actors={ACTORS_FIXTURE}
           contextActorId={contextActorId()}
+          hcLabelSyncEnabled={controlledHcMode() ? controlledHcValue() : undefined}
+          onChangeHcLabelSync={
+            controlledHcMode()
+              ? (enabled: boolean) => {
+                  controlledHcValue.set(enabled);
+                  lastEvent.set(`hc-change:${String(enabled)}`);
+                }
+              : undefined
+          }
           node={activeNode()}
           mind={mind()}
           l2Card={l2Card()}
@@ -571,7 +605,13 @@ mount(() => (
           detailMode={detailMode()}
           takingOver={takingOver()}
           hub={fakeHub}
-          actor={actorEmptyAddress() ? { ...activeActor(), address: "" } : activeActor()}
+          actor={
+            actorEmptyAddress()
+              ? { ...activeActor(), address: "" }
+              : noAliasMode()
+                ? { ...activeActor(), alias: undefined, title: "p2-orche 移动端配色" }
+                : activeActor()
+          }
           refusalRetryAvailable={refusalRetryAvailable()}
           onRetryRefusal={
             refusalWithHandler()

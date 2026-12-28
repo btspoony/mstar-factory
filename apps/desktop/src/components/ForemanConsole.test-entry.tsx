@@ -423,6 +423,7 @@ function createFakeHub(options?: {
   readonly withTakeoverSnapshot?: boolean;
   readonly withCollabAliasScene?: boolean;
   readonly withSubPortOrderings?: boolean;
+  readonly withoutAliasActorId?: string;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -1007,7 +1008,13 @@ function createFakeHub(options?: {
   } else if (options?.withSubPortOrderings === true) {
     getSceneSnapshot = async () => buildSubPortOrderingsSceneIR();
   } else if (options?.withCollabAliasScene === true) {
-    getSceneSnapshot = async () => buildCollabAliasConsoleSceneIR();
+    const omitId = options.withoutAliasActorId;
+    getSceneSnapshot = async () => {
+      const ir = buildCollabAliasConsoleSceneIR();
+      return omitId === undefined
+        ? ir
+        : { ...ir, actors: ir.actors.map((actor) => (actor.id === omitId ? { ...actor, alias: undefined } : actor)) };
+    };
   } else if (options?.withDecisionSceneSnapshot === true) {
     getSceneSnapshot = async () => ({
       schemaVersion: 1, generatedAtMs: Date.now(), machines: [], factories: [], actors: [],
@@ -1430,6 +1437,7 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-takeover-snapshot", label: "接", onPress: () => switchHub({ withTakeoverSnapshot: true }, "接管快照工厂") },
   { testID: "harness-mind-hub", label: "心", onPress: () => switchHub({ withMindSnapshot: true }, "心智工厂") },
   { testID: "harness-collab-alias", label: "别", onPress: () => switchHub({ withCollabAliasScene: true }) },
+  { testID: "harness-collab-no-alias", label: "缺别", onPress: () => switchHub({ withCollabAliasScene: true, withoutAliasActorId: "c-mind" }) },
   { testID: "harness-collab-sub-ports", label: "端", onPress: () => switchHub({ withCollabAliasScene: true, withSubPortOrderings: true }) },
   {
     testID: "harness-emit-hub-chief", label: "脉",

@@ -1524,7 +1524,7 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
   expect(model.externalPorts[0]!.peerLabel).toBe("@beta");
 
   // Pure layout never overlaps across cardinalities or compact widths.
-  for (const width of [1016, 760]) {
+  for (const width of [1016, 760, 606, 524, 380, 320]) {
     for (const count of [0, 1, 3, 5, 7]) {
       const ids = Array.from({ length: count }, (_, i) => `kid-${i}`);
       const layout = level1Layout(ids, width);
@@ -1536,6 +1536,44 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
       }
     }
   }
+
+  // Narrow stageWidth=524 stacks memory/ports below parent and keeps children/buses clear.
+  const narrow = level1Layout(["kid-a", "kid-b"], 524);
+  for (const box of [narrow.parent, narrow.memory, narrow.ports]) {
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(524);
+  }
+  for (const box of [narrow.memory, narrow.ports]) {
+    expect(box.y).toBeGreaterThanOrEqual(narrow.parent.y + narrow.parent.height);
+  }
+  for (const kid of Object.values(narrow.children)) {
+    for (const topBox of [narrow.parent, narrow.memory, narrow.ports]) {
+      expect(rectsOverlap(kid, topBox)).toBe(false);
+    }
+  }
+  expect(narrow.height).toBeGreaterThan(narrow.ports.y + narrow.ports.height);
+});
+
+test("collab arc routing output stays stable across 50ms pulse timer re-renders", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+  const restingBefore = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  const pillBoxBefore = app.layout(`id:${collabPillTestID("a-orche::a-taking")}`)!;
+  expect(restingBefore).toContain("keys=");
+
+  await app.press("id:btn-emit-exchange");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseCount=1") && text.includes("active=a-orche::a-taking");
+  }, { timeout: 10000 });
+
+  // Pulse ticks update active keys without rebuilding or moving resting routes/pills.
+  const restingAfter = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  expect(restingAfter.split("; keys=")[1]).toBe(restingBefore.split("; keys=")[1]);
+  expect(restingAfter).toContain("pairs=5");
+  const pillBoxAfter = app.layout(`id:${collabPillTestID("a-orche::a-taking")}`)!;
+  expect(pillBoxAfter.x + pillBoxAfter.width / 2).toBeCloseTo(pillBoxBefore.x + pillBoxBefore.width / 2, 5);
+  expect(pillBoxAfter.y + pillBoxAfter.height / 2).toBeCloseTo(pillBoxBefore.y + pillBoxBefore.height / 2, 5);
 });
 
 test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and exits via breadcrumb and Esc", async () => {

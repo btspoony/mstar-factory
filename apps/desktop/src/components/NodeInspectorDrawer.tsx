@@ -21,7 +21,7 @@ import {
   stripMstarIntentBlock,
 } from "../console-state-copy";
 import { subCanvasRootActorId } from "./SceneRenderer";
-import { formatSceneElapsed } from "../console-state-scene";
+import { formatSceneElapsed, routableMentionAlias } from "../console-state-scene";
 import {
   COPIED_LABEL,
   COPY_FAILED_LABEL,
@@ -144,6 +144,7 @@ interface NodeInspectorDrawerProps {
   readonly actors?: readonly SceneActorIR[];
   readonly contextActorId?: string | null;
   readonly hcLabelSyncEnabled?: boolean;
+  readonly onChangeHcLabelSync?: (enabled: boolean) => void;
   readonly onChangeTab?: (tab: NodeInspectorDrawerTab) => void;
   readonly onMentionActor?: (alias: string) => void;
   readonly onAdoptExternalActor?: (input: {
@@ -557,10 +558,12 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return { alias: bareAlias(latest.fromAlias) || latest.fromActorId, actorId: latest.fromActorId };
   };
 
+  const mentionAlias = () => routableMentionAlias(props.actor?.alias);
+
   const hcLabelEnabled = (): boolean => {
+    if (props.hcLabelSyncEnabled !== undefined) return props.hcLabelSyncEnabled;
     const local = localHcSync();
     if (local !== null) return local;
-    if (props.hcLabelSyncEnabled !== undefined) return props.hcLabelSyncEnabled;
     const hub = (props.hub ?? null) as (SingleProcessHub & HubDrawerExtensions) | null;
     const getEnabled = hub?.getHcLabelSyncEnabled;
     if (typeof getEnabled === "function") {
@@ -579,13 +582,17 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const setEnabled = hub?.setHcLabelSyncEnabled;
     if (typeof setEnabled === "function") {
       try {
-        localHcSync.set(await setEnabled.call(hub, next));
+        const applied = await setEnabled.call(hub, next);
+        const value = typeof applied === "boolean" ? applied : next;
+        localHcSync.set(value);
+        props.onChangeHcLabelSync?.(value);
       } catch {
         identityNotice.set("同步开关未更新，请稍后重试。");
       }
       return;
     }
     localHcSync.set(next);
+    props.onChangeHcLabelSync?.(next);
   };
 
   const saveIdentity = async (node: CanvasNodeItem): Promise<void> => {
@@ -1833,7 +1840,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         )}
         <Button
           testID="collab-follow"
-          disabled={target === null || props.onMentionActor === undefined}
+          disabled={target === null || routableMentionAlias(target?.alias) === "" || props.onMentionActor === undefined}
           onPress={() => {
             if (target !== null) props.onMentionActor?.(target.alias);
           }}
@@ -2035,16 +2042,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 收起简报
               </Text>
             </Button>
-            {props.onMentionActor !== undefined ? (
+            {props.onMentionActor !== undefined && mentionAlias() !== "" ? (
               <Button
                 testID="brief-footer-mention"
-                onPress={() =>
-                  props.onMentionActor?.(bareAlias(props.actor?.alias ?? "") || bareAlias(props.node?.title ?? ""))
-                }
+                onPress={() => props.onMentionActor?.(mentionAlias())}
                 class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                  {`@${bareAlias(props.actor?.alias ?? "") || bareAlias(props.node?.title ?? "")} 发消息`}
+                  {`@${mentionAlias()} 发消息`}
                 </Text>
               </Button>
             ) : null}

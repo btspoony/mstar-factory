@@ -5,13 +5,19 @@ import type { CanvasNodeItem, FactoryClusterItem } from "./console-state-v3";
 import type { MindcoreNodeSnapshot } from "./console-state-ports";
 import {
   PET_CUE_LABELS,
+  SHELL_AGENT_KINDS,
   aliasCandidatesFromScene,
   bossMachineName,
   hydrateMindsFromScene,
+  isAttentionSceneActor,
+  isShellNoiseSceneActor,
+  level0SceneActors,
   petCueFromSceneEvent,
   petCueFromSceneEvents,
   projectSceneIr,
+  routableMentionAlias,
   sceneAttentionSummary,
+  subteamSummary,
   type SceneProjectionInput,
 } from "./console-state-scene";
 import type { PetCue, SceneEventIR, SceneEventKind } from "./components/scene-ir-contract";
@@ -658,4 +664,31 @@ test("PetSkinRenderer keeps default+idle compatible with drawWorker and draws in
   const sentinelIdle = createRecordingCanvas();
   DEFAULT_PET_SKIN_RENDERER.draw(sentinelIdle.cx, { width: 64, height: 64 }, "idle", DEFAULT_PET_THEMES[1]);
   expect(JSON.stringify(sentinelIdle.rects)).not.toBe(JSON.stringify(idleCanvas.rects));
+});
+
+test("shared scene predicates match sceneAttentionSummary and routableMentionAlias enforces parser grammar", () => {
+  const ir = projectSceneIr(BASE_INPUT);
+  const shell = { ...ir.actors[0]!, id: "sh-local", parentId: "n-orche", agentKind: "zsh" };
+  const withShell = { ...ir, actors: [...ir.actors, shell] };
+  expect(SHELL_AGENT_KINDS.zsh).toBe(true);
+  expect(isShellNoiseSceneActor(shell)).toBe(true);
+  expect(level0SceneActors(withShell.actors).some((actor) => actor.id === "sh-local")).toBe(false);
+
+  const roots = level0SceneActors(withShell.actors);
+  for (const root of roots) {
+    const sub = subteamSummary(root.id, withShell.actors);
+    expect(sub.children.every((child) => child.parentId === root.id && !isShellNoiseSceneActor(child))).toBe(true);
+    expect(sub.attentionCount).toBe(sub.children.filter(isAttentionSceneActor).length);
+    expect(sub.hasAttention).toBe(sub.attentionCount > 0);
+  }
+  const summary = sceneAttentionSummary(withShell);
+  expect(summary.foremanIds.every((id) => roots.some((root) => root.id === id))).toBe(true);
+
+  expect(routableMentionAlias(" @factory-lead ")).toBe("factory-lead");
+  expect(routableMentionAlias("pm_1")).toBe("pm_1");
+  expect(routableMentionAlias("")).toBe("");
+  expect(routableMentionAlias(undefined)).toBe("");
+  expect(routableMentionAlias("移动端配色核对")).toBe("");
+  expect(routableMentionAlias("p2-orche 配色核对")).toBe("");
+  expect(routableMentionAlias("has space")).toBe("");
 });

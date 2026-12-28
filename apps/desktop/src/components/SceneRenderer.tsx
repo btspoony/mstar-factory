@@ -1,4 +1,4 @@
-import { Canvas, Scroll, Text, View, createAnimatedValue, effect, keymap, signal, token } from "nsh";
+import { Canvas, Scroll, Text, View, computed, createAnimatedValue, effect, keymap, signal, token } from "nsh";
 import type { CanvasRenderingContext2D, Component, JSX, ViewRef } from "nsh";
 import {
   Button,
@@ -10,7 +10,18 @@ import {
   TableRow,
 } from "nsh/base";
 import { bossRoleLabel } from "../console-state-copy";
-import { bossMachineName, formatSceneElapsed, petCueFromSceneEvents } from "../console-state-scene";
+import {
+  bossMachineName,
+  formatSceneElapsed,
+  isAttentionSceneActor as isAttentionActor,
+  isShellNoiseSceneActor as isShellNoiseActor,
+  level0SceneActors as level0Actors,
+  petCueFromSceneEvents,
+  routableMentionAlias,
+  subteamSummary,
+} from "../console-state-scene";
+export { isAttentionActor, isShellNoiseActor, level0Actors, subteamSummary };
+export type { SubteamSummary } from "../console-state-scene";
 import type {
   FactorySceneIR,
   SceneActorIR,
@@ -514,63 +525,6 @@ export const SOFT_TERRITORY_SPEC = {
   primaryBgAlpha: 0.03,
   remoteBgAlpha: 0.015,
 };
-
-const SHELL_AGENT_KINDS: Readonly<Record<string, true>> = {
-  zsh: true,
-  bash: true,
-  sh: true,
-  fish: true,
-  shell: true,
-};
-
-export function isShellNoiseActor(actor: SceneActorIR): boolean {
-  if (actor.isShellNoise === true) return true;
-  const kind = (actor.agentKind ?? "").trim().toLowerCase();
-  return kind !== "" && SHELL_AGENT_KINDS[kind] === true;
-}
-
-export function isAttentionActor(actor: SceneActorIR): boolean {
-  return (
-    actor.takingOver ||
-    actor.state === "taking_over" ||
-    actor.state === "waiting_decision" ||
-    actor.state === "blocked"
-  );
-}
-
-export function level0Actors(actors: readonly SceneActorIR[]): SceneActorIR[] {
-  const ids = new Set(actors.map((actor) => actor.id));
-  return actors.filter((actor) => {
-    if (isShellNoiseActor(actor)) return false;
-    const parentId = actor.parentId?.trim() ?? "";
-    return parentId === "" || parentId === actor.id || !ids.has(parentId);
-  });
-}
-
-export interface SubteamSummary {
-  readonly count: number;
-  readonly attentionCount: number;
-  readonly blockedCount: number;
-  readonly hasAttention: boolean;
-  readonly label: string;
-  readonly children: readonly SceneActorIR[];
-}
-
-export function subteamSummary(actorId: string, actors: readonly SceneActorIR[]): SubteamSummary {
-  const children = actors.filter(
-    (actor) => actor.id !== actorId && actor.parentId === actorId && !isShellNoiseActor(actor),
-  );
-  const attentionCount = children.filter(isAttentionActor).length;
-  const blockedCount = children.filter((child) => child.state === "blocked").length;
-  return {
-    count: children.length,
-    attentionCount,
-    blockedCount,
-    hasAttention: attentionCount > 0,
-    label: `${children.length} 子进程 · 深入 ↗`,
-    children,
-  };
-}
 
 export function level0AttentionIds(actors: readonly SceneActorIR[]): ReadonlySet<string> {
   const set = new Set<string>();
@@ -1162,10 +1116,21 @@ export function level1Layout(childIds: readonly string[], stageWidth: number): L
   const cardH = 112;
   const gapX = LEVEL1_CHILD_GAP_X;
   const rowPitch = 150;
-  const row0Y = 276;
   const parent: Rect = { x: Math.round((stageWidth - parentW) / 2), y: 36, width: parentW, height: 104 };
-  const memory: Rect = { x: 8, y: 36, width: sideW, height: 104 };
-  const ports: Rect = { x: stageWidth - sideW - 8, y: 36, width: sideW, height: 168 };
+  const sideBySide = stageWidth >= sideW * 2 + 32;
+  const memory: Rect = {
+    x: compact ? (sideBySide ? 8 : Math.max(8, Math.round((stageWidth - sideW) / 2))) : 8,
+    y: compact ? parent.y + parent.height + 16 : 36,
+    width: sideW,
+    height: 104,
+  };
+  const ports: Rect = {
+    x: compact ? (sideBySide ? stageWidth - sideW - 8 : memory.x) : stageWidth - sideW - 8,
+    y: compact ? (sideBySide ? memory.y : memory.y + memory.height + 16) : 36,
+    width: sideW,
+    height: 168,
+  };
+  const row0Y = Math.max(memory.y + memory.height, ports.y + ports.height) + 72;
   const perRow = Math.max(1, Math.floor((stageWidth - 16 + gapX) / (cardW + gapX)));
   const children: Record<string, Rect> = {};
   childIds.forEach((id, index) => {
@@ -1321,8 +1286,8 @@ function Level0ForemanCard(props: {
   const takingOver = actor.takingOver || actor.state === "taking_over";
   const attention = isAttentionActor(actor);
   const hasAttnVisual = attention || sub.hasAttention;
-  const showAt = props.selected || props.hovered || hasAttnVisual;
-  const cleanAlias = actor.alias?.trim().replace(/^@+/, "") ?? "";
+  const cleanAlias = routableMentionAlias(actor.alias);
+  const showAt = cleanAlias !== "" && (props.selected || props.hovered || hasAttnVisual);
   const displayTitle = actorDisplayTitle(actor, props.detailMode, props.factoryName);
   const titleText = cleanAlias !== "" ? `@${cleanAlias}` : displayTitle;
   const dutyText = actor.duty?.trim() || bossTaskSummary(actor) || stateLabel(actor);
@@ -1471,7 +1436,7 @@ function Level0ForemanCard(props: {
         {showAt ? (
           <Button
             testID={`scene-actor-at-${actor.id}`}
-            accessibilityLabel={`填入 @${cleanAlias !== "" ? cleanAlias : titleText}`}
+            accessibilityLabel={`填入 @${cleanAlias}`}
             onPress={() => actions.onQuickAtMention?.(actor.id)}
             class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
           >
@@ -1741,7 +1706,7 @@ function FactoryDashboardCanvas(props: {
     return sel !== null && ir().actors.some((actor) => actor.id === sel) ? sel : null;
   };
 
-  const arcModels = (): CollabArcModel[] => {
+  const arcModels = computed<CollabArcModel[]>(() => {
     const rects = cardRects();
     const visible: Record<string, Rect> = {};
     for (const actor of allForemen()) {
@@ -1753,7 +1718,7 @@ function FactoryDashboardCanvas(props: {
       rects: visible,
       nodeIds: Object.keys(visible),
     });
-  };
+  });
 
   const activePairKeys = (models: readonly CollabArcModel[]): ReadonlySet<string> => {
     const focusId = activeFocusId();
@@ -1883,9 +1848,11 @@ function FactoryDashboardCanvas(props: {
       : undefined;
   };
 
+  const activePairKeySet = computed<ReadonlySet<string>>(() => activePairKeys(arcModels()));
+
   const collabRestingSummary = () => {
     const models = arcModels();
-    const activeKeys = activePairKeys(models);
+    const activeKeys = activePairKeySet();
     const dimKeys = models
       .filter((model) => pairAttentionDim(model) || (activeFocusId() !== null && !activeKeys.has(model.pairKey)))
       .map((model) => model.pairKey);
@@ -1894,7 +1861,7 @@ function FactoryDashboardCanvas(props: {
 
   const activeArcSummary = () => {
     const models = arcModels();
-    const keys = [...activePairKeys(models)];
+    const keys = [...activePairKeySet()];
     const meta = latestPulseMeta();
     const pulseNode =
       meta.active && meta.motion && (activePulseModel(models) !== undefined || meta.targetNodeId !== null);
@@ -2356,7 +2323,9 @@ function FactoryDashboardCanvas(props: {
     const parentRoleTag = roleTagText(parent);
     const parentAccentBorder = isAttentionActor(parent) ? withAlpha(token("warn"), 0.52) : token("edge-strong");
     const parentAttention = isAttentionActor(parent) || model.children.some(isAttentionActor);
-    const parentShowAt = hoveredId() === parent.id || selectedId() === parent.id || parentAttention;
+    const parentShowAt =
+      routableMentionAlias(parent.alias) !== "" &&
+      (hoveredId() === parent.id || selectedId() === parent.id || parentAttention);
     const internalSummary = () => {
       const arcs = model.internalArcs;
       return `kind=smooth_arc; z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; dash=${COLLAB_RESTING_DASH.join(" ")}; dimOpacity=${COLLAB_DIM_ARC_OPACITY}; pairs=${arcs.length}; keys=${arcs.map((m) => m.pairKey).join(",")}`;
@@ -2558,10 +2527,11 @@ function FactoryDashboardCanvas(props: {
                   ) : null}
                   <View class="w-full flex-row items-center justify-between gap-1">
                     <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{bossRoleLabel(child.role, false)}</Text>
-                    {hoveredId() === child.id || selectedId() === child.id || childAttention ? (
+                    {(hoveredId() === child.id || selectedId() === child.id || childAttention) &&
+                    routableMentionAlias(child.alias) !== "" ? (
                       <Button
                         testID={`scene-actor-at-${child.id}`}
-                        accessibilityLabel={`填入 @${child.alias ?? child.id}`}
+                        accessibilityLabel={`填入 @${routableMentionAlias(child.alias)}`}
                         onPress={() => actions().onQuickAtMention?.(child.id)}
                         class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
                       >
@@ -2778,8 +2748,7 @@ function FactoryDashboardCanvas(props: {
                 class="pointer-events-none absolute left-0 top-0"
                 style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: SCENE_CROSS_ZONE_EDGES_Z_INDEX }}
                 draw={(cx) => {
-                  const models = arcModels();
-                  drawRestingCollabArcs(cx, models, { activeKeys: activePairKeys(models), focusId: activeFocusId(), focusAttention: focusAttention(), attentionIds: attentionIds() });
+                  drawRestingCollabArcs(cx, arcModels(), { activeKeys: activePairKeySet(), focusId: activeFocusId(), focusAttention: focusAttention(), attentionIds: attentionIds() });
                 }}
               />
               <Canvas
@@ -2789,10 +2758,9 @@ function FactoryDashboardCanvas(props: {
                 class="pointer-events-none absolute left-0 top-0"
                 style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: 3 }}
                 draw={(cx) => {
-                  const models = arcModels();
                   const meta = latestPulseMeta();
-                  drawActiveCollabArcs(cx, models, {
-                    activeKeys: activePairKeys(models),
+                  drawActiveCollabArcs(cx, arcModels(), {
+                    activeKeys: activePairKeySet(),
                     pulseKey: meta.active && meta.motion ? (meta.pairKey ?? meta.key) : null,
                     pulseProgress: meta.progress,
                     reduceMotion: !meta.motion,
@@ -2810,8 +2778,7 @@ function FactoryDashboardCanvas(props: {
                 style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: 5 }}
               >
                 {arcModels().map((model) => {
-                  const activeKeys = activePairKeys(arcModels());
-                  const lit = activeKeys.has(model.pairKey);
+                  const lit = activePairKeySet().has(model.pairKey);
                   const dim = pairAttentionDim(model) || (activeFocusId() !== null && !lit);
                   const sym = model.pair.bidirectional ? "⇄" : "→";
                   return (

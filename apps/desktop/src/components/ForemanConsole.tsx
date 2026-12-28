@@ -76,6 +76,7 @@ import {
   hydrateMindsFromScene,
   petCueFromSceneEvent,
   projectSceneIr,
+  routableMentionAlias,
   sceneAttentionSummary,
 } from "../console-state-scene";
 import type {
@@ -1960,17 +1961,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const handleMentionActor = (alias: string): void => {
-    const bare = alias.trim().replace(/^@+/, "");
-    if (bare === "") return;
+    const bare = routableMentionAlias(alias);
+    if (bare === "") {
+      const raw = alias.trim().replace(/^@+/, "");
+      if (raw !== "") setRouteFailure(raw, "UNKNOWN_ALIAS");
+      return;
+    }
     fillAssistantDraft(formatMentionDraft(bare, "跟进"), `已填入 @${bare} 跟进指令，确认后发送`);
   };
 
   const handleQuickAtMention = (actorId: string): void => {
     const actor = sceneIr().actors.find((item) => item.id === actorId);
-    const bare =
-      (actor?.alias ?? "").trim().replace(/^@+/, "") ||
-      (actor?.title ?? actorId).trim().replace(/^@+/, "");
-    if (bare === "") return;
+    const bare = routableMentionAlias(actor?.alias);
+    if (bare === "") {
+      setRouteFailure(actor?.title.trim() || actorId, "UNKNOWN_ALIAS");
+      return;
+    }
     fillAssistantDraft(formatMentionDraft(bare), `已填入 @${bare}，确认后发送`);
   };
 
@@ -3542,6 +3548,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 actors={sceneIr().actors}
                 contextActorId={selectedExchangePair() !== null ? (drawerContextActorId() ?? undefined) : undefined}
                 hcLabelSyncEnabled={hcLabelSyncEnabled()}
+                onChangeHcLabelSync={(enabled) => hcLabelSyncEnabled.set(enabled)}
                 node={drawerMode() === "memory" ? null : inspectedNode()}
                 mind={inspectedMind()}
                 memoryPanelProps={drawerMode() === "memory" ? buildMemoryPanelProps(true) : undefined}

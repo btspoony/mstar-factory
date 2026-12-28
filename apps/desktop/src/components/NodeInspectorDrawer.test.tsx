@@ -667,3 +667,41 @@ test("TAKING_OVER notice from actor state hands back, and default hc label sync 
   await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:mstar-factory:t3a1"), { timeout: 10000 });
   expectCleanCopy(app.texts());
 });
+
+test("controlled hc label sync prefers host prop over local shadow and reports toggles", async () => {
+  const app = await ready();
+  expect(app.texts("id:hc-label-sync-status")).toEqual(["开启"]);
+  await app.press("id:harness-controlled-hc");
+  await app.press("id:hc-label-sync-toggle");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "关闭", { timeout: 10000 });
+  expect(app.texts("id:probe-event").join("")).toContain("event:hc-change:false");
+
+  // Simulates a Settings toggle on the host after the drawer already toggled once.
+  await app.press("id:harness-external-hc");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "开启", { timeout: 10000 });
+
+  await app.press("id:hc-label-sync-toggle");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "关闭", { timeout: 10000 });
+  expect(app.texts("id:probe-event").join("")).toContain("event:hc-change:false");
+  expectCleanCopy(app.texts());
+});
+
+test("brief mention action requires a routable alias and never falls back to node title", async () => {
+  const app = await ready();
+  expect(app.shows("id:brief-footer-mention")).toBe(true);
+  expect(app.texts("id:brief-footer-mention").join("")).toContain("@factory-lead 发消息");
+  await app.press("id:brief-footer-mention");
+  await app.waitUntil(() => app.value("id:probe-composer") === "@factory-lead ", { timeout: 10000 });
+  expect(app.texts("id:probe-event").join("")).toContain("event:mention:factory-lead");
+
+  await app.press("id:harness-actor-no-alias");
+  await app.waitUntil(() => !app.shows("id:brief-footer-mention"), { timeout: 10000 });
+  expect(app.texts().join("\n")).not.toContain("@p2-orche 移动端配色 发消息");
+  expect(app.texts().join("\n")).not.toContain("@移动端配色核对 发消息");
+  expect(app.value("id:probe-composer")).toBe("@factory-lead ");
+
+  await app.press("id:harness-actor-no-alias");
+  await app.waitUntil(() => app.shows("id:brief-footer-mention"), { timeout: 10000 });
+  expect(app.texts("id:brief-footer-mention").join("")).toContain("@factory-lead 发消息");
+  expectCleanCopy(app.texts());
+});

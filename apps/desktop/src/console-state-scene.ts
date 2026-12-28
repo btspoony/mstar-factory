@@ -432,13 +432,21 @@ export function petCueFromSceneEvent(event: SceneEventIR | null, fallback?: PetC
   return kind === null ? (fallback ?? idleCue()) : cueForKind(kind, event);
 }
 
-const SHELL_AGENT_KINDS: Readonly<Record<string, true>> = {
+export const SHELL_AGENT_KINDS: Readonly<Record<string, true>> = {
   zsh: true,
   bash: true,
   sh: true,
   fish: true,
   shell: true,
 };
+
+const ROUTABLE_ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+/** Bare alias iff it matches the exact `@token` grammar accepted by `parseAliasMention`. */
+export function routableMentionAlias(value: string | undefined): string {
+  const bare = (value ?? "").trim().replace(/^@+/, "");
+  return ROUTABLE_ALIAS_PATTERN.test(bare) ? bare : "";
+}
 
 export interface SceneAliasCandidate {
   readonly alias: string;
@@ -456,19 +464,53 @@ function bareSceneAlias(value: string | undefined): string {
   return (value ?? "").trim().replace(/^@+/, "");
 }
 
-function isShellNoiseSceneActor(actor: SceneActorIR): boolean {
+export function isShellNoiseSceneActor(actor: SceneActorIR): boolean {
   if (actor.isShellNoise === true) return true;
   const kind = (actor.agentKind ?? "").trim().toLowerCase();
   return kind !== "" && SHELL_AGENT_KINDS[kind] === true;
 }
 
-function isAttentionSceneActor(actor: SceneActorIR): boolean {
+export function isAttentionSceneActor(actor: SceneActorIR): boolean {
   return (
     actor.takingOver ||
     actor.state === "taking_over" ||
     actor.state === "waiting_decision" ||
     actor.state === "blocked"
   );
+}
+
+export function level0SceneActors(actors: readonly SceneActorIR[]): SceneActorIR[] {
+  const ids = new Set(actors.map((actor) => actor.id));
+  return actors.filter((actor) => {
+    if (isShellNoiseSceneActor(actor)) return false;
+    const parentId = actor.parentId?.trim() ?? "";
+    return parentId === "" || parentId === actor.id || !ids.has(parentId);
+  });
+}
+
+export interface SubteamSummary {
+  readonly count: number;
+  readonly attentionCount: number;
+  readonly blockedCount: number;
+  readonly hasAttention: boolean;
+  readonly label: string;
+  readonly children: readonly SceneActorIR[];
+}
+
+export function subteamSummary(actorId: string, actors: readonly SceneActorIR[]): SubteamSummary {
+  const children = actors.filter(
+    (actor) => actor.id !== actorId && actor.parentId === actorId && !isShellNoiseSceneActor(actor),
+  );
+  const attentionCount = children.filter(isAttentionSceneActor).length;
+  const blockedCount = children.filter((child) => child.state === "blocked").length;
+  return {
+    count: children.length,
+    attentionCount,
+    blockedCount,
+    hasAttention: attentionCount > 0,
+    label: `${children.length} 子进程 · 深入 ↗`,
+    children,
+  };
 }
 
 function sceneRootActorId(ir: FactorySceneIR, actorId: string): string {
@@ -515,15 +557,9 @@ export interface SceneAttentionSummary {
 
 /** Counts Level 0 attention Foremen (own or sub-team attention) plus unattached decisions. */
 export function sceneAttentionSummary(ir: FactorySceneIR): SceneAttentionSummary {
-  const level0 = ir.actors.filter((actor) => {
-    if (isShellNoiseSceneActor(actor)) return false;
-    const parentId = actor.parentId?.trim() ?? "";
-    return parentId === "" || parentId === actor.id || !ir.actors.some((item) => item.id === parentId);
-  });
+  const level0 = level0SceneActors(ir.actors);
   const hasAttentionChild = (id: string): boolean =>
-    ir.actors.some(
-      (actor) => actor.id !== id && actor.parentId === id && !isShellNoiseSceneActor(actor) && isAttentionSceneActor(actor),
-    );
+    subteamSummary(id, ir.actors).hasAttention;
   const attentionForemen = level0.filter(
     (actor) => isAttentionSceneActor(actor) || hasAttentionChild(actor.id),
   );
