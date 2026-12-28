@@ -14,6 +14,7 @@ export interface StoredModelPreference {
 export interface StoredPreferences {
   readonly selectedEngineId: string;
   readonly model?: StoredModelPreference;
+  readonly syncHcLabels?: boolean;
 }
 
 /**
@@ -43,9 +44,20 @@ function nonEmpty(value: unknown): value is string {
 /** Strict shape check: only known fields survive, and any wrong field rejects the record. */
 function normalizePreferences(value: unknown): StoredPreferences | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const record = value as { selectedEngineId?: unknown; model?: unknown };
-  if (!nonEmpty(record.selectedEngineId)) return null;
-  if (record.model === undefined) return { selectedEngineId: record.selectedEngineId };
+  const record = value as { selectedEngineId?: unknown; model?: unknown; syncHcLabels?: unknown };
+  if (record.syncHcLabels !== undefined && typeof record.syncHcLabels !== "boolean") return null;
+  const syncField = record.syncHcLabels === undefined ? {} : { syncHcLabels: record.syncHcLabels };
+  if (!nonEmpty(record.selectedEngineId)) {
+    if (
+      (record.selectedEngineId === undefined || record.selectedEngineId === "") &&
+      typeof record.syncHcLabels === "boolean" &&
+      record.model === undefined
+    ) {
+      return { selectedEngineId: "", syncHcLabels: record.syncHcLabels };
+    }
+    return null;
+  }
+  if (record.model === undefined) return { selectedEngineId: record.selectedEngineId, ...syncField };
   if (typeof record.model !== "object" || record.model === null || Array.isArray(record.model)) return null;
   const model = record.model as { provider?: unknown; modelId?: unknown };
   if (!nonEmpty(model.modelId)) return null;
@@ -56,7 +68,12 @@ function normalizePreferences(value: unknown): StoredPreferences | null {
       model.provider === undefined
         ? { modelId: model.modelId }
         : { provider: model.provider, modelId: model.modelId },
+    ...syncField,
   };
+}
+
+export function isHcLabelSyncEnabled(prefs: StoredPreferences | null): boolean {
+  return prefs?.syncHcLabels !== false;
 }
 
 /** Reads the stored preference; a missing file, bad JSON or bad shape is `null`, never a throw. */
