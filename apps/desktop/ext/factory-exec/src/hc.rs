@@ -71,6 +71,9 @@ const HC_LIMIT: usize = 1024 * 1024;
 /// The largest model-authored task accepted for one worker argv element.
 const TASK_LIMIT: usize = 64 * 1024;
 
+/// Terminal tails may be a few hundred lines; align with the 4 MiB event-line bound.
+const LIMIT_READ_TAIL: usize = 4 * 1024 * 1024;
+
 /// The schema document is a few hundred KiB; 16 MiB leaves headroom.
 const SCHEMA_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -1044,7 +1047,7 @@ pub(crate) fn read_hc_terminal_tail(request_json: &str) -> Outcome {
     let line_arg = lines.to_string();
     let (success, stdout, stderr) = run_hc(
         &["read", address, "--lines", &line_arg, "--json"],
-        crate::LIMIT_READ,
+        LIMIT_READ_TAIL,
     )?;
     let map = hc_json(success, &stdout, &stderr)?;
     let text = map

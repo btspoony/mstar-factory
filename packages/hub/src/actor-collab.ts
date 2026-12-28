@@ -28,6 +28,8 @@ export interface ActorIdentityInput {
   role?: SceneActorRole;
   hcLabelSynced?: boolean;
   now?: number;
+  liveAddresses?: readonly string[];
+  shellNoise?: boolean;
 }
 
 export interface ActorIdentity {
@@ -305,14 +307,35 @@ export function findActorIdentityForActor(db: LeaseDb, actorId: string): ActorId
 
 export function findActorIdentityByBinding(
   db: LeaseDb,
-  binding: { repoKey?: string | undefined; cwd?: string | undefined; role?: string | undefined },
+  binding: {
+    repoKey?: string | undefined;
+    cwd?: string | undefined;
+    role?: string | undefined;
+    currentAddress?: string | undefined;
+    liveAddresses?: readonly string[] | undefined;
+  },
 ): ActorIdentity | null {
   const key = bindingKeyFor(binding);
   if (key === null) return null;
-  const row = db.connection
-    .prepare(`SELECT ${IDENTITY_COLUMNS} FROM actor_identities WHERE binding_key = ? LIMIT 1`)
-    .get(key) as unknown as IdentityRow | undefined;
-  return row === undefined ? null : toIdentity(row);
+  if (binding.currentAddress === undefined) {
+    const row = db.connection
+      .prepare(`SELECT ${IDENTITY_COLUMNS} FROM actor_identities WHERE binding_key = ? LIMIT 1`)
+      .get(key) as unknown as IdentityRow | undefined;
+    return row === undefined ? null : toIdentity(row);
+  }
+  const rows = db.connection
+    .prepare(`SELECT ${IDENTITY_COLUMNS}, last_address FROM actor_identities WHERE binding_key = ?`)
+    .all(key) as unknown as readonly (IdentityRow & { readonly last_address: string | null })[];
+  for (const row of rows) {
+    const identity = toIdentity(row);
+    const oldAddresses = [identity.address, identity.actorId, row.last_address].filter(
+      (value): value is string => value !== null && value !== undefined && value.length > 0,
+    );
+    if (oldAddresses.includes(binding.currentAddress)) return identity;
+    const liveAddresses = binding.liveAddresses ?? [];
+    if (!oldAddresses.some((address) => liveAddresses.includes(address))) return identity;
+  }
+  return null;
 }
 
 export function listActorIdentityRows(db: LeaseDb): readonly ActorIdentity[] {
@@ -347,11 +370,17 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
     if (existing === null && input.address !== undefined) {
       existing = selectIdentityByAddress(db, input.address);
     }
-    if (existing === null && bindingKey !== null) {
-      existing = findActorIdentityByBinding(db, { repoKey: input.repoKey, cwd: input.cwd, role: input.role });
+    if (existing === null && bindingKey !== null && input.shellNoise !== true) {
+      existing = findActorIdentityByBinding(db, {
+        repoKey: input.repoKey,
+        cwd: input.cwd,
+        role: input.role,
+        currentAddress: input.address ?? input.actorId,
+        liveAddresses: input.liveAddresses,
+      });
     }
 
-    const alias =
+    let alias =
       input.alias !== undefined
         ? normalizeAlias(input.alias)
         : deriveActorAlias({
@@ -361,9 +390,19 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
             address: input.address ?? input.actorId,
           });
 
-    const aliasOwner = selectIdentityByAlias(db, alias);
+    let aliasOwner = selectIdentityByAlias(db, alias);
     if (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
-      return { ok: false, code: "ALIAS_TAKEN" };
+      if (input.alias !== undefined) return { ok: false, code: "ALIAS_TAKEN" };
+      const base = deriveActorAlias({ address: input.address ?? input.actorId });
+      alias = base;
+      aliasOwner = selectIdentityByAlias(db, alias);
+      let suffix = 2;
+      while (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
+        const tail = `-${suffix}`;
+        alias = `${base.slice(0, ALIAS_MAX_LENGTH - tail.length)}${tail}`;
+        suffix += 1;
+        aliasOwner = selectIdentityByAlias(db, alias);
+      }
     }
 
     const actorId = existing?.actorId ?? input.actorId ?? input.address;
@@ -694,6 +733,7 @@ export function parseHcEnvelopes(
   const envelopes: ParsedHcEnvelope[] = [];
 
   let fenceChar: string | null = null;
+  let fenceLength = 0;
   let index = 0;
   while (index < lines.length) {
     const line = lines[index] ?? "";
@@ -702,16 +742,17 @@ export function parseHcEnvelopes(
     if (fenceChar === null) {
       const fence = HC_FENCE_OPEN.exec(line);
       if (fence !== null) {
-        fenceChar = (fence[1] ?? "").charAt(0);
+        const run = fence[1] ?? "";
+        fenceChar = run.charAt(0);
+        fenceLength = run.length;
         continue;
       }
     } else {
-      const rest = line.replace(/^ {0,3}/, "");
-      const marker = rest[0] ?? "";
-      let runLength = 0;
-      while (rest[runLength] === marker) runLength += 1;
-      if (marker === fenceChar && runLength >= 3) {
+      const fence = HC_FENCE_OPEN.exec(line);
+      const run = fence?.[1] ?? "";
+      if (fence !== null && run.charAt(0) === fenceChar && run.length >= fenceLength) {
         fenceChar = null;
+        fenceLength = 0;
       }
       continue;
     }
@@ -740,6 +781,7 @@ export function parseHcEnvelopes(
       let closed = false;
       while (index < lines.length) {
         const nextLine = lines[index] ?? "";
+        if (nextLine.startsWith("<hc ") || HC_FENCE_OPEN.test(nextLine)) break;
         index += 1;
         const closeAtEnd = /^([\s\S]*?)<\/hc>\s*$/.exec(nextLine);
         if (closeAtEnd !== null) {

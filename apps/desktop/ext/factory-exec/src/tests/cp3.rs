@@ -223,6 +223,35 @@ fn read_hc_terminal_tail_defaults_clamps_and_maps_errors() {
 }
 
 #[test]
+fn read_hc_terminal_tail_uses_the_four_mebibyte_bound() {
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = TempDir::new("hc-tail-bounds");
+    let large_text = "a".repeat(70 * 1024);
+    let large_file = dir.path.join("large.json");
+    std::fs::write(&large_file, json!({"text": large_text}).to_string()).unwrap();
+    let bin = hc_bin(
+        &dir.path,
+        &format!("#!/bin/sh\n/bin/cat \"{}\"\n", large_file.display()),
+    );
+    with_bin(&bin, || {
+        let value = value_of(hc::read_hc_terminal_tail(&json!({"address": "t7"}).to_string()));
+        assert_eq!(value["text"].as_str().unwrap().len(), 70 * 1024);
+    });
+
+    let oversized_text = "a".repeat(4 * 1024 * 1024);
+    let oversized_file = dir.path.join("oversized.json");
+    std::fs::write(&oversized_file, json!({"text": oversized_text}).to_string()).unwrap();
+    let bin = hc_bin(
+        &dir.path,
+        &format!("#!/bin/sh\n/bin/cat \"{}\"\n", oversized_file.display()),
+    );
+    assert_eq!(
+        with_bin(&bin, || code_of(hc::read_hc_terminal_tail(&json!({"address": "t7"}).to_string()))),
+        "OUTPUT_TRUNCATED"
+    );
+}
+
+#[test]
 fn set_hc_terminal_labels_whitelists_labels_and_records_argv() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("hc-labels");

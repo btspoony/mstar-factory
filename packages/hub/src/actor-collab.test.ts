@@ -270,6 +270,57 @@ describe("actor identity schema and alias registry", () => {
     });
   });
 
+  it("reuses a binding only for the same address or a dead old address", () => {
+    withDb((db) => {
+      const created = upsertActorIdentityRow(db, {
+        actorId: "t1",
+        address: "t1",
+        alias: "mindcore",
+        adoptionMode: "managed",
+        repoKey: "mindcore",
+        cwd: "/repo/mindcore",
+        role: "pm",
+        now: 10,
+      });
+      expect(created.ok).toBe(true);
+      const binding = { repoKey: "mindcore", cwd: "/repo/mindcore", role: "pm" };
+      expect(findActorIdentityByBinding(db, { ...binding, currentAddress: "t1", liveAddresses: ["t1", "t2"] })?.actorId).toBe(
+        "t1",
+      );
+      expect(findActorIdentityByBinding(db, { ...binding, currentAddress: "t2", liveAddresses: ["t1", "t2"] })).toBeNull();
+      expect(findActorIdentityByBinding(db, { ...binding, currentAddress: "t2", liveAddresses: ["t2"] })?.actorId).toBe(
+        "t1",
+      );
+      const second = upsertActorIdentityRow(db, {
+        actorId: "t2",
+        address: "t2",
+        alias: "mindcore",
+        adoptionMode: "managed",
+        repoKey: "mindcore",
+        cwd: "/repo/mindcore",
+        role: "pm",
+        now: 20,
+        liveAddresses: ["t1", "t2"],
+      });
+      expect(second).toEqual({ ok: false, code: "ALIAS_TAKEN" });
+      const derived = upsertActorIdentityRow(db, {
+        actorId: "t2",
+        address: "t2",
+        adoptionMode: "managed",
+        repoKey: "mindcore",
+        cwd: "/repo/mindcore",
+        role: "pm",
+        now: 20,
+        liveAddresses: ["t1", "t2"],
+      });
+      expect(derived.ok).toBe(true);
+      if (!derived.ok) return;
+      expect(derived.created).toBe(true);
+      expect(derived.identity.actorId).toBe("t2");
+      expect(derived.identity.alias).toBe("t2");
+    });
+  });
+
   it("builds binding keys only when repoKey or cwd is present", () => {
     expect(bindingKeyFor({ repoKey: "mstar-factory", cwd: "/repo/mf", role: "pm" })).toBe(
       "mstar-factory|/repo/mf|pm",
@@ -571,6 +622,43 @@ describe("strict hc envelope parser", () => {
     for (const negative of negativeCases) {
       expect(parse(negative), negative).toEqual([]);
     }
+  });
+
+  it("rejects an unclosed block when a new open tag or fence starts and resumes parsing there", () => {
+    const nextTag = parse(
+      ['<hc from="t1">unclosed body', '<hc from="t2">ok</hc>'].join("\n"),
+    );
+    expect(nextTag.map((item) => ({ fromAddr: item.fromAddr, body: item.body }))).toEqual([
+      { fromAddr: "t2", body: "ok" },
+    ]);
+
+    const nextFence = parse(
+      ['<hc from="t1">unclosed body', "```", '<hc from="t2">inside</hc>', "```", '<hc from="t3">after</hc>'].join("\n"),
+    );
+    expect(nextFence.map((item) => item.fromAddr)).toEqual(["t3"]);
+  });
+
+  it("closes a fence only on the same character with at least the opening run length", () => {
+    const fourBackticks = parse(
+      ["````md", '<hc from="t2vr">inside</hc>', "```", '<hc from="t2vr">still inside</hc>', "````", '<hc from="t2vr">outside</hc>'].join(
+        "\n",
+      ),
+    );
+    expect(fourBackticks.map((item) => item.body)).toEqual(["outside"]);
+
+    const fourTildes = parse(
+      ["~~~~", '<hc from="t2vr">inside</hc>', "~~~", '<hc from="t2vr">still inside</hc>', "~~~~~", '<hc from="t2vr">outside</hc>'].join(
+        "\n",
+      ),
+    );
+    expect(fourTildes.map((item) => item.body)).toEqual(["outside"]);
+
+    const wrongChar = parse(
+      ["````", '<hc from="t2vr">inside</hc>', "~~~~", '<hc from="t2vr">still inside</hc>', "````", '<hc from="t2vr">outside</hc>'].join(
+        "\n",
+      ),
+    );
+    expect(wrongChar.map((item) => item.body)).toEqual(["outside"]);
   });
 
   it("ignores unclosed envelopes at EOF while still parsing valid ones before them", () => {

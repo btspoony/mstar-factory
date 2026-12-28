@@ -3393,6 +3393,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           }
         }),
       );
+      const liveAddresses = terminals
+        .filter((terminal) => {
+          const state = terminal.state ?? "";
+          return state !== "finished" && state !== "exited" && state !== "closed";
+        })
+        .map((terminal) => terminal.address);
       terminals.forEach((terminal, index) => {
         const takingOver = takingOverKeys.has(terminal.address);
         const detail = details[index] ?? null;
@@ -3406,11 +3412,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           try {
             identity =
               findActorIdentityForActor(handle, terminal.address) ??
-              findActorIdentityByBinding(handle, {
-                repoKey,
-                cwd,
-                role: sceneActorRoleOrExternal(labels.session_role),
-              });
+              (isShellAgent(terminal.agent)
+                ? null
+                : findActorIdentityByBinding(handle, {
+                    repoKey,
+                    cwd,
+                    role: sceneActorRoleOrExternal(labels.session_role),
+                    currentAddress: terminal.address,
+                    liveAddresses,
+                  }));
           } catch (cause) {
             report(`scene snapshot identity read failed for ${terminal.address}`, cause);
           }
@@ -3640,6 +3650,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     let title: string | undefined;
     let foregroundCwd: string | undefined;
     let terminal: HcTerminal | undefined;
+    let liveAddresses: readonly string[] = [];
     if (address !== undefined) {
       const detailFn = factoryExec.getHcTerminalDetail;
       if (typeof detailFn === "function") {
@@ -3660,6 +3671,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           const listed = await listAll.call(factoryExec);
           if (listed.ok) {
             terminal = listed.value.terminals.find((item) => item.address === address);
+            liveAddresses = listed.value.terminals
+              .filter((item) => {
+                const state = item.state ?? "";
+                return state !== "finished" && state !== "exited" && state !== "closed";
+              })
+              .map((item) => item.address);
           }
         } catch (cause) {
           report(`actor identity terminal lookup failed for ${address}`, cause);
@@ -3675,10 +3692,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     const duty = input.duty ?? nonEmptyText(labels["mstar.duty"]);
     const repoKey = input.repoKey ?? nonEmptyText(labels.repo_display_name);
     const role = input.role ?? sceneActorRoleOrExternal(sessionRole);
+    const shellNoise = terminal !== undefined && isShellAgent(terminal.agent);
     const existing =
       findActorIdentityForActor(handle, actorId) ??
       (address !== undefined && address !== actorId ? findActorIdentityForActor(handle, address) : null) ??
-      findActorIdentityByBinding(handle, { repoKey, cwd, role });
+      (shellNoise
+        ? null
+        : findActorIdentityByBinding(handle, {
+            repoKey,
+            cwd,
+            role,
+            currentAddress: address ?? actorId,
+            liveAddresses,
+          }));
     const adoptionMode: SceneActorAdoptionMode =
       input.adoptionMode ?? existing?.adoptionMode ?? (managed ? "managed" : "readonly_external");
     let alias: string | undefined;
@@ -3694,6 +3720,19 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         cwd: terminal?.cwd ?? input.cwd,
         address: address ?? input.actorId,
       });
+      const aliasOwner = findActorIdentityByAlias(handle, alias);
+      if (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
+        const base = deriveActorAlias({ address: address ?? input.actorId });
+        alias = base;
+        let suffix = 2;
+        let owner = findActorIdentityByAlias(handle, alias);
+        while (owner !== null && owner.actorId !== existing?.actorId) {
+          const tail = `-${suffix}`;
+          alias = `${base.slice(0, 32 - tail.length)}${tail}`;
+          suffix += 1;
+          owner = findActorIdentityByAlias(handle, alias);
+        }
+      }
     }
     const upserted = upsertActorIdentityRow(handle, {
       actorId,
@@ -3707,6 +3746,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ...(cwd !== undefined ? { cwd } : {}),
       role,
       hcLabelSynced: false,
+      liveAddresses,
+      shellNoise,
       now: now(),
     });
     if (!upserted.ok) {
@@ -3935,18 +3976,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       source: "chief_route",
       occurredAtMs: now(),
     });
-    emitSceneEvent({
-      kind: "exchange_observed",
-      occurredAtMs: now(),
-      actorId: "hub-chief",
-      relatedActorId: address,
-      fromActorId: "hub-chief",
-      toActorId: address,
-      exchangeId: recorded.record.id,
-      exchangeKind: recorded.record.kind,
-      protocol: "chief_route",
-      label: recorded.record.summary,
-    });
+    if (recorded.inserted) {
+      emitSceneEvent({
+        kind: "exchange_observed",
+        occurredAtMs: now(),
+        actorId: "hub-chief",
+        relatedActorId: address,
+        fromActorId: "hub-chief",
+        toActorId: address,
+        exchangeId: recorded.record.id,
+        exchangeKind: recorded.record.kind,
+        protocol: "chief_route",
+        label: recorded.record.summary,
+      });
+    }
     return {
       ok: true,
       value: { sent, exchangeId: recorded.record.id, actorId: address, alias: identity.alias },

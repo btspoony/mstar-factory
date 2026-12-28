@@ -7525,6 +7525,99 @@ test("sendToAlias routes adopted, managed, unadopted, taking-over, unknown and a
   }
 });
 
+test("sendToAlias dedupes identical sends to one exchange row and one observed event", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t1", name: "mindcore", agent: "omp", state: "live", status: "idle" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: "mindcore",
+        },
+      }),
+    });
+    const hub = await mountedHubOn(shared, { factoryExec: fake.port });
+    const events: SceneEventIR[] = [];
+    hub.subscribeSceneEvents?.((event) => events.push(event));
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "mindcore" }))?.ok).toBe(true);
+
+    const first = await hub.sendToAlias?.({ alias: "mindcore", text: "PASS PR#12" });
+    const second = await hub.sendToAlias?.({ alias: "mindcore", text: "PASS PR#12" });
+    expect(first).toMatchObject({ ok: true, value: { sent: true, actorId: "t1", alias: "mindcore" } });
+    expect(second).toEqual(first);
+    expect(fake.calls.filter((call) => call.method === "sendToAdoptedTerminal")).toHaveLength(2);
+    expect(await hub.listActorExchanges?.({ alias: "mindcore" })).toHaveLength(1);
+    expect(events.filter((event) => event.kind === "exchange_observed")).toHaveLength(1);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("two live terminals sharing repo/cwd/role keep isolated identities and shell noise never rebinds", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "t1", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+            { address: "t2", name: "mindcore", agent: "omp", cwd: "/repo/mindcore", state: "live", status: "idle" },
+            { address: "t3", name: "mindcore", agent: null, cwd: "/repo/mindcore", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: { cwd: "/repo/mindcore" },
+          labels: {},
+          keep: true,
+          title: "mindcore",
+        },
+      }),
+    });
+    const hub = await mountedHubOn(shared, { factoryExec: fake.port });
+    expect((await hub.adoptExternalActor?.({ address: "t1" }))?.ok).toBe(true);
+    const second = await hub.upsertActorIdentity?.({ address: "t2" });
+    expect(second).toMatchObject({ ok: true, value: { actorId: "t2", alias: "t2", adoptionMode: "readonly_external" } });
+    const firstRow = listActorIdentityRows(shared).find((row) => row.actorId === "t1");
+    expect(firstRow?.alias).toBe("mindcore");
+    expect(second?.ok && second.value.alias).not.toBe("mindcore");
+
+    expect((await hub.upsertActorIdentity?.({ address: "t3" }))?.ok).toBe(true);
+    const rows = listActorIdentityRows(shared);
+    const shellRow = rows.find((row) => row.actorId === "t3");
+    expect(shellRow?.alias).not.toBe("mindcore");
+    expect(rows.filter((row) => row.actorId !== "t3")).toHaveLength(2);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
 test("external hc events consumer starts unfiltered on mount and stops on dispose", async () => {
   const { db } = memoryDb();
   const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
