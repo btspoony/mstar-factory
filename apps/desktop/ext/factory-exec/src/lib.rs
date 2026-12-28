@@ -3,9 +3,12 @@
 //!
 //! It owns three things TSX cannot reach: mounting a local Git repository by opaque handle,
 //! managing the locked A-24 worktrees anchored beside that repository, and driving `hc` workers
-//! with the closed seven-label set. There is no generic `exec`, no shell, no arbitrary file
-//! read or write; every answer is JSON text (`{ ok: true, value } | { ok: false, code }`) and
-//! every failure is one of the closed twenty codes in [`error`].
+//! with the closed seven-label set. External terminals admit only bounded read-only tail
+//! (`read_hc_terminal_tail`), `mstar.alias`/`mstar.duty` label writes
+//! (`set_hc_terminal_labels`) and sends to terminals carrying a non-empty `mstar.alias` label
+//! (`send_to_adopted_terminal`). There is no generic `exec`, no shell, no arbitrary file read or
+//! write; every answer is JSON text (`{ ok: true, value } | { ok: false, code }`) and every
+//! failure is one of the closed twenty codes in [`error`].
 //!
 //! Every process and disk call runs off the engine thread ([`off_thread`]) so the console keeps
 //! painting.
@@ -180,9 +183,25 @@ impl FactoryExec {
         off(move || hc::rm_worker(&request_json)).await
     }
 
-    /// Starts a bounded `hc events --json` subscription scoped to `owner_app=mstar-factory`.
+    /// Starts a bounded `hc events --json` subscription; `unfiltered: true` drops the
+    /// `owner_app=mstar-factory` filter while keeping optional `factoryId`/`terminal` filters.
     pub async fn start_hc_events(request_json: String) -> String {
         off(move || events::start_hc_events(&request_json)).await
+    }
+
+    /// Reads a bounded tail of one external terminal: `{ address, text }`.
+    pub async fn read_hc_terminal_tail(request_json: String) -> String {
+        off(move || hc::read_hc_terminal_tail(&request_json)).await
+    }
+
+    /// Sets only `mstar.alias`/`mstar.duty` labels on one external terminal: `{ address, labels }`.
+    pub async fn set_hc_terminal_labels(request_json: String) -> String {
+        off(move || hc::set_hc_terminal_labels(&request_json)).await
+    }
+
+    /// Sends text to an adopted external terminal carrying a non-empty `mstar.alias` label.
+    pub async fn send_to_adopted_terminal(request_json: String) -> String {
+        off(move || hc::send_to_adopted_terminal(&request_json)).await
     }
 
     /// Drains buffered JSON events from an `hc events` subscription.

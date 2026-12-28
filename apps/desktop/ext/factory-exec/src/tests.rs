@@ -1194,6 +1194,7 @@ fn async_module_answers_with_json_envelopes() {
 }
 
 mod cp2;
+mod cp3;
 
 // --- TempGit integration ------------------------------------------------------------
 

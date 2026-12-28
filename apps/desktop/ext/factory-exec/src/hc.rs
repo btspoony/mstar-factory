@@ -1026,6 +1026,132 @@ pub(crate) fn read(request_json: &str) -> Outcome {
     Ok(json!({ "text": text }))
 }
 
+/// Reads a bounded tail of one terminal with no factory label requirement.
+/// `lines` defaults to 120, clamps to 200 and rejects values below 1.
+pub(crate) fn read_hc_terminal_tail(request_json: &str) -> Outcome {
+    let object = crate::parse_object(request_json)?;
+    let address = crate::field_str(&object, "address")?;
+    if !crate::is_address(address) {
+        return Err(Code::InvalidInput);
+    }
+    let lines = match object.get("lines") {
+        None | Some(Value::Null) => 120,
+        Some(value) => match value.as_i64() {
+            Some(lines) if lines >= 1 => lines.min(200),
+            _ => return Err(Code::InvalidInput),
+        },
+    };
+    let line_arg = lines.to_string();
+    let (success, stdout, stderr) = run_hc(
+        &["read", address, "--lines", &line_arg, "--json"],
+        crate::LIMIT_READ,
+    )?;
+    let map = hc_json(success, &stdout, &stderr)?;
+    let text = map
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or(Code::HcUnavailable)?;
+    Ok(json!({ "address": address, "text": text }))
+}
+
+/// Validates and sets only `mstar.alias`/`mstar.duty` labels on one terminal.
+fn validated_terminal_labels(input: Option<&Value>) -> Result<Vec<(String, String)>, Code> {
+    let object = input
+        .and_then(Value::as_object)
+        .ok_or(Code::LabelInvalid)?;
+    if object.is_empty() {
+        return Err(Code::LabelInvalid);
+    }
+    let mut pairs = Vec::with_capacity(object.len());
+    for (key, value) in object {
+        let max_len = match key.as_str() {
+            "mstar.alias" => 64,
+            "mstar.duty" => 200,
+            _ => return Err(Code::LabelInvalid),
+        };
+        let Some(value) = value.as_str() else {
+            return Err(Code::LabelInvalid);
+        };
+        if value.is_empty()
+            || value.chars().any(char::is_control)
+            || value.chars().count() > max_len
+        {
+            return Err(Code::LabelInvalid);
+        }
+        pairs.push((key.clone(), value.to_string()));
+    }
+    pairs.sort();
+    Ok(pairs)
+}
+
+/// Sets only `mstar.alias`/`mstar.duty` labels on one terminal: `hc label <addr> k=v... --json`.
+pub(crate) fn set_hc_terminal_labels(request_json: &str) -> Outcome {
+    let object = crate::parse_object(request_json)?;
+    let address = crate::field_str(&object, "address")?;
+    if !crate::is_address(address) {
+        return Err(Code::InvalidInput);
+    }
+    let pairs = validated_terminal_labels(object.get("labels"))?;
+    let assignments: Vec<String> = pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let mut args: Vec<&str> = vec!["label", address];
+    for assignment in &assignments {
+        args.push(assignment);
+    }
+    args.push("--json");
+    let (success, stdout, stderr) = run_hc(&args, HC_LIMIT)?;
+    hc_json(success, &stdout, &stderr)?;
+    let labels: Map<String, Value> = pairs
+        .into_iter()
+        .map(|(key, value)| (key, Value::String(value)))
+        .collect();
+    Ok(json!({ "address": address, "labels": Value::Object(labels) }))
+}
+
+/// Sends text to an adopted external terminal only when its live `mstar.alias` label is non-empty.
+pub(crate) fn send_to_adopted_terminal(request_json: &str) -> Outcome {
+    let object = crate::parse_object(request_json)?;
+    let address = crate::field_str(&object, "address")?;
+    let text = crate::field_str(&object, "text")?;
+    let only_if = crate::optional_str(&object, "onlyIfStatus")?;
+    if !crate::is_address(address) {
+        return Err(Code::InvalidInput);
+    }
+    if text.is_empty() || text.contains('\0') {
+        return Err(Code::InvalidInput);
+    }
+    if text.len() > crate::LIMIT_SEND {
+        return Err(Code::OutputTruncated);
+    }
+    if let Some(status) = only_if {
+        if !matches!(status, "idle" | "working") {
+            return Err(Code::InvalidInput);
+        }
+    }
+    let terminal = get(address)?;
+    let adopted = terminal
+        .get("labels")
+        .and_then(Value::as_object)
+        .and_then(|labels| labels.get("mstar.alias"))
+        .and_then(Value::as_str)
+        .is_some_and(|alias| !alias.trim().is_empty());
+    if !adopted {
+        return Err(Code::LabelMismatch);
+    }
+    let mut args: Vec<&str> = vec!["send", address, "--json"];
+    if let Some(status) = only_if {
+        args.push("--if");
+        args.push(status);
+    }
+    args.push("--");
+    args.push(text);
+    let (success, stdout, stderr) = run_hc(&args, crate::LIMIT_SEND)?;
+    let map = hc_json(success, &stdout, &stderr)?;
+    Ok(format_send_result(&map))
+}
+
 /// Kills a worker only after re-checking its factory, cell and dispatch labels.
 pub(crate) fn kill(request_json: &str) -> Outcome {
     let object = crate::parse_object(request_json)?;
