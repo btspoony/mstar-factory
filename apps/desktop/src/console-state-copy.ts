@@ -1,5 +1,6 @@
 import type { ConsoleViewId } from "./console-state-ports";
 import type { CanvasNodeStatus } from "./console-state-v3";
+import type { SceneExchangeKind } from "./components/scene-ir-contract";
 
 export type DetailMode = boolean;
 
@@ -42,6 +43,28 @@ export function bossMachineLabel(rawName: string, detailMode: boolean): string {
   if (lower.startsWith("local-mini")) return "工作室 Mini";
   if (lower.startsWith("gcp-vps")) return "云端主机";
   return rawName;
+}
+
+export function attentionLocateLabel(count: number): string {
+  const safe = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  return safe > 0 ? `${safe} 项需关注 · 点击定位` : "0 项需关注 · 全部平稳";
+}
+
+export const HC_LABEL_SYNC_UNAVAILABLE_NOTICE = "当前连接暂不支持切换 hc label 同步开关。";
+
+export function exchangeCategoryLabel(kind: SceneExchangeKind): "同步" | "核验" | "任务" | "结论" {
+  switch (kind) {
+    case "sync":
+    case "memo":
+      return "同步";
+    case "question":
+      return "核验";
+    case "task":
+      return "任务";
+    case "verdict":
+    case "report":
+      return "结论";
+  }
 }
 
 export function bossStatusLabel(status: CanvasNodeStatus, detailMode: boolean): string {

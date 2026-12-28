@@ -16,6 +16,8 @@ interface HubSettingsViewProps {
   readonly onOpenFullSettings: () => void;
   readonly mindcoreLiveConnected?: boolean;
   readonly detailMode?: boolean;
+  readonly hcLabelSyncEnabled?: boolean;
+  readonly onChangeHcLabelSync?: (enabled: boolean) => void;
 }
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -48,6 +50,13 @@ export function HubSettingsView(props: HubSettingsViewProps) {
   const savedNotice = signal<string | null>(null);
   const nameDraft = () => editingDraft() ?? props.assistantName;
   const detailMode = () => props.detailMode === true;
+  const localHcLabelSync = signal(true);
+  const hcLabelSyncOn = () => props.hcLabelSyncEnabled ?? localHcLabelSync();
+  const toggleHcLabelSync = () => {
+    const next = !hcLabelSyncOn();
+    localHcLabelSync.set(next);
+    props.onChangeHcLabelSync?.(next);
+  };
 
   const submitRename = () => {
     const normalized = normalizeAssistantName(nameDraft());
@@ -198,6 +207,43 @@ export function HubSettingsView(props: HubSettingsViewProps) {
               已按团队推荐安排。
             </Text>
           )}
+        </View>
+
+        <View
+          testID="settings-sync-card"
+          class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
+        >
+          <View class="flex-row flex-wrap items-center justify-between gap-3">
+            <View class="min-w-0 flex-1 gap-1">
+              <Text
+                testID="settings-hc-label-sync-label"
+                class="text-(length:--text-copy) font-semibold text-ink"
+              >
+                默认自动同步至 hc label
+              </Text>
+              <Text class="text-(length:--text-label) text-ink-dim">
+                修改 @别名 或职责后，自动写回 mstar.alias / mstar.duty。
+              </Text>
+            </View>
+            <Button
+              testID="settings-hc-label-sync"
+              accessibilityLabel="默认自动同步至 hc label"
+              role="switch"
+              accessibilityState={{ checked: hcLabelSyncOn() }}
+              onPress={toggleHcLabelSync}
+              class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-3 py-1 ${FOCUS_RING} ${
+                hcLabelSyncOn() ? "border-accent bg-bubble" : "border-edge-strong bg-surface"
+              }`}
+            >
+              <Text
+                class={`text-(length:--text-label) font-semibold ${
+                  hcLabelSyncOn() ? "text-accent" : "text-ink-dim"
+                }`}
+              >
+                {hcLabelSyncOn() ? "开启" : "关闭"}
+              </Text>
+            </Button>
+          </View>
         </View>
 
         {/* Card 3: Obsidian Carbon appearance */}

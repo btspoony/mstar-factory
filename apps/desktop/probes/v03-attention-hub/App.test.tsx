@@ -28,18 +28,35 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
 
   for (const id of [
     "id:scene-zone-mstar-factory", "id:scene-zone-mindcore", "id:scene-zone-demo-web",
-    "id:scene-memory-mstar-factory", "id:scene-actor-orche-1", "id:scene-actor-orche-2",
-    "id:scene-actor-w-qc2", "id:hub-assistant-panel", "id:scene-status-legend", "id:canvas-pet-bubble",
+    "id:scene-actor-orche-1", "id:scene-actor-orche-2",
+    "id:scene-subteam-pill-orche-1", "id:scene-subteam-pill-orche-2",
+    "id:scene-cross-zone-edges",
+    "id:hub-assistant-panel", "id:scene-status-legend", "id:canvas-pet-bubble",
   ]) expect(app.shows(id)).toBeTruthy();
 
   const texts = app.texts();
-  for (const text of ["项目偏好与经验", "3 条待确认", "小星"]) expect(texts).toContain(text);
+  expect(texts).toContain("小星");
   expect(texts).not.toContain("3 条待归并候选 (capture)");
-  expect(app.accessibility("id:scene-topology-edges-mstar-factory")?.value ?? "").toContain("actor:orche-1>actor:w-qc2(d)");
+  // v0.7: Level 0 renders Foreman cards + sub-team capsules only; memory cards live in Level 1.
+  expect(app.count("id:scene-memory-mstar-factory")).toBe(0);
+  expect(app.count("id:scene-actor-w-qc2")).toBe(0);
   expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
   expect(texts.join("\n")).not.toContain("(t5d8) (t5d8)");
   expect(texts).not.toContain("新建对话");
   assertNoForbiddenCopy(texts);
+
+  // Sub-team capsule drills into Level 1 where memory and child cards live.
+  await app.press("id:scene-subteam-pill-orche-1");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb") && app.shows("id:scene-subcanvas-stage"), { timeout: 10000 });
+  expect(app.shows("id:scene-actor-w-qc2")).toBeTruthy();
+  expect(app.shows("id:scene-memory-select-mstar-factory")).toBeTruthy();
+  const memoryTexts = app.texts("id:scene-subcanvas-memory-slot").join("\n");
+  expect(memoryTexts).toContain("项目偏好与经验");
+  expect(memoryTexts).toContain("3 条待确认");
+  const hierarchy = app.accessibility("id:scene-subcanvas-hierarchy-edges")?.value ?? "";
+  expect(hierarchy).toContain("kind=orthogonal_bus");
+  expect(hierarchy).toContain("buses=3");
+  assertNoForbiddenCopy(app.texts());
 });
 
 test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment context modal, and syncs inline rename", async () => {

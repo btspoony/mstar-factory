@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
@@ -31,6 +31,18 @@ async function ready() {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:hub-assistant-panel"), { timeout: 15000 });
   return app;
+}
+
+function candidateInsideMenu(app: App, testID: string): boolean {
+  const menu = app.layout("id:hub-mention-menu");
+  const item = app.layout(testID);
+  if (menu === null || item === null) return false;
+  return (
+    !item.hidden &&
+    !item.clipped &&
+    item.y >= menu.y - 1 &&
+    item.y + item.height <= menu.y + menu.height + 1
+  );
 }
 
 test("renders single persistent thread with no New Chat action and Layer 1 boss copy", async () => {
@@ -228,4 +240,199 @@ test("composer updates draft, sends messages, and detailMode capsules invoke cal
   await app.waitUntil(() => app.shows("id:assistant-engine-capsule"), { timeout: 10000 });
   await app.press("id:assistant-engine-capsule");
   await app.waitUntil(() => app.texts().includes("settings:1"), { timeout: 10000 });
+});
+
+test("@ autocomplete lists candidate fields and supports ArrowDown/ArrowUp/Enter/Esc and click fill", async () => {
+  const app = await ready();
+  expect(app.shows("id:hub-mention-menu")).toBe(false);
+
+  await app.press("id:probe-focus-composer");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+
+  for (const alias of ["factory-ui", "mini-runner", "guest-shell", "ops-lead"]) {
+    expect(app.shows(`id:mention-candidate-${alias}`)).toBe(true);
+    expect(app.shows(`id:mention-dot-${alias}`)).toBe(true);
+  }
+  expect(app.texts()).toContain("@factory-ui");
+  expect(app.texts()).toContain("受管");
+  expect(app.texts()).toContain("已认领");
+  expect(app.texts()).toContain("只读");
+  expect(app.texts()).toContain("接管中");
+  expect(app.texts()).toContain("画布与交互实现");
+  expect(app.texts().join("\n")).toContain("t1tr · mstar-factory · 本机电脑");
+  expect(app.texts()).toContain("↑↓ · Enter · Esc");
+  expectCleanCopy(app.texts());
+
+  expect(app.accessibility("id:mention-candidate-factory-ui")?.selected).toBe(true);
+  await app.keyboard.press("down");
+  await app.waitUntil(
+    () => app.accessibility("id:mention-candidate-mini-runner")?.selected === true,
+    { timeout: 10000 },
+  );
+  await app.keyboard.press("up");
+  await app.waitUntil(
+    () => app.accessibility("id:mention-candidate-factory-ui")?.selected === true,
+    { timeout: 10000 },
+  );
+
+  await app.keyboard.press("down");
+  await app.waitUntil(
+    () => app.accessibility("id:mention-candidate-mini-runner")?.selected === true,
+    { timeout: 10000 },
+  );
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@mini-runner ", { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("mention:mini-runner"), { timeout: 10000 });
+  expect(app.shows("id:hub-mention-menu")).toBe(false);
+
+  await app.keyboard.press("escape");
+  await app.clear("id:hub-composer-input");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:hub-mention-menu"), { timeout: 10000 });
+  expect(app.value("id:hub-composer-input")).toBe("@");
+
+  await app.paste("id:hub-composer-input", { text: "ops" });
+  await app.waitUntil(() => app.shows("id:mention-candidate-ops-lead"), { timeout: 10000 });
+  expect(app.shows("id:mention-candidate-factory-ui")).toBe(false);
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@ops-lead ", { timeout: 10000 });
+
+  await app.clear("id:hub-composer-input");
+  await app.paste("id:hub-composer-input", { text: "检查 @guest" });
+  await app.waitUntil(() => app.shows("id:mention-candidate-guest-shell"), { timeout: 10000 });
+  await app.press("id:mention-candidate-guest-shell");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "检查 @guest-shell ", { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("mention:guest-shell"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+
+  await app.clear("id:hub-composer-input");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+  await app.keyboard.press("up");
+  await app.waitUntil(
+    () => app.accessibility("id:mention-candidate-vps-relay")?.selected === true,
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () =>
+      app.shows("id:mention-candidate-vps-relay") &&
+      app.shows("id:mention-dot-vps-relay") &&
+      app.shows("id:mention-duty-vps-relay") &&
+      app.shows("id:mention-meta-vps-relay") &&
+      candidateInsideMenu(app, "id:mention-candidate-vps-relay"),
+    { timeout: 10000 },
+  );
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@vps-relay ", { timeout: 10000 });
+});
+
+test("mention menu scrolls and keeps the 7th candidate vps-relay visible for pointer selection", async () => {
+  const app = await ready();
+  await app.press("id:probe-focus-composer");
+  await app.paste("id:hub-composer-input", { text: "@" });
+  await app.waitUntil(() => app.shows("id:hub-mention-menu"), { timeout: 10000 });
+
+  for (const alias of [
+    "factory-ui",
+    "mini-runner",
+    "guest-shell",
+    "ops-lead",
+    "mini-visual",
+    "mgr-review",
+    "vps-relay",
+  ]) {
+    expect(app.count(`id:mention-candidate-${alias}`)).toBe(1);
+  }
+
+  await app.scroll("id:hub-mention-menu", 300);
+  await app.waitUntil(
+    () =>
+      app.shows("id:mention-candidate-vps-relay") &&
+      app.shows("id:mention-dot-vps-relay") &&
+      app.shows("id:mention-duty-vps-relay") &&
+      app.shows("id:mention-meta-vps-relay") &&
+      candidateInsideMenu(app, "id:mention-candidate-vps-relay"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:mention-candidate-vps-relay")?.selected).toBe(false);
+  await app.press("id:mention-candidate-vps-relay");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@vps-relay ", { timeout: 10000 });
+  expect(app.shows("id:hub-mention-menu")).toBe(false);
+});
+
+test("four-path safe routing feedback renders direct pulse, inline claim, takeover defer and explicit rejection", async () => {
+  const app = await ready();
+
+  await app.press("id:probe-route-direct");
+  await app.waitUntil(() => app.shows("id:route-notice-direct"), { timeout: 10000 });
+  expect(app.texts()).toContain("已送达 @factory-ui");
+  expect(app.texts()).toContain("已写入协作记录，并在画布高亮目标。");
+  expect(app.shows("id:route-notice-pulse")).toBe(true);
+
+  await app.press("id:probe-route-unadopted");
+  await app.waitUntil(() => app.shows("id:route-notice-unadopted"), { timeout: 10000 });
+  expect(app.shows("id:route-notice-direct")).toBe(false);
+  expect(app.texts().join("\n")).toContain("已拦截：@guest-shell 尚未认领（只读）");
+  await app.press("id:route-adopt-and-send");
+  await app.waitUntil(() => app.texts().includes("adopt:guest-shell"), { timeout: 10000 });
+
+  await app.press("id:probe-route-takeover");
+  await app.waitUntil(() => app.shows("id:route-notice-taking-over"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("对方正在被接管，已暂缓发送");
+  expect(app.texts().join("\n")).toContain("TAKING_OVER");
+  await app.press("id:route-follow-up-alias");
+  await app.waitUntil(() => app.texts().includes("follow:ops-lead"), { timeout: 10000 });
+  expect(app.value("id:hub-composer-input")).toBe("@ops-lead 跟进 ");
+
+  await app.press("id:probe-route-unknown");
+  await app.waitUntil(() => app.shows("id:route-notice-unknown"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("未发送：找不到 @ghost-x");
+  expect(app.texts().join("\n")).toContain("不会猜测目标");
+  await app.press("id:route-suggest-mini-runner");
+  await app.waitUntil(() => app.value("id:hub-composer-input") === "@mini-runner ", { timeout: 10000 });
+
+  await app.press("id:probe-route-ambiguous");
+  await app.waitUntil(() => app.shows("id:route-notice-ambiguous"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("存在多个匹配目标");
+  expect(app.texts().join("\n")).toContain("无法确定唯一目标，不会猜测发送对象");
+
+  await app.press("id:probe-route-send-failed");
+  await app.waitUntil(() => app.shows("id:route-notice-send-failed"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toBe("未发送：@factory-ui 投递未完成");
+  expect(app.texts().join("\n")).toContain("未发送：@factory-ui 投递未完成");
+  expect(app.texts().join("\n")).toContain("IO_FAILED");
+  expect(app.texts().join("\n")).not.toContain("找不到 @factory-ui");
+  expect(app.shows("id:route-suggest-factory-ui")).toBe(false);
+  expectCleanCopy(app.texts());
+});
+
+test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls onChangeHcLabelSync", async () => {
+  const app = await ready();
+  await app.press("id:probe-settings-toggle");
+  await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
+
+  expect(app.texts()).toContain("默认自动同步至 hc label");
+  expect(app.accessibility("id:settings-hc-label-sync")).toMatchObject({
+    role: "switch",
+    checked: "true",
+  });
+
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(
+    () => app.accessibility("id:settings-hc-label-sync")?.checked === "false",
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => app.texts().includes("sync:false"), { timeout: 10000 });
+  expect(app.texts()).toContain("关闭");
+
+  await app.press("id:settings-hc-label-sync");
+  await app.waitUntil(
+    () => app.accessibility("id:settings-hc-label-sync")?.checked === "true",
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => app.texts().includes("sync:true"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
 });

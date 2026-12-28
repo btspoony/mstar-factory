@@ -5,11 +5,19 @@ import type { CanvasNodeItem, FactoryClusterItem } from "./console-state-v3";
 import type { MindcoreNodeSnapshot } from "./console-state-ports";
 import {
   PET_CUE_LABELS,
+  SHELL_AGENT_KINDS,
+  aliasCandidatesFromScene,
   bossMachineName,
   hydrateMindsFromScene,
+  isAttentionSceneActor,
+  isShellNoiseSceneActor,
+  level0SceneActors,
   petCueFromSceneEvent,
   petCueFromSceneEvents,
   projectSceneIr,
+  routableMentionAlias,
+  sceneAttentionSummary,
+  subteamSummary,
   type SceneProjectionInput,
 } from "./console-state-scene";
 import type { PetCue, SceneEventIR, SceneEventKind } from "./components/scene-ir-contract";
@@ -237,6 +245,85 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
   for (const key of keys) {
     expect(/percent|percentage|^eta/i.test(key)).toBe(false);
   }
+});
+
+test("sceneAttentionSummary and aliasCandidatesFromScene follow Level 0 semantics", () => {
+  const base = projectSceneIr(BASE_INPUT);
+  const withIdentity: typeof base = {
+    ...base,
+    actors: base.actors.map((actor) => {
+      if (actor.id === "n-orche") {
+        return { ...actor, alias: "factory", duty: "总控与协作编排", adoptionMode: "managed" };
+      }
+      if (actor.id === "n-pm") return { ...actor, alias: "@pm-color", adoptionMode: "managed" };
+      if (actor.id === "external:local-mini:t-ext-2") {
+        return { ...actor, alias: "vps-relay", adoptionMode: "adopted_external" };
+      }
+      return actor;
+    }),
+    exchanges: [
+      {
+        pairKey: "n-orche::n-mini-orche",
+        actorAId: "n-orche",
+        actorBId: "n-mini-orche",
+        count: 1,
+        bidirectional: false,
+        latestDirection: "a_to_b",
+        latestAtMs: NOW,
+        latestKind: "sync",
+        latestSummary: "同步进度",
+        crossSpace: true,
+      },
+    ],
+    recentExchanges: [
+      {
+        id: "ex-1",
+        fromActorId: "n-orche",
+        toActorId: "n-mini-orche",
+        fromAlias: "factory",
+        toAlias: "mini",
+        protocol: "hc_envelope",
+        kind: "sync",
+        summary: "同步进度",
+        body: "<hc from=\"factory\">sync: 同步进度</hc>",
+        occurredAtMs: NOW,
+      },
+    ],
+  };
+
+  const summary = sceneAttentionSummary(withIdentity);
+  // n-orche owns an attention child (n-pm waiting_decision), t-ext-2 is taking_over,
+  // and the global alarm decision is not attached to any attention Foreman.
+  expect(summary.count).toBe(3);
+  expect(summary.foremanIds).toEqual(["n-orche", "external:local-mini:t-ext-2"]);
+  expect(summary.drillTargetId).toBe("n-orche");
+  expect(
+    sceneAttentionSummary({
+      ...withIdentity,
+      decisions: withIdentity.decisions.filter((decision) => decision.actorId !== undefined),
+    }).count,
+  ).toBe(2);
+
+  const candidates = aliasCandidatesFromScene(withIdentity);
+  expect(candidates.map((candidate) => candidate.alias)).toEqual(["factory", "pm-color", "vps-relay"]);
+  expect(candidates.find((candidate) => candidate.alias === "factory")).toMatchObject({
+    id: "n-orche",
+    duty: "总控与协作编排",
+    adoptionMode: "managed",
+    state: "working",
+    machineId: "local",
+    workspaceLabel: "本机电脑",
+  });
+  expect(candidates.find((candidate) => candidate.alias === "vps-relay")?.takingOver).toBe(true);
+});
+
+test("exchange_observed scene events keep the previous pet cue", () => {
+  const fallback: PetCue = { kind: "collaborating", label: PET_CUE_LABELS.collaborating };
+  expect(petCueFromSceneEvent(sceneEvent("exchange_observed"), fallback)).toBe(fallback);
+  expect(petCueFromSceneEvent(sceneEvent("exchange_observed"))).toEqual({
+    kind: "idle",
+    label: "悠闲待命",
+  });
 });
 
 test("projectSceneIr keeps technical English alarm reasons out of Layer 1 decisions", () => {
@@ -577,4 +664,31 @@ test("PetSkinRenderer keeps default+idle compatible with drawWorker and draws in
   const sentinelIdle = createRecordingCanvas();
   DEFAULT_PET_SKIN_RENDERER.draw(sentinelIdle.cx, { width: 64, height: 64 }, "idle", DEFAULT_PET_THEMES[1]);
   expect(JSON.stringify(sentinelIdle.rects)).not.toBe(JSON.stringify(idleCanvas.rects));
+});
+
+test("shared scene predicates match sceneAttentionSummary and routableMentionAlias enforces parser grammar", () => {
+  const ir = projectSceneIr(BASE_INPUT);
+  const shell = { ...ir.actors[0]!, id: "sh-local", parentId: "n-orche", agentKind: "zsh" };
+  const withShell = { ...ir, actors: [...ir.actors, shell] };
+  expect(SHELL_AGENT_KINDS.zsh).toBe(true);
+  expect(isShellNoiseSceneActor(shell)).toBe(true);
+  expect(level0SceneActors(withShell.actors).some((actor) => actor.id === "sh-local")).toBe(false);
+
+  const roots = level0SceneActors(withShell.actors);
+  for (const root of roots) {
+    const sub = subteamSummary(root.id, withShell.actors);
+    expect(sub.children.every((child) => child.parentId === root.id && !isShellNoiseSceneActor(child))).toBe(true);
+    expect(sub.attentionCount).toBe(sub.children.filter(isAttentionSceneActor).length);
+    expect(sub.hasAttention).toBe(sub.attentionCount > 0);
+  }
+  const summary = sceneAttentionSummary(withShell);
+  expect(summary.foremanIds.every((id) => roots.some((root) => root.id === id))).toBe(true);
+
+  expect(routableMentionAlias(" @factory-lead ")).toBe("factory-lead");
+  expect(routableMentionAlias("pm_1")).toBe("pm_1");
+  expect(routableMentionAlias("")).toBe("");
+  expect(routableMentionAlias(undefined)).toBe("");
+  expect(routableMentionAlias("移动端配色核对")).toBe("");
+  expect(routableMentionAlias("p2-orche 配色核对")).toBe("");
+  expect(routableMentionAlias("has space")).toBe("");
 });

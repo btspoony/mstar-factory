@@ -5,6 +5,8 @@ import type {
   FactoryClusterItem,
 } from "./console-state-v3";
 import type { MindcoreCandidateItem, MindcoreNodeSnapshot } from "./console-state-ports";
+import { bossMachineLabel } from "./console-state-copy";
+import type { SceneActorAdoptionMode } from "./components/scene-ir-contract";
 import type {
   FactorySceneIR,
   PetCue,
@@ -428,6 +430,156 @@ export function petCueFromSceneEvent(event: SceneEventIR | null, fallback?: PetC
   if (event === null) return fallback ?? idleCue();
   const kind = mappedCueKind(event);
   return kind === null ? (fallback ?? idleCue()) : cueForKind(kind, event);
+}
+
+export const SHELL_AGENT_KINDS: Readonly<Record<string, true>> = {
+  zsh: true,
+  bash: true,
+  sh: true,
+  fish: true,
+  shell: true,
+};
+
+const ROUTABLE_ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+
+/** Bare alias iff it matches the exact `@token` grammar accepted by `parseAliasMention`. */
+export function routableMentionAlias(value: string | undefined): string {
+  const bare = (value ?? "").trim().replace(/^@+/, "");
+  return ROUTABLE_ALIAS_PATTERN.test(bare) ? bare : "";
+}
+
+export interface SceneAliasCandidate {
+  readonly alias: string;
+  readonly id: string;
+  readonly duty?: string;
+  readonly adoptionMode?: SceneActorAdoptionMode;
+  readonly state: SceneActorState;
+  readonly takingOver: boolean;
+  readonly repoDisplayName?: string;
+  readonly machineId: string;
+  readonly workspaceLabel?: string;
+}
+
+function bareSceneAlias(value: string | undefined): string {
+  return (value ?? "").trim().replace(/^@+/, "");
+}
+
+export function isShellNoiseSceneActor(actor: SceneActorIR): boolean {
+  if (actor.isShellNoise === true) return true;
+  const kind = (actor.agentKind ?? "").trim().toLowerCase();
+  return kind !== "" && SHELL_AGENT_KINDS[kind] === true;
+}
+
+export function isAttentionSceneActor(actor: SceneActorIR): boolean {
+  return (
+    actor.takingOver ||
+    actor.state === "taking_over" ||
+    actor.state === "waiting_decision" ||
+    actor.state === "blocked"
+  );
+}
+
+export function level0SceneActors(actors: readonly SceneActorIR[]): SceneActorIR[] {
+  const ids = new Set(actors.map((actor) => actor.id));
+  return actors.filter((actor) => {
+    if (isShellNoiseSceneActor(actor)) return false;
+    const parentId = actor.parentId?.trim() ?? "";
+    return parentId === "" || parentId === actor.id || !ids.has(parentId);
+  });
+}
+
+export interface SubteamSummary {
+  readonly count: number;
+  readonly attentionCount: number;
+  readonly blockedCount: number;
+  readonly hasAttention: boolean;
+  readonly label: string;
+  readonly children: readonly SceneActorIR[];
+}
+
+export function subteamSummary(actorId: string, actors: readonly SceneActorIR[]): SubteamSummary {
+  const children = actors.filter(
+    (actor) => actor.id !== actorId && actor.parentId === actorId && !isShellNoiseSceneActor(actor),
+  );
+  const attentionCount = children.filter(isAttentionSceneActor).length;
+  const blockedCount = children.filter((child) => child.state === "blocked").length;
+  return {
+    count: children.length,
+    attentionCount,
+    blockedCount,
+    hasAttention: attentionCount > 0,
+    label: `${children.length} 子进程 · 深入 ↗`,
+    children,
+  };
+}
+
+function sceneRootActorId(ir: FactorySceneIR, actorId: string): string {
+  const byId = new Map(ir.actors.map((actor) => [actor.id, actor]));
+  let current = byId.get(actorId);
+  const visited = new Set<string>();
+  while (current !== undefined && current.parentId !== undefined && !visited.has(current.id)) {
+    visited.add(current.id);
+    const parent = byId.get(current.parentId);
+    if (parent === undefined) break;
+    current = parent;
+  }
+  return current?.id ?? actorId;
+}
+
+/** Projects `@alias` autocomplete candidates from a scene snapshot. */
+export function aliasCandidatesFromScene(ir: FactorySceneIR): readonly SceneAliasCandidate[] {
+  const candidates: SceneAliasCandidate[] = [];
+  for (const actor of ir.actors) {
+    const alias = bareSceneAlias(actor.alias);
+    if (alias === "") continue;
+    candidates.push({
+      alias,
+      id: actor.id,
+      ...(actor.duty !== undefined && actor.duty.trim() !== "" ? { duty: actor.duty } : {}),
+      ...(actor.adoptionMode !== undefined ? { adoptionMode: actor.adoptionMode } : {}),
+      state: actor.state,
+      takingOver: actor.takingOver,
+      ...(actor.repoDisplayName !== undefined && actor.repoDisplayName.trim() !== ""
+        ? { repoDisplayName: actor.repoDisplayName }
+        : {}),
+      machineId: actor.machineId,
+      workspaceLabel: actor.workspaceLabel ?? bossMachineLabel(actor.machineId, false),
+    });
+  }
+  return candidates.sort((a, b) => a.alias.localeCompare(b.alias));
+}
+
+export interface SceneAttentionSummary {
+  readonly count: number;
+  readonly foremanIds: readonly string[];
+  readonly drillTargetId: string | null;
+}
+
+/** Counts Level 0 attention Foremen (own or sub-team attention) plus unattached decisions. */
+export function sceneAttentionSummary(ir: FactorySceneIR): SceneAttentionSummary {
+  const level0 = level0SceneActors(ir.actors);
+  const hasAttentionChild = (id: string): boolean =>
+    subteamSummary(id, ir.actors).hasAttention;
+  const attentionForemen = level0.filter(
+    (actor) => isAttentionSceneActor(actor) || hasAttentionChild(actor.id),
+  );
+  const foremanIds = attentionForemen.map((actor) => actor.id);
+  const foremanSet = new Set(foremanIds);
+  const extraDecisionIds: string[] = [];
+  for (const decision of ir.decisions) {
+    if (decision.actorId === undefined) {
+      extraDecisionIds.push(decision.id);
+      continue;
+    }
+    if (!foremanSet.has(sceneRootActorId(ir, decision.actorId))) extraDecisionIds.push(decision.id);
+  }
+  const drillTargetId =
+    attentionForemen.find((actor) => hasAttentionChild(actor.id))?.id ?? foremanIds[0] ?? null;
+  return {
+    count: foremanIds.length + extraDecisionIds.length,
+    foremanIds,
+    drillTargetId,
+  };
 }
 
 export function petCueFromSceneEvents(events: readonly SceneEventIR[], fallback?: PetCue): PetCue {

@@ -10,9 +10,88 @@ import {
 import { ContextHandoffModal } from "./ContextHandoffModal";
 import {
   HubAssistantPanel,
+  formatMentionDraft,
+  type AliasCandidate,
   type HubAssistantL1Item,
   type HubAssistantUserItem,
+  type RouteFeedback,
 } from "./HubAssistantPanel";
+import { HubSettingsView } from "./HubSettingsView";
+
+const ALIAS_CANDIDATES: readonly AliasCandidate[] = [
+  {
+    alias: "factory-ui",
+    id: "t1tr",
+    duty: "画布与交互实现",
+    adoptionMode: "managed",
+    state: "working",
+    repoDisplayName: "mstar-factory",
+    machineId: "local-mac",
+    workspaceLabel: "本机电脑",
+  },
+  {
+    alias: "mini-runner",
+    id: "m1rn",
+    duty: "工作室 Mini 构建与测试",
+    adoptionMode: "adopted_external",
+    state: "idle",
+    repoDisplayName: "mstar-factory",
+    machineId: "studio-mini",
+    workspaceLabel: "工作室 Mini",
+  },
+  {
+    alias: "guest-shell",
+    id: "t9aa",
+    duty: "外部只读排查会话",
+    adoptionMode: "readonly_external",
+    state: "idle",
+    repoDisplayName: "agents-hub",
+    machineId: "gcp-vps",
+    workspaceLabel: "云端主机",
+  },
+  {
+    alias: "ops-lead",
+    id: "t2fb",
+    duty: "主仓合并与发版统筹",
+    adoptionMode: "adopted_external",
+    state: "taking_over",
+    takingOver: true,
+    repoDisplayName: "mstar-factory",
+    machineId: "local-mac",
+    workspaceLabel: "本机电脑",
+  },
+  {
+    alias: "mini-visual",
+    id: "m2vs",
+    duty: "远程预览联调",
+    adoptionMode: "adopted_external",
+    state: "working",
+    repoDisplayName: "mstar-factory",
+    machineId: "studio-mini",
+    workspaceLabel: "工作室 Mini",
+  },
+  {
+    alias: "mgr-review",
+    id: "r4mg",
+    duty: "跨引擎复核",
+    adoptionMode: "managed",
+    state: "done",
+    repoDisplayName: "mstar-factory",
+    machineId: "local-mac",
+    workspaceLabel: "本机电脑",
+  },
+  {
+    alias: "vps-relay",
+    id: "v7rl",
+    duty: "跨机中继值守",
+    adoptionMode: "adopted_external",
+    state: "taking_over",
+    takingOver: true,
+    repoDisplayName: "mstar-factory",
+    machineId: "gcp-vps",
+    workspaceLabel: "云端主机",
+  },
+];
 
 const GATE_EVENTS: readonly HubGateEventLine[] = [
   { id: "gate-1", at: "14:20", text: "worker t3a1 (mstar-factory) -> running", zeroToken: true },
@@ -98,6 +177,13 @@ const settingsOpened = signal(0);
 const lastRenamed = signal("none");
 const detailMode = signal(false);
 const focusComposerSeq = signal(0);
+const routeNotice = signal<RouteFeedback | null>(null);
+const lastMention = signal("none");
+const adoptTarget = signal("none");
+const followTarget = signal("none");
+const settingsOpen = signal(false);
+const hcLabelSyncEnabled = signal<boolean | undefined>(undefined);
+const hcLabelSyncCalls = signal("none");
 
 const PROBE_TEXT = "text-(length:--text-label) text-ink-faint";
 
@@ -149,6 +235,82 @@ mount(() => (
         </Button>
       </View>
 
+      <View class="flex-row flex-wrap items-center gap-1.5 border-b border-edge bg-surface-raised px-2 py-1">
+        {[
+          `mention:${lastMention()}`,
+          `adopt:${adoptTarget()}`,
+          `follow:${followTarget()}`,
+          `sync:${hcLabelSyncCalls()}`,
+        ].map((text) => (
+          <Text class={PROBE_TEXT}>{text}</Text>
+        ))}
+        <Button
+          testID="probe-route-direct"
+          onPress={() => routeNotice.set({ kind: "direct", alias: "factory-ui", actorId: "t1tr", seq: 1 })}
+        >
+          <Text class="text-(length:--text-label) text-ink">r1</Text>
+        </Button>
+        <Button
+          testID="probe-route-unadopted"
+          onPress={() => routeNotice.set({ kind: "unadopted", alias: "guest-shell", actorId: "t9aa", seq: 2 })}
+        >
+          <Text class="text-(length:--text-label) text-ink">r2</Text>
+        </Button>
+        <Button
+          testID="probe-route-takeover"
+          onPress={() => routeNotice.set({ kind: "taking_over", alias: "ops-lead", actorId: "t2fb", seq: 3 })}
+        >
+          <Text class="text-(length:--text-label) text-ink">r3</Text>
+        </Button>
+        <Button
+          testID="probe-route-unknown"
+          onPress={() => routeNotice.set({ kind: "unknown", alias: "ghost-x", seq: 4 })}
+        >
+          <Text class="text-(length:--text-label) text-ink">r4</Text>
+        </Button>
+        <Button
+          testID="probe-route-ambiguous"
+          onPress={() =>
+            routeNotice.set({
+              kind: "ambiguous",
+              alias: "runner",
+              suggestions: ["mini-runner", "ops-lead"],
+              seq: 5,
+            })
+          }
+        >
+          <Text class="text-(length:--text-label) text-ink">r5</Text>
+        </Button>
+        <Button
+          testID="probe-route-send-failed"
+          onPress={() =>
+            routeNotice.set({ kind: "send_failed", alias: "factory-ui", code: "IO_FAILED", seq: 6 })
+          }
+        >
+          <Text class="text-(length:--text-label) text-ink">r6</Text>
+        </Button>
+        <Button testID="probe-settings-toggle" onPress={() => settingsOpen.set(!settingsOpen())}>
+          <Text class="text-(length:--text-label) text-ink">set</Text>
+        </Button>
+      </View>
+
+      {settingsOpen() ? (
+        <HubSettingsView
+          assistantName={assistantName()}
+          engineName="OMP"
+          catalogTier="默认"
+          modelSummary="默认模型"
+          onRenameAssistant={(next) => assistantName.set(next)}
+          onChangeEngine={() => {}}
+          onOpenModel={() => {}}
+          onOpenFullSettings={() => {}}
+          hcLabelSyncEnabled={hcLabelSyncEnabled()}
+          onChangeHcLabelSync={(enabled) => {
+            hcLabelSyncEnabled.set(enabled);
+            hcLabelSyncCalls.set(String(enabled));
+          }}
+        />
+      ) : (
       <HubAssistantPanel
         assistantName={assistantName()}
         engineLabel="OMP (oh-my-pi) · 默认"
@@ -162,6 +324,14 @@ mount(() => (
         hint={{ kind: "ok", icon: "✓", text: "看板已同步" }}
         highlightedL2Id="card-ci"
         quickChips={["汇报待归并候选"]}
+        aliasCandidates={ALIAS_CANDIDATES}
+        routeNotice={routeNotice() ?? undefined}
+        onMentionSelect={(alias) => lastMention.set(alias)}
+        onAdoptAndSend={(alias) => adoptTarget.set(alias)}
+        onFollowUpAlias={(alias) => {
+          followTarget.set(alias);
+          draft.set(formatMentionDraft(alias, "跟进"));
+        }}
         onRename={(next) => {
           assistantName.set(next);
           lastRenamed.set(next);
@@ -210,6 +380,7 @@ mount(() => (
         }}
         onQuickChip={(chip) => draft.set(chip)}
       />
+      )}
 
       <ContextHandoffModal
         open={contextOpen()}

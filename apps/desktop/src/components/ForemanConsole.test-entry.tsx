@@ -22,7 +22,12 @@ import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { engineAlertFor } from "../app-startup";
 import { createDefaultV3Ports, type MindcoreNodeSnapshot, type V3UiPorts } from "../console-state-ports";
 import { DEFAULT_ASSISTANT_NAME, createDefaultWorkTemplateSnapshot } from "../console-state-v3";
-import type { FactorySceneIR, SceneEventIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
+import type {
+  FactorySceneIR,
+  SceneEventIR,
+  SceneExchangeRecordIR,
+  SceneRefusalNoticeIR,
+} from "./scene-ir-contract";
 
 let sceneSubTotal = 0;
 let sceneUnsubTotal = 0;
@@ -47,6 +52,15 @@ const refusalSteerLog = signal<readonly string[]>([]);
 const takeoverRefuse = signal(false);
 const takeoverReject = signal(false);
 const externalTerminalEnabled = signal(false);
+const collabLog = signal<readonly string[]>([]);
+const adoptedAliases = new Set<string>();
+let collabHcLabelSync = true;
+
+function resetCollabState(): void {
+  collabLog.set([]);
+  adoptedAliases.clear();
+  collabHcLabelSync = true;
+}
 const prefixExternalActor = {
   id: "external:local:term-mid/wk-1",
   address: "term-mid/wk-1",
@@ -85,43 +99,103 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
       {
         id: "p2-orche", address: "local/hc-orche-1", machineId: "local", factoryId: "factory-1",
         kind: "managed_orche", role: "orche", title: "首页视觉方向统筹", statusSummary: "正在统筹首页视觉与三处产线进展",
+        alias: "factory", duty: "总控与协作编排", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 125_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/home-visual", engineProfile: "OMP", modelName: "default-high", hasMStarView: true,
       },
       {
         id: "p2-color", address: "local/hc-pm-2", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
         kind: "managed_subagent", role: "pm", title: "移动端配色核对", statusSummary: "两套配色方案已出，等你挑一套",
+        alias: "pm-color", duty: "移动端配色核对", adoptionMode: "managed",
         state: "waiting_decision", takingOver: false, createdMs: P2_CONSOLE_NOW - 238_500, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/color", engineProfile: "Codex", modelName: "claude-sonnet-4", hasMStarView: false,
       },
       {
         id: "p2-dark", address: "local/hc-drt-3", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
         kind: "managed_subagent", role: "drt", title: "深色配色一致性检查", statusSummary: "正在核对深色主题对比度",
+        alias: "drt-dark", duty: "深色配色一致性检查", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 195_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/dark-colors", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-review", address: "local/hc-mgr-4", machineId: "local", factoryId: "factory-1", parentId: "p2-orche",
         kind: "managed_subagent", role: "mgr", title: "跨引擎复核报告", statusSummary: "安全与边界复核已完成",
+        alias: "mgr-review", duty: "跨引擎复核", adoptionMode: "managed",
         state: "done", takingOver: false, createdMs: P2_CONSOLE_NOW - 495_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/review", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-mini-visual", address: "local-mini/hc-pm-5", machineId: "local-mini", factoryId: "factory-2",
         kind: "managed_subagent", role: "pm", title: "远程预览联调", statusSummary: "正在验证局域网预览与回退",
+        alias: "mini-visual", duty: "远程预览联调", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 150_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/preview", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-mini-bench", address: "local-mini/hc-drt-6", machineId: "local-mini", factoryId: "factory-2",
         kind: "managed_subagent", role: "drt", title: "预览基准耗时核对", statusSummary: "正在核对预览打开耗时",
+        alias: "mini-bench", duty: "预览基准耗时核对", adoptionMode: "managed",
         state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 95_000, updatedMs: P2_CONSOLE_NOW,
         branch: "feat/bench", engineProfile: "OMP", hasMStarView: false,
       },
       {
         id: "p2-taking", address: "gcp-vps/hc-take-7", machineId: "gcp-vps",
         kind: "external_hc", role: "external", title: "夜间巡检报告复核", statusSummary: "你已接管现场",
+        alias: "vps-relay", duty: "跨机中继值守", adoptionMode: "adopted_external",
         state: "taking_over", takingOver: true, createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
+      },
+    ],
+    exchanges: [
+      {
+        pairKey: "p2-mini-visual::p2-orche", actorAId: "p2-mini-visual", actorBId: "p2-orche", count: 3,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 30_000, latestKind: "sync",
+        latestSummary: "局域网预览联调同步", crossSpace: true,
+      },
+      {
+        pairKey: "p2-mini-bench::p2-orche", actorAId: "p2-mini-bench", actorBId: "p2-orche", count: 2,
+        bidirectional: false, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 45_000, latestKind: "report",
+        latestSummary: "预览基准耗时回报", crossSpace: true,
+      },
+      {
+        pairKey: "p2-orche::p2-taking", actorAId: "p2-orche", actorBId: "p2-taking", count: 5,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 20_000, latestKind: "verdict",
+        latestSummary: "异常接管协作同步", crossSpace: true,
+      },
+      {
+        pairKey: "p2-mini-bench::p2-mini-visual", actorAId: "p2-mini-bench", actorBId: "p2-mini-visual", count: 1,
+        bidirectional: false, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 70_000, latestKind: "memo",
+        latestSummary: "预览耗时与配色互通", crossSpace: false,
+      },
+      {
+        pairKey: "p2-color::p2-review", actorAId: "p2-color", actorBId: "p2-review", count: 3,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 50_000, latestKind: "verdict",
+        latestSummary: "配色核验同步", crossSpace: false,
+      },
+    ],
+    recentExchanges: [
+      {
+        id: "p2-ex-1", fromActorId: "p2-mini-visual", toActorId: "p2-orche",
+        fromAlias: "mini-visual", toAlias: "factory", protocol: "hc_envelope", kind: "sync",
+        summary: "局域网预览联调同步", body: "<hc from=\"mini-visual\">sync: 局域网预览联调同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 30_000,
+      },
+      {
+        id: "p2-ex-2", fromActorId: "p2-mini-bench", toActorId: "p2-orche",
+        fromAlias: "mini-bench", toAlias: "factory", protocol: "hc_envelope", kind: "report",
+        summary: "预览基准耗时回报", body: "<hc from=\"mini-bench\">report: 预览基准耗时回报</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 45_000,
+      },
+      {
+        id: "p2-ex-3", fromActorId: "p2-orche", toActorId: "p2-taking",
+        fromAlias: "factory", toAlias: "vps-relay", protocol: "hc_envelope", kind: "verdict",
+        summary: "异常接管协作同步", body: "<hc from=\"factory\">verdict: 异常接管协作同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 20_000,
+      },
+      {
+        id: "p2-ex-4", fromActorId: "p2-color", toActorId: "p2-review",
+        fromAlias: "pm-color", toAlias: "mgr-review", protocol: "hc_envelope", kind: "verdict",
+        summary: "配色核验同步", body: "<hc from=\"pm-color\">verdict: 配色核验同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 50_000,
       },
     ],
     decisions: [
@@ -159,6 +233,174 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
   };
 }
 
+function buildCollabAliasConsoleSceneIR(): FactorySceneIR {
+  return {
+    schemaVersion: 1,
+    generatedAtMs: P2_CONSOLE_NOW,
+    machines: [
+      { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" },
+      { id: "gcp-vps", ownerLabel: "云端主机", rawName: "gcp-vps", kind: "tailscale", status: "connected" },
+    ],
+    factories: [
+      { id: "c-f1", name: "协作一号", repoDisplayName: "mstar-factory", activeActorCount: 2, pendingDecisionCount: 1, takingOverCount: 0 },
+      { id: "c-f2", name: "协作二号", repoDisplayName: "mstar-factory-preview", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0 },
+    ],
+    actors: [
+      {
+        id: "c-orche", address: "local/hc-orche-1", machineId: "local", factoryId: "c-f1",
+        kind: "managed_orche", role: "orche", title: "协作总管", statusSummary: "正在统筹协作流",
+        alias: "factory", duty: "总控与协作编排", adoptionMode: "managed",
+        state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 125_000, updatedMs: P2_CONSOLE_NOW,
+        hasMStarView: false,
+      },
+      {
+        id: "c-child", address: "local/hc-pm-2", machineId: "local", factoryId: "c-f1", parentId: "c-orche",
+        kind: "managed_subagent", role: "pm", title: "配色方案核对", statusSummary: "等配色确认",
+        alias: "pm-color", duty: "移动端配色", adoptionMode: "managed",
+        state: "waiting_decision", takingOver: false, createdMs: P2_CONSOLE_NOW - 65_000, updatedMs: P2_CONSOLE_NOW,
+        hasMStarView: false,
+      },
+      {
+        id: "c-mind", address: "local/hc-mind-3", machineId: "local", factoryId: "c-f2",
+        kind: "managed_orche", role: "orche", title: "记忆库维护", statusSummary: "索引重建中",
+        alias: "mindcore", duty: "记忆库内核与检索", adoptionMode: "managed",
+        state: "working", takingOver: false, createdMs: P2_CONSOLE_NOW - 90_000, updatedMs: P2_CONSOLE_NOW,
+        hasMStarView: false,
+      },
+      {
+        id: "c-harness", address: "local/hc-hub-4", machineId: "local",
+        kind: "external_hc", role: "external", title: "工作流桥接会话", statusSummary: "只读观察",
+        alias: "harness", duty: "工作流编排与视图桥接", adoptionMode: "readonly_external",
+        state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+      },
+      {
+        id: "c-taking", address: "gcp-vps/hc-take-5", machineId: "gcp-vps",
+        kind: "external_hc", role: "external", title: "夜间巡检报告", statusSummary: "你已接管现场",
+        alias: "vps-relay", duty: "跨机中继值守", adoptionMode: "adopted_external",
+        state: "taking_over", takingOver: true, createdMs: null, updatedMs: null, hasMStarView: false,
+      },
+    ],
+    decisions: [
+      {
+        id: "c-dec-1", factoryId: "c-f1", actorId: "c-child",
+        title: "配色方案等你拍板？", summary: "两套配色已出预览。",
+        options: [{ id: "warm", label: "暖色" }, { id: "cool", label: "冷色" }],
+        createdMs: P2_CONSOLE_NOW - 60_000,
+      },
+    ],
+    memories: [],
+    exchanges: [
+      {
+        pairKey: "c-mind::c-orche", actorAId: "c-mind", actorBId: "c-orche", count: 5,
+        bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 30_000,
+        latestKind: "sync", latestSummary: "检索快照进度同步", crossSpace: false,
+      },
+    ],
+    recentExchanges: [
+      {
+        id: "c-ex-1", fromActorId: "c-mind", toActorId: "c-orche",
+        fromAlias: "mindcore", toAlias: "factory", protocol: "hc_envelope", kind: "sync",
+        summary: "检索快照进度同步", body: "<hc from=\"mindcore\">sync: 检索快照进度同步</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 30_000,
+      },
+      {
+        id: "c-ex-2", fromActorId: "c-orche", toActorId: "c-mind",
+        fromAlias: "factory", toAlias: "mindcore", protocol: "hc_envelope", kind: "task",
+        summary: "派发索引重建任务", body: "<hc from=\"factory\">task: 派发索引重建任务</hc>",
+        occurredAtMs: P2_CONSOLE_NOW - 90_000,
+      },
+    ],
+    summary: {
+      activeFactories: 2, runningActors: 2, externalActors: 2, pendingDecisions: 1,
+      takingOverActors: 1, blockedActors: 0, filteredNoiseCount: 2,
+    },
+  };
+}
+
+const COLLAB_ALIAS_OLDER_EXCHANGES: readonly SceneExchangeRecordIR[] = [1, 2, 3].map((n) => ({
+  id: `c-ex-old-${n}`,
+  fromActorId: "c-orche",
+  toActorId: "c-mind",
+  fromAlias: "factory",
+  toAlias: "mindcore",
+  protocol: "chief_route",
+  kind: "task",
+  summary: `超出预览切片的旧往来 ${n}`,
+  body: `<hc from="factory">task: 旧往来 ${n}</hc>`,
+  occurredAtMs: P2_CONSOLE_NOW - 100_000 - n * 1000,
+}));
+
+const COLLAB_ALIAS_FULL_EXCHANGES: readonly SceneExchangeRecordIR[] = [
+  ...(buildCollabAliasConsoleSceneIR().recentExchanges ?? []),
+  ...COLLAB_ALIAS_OLDER_EXCHANGES,
+];
+
+function buildSubPortOrderingsSceneIR(): FactorySceneIR {
+  const root = (
+    id: string,
+    alias: string,
+    address: string,
+  ): FactorySceneIR["actors"][number] => ({
+    id,
+    address,
+    machineId: "local",
+    kind: "managed_orche",
+    role: "orche",
+    title: alias,
+    statusSummary: "协作统筹中",
+    alias,
+    state: "working",
+    takingOver: false,
+    createdMs: P2_CONSOLE_NOW - 60_000,
+    updatedMs: P2_CONSOLE_NOW,
+    hasMStarView: false,
+  });
+  return {
+    schemaVersion: 1,
+    generatedAtMs: P2_CONSOLE_NOW,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{ id: "c-f1", name: "外部端口产线", activeActorCount: 4, pendingDecisionCount: 0, takingOverCount: 0 }],
+    actors: [
+      root("b-owner", "owner-b", "local/hc-b-owner"),
+      root("a-owner", "owner-a", "local/hc-a-owner"),
+      root("a-peer", "peer-a", "local/hc-a-peer"),
+      root("z-peer", "peer-z", "local/hc-z-peer"),
+    ],
+    decisions: [],
+    memories: [],
+    exchanges: [
+      {
+        pairKey: "a-peer|b-owner",
+        actorAId: "a-peer",
+        actorBId: "b-owner",
+        count: 1,
+        bidirectional: true,
+        latestDirection: "a_to_b",
+        latestAtMs: P2_CONSOLE_NOW - 10_000,
+        latestKind: "task",
+        latestSummary: "外部端口任务同步 A",
+        crossSpace: false,
+      },
+      {
+        pairKey: "z-peer|a-owner",
+        actorAId: "z-peer",
+        actorBId: "a-owner",
+        count: 1,
+        bidirectional: true,
+        latestDirection: "b_to_a",
+        latestAtMs: P2_CONSOLE_NOW - 20_000,
+        latestKind: "task",
+        latestSummary: "外部端口任务同步 Z",
+        crossSpace: false,
+      },
+    ],
+    recentExchanges: [],
+    summary: {
+      activeFactories: 1, runningActors: 4, externalActors: 0, pendingDecisions: 0,
+      takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  };
+}
 let fakeHubCounter = 0;
 
 const fakeSteerChief = async (text: string) => {
@@ -179,6 +421,9 @@ function createFakeHub(options?: {
   readonly withMindSnapshot?: boolean;
   readonly withFullP2Console?: boolean;
   readonly withTakeoverSnapshot?: boolean;
+  readonly withCollabAliasScene?: boolean;
+  readonly withSubPortOrderings?: boolean;
+  readonly withoutAliasActorId?: string;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -760,6 +1005,16 @@ function createFakeHub(options?: {
   };
   if (options?.withFullP2Console === true) {
     getSceneSnapshot = async () => buildFullP2ConsoleSceneIR();
+  } else if (options?.withSubPortOrderings === true) {
+    getSceneSnapshot = async () => buildSubPortOrderingsSceneIR();
+  } else if (options?.withCollabAliasScene === true) {
+    const omitId = options.withoutAliasActorId;
+    getSceneSnapshot = async () => {
+      const ir = buildCollabAliasConsoleSceneIR();
+      return omitId === undefined
+        ? ir
+        : { ...ir, actors: ir.actors.map((actor) => (actor.id === omitId ? { ...actor, alias: undefined } : actor)) };
+    };
   } else if (options?.withDecisionSceneSnapshot === true) {
     getSceneSnapshot = async () => ({
       schemaVersion: 1, generatedAtMs: Date.now(), machines: [], factories: [], actors: [],
@@ -846,6 +1101,8 @@ function createFakeHub(options?: {
     },
     ...(getSceneSnapshot !== undefined ? { getSceneSnapshot } : {}),
     ...(options?.withSceneEvents === true ||
+    options?.withCollabAliasScene === true ||
+    options?.withSubPortOrderings === true ||
     options?.withDecisionSceneSnapshot === true ||
     options?.withTakeoverSnapshot === true
       ? {
@@ -867,6 +1124,85 @@ function createFakeHub(options?: {
         }
       : {}),
   });
+  if (options?.withCollabAliasScene === true) {
+    Object.assign(hub, {
+      sendToAlias: async (input: { readonly alias: string; readonly text: string }) => {
+        collabLog.set([...collabLog(), `send:${input.alias}:${input.text}`]);
+        if (input.alias === "harness" && !adoptedAliases.has("harness")) {
+          return { ok: false as const, code: "UNADOPTED_EXTERNAL" as const };
+        }
+        if (input.alias === "vps-relay") return { ok: false as const, code: "TAKING_OVER" as const };
+        if (input.alias === "ghost") return { ok: false as const, code: "UNKNOWN_ALIAS" as const };
+        if (input.alias === "dup") return { ok: false as const, code: "AMBIGUOUS_ALIAS" as const };
+        if (input.alias === "io-fail") return { ok: false as const, code: "IO_FAILED" as const };
+        if (input.alias === "missing-label") return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+        const address =
+          input.alias === "mindcore"
+            ? "local/hc-mind-3"
+            : input.alias === "harness"
+              ? "local/hc-hub-4"
+              : "local/hc-orche-1";
+        const exchangeId = `ex-${input.alias}-${Date.now()}`;
+        // Match W1 sendToAlias: record exchange and emit hub-chief -> target address event.
+        for (const listener of sceneListeners) {
+          listener({
+            id: `hub-send-${exchangeId}`,
+            kind: "exchange_observed",
+            occurredAtMs: Date.now(),
+            actorId: "hub-chief",
+            fromActorId: "hub-chief",
+            toActorId: address,
+            relatedActorId: address,
+            exchangeId,
+            exchangeKind: "task",
+            protocol: "chief_route",
+          });
+        }
+        return {
+          ok: true as const,
+          value: {
+            sent: true,
+            exchangeId,
+            actorId: address,
+            alias: input.alias,
+          },
+        };
+      },
+      adoptExternalActor: async (input: { readonly address: string; readonly alias?: string }) => {
+        const alias = input.alias ?? input.address;
+        adoptedAliases.add(alias);
+        collabLog.set([...collabLog(), `adopt:${alias}`]);
+        return { ok: true as const, message: "已认领" };
+      },
+      upsertActorIdentity: async (input: {
+        readonly actorId?: string;
+        readonly alias?: string;
+        readonly duty?: string;
+      }) => {
+        collabLog.set([
+          ...collabLog(),
+          `identity:${input.actorId ?? ""}:${input.alias ?? ""}:${input.duty ?? ""}`,
+        ]);
+        return { ok: true as const, message: "已保存身份" };
+      },
+      listActorExchanges: async (filter?: { readonly actorId?: string; readonly limit?: number }) => {
+        collabLog.set([...collabLog(), `list:${filter?.actorId ?? "all"}:${String(filter?.limit ?? 0)}`]);
+        const rows =
+          filter?.actorId !== undefined
+            ? COLLAB_ALIAS_FULL_EXCHANGES.filter(
+                (row) => row.fromActorId === filter.actorId || row.toActorId === filter.actorId,
+              )
+            : COLLAB_ALIAS_FULL_EXCHANGES;
+        return rows.slice(0, filter?.limit ?? 500);
+      },
+      getHcLabelSyncEnabled: () => collabHcLabelSync,
+      setHcLabelSyncEnabled: async (enabled: boolean) => {
+        collabHcLabelSync = enabled;
+        collabLog.set([...collabLog(), `hc-sync:${String(enabled)}`]);
+        return enabled;
+      },
+    });
+  }
   Object.defineProperties(hub, {
     steerChief: {
       configurable: true,
@@ -915,6 +1251,7 @@ const switcherClient: AgentsHubEngineClient = {
 const liveHub = signal<SingleProcessHub | null>(createFakeHub());
 
 function switchHub(options: Parameters<typeof createFakeHub>[0], factoryName?: string): void {
+  resetCollabState();
   const next = createFakeHub(options);
   if (factoryName === undefined) {
     liveHub.set(next);
@@ -1099,6 +1436,26 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-takeover-snapshot-fail", label: "败", onPress: () => takeoverSnapshotFail.set(!takeoverSnapshotFail()) },
   { testID: "harness-takeover-snapshot", label: "接", onPress: () => switchHub({ withTakeoverSnapshot: true }, "接管快照工厂") },
   { testID: "harness-mind-hub", label: "心", onPress: () => switchHub({ withMindSnapshot: true }, "心智工厂") },
+  { testID: "harness-collab-alias", label: "别", onPress: () => switchHub({ withCollabAliasScene: true }) },
+  { testID: "harness-collab-no-alias", label: "缺别", onPress: () => switchHub({ withCollabAliasScene: true, withoutAliasActorId: "c-mind" }) },
+  { testID: "harness-collab-sub-ports", label: "端", onPress: () => switchHub({ withCollabAliasScene: true, withSubPortOrderings: true }) },
+  {
+    testID: "harness-emit-hub-chief", label: "脉",
+    onPress: () => {
+      (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({
+        id: `se-hub-chief-${Date.now()}`,
+        kind: "exchange_observed",
+        occurredAtMs: Date.now(),
+        actorId: "hub-chief",
+        fromActorId: "hub-chief",
+        toActorId: "local/hc-mind-3",
+        relatedActorId: "local/hc-mind-3",
+        exchangeId: `se-ex-${Date.now()}`,
+        exchangeKind: "task",
+        protocol: "chief_route",
+      });
+    },
+  },
   { testID: "harness-scene-decision-hub", label: "决", onPress: () => switchHub({ withDecisionSceneSnapshot: true }, "快照决策工厂") },
   {
     testID: "harness-emit-collab", label: "协",
@@ -1205,6 +1562,13 @@ function mountConsole(fullCapture: boolean) {
         class="text-(length:--text-label) text-ink-faint"
       >
         {`${refusalSteerLog().length}|${refusalSteerLog().join(",")}`}
+      </Text>
+      <Text
+        testID="probe-collab-log"
+        style={{ position: "absolute", left: 720, bottom: 0, opacity: 0, pointerEvents: "none" }}
+        class="text-(length:--text-label) text-ink-faint"
+      >
+        {collabLog().join(" ")}
       </Text>
       {fullCapture ? null : (
         <View class="absolute bottom-0 left-0 flex-row items-center gap-0.5 bg-surface-raised">

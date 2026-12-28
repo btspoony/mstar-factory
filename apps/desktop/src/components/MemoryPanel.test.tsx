@@ -1,9 +1,23 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
 import { syncKeptMemoryItem } from "./MemoryPanel";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
+
+async function enterSubCanvas(app: App, actorId: string) {
+  const selector = `id:scene-actor-select-${actorId}`;
+  await app.press(selector, { position: { x: 24, y: 14 } });
+  await app.press(selector, { position: { x: 24, y: 14 } });
+  await app.waitUntil(
+    () => app.shows("id:scene-subcanvas-breadcrumb") && app.shows("id:scene-subcanvas-stage"),
+    { timeout: 10000 },
+  );
+  if (app.shows("id:node-inspector-drawer")) {
+    await app.press("id:inspector-close");
+    await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  }
+}
 
 function makeMindcorePort(overrides: Partial<MindcoreCandidateUiPort> = {}): MindcoreCandidateUiPort {
   return {
@@ -121,8 +135,10 @@ test("MemoryPanel full-page and drawer variants render empty states and drawer o
   await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
   await app.paste("id:new-factory-input", { text: "空记忆项目" });
   await app.press("id:new-factory-create");
-  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
 
+  await enterSubCanvas(app, "factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   expect(app.shows("id:memory-panel")).toBe(false);
@@ -215,9 +231,11 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
     storage: { "mstar.p2.fullConsoleCapture": "1" },
   });
   await app.waitUntil(
-    () => app.shows("id:workbench-topbar") && app.shows("id:scene-memory-select-factory-1"),
+    () => app.shows("id:workbench-topbar") && app.shows("id:scene-actor-select-p2-orche"),
     { timeout: 20000 },
   );
+  await enterSubCanvas(app, "p2-orche");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
 
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });

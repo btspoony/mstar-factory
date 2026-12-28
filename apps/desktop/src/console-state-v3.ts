@@ -886,6 +886,49 @@ export function buildGateEventLines(
   });
 }
 
+export interface AliasMentionDirective {
+  readonly alias: string;
+  readonly text: string;
+}
+
+/** Extracts the first `@alias` directive from a composer message, preserving the full text. */
+export function parseAliasMention(text: string): AliasMentionDirective | null {
+  const trimmed = text.trim();
+  if (trimmed === "") return null;
+  const match = /(?:^|\s)@([a-zA-Z0-9][a-zA-Z0-9_-]*)/.exec(trimmed);
+  if (match === null) return null;
+  const alias = (match[1] ?? "").toLowerCase();
+  if (alias === "") return null;
+  return { alias, text: trimmed };
+}
+
+export type AliasRouteOutcomeKind =
+  | "direct"
+  | "unadopted"
+  | "taking_over"
+  | "unknown"
+  | "ambiguous"
+  | "send_failed";
+
+/** Maps safe alias routing result codes onto user-facing feedback paths; only UNKNOWN_ALIAS means missing alias. */
+export function aliasRouteOutcomeKind(code: string): AliasRouteOutcomeKind {
+  switch (code.trim().toUpperCase()) {
+    case "UNADOPTED_EXTERNAL":
+      return "unadopted";
+    case "TAKING_OVER":
+      return "taking_over";
+    case "AMBIGUOUS_ALIAS":
+      return "ambiguous";
+    case "UNKNOWN_ALIAS":
+      return "unknown";
+    case "WORKER_NOT_FOUND":
+    case "IO_FAILED":
+      return "send_failed";
+    default:
+      return "send_failed";
+  }
+}
+
 export const FORBIDDEN_UI_COPY = [
   "Agents Hub",
   "大脑",

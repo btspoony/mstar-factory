@@ -1,11 +1,16 @@
 import { Text, View, mount, signal } from "nsh";
-import { Button } from "nsh/base";
+import { Button, Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type { MindcoreAdoptPreview, MindcoreNodeSnapshot } from "../console-state-ports";
 import type { CanvasNodeItem, L2DecisionCardItem } from "../console-state-v3";
 import type { SingleProcessHub } from "../single-process-hub";
-import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
-import type { SceneActorIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
+import { NodeInspectorDrawer, type NodeInspectorDrawerTab } from "./NodeInspectorDrawer";
+import type {
+  SceneActorIR,
+  SceneExchangePairIR,
+  SceneExchangeRecordIR,
+  SceneRefusalNoticeIR,
+} from "./scene-ir-contract";
 
 const SAMPLE_NODE: CanvasNodeItem = {
   id: "mstar-factory:t3a1", factoryId: "mstar-factory", parentId: "mind:mstar-factory", kind: "orche",
@@ -82,6 +87,7 @@ const SAMPLE_ACTOR: SceneActorIR = {
   kind: "managed_orche", role: "orche", title: SAMPLE_NODE.title, statusSummary: SAMPLE_NODE.statusText,
   state: "working", takingOver: false, createdMs: Date.now() - 754_000, updatedMs: Date.now(),
   branch: "feat/inbox-atomic", hasMStarView: true, currentStep: "正在补齐幂等重放单测", resumeToken: "rt-inbox-42",
+  alias: "factory-lead", duty: "统筹 inbox 原子写入与协作", adoptionMode: "managed", hcLabelSynced: true,
   usage: { inputTokens: 12000, outputTokens: 3400, cacheReadTokens: 48000, cacheWriteTokens: 1200, reasoningTokens: 800, costUsd: 0.42, contextWindowUsed: 64000, contextWindowSize: 200000 },
   recentToolCalls: [
     { id: "tc-1", name: "Edit", status: "completed", exitCode: 0, diff: "@@ -1 +1 @@\n- const old = 0;\n+ const next = 1;" },
@@ -99,6 +105,202 @@ const clearLatestRefusal = () => {
   refusal.set(null);
 };
 
+const EXCHANGE_BASE_MS = Date.UTC(2026, 11, 28, 8, 0, 0);
+
+const EXCHANGES: readonly SceneExchangeRecordIR[] = [
+  {
+    id: "ex-4", fromActorId: "cloud-1", toActorId: SAMPLE_ACTOR.id, fromAlias: "cloud-lead", toAlias: "factory-lead",
+    protocol: "hc_envelope", kind: "sync", summary: "同步云端构建进度",
+    body: "sync: 首帧 183 KiB，余量充足。", occurredAtMs: EXCHANGE_BASE_MS + 2000,
+  },
+  {
+    id: "ex-1", fromActorId: SAMPLE_ACTOR.id, toActorId: "mini-1", fromAlias: "factory-lead", toAlias: "mini-lead",
+    protocol: "chief_route", kind: "task", summary: "派发冒烟构建任务",
+    body: "task: 执行 build-farm 冒烟构建并回传结果。", occurredAtMs: EXCHANGE_BASE_MS + 5000,
+  },
+  {
+    id: "ex-5", fromActorId: SAMPLE_ACTOR.id, toActorId: "mini-1", fromAlias: "factory-lead", toAlias: "mini-lead",
+    protocol: "outbox", kind: "memo", summary: "备忘发版窗口",
+    body: "memo: 周五前完成灰度。", occurredAtMs: EXCHANGE_BASE_MS + 1000,
+  },
+  {
+    id: "ex-3", fromActorId: SAMPLE_ACTOR.id, toActorId: "mini-1", fromAlias: "factory-lead", toAlias: "mini-lead",
+    protocol: "steer", kind: "question", summary: "请确认缓存键格式",
+    body: "是否沿用 lockfile 哈希？", occurredAtMs: EXCHANGE_BASE_MS + 3000,
+  },
+  {
+    id: "ex-2", fromActorId: "mini-1", toActorId: SAMPLE_ACTOR.id, fromAlias: "mini-lead", toAlias: "factory-lead",
+    protocol: "hc_envelope", kind: "verdict", summary: "核验结论：快照体积达标",
+    body: '<hc from="mini-lead">verdict: PASS 快照余量充足</hc>', occurredAtMs: EXCHANGE_BASE_MS + 4000,
+  },
+  {
+    id: "ex-other", fromActorId: "mini-1", toActorId: "cloud-1", fromAlias: "mini-lead", toAlias: "cloud-lead",
+    protocol: "hc_envelope", kind: "report", summary: "第三方无关汇报",
+    body: "report: 其他两台机器的汇报", occurredAtMs: EXCHANGE_BASE_MS + 6000,
+  },
+];
+
+const PAIR_FIXTURE: SceneExchangePairIR = {
+  pairKey: "mstar-factory:t3a1|mini-1",
+  actorAId: SAMPLE_ACTOR.id,
+  actorBId: "mini-1",
+  count: 3,
+  bidirectional: true,
+  latestDirection: "a_to_b",
+  latestAtMs: EXCHANGE_BASE_MS + 5000,
+  latestKind: "task",
+  latestSummary: "派发冒烟构建任务",
+  crossSpace: true,
+};
+
+const makeRootActor = (id: string, address: string, alias: string): SceneActorIR => ({
+  id,
+  address,
+  machineId: "local",
+  kind: "managed_orche",
+  role: "orche",
+  title: alias,
+  statusSummary: "工作中",
+  state: "working",
+  takingOver: false,
+  createdMs: EXCHANGE_BASE_MS,
+  updatedMs: EXCHANGE_BASE_MS,
+  hasMStarView: false,
+  alias,
+  adoptionMode: "managed",
+});
+
+const makeNodeForId = (id: string): CanvasNodeItem => {
+  const actor = ACTORS_FIXTURE.find((item) => item.id === id) ?? SAMPLE_ACTOR;
+  return { ...SAMPLE_NODE, id: actor.id, addr: actor.address, title: actor.title };
+};
+
+const ACTORS_FIXTURE: readonly SceneActorIR[] = [
+  SAMPLE_ACTOR,
+  makeRootActor("mini-1", "mini/hc-mini-1", "mini-lead"),
+  makeRootActor("cloud-1", "cloud/hc-cloud-1", "cloud-lead"),
+  makeRootActor("remote-1", "remote/hc-r1", "remote-ops"),
+  makeRootActor("old-a", "old/hc-a", "old-alpha"),
+  makeRootActor("old-b", "old/hc-b", "old-beta"),
+  makeRootActor("a-peer", "local/a-peer", "peer-a"),
+  makeRootActor("b-owner", "local/b-owner", "owner-b"),
+  makeRootActor("a-owner", "local/a-owner", "owner-a"),
+  makeRootActor("z-peer", "local/z-peer", "peer-z"),
+  { ...makeRootActor("b-child", "local/b-child", "child-b"), parentId: "b-owner", kind: "managed_subagent", role: "pm" },
+];
+
+const OLD_PAIR: SceneExchangePairIR = {
+  pairKey: "old-a|old-b",
+  actorAId: "old-a",
+  actorBId: "old-b",
+  count: 4,
+  bidirectional: false,
+  latestDirection: "a_to_b",
+  latestAtMs: EXCHANGE_BASE_MS - 10_000,
+  latestKind: "task",
+  latestSummary: "旧区间派发任务 3",
+  crossSpace: true,
+};
+
+const OLD_PAIR_RECORDS: readonly SceneExchangeRecordIR[] = [1, 2, 3, 4].map((index) => ({
+  id: `old-ex-${index}`,
+  fromActorId: "old-a",
+  toActorId: "old-b",
+  fromAlias: "old-alpha",
+  toAlias: "old-beta",
+  protocol: "chief_route",
+  kind: "task",
+  summary: `旧区间派发任务 ${index}`,
+  body: `<hc from="old-alpha">task: 旧区间第 ${index} 条</hc>`,
+  occurredAtMs: EXCHANGE_BASE_MS - 20_000 + index * 1000,
+}));
+
+const UNRELATED_RECENT_SLICE: readonly SceneExchangeRecordIR[] = Array.from({ length: 50 }, (_, i) => ({
+  id: `recent-noise-${i}`,
+  fromActorId: "mini-1",
+  toActorId: "cloud-1",
+  fromAlias: "mini-lead",
+  toAlias: "cloud-lead",
+  protocol: "hc_envelope",
+  kind: "sync",
+  summary: `近期无关往来 ${i}`,
+  body: "sync: noise",
+  occurredAtMs: EXCHANGE_BASE_MS + 100_000 + i * 1000,
+}));
+
+const HUB_ALL_EXCHANGES: readonly SceneExchangeRecordIR[] = [...EXCHANGES, ...OLD_PAIR_RECORDS];
+
+const EMPTY_ONEWAY_PAIR: SceneExchangePairIR = {
+  ...PAIR_FIXTURE,
+  pairKey: `${SAMPLE_ACTOR.id}|remote-1`,
+  actorAId: SAMPLE_ACTOR.id,
+  actorBId: "remote-1",
+  count: 0,
+  bidirectional: false,
+  latestDirection: "b_to_a",
+};
+
+const EMPTY_BIDI_PAIR: SceneExchangePairIR = {
+  ...EMPTY_ONEWAY_PAIR,
+  bidirectional: true,
+};
+
+const SUB_PAIR_A_FIRST: SceneExchangePairIR = {
+  pairKey: "a-peer|b-owner",
+  actorAId: "a-peer",
+  actorBId: "b-owner",
+  count: 1,
+  bidirectional: true,
+  latestDirection: "a_to_b",
+  latestAtMs: EXCHANGE_BASE_MS + 5000,
+  latestKind: "task",
+  latestSummary: "子画布外部端口往来",
+  crossSpace: true,
+};
+
+const SUB_PAIR_PEER_Z: SceneExchangePairIR = {
+  ...SUB_PAIR_A_FIRST,
+  pairKey: "a-owner|z-peer",
+  actorAId: "z-peer",
+  actorBId: "a-owner",
+};
+
+const SUB_CHILD_PAIR: SceneExchangePairIR = {
+  ...SUB_PAIR_A_FIRST,
+  pairKey: "b-child|b-owner",
+  actorAId: "b-child",
+  actorBId: "b-owner",
+};
+
+const SUB_PAIR_RECORDS: readonly SceneExchangeRecordIR[] = [
+  {
+    id: "sub-ex-1",
+    fromActorId: "a-peer",
+    toActorId: "b-owner",
+    fromAlias: "peer-a",
+    toAlias: "owner-b",
+    protocol: "chief_route",
+    kind: "task",
+    summary: "外部端口任务同步",
+    body: "<hc from=\"peer-a\">task: 外部端口任务同步</hc>",
+    occurredAtMs: EXCHANGE_BASE_MS + 7000,
+  },
+];
+
+const activeTab = signal<NodeInspectorDrawerTab | undefined>(undefined);
+const activePair = signal<SceneExchangePairIR | null>(null);
+const contextActorId = signal<string | null>(null);
+const previewOverride = signal<readonly SceneExchangeRecordIR[] | null>(null);
+const listFilterProbe = signal("none");
+const tabEvent = signal("none");
+const composerDraft = signal("");
+const hcSyncEnabled = signal(true);
+const useIdentityCallbacks = signal(true);
+const usePropsExchanges = signal(true);
+const controlledHcMode = signal(false);
+const controlledHcValue = signal(true);
+const noAliasMode = signal(false);
+
 const fakeHub = {
   steerActor: async (actorId: string, _prompt: string) => {
     steerTarget.set(actorId);
@@ -106,6 +308,35 @@ const fakeHub = {
     return steerShouldFail()
       ? { ok: false as const, code: "TIMEOUT" as const }
       : { ok: true as const, value: { sent: true } };
+  },
+  listActorExchanges: async (filter?: { readonly actorId?: string; readonly limit?: number }) => {
+    listFilterProbe.set(`actor=${filter?.actorId ?? "all"};limit=${String(filter?.limit ?? 0)}`);
+    const source =
+      filter?.actorId !== undefined
+        ? HUB_ALL_EXCHANGES.concat(SUB_PAIR_RECORDS).filter(
+            (row) => row.fromActorId === filter.actorId || row.toActorId === filter.actorId,
+          )
+        : HUB_ALL_EXCHANGES.concat(SUB_PAIR_RECORDS);
+    return source.slice(0, filter?.limit ?? 500);
+  },
+  upsertActorIdentity: async (input: { readonly alias?: string; readonly duty?: string }) => {
+    activeActor.set({
+      ...activeActor(),
+      ...(input.alias !== undefined ? { alias: input.alias } : {}),
+      ...(input.duty !== undefined ? { duty: input.duty } : {}),
+    });
+    lastEvent.set(`hub-upsert:${input.alias ?? ""}`);
+    return { ok: true as const, value: {} };
+  },
+  adoptExternalActor: async (input: { readonly alias?: string }) => {
+    activeActor.set({ ...activeActor(), adoptionMode: "adopted_external" });
+    lastEvent.set(`hub-adopt:${input.alias ?? ""}`);
+    return { ok: true as const, value: {} };
+  },
+  getHcLabelSyncEnabled: () => hcSyncEnabled(),
+  setHcLabelSyncEnabled: async (enabled: boolean) => {
+    hcSyncEnabled.set(enabled);
+    return enabled;
   },
   getLatestRefusal,
   clearLatestRefusal,
@@ -142,6 +373,103 @@ const TOP_BUTTONS: readonly {
   },
   { testID: "harness-toggle-steer-fail", label: () => "steer-fail", onPress: () => steerShouldFail.set(!steerShouldFail()) },
   { testID: "harness-actor-empty-address", label: () => "empty-addr", onPress: () => actorEmptyAddress.set(!actorEmptyAddress()) },
+  {
+    testID: "harness-open-node-collab",
+    label: () => "node-collab",
+    onPress: () => {
+      activePair.set(null); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set(null);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-open-pair-collab",
+    label: () => "pair-collab",
+    onPress: () => {
+      activePair.set(PAIR_FIXTURE); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set(null);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-open-old-pair",
+    label: () => "old-pair",
+    onPress: () => {
+      activePair.set(OLD_PAIR); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null);
+      previewOverride.set(UNRELATED_RECENT_SLICE);
+      activeNode.set(makeNodeForId("old-a")); activeActor.set(ACTORS_FIXTURE.find((a) => a.id === "old-a")!);
+    },
+  },
+  {
+    testID: "harness-open-empty-oneway",
+    label: () => "empty-oneway",
+    onPress: () => {
+      activePair.set(EMPTY_ONEWAY_PAIR); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set([]);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-open-empty-bidi",
+    label: () => "empty-bidi",
+    onPress: () => {
+      activePair.set(EMPTY_BIDI_PAIR); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set([]);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-sub-peer-a",
+    label: () => "sub-peer-a",
+    onPress: () => {
+      activePair.set(SUB_PAIR_A_FIRST); activeTab.set("collab"); mode.set("brief");
+      previewOverride.set([]); contextActorId.set("b-owner");
+      const owner = ACTORS_FIXTURE.find((a) => a.id === "b-owner")!;
+      activeActor.set(owner); activeNode.set(makeNodeForId("b-owner"));
+    },
+  },
+  {
+    testID: "harness-sub-peer-z",
+    label: () => "sub-peer-z",
+    onPress: () => {
+      activePair.set(SUB_PAIR_PEER_Z); activeTab.set("collab"); mode.set("brief");
+      previewOverride.set([]); contextActorId.set("a-owner");
+      const owner = ACTORS_FIXTURE.find((a) => a.id === "a-owner")!;
+      activeActor.set(owner); activeNode.set(makeNodeForId("a-owner"));
+    },
+  },
+  {
+    testID: "harness-sub-child",
+    label: () => "sub-child",
+    onPress: () => {
+      activePair.set(SUB_CHILD_PAIR); activeTab.set("collab"); mode.set("brief");
+      previewOverride.set([]); contextActorId.set("b-owner");
+      const owner = ACTORS_FIXTURE.find((a) => a.id === "b-owner")!;
+      activeActor.set(owner); activeNode.set(makeNodeForId("b-owner"));
+    },
+  },
+  {
+    testID: "harness-actor-readonly",
+    label: () => "readonly-ext",
+    onPress: () => {
+      activeNode.set(SAMPLE_NODE);
+      activeActor.set({ ...SAMPLE_ACTOR, adoptionMode: "readonly_external", alias: "ext-runner" });
+      activeTab.set("brief");
+      mode.set("brief");
+    },
+  },
+  {
+    testID: "harness-actor-state-takeover",
+    label: () => "state-takeover",
+    onPress: () => {
+      activeActor.set({ ...SAMPLE_ACTOR, takingOver: false, state: "taking_over" });
+      activeTab.set("brief");
+      mode.set("brief");
+    },
+  },
+  { testID: "harness-toggle-identity-cb", label: () => "id-cb", onPress: () => useIdentityCallbacks.set(!useIdentityCallbacks()) },
+  { testID: "harness-toggle-prop-ex", label: () => "prop-ex", onPress: () => usePropsExchanges.set(!usePropsExchanges()) },
 ];
 
 const REFUSAL_BUTTONS: readonly {
@@ -164,6 +492,28 @@ const TOGGLE_BUTTONS: readonly {
   { testID: "harness-toggle-refusal-fail", label: "refusal-fail", onPress: () => refusalShouldFail.set(!refusalShouldFail()) },
   { testID: "harness-toggle-refusal-handler", label: "refusal-handler", onPress: () => refusalWithHandler.set(!refusalWithHandler()) },
   { testID: "harness-toggle-refusal-availability", label: "refusal-avail", onPress: () => refusalRetryAvailable.set(!refusalRetryAvailable()) },
+  {
+    testID: "harness-controlled-hc",
+    label: "controlled-hc",
+    onPress: () => {
+      controlledHcValue.set(hcSyncEnabled());
+      controlledHcMode.set(!controlledHcMode());
+    },
+  },
+  {
+    testID: "harness-external-hc",
+    label: "external-hc",
+    onPress: () => {
+      const next = !controlledHcValue();
+      controlledHcValue.set(next);
+      hcSyncEnabled.set(next);
+    },
+  },
+  {
+    testID: "harness-actor-no-alias",
+    label: "no-alias",
+    onPress: () => noAliasMode.set(!noAliasMode()),
+  },
 ];
 
 mount(() => (
@@ -221,12 +571,33 @@ mount(() => (
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}
         </Text>
+        <Text testID="probe-list-filter" class="text-(length:--text-label) text-ink-faint">
+          {listFilterProbe()}
+        </Text>
+        <Text testID="probe-tab-event" class="text-(length:--text-label) text-ink-faint">
+          {`tab:${tabEvent()}`}
+        </Text>
+        <Input testID="probe-composer" value={composerDraft()} readonly class="w-32" />
       </View>
 
       <View class="min-h-0 flex-1 items-end">
         <NodeInspectorDrawer
           open={open()}
           mode={mode()}
+          activeTab={activeTab()}
+          pair={activePair()}
+          exchanges={previewOverride() ?? (usePropsExchanges() ? EXCHANGES : undefined)}
+          actors={ACTORS_FIXTURE}
+          contextActorId={contextActorId()}
+          hcLabelSyncEnabled={controlledHcMode() ? controlledHcValue() : undefined}
+          onChangeHcLabelSync={
+            controlledHcMode()
+              ? (enabled: boolean) => {
+                  controlledHcValue.set(enabled);
+                  lastEvent.set(`hc-change:${String(enabled)}`);
+                }
+              : undefined
+          }
           node={activeNode()}
           mind={mind()}
           l2Card={l2Card()}
@@ -234,7 +605,13 @@ mount(() => (
           detailMode={detailMode()}
           takingOver={takingOver()}
           hub={fakeHub}
-          actor={actorEmptyAddress() ? { ...activeActor(), address: "" } : activeActor()}
+          actor={
+            actorEmptyAddress()
+              ? { ...activeActor(), address: "" }
+              : noAliasMode()
+                ? { ...activeActor(), alias: undefined, title: "p2-orche 移动端配色" }
+                : activeActor()
+          }
           refusalRetryAvailable={refusalRetryAvailable()}
           onRetryRefusal={
             refusalWithHandler()
@@ -270,6 +647,40 @@ mount(() => (
           onChangeMode={(next) => {
             mode.set(next);
             lastEvent.set(`mode:${next}`);
+          }}
+          onChangeTab={(tab) => {
+            activeTab.set(tab);
+            tabEvent.set(tab);
+          }}
+          onMentionActor={(alias) => {
+            composerDraft.set(`@${alias} `);
+            lastEvent.set(`mention:${alias}`);
+          }}
+          onUpdateActorIdentity={
+            useIdentityCallbacks()
+              ? (input) => {
+                  activeActor.set({ ...activeActor(), alias: input.alias, duty: input.duty });
+                  lastEvent.set(`identity:${input.alias}:${input.duty}`);
+                }
+              : undefined
+          }
+          onAdoptExternalActor={
+            useIdentityCallbacks()
+              ? (input) => {
+                  activeActor.set({
+                    ...activeActor(),
+                    adoptionMode: "adopted_external",
+                    ...(input.alias !== undefined ? { alias: input.alias } : {}),
+                  });
+                  lastEvent.set(`adopt:${input.actorId}:${input.alias ?? ""}`);
+                }
+              : undefined
+          }
+          onOpenActorSubCanvas={(actorId) => {
+            lastEvent.set(`subcanvas:${actorId}`);
+          }}
+          onOpenSettings={() => {
+            lastEvent.set("open-settings");
           }}
           onClose={() => {
             open.set(false);

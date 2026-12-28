@@ -1,6 +1,8 @@
 import { expect, test } from "nsh/test";
 import {
+  DEFAULT_HC_LABEL_SYNC_ENABLED,
   createDefaultV3Ports,
+  readHcLabelSyncEnabled,
   type DefaultV3PortsOptions,
   type MindcoreNodeSnapshot,
 } from "./console-state-ports";
@@ -483,4 +485,19 @@ test("factory scope absorbAll reports native listCandidates failure truthfully",
   expect(result).toMatchObject({ ok: false, persisted: false });
   expect(result.message).toContain("UNAVAILABLE");
   expect(absorbCalls).toBe(0);
+});
+
+test("readHcLabelSyncEnabled defaults on and honors present, false and throwing accessors", () => {
+  expect(DEFAULT_HC_LABEL_SYNC_ENABLED).toBe(true);
+  expect(readHcLabelSyncEnabled(null)).toBe(true);
+  expect(readHcLabelSyncEnabled({})).toBe(true);
+  expect(readHcLabelSyncEnabled({ getHcLabelSyncEnabled: () => true })).toBe(true);
+  expect(readHcLabelSyncEnabled({ getHcLabelSyncEnabled: () => false })).toBe(false);
+  expect(
+    readHcLabelSyncEnabled({
+      getHcLabelSyncEnabled: () => {
+        throw new Error("preference unreadable");
+      },
+    }),
+  ).toBe(true);
 });
