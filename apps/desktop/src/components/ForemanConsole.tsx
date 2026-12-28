@@ -8,6 +8,7 @@ import type {
   ConversationSnapshot,
 } from "../../../../packages/hub/src/foreman-conversation.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
+import { redact } from "../../../../packages/hub/src/foreman-redact.ts";
 import type {
   ExternalBrainModel,
   ExternalBrainModelCatalog,
@@ -35,6 +36,7 @@ import {
   type MindcoreNodeSnapshot,
   type RoleCardConfig,
   type RoleCardId,
+  type SceneHubV08Extensions,
   type SendToAliasRequest,
   type UpsertActorIdentityInput,
   type V3UiPorts,
@@ -88,6 +90,7 @@ import type {
   SceneMemoryIR,
   SceneRefusalNoticeIR,
   SceneRepoRefIR,
+  SceneHarnessSummaryIR,
 } from "./scene-ir-contract";
 import {
   dashboardSubCanvasActorId,
@@ -145,6 +148,7 @@ import { ModelDrawer } from "./ModelDrawer";
 import {
   NodeInspectorDrawer,
   refusalLayer1Copy,
+  type ExternalTerminalTailView,
   type NodeInspectorDrawerTab,
 } from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
@@ -187,7 +191,7 @@ export interface ForemanConsoleProps {
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
 }
 
-interface SceneHubExtensions extends CollabHubExtensions {
+interface SceneHubExtensions extends CollabHubExtensions, SceneHubV08Extensions {
   getSceneSnapshot?: () => Promise<FactorySceneIR>;
   subscribeSceneEvents?: (listener: (event: SceneEventIR) => void) => () => void;
   setTakingOver?: (
@@ -300,6 +304,183 @@ export function projectOrchestratorCounts(actors: readonly SceneActorIR[]): Read
     counts[actor.factoryId] = (counts[actor.factoryId] ?? 0) + 1;
   }
   return counts;
+}
+
+export interface SceneSnapshotRefreshGuardOptions {
+  readonly applySnapshot: (snapshot: FactorySceneIR) => void;
+  readonly isStale?: () => boolean;
+  readonly debounceMs?: number;
+}
+
+export interface SceneSnapshotRefreshGuard {
+  refreshNow(
+    fetcher: () => Promise<FactorySceneIR>,
+    stale?: () => boolean,
+  ): Promise<boolean>;
+  scheduleRefresh(
+    fetcher: () => Promise<FactorySceneIR>,
+    stale?: () => boolean,
+  ): void;
+  cancelPending(): void;
+  dispose(): void;
+}
+
+/** Debounce/coalesce scene-event refreshes and drop responses older than the last applied sequence (I-000422). */
+export function createSceneSnapshotRefreshGuard(
+  options: SceneSnapshotRefreshGuardOptions,
+): SceneSnapshotRefreshGuard {
+  const debounceMs = options.debounceMs ?? 80;
+  let requestSeq = 0;
+  let appliedSeq = 0;
+  let inFlightCount = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let trailingFetcher: (() => Promise<FactorySceneIR>) | null = null;
+  let trailingStale: (() => boolean) | undefined;
+  let disposed = false;
+
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const startFetch = async (
+    fetcher: () => Promise<FactorySceneIR>,
+    stale?: () => boolean,
+  ): Promise<boolean> => {
+    const seq = ++requestSeq;
+    inFlightCount += 1;
+    try {
+      const snapshot = await fetcher();
+      if (
+        disposed ||
+        options.isStale?.() === true ||
+        stale?.() === true ||
+        snapshot === null ||
+        seq <= appliedSeq
+      ) {
+        return false;
+      }
+      appliedSeq = seq;
+      options.applySnapshot(snapshot);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightCount -= 1;
+      if (inFlightCount === 0 && trailingFetcher !== null && !disposed) {
+        const nextFetcher = trailingFetcher;
+        const nextStale = trailingStale;
+        trailingFetcher = null;
+        trailingStale = undefined;
+        void startFetch(nextFetcher, nextStale);
+      }
+    }
+  };
+
+  return {
+    refreshNow(fetcher, stale) {
+      clearTimer();
+      trailingFetcher = null;
+      trailingStale = undefined;
+      return startFetch(fetcher, stale);
+    },
+    scheduleRefresh(fetcher, stale) {
+      if (disposed) return;
+      trailingFetcher = fetcher;
+      trailingStale = stale;
+      if (inFlightCount > 0 || timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (disposed || inFlightCount > 0) return;
+        const nextFetcher = trailingFetcher;
+        const nextStale = trailingStale;
+        trailingFetcher = null;
+        trailingStale = undefined;
+        if (nextFetcher !== null) void startFetch(nextFetcher, nextStale);
+      }, debounceMs);
+    },
+    cancelPending() {
+      clearTimer();
+      trailingFetcher = null;
+      trailingStale = undefined;
+      appliedSeq = ++requestSeq;
+    },
+    dispose() {
+      disposed = true;
+      clearTimer();
+      trailingFetcher = null;
+      trailingStale = undefined;
+    },
+  };
+}
+
+export type ExternalTerminalTailReadResult = {
+  readonly status: Exclude<ExternalTerminalTailView["status"], "loading">;
+  readonly text: string;
+};
+
+export function sanitizeTerminalTailText(
+  raw: string,
+  maxLines = 40,
+  maxChars = 4000,
+): string {
+  const plain = raw
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "");
+  const lines = redact(plain)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== "")
+    .slice(-Math.max(1, maxLines))
+    .map((line) => (line.length > 400 ? `${line.slice(0, 397)}...` : line));
+  const joined = lines.join("\n");
+  return joined.length > maxChars ? joined.slice(joined.length - maxChars) : joined;
+}
+
+export async function readExternalTerminalTail(
+  hub: SingleProcessHub | null,
+  address: string,
+  factoryId?: string,
+  maxLines = 40,
+): Promise<ExternalTerminalTailReadResult> {
+  const cleanAddress = address.trim();
+  if (hub === null || cleanAddress === "") return { status: "unavailable", text: "" };
+  const ext = hub as unknown as SceneHubExtensions;
+  try {
+    if (typeof ext.readActorTail === "function") {
+      const res = await ext.readActorTail.call(hub, { address: cleanAddress, lines: maxLines });
+      if (!res.ok || typeof res.value?.text !== "string") return { status: "error", text: "" };
+      const text = sanitizeTerminalTailText(res.value.text, maxLines);
+      return text === "" ? { status: "empty", text: "" } : { status: "ready", text };
+    }
+    const factoryExec = hub.factoryExec;
+    if (factoryExec != null && typeof factoryExec.readHcTerminalTail === "function") {
+      const res = await factoryExec.readHcTerminalTail.call(factoryExec, { address: cleanAddress, lines: maxLines });
+      if (!res.ok || typeof res.value?.text !== "string") return { status: "error", text: "" };
+      const text = sanitizeTerminalTailText(res.value.text, maxLines);
+      return text === "" ? { status: "empty", text: "" } : { status: "ready", text };
+    }
+    if (typeof hub.readWorker === "function") {
+      const res = await hub.readWorker({ address: cleanAddress, expectedFactoryId: factoryId ?? "", lines: maxLines });
+      if (!res.ok || typeof res.value?.text !== "string") return { status: "error", text: "" };
+      const text = sanitizeTerminalTailText(res.value.text, maxLines);
+      return text === "" ? { status: "empty", text: "" } : { status: "ready", text };
+    }
+    return { status: "unavailable", text: "" };
+  } catch {
+    return { status: "error", text: "" };
+  }
+}
+
+export function selectPrDirectUrl(prRef: string, previewUrl?: string): string | null {
+  const preview = (previewUrl ?? "").trim();
+  if (preview.startsWith("http://") || preview.startsWith("https://")) return preview;
+  const ref = prRef.trim();
+  if (ref.startsWith("http://") || ref.startsWith("https://")) return ref;
+  return null;
 }
 
 function readHubRefusalNotice(hub: SingleProcessHub | null): SceneRefusalNoticeIR | null {
@@ -453,6 +634,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const drawerContextActorId = signal<string | null>(null);
   const selectedNodeId = signal<string | null>(null);
   const externalInspectedNode = signal<CanvasNodeItem | null>(null);
+  const externalTerminalTail = signal<ExternalTerminalTailView | null>(null);
   const selectedMindFactoryId = signal<string | null>(null);
   const inspectorActionNotice = signal<string | null>(null);
   const routeNotice = signal<RouteFeedback | null>(null);
@@ -507,11 +689,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   let disposed = false;
   const isDisposed = () => disposed;
-  effect(() => () => {
-    disposed = true;
-  });
 
   let modelLoadSeq = 0;
+  let tailRequestSeq = 0;
   let localMsgSeq = 0;
   let localSceneEventSeq = 0;
   let routeNoticeSeq = 0;
@@ -552,12 +732,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   };
 
-  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<boolean> => {
-    const getSceneSnapshot = (hub as unknown as SceneHubExtensions).getSceneSnapshot;
-    if (typeof getSceneSnapshot !== "function") return false;
-    try {
-      const snapshot = await getSceneSnapshot.call(hub);
-      if (stale() || props.hub !== hub || snapshot === null) return false;
+  const snapshotRefreshGuard = createSceneSnapshotRefreshGuard({
+    applySnapshot: (snapshot) => {
       untracked(() => {
         sceneSnapshot.set(snapshot);
         if (snapshot.hcLabelSyncEnabled !== undefined) {
@@ -568,11 +744,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         }
         reconcilePendingHandbacks(snapshot);
       });
-      return true;
-    } catch {
-      // Fall back to projectSceneIr when the optional hub snapshot is unavailable.
-      return false;
-    }
+    },
+    isStale: () => disposed,
+  });
+
+  effect(() => () => {
+    disposed = true;
+    snapshotRefreshGuard.dispose();
+  });
+
+  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<boolean> => {
+    const getSceneSnapshot = (hub as unknown as SceneHubExtensions).getSceneSnapshot;
+    if (typeof getSceneSnapshot !== "function") return false;
+    return snapshotRefreshGuard.refreshNow(
+      () => getSceneSnapshot.call(hub),
+      () => stale() || props.hub !== hub,
+    );
   };
 
   const loadWorkerDetails = async (
@@ -824,6 +1011,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       dismissedSurfaceIds.set([]);
       sceneSnapshot.set(null);
       externalInspectedNode.set(null);
+      externalTerminalTail.set(null);
       hubSceneEvents.set([]);
       localSceneEvents.set([]);
       hubReady.set(false);
@@ -838,6 +1026,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       dashboardSubCanvasActorId.set(null);
       hcLabelSyncEnabled.set(readHcLabelSyncEnabled(hub as unknown as SceneHubExtensions | null));
     });
+    snapshotRefreshGuard.cancelPending();
+    tailRequestSeq += 1;
     if (hub === null) {
       untracked(() => {
         factories.set([]);
@@ -852,6 +1042,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     let stale = false;
     const isStale = () => stale;
     const sceneExtensions = hub as unknown as SceneHubExtensions;
+    const getSceneSnapshot = sceneExtensions.getSceneSnapshot;
     const offSceneEvents =
       typeof sceneExtensions.subscribeSceneEvents === "function"
         ? sceneExtensions.subscribeSceneEvents((sceneEvent) => {
@@ -860,7 +1051,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               hubSceneEvents.set([...hubSceneEvents(), sceneEvent].slice(-50));
               petCue.set(petCueFromSceneEvent(sceneEvent, petCue()));
             });
-            void refreshSceneSnapshot(hub, isStale);
+            if (typeof getSceneSnapshot === "function") {
+              snapshotRefreshGuard.scheduleRefresh(
+                () => getSceneSnapshot.call(hub),
+                () => stale || props.hub !== hub,
+              );
+            }
           })
         : undefined;
     const recordLocalSceneEvent = (event: SceneEventIR): void => {
@@ -1023,6 +1219,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
     return () => {
       stale = true;
+      snapshotRefreshGuard.cancelPending();
+      tailRequestSeq += 1;
       off();
       offSceneEvents?.();
     };
@@ -1521,6 +1719,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return sceneIr().memories.find((m) => m.scope === "factory" && m.factoryId === factoryId) ?? null;
   };
 
+  const inspectedHarnessSummary = (): SceneHarnessSummaryIR | null => {
+    const factoryId = inspectedActor()?.factoryId ?? inspectedNode()?.factoryId;
+    if (factoryId === undefined || factoryId === "") return null;
+    return sceneIr().factories.find((f) => f.id === factoryId)?.harnessSummary ?? null;
+  };
+
+  const inspectedExternalTerminalTail = (): ExternalTerminalTailView | null => {
+    const tail = externalTerminalTail();
+    const node = inspectedNode();
+    if (tail === null || node === null || tail.address !== node.addr) return null;
+    return tail;
+  };
+
   const inspectedL2Card = () => {
     const node = inspectedNode();
     if (node === null || node.l2CardId === null) return null;
@@ -1694,6 +1905,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const openInspector = (nodeId: string, mode: "brief" | "mind"): void => {
+    tailRequestSeq += 1;
+    externalTerminalTail.set(null);
     externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
     selectedExchangePair.set(null);
@@ -1793,8 +2006,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   };
 
+  const loadExternalTerminalTail = (address: string, factoryId?: string): void => {
+    const hub = props.hub;
+    const seq = ++tailRequestSeq;
+    if (hub === null || address.trim() === "") {
+      externalTerminalTail.set({ address, status: "unavailable", text: "" });
+      return;
+    }
+    externalTerminalTail.set({ address, status: "loading", text: "" });
+    void readExternalTerminalTail(hub, address, factoryId).then((result) => {
+      if (disposed || props.hub !== hub || seq !== tailRequestSeq) return;
+      externalTerminalTail.set({ address, ...result });
+    });
+  };
+
   const openExternalActorInspector = (actor: SceneActorIR): void => {
     const node = synthesizeNodeFromActor(actor);
+    loadExternalTerminalTail(actor.address, actor.factoryId);
     externalInspectedNode.set(node);
     selectedNodeId.set(node.id);
     selectedMindFactoryId.set(actor.factoryId ?? null);
@@ -2447,11 +2675,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
   };
 
-  const handleOpenMStarView = async (node: CanvasNodeItem): Promise<void> => {
+  const openMStarViewDeepLink = async (input: {
+    readonly factoryId: string;
+    readonly nodeId: string;
+    readonly label: string;
+  }): Promise<void> => {
     const res = await activePorts().mstarView.open({
-      factoryId: node.factoryId,
-      nodeId: node.id,
-      label: node.mstarViewLabel ?? node.title,
+      factoryId: input.factoryId,
+      nodeId: input.nodeId,
+      label: input.label,
     });
     if (disposed) return;
     if (!res.ok || res.url === undefined || res.url.trim() === "") {
@@ -3085,6 +3317,33 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       });
   };
 
+  const handleOpenMStarView = async (node: CanvasNodeItem): Promise<void> => {
+    await openMStarViewDeepLink({
+      factoryId: node.factoryId,
+      nodeId: node.id,
+      label: node.mstarViewLabel ?? node.title,
+    });
+  };
+
+  const handleOpenPrDeepLink = (input: {
+    readonly factoryId: string;
+    readonly nodeId: string;
+    readonly label: string;
+    readonly prRef: string;
+    readonly previewUrl?: string;
+  }): void => {
+    const directUrl = selectPrDirectUrl(input.prRef, input.previewUrl);
+    if (directUrl !== null) {
+      handleScenePreview(directUrl);
+      return;
+    }
+    void openMStarViewDeepLink({
+      factoryId: input.factoryId || "hub",
+      nodeId: input.nodeId,
+      label: input.label,
+    });
+  };
+
   const handleSceneTakeOver = (actorId: string): void => {
     const actor = sceneIr().actors.find((item) => item.id === actorId);
     if (actor !== undefined && actor.kind === "external_hc") {
@@ -3197,6 +3456,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onSelectDecision: (decisionId) => jumpToL2(decisionId),
     onSelectMemory: (factoryId) => openInspector(factoryId, "mind"),
     onOpenPreview: handleScenePreview,
+    onOpenPrLink: (factoryId, prRef, previewUrl) => {
+      handleOpenPrDeepLink({
+        factoryId: factoryId || inspectedNode()?.factoryId || "hub",
+        nodeId: prRef,
+        label: prRef,
+        prRef,
+        ...(previewUrl !== undefined ? { previewUrl } : {}),
+      });
+    },
     onTakeOver: handleSceneTakeOver,
     onHandBack: handleSceneHandBack,
     onJumpDecision: (decisionId) => jumpToL2(decisionId),
@@ -3629,6 +3897,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 actor={inspectedActor()}
                 factories={factories().map((f) => ({ id: f.id, name: f.name }))}
                 sceneMemory={inspectedSceneMemory()}
+                harnessSummary={inspectedHarnessSummary()}
+                externalTerminalTail={inspectedExternalTerminalTail()}
+                onRefreshExternalTerminalTail={() => {
+                  const node = inspectedNode();
+                  if (node !== null) loadExternalTerminalTail(node.addr, inspectedActor()?.factoryId ?? node.factoryId);
+                }}
+                onOpenPrLink={(prRef, previewUrl) => {
+                  const node = inspectedNode();
+                  handleOpenPrDeepLink({
+                    factoryId: inspectedActor()?.factoryId ?? node?.factoryId ?? "hub",
+                    nodeId: node?.id ?? prRef,
+                    label: prRef,
+                    prRef,
+                    ...(previewUrl !== undefined ? { previewUrl } : {}),
+                  });
+                }}
                 refusalNotice={props.refusalNotice}
                 onRetryRefusal={retryLatestRefusal}
                 refusalRetryAvailable={lastDispatchAttempt() !== null}

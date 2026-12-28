@@ -56,6 +56,7 @@ export interface SceneRenderActions {
   readonly onSelectDecision: (decisionId: string) => void;
   readonly onSelectMemory: (factoryId: string) => void;
   readonly onOpenPreview: (url: string) => void;
+  readonly onOpenPrLink?: (factoryId: string, prRef: string, previewUrl?: string) => void;
   readonly onTakeOver: (actorId: string) => void;
   readonly onHandBack: (actorId: string) => void;
   readonly onJumpDecision: (decisionId: string) => void;
@@ -1263,6 +1264,41 @@ export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidt
 
 const lastForemanPressMs = new Map<string, number>();
 
+export interface ProjectPrLinkItem {
+  readonly label: string;
+  readonly prRef: string;
+  readonly previewUrl?: string;
+}
+
+function isHttpUrl(value: string): boolean {
+  return value.startsWith("http://") || value.startsWith("https://");
+}
+
+export function prLinkDisplayLabel(prRef?: string, previewUrl?: string): string | null {
+  const ref = (prRef ?? "").trim();
+  const preview = (previewUrl ?? "").trim();
+  if (ref === "") return preview !== "" ? "打开在线预览" : null;
+  if (isHttpUrl(ref)) return "打开 PR 链接";
+  return ref.startsWith("#") ? `PR ${ref}` : ref;
+}
+
+function triggerPrLink(
+  actions: SceneRenderActions,
+  factoryId: string,
+  prRef: string,
+  previewUrl?: string,
+): void {
+  if (actions.onOpenPrLink !== undefined) {
+    actions.onOpenPrLink(factoryId, prRef, previewUrl);
+    return;
+  }
+  if (previewUrl !== undefined && isHttpUrl(previewUrl)) {
+    actions.onOpenPreview(previewUrl);
+    return;
+  }
+  if (isHttpUrl(prRef)) actions.onOpenPreview(prRef);
+}
+
 export interface Level0ProjectCardModel {
   readonly factoryId: string;
   readonly name: string;
@@ -1274,6 +1310,7 @@ export interface Level0ProjectCardModel {
     readonly pendingBundleCount: number;
     readonly pendingDecisionCount: number;
   } | null;
+  readonly prLinks?: readonly ProjectPrLinkItem[];
 }
 
 export function buildLevel0ProjectCards(
@@ -1286,6 +1323,22 @@ export function buildLevel0ProjectCards(
     const repos = factory.repos !== undefined && factory.repos.length > 0 ? factory.repos : undefined;
     const summary = factory.harnessSummary;
     if (repos === undefined && summary === undefined) continue;
+    const prLinks: ProjectPrLinkItem[] = [];
+    const seenPr = new Set<string>();
+    for (const actor of ir.actors) {
+      if (actor.factoryId !== factory.id) continue;
+      const label = prLinkDisplayLabel(actor.prRef, actor.previewUrl);
+      if (label === null) continue;
+      const key = (actor.prRef ?? "").trim() || (actor.previewUrl ?? "").trim();
+      if (seenPr.has(key)) continue;
+      seenPr.add(key);
+      prLinks.push({
+        label,
+        prRef: (actor.prRef ?? "").trim() || (actor.previewUrl ?? "").trim(),
+        ...(actor.previewUrl !== undefined && actor.previewUrl.trim() !== "" ? { previewUrl: actor.previewUrl.trim() } : {}),
+      });
+      if (prLinks.length >= 4) break;
+    }
     cards.push({
       factoryId: factory.id,
       name: factory.name,
@@ -1301,12 +1354,13 @@ export function buildLevel0ProjectCards(
             pendingBundleCount: summary.pendingBundleCount,
             pendingDecisionCount: summary.pendingDecisionCount,
           },
+      ...(prLinks.length > 0 ? { prLinks } : {}),
     });
   }
   return cards;
 }
 
-function renderProjectSummaryCard(card: Level0ProjectCardModel): JSX.Element {
+function renderProjectSummaryCard(card: Level0ProjectCardModel, actions: SceneRenderActions): JSX.Element {
   const counts = [
     card.repoCount !== null ? `${card.repoCount} 目录` : null,
     `${card.orchestratorCount} 工头`,
@@ -1340,6 +1394,19 @@ function renderProjectSummaryCard(card: Level0ProjectCardModel): JSX.Element {
         <Text testID={`scene-project-harness-${card.factoryId}`} style={{ fontSize: 10.5 }} class="text-ink-faint">
           {`工作流 ${card.harness.activeWorkflows} · 待审交付 ${card.harness.pendingBundleCount} · 待拍板 ${card.harness.pendingDecisionCount}`}
         </Text>
+      ) : null}
+      {card.prLinks !== undefined && card.prLinks.length > 0 ? (
+        <View class="mt-0.5 flex-row flex-wrap items-center gap-1.5">
+          {card.prLinks.map((link, index) => (
+            <Button
+              testID={`scene-project-pr-${card.factoryId}-${index}`}
+              onPress={() => triggerPrLink(actions, card.factoryId, link.prRef, link.previewUrl)}
+              class={`rounded-(--radius-full) border border-edge-strong bg-surface-raised px-2 py-0.5 ${FOCUS_RING}`}
+            >
+              <Text style={{ fontSize: 10.5 }} class="font-medium text-accent">{link.label}</Text>
+            </Button>
+          ))}
+        </View>
       ) : null}
     </View>
   );
@@ -1526,6 +1593,20 @@ function Level0ForemanCard(props: {
           </Button>
         ) : null}
       </View>
+
+      {prLinkDisplayLabel(actor.prRef, actor.previewUrl) !== null ? (
+        <View class="mx-3 mb-2 flex-row flex-wrap items-center gap-1.5">
+          <Button
+            testID={`scene-actor-pr-${actor.id}`}
+            onPress={() => triggerPrLink(actions, actor.factoryId ?? "", actor.prRef ?? "", actor.previewUrl)}
+            class={`rounded-(--radius-full) border border-edge-strong bg-surface-raised px-2 py-0.5 ${FOCUS_RING}`}
+          >
+            <Text style={{ fontSize: 10.5 }} class="font-medium text-accent">
+              {prLinkDisplayLabel(actor.prRef, actor.previewUrl)!}
+            </Text>
+          </Button>
+        </View>
+      ) : null}
 
       {props.detailMode ? (
         <View
@@ -2183,7 +2264,7 @@ function FactoryDashboardCanvas(props: {
         </View>
         {projectCards.length > 0 ? (
           <View testID={`scene-project-cards-${zoneId}`} class="mb-2.5 flex-col gap-1.5">
-            {projectCards.map((card) => renderProjectSummaryCard(card))}
+            {projectCards.map((card) => renderProjectSummaryCard(card, actions()))}
           </View>
         ) : null}
         {shellsOpen && shellCount > 0 ? (

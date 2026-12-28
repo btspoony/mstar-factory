@@ -4,8 +4,12 @@ import {
   buildAdoptExternalInput,
   buildIdentityUpsertInput,
   drawerFactoryChoices,
+  drawerPrLinkLabel,
   factoryMcpStatusText,
+  formatHarnessSummaryText,
+  terminalTailDisplayText,
 } from "./NodeInspectorDrawer";
+import type { SceneActorIR } from "./scene-ir-contract";
 
 const ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 820 } as const;
@@ -769,5 +773,45 @@ test("brief shows project ownership selector, shared memory and honest MCP statu
   expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
   await app.press("id:adopt-external-btn");
   await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("已认领"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("harnessSummary, terminal tail display and PR link helpers never fabricate values", () => {
+  expect(formatHarnessSummaryText(null)).toBeNull();
+  expect(formatHarnessSummaryText(undefined)).toBeNull();
+  expect(
+    formatHarnessSummaryText({
+      activeWorkflows: 3, pendingBundleCount: 2, pendingDecisionCount: 5,
+      updatedAtMs: 1_700_000_000_000, source: "snapshot",
+    }),
+  ).toBe("活跃工作流 3 · 待审交付 2 · 待拍板 5");
+
+  expect(terminalTailDisplayText({ address: "a", status: "ready", text: "real output line" })).toBe("real output line");
+  expect(terminalTailDisplayText({ address: "a", status: "loading", text: "" })).toContain("正在读取");
+  expect(terminalTailDisplayText({ address: "a", status: "empty", text: "" })).toBe("终端暂无输出。");
+  expect(terminalTailDisplayText({ address: "a", status: "ready", text: "  " })).toBe("终端暂无输出。");
+  expect(terminalTailDisplayText({ address: "a", status: "error", text: "" })).toContain("读取失败");
+  expect(terminalTailDisplayText({ address: "a", status: "unavailable", text: "" })).toContain("未提供终端尾行读取能力");
+  expect(terminalTailDisplayText(null)).toBe("暂未获取到终端尾行。");
+  expect(terminalTailDisplayText(undefined, "snippet tail")).toBe("snippet tail");
+
+  const baseActor: SceneActorIR = {
+    id: "a1", address: "hc://a1", machineId: "local", kind: "external_hc", role: "external",
+    title: "外部终端", statusSummary: "", state: "working", takingOver: false,
+    createdMs: null, updatedMs: null, hasMStarView: false,
+  };
+  expect(drawerPrLinkLabel(null)).toBeNull();
+  expect(drawerPrLinkLabel(baseActor)).toBeNull();
+  expect(drawerPrLinkLabel({ ...baseActor, prRef: "#142" })).toBe("PR #142");
+  expect(drawerPrLinkLabel({ ...baseActor, prRef: "https://github.com/o/r/pull/142" })).toBe("打开 PR 链接");
+  expect(drawerPrLinkLabel({ ...baseActor, previewUrl: "http://127.0.0.1:4173/p" })).toBe("打开在线预览");
+});
+
+test("brief shows terminal tail section directly and omits absent harnessSummary and PR link", async () => {
+  const app = await ready();
+  expect(app.shows("id:external-terminal-tail-section")).toBe(true);
+  expect(app.texts("id:external-terminal-tail-text").join("")).toContain("write tmp -> rename inbox-004.json (atomic)");
+  expect(app.shows("id:project-harness-summary")).toBe(false);
+  expect(app.shows("id:brief-pr-link")).toBe(false);
   expectCleanCopy(app.texts());
 });

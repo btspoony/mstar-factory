@@ -32,6 +32,7 @@ import {
   isCrossEnginePair,
   isShellNoiseActor,
   level0Actors,
+  prLinkDisplayLabel,
   level0AttentionIds,
   level1Layout,
   orderedSceneZones,
@@ -1931,4 +1932,63 @@ test("Level 0 project cards render repos and harnessSummary only from IR fields 
   expect(cards[1]!.repoNames).toEqual(["web-app"]);
   expect(cards[1]!.harness).toBeNull();
   expect(buildLevel0ProjectCards(ir, new Set(["p-bare"]))).toEqual([]);
+});
+
+test("project cards and node cards surface PR links only from IR prRef/previewUrl", () => {
+  expect(prLinkDisplayLabel("#7", undefined)).toBe("PR #7");
+  expect(prLinkDisplayLabel("https://github.com/o/r/pull/7", undefined)).toBe("打开 PR 链接");
+  expect(prLinkDisplayLabel("", "http://127.0.0.1:4173/x")).toBe("打开在线预览");
+  expect(prLinkDisplayLabel(undefined, undefined)).toBeNull();
+
+  const ir: FactorySceneIR = {
+    schemaVersion: 1,
+    generatedAtMs: 2_000_000,
+    machines: [],
+    factories: [
+      {
+        id: "fp", name: "带 PR 项目", activeActorCount: 2, pendingDecisionCount: 0, takingOverCount: 0,
+        harnessSummary: {
+          activeWorkflows: 2, pendingBundleCount: 3, pendingDecisionCount: 1,
+          updatedAtMs: 1_999_000, source: "snapshot",
+        },
+      },
+      {
+        id: "fn", name: "无 PR 项目", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0,
+        harnessSummary: {
+          activeWorkflows: 1, pendingBundleCount: 0, pendingDecisionCount: 0,
+          updatedAtMs: 1_999_000, source: "fallback",
+        },
+      },
+    ],
+    actors: [
+      buildActor("po1", { factoryId: "fp", kind: "managed_orche", role: "orche", prRef: "#88" }),
+      buildActor("po2", { factoryId: "fp", kind: "managed_orche", role: "orche", prRef: "#88" }),
+      buildActor("po3", { factoryId: "fp", kind: "managed_orche", role: "orche", previewUrl: "http://127.0.0.1:4000/pr" }),
+      buildActor("no1", { factoryId: "fn", kind: "managed_orche", role: "orche" }),
+    ],
+    exchanges: [], recentExchanges: [], decisions: [], memories: [], summary: EMPTY_SUMMARY,
+  };
+  const cards = buildLevel0ProjectCards(ir);
+  expect(cards[0]!.harness).toEqual({ activeWorkflows: 2, pendingBundleCount: 3, pendingDecisionCount: 1 });
+  expect(cards[0]!.prLinks).toEqual([
+    { label: "PR #88", prRef: "#88" },
+    { label: "打开在线预览", prRef: "http://127.0.0.1:4000/pr", previewUrl: "http://127.0.0.1:4000/pr" },
+  ]);
+  expect("prLinks" in cards[1]!).toBe(false);
+});
+
+test("node card PR button opens existing preview deep link and stays absent without PR fields", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:scene-actor-pr-a-orche"), { timeout: 15000 });
+  expect(app.shows("id:scene-actor-pr-a-worker")).toBe(false);
+  expect(app.texts("id:scene-actor-pr-a-orche").join("")).toContain("PR-42");
+
+  await app.press("id:scene-actor-pr-a-orche");
+  await app.waitUntil(
+    () => app.texts("id:action-log").join(" ").includes("preview:http://127.0.0.1:4173/orche"),
+    { timeout: 10000 },
+  );
+  const log = app.texts("id:action-log").join(" ");
+  expect(log).toContain("preview:http://127.0.0.1:4173/orche");
+  expect(log).not.toContain("select-actor:a-orche");
 });

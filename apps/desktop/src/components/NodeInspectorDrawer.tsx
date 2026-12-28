@@ -33,9 +33,18 @@ import type {
   SceneExchangePairIR,
   SceneExchangeProtocol,
   SceneExchangeRecordIR,
+  SceneHarnessSummaryIR,
   SceneMemoryIR,
   SceneRefusalNoticeIR,
 } from "./scene-ir-contract";
+
+export type ExternalTerminalTailStatus = "loading" | "ready" | "empty" | "unavailable" | "error";
+
+export interface ExternalTerminalTailView {
+  readonly address: string;
+  readonly status: ExternalTerminalTailStatus;
+  readonly text: string;
+}
 
 export type NodeInspectorDrawerTab = "brief" | "collab" | "mind";
 
@@ -193,6 +202,10 @@ interface NodeInspectorDrawerProps {
   readonly actor?: SceneActorIR | null;
   readonly factories?: readonly { readonly id: string; readonly name: string }[];
   readonly sceneMemory?: SceneMemoryIR | null;
+  readonly harnessSummary?: SceneHarnessSummaryIR | null;
+  readonly externalTerminalTail?: ExternalTerminalTailView | null;
+  readonly onRefreshExternalTerminalTail?: () => void;
+  readonly onOpenPrLink?: (prRef: string, previewUrl?: string) => void;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
   readonly onRetryRefusal?: () => boolean | Promise<boolean>;
   readonly refusalRetryAvailable?: boolean;
@@ -268,6 +281,43 @@ export function factoryMcpStatusText(memory: SceneMemoryIR | null | undefined): 
   if (memory?.mcpBinaryAvailable === true) return "mstar-factory-mind MCP：可用（stdio）";
   if (memory?.mcpBinaryAvailable === false) return "mstar-factory-mind MCP：未就绪";
   return "mstar-factory-mind MCP：状态未提供";
+}
+
+export function formatHarnessSummaryText(
+  summary: SceneHarnessSummaryIR | null | undefined,
+): string | null {
+  if (summary === null || summary === undefined) return null;
+  return `活跃工作流 ${summary.activeWorkflows} · 待审交付 ${summary.pendingBundleCount} · 待拍板 ${summary.pendingDecisionCount}`;
+}
+
+export function terminalTailDisplayText(
+  tail: ExternalTerminalTailView | null | undefined,
+  fallbackSnippet?: string,
+): string {
+  if (tail != null) {
+    switch (tail.status) {
+      case "loading":
+        return "正在读取终端尾行……";
+      case "ready":
+        return tail.text.trim() !== "" ? tail.text : "终端暂无输出。";
+      case "empty":
+        return "终端暂无输出。";
+      case "unavailable":
+        return "当前环境未提供终端尾行读取能力。";
+      case "error":
+        return "终端尾行读取失败，请稍后重试。";
+    }
+  }
+  if (fallbackSnippet !== undefined && fallbackSnippet.trim() !== "") return fallbackSnippet;
+  return "暂未获取到终端尾行。";
+}
+
+export function drawerPrLinkLabel(actor: SceneActorIR | null | undefined): string | null {
+  const prRef = actor?.prRef?.trim() ?? "";
+  const previewUrl = actor?.previewUrl?.trim() ?? "";
+  if (prRef === "") return previewUrl !== "" ? "打开在线预览" : null;
+  if (prRef.startsWith("http://") || prRef.startsWith("https://")) return "打开 PR 链接";
+  return prRef.startsWith("#") ? `PR ${prRef}` : prRef;
 }
 
 const STATUS_SYMBOL: Readonly<Record<CanvasNodeStatus, string>> = {
@@ -1311,6 +1361,11 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               {props.sceneMemory.mcpCommandHint}
             </Text>
           ) : null}
+          {formatHarnessSummaryText(props.harnessSummary) !== null ? (
+            <Text testID="project-harness-summary" class="text-(length:--text-label) text-ink">
+              {formatHarnessSummaryText(props.harnessSummary)!}
+            </Text>
+          ) : null}
         </View>
 
         <View
@@ -1422,6 +1477,35 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           ) : null}
         </View>
 
+        <View
+          testID="external-terminal-tail-section"
+          class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-(length:--text-label) font-semibold text-ink-dim">终端尾行</Text>
+            {props.onRefreshExternalTerminalTail !== undefined ? (
+              <Button
+                testID="external-terminal-tail-refresh"
+                onPress={() => props.onRefreshExternalTerminalTail?.()}
+                class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge px-2.5 py-0.5 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) text-accent">刷新</Text>
+              </Button>
+            ) : null}
+          </View>
+          <View class="rounded-(--radius-sm) border border-edge bg-code-bg px-2.5 py-1.5">
+            <Text
+              testID="external-terminal-tail-text"
+              class="text-(length:--text-label) font-mono text-ink-dim"
+            >
+              {terminalTailDisplayText(
+                props.externalTerminalTail,
+                props.externalTerminalTail == null ? node.snippet : undefined,
+              )}
+            </Text>
+          </View>
+        </View>
+
         {/* 3. Inline L2 decision card */}
         {props.l2Card !== null ? (
           <View testID="brief-inline-l2">
@@ -1444,6 +1528,25 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           <Text class="text-(length:--text-label) font-semibold text-ink-dim">
             快捷出口
           </Text>
+          {drawerPrLinkLabel(props.actor) !== null ? (
+            <Button
+              testID="brief-pr-link"
+              onPress={() => {
+                const prRef = props.actor?.prRef?.trim() ?? "";
+                const previewUrl = props.actor?.previewUrl?.trim() || undefined;
+                if (props.onOpenPrLink !== undefined) {
+                  props.onOpenPrLink(prRef, previewUrl);
+                } else {
+                  props.onOpenMStarView(node);
+                }
+              }}
+              class={`min-h-9 w-full items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-accent">
+                {drawerPrLinkLabel(props.actor)!}
+              </Text>
+            </Button>
+          ) : null}
           <Button
             testID="brief-open-mstar-view"
             disabled={!node.hasMStarView}

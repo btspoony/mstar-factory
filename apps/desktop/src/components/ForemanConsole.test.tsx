@@ -3,9 +3,14 @@ import { findForbiddenUiCopy } from "../console-state-v3";
 import {
   buildConsoleAdoptExternalRequest,
   buildConsoleIdentityUpsertRequest,
+  createSceneSnapshotRefreshGuard,
   projectOrchestratorCounts,
+  readExternalTerminalTail,
+  sanitizeTerminalTailText,
+  selectPrDirectUrl,
 } from "./ForemanConsole";
-import type { SceneActorIR } from "./scene-ir-contract";
+import type { FactorySceneIR, SceneActorIR } from "./scene-ir-contract";
+import type { SingleProcessHub } from "../single-process-hub";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -1865,4 +1870,202 @@ test("repos page binds directories to projects and canvas additively renders pro
   expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
   expectLayer1NoJargon(app.texts());
   expectCleanCopy(app.texts());
+});
+
+function sceneSnap(generatedAtMs: number): FactorySceneIR {
+  return {
+    schemaVersion: 1,
+    generatedAtMs,
+    machines: [],
+    factories: [],
+    actors: [],
+    decisions: [],
+    memories: [],
+    summary: {
+      activeFactories: 0, runningActors: 0, externalActors: 0, pendingDecisions: 0,
+      takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  };
+}
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+test("I-000422 snapshot refresh guard discards slow stale responses by monotonic seq", async () => {
+  const applied: string[] = [];
+  const guard = createSceneSnapshotRefreshGuard({
+    debounceMs: 20,
+    applySnapshot: (snapshot) => applied.push(snapshot.generatedAtMs.toString()),
+  });
+  let resolveOld!: (value: FactorySceneIR) => void;
+  let resolveNew!: (value: FactorySceneIR) => void;
+  const pOld = guard.refreshNow(() => new Promise<FactorySceneIR>((r) => { resolveOld = r; }));
+  const pNew = guard.refreshNow(() => new Promise<FactorySceneIR>((r) => { resolveNew = r; }));
+
+  resolveNew(sceneSnap(300));
+  expect(await pNew).toBe(true);
+  resolveOld(sceneSnap(100));
+  expect(await pOld).toBe(false);
+  expect(applied).toEqual(["300"]);
+  guard.dispose();
+});
+
+test("I-000422 scheduleRefresh coalesces event bursts and in-flight triggers into bounded fetches", async () => {
+  const applied: number[] = [];
+  let calls = 0;
+  let releaseFirst!: () => void;
+  const gateFirst = new Promise<void>((r) => { releaseFirst = r; });
+  const guard = createSceneSnapshotRefreshGuard({
+    debounceMs: 25,
+    applySnapshot: (snapshot) => applied.push(snapshot.generatedAtMs),
+  });
+  const fetcher = async () => {
+    calls += 1;
+    const current = calls;
+    if (current === 1) await gateFirst;
+    return sceneSnap(100 + current);
+  };
+
+  for (let i = 0; i < 12; i++) guard.scheduleRefresh(fetcher);
+  await sleepMs(5);
+  expect(calls).toBe(0);
+  for (let i = 0; i < 30 && calls === 0; i++) await sleepMs(10);
+  expect(calls).toBe(1);
+
+  for (let i = 0; i < 15; i++) guard.scheduleRefresh(fetcher);
+  await sleepMs(30);
+  expect(calls).toBe(1);
+
+  releaseFirst();
+  for (let i = 0; i < 40 && applied.length < 2; i++) await sleepMs(10);
+  await sleepMs(40);
+  expect(calls).toBe(2);
+  expect(applied).toEqual([101, 102]);
+
+  guard.scheduleRefresh(fetcher);
+  guard.cancelPending();
+  await sleepMs(50);
+  expect(calls).toBe(2);
+  guard.dispose();
+});
+
+test("sparse scene events still trigger debounced snapshot refreshes in console", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await sleepMs(200);
+  const snapshotCalls = () => {
+    const match = /快照:(\d+)/.exec(app.texts("id:exit-port-log").join(""));
+    return match === null ? 0 : Number(match[1]);
+  };
+  const before = snapshotCalls();
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(() => snapshotCalls() > before, { timeout: 10000 });
+  const afterFirst = snapshotCalls();
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(() => snapshotCalls() > afterFirst, { timeout: 10000 });
+});
+
+test("external terminal tail prefers readActorTail, redacts secrets, bounds lines and reports honest errors", async () => {
+  const calls: string[] = [];
+  const secretText = [
+    ...Array.from({ length: 45 }, (_, i) => `line-${i + 1}`),
+    "\u001b[32mok end\u001b[0m",
+    "token=supersecret123 api_key: abcdefgh12345",
+    "sk-abcdefghijklmnop1234567890",
+  ].join("\n");
+  const hubWithActorTail = {
+    readActorTail: async (input: { readonly address: string; readonly lines?: number }) => {
+      calls.push(`actor:${input.address}:${input.lines}`);
+      return { ok: true as const, value: { address: input.address, text: secretText } };
+    },
+    factoryExec: {
+      readHcTerminalTail: async () => {
+        calls.push("hcTail");
+        return { ok: true as const, value: { address: "a", text: "should-not-use" } };
+      },
+    },
+  } as unknown as SingleProcessHub;
+
+  const tail = await readExternalTerminalTail(hubWithActorTail, " hc://term/1 ", undefined, 40);
+  expect(calls).toEqual(["actor:hc://term/1:40"]);
+  expect(tail.status).toBe("ready");
+  expect(tail.text).toContain("line-45");
+  expect(tail.text).toContain("[redacted]");
+  expect(tail.text).not.toContain("supersecret123");
+  expect(tail.text).not.toContain("abcdefgh12345");
+  expect(tail.text).not.toContain("sk-abcdefghijklmnop");
+  expect(tail.text).not.toContain("\u001b");
+
+  const plainLines = Array.from({ length: 50 }, (_, i) => `line-${i + 1}`).join("\n");
+  expect(sanitizeTerminalTailText(plainLines, 40).split("\n")).toHaveLength(40);
+  expect(sanitizeTerminalTailText(plainLines, 40).split("\n")[0]).toBe("line-11");
+
+  const failingActorTail = {
+    readActorTail: async () => ({ ok: false as const, code: "IO_FAILED" as const }),
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(failingActorTail, "t1")).toEqual({ status: "error", text: "" });
+
+  const throwingActorTail = {
+    readActorTail: async () => { throw new Error("boom token=leak12345678"); },
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(throwingActorTail, "t1")).toEqual({ status: "error", text: "" });
+
+  const emptyTail = {
+    readActorTail: async () => ({ ok: true as const, value: { address: "t1", text: "   \n\n" } }),
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(emptyTail, "t1")).toEqual({ status: "empty", text: "" });
+
+  const hcTailHub = {
+    factoryExec: {
+      readHcTerminalTail: async (input: { readonly address: string }) => ({
+        ok: true as const, value: { address: input.address, text: "password=verylongsecret99\nready" },
+      }),
+    },
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(hcTailHub, "t-hc")).toEqual({
+    status: "ready", text: "password=[redacted]\nready",
+  });
+
+  const workerOnlyHub = {
+    readWorker: async (input: { readonly address: string }) => ({
+      ok: true as const, value: { address: input.address, text: "worker-tail-line" },
+    }),
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(workerOnlyHub, "t-w")).toEqual({
+    status: "ready", text: "worker-tail-line",
+  });
+
+  expect(await readExternalTerminalTail({} as unknown as SingleProcessHub, "t-none")).toEqual({
+    status: "unavailable", text: "",
+  });
+  expect(await readExternalTerminalTail(null, "t-none")).toEqual({ status: "unavailable", text: "" });
+  expect(sanitizeTerminalTailText("x".repeat(500), 10)).toHaveLength(400);
+});
+
+test("external hc drawer loads and displays real terminal tail lines with refresh action", async () => {
+  const app = await openWide();
+  await app.press("id:harness-prefix-external");
+  const externalId = "external:local:term-mid/wk-1";
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+  await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:external-terminal-tail-text").join("").includes("正在核对原子写入逻辑"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:external-terminal-tail-text").join("")).toContain("幂等重放检查通过");
+  expect(app.shows("id:external-terminal-tail-refresh")).toBe(true);
+  await app.press("id:external-terminal-tail-refresh");
+  await app.waitUntil(
+    () => app.texts("id:external-terminal-tail-text").join("").includes("幂等重放检查通过"),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("PR deep link direct URL selection only allows http/https URLs", () => {
+  expect(selectPrDirectUrl("#42", "http://127.0.0.1:4173/preview")).toBe("http://127.0.0.1:4173/preview");
+  expect(selectPrDirectUrl("https://github.com/o/r/pull/42")).toBe("https://github.com/o/r/pull/42");
+  expect(selectPrDirectUrl("#42")).toBeNull();
+  expect(selectPrDirectUrl("javascript:alert(1)")).toBeNull();
 });
