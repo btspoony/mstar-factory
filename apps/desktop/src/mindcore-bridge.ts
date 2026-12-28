@@ -12,8 +12,8 @@
  * - queries profile records with `profileSubject: true` (`subj_${mindId}`),
  * - maps `recallContext.maxBytes` directly to `maxTokens` (UTF-8 bytes) and
  *   filters/ranks superseded entries on both `records` and `knowledge`,
- * - serializes `review`, `absorb`, `adopt`, `supersedeKnowledge`, and
- *   `revokeKnowledge` writes per `mindId` via an async mutex,
+ * - serializes `review`, `absorb`, `adopt`, `supersedeKnowledge`,
+ *   `revokeKnowledge`, `updateRecord`, and `deleteRecord` writes per `mindId` via an async mutex,
  * - forwards `RoleRequest.outputSchema` verbatim with `reasoningBudget: "low"`
  *   and bounded `maxOutputBytes`, and
  * - translates `MindcoreClient.parseRefusal(error)` into constant-message
@@ -34,6 +34,8 @@ import type {
   CaptureWriteResult,
   ContextPackView,
   CreateMindOptions,
+  DeleteRecordWriteRequest,
+  DeleteRecordWriteResult,
   DocumentImportRequest,
   DocumentImportResult,
   FrameCompletenessFlagsView,
@@ -52,7 +54,9 @@ import type {
   IngestStep,
   KnowledgeEntryPageView,
   KnowledgeEntryView,
+  KnowledgeHistoryChainView,
   KnowledgeListPageOptions,
+  KnowledgeRetiredPageView,
   KnowledgeRetireWriteResult,
   KnowledgeRevokeWriteRequest,
   KnowledgeSupersedeWriteRequest,
@@ -72,6 +76,8 @@ import type {
   ReviewWriteResult,
   RunContributions,
   StartIngestRequest,
+  UpdateRecordWriteRequest,
+  UpdateRecordWriteResult,
 } from "mindcore";
 import {
   buildCaptureExtensions,
@@ -93,9 +99,12 @@ import {
   type MindcoreClientPort,
   type MindcoreContextPack,
   type MindcoreCreateMindRequest,
+  type MindcoreDeleteRecordRequest,
+  type MindcoreDeleteRecordResult,
   type MindcoreErrorCode,
   type MindcoreFrameCompletenessFlags,
   type MindcoreFrameProcedure,
+  type MindcoreFrameRetrievalReadiness,
   type MindcoreFrameRule,
   type MindcoreFrameTokenMeter,
   type MindcoreGrant,
@@ -104,10 +113,15 @@ import {
   type MindcoreIngestStep,
   type MindcoreIssueGrantRequest,
   type MindcoreKnowledgeEntry,
+  type MindcoreKnowledgeHistoryChain,
+  type MindcoreKnowledgeHistoryNode,
   type MindcoreKnowledgePage,
+  type MindcoreKnowledgeRetiredEntry,
+  type MindcoreKnowledgeRetiredPage,
   type MindcoreKnowledgeRetireResult,
   type MindcoreListCandidatesRequest,
   type MindcoreListProfileRecordsOptions,
+  type MindcoreListRetiredKnowledgeOptions,
   type MindcoreMemoryRecord,
   type MindcoreMindFrame,
   type MindcoreMindInfo,
@@ -124,6 +138,8 @@ import {
   type MindcoreScope,
   type MindcoreStartIngestRequest,
   type MindcoreSupersedeKnowledgeRequest,
+  type MindcoreUpdateRecordRequest,
+  type MindcoreUpdateRecordResult,
 } from "../../../packages/hub/src/mindcore-port.ts";
 
 /** Subset of `MindHandle` required by the bridge (allows deterministic unit-test fakes). */
@@ -146,10 +162,14 @@ export interface MindcoreNativeHandle {
   ingestStatus(runId: string): Promise<IngestStatusView>;
   runContributions(runId: string): Promise<RunContributions>;
   knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>;
+  listRetiredKnowledge?(limit: number, cursor?: string | null): Promise<KnowledgeRetiredPageView>;
+  knowledgeHistory?(entryId: string): Promise<KnowledgeHistoryChainView>;
   listCandidates(input: CandidatesListInput): Promise<MemoryCandidatesPageView>;
   assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>;
   supersedeKnowledge(input: KnowledgeSupersedeWriteRequest): Promise<KnowledgeRetireWriteResult>;
   revokeKnowledge(input: KnowledgeRevokeWriteRequest): Promise<KnowledgeRetireWriteResult>;
+  updateRecord?(input: UpdateRecordWriteRequest): Promise<UpdateRecordWriteResult>;
+  deleteRecord?(input: DeleteRecordWriteRequest): Promise<DeleteRecordWriteResult>;
   close(): void;
 }
 
@@ -333,6 +353,7 @@ function mapMemoryRecord(view: MemoryRecordView): MindcoreMemoryRecord {
     recordId: view.recordId,
     subjectId: view.subjectId,
     kind: view.kind,
+    revision: view.revision,
     content: extractText(view.content),
     ...(status !== undefined ? { status } : {}),
     createdAt: view.createdAt,
@@ -421,6 +442,18 @@ function mapFrameTokenMeter(meter: FrameTokenMeterView): MindcoreFrameTokenMeter
   };
 }
 
+function mapRetrievalReadiness(readiness: {
+  readonly lexical: string;
+  readonly vector: string;
+  readonly truncated: number;
+}): MindcoreFrameRetrievalReadiness {
+  return {
+    lexical: readiness.lexical as MindcoreFrameRetrievalReadiness["lexical"],
+    vector: readiness.vector as MindcoreFrameRetrievalReadiness["vector"],
+    truncated: readiness.truncated,
+  };
+}
+
 function mapFrameCompletenessFlags(
   flags: FrameCompletenessFlagsView,
 ): MindcoreFrameCompletenessFlags {
@@ -436,6 +469,14 @@ function mapFrameCompletenessFlags(
     unanchored: [...flags.unanchored],
     truncated: [...flags.truncated],
     tokenMeter: mapFrameTokenMeter(flags.tokenMeter),
+    ...(flags.retrievalReadiness !== undefined
+      ? {
+          retrievalReadiness:
+            flags.retrievalReadiness === null
+              ? null
+              : mapRetrievalReadiness(flags.retrievalReadiness),
+        }
+      : {}),
   };
 }
 
@@ -450,6 +491,8 @@ function mapMindFrame(frame: MindFrameView): MindcoreMindFrame {
     completenessFlags: mapFrameCompletenessFlags(frame.completenessFlags),
     watermark: frame.watermark,
     hostExtKeys: [...frame.hostExtKeys],
+    ...(frame.cognition !== undefined ? { cognition: frame.cognition } : {}),
+    facts: [...frame.facts],
   };
 }
 
@@ -460,6 +503,53 @@ function mapKnowledgeRetire(result: KnowledgeRetireWriteResult): MindcoreKnowled
     supersededBy: result.supersededBy ?? null,
     receipt: result.receipt,
     replayed: result.replayed,
+  };
+}
+
+function mapKnowledgeRetiredEntry(
+  view: {
+    readonly entryId: string;
+    readonly revision: number;
+    readonly supersededBy?: string | null;
+    readonly revokedAt?: string | null;
+    readonly entry: KnowledgeEntryView;
+  },
+): MindcoreKnowledgeRetiredEntry {
+  return {
+    entryId: view.entryId,
+    revision: view.revision,
+    supersededBy: view.supersededBy ?? null,
+    revokedAt: view.revokedAt ?? null,
+    entry: mapKnowledgeEntry(view.entry),
+  };
+}
+
+function mapKnowledgeHistoryNode(
+  view: {
+    readonly entryId: string;
+    readonly revision: number;
+    readonly supersededBy?: string | null;
+    readonly revokedAt?: string | null;
+    readonly entry: KnowledgeEntryView;
+    readonly revisions: readonly number[];
+  },
+): MindcoreKnowledgeHistoryNode {
+  return {
+    entryId: view.entryId,
+    revision: view.revision,
+    supersededBy: view.supersededBy ?? null,
+    revokedAt: view.revokedAt ?? null,
+    entry: mapKnowledgeEntry(view.entry),
+    revisions: [...view.revisions],
+  };
+}
+
+function mapKnowledgeHistory(chain: KnowledgeHistoryChainView): MindcoreKnowledgeHistoryChain {
+  return {
+    entryId: chain.entryId,
+    nodes: chain.nodes.map(mapKnowledgeHistoryNode),
+    cycle: chain.cycle,
+    truncated: chain.truncated,
   };
 }
 
@@ -1082,6 +1172,106 @@ export async function createMindcoreBridge(
         });
       },
 
+      async updateRecord(
+        request: MindcoreUpdateRecordRequest,
+      ): Promise<MindcoreResult<MindcoreUpdateRecordResult>> {
+        return writeMutex.run(mindId, async () => {
+          if (typeof request.recordId !== "string" || request.recordId.trim().length === 0) {
+            return fail("INVALID_INPUT", "Mindcore updateRecord recordId must be non-empty.");
+          }
+          if (
+            typeof request.expectedRevision !== "number" ||
+            !Number.isSafeInteger(request.expectedRevision) ||
+            request.expectedRevision < 0
+          ) {
+            return fail(
+              "INVALID_INPUT",
+              "Mindcore updateRecord expectedRevision must be a safe integer >= 0.",
+            );
+          }
+          if (request.content === undefined) {
+            return fail("INVALID_INPUT", "Mindcore updateRecord content is required.");
+          }
+          if (typeof nativeHandle.updateRecord !== "function") {
+            return fail("UNAVAILABLE", "Mindcore updateRecord is not available.");
+          }
+          const idempotencyKey =
+            typeof request.idempotencyKey === "string" && request.idempotencyKey.length > 0
+              ? request.idempotencyKey
+              : nextKey("update");
+          try {
+            const result = await nativeHandle.updateRecord({
+              idempotencyKey,
+              recordId: request.recordId,
+              expectedRevision: request.expectedRevision,
+              content: request.content,
+            });
+            return {
+              ok: true,
+              value: {
+                recordId: result.recordId,
+                revision: result.revision,
+                receipt: result.receipt,
+              },
+            };
+          } catch (error) {
+            return translateError(binding, error);
+          }
+        });
+      },
+
+      async deleteRecord(
+        request: MindcoreDeleteRecordRequest,
+      ): Promise<MindcoreResult<MindcoreDeleteRecordResult>> {
+        return writeMutex.run(mindId, async () => {
+          if (typeof request.recordId !== "string" || request.recordId.trim().length === 0) {
+            return fail("INVALID_INPUT", "Mindcore deleteRecord recordId must be non-empty.");
+          }
+          if (
+            typeof request.expectedRevision !== "number" ||
+            !Number.isSafeInteger(request.expectedRevision) ||
+            request.expectedRevision < 0
+          ) {
+            return fail(
+              "INVALID_INPUT",
+              "Mindcore deleteRecord expectedRevision must be a safe integer >= 0.",
+            );
+          }
+          if (
+            request.reason !== undefined &&
+            request.reason !== null &&
+            typeof request.reason !== "string"
+          ) {
+            return fail("INVALID_INPUT", "Mindcore deleteRecord reason must be a string.");
+          }
+          if (typeof nativeHandle.deleteRecord !== "function") {
+            return fail("UNAVAILABLE", "Mindcore deleteRecord is not available.");
+          }
+          const idempotencyKey =
+            typeof request.idempotencyKey === "string" && request.idempotencyKey.length > 0
+              ? request.idempotencyKey
+              : nextKey("delete");
+          try {
+            const result = await nativeHandle.deleteRecord({
+              idempotencyKey,
+              recordId: request.recordId,
+              expectedRevision: request.expectedRevision,
+              ...(request.reason !== undefined ? { reason: request.reason } : {}),
+            });
+            return {
+              ok: true,
+              value: {
+                recordId: result.recordId,
+                tombstoned: result.tombstoned,
+                receipt: result.receipt,
+              },
+            };
+          } catch (error) {
+            return translateError(binding, error);
+          }
+        });
+      },
+
       async supersedeKnowledge(
         request: MindcoreSupersedeKnowledgeRequest,
       ): Promise<MindcoreResult<MindcoreKnowledgeRetireResult>> {
@@ -1349,6 +1539,53 @@ export async function createMindcoreBridge(
               nextCursor: page.nextCursor ?? null,
             },
           };
+        } catch (error) {
+          return translateError(binding, error);
+        }
+      },
+
+      async listRetiredKnowledge(
+        opts?: MindcoreListRetiredKnowledgeOptions,
+      ): Promise<MindcoreResult<MindcoreKnowledgeRetiredPage>> {
+        const limit = opts?.limit ?? 64;
+        if (!Number.isInteger(limit) || limit < 1 || limit > 512) {
+          return fail(
+            "INVALID_INPUT",
+            "Mindcore listRetiredKnowledge limit must be an integer between 1 and 512.",
+          );
+        }
+        if (typeof nativeHandle.listRetiredKnowledge !== "function") {
+          return fail("UNAVAILABLE", "Mindcore listRetiredKnowledge is not available.");
+        }
+        try {
+          const page =
+            opts?.cursor !== undefined
+              ? await nativeHandle.listRetiredKnowledge(limit, opts.cursor)
+              : await nativeHandle.listRetiredKnowledge(limit);
+          return {
+            ok: true,
+            value: {
+              entries: page.entries.map(mapKnowledgeRetiredEntry),
+              nextCursor: page.nextCursor ?? null,
+            },
+          };
+        } catch (error) {
+          return translateError(binding, error);
+        }
+      },
+
+      async knowledgeHistory(
+        entryId: string,
+      ): Promise<MindcoreResult<MindcoreKnowledgeHistoryChain>> {
+        if (typeof entryId !== "string" || entryId.trim().length === 0) {
+          return fail("INVALID_INPUT", "Mindcore knowledgeHistory entryId must be non-empty.");
+        }
+        if (typeof nativeHandle.knowledgeHistory !== "function") {
+          return fail("UNAVAILABLE", "Mindcore knowledgeHistory is not available.");
+        }
+        try {
+          const chain = await nativeHandle.knowledgeHistory(entryId);
+          return { ok: true, value: mapKnowledgeHistory(chain) };
         } catch (error) {
           return translateError(binding, error);
         }
