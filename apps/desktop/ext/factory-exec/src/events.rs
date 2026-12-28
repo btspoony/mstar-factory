@@ -1,8 +1,10 @@
 //! Bounded `hc events --json` subscription manager.
 //!
-//! Each subscription runs `hc events --json --label owner_app=mstar-factory` on a child process
-//! with a background reader thread feeding a bounded `VecDeque` ring buffer. Stopping a
-//! subscription kills and reaps the child and joins its reader thread so no orphan survives.
+//! Each subscription runs `hc events --json` on a child process with a background reader thread
+//! feeding a bounded `VecDeque` ring buffer. By default it adds `--label owner_app=mstar-factory`;
+//! `unfiltered: true` omits that label while keeping optional `factoryId`/`terminal` filters.
+//! Stopping a subscription kills and reaps the child and joins its reader thread so no orphan
+//! survives.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -19,7 +21,7 @@ const OWNER_APP_LABEL: &str = "owner_app=mstar-factory";
 const DEFAULT_MAX_BUFFER: usize = 256;
 const MIN_MAX_BUFFER: usize = 16;
 const MAX_MAX_BUFFER: usize = 4096;
-const MAX_EVENT_LINE_BYTES: usize = 256 * 1024;
+const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 static NEXT_SUB: AtomicU64 = AtomicU64::new(1);
 
@@ -107,7 +109,7 @@ fn clamp_drain_limit(value: Option<&Value>) -> Result<usize, Code> {
 }
 
 /// Reads lines bounded to `MAX_EVENT_LINE_BYTES` without growing unboundedly on a hostile line.
-fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
     buf.clear();
     let mut oversized = false;
     loop {
@@ -145,7 +147,8 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::
     }
 }
 
-/// Starts one bounded `hc events --json` subscription scoped to `owner_app=mstar-factory`.
+/// Starts one bounded `hc events --json` subscription scoped to `owner_app=mstar-factory`, or
+/// unscoped when `unfiltered` is true.
 pub(crate) fn start_hc_events(request_json: &str) -> Outcome {
     let object = parse_object(request_json)?;
     let factory_id = optional_str(&object, "factoryId")?;
@@ -160,14 +163,18 @@ pub(crate) fn start_hc_events(request_json: &str) -> Outcome {
             return Err(Code::InvalidInput);
         }
     }
+    let unfiltered = match object.get("unfiltered") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(Code::InvalidInput),
+    };
     let max_buffer = clamp_max_buffer(object.get("maxBuffer"))?;
 
-    let mut args: Vec<String> = vec![
-        "events".into(),
-        "--json".into(),
-        "--label".into(),
-        OWNER_APP_LABEL.into(),
-    ];
+    let mut args: Vec<String> = vec!["events".into(), "--json".into()];
+    if !unfiltered {
+        args.push("--label".into());
+        args.push(OWNER_APP_LABEL.into());
+    }
     if let Some(id) = factory_id {
         args.push("--label".into());
         args.push(format!("factory_id={id}"));

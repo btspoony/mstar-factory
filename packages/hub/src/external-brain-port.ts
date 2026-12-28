@@ -22,6 +22,28 @@ export const EXTERNAL_BRAIN_REFUSAL_CODES = [
 
 export type ExternalBrainRefusalCode = (typeof EXTERNAL_BRAIN_REFUSAL_CODES)[number];
 
+/** How a caller can recover from a refusal, as classified by the host adaptation. */
+export type ExternalBrainRecoveryClass = "retry" | "caller_action" | "external_action" | "permanent";
+
+/** Concrete sanitized reason an executable failed trust validation. */
+export type ExternalBrainTrustFailureReason =
+  | "unreadable"
+  | "not_regular_file"
+  | "not_executable"
+  | "world_writable"
+  | "foreign_owner"
+  | "identity_unobservable"
+  | "identity_changed"
+  | "shebang_chain_too_deep"
+  | "shebang_line_too_long"
+  | "shebang_not_utf8"
+  | "empty_shebang"
+  | "shebang_not_absolute"
+  | "dacl_unreadable"
+  | "untrusted_dacl"
+  | "untrusted_owner"
+  | "unsupported_platform";
+
 /** The result union every port operation returns. */
 export type ExternalBrainResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -31,6 +53,8 @@ export type ExternalBrainResult<T> =
       readonly message: string;
       readonly promptDispatched?: boolean;
       readonly retryable?: boolean;
+      readonly recoveryClass?: ExternalBrainRecoveryClass;
+      readonly trustReason?: ExternalBrainTrustFailureReason;
     };
 
 /** How a runtime can list its models, as reported by the host adaptation. */

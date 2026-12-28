@@ -36,3 +36,4 @@ export * from "./handoff-header.js";
 export * from "./hub-events.js";
 export * from "./mindcore-port.js";
 export * from "./scene-ir.js";
+export * from "./actor-collab.js";

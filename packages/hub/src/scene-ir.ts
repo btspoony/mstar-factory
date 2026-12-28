@@ -15,6 +15,37 @@ export interface SceneMachineIR {
 export type SceneActorKind = "managed_orche" | "managed_subagent" | "external_hc";
 export type SceneActorRole = "orche" | "pm" | "mgr" | "drt" | "external";
 export type SceneActorState = "idle" | "working" | "waiting_decision" | "blocked" | "done" | "taking_over";
+export type SceneActorAdoptionMode = "managed" | "adopted_external" | "readonly_external";
+
+export type SceneExchangeKind = "sync" | "verdict" | "task" | "report" | "memo" | "question";
+export type SceneExchangeProtocol = "hc_envelope" | "chief_route" | "steer" | "outbox" | "hc_doc";
+
+export interface SceneExchangeRecordIR {
+  readonly id: string;
+  readonly fromActorId: string;
+  readonly toActorId: string;
+  readonly fromAlias: string;
+  readonly toAlias: string;
+  readonly protocol: SceneExchangeProtocol;
+  readonly kind: SceneExchangeKind;
+  readonly summary: string;
+  readonly body: string;
+  readonly occurredAtMs: number;
+  readonly correlationId?: string;
+}
+
+export interface SceneExchangePairIR {
+  readonly pairKey: string;
+  readonly actorAId: string;
+  readonly actorBId: string;
+  readonly count: number;
+  readonly bidirectional: boolean;
+  readonly latestDirection: "a_to_b" | "b_to_a";
+  readonly latestAtMs: number;
+  readonly latestKind: SceneExchangeKind;
+  readonly latestSummary: string;
+  readonly crossSpace: boolean;
+}
 
 export interface SceneToolCallIR {
   readonly id: string;
@@ -72,6 +103,13 @@ export interface SceneActorIR {
   readonly resumeToken?: string;
   readonly usage?: SceneActorUsageIR;
   readonly recentToolCalls?: readonly SceneToolCallIR[];
+  readonly alias?: string;
+  readonly duty?: string;
+  readonly adoptionMode?: SceneActorAdoptionMode;
+  readonly isShellNoise?: boolean;
+  readonly agentKind?: string;
+  readonly workspaceLabel?: string;
+  readonly hcLabelSynced?: boolean;
 }
 
 export interface SceneFactoryIR {
@@ -148,6 +186,10 @@ export interface FactorySceneIR {
   readonly decisions: readonly SceneDecisionIR[];
   readonly memories: readonly SceneMemoryIR[];
   readonly summary: SceneSummaryIR;
+  readonly exchanges?: readonly SceneExchangePairIR[];
+  readonly recentExchanges?: readonly SceneExchangeRecordIR[];
+  readonly collapsedShellCount?: number;
+  readonly hcLabelSyncEnabled?: boolean;
 }
 
 export type SceneEventKind =
@@ -159,7 +201,8 @@ export type SceneEventKind =
   | "actor_blocked"
   | "takeover_changed"
   | "noise_filtered"
-  | "memory_updated";
+  | "memory_updated"
+  | "exchange_observed";
 
 export interface SceneEventIR {
   readonly id: string;
@@ -171,6 +214,11 @@ export interface SceneEventIR {
   readonly machineId?: string;
   readonly count?: number;
   readonly label?: string;
+  readonly fromActorId?: string;
+  readonly toActorId?: string;
+  readonly exchangeId?: string;
+  readonly exchangeKind?: SceneExchangeKind;
+  readonly protocol?: SceneExchangeProtocol;
 }
 
 export type PetCueKind =
@@ -196,6 +244,10 @@ export interface FactorySceneInput {
   readonly decisions: readonly SceneDecisionIR[];
   readonly memories: readonly SceneMemoryIR[];
   readonly filteredNoiseCount?: number;
+  readonly exchanges?: readonly SceneExchangePairIR[];
+  readonly recentExchanges?: readonly SceneExchangeRecordIR[];
+  readonly collapsedShellCount?: number;
+  readonly hcLabelSyncEnabled?: boolean;
 }
 
 function compareStrings(a: string, b: string): number {
@@ -242,6 +294,10 @@ export function buildFactorySceneIR(input: FactorySceneInput): FactorySceneIR {
       blockedActors,
       filteredNoiseCount: input.filteredNoiseCount ?? 0,
     },
+    ...(input.exchanges !== undefined ? { exchanges: input.exchanges } : {}),
+    ...(input.recentExchanges !== undefined ? { recentExchanges: input.recentExchanges } : {}),
+    ...(input.collapsedShellCount !== undefined ? { collapsedShellCount: input.collapsedShellCount } : {}),
+    ...(input.hcLabelSyncEnabled !== undefined ? { hcLabelSyncEnabled: input.hcLabelSyncEnabled } : {}),
   };
 }
 
@@ -255,12 +311,23 @@ export interface SceneEventInput {
   readonly machineId?: string;
   readonly count?: number;
   readonly label?: string;
+  readonly fromActorId?: string;
+  readonly toActorId?: string;
+  readonly exchangeId?: string;
+  readonly exchangeKind?: SceneExchangeKind;
+  readonly protocol?: SceneExchangeProtocol;
 }
 
 // Monotonic suffix keeps default ids unique for same-field events emitted in one batch.
 let sceneEventSequence = 0;
 
 export function toSceneEventIR(input: SceneEventInput): SceneEventIR {
+  const hasExchangeFields =
+    input.fromActorId !== undefined ||
+    input.toActorId !== undefined ||
+    input.exchangeId !== undefined ||
+    input.exchangeKind !== undefined ||
+    input.protocol !== undefined;
   // JSON array keeps field boundaries unambiguous when ids or labels contain ":".
   const id =
     input.id ??
@@ -273,6 +340,15 @@ export function toSceneEventIR(input: SceneEventInput): SceneEventIR {
       input.machineId ?? null,
       input.count ?? null,
       input.label ?? null,
+      ...(hasExchangeFields
+        ? [
+            input.fromActorId ?? null,
+            input.toActorId ?? null,
+            input.exchangeId ?? null,
+            input.exchangeKind ?? null,
+            input.protocol ?? null,
+          ]
+        : []),
       sceneEventSequence++,
     ]);
   return {
@@ -285,6 +361,11 @@ export function toSceneEventIR(input: SceneEventInput): SceneEventIR {
     ...(input.machineId !== undefined ? { machineId: input.machineId } : {}),
     ...(input.count !== undefined ? { count: input.count } : {}),
     ...(input.label !== undefined ? { label: input.label } : {}),
+    ...(input.fromActorId !== undefined ? { fromActorId: input.fromActorId } : {}),
+    ...(input.toActorId !== undefined ? { toActorId: input.toActorId } : {}),
+    ...(input.exchangeId !== undefined ? { exchangeId: input.exchangeId } : {}),
+    ...(input.exchangeKind !== undefined ? { exchangeKind: input.exchangeKind } : {}),
+    ...(input.protocol !== undefined ? { protocol: input.protocol } : {}),
   };
 }
 

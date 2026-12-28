@@ -319,10 +319,44 @@ export interface WorkerKill {
   readonly state: string;
 }
 
+export interface ReadHcTerminalTailRequest {
+  readonly address: string;
+  readonly lines?: number;
+}
+
+export interface ReadHcTerminalTailResult {
+  readonly address: string;
+  readonly text: string;
+}
+
+export interface HcTerminalLabelUpdate {
+  readonly "mstar.alias"?: string;
+  readonly "mstar.duty"?: string;
+}
+
+export interface SetHcTerminalLabelsRequest {
+  readonly address: string;
+  readonly labels: HcTerminalLabelUpdate;
+}
+
+export interface SetHcTerminalLabelsResult {
+  readonly address: string;
+  readonly labels: Readonly<Record<string, string>>;
+}
+
+export interface SendToAdoptedTerminalRequest {
+  readonly address: string;
+  readonly text: string;
+  readonly onlyIfStatus?: "idle" | "working";
+  readonly expectedAlias?: string;
+  readonly expectedCwd?: string;
+}
+
 export interface StartHcEventsRequest {
   readonly factoryId?: string;
   readonly terminal?: string;
   readonly maxBuffer?: number;
+  readonly unfiltered?: boolean;
 }
 
 export interface StartHcEventsResult {
@@ -539,6 +573,15 @@ export interface FactoryExecPort {
   getHcTerminalDetail?(address: string): Promise<FactoryExecResult<HcTerminalDetail>>;
   herdrFocus?(address: string): Promise<FactoryExecResult<HerdrFocusResult>>;
   listHerdrTemplates?(): Promise<FactoryExecResult<HerdrTemplatesResult>>;
+  readHcTerminalTail?(
+    request: ReadHcTerminalTailRequest,
+  ): Promise<FactoryExecResult<ReadHcTerminalTailResult>>;
+  setHcTerminalLabels?(
+    request: SetHcTerminalLabelsRequest,
+  ): Promise<FactoryExecResult<SetHcTerminalLabelsResult>>;
+  sendToAdoptedTerminal?(
+    request: SendToAdoptedTerminalRequest,
+  ): Promise<FactoryExecResult<SendToWorkerResult>>;
 }
 
 export type LiveFactoryExecPort = Required<FactoryExecPort>;
@@ -582,6 +625,9 @@ export interface FactoryExecNativeModule {
   getHcTerminalDetail(address: string): Promise<string>;
   herdrFocus(address: string): Promise<string>;
   listHerdrTemplates(): Promise<string>;
+  readHcTerminalTail(requestJson: string): Promise<string>;
+  setHcTerminalLabels(requestJson: string): Promise<string>;
+  sendToAdoptedTerminal(requestJson: string): Promise<string>;
 }
 
 interface NativeFactoryExecBinding {
@@ -684,5 +730,8 @@ export function createFactoryExec(options: FactoryExecOptions = {}): LiveFactory
     getHcTerminalDetail: (address) => call("getHcTerminalDetail", address),
     herdrFocus: (address) => call("herdrFocus", address),
     listHerdrTemplates: () => call("listHerdrTemplates"),
+    readHcTerminalTail: (request) => call("readHcTerminalTail", JSON.stringify(request)),
+    setHcTerminalLabels: (request) => call("setHcTerminalLabels", JSON.stringify(request)),
+    sendToAdoptedTerminal: (request) => call("sendToAdoptedTerminal", JSON.stringify(request)),
   };
 }

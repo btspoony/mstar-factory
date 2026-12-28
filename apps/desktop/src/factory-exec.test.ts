@@ -108,6 +108,15 @@ function fakeNative(overrides: Partial<FactoryExecNativeModule> = {}) {
       }),
     herdrFocus: async (address: string) => ok({ focused: true, address }),
     listHerdrTemplates: async () => ok({ templates: [{ name: "default.md", content: "# Default" }] }),
+    readHcTerminalTail: async (requestJson: string) => {
+      const req = JSON.parse(requestJson) as { address: string };
+      return ok({ address: req.address, text: "$ hc status\nidle" });
+    },
+    setHcTerminalLabels: async (requestJson: string) => {
+      const req = JSON.parse(requestJson) as { address: string; labels: Record<string, string> };
+      return ok({ address: req.address, labels: req.labels });
+    },
+    sendToAdoptedTerminal: async () => ok({ sent: true, status: "working" }),
   };
   const native = new Proxy({} as FactoryExecNativeModule, {
     get(_target, prop: string) {
@@ -406,4 +415,73 @@ test("forwards V2 envelope methods and maps malformed Herdr replies to IO_FAILED
     }).native,
   }).herdrFocus("t7");
   expect(herdrMissing).toEqual({ ok: false, code: "HERDR_NOT_INSTALLED" });
+});
+
+test("forwards HC external terminal methods and unfiltered event subscriptions", async () => {
+  const fake = fakeNative();
+  const port = createFactoryExec({ native: fake.native });
+
+  expect(await port.readHcTerminalTail({ address: "t9", lines: 120 })).toEqual({
+    ok: true,
+    value: { address: "t9", text: "$ hc status\nidle" },
+  });
+  expect(fake.calls.at(-1)).toEqual({
+    method: "readHcTerminalTail",
+    args: [JSON.stringify({ address: "t9", lines: 120 })],
+  });
+
+  expect(
+    await port.setHcTerminalLabels({ address: "t9", labels: { "mstar.alias": "foreman-a" } }),
+  ).toEqual({ ok: true, value: { address: "t9", labels: { "mstar.alias": "foreman-a" } } });
+  expect(fake.calls.at(-1)).toEqual({
+    method: "setHcTerminalLabels",
+    args: [JSON.stringify({ address: "t9", labels: { "mstar.alias": "foreman-a" } })],
+  });
+
+  expect(
+    await port.sendToAdoptedTerminal({
+      address: "t9",
+      text: "hi",
+      onlyIfStatus: "working",
+      expectedAlias: "foreman-a",
+      expectedCwd: "/repo/a",
+    }),
+  ).toEqual({ ok: true, value: { sent: true, status: "working" } });
+  expect(fake.calls.at(-1)).toEqual({
+    method: "sendToAdoptedTerminal",
+    args: [
+      JSON.stringify({
+        address: "t9",
+        text: "hi",
+        onlyIfStatus: "working",
+        expectedAlias: "foreman-a",
+        expectedCwd: "/repo/a",
+      }),
+    ],
+  });
+
+  await port.startHcEvents({ factoryId: "f1", unfiltered: true });
+  expect(fake.calls.at(-1)).toEqual({
+    method: "startHcEvents",
+    args: [JSON.stringify({ factoryId: "f1", unfiltered: true })],
+  });
+
+  for (const [method, code] of [
+    ["setHcTerminalLabels", "LABEL_INVALID"],
+    ["sendToAdoptedTerminal", "LABEL_MISMATCH"],
+    ["readHcTerminalTail", "OUTPUT_TRUNCATED"],
+  ] as const) {
+    const failing = createFactoryExec({
+      native: fakeNative({
+        [method]: async () => JSON.stringify({ ok: false, code }),
+      }).native,
+    });
+    const result =
+      method === "setHcTerminalLabels"
+        ? await failing.setHcTerminalLabels({ address: "t9", labels: {} })
+        : method === "sendToAdoptedTerminal"
+          ? await failing.sendToAdoptedTerminal({ address: "t9", text: "hi" })
+          : await failing.readHcTerminalTail({ address: "t9" });
+    expect(result).toEqual({ ok: false, code });
+  }
 });

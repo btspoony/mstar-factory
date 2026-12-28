@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import {
+  isHcLabelSyncEnabled,
   readPreferences,
   writePreferences,
   type PreferencesIo,
@@ -114,4 +115,60 @@ test("write and rename failures return false without throwing and leave no temp 
   expect(await writePreferences(ROOT, { selectedEngineId: "claude" }, failingRename.io)).toBe(false);
   expect(failingRename.unlinked()).toBe(1);
   expect(failingRename.files.size).toBe(0);
+});
+
+test("syncHcLabels round-trips as optional boolean and defaults to enabled", async () => {
+  const memory = memoryIo();
+  expect(isHcLabelSyncEnabled(null)).toBe(true);
+  expect(isHcLabelSyncEnabled({ selectedEngineId: "claude" })).toBe(true);
+
+  expect(
+    await writePreferences(ROOT, { selectedEngineId: "claude", syncHcLabels: false }, memory.io),
+  ).toBe(true);
+  const disabled = await readPreferences(ROOT, memory.io);
+  expect(disabled).toEqual({ selectedEngineId: "claude", syncHcLabels: false });
+  expect(isHcLabelSyncEnabled(disabled)).toBe(false);
+
+  expect(
+    await writePreferences(ROOT, { selectedEngineId: "claude", syncHcLabels: true }, memory.io),
+  ).toBe(true);
+  const enabled = await readPreferences(ROOT, memory.io);
+  expect(enabled).toEqual({ selectedEngineId: "claude", syncHcLabels: true });
+  expect(isHcLabelSyncEnabled(enabled)).toBe(true);
+
+  expect(await writePreferences(ROOT, { selectedEngineId: "claude" }, memory.io)).toBe(true);
+  const bare = await readPreferences(ROOT, memory.io);
+  expect(bare).toEqual({ selectedEngineId: "claude" });
+  expect(Object.hasOwn(bare ?? {}, "syncHcLabels")).toBe(false);
+
+  expect(
+    await writePreferences(ROOT, { selectedEngineId: "", syncHcLabels: false }, memory.io),
+  ).toBe(true);
+  const preEngine = await readPreferences(ROOT, memory.io);
+  expect(preEngine).toEqual({ selectedEngineId: "", syncHcLabels: false });
+  expect(isHcLabelSyncEnabled(preEngine)).toBe(false);
+
+  memory.files.set(PREFERENCES, JSON.stringify({ selectedEngineId: "" }));
+  expect(await readPreferences(ROOT, memory.io)).toBeNull();
+
+  const invalid = {
+    selectedEngineId: "claude",
+    syncHcLabels: "no",
+  } as unknown as StoredPreferences;
+  memory.files.clear();
+  expect(await writePreferences(ROOT, invalid, memory.io)).toBe(false);
+  memory.files.set(PREFERENCES, JSON.stringify(invalid));
+  expect(await readPreferences(ROOT, memory.io)).toBeNull();
+});
+
+test("syncHcLabels rejects non-boolean values on read and write", async () => {
+  const memory = memoryIo();
+  for (const syncHcLabels of ["no", 1, {}]) {
+    const candidate = { selectedEngineId: "claude", syncHcLabels } as unknown as StoredPreferences;
+    memory.files.clear();
+    expect(await writePreferences(ROOT, candidate, memory.io)).toBe(false);
+    expect(memory.files.size).toBe(0);
+    memory.files.set(PREFERENCES, JSON.stringify(candidate));
+    expect(await readPreferences(ROOT, memory.io)).toBeNull();
+  }
 });

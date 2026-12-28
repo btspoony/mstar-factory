@@ -487,7 +487,9 @@ test("every refusal code maps through probe, listModels, openSession and turn", 
       for (const [result, expected] of results) {
         expectRefusal(result, expected);
         if (result.ok) continue;
-        expect(result.retryable).toBe(RETRYABLE[result.code]);
+        expect(result.retryable).toBe(AgentsHub.refusalRetryable(thrown));
+        expect(result.recoveryClass).toBe(AgentsHub.refusalRecoveryClass(thrown));
+        expect("trustReason" in result).toBe(false);
         expect(result.promptDispatched).toBe(promptDispatched);
       }
     }
@@ -503,7 +505,84 @@ test("every refusal code maps through probe, listModels, openSession and turn", 
     expectRefusal(result, expected);
     if (result.ok) continue;
     expect(result.retryable).toBe(retryable);
+    expect("recoveryClass" in result).toBe(false);
+    expect("trustReason" in result).toBe(false);
     expect("promptDispatched" in result).toBe(false);
+  }
+});
+
+test("falls back to local retryable table and omits new metadata when static helpers are missing", async () => {
+  const leak = "/Users/example/private pid 424242";
+  const saved = {
+    retryable: AgentsHub.refusalRetryable,
+    recoveryClass: AgentsHub.refusalRecoveryClass,
+    trustReason: AgentsHub.refusalTrustReason,
+  };
+  let thrown: unknown;
+  const failing = fakeHub({
+    probeFor: async () => {
+      throw thrown;
+    },
+  });
+  const port = createAgentsHubBrainPort(failing.hub);
+  expect((await port.discover()).ok).toBe(true);
+  try {
+    expect(Reflect.set(AgentsHub, "refusalRetryable", undefined)).toBe(true);
+    expect(Reflect.set(AgentsHub, "refusalRecoveryClass", undefined)).toBe(true);
+    expect(Reflect.set(AgentsHub, "refusalTrustReason", undefined)).toBe(true);
+    for (const code of AgentsHub.refusalCodes()) {
+      thrown = { code, message: leak, promptDispatched: true };
+      const result = await port.probe(TARGET);
+      expectRefusal(result, probeMapping(code));
+      if (result.ok) continue;
+      expect(result.retryable).toBe(RETRYABLE[result.code]);
+      expect("recoveryClass" in result).toBe(false);
+      expect("trustReason" in result).toBe(false);
+      expect(result.promptDispatched).toBe(true);
+    }
+  } finally {
+    Reflect.set(AgentsHub, "refusalRetryable", saved.retryable);
+    Reflect.set(AgentsHub, "refusalRecoveryClass", saved.recoveryClass);
+    Reflect.set(AgentsHub, "refusalTrustReason", saved.trustReason);
+  }
+});
+
+test("passes through sanitized trustReason only when the refusal carries one", async () => {
+  let thrown: unknown;
+  const failing = fakeHub({
+    probeFor: async () => {
+      throw thrown;
+    },
+  });
+  const port = createAgentsHubBrainPort(failing.hub);
+  expect((await port.discover()).ok).toBe(true);
+
+  thrown = {
+    code: "UNTRUSTED_FILE",
+    message: "/Users/example/.secret pid 4242",
+    promptDispatched: false,
+    trustReason: "world_writable",
+  };
+  const flagged = await port.probe(TARGET);
+  expect(flagged.ok).toBe(false);
+  if (!flagged.ok) {
+    expect(flagged.code).toBe("UNSUPPORTED");
+    expect(flagged.message).toBe("The external harness operation is unsupported.");
+    expect(flagged.promptDispatched).toBe(false);
+    expect(flagged.retryable).toBe(false);
+    expect(flagged.trustReason).toBe("world_writable");
+    const serialized = JSON.stringify(flagged);
+    expect(serialized).not.toContain("/Users/");
+    expect(serialized).not.toContain("4242");
+  }
+
+  thrown = { code: "UNTRUSTED_FILE", message: "fixture" };
+  const unflagged = await port.probe(TARGET);
+  expect(unflagged.ok).toBe(false);
+  if (!unflagged.ok) {
+    expect(unflagged.code).toBe("UNSUPPORTED");
+    expect(unflagged.message).toBe("The external harness operation is unsupported.");
+    expect("trustReason" in unflagged).toBe(false);
   }
 });
 
@@ -912,6 +991,7 @@ test("steer sends prompts and maps refusals like turn failures", async () => {
     message: "The external harness quota is exceeded.",
     promptDispatched: true,
     retryable: false,
+    recoveryClass: "external_action",
   });
 
   const opaque = fakeSession({ steerError: new Error("/Users/example/private pid 424242") });
