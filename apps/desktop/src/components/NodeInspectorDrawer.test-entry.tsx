@@ -1,11 +1,16 @@
 import { Text, View, mount, signal } from "nsh";
-import { Button } from "nsh/base";
+import { Button, Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type { MindcoreAdoptPreview, MindcoreNodeSnapshot } from "../console-state-ports";
 import type { CanvasNodeItem, L2DecisionCardItem } from "../console-state-v3";
 import type { SingleProcessHub } from "../single-process-hub";
-import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
-import type { SceneActorIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
+import { NodeInspectorDrawer, type NodeInspectorDrawerTab } from "./NodeInspectorDrawer";
+import type {
+  SceneActorIR,
+  SceneExchangePairIR,
+  SceneExchangeRecordIR,
+  SceneRefusalNoticeIR,
+} from "./scene-ir-contract";
 
 const SAMPLE_NODE: CanvasNodeItem = {
   id: "mstar-factory:t3a1", factoryId: "mstar-factory", parentId: "mind:mstar-factory", kind: "orche",
@@ -82,6 +87,7 @@ const SAMPLE_ACTOR: SceneActorIR = {
   kind: "managed_orche", role: "orche", title: SAMPLE_NODE.title, statusSummary: SAMPLE_NODE.statusText,
   state: "working", takingOver: false, createdMs: Date.now() - 754_000, updatedMs: Date.now(),
   branch: "feat/inbox-atomic", hasMStarView: true, currentStep: "正在补齐幂等重放单测", resumeToken: "rt-inbox-42",
+  alias: "factory-lead", duty: "统筹 inbox 原子写入与协作", adoptionMode: "managed", hcLabelSynced: true,
   usage: { inputTokens: 12000, outputTokens: 3400, cacheReadTokens: 48000, cacheWriteTokens: 1200, reasoningTokens: 800, costUsd: 0.42, contextWindowUsed: 64000, contextWindowSize: 200000 },
   recentToolCalls: [
     { id: "tc-1", name: "Edit", status: "completed", exitCode: 0, diff: "@@ -1 +1 @@\n- const old = 0;\n+ const next = 1;" },
@@ -99,6 +105,62 @@ const clearLatestRefusal = () => {
   refusal.set(null);
 };
 
+const EXCHANGE_BASE_MS = Date.UTC(2026, 11, 28, 8, 0, 0);
+
+const EXCHANGES: readonly SceneExchangeRecordIR[] = [
+  {
+    id: "ex-4", fromActorId: "cloud-1", toActorId: SAMPLE_ACTOR.id, fromAlias: "cloud-lead", toAlias: "factory-lead",
+    protocol: "hc_envelope", kind: "sync", summary: "同步云端构建进度",
+    body: "sync: 首帧 183 KiB，余量充足。", occurredAtMs: EXCHANGE_BASE_MS + 2000,
+  },
+  {
+    id: "ex-1", fromActorId: SAMPLE_ACTOR.id, toActorId: "mini-1", fromAlias: "factory-lead", toAlias: "mini-lead",
+    protocol: "chief_route", kind: "task", summary: "派发冒烟构建任务",
+    body: "task: 执行 build-farm 冒烟构建并回传结果。", occurredAtMs: EXCHANGE_BASE_MS + 5000,
+  },
+  {
+    id: "ex-5", fromActorId: SAMPLE_ACTOR.id, toActorId: "mini-1", fromAlias: "factory-lead", toAlias: "mini-lead",
+    protocol: "outbox", kind: "memo", summary: "备忘发版窗口",
+    body: "memo: 周五前完成灰度。", occurredAtMs: EXCHANGE_BASE_MS + 1000,
+  },
+  {
+    id: "ex-3", fromActorId: SAMPLE_ACTOR.id, toActorId: "mini-1", fromAlias: "factory-lead", toAlias: "mini-lead",
+    protocol: "steer", kind: "question", summary: "请确认缓存键格式",
+    body: "是否沿用 lockfile 哈希？", occurredAtMs: EXCHANGE_BASE_MS + 3000,
+  },
+  {
+    id: "ex-2", fromActorId: "mini-1", toActorId: SAMPLE_ACTOR.id, fromAlias: "mini-lead", toAlias: "factory-lead",
+    protocol: "hc_envelope", kind: "verdict", summary: "核验结论：快照体积达标",
+    body: '<hc from="mini-lead">verdict: PASS 快照余量充足</hc>', occurredAtMs: EXCHANGE_BASE_MS + 4000,
+  },
+  {
+    id: "ex-other", fromActorId: "mini-1", toActorId: "cloud-1", fromAlias: "mini-lead", toAlias: "cloud-lead",
+    protocol: "hc_envelope", kind: "report", summary: "第三方无关汇报",
+    body: "report: 其他两台机器的汇报", occurredAtMs: EXCHANGE_BASE_MS + 6000,
+  },
+];
+
+const PAIR_FIXTURE: SceneExchangePairIR = {
+  pairKey: "mstar-factory:t3a1|mini-1",
+  actorAId: SAMPLE_ACTOR.id,
+  actorBId: "mini-1",
+  count: 3,
+  bidirectional: true,
+  latestDirection: "a_to_b",
+  latestAtMs: EXCHANGE_BASE_MS + 5000,
+  latestKind: "task",
+  latestSummary: "派发冒烟构建任务",
+  crossSpace: true,
+};
+
+const activeTab = signal<NodeInspectorDrawerTab | undefined>(undefined);
+const activePair = signal<SceneExchangePairIR | null>(null);
+const tabEvent = signal("none");
+const composerDraft = signal("");
+const hcSyncEnabled = signal(true);
+const useIdentityCallbacks = signal(true);
+const usePropsExchanges = signal(true);
+
 const fakeHub = {
   steerActor: async (actorId: string, _prompt: string) => {
     steerTarget.set(actorId);
@@ -106,6 +168,26 @@ const fakeHub = {
     return steerShouldFail()
       ? { ok: false as const, code: "TIMEOUT" as const }
       : { ok: true as const, value: { sent: true } };
+  },
+  listActorExchanges: async (_filter?: { readonly limit?: number }) => EXCHANGES,
+  upsertActorIdentity: async (input: { readonly alias?: string; readonly duty?: string }) => {
+    activeActor.set({
+      ...activeActor(),
+      ...(input.alias !== undefined ? { alias: input.alias } : {}),
+      ...(input.duty !== undefined ? { duty: input.duty } : {}),
+    });
+    lastEvent.set(`hub-upsert:${input.alias ?? ""}`);
+    return { ok: true as const, value: {} };
+  },
+  adoptExternalActor: async (input: { readonly alias?: string }) => {
+    activeActor.set({ ...activeActor(), adoptionMode: "adopted_external" });
+    lastEvent.set(`hub-adopt:${input.alias ?? ""}`);
+    return { ok: true as const, value: {} };
+  },
+  getHcLabelSyncEnabled: () => hcSyncEnabled(),
+  setHcLabelSyncEnabled: async (enabled: boolean) => {
+    hcSyncEnabled.set(enabled);
+    return enabled;
   },
   getLatestRefusal,
   clearLatestRefusal,
@@ -142,6 +224,37 @@ const TOP_BUTTONS: readonly {
   },
   { testID: "harness-toggle-steer-fail", label: () => "steer-fail", onPress: () => steerShouldFail.set(!steerShouldFail()) },
   { testID: "harness-actor-empty-address", label: () => "empty-addr", onPress: () => actorEmptyAddress.set(!actorEmptyAddress()) },
+  {
+    testID: "harness-open-node-collab",
+    label: () => "node-collab",
+    onPress: () => { activePair.set(null); activeTab.set("collab"); mode.set("brief"); },
+  },
+  {
+    testID: "harness-open-pair-collab",
+    label: () => "pair-collab",
+    onPress: () => { activePair.set(PAIR_FIXTURE); activeTab.set("collab"); mode.set("brief"); },
+  },
+  {
+    testID: "harness-actor-readonly",
+    label: () => "readonly-ext",
+    onPress: () => {
+      activeNode.set(SAMPLE_NODE);
+      activeActor.set({ ...SAMPLE_ACTOR, adoptionMode: "readonly_external", alias: "ext-runner" });
+      activeTab.set("brief");
+      mode.set("brief");
+    },
+  },
+  {
+    testID: "harness-actor-state-takeover",
+    label: () => "state-takeover",
+    onPress: () => {
+      activeActor.set({ ...SAMPLE_ACTOR, takingOver: false, state: "taking_over" });
+      activeTab.set("brief");
+      mode.set("brief");
+    },
+  },
+  { testID: "harness-toggle-identity-cb", label: () => "id-cb", onPress: () => useIdentityCallbacks.set(!useIdentityCallbacks()) },
+  { testID: "harness-toggle-prop-ex", label: () => "prop-ex", onPress: () => usePropsExchanges.set(!usePropsExchanges()) },
 ];
 
 const REFUSAL_BUTTONS: readonly {
@@ -221,12 +334,19 @@ mount(() => (
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}
         </Text>
+        <Text testID="probe-tab-event" class="text-(length:--text-label) text-ink-faint">
+          {`tab:${tabEvent()}`}
+        </Text>
+        <Input testID="probe-composer" value={composerDraft()} readonly class="w-32" />
       </View>
 
       <View class="min-h-0 flex-1 items-end">
         <NodeInspectorDrawer
           open={open()}
           mode={mode()}
+          activeTab={activeTab()}
+          pair={activePair()}
+          exchanges={usePropsExchanges() ? EXCHANGES : undefined}
           node={activeNode()}
           mind={mind()}
           l2Card={l2Card()}
@@ -270,6 +390,40 @@ mount(() => (
           onChangeMode={(next) => {
             mode.set(next);
             lastEvent.set(`mode:${next}`);
+          }}
+          onChangeTab={(tab) => {
+            activeTab.set(tab);
+            tabEvent.set(tab);
+          }}
+          onMentionActor={(alias) => {
+            composerDraft.set(`@${alias} `);
+            lastEvent.set(`mention:${alias}`);
+          }}
+          onUpdateActorIdentity={
+            useIdentityCallbacks()
+              ? (input) => {
+                  activeActor.set({ ...activeActor(), alias: input.alias, duty: input.duty });
+                  lastEvent.set(`identity:${input.alias}:${input.duty}`);
+                }
+              : undefined
+          }
+          onAdoptExternalActor={
+            useIdentityCallbacks()
+              ? (input) => {
+                  activeActor.set({
+                    ...activeActor(),
+                    adoptionMode: "adopted_external",
+                    ...(input.alias !== undefined ? { alias: input.alias } : {}),
+                  });
+                  lastEvent.set(`adopt:${input.actorId}:${input.alias ?? ""}`);
+                }
+              : undefined
+          }
+          onOpenActorSubCanvas={(actorId) => {
+            lastEvent.set(`subcanvas:${actorId}`);
+          }}
+          onOpenSettings={() => {
+            lastEvent.set("open-settings");
           }}
           onClose={() => {
             open.set(false);

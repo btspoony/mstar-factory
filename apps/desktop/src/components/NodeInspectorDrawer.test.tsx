@@ -384,3 +384,228 @@ test("mind-only mode hides mode tabs and absorbAll invokes callback with factory
   await app.waitUntil(() => app.texts().join("\n").includes("rev 6"), { timeout: 10000 });
   expectCleanCopy(app.texts());
 });
+
+test("three tabs switch between brief, collaboration flow and preferences with onChangeTab", async () => {
+  const app = await ready();
+  expect(app.shows("id:inspector-tab-brief")).toBe(true);
+  expect(app.shows("id:inspector-tab-collab")).toBe(true);
+  expect(app.shows("id:inspector-tab-mind")).toBe(true);
+  expect(app.texts("id:inspector-tab-collab")).toContain("协作往来 (5)");
+  expect(app.shows("id:inspector-scroll-brief")).toBe(true);
+
+  await app.press("id:inspector-tab-collab");
+  await app.waitUntil(() => app.shows("id:inspector-collab-scroll"), { timeout: 10000 });
+  expect(app.shows("id:inspector-scroll-brief")).toBe(false);
+  expect(app.texts("id:probe-tab-event")).toEqual(["tab:collab"]);
+  expect(app.accessibility("id:inspector-tab-collab")).toMatchObject({ selected: true });
+
+  await app.press("id:inspector-tab-mind");
+  await app.waitUntil(() => app.shows("id:mind-candidates"), { timeout: 10000 });
+  expect(app.shows("id:inspector-scroll-mind")).toBe(true);
+  expect(app.shows("id:inspector-collab-scroll")).toBe(false);
+  expect(app.shows("id:collab-follow")).toBe(false);
+  expect(app.texts()).toContain("项目偏好与经验");
+  expect(app.texts()).toContain("已记住的偏好与判断（2 条）");
+  expect(app.texts("id:probe-tab-event")).toEqual(["tab:mind"]);
+
+  await app.press("id:inspector-tab-brief");
+  await app.waitUntil(() => app.shows("id:inspector-scroll-brief"), { timeout: 10000 });
+  expect(app.shows("id:actor-identity-section")).toBe(true);
+  expect(app.texts("id:probe-tab-event")).toEqual(["tab:brief"]);
+});
+
+test("collaboration flow lists newest-first with aliases, time, badges, category filters and expandable <hc> bodies", async () => {
+  const app = await ready();
+  await app.press("id:inspector-tab-collab");
+  await app.waitUntil(() => app.shows("id:inspector-collab-scroll"), { timeout: 10000 });
+
+  const listTexts = app.texts();
+  const order = [
+    "派发冒烟构建任务",
+    "核验结论：快照体积达标",
+    "请确认缓存键格式",
+    "同步云端构建进度",
+    "备忘发版窗口",
+  ].map((summary) => listTexts.indexOf(summary));
+  for (const idx of order) expect(idx).toBeGreaterThanOrEqual(0);
+  for (let i = 1; i < order.length; i += 1) expect(order[i]!).toBeGreaterThan(order[i - 1]!);
+  expect(listTexts).not.toContain("第三方无关汇报");
+  for (const text of ["@factory-lead → @mini-lead", "@mini-lead → @factory-lead", "任务", "结论", "核验", "同步"]) {
+    expect(listTexts).toContain(text);
+  }
+  expect(app.texts("id:exchange-time-ex-1")[0]).toMatch(/^\d{2}:\d{2}$/);
+
+  await app.press("id:collab-filter-task");
+  let filtered = app.texts();
+  expect(filtered).toContain("派发冒烟构建任务");
+  expect(filtered).not.toContain("核验结论：快照体积达标");
+  expect(filtered).not.toContain("同步云端构建进度");
+
+  await app.press("id:collab-filter-verify");
+  filtered = app.texts();
+  expect(filtered).toContain("请确认缓存键格式");
+  expect(filtered).not.toContain("派发冒烟构建任务");
+
+  await app.press("id:collab-filter-conclusion");
+  filtered = app.texts();
+  expect(filtered).toContain("核验结论：快照体积达标");
+  expect(filtered).not.toContain("请确认缓存键格式");
+
+  await app.press("id:collab-filter-sync");
+  filtered = app.texts();
+  expect(filtered).toContain("同步云端构建进度");
+  expect(filtered).toContain("备忘发版窗口");
+  expect(filtered).not.toContain("派发冒烟构建任务");
+
+  await app.press("id:collab-filter-all");
+  expect(app.shows("id:exchange-body-ex-1")).toBe(false);
+  expect(app.texts("id:exchange-toggle-ex-1")).toContain("展开 <hc> 原文");
+  await app.press("id:exchange-toggle-ex-1");
+  await app.waitUntil(() => app.shows("id:exchange-body-ex-1"), { timeout: 10000 });
+  expect(app.texts("id:exchange-body-ex-1").join("")).toBe(
+    "<hc from=\"factory-lead\">task: 执行 build-farm 冒烟构建并回传结果。</hc>",
+  );
+  expect(app.texts("id:exchange-toggle-ex-1")).toContain("收起原文");
+
+  await app.press("id:exchange-toggle-ex-2");
+  await app.waitUntil(() => app.shows("id:exchange-body-ex-2"), { timeout: 10000 });
+  expect(app.texts("id:exchange-body-ex-2").join("")).toBe(
+    '<hc from="mini-lead">verdict: PASS 快照余量充足</hc>',
+  );
+  await app.press("id:exchange-toggle-ex-1");
+  await app.waitUntil(() => !app.shows("id:exchange-body-ex-1"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("external open to node/pair collaboration tab and @对方 跟进 fills assistant composer", async () => {
+  const app = await ready();
+  await app.press("id:harness-open-node-collab");
+  await app.waitUntil(() => app.shows("id:inspector-collab-scroll"), { timeout: 10000 });
+  expect(app.texts("id:collab-follow")).toContain("@mini-lead 跟进");
+  expect(app.enabled("id:collab-follow")).toBe(true);
+
+  await app.press("id:collab-follow");
+  await app.waitUntil(() => app.value("id:probe-composer") === "@mini-lead ", { timeout: 10000 });
+  expect(app.texts("id:probe-event").join("")).toContain("event:mention:mini-lead");
+
+  await app.press("id:harness-open-pair-collab");
+  await app.waitUntil(() => app.texts("id:inspector-title").join("") === "@factory-lead ⇄ @mini-lead", { timeout: 10000 });
+  expect(app.texts("id:inspector-tab-collab")).toContain("协作往来 (4)");
+  const pairList = app.texts();
+  expect(pairList).toContain("派发冒烟构建任务");
+  expect(pairList).not.toContain("同步云端构建进度");
+  expect(pairList).not.toContain("第三方无关汇报");
+
+  expect(app.shows("id:collab-open-peer")).toBe(true);
+  await app.press("id:collab-open-peer");
+  await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:mini-1"), { timeout: 10000 });
+});
+
+test("collaboration tab falls back to hub listActorExchanges when exchanges prop is omitted", async () => {
+  const app = await ready();
+  await app.press("id:harness-toggle-prop-ex");
+  await app.press("id:inspector-tab-collab");
+  await app.waitUntil(
+    () => app.texts().includes("派发冒烟构建任务"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:inspector-tab-collab")).toContain("协作往来 (5)");
+});
+
+test("brief inline edits @alias and duty with validation and saves via callback or hub extension", async () => {
+  const app = await ready();
+  expect(app.value("id:identity-alias-input")).toBe("factory-lead");
+  expect(app.value("id:identity-duty-input")).toBe("统筹 inbox 原子写入与协作");
+
+  await app.clear("id:identity-alias-input");
+  await app.paste("id:identity-alias-input", { text: "x" });
+  await app.press("id:identity-save");
+  await app.waitUntil(() => app.shows("id:identity-alias-error"), { timeout: 10000 });
+  expect(app.texts("id:identity-alias-error").join("")).toContain("2–24 位字母");
+  expect(app.texts("id:probe-event").join("")).not.toContain("event:identity:");
+
+  await app.clear("id:identity-alias-input");
+  await app.paste("id:identity-alias-input", { text: "@new-lead" });
+  await app.clear("id:identity-duty-input");
+  await app.paste("id:identity-duty-input", { text: "负责跨机协作与核验" });
+  await app.press("id:identity-save");
+  await app.waitUntil(
+    () => app.texts("id:probe-event").join("").includes("event:identity:new-lead:负责跨机协作与核验"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:identity-alias-input")).toBe("new-lead");
+  expect(app.shows("id:identity-alias-error")).toBe(false);
+  expect(app.texts("id:identity-save-notice").join("")).toContain("已保存身份与职责");
+  expect(app.texts("id:hc-label-sync-section").join("\n")).toContain('mstar.alias="new-lead"');
+
+  await app.press("id:harness-toggle-identity-cb");
+  await app.clear("id:identity-alias-input");
+  await app.paste("id:identity-alias-input", { text: "hub-lead" });
+  await app.clear("id:identity-duty-input");
+  await app.paste("id:identity-duty-input", { text: "由 Hub 扩展保存职责" });
+  await app.press("id:identity-save");
+  await app.waitUntil(
+    () => app.texts("id:probe-event").join("").includes("event:hub-upsert:hub-lead"),
+    { timeout: 10000 },
+  );
+  expect(app.value("id:identity-alias-input")).toBe("hub-lead");
+  expect(app.value("id:identity-duty-input")).toBe("由 Hub 扩展保存职责");
+  expectCleanCopy(app.texts());
+});
+
+test("readonly_external claim-and-allow-dispatch works via callback and hub extension", async () => {
+  const app = await ready();
+  expect(app.shows("id:adopt-external-btn")).toBe(false);
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  expect(app.texts("id:adopt-external-section").join("\n")).toContain("默认只读 · 尚未认领");
+  expect(app.texts("id:adopt-external-btn")).toContain("认领并允许派活");
+
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(
+    () => app.texts("id:probe-event").join("").includes("event:adopt:mstar-factory:t3a1:ext-runner"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => !app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  expect(app.texts("id:identity-save-notice").join("")).toContain("已认领 @ext-runner，允许派活。");
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  await app.press("id:harness-toggle-identity-cb");
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(
+    () => app.texts("id:probe-event").join("").includes("event:hub-adopt:ext-runner"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => !app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("TAKING_OVER notice from actor state hands back, and default hc label sync status toggles", async () => {
+  const app = await ready();
+  expect(app.shows("id:taking-over-banner")).toBe(false);
+  await app.press("id:harness-actor-state-takeover");
+  await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
+  expect(app.texts("id:taking-over-banner").join("\n")).toContain("TAKING_OVER");
+  expect(app.texts("id:taking-over-hand-back")).toContain("交还给团队");
+
+  await app.press("id:taking-over-hand-back");
+  await app.waitUntil(
+    () => app.texts().includes("event:handback:mstar-factory:t3a1"),
+    { timeout: 10000 },
+  );
+
+  expect(app.texts("id:hc-label-sync-status")).toEqual(["开启"]);
+  expect(app.texts("id:hc-label-sync-section").join("\n")).toContain("默认同步至 hc label");
+  await app.press("id:hc-label-sync-toggle");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "关闭", { timeout: 10000 });
+  await app.press("id:hc-label-sync-toggle");
+  await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "开启", { timeout: 10000 });
+
+  await app.press("id:hc-label-open-settings");
+  await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:open-settings"), { timeout: 10000 });
+  await app.press("id:brief-open-subcanvas");
+  await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:mstar-factory:t3a1"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
