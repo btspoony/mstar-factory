@@ -133,6 +133,38 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
   expect(stops()).toBe(1);
 });
 
+test("bridge unwraps mstar 7.0.0-rc.2 status snapshot CLI envelope", async () => {
+  const execution = { available: false, code: "store.not-initialized" };
+  const review = { bundles: [], pendingDecisions: [] };
+  const exec = fakeExec({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: {
+        supported: true,
+        fallbackRequired: false,
+        data: {
+          version: 1,
+          command: "status.snapshot",
+          status: "ok",
+          code: "status.snapshot.ok",
+          exitCode: 0,
+          data: { execution, review },
+        },
+      },
+    }),
+  });
+  const bridge = createMstarViewBridge({ factoryExec: exec, repoHandle: "repo_1", now: () => 6_000 });
+
+  const refreshed = await bridge.refresh();
+  expect(refreshed.ok).toBe(true);
+  expect(bridge.lastSnapshot()).toMatchObject({
+    source: "snapshot",
+    refreshedAt: 6_000,
+    execution,
+    review,
+  });
+});
+
 test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards before reaching native", async () => {
   let nativeCalls = 0;
   const exec = fakeExec({

@@ -148,11 +148,20 @@ function normalizeSnapshotPayload(
 ): MstarStatusSnapshot {
   if (typeof data === "object" && data !== null && !Array.isArray(data)) {
     const rec = data as Record<string, unknown>;
+    // mstar 7.0.0-rc.2 wraps `status snapshot` output in the shared CLI envelope (`data.data`).
+    const payload =
+      rec.execution === undefined &&
+      rec.review === undefined &&
+      typeof rec.data === "object" &&
+      rec.data !== null &&
+      !Array.isArray(rec.data)
+        ? (rec.data as Record<string, unknown>)
+        : rec;
     return {
       source: "snapshot",
       refreshedAt,
-      execution: rec.execution ?? rec.status ?? rec.list ?? null,
-      review: rec.review ?? rec.decisions ?? null,
+      execution: payload.execution ?? payload.status ?? payload.list ?? null,
+      review: payload.review ?? payload.decisions ?? null,
       raw: data,
     };
   }
