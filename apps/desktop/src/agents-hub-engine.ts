@@ -4,7 +4,7 @@
  * only selects it and renders its journey. No provider credential is read or stored here.
  */
 import { AgentsHub } from "agents-hub";
-import type { RuntimeView } from "agents-hub";
+import type { RuntimeView, TrustFailureReason } from "agents-hub";
 import type { ExternalBrainCatalogTier } from "../../../packages/hub/src/external-brain-port.ts";
 import { AGENT_CATALOG, POPULAR_AGENTS, agentName } from "./agents-hub-catalog";
 import type {
@@ -79,6 +79,7 @@ interface DiscoveredEngine {
   readonly runtime: AgentsHubRuntimeView | null;
   readonly catalogTier: ExternalBrainCatalogTier;
   state: EngineState;
+  trustReason?: TrustFailureReason;
 }
 
 const TITLE: Readonly<Record<Phase, string>> = {
@@ -126,6 +127,29 @@ const CURATED: readonly FactoryCatalogItem[] = POPULAR_AGENTS.map((entry) => ({
 function refusalCode(error: unknown): string | null {
   return AgentsHub.parseRefusal(error)?.code ?? null;
 }
+
+function refusalTrustReason(error: unknown): TrustFailureReason | null {
+  return typeof AgentsHub.refusalTrustReason === "function" ? AgentsHub.refusalTrustReason(error) : null;
+}
+
+const TRUST_REASON_GUIDANCE: Readonly<Record<TrustFailureReason, string>> = {
+  unreadable: "无法读取该引擎的入口文件，请确认文件存在且当前用户可读。",
+  not_regular_file: "该引擎的入口不是普通文件，请改用真实的普通可执行文件。",
+  not_executable: "该引擎入口缺少可执行权限，请添加可执行权限后重试。",
+  world_writable: "该引擎入口对其他用户可写，请收紧写权限，仅保留当前用户可写。",
+  foreign_owner: "该引擎入口归属于其他用户，请确认文件归属为当前用户后重试。",
+  identity_unobservable: "无法确认该引擎入口的文件身份，请检查入口文件状态后重试。",
+  identity_changed: "该引擎入口在检查期间发生变化，请确认入口未被替换后重新检查。",
+  shebang_chain_too_deep: "该引擎入口的解释器链过深，请使用更直接的解释器启动入口。",
+  shebang_line_too_long: "该引擎入口的首行脚本声明过长，请缩短首行解释器声明。",
+  shebang_not_utf8: "该引擎入口的首行脚本声明编码无效，请将其改为有效的 UTF-8 文本。",
+  empty_shebang: "该引擎入口缺少有效的脚本解释器声明，请修正首行脚本声明。",
+  shebang_not_absolute: "该引擎入口的脚本解释器路径不是绝对路径，请改用绝对路径的解释器。",
+  dacl_unreadable: "无法读取该引擎入口的访问控制列表，请检查文件访问控制设置。",
+  untrusted_dacl: "该引擎入口的访问控制列表未通过信任检查，请收紧文件访问控制权限。",
+  untrusted_owner: "该引擎入口的所有者未通过信任检查，请确认文件归属为可信用户。",
+  unsupported_platform: "当前平台不支持该信任检查方式，请在受支持的平台上使用可信入口。",
+};
 
 /** Builds the default client; the hub opens lazily and is closed after each bounded check. */
 export function createAgentsHubClient(
@@ -251,7 +275,12 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
   return engines;
 }
 
-function recoveryGuide(entry: string, state: EngineState, retry: () => void): FactoryGuide | null {
+function recoveryGuide(
+  entry: string,
+  state: EngineState,
+  retry: () => void,
+  trustReason?: TrustFailureReason,
+): FactoryGuide | null {
   const name = agentName(entry);
   if (state === "auth_unavailable") {
     return {
@@ -266,14 +295,17 @@ function recoveryGuide(entry: string, state: EngineState, retry: () => void): Fa
     };
   }
   if (state === "untrusted") {
+    const steps: FactoryGuide["steps"][number][] = [
+      {
+        detail: `${name} 的可执行入口或配置文件未通过本机信任检查。请确认它来自可信来源，并检查相关文件权限。`,
+      },
+      { detail: `修正后点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
+    ];
+    const guidance = trustReason === undefined ? undefined : TRUST_REASON_GUIDANCE[trustReason];
+    if (guidance !== undefined) steps.push({ detail: guidance });
     return {
       title: `${name} 未通过本机信任检查`,
-      steps: [
-        {
-          detail: `${name} 的可执行入口或配置文件未通过本机信任检查。请确认它来自可信来源，并检查相关文件权限。`,
-        },
-        { detail: `修正后点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
-      ],
+      steps,
       action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null },
     };
   }
@@ -338,6 +370,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         notify();
         void (async () => {
           let next: EngineState = "probe_failed";
+          let nextTrustReason: TrustFailureReason | undefined;
           for (let attempt = 1; attempt <= 2; attempt += 1) {
             try {
               await client.probeFor(runtime, "agentic");
@@ -351,6 +384,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               }
               if (code === "UNTRUSTED_FILE") {
                 next = "untrusted";
+                nextTrustReason = refusalTrustReason(error) ?? undefined;
                 break;
               }
               if (attempt >= 2 || disposed || seq !== operation) {
@@ -371,7 +405,10 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
             return;
           }
           const target = engines.find((item) => item.entry === entry);
-          if (target !== undefined) target.state = next;
+          if (target !== undefined) {
+            target.state = next;
+            target.trustReason = next === "untrusted" ? nextTrustReason : undefined;
+          }
           notify();
           if (!maybeProbeSelected()) await closeClient();
         })();
@@ -524,7 +561,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               ],
             };
           } else if (phase === "ready" && selected !== null && ATTENTION_STATE[selected.state]) {
-            guide = recoveryGuide(selected.entry, selected.state, recheckSelected);
+            guide = recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason);
           }
         }
 

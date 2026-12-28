@@ -2,9 +2,11 @@ import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   EXTERNAL_BRAIN_REFUSAL_CODES,
   type ExternalBrainFrame,
+  type ExternalBrainRecoveryClass,
   type ExternalBrainRefusalCode,
   type ExternalBrainResult,
   type ExternalBrainSession,
+  type ExternalBrainTrustFailureReason,
   type ExternalBrainUsage,
 } from "./external-brain-port.ts";
 
@@ -36,6 +38,8 @@ describe("ExternalBrain contract", () => {
       readonly message: string;
       readonly promptDispatched?: boolean;
       readonly retryable?: boolean;
+      readonly recoveryClass?: ExternalBrainRecoveryClass;
+      readonly trustReason?: ExternalBrainTrustFailureReason;
     }>();
     expectTypeOf<ExternalBrainUsage>().toEqualTypeOf<{
       readonly inputTokens: number | null;

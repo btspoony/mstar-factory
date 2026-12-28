@@ -117,6 +117,22 @@ function refusal(error: unknown, mode: RefusalMode): ExternalBrainResult<never> 
   const code = parsed ? (DIRECT_REFUSALS[parsed.code] ?? fallback) : fallback;
   const promptDispatched =
     parsed !== null && typeof parsed.promptDispatched === "boolean" ? parsed.promptDispatched : undefined;
+  const hasStaticHelpers =
+    typeof AgentsHub.refusalRetryable === "function" &&
+    typeof AgentsHub.refusalRecoveryClass === "function" &&
+    typeof AgentsHub.refusalTrustReason === "function";
+  if (parsed !== null && hasStaticHelpers) {
+    const trustReason = AgentsHub.refusalTrustReason(error);
+    return {
+      ok: false,
+      code,
+      message: MESSAGES[code],
+      ...(promptDispatched !== undefined ? { promptDispatched } : {}),
+      retryable: AgentsHub.refusalRetryable(error),
+      recoveryClass: AgentsHub.refusalRecoveryClass(error),
+      ...(trustReason !== null ? { trustReason } : {}),
+    };
+  }
   return {
     ok: false,
     code,
