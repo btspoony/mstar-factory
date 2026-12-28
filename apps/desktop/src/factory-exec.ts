@@ -348,6 +348,8 @@ export interface SendToAdoptedTerminalRequest {
   readonly address: string;
   readonly text: string;
   readonly onlyIfStatus?: "idle" | "working";
+  readonly expectedAlias?: string;
+  readonly expectedCwd?: string;
 }
 
 export interface StartHcEventsRequest {

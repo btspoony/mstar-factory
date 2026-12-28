@@ -7458,9 +7458,12 @@ test("sendToAlias routes adopted, managed, unadopted, taking-over, unknown and a
 
     const sent = await hub.sendToAlias?.({ alias: "@mindcore", text: "PASS PR#12" });
     expect(sent).toMatchObject({ ok: true, value: { sent: true, actorId: "t1", alias: "mindcore" } });
-    expect(fake.calls.find((call) => call.method === "sendToAdoptedTerminal")?.args[0]).toEqual({
+    const adoptedSends = fake.calls.filter((call) => call.method === "sendToAdoptedTerminal");
+    expect(adoptedSends).toHaveLength(1);
+    expect(adoptedSends[0]?.args[0]).toEqual({
       address: "t1",
       text: "PASS PR#12",
+      expectedAlias: "mindcore",
     });
     expect(await hub.listActorExchanges?.({ alias: "mindcore" })).toHaveLength(1);
     expect(events.filter((event) => event.kind === "exchange_observed")).toHaveLength(1);
@@ -7515,6 +7518,206 @@ test("sendToAlias routes adopted, managed, unadopted, taking-over, unknown and a
       text: "fix tests",
     });
     expect(await hub.listActorExchanges?.({ alias: "orch" })).toHaveLength(1);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("external hc events consumer starts unfiltered on mount and stops on dispose", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fake = fakeFactoryExec({
+      startHcEvents: async (request) => ({
+        ok: true,
+        value: {
+          subscriptionId: request?.unfiltered === true ? "sub-ext" : "sub-main",
+          maxBuffer: 256,
+        },
+      }),
+      drainHcEvents: async (request) => ({
+        ok: true,
+        value: { subscriptionId: request.subscriptionId, events: [], dropped: 0, closed: false },
+      }),
+      stopHcEvents: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+    const hub = eventCoreHub(shared, { factoryExec: fake.port, hcEvents: { pollIntervalMs: 1_000 } });
+    await hub.whenReady();
+    expect(hub.externalHcEvents?.isRunning()).toBe(true);
+    const starts = fake.calls.filter((call) => call.method === "startHcEvents");
+    expect(
+      starts.some((call) => (call.args[0] as { readonly unfiltered?: boolean } | undefined)?.unfiltered === true),
+    ).toBe(true);
+
+    await hub.dispose();
+    expect(hub.externalHcEvents?.isRunning()).toBe(false);
+    const stops = fake.calls.filter((call) => call.method === "stopHcEvents");
+    expect(
+      stops.some(
+        (call) => (call.args[0] as { readonly subscriptionId?: string } | undefined)?.subscriptionId === "sub-ext",
+      ),
+    ).toBe(true);
+  } finally {
+    db.close();
+  }
+});
+
+test("adopted external send carries expectedCwd without alias when sync is off and both when on", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  const prefs = memoryPreferencesIo();
+  try {
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "t1", name: "mindcore", state: "live", status: "idle", cwd: "/repo/mindcore" },
+            { address: "t2", name: "other", state: "live", status: "idle", cwd: "/repo/other" },
+            { address: "t3", name: "bare", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground:
+            address === "t3" ? null : { cwd: address === "t1" ? "/repo/mindcore" : "/repo/other" },
+          labels: {},
+          keep: true,
+          title: address === "t1" ? "mindcore" : address === "t2" ? "other" : "bare",
+        },
+      }),
+      sendToAdoptedTerminal: async (request) => {
+        if (request.expectedAlias === undefined && request.expectedCwd === undefined) {
+          return { ok: false, code: "INVALID_INPUT" };
+        }
+        return { ok: true, value: { sent: true } };
+      },
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      preferencesIo: prefs.io,
+    });
+    expect(await hub.setHcLabelSyncEnabled?.(false)).toBe(true);
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "mindcore" }))?.ok).toBe(true);
+    expect((await hub.upsertActorIdentity?.({ address: "t2", alias: "other" }))?.ok).toBe(true);
+    expect(fake.calls.filter((call) => call.method === "setHcTerminalLabels")).toHaveLength(0);
+
+    const sentOff = await hub.sendToAlias?.({ alias: "mindcore", text: "hello" });
+    expect(sentOff).toMatchObject({ ok: true, value: { sent: true, actorId: "t1" } });
+    expect(fake.calls.find((call) => call.method === "sendToAdoptedTerminal")?.args[0]).toEqual({
+      address: "t1",
+      text: "hello",
+      expectedCwd: "/repo/mindcore",
+    });
+
+    expect(await hub.setHcLabelSyncEnabled?.(true)).toBe(true);
+    expect((await hub.adoptExternalActor?.({ address: "t2", alias: "other" }))?.ok).toBe(true);
+    const callsBeforeSend = fake.calls.filter((call) => call.method === "sendToAdoptedTerminal").length;
+    const sentOn = await hub.sendToAlias?.({ alias: "other", text: "hello" });
+    expect(sentOn).toMatchObject({ ok: true, value: { sent: true, actorId: "t2" } });
+    const sends = fake.calls.filter((call) => call.method === "sendToAdoptedTerminal");
+    expect(sends).toHaveLength(callsBeforeSend + 1);
+    expect(sends[sends.length - 1]?.args[0]).toEqual({
+      address: "t2",
+      text: "hello",
+      expectedAlias: "other",
+      expectedCwd: "/repo/other",
+    });
+
+    // An adopted identity with neither synced label nor persisted cwd fails safe and writes nothing.
+    await hub.setHcLabelSyncEnabled?.(false);
+    expect((await hub.adoptExternalActor?.({ address: "t3", alias: "bare" }))?.ok).toBe(true);
+    const events: SceneEventIR[] = [];
+    hub.subscribeSceneEvents?.((event) => events.push(event));
+    const rowsBefore = (await hub.listActorExchanges?.())?.length ?? 0;
+    const bare = await hub.sendToAlias?.({ alias: "bare", text: "blocked" });
+    expect(bare).toEqual({ ok: false, code: "INVALID_INPUT" });
+    expect(await hub.listActorExchanges?.()).toHaveLength(rowsBefore);
+    expect(events.filter((event) => event.kind === "exchange_observed")).toHaveLength(0);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("getSceneSnapshot exposes actual exchange values and hcLabelSyncEnabled state", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  const prefs = memoryPreferencesIo();
+  try {
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t1", name: "mindcore", state: "live", status: "idle", cwd: "/repo/mindcore" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: { cwd: "/repo/mindcore" },
+          labels: {},
+          keep: true,
+          title: "mindcore",
+        },
+      }),
+    });
+    const nowMs = 12345;
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      preferencesIo: prefs.io,
+      now: () => nowMs,
+    });
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "mindcore" }))?.ok).toBe(true);
+    expect((await hub.sendToAlias?.({ alias: "mindcore", text: "PASS PR#12" }))?.ok).toBe(true);
+
+    const scene = await hub.getSceneSnapshot?.();
+    expect(scene?.hcLabelSyncEnabled).toBe(true);
+    expect(scene?.exchanges).toEqual([
+      {
+        pairKey: "hub-chief|t1",
+        actorAId: "hub-chief",
+        actorBId: "t1",
+        count: 1,
+        bidirectional: false,
+        latestDirection: "a_to_b",
+        latestAtMs: nowMs,
+        latestKind: "verdict",
+        latestSummary: "PASS PR#12",
+        crossSpace: false,
+      },
+    ]);
+    expect(scene?.recentExchanges).toHaveLength(1);
+    expect(typeof scene?.recentExchanges?.[0]?.id).toBe("string");
+    expect(scene?.recentExchanges?.[0]).toMatchObject({
+      fromActorId: "hub-chief",
+      toActorId: "t1",
+      fromAlias: "chief",
+      toAlias: "mindcore",
+      protocol: "chief_route",
+      kind: "verdict",
+      summary: "PASS PR#12",
+      body: "PASS PR#12",
+      occurredAtMs: nowMs,
+    });
+
+    expect(await hub.setHcLabelSyncEnabled?.(false)).toBe(true);
+    expect((await hub.getSceneSnapshot?.())?.hcLabelSyncEnabled).toBe(false);
     await hub.dispose();
   } finally {
     db.close();
@@ -7580,7 +7783,12 @@ test("track-2 capture ingests deduped hc envelopes with zero LLM calls and skips
     await hub.externalHcEvents!.processEvents([{ type: "turn", address: "t1", turn: 2 }]);
     await settle();
     expect(await hub.listActorExchanges?.()).toHaveLength(1);
-    expect(events.filter((event) => event.kind === "exchange_observed")).toHaveLength(1);
+    const observedAfterDuplicate = events.filter((event) => event.kind === "exchange_observed").length;
+    expect(observedAfterDuplicate).toBe(1);
+    await hub.externalHcEvents!.processEvents([{ type: "turn", address: "t1", turn: 2 }]);
+    await settle();
+    expect(await hub.listActorExchanges?.()).toHaveLength(1);
+    expect(events.filter((event) => event.kind === "exchange_observed").length).toBe(observedAfterDuplicate);
     expect(hub.hcEvents?.stats().modelCalls).toBe(0);
     expect(hub.externalHcEvents?.stats().modelCalls).toBe(0);
 

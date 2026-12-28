@@ -33,6 +33,7 @@ fn wait_args(path: &Path, expected: &str) {
 fn events_unfiltered_validates_and_records_argv() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("events-unfiltered");
+    let _env = HcEnvGuard::install(&dir.path);
     let args_file = dir.path.join("args.txt");
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{{}}\n'\n",
@@ -308,7 +309,7 @@ fn set_hc_terminal_labels_whitelists_labels_and_records_argv() {
 }
 
 #[test]
-fn send_to_adopted_terminal_requires_alias_label_then_sends() {
+fn send_to_adopted_terminal_requires_live_expected_identity_then_sends() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("hc-adopted-send");
     let log_file = dir.path.join("log.txt");
@@ -328,29 +329,16 @@ printf '%s\n' '{{"started":true,"status":"idle","turn":2}}'
         get_body_file.display()
     );
     let bin = hc_bin(&dir.path, &script);
+    let write_get = |body: Value| {
+        std::fs::write(&get_body_file, body.to_string()).unwrap();
+        std::fs::write(&log_file, "").unwrap();
+    };
 
     with_bin(&bin, || {
-        for labels in [
-            json!({"owner_app": "mstar-factory"}),
-            json!({"mstar.alias": ""}),
-            json!({}),
-        ] {
-            std::fs::write(&get_body_file, json!({"labels": labels}).to_string()).unwrap();
-            std::fs::write(&log_file, "").unwrap();
-            assert_eq!(
-                code_of(hc::send_to_adopted_terminal(&json!({"address": "t9", "text": "hi"}).to_string())),
-                "LABEL_MISMATCH",
-                "{labels}"
-            );
-            let log = args_of(&log_file);
-            assert!(log.starts_with("cmd=get\n"), "expected only hc get: {log}");
-            assert!(!log.contains("cmd=send"), "unadopted terminal must not receive hc send: {log}");
-        }
-
-        std::fs::write(&get_body_file, json!({"labels": {"mstar.alias": "ops"}}).to_string()).unwrap();
-        std::fs::write(&log_file, "").unwrap();
+        // syncHcLabels=false: live cwd matches, no mstar.alias label.
+        write_get(json!({"state": "live", "cwd": "/repo/live", "labels": {"owner_app": "mstar-factory"}}));
         let sent = value_of(hc::send_to_adopted_terminal(
-            &json!({"address": "machine/t9", "text": "hello there"}).to_string(),
+            &json!({"address": "machine/t9", "text": "hello there", "expectedCwd": "/repo/live"}).to_string(),
         ));
         assert_eq!(sent, json!({"sent": true, "started": true, "status": "idle", "turn": 2}));
         assert_eq!(
@@ -358,58 +346,201 @@ printf '%s\n' '{{"started":true,"status":"idle","turn":2}}'
             "cmd=get\nget\nmachine/t9\n--json\ncmd=send\nsend\nmachine/t9\n--json\n--\nhello there\n"
         );
 
-        std::fs::write(&log_file, "").unwrap();
+        // Sync enabled: exact alias and cwd match.
+        write_get(json!({"state": "live", "cwd": "/repo/live", "labels": {"mstar.alias": "ops"}}));
         let sent = value_of(hc::send_to_adopted_terminal(
-            &json!({"address": "t9", "text": "later", "onlyIfStatus": "working"}).to_string(),
+            &json!({
+                "address": "t9",
+                "text": "later",
+                "onlyIfStatus": "working",
+                "expectedAlias": "ops",
+                "expectedCwd": "/repo/live",
+            })
+            .to_string(),
         ));
         assert_eq!(sent["sent"], true);
         assert_eq!(
             args_of(&log_file),
             "cmd=get\nget\nt9\n--json\ncmd=send\nsend\nt9\n--json\n--if\nworking\n--\nlater\n"
         );
+
+        for labels in [json!({}), json!({"mstar.alias": "other"})] {
+            write_get(json!({"state": "live", "cwd": "/repo/live", "labels": labels}));
+            assert_eq!(
+                code_of(hc::send_to_adopted_terminal(
+                    &json!({"address": "t9", "text": "hi", "expectedAlias": "ops"}).to_string()
+                )),
+                "LABEL_MISMATCH",
+                "{labels}"
+            );
+            let log = args_of(&log_file);
+            assert!(log.starts_with("cmd=get\n"), "expected only hc get: {log}");
+            assert!(!log.contains("cmd=send"), "mismatched alias must not receive hc send: {log}");
+        }
+
+        for body in [
+            json!({"state": "live", "cwd": "/repo/other", "labels": {}}),
+            json!({"state": "live", "labels": {}}),
+        ] {
+            write_get(body.clone());
+            assert_eq!(
+                code_of(hc::send_to_adopted_terminal(
+                    &json!({"address": "t9", "text": "hi", "expectedCwd": "/repo/live"}).to_string()
+                )),
+                "LABEL_MISMATCH",
+                "{body}"
+            );
+            let log = args_of(&log_file);
+            assert!(log.starts_with("cmd=get\n"), "expected only hc get: {log}");
+            assert!(!log.contains("cmd=send"), "mismatched cwd must not receive hc send: {log}");
+        }
+
+        for body in [
+            json!({"state": "finished", "cwd": "/repo/live", "labels": {"mstar.alias": "ops"}}),
+            json!({"cwd": "/repo/live", "labels": {"mstar.alias": "ops"}}),
+        ] {
+            write_get(body.clone());
+            assert_eq!(
+                code_of(hc::send_to_adopted_terminal(
+                    &json!({"address": "t9", "text": "hi", "expectedCwd": "/repo/live"}).to_string()
+                )),
+                "WORKER_NOT_FOUND",
+                "{body}"
+            );
+            let log = args_of(&log_file);
+            assert!(!log.contains("cmd=send"), "non-live terminal must not receive hc send: {log}");
+        }
+
+        for request in [
+            json!({"address": "t9", "text": "hi"}),
+            json!({"address": "t9", "text": "hi", "expectedAlias": null}),
+            json!({"address": "t9", "text": "hi", "expectedAlias": "", "expectedCwd": ""}),
+        ] {
+            write_get(json!({"state": "live", "cwd": "/repo/live", "labels": {"mstar.alias": "ops"}}));
+            assert_eq!(
+                code_of(hc::send_to_adopted_terminal(&request.to_string())),
+                "INVALID_INPUT",
+                "{request}"
+            );
+            assert_eq!(args_of(&log_file), "", "invalid request must not call hc: {request}");
+        }
+
+        for request in [
+            json!({"address": "t9", "text": "hi", "expectedAlias": "a".repeat(65)}),
+            json!({"address": "t9", "text": "hi", "expectedAlias": "a\nb"}),
+            json!({"address": "t9", "text": "hi", "expectedCwd": "a".repeat(4097)}),
+            json!({"address": "t9", "text": "hi", "expectedCwd": "a\u{1}b"}),
+            json!({"address": "t9", "text": "hi", "expectedCwd": 7}),
+        ] {
+            write_get(json!({"state": "live", "cwd": "/repo/live", "labels": {"mstar.alias": "ops"}}));
+            assert_eq!(
+                code_of(hc::send_to_adopted_terminal(&request.to_string())),
+                "INVALID_INPUT",
+                "{request}"
+            );
+            assert_eq!(args_of(&log_file), "", "invalid request must not call hc: {request}");
+        }
     });
 
     let bin = hc_bin(&dir.path, "#!/bin/sh\nexit 1\n");
+    let live_cwd = json!({"address": "t9", "text": "hi", "expectedCwd": "/repo/live"});
     with_bin(&bin, || {
-        assert_eq!(
-            code_of(hc::send_to_adopted_terminal(&json!({"address": "t9", "text": "hi"}).to_string())),
-            "HC_UNAVAILABLE"
-        );
+        assert_eq!(code_of(hc::send_to_adopted_terminal(&live_cwd.to_string())), "HC_UNAVAILABLE");
     });
     let bin = hc_bin(&dir.path, "#!/bin/sh\nprintf '%s\\n' '{\"error\":{\"kind\":\"not_found\"}}' >&2\nexit 1\n");
     with_bin(&bin, || {
-        assert_eq!(
-            code_of(hc::send_to_adopted_terminal(&json!({"address": "t9", "text": "hi"}).to_string())),
-            "WORKER_NOT_FOUND"
-        );
+        assert_eq!(code_of(hc::send_to_adopted_terminal(&live_cwd.to_string())), "WORKER_NOT_FOUND");
     });
     let empty = dir.path.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     with_bin(&empty, || {
-        assert_eq!(
-            code_of(hc::send_to_adopted_terminal(&json!({"address": "t9", "text": "hi"}).to_string())),
-            "HC_NOT_INSTALLED"
-        );
-        assert_eq!(
-            code_of(hc::send_to_adopted_terminal(&json!({"address": "t9", "text": ""}).to_string())),
-            "INVALID_INPUT"
-        );
+        assert_eq!(code_of(hc::send_to_adopted_terminal(&live_cwd.to_string())), "HC_NOT_INSTALLED");
         assert_eq!(
             code_of(hc::send_to_adopted_terminal(
-                &json!({"address": "t9", "text": "hi", "onlyIfStatus": "busy"}).to_string()
+                &json!({"address": "t9", "text": "", "expectedCwd": "/repo/live"}).to_string()
             )),
             "INVALID_INPUT"
         );
         assert_eq!(
-            code_of(hc::send_to_adopted_terminal(&json!({"address": "-t9", "text": "hi"}).to_string())),
+            code_of(hc::send_to_adopted_terminal(
+                &json!({"address": "t9", "text": "hi", "onlyIfStatus": "busy", "expectedCwd": "/repo/live"}).to_string()
+            )),
             "INVALID_INPUT"
         );
         assert_eq!(
             code_of(hc::send_to_adopted_terminal(
-                &json!({"address": "t9", "text": "a".repeat(LIMIT_SEND + 1)}).to_string()
+                &json!({"address": "-t9", "text": "hi", "expectedCwd": "/repo/live"}).to_string()
+            )),
+            "INVALID_INPUT"
+        );
+        assert_eq!(
+            code_of(hc::send_to_adopted_terminal(
+                &json!({"address": "t9", "text": "a".repeat(LIMIT_SEND + 1), "expectedCwd": "/repo/live"}).to_string()
             )),
             "OUTPUT_TRUNCATED"
         );
+    });
+}
+
+#[test]
+fn send_to_worker_requires_seven_labels_and_refuses_mismatch() {
+    let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = TempDir::new("hc-send-worker");
+    let log_file = dir.path.join("log.txt");
+    let get_body_file = dir.path.join("get.json");
+    std::fs::write(
+        &get_body_file,
+        json!({"labels": {
+            "factory_id": "f1",
+            "order_id": "o1",
+            "cell_id": "c1",
+            "dispatch_id": "o1/c1/1",
+            "session_role": "worker",
+            "attempt_no": "1",
+            "owner_app": "mstar-factory",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "cmd=$1" "$@" >> "{}"
+if [ "$1" = "get" ]; then
+  /bin/cat "{}"
+  echo
+  exit 0
+fi
+printf '%s\n' '{{"started":true,"status":"working","turn":3}}'
+"#,
+        log_file.display(),
+        get_body_file.display()
+    );
+    let bin = hc_bin(&dir.path, &script);
+    with_bin(&bin, || {
+        let sent = value_of(hc::send(
+            &json!({
+                "address": "t9",
+                "expectedFactoryId": "f1",
+                "expectedDispatchId": "o1/c1/1",
+                "text": "hi",
+            })
+            .to_string(),
+        ));
+        assert_eq!(sent, json!({"sent": true, "started": true, "status": "working", "turn": 3}));
+        assert_eq!(
+            args_of(&log_file),
+            "cmd=get\nget\nt9\n--json\ncmd=send\nsend\nt9\n--json\n--\nhi\n"
+        );
+
+        for request in [
+            json!({"address": "t9", "expectedFactoryId": "f2", "expectedDispatchId": "o1/c1/1", "text": "nope"}),
+            json!({"address": "t9", "expectedFactoryId": "f1", "expectedDispatchId": "o1/c1/2", "text": "nope"}),
+        ] {
+            std::fs::write(&log_file, "").unwrap();
+            assert_eq!(code_of(hc::send(&request.to_string())), "LABEL_MISMATCH", "{request}");
+            let log = args_of(&log_file);
+            assert!(!log.contains("cmd=send"), "mismatched labels must not receive hc send: {log}");
+        }
     });
 }
 
@@ -428,6 +559,12 @@ fn module_exposes_new_hc_boundary_methods() {
     assert_eq!(
         err_code(&block_on(FactoryExec::send_to_adopted_terminal(
             json!({"address": "t1", "text": ""}).to_string()
+        ))),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        err_code(&block_on(FactoryExec::send_to_adopted_terminal(
+            json!({"address": "t1", "text": "hi"}).to_string()
         ))),
         "INVALID_INPUT"
     );

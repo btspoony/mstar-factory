@@ -160,3 +160,15 @@ test("syncHcLabels round-trips as optional boolean and defaults to enabled", asy
   memory.files.set(PREFERENCES, JSON.stringify(invalid));
   expect(await readPreferences(ROOT, memory.io)).toBeNull();
 });
+
+test("syncHcLabels rejects non-boolean values on read and write", async () => {
+  const memory = memoryIo();
+  for (const syncHcLabels of ["no", 1, {}]) {
+    const candidate = { selectedEngineId: "claude", syncHcLabels } as unknown as StoredPreferences;
+    memory.files.clear();
+    expect(await writePreferences(ROOT, candidate, memory.io)).toBe(false);
+    expect(memory.files.size).toBe(0);
+    memory.files.set(PREFERENCES, JSON.stringify(candidate));
+    expect(await readPreferences(ROOT, memory.io)).toBeNull();
+  }
+});

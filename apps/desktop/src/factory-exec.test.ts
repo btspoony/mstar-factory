@@ -439,11 +439,25 @@ test("forwards HC external terminal methods and unfiltered event subscriptions",
   });
 
   expect(
-    await port.sendToAdoptedTerminal({ address: "t9", text: "hi", onlyIfStatus: "working" }),
+    await port.sendToAdoptedTerminal({
+      address: "t9",
+      text: "hi",
+      onlyIfStatus: "working",
+      expectedAlias: "foreman-a",
+      expectedCwd: "/repo/a",
+    }),
   ).toEqual({ ok: true, value: { sent: true, status: "working" } });
   expect(fake.calls.at(-1)).toEqual({
     method: "sendToAdoptedTerminal",
-    args: [JSON.stringify({ address: "t9", text: "hi", onlyIfStatus: "working" })],
+    args: [
+      JSON.stringify({
+        address: "t9",
+        text: "hi",
+        onlyIfStatus: "working",
+        expectedAlias: "foreman-a",
+        expectedCwd: "/repo/a",
+      }),
+    ],
   });
 
   await port.startHcEvents({ factoryId: "f1", unfiltered: true });

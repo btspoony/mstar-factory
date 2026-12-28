@@ -1110,12 +1110,15 @@ pub(crate) fn set_hc_terminal_labels(request_json: &str) -> Outcome {
     Ok(json!({ "address": address, "labels": Value::Object(labels) }))
 }
 
-/// Sends text to an adopted external terminal only when its live `mstar.alias` label is non-empty.
+/// Sends text to an adopted external terminal after checking its live identity: `state == "live"`
+/// plus exact matches for `expectedAlias` (when the hc label is synced) and/or `expectedCwd`.
 pub(crate) fn send_to_adopted_terminal(request_json: &str) -> Outcome {
     let object = crate::parse_object(request_json)?;
     let address = crate::field_str(&object, "address")?;
     let text = crate::field_str(&object, "text")?;
     let only_if = crate::optional_str(&object, "onlyIfStatus")?;
+    let expected_alias = crate::optional_str(&object, "expectedAlias")?.filter(|value| !value.is_empty());
+    let expected_cwd = crate::optional_str(&object, "expectedCwd")?.filter(|value| !value.is_empty());
     if !crate::is_address(address) {
         return Err(Code::InvalidInput);
     }
@@ -1130,15 +1133,37 @@ pub(crate) fn send_to_adopted_terminal(request_json: &str) -> Outcome {
             return Err(Code::InvalidInput);
         }
     }
+    if let Some(alias) = expected_alias {
+        if alias.chars().any(char::is_control) || alias.chars().count() > 64 {
+            return Err(Code::InvalidInput);
+        }
+    }
+    if let Some(cwd) = expected_cwd {
+        if cwd.chars().any(char::is_control) || cwd.chars().count() > 4096 {
+            return Err(Code::InvalidInput);
+        }
+    }
+    if expected_alias.is_none() && expected_cwd.is_none() {
+        return Err(Code::InvalidInput);
+    }
     let terminal = get(address)?;
-    let adopted = terminal
-        .get("labels")
-        .and_then(Value::as_object)
-        .and_then(|labels| labels.get("mstar.alias"))
-        .and_then(Value::as_str)
-        .is_some_and(|alias| !alias.trim().is_empty());
-    if !adopted {
-        return Err(Code::LabelMismatch);
+    if terminal.get("state").and_then(Value::as_str) != Some("live") {
+        return Err(Code::WorkerNotFound);
+    }
+    if let Some(expected_alias) = expected_alias {
+        let actual = terminal
+            .get("labels")
+            .and_then(Value::as_object)
+            .and_then(|labels| labels.get("mstar.alias"))
+            .and_then(Value::as_str);
+        if actual != Some(expected_alias) {
+            return Err(Code::LabelMismatch);
+        }
+    }
+    if let Some(expected_cwd) = expected_cwd {
+        if terminal.get("cwd").and_then(Value::as_str) != Some(expected_cwd) {
+            return Err(Code::LabelMismatch);
+        }
     }
     let mut args: Vec<&str> = vec!["send", address, "--json"];
     if let Some(status) = only_if {

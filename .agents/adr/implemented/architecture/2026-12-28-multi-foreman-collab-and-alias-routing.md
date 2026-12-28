@@ -55,7 +55,7 @@ The Rust native module gains only bounded, closed operations and keeps its twent
 
 - `read_hc_terminal_tail(address, lines?)` — read-only `hc read`, default 120 lines, clamped to 200, rejects non-positive or non-integer values; no factory label requirement.
 - `set_hc_terminal_labels(address, labels)` — `hc label`, only `mstar.alias` (1–64 chars) and `mstar.duty` (1–200 chars), non-empty and free of control characters; any other key including `herdr.*` is `LABEL_INVALID`.
-- `send_to_adopted_terminal(address, text, onlyIfStatus?)` — requires a live non-empty `mstar.alias` label on the terminal, otherwise `LABEL_MISMATCH` and zero sends; `onlyIfStatus` is `idle` or `working`.
+- `send_to_adopted_terminal(address, text, onlyIfStatus?, expectedAlias?, expectedCwd?)` — requires `state == "live"` (otherwise `WORKER_NOT_FOUND` and zero sends) plus at least one of `expectedAlias` (exact `mstar.alias` label, passed when `hcLabelSynced === true`) or `expectedCwd` (exact top-level `cwd`, passed whenever the adopted identity has a persisted `cwd`); neither provided is `INVALID_INPUT`, and any mismatch is `LABEL_MISMATCH` with zero sends. `onlyIfStatus` is `idle` or `working`.
 - `start_hc_events` accepts `unfiltered: true` to omit the `owner_app` filter for read-only observation, with a 4 MiB event line bound.
 
 The existing seven-label `send_to_worker` validation is unchanged.

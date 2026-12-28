@@ -3599,6 +3599,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     let labels: Readonly<Record<string, string>> = {};
     let title: string | undefined;
+    let foregroundCwd: string | undefined;
     let terminal: HcTerminal | undefined;
     if (address !== undefined) {
       const detailFn = factoryExec.getHcTerminalDetail;
@@ -3608,6 +3609,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           if (detail.ok) {
             labels = detail.value.labels;
             title = nonEmptyText(detail.value.title);
+            foregroundCwd = nonEmptyText(detail.value.foreground?.cwd);
           }
         } catch (cause) {
           report(`actor identity detail lookup failed for ${address}`, cause);
@@ -3644,7 +3646,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
     const adoptionMode: SceneActorAdoptionMode =
       input.adoptionMode ?? (managed ? "managed" : "readonly_external");
-    const cwd = input.cwd ?? nonEmptyText(terminal?.cwd);
+    const cwd = input.cwd ?? nonEmptyText(terminal?.cwd) ?? foregroundCwd;
     const displayName = input.displayName ?? title ?? nonEmptyText(terminal?.name);
     const duty = input.duty ?? nonEmptyText(labels["mstar.duty"]);
     const repoKey = input.repoKey ?? nonEmptyText(labels.repo_display_name);
@@ -3729,7 +3731,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         report(`adopt external terminal lookup failed for ${address}`, cause);
       }
     }
-    const cwd = nonEmptyText(terminal?.cwd);
+    const cwd = nonEmptyText(terminal?.cwd) ?? nonEmptyText(detail.value.foreground?.cwd);
     const repoKey =
       nonEmptyText(labels.repo_display_name) ??
       (cwd !== undefined ? cwd.split(/[\\/]+/).filter((segment) => segment.length > 0).pop() : undefined);
@@ -3857,6 +3859,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         address,
         text: input.text,
         ...(input.onlyIfStatus !== undefined ? { onlyIfStatus: input.onlyIfStatus } : {}),
+        ...(identity.hcLabelSynced === true ? { expectedAlias: identity.alias } : {}),
+        ...(identity.cwd !== undefined && identity.cwd.length > 0
+          ? { expectedCwd: identity.cwd }
+          : {}),
       });
       if (!result.ok) return { ok: false, code: result.code };
       if (result.value.sent !== true) return { ok: false, code: "IO_FAILED" };

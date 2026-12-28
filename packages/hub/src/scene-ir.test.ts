@@ -342,6 +342,41 @@ describe("scene IR type shape", () => {
 });
 
 describe("buildFactorySceneIR", () => {
+  it("preserves optional collaboration actor fields when defined and omits them when undefined", () => {
+    const defined = actor("a1", {
+      alias: "mindcore",
+      duty: "PR 核验",
+      adoptionMode: "adopted_external",
+      isShellNoise: true,
+      agentKind: "omp",
+      workspaceLabel: "local",
+      hcLabelSynced: true,
+    });
+    const plain = actor("a2");
+    const built = scene({ actors: [defined, plain] });
+    expect(built.actors.find((item) => item.id === "a1")).toMatchObject({
+      alias: "mindcore",
+      duty: "PR 核验",
+      adoptionMode: "adopted_external",
+      isShellNoise: true,
+      agentKind: "omp",
+      workspaceLabel: "local",
+      hcLabelSynced: true,
+    });
+    const omitted = built.actors.find((item) => item.id === "a2");
+    for (const key of [
+      "alias",
+      "duty",
+      "adoptionMode",
+      "isShellNoise",
+      "agentKind",
+      "workspaceLabel",
+      "hcLabelSynced",
+    ]) {
+      expect(Object.hasOwn(omitted!, key), key).toBe(false);
+    }
+  });
+
   it("passes collaboration scene fields through only when provided", () => {
     const base = scene();
     expect("exchanges" in base).toBe(false);
