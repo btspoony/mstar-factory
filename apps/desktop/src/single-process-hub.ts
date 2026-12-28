@@ -150,12 +150,14 @@ import {
   type SceneEventInput,
   type SceneExchangeRecordIR,
   type SceneFactoryIR,
+  type SceneHarnessSummaryIR,
   type SceneMachineIR,
   type SceneMachineKind,
   type SceneMachineStatus,
   type SceneMemoryCandidateIR,
   type SceneMemoryIR,
   type SceneRefusalNoticeIR,
+  type SceneRepoRefIR,
   type SceneToolCallIR,
 } from "../../../packages/hub/src/scene-ir.ts";
 import {
@@ -364,6 +366,8 @@ interface SingleProcessHubOptions {
   readonly preferencesIo?: PreferencesIo;
   /** Defaults to true; false disables the track-2 unfiltered external capture consumer. */
   readonly externalExchangeCapture?: boolean;
+  /** Resolved `mstar-factory-mind` companion binary path; absent means `mcpBinaryAvailable: false`. */
+  readonly mcpBinaryPath?: string;
 }
 
 export type ActorIdentityView = ActorIdentity;
@@ -379,12 +383,14 @@ export interface UpsertActorIdentityRequest {
   readonly repoKey?: string;
   readonly cwd?: string;
   readonly role?: SceneActorRole;
+  readonly factoryId?: string;
 }
 
 export interface AdoptExternalActorRequest {
   readonly address: string;
   readonly alias?: string;
   readonly duty?: string;
+  readonly factoryId?: string;
 }
 
 export interface ListActorExchangesFilter {
@@ -652,9 +658,10 @@ function sceneActorFromTerminal(
 ): SceneActorIR {
   const labels = detail?.labels ?? {};
   const sessionRole = labels.session_role;
-  const factoryIdValue = nonEmptyText(labels.factory_id);
+  const labelFactoryId = nonEmptyText(labels.factory_id);
+  const factoryIdValue = labelFactoryId ?? nonEmptyText(identity?.factoryId);
   const managed =
-    factoryIdValue !== undefined ||
+    labelFactoryId !== undefined ||
     (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
   const address = terminal.address;
   const slash = address.indexOf("/");
@@ -696,7 +703,7 @@ function sceneActorFromTerminal(
     id: address,
     address,
     machineId,
-    ...(managed && factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+    ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
     ...(parentId !== undefined ? { parentId } : {}),
     kind: managed ? (sessionRole === "orche" ? "managed_orche" : "managed_subagent") : "external_hc",
     role: managed ? sceneActorRole(sessionRole) : "external",
@@ -736,6 +743,21 @@ function inboxPayloadMatchesCard(
     if (payload[key] === cardId) return true;
   }
   return false;
+}
+
+function targetAliasFromPayload(payload: Record<string, unknown> | null): string | undefined {
+  if (payload === null) return undefined;
+  const readAlias = (record: Record<string, unknown>): string | undefined => {
+    const raw = record.targetAlias ?? record.target_alias;
+    if (typeof raw !== "string") return undefined;
+    const normalized = normalizeAlias(raw);
+    return normalized.length > 0 ? normalized : undefined;
+  };
+  const direct = readAlias(payload);
+  if (direct !== undefined) return direct;
+  const nested = payload.payload;
+  if (typeof nested !== "object" || nested === null || Array.isArray(nested)) return undefined;
+  return readAlias(nested as Record<string, unknown>);
 }
 
 function extractReclaimProof(value: WorkerKill): ReclaimProofLike {
@@ -1393,6 +1415,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const outboxIngestors = new Map<FactoryId, OutboxIngestor>();
   const mountedRepos = new Map<string, AttachedRepo>();
   const repoFactories = new Map<string, string | null>();
+  /** Populated by harness snapshot refreshes; absent entries fall back to outbox counts. */
+  const harnessSummaryByFactory = new Map<string, SceneHarnessSummaryIR>();
   const reclaimProofs = new Map<string, ReclaimProofLike>();
   let store: Store = createStore();
   let episodes: ForemanEpisodeService | null = null;
@@ -1468,6 +1492,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
 
   const resolveDataDir = (): string | null =>
     options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
+
+  const resolveMcpBinaryStatus = (): { readonly available: boolean; readonly commandHint: string } => {
+    const configured = nonEmptyText(options.mcpBinaryPath);
+    const envPath = nonEmptyText(process.env["MSTAR_FACTORY_MIND_BIN"]);
+    const binary = configured ?? envPath;
+    return binary !== undefined
+      ? { available: true, commandHint: `${binary} mcp` }
+      : { available: false, commandHint: "mstar-factory-mind mcp" };
+  };
 
   const closeMindClient = async (client: MindcoreClientPort, label: string): Promise<void> => {
     try {
@@ -3430,10 +3463,17 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       });
     }
     const decisions: SceneDecisionIR[] = [];
+    const unacknowledgedOutboxByFactory = new Map<string, number>();
     if (handle !== null) {
       try {
         const inboxEvents = listInboxEvents(handle, { limit: 200 });
         for (const card of listUnacknowledgedOutboxCards(handle, 200)) {
+          if (card.factoryId !== null) {
+            unacknowledgedOutboxByFactory.set(
+              card.factoryId,
+              (unacknowledgedOutboxByFactory.get(card.factoryId) ?? 0) + 1,
+            );
+          }
           const inbox = inboxEvents.find((event) =>
             inboxPayloadMatchesCard(
               parseEventPayload(event.payloadJson),
@@ -3443,6 +3483,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             ),
           );
           const payload = inbox === undefined ? null : parseEventPayload(inbox.payloadJson);
+          const targetAlias = targetAliasFromPayload(payload);
           const deliverableRef = nonEmptyText(card.deliverableRef);
           const payloadPrRef =
             payload !== null && typeof payload.prRef === "string" ? nonEmptyText(payload.prRef) : undefined;
@@ -3466,6 +3507,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             createdMs: Number.isNaN(createdMs) ? 0 : createdMs,
             ...(bundleId !== undefined ? { bundleId } : {}),
             ...(prRef !== undefined ? { prRef } : {}),
+            source: "outbox",
+            ...(targetAlias !== undefined ? { targetAlias } : {}),
           });
         }
       } catch (cause) {
@@ -3481,6 +3524,28 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         report("scene snapshot repo mount read failed", cause);
       }
     }
+    const persistedMountByHandle = new Map(
+      repoMounts.map((mount) => [mount.repoHandle, mount] as const),
+    );
+    const reposForFactory = (factoryIdValue: string): readonly SceneRepoRefIR[] => {
+      const handles = new Set<string>();
+      for (const mount of repoMounts) {
+        if (mount.factoryId === factoryIdValue) handles.add(mount.repoHandle);
+      }
+      for (const [candidate, bound] of repoFactories) {
+        if (bound === factoryIdValue) handles.add(candidate);
+      }
+      return [...handles].sort().map((repoHandleValue) => {
+        const mountedRepo = mountedRepos.get(repoHandleValue);
+        const mount = persistedMountByHandle.get(repoHandleValue);
+        return {
+          repoHandle: repoHandleValue,
+          displayName: mountedRepo?.displayName ?? repoHandleValue,
+          defaultBranch: mountedRepo?.defaultBranch ?? "unknown",
+          ...(mount !== undefined ? { path: mount.path } : {}),
+        };
+      });
+    };
     const factories: SceneFactoryIR[] = factoriesList.map((factory) => {
       const factoryActors = actors.filter((actor) => actor.factoryId === factory.id);
       let repoHandle = repoMounts.find((mount) => mount.factoryId === factory.id)?.repoHandle;
@@ -3493,6 +3558,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       }
       const mounted = repoHandle !== undefined ? mountedRepos.get(repoHandle) : undefined;
+      const repos = reposForFactory(factory.id);
+      const harnessSummary: SceneHarnessSummaryIR = harnessSummaryByFactory.get(factory.id) ?? {
+        activeWorkflows: 0,
+        pendingBundleCount: 0,
+        pendingDecisionCount: unacknowledgedOutboxByFactory.get(factory.id) ?? 0,
+        updatedAtMs: generatedAtMs,
+        source: "fallback",
+      };
       return {
         id: factory.id,
         name: factory.name,
@@ -3505,9 +3578,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         ).length,
         pendingDecisionCount: decisions.filter((decision) => decision.factoryId === factory.id).length,
         takingOverCount: factoryActors.filter((actor) => actor.takingOver).length,
+        ...(repos.length > 0 ? { repos } : {}),
+        harnessSummary,
       };
     });
     const memories: SceneMemoryIR[] = [];
+    const mcpStatus = resolveMcpBinaryStatus();
     const addMemory = async (
       mind: MindcoreHandlePort | null,
       scope: "hub" | "factory",
@@ -3549,6 +3625,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               .map((record) => (record.summary ?? record.content).slice(0, 200)),
             candidates,
             liveConnected: true,
+            mcpBinaryAvailable: mcpStatus.available,
+            mcpCommandHint: mcpStatus.commandHint,
           });
           return;
         }
@@ -3601,6 +3679,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             .map((record) => (record.summary ?? record.content).slice(0, 200)),
           candidates,
           liveConnected: true,
+          mcpBinaryAvailable: mcpStatus.available,
+          mcpCommandHint: mcpStatus.commandHint,
         });
       } catch (cause) {
         report("scene snapshot mind read failed", cause);
@@ -3737,6 +3817,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ...(repoKey !== undefined ? { repoKey } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       role,
+      ...(input.factoryId !== undefined ? { factoryId: input.factoryId } : {}),
       hcLabelSynced: false,
       liveAddresses,
       shellNoise,
@@ -3833,6 +3914,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ...(repoKey !== undefined ? { repoKey } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
       role: sceneActorRoleOrExternal(sessionRole),
+      ...(input.factoryId !== undefined ? { factoryId: input.factoryId } : {}),
     });
     return upserted;
   };

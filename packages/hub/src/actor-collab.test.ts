@@ -407,6 +407,86 @@ describe("actor identity schema and alias registry", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("migrates a legacy actor_identities table with factory_id and persists factoryId across restarts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "actor-collab-factory-"));
+    const path = join(dir, "hub-state.sqlite");
+    const openDb = (): LeaseDb => {
+      const connection = openStore(path);
+      const db: LeaseDb = { path, connection, close: () => connection.close() };
+      ensureActorCollabSchema(db);
+      return db;
+    };
+    try {
+      const legacy = openStore(path);
+      legacy.exec(`
+        CREATE TABLE actor_identities (
+          actor_id        TEXT PRIMARY KEY,
+          address         TEXT,
+          alias           TEXT NOT NULL UNIQUE,
+          display_name    TEXT,
+          duty            TEXT,
+          adoption_mode   TEXT NOT NULL,
+          machine_id      TEXT,
+          repo_key        TEXT,
+          cwd             TEXT,
+          role            TEXT,
+          binding_key     TEXT,
+          last_address    TEXT,
+          hc_label_synced INTEGER NOT NULL DEFAULT 0,
+          updated_at      INTEGER NOT NULL
+        )`);
+      legacy
+        .prepare(
+          "INSERT INTO actor_identities (actor_id, alias, adoption_mode, updated_at) VALUES (?, ?, ?, ?)",
+        )
+        .run("t1", "legacy", "adopted_external", 1);
+      legacy.close();
+
+      const first = openDb();
+      try {
+        ensureActorCollabSchema(first);
+        expect(findActorIdentityForActor(first, "t1")?.factoryId).toBeUndefined();
+        const created = upsertActorIdentityRow(first, {
+          actorId: "t2",
+          alias: "ext",
+          adoptionMode: "adopted_external",
+          factoryId: "factory-a",
+          now: 10,
+        });
+        expect(created.ok).toBe(true);
+        if (created.ok) {
+          expect(created.identity.factoryId).toBe("factory-a");
+        }
+        const preserved = upsertActorIdentityRow(first, {
+          actorId: "t2",
+          duty: "watcher",
+          adoptionMode: "adopted_external",
+          now: 20,
+        });
+        expect(preserved.ok).toBe(true);
+        if (preserved.ok) {
+          expect(preserved.identity.factoryId).toBe("factory-a");
+          expect(preserved.identity.duty).toBe("watcher");
+        }
+      } finally {
+        first.close();
+      }
+
+      const restarted = openDb();
+      try {
+        expect(findActorIdentityForActor(restarted, "t2")?.factoryId).toBe("factory-a");
+        expect(listActorIdentityRows(restarted).find((row) => row.actorId === "t2")?.factoryId).toBe(
+          "factory-a",
+        );
+        expect(listActorIdentityRows(restarted).find((row) => row.actorId === "t1")?.factoryId).toBeUndefined();
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("actor exchanges", () => {

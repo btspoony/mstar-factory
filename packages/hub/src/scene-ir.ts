@@ -112,6 +112,21 @@ export interface SceneActorIR {
   readonly hcLabelSynced?: boolean;
 }
 
+export interface SceneRepoRefIR {
+  readonly repoHandle: string;
+  readonly displayName: string;
+  readonly defaultBranch: string;
+  readonly path?: string;
+}
+
+export interface SceneHarnessSummaryIR {
+  readonly activeWorkflows: number;
+  readonly pendingBundleCount: number;
+  readonly pendingDecisionCount: number;
+  readonly updatedAtMs: number;
+  readonly source: "snapshot" | "fallback";
+}
+
 export interface SceneFactoryIR {
   readonly id: string;
   readonly name: string;
@@ -121,6 +136,8 @@ export interface SceneFactoryIR {
   readonly activeActorCount: number;
   readonly pendingDecisionCount: number;
   readonly takingOverCount: number;
+  readonly repos?: readonly SceneRepoRefIR[];
+  readonly harnessSummary?: SceneHarnessSummaryIR;
 }
 
 export interface SceneDecisionOptionIR {
@@ -142,6 +159,8 @@ export interface SceneDecisionIR {
   readonly prRef?: string;
   readonly key?: string;
   readonly revision?: string | number;
+  readonly source?: "outbox" | "alarm" | "mstar_view";
+  readonly targetAlias?: string;
 }
 
 export interface SceneMemoryCandidateIR {
@@ -165,6 +184,8 @@ export interface SceneMemoryIR {
   readonly notes: readonly string[];
   readonly candidates: readonly SceneMemoryCandidateIR[];
   readonly liveConnected: boolean;
+  readonly mcpBinaryAvailable?: boolean;
+  readonly mcpCommandHint?: string;
 }
 
 export interface SceneSummaryIR {

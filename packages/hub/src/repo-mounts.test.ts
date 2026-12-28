@@ -142,4 +142,17 @@ describe("repo mounts", () => {
       expect(handles(db, "factory-1")).toEqual(["repo_m", "repo_z", "repo_a"]);
     });
   });
+
+  it("binds multiple repositories to one factory and keeps the remaining mounts after one detaches", () => {
+    withDb((db) => {
+      mount(db, "repo_one", { factoryId: "factory-1", now: 1_000 });
+      mount(db, "repo_two", { factoryId: "factory-1", now: 2_000 });
+      mount(db, "repo_other", { factoryId: "factory-2", now: 3_000 });
+
+      expect(handles(db, "factory-1")).toEqual(["repo_one", "repo_two"]);
+      expect(deleteRepoMount(db, "repo_one")).toBe(true);
+      expect(handles(db, "factory-1")).toEqual(["repo_two"]);
+      expect(handles(db, "factory-2")).toEqual(["repo_other"]);
+    });
+  });
 });

@@ -8325,3 +8325,160 @@ test("upsertActorIdentity maps alias conflicts and invalid input and listActorEx
     db.close();
   }
 });
+
+test("getSceneSnapshot projects multi-repo, harnessSummary, outbox source/targetAlias, MCP status and shared factoryId across restart", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const nowMs = 77_000;
+    const repoA: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa", displayName: "alpha-repo", defaultBranch: "main" };
+    const repoB: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_bbbbbbbbbbbbbbbb", displayName: "beta-repo", defaultBranch: "develop" };
+    const repoUnbound: AttachedRepo = { ...ATTACHED_REPO, repoHandle: "repo_cccccccccccccccc", displayName: "unbound-repo" };
+    let factoryIdValue = "";
+    const fake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: path.includes("alpha") ? repoA : path.includes("beta") ? repoB : repoUnbound,
+      }),
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [
+            { address: "local/t1", name: "managed-orche", agent: "omp", cwd: "/repos/alpha", state: "live", status: "working" },
+            { address: "local/t2", name: "adopted-orche", agent: "omp", cwd: "/repos/alpha", state: "live", status: "idle" },
+          ],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: { cwd: "/repos/alpha" },
+          labels: address === "local/t1" ? { factory_id: factoryIdValue, session_role: "orche" } : {},
+          keep: true,
+          title: address === "local/t1" ? "managed-orche" : "adopted-orche",
+        },
+      }),
+    });
+    const first = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      now: () => nowMs,
+      hubMind: fakeMindcoreHandle("hub"),
+      factoryMindFor: () => null,
+    });
+    const created = await first.createFactory("Alpha");
+    expect(created).not.toBeNull();
+    factoryIdValue = created!.id;
+    expect((await first.attachRepo("/repos/alpha", created!.id)).ok).toBe(true);
+    expect((await first.attachRepo("/repos/beta", created!.id)).ok).toBe(true);
+    expect((await first.attachRepo("/repos/unbound")).ok).toBe(true);
+
+    const adopted = await first.adoptExternalActor?.({
+      address: "local/t2",
+      alias: "adopted-orche",
+      factoryId: created!.id,
+    });
+    expect(adopted).toMatchObject({ ok: true, value: { factoryId: created!.id, adoptionMode: "adopted_external" } });
+    const upserted = await first.upsertActorIdentity?.({
+      address: "local/t3",
+      alias: "named-orche",
+      factoryId: created!.id,
+    });
+    expect(upserted).toMatchObject({ ok: true, value: { factoryId: created!.id } });
+
+    appendOutboxCard(shared, {
+      cardId: "card-repo-a",
+      factoryId: created!.id,
+      tier: "L2",
+      conclusion: "Approve release?",
+      body: "All checks green.",
+      now: nowMs,
+    });
+    enqueueInboxEvent(shared, {
+      dedupeKey: "card-repo-a",
+      sessionKey: "main",
+      factoryId: created!.id,
+      source: "worker",
+      eventType: "decision.required",
+      tier: "L2",
+      payload: { card_id: "card-repo-a", targetAlias: "@Orche-Lead" },
+      now: nowMs,
+    });
+    appendOutboxCard(shared, {
+      cardId: "card-repo-b",
+      factoryId: created!.id,
+      tier: "L2",
+      conclusion: "Second pending item",
+      body: "Pending.",
+      now: nowMs,
+    });
+    appendOutboxCard(shared, {
+      cardId: "card-acked",
+      factoryId: created!.id,
+      tier: "L2",
+      conclusion: "Already handled",
+      body: "Handled.",
+      now: nowMs,
+    });
+    expect(acknowledgeOutboxCard(shared, "card-acked", nowMs + 1)).toBe(true);
+
+    const firstScene = await first.getSceneSnapshot?.();
+    const factoryScene = firstScene?.factories.find((factory) => factory.id === created!.id);
+    expect(factoryScene?.repos).toEqual([
+      { repoHandle: repoA.repoHandle, displayName: "alpha-repo", defaultBranch: "main", path: "/repos/alpha" },
+      { repoHandle: repoB.repoHandle, displayName: "beta-repo", defaultBranch: "develop", path: "/repos/beta" },
+    ]);
+    expect(factoryScene?.harnessSummary).toEqual({
+      activeWorkflows: 0,
+      pendingBundleCount: 0,
+      pendingDecisionCount: 2,
+      updatedAtMs: nowMs,
+      source: "fallback",
+    });
+    const withAlias = firstScene?.decisions.find((decision) => decision.id === "card-repo-a");
+    expect(withAlias).toMatchObject({ source: "outbox", targetAlias: "orche-lead" });
+    const withoutAlias = firstScene?.decisions.find((decision) => decision.id === "card-repo-b");
+    expect(withoutAlias).toMatchObject({ source: "outbox" });
+    expect(Object.hasOwn(withoutAlias!, "targetAlias")).toBe(false);
+    const hubMemory = firstScene?.memories.find((memory) => memory.scope === "hub");
+    expect(hubMemory).toMatchObject({ mcpBinaryAvailable: false, mcpCommandHint: "mstar-factory-mind mcp" });
+    const managedActor = firstScene?.actors.find((actor) => actor.id === "local/t1");
+    const adoptedActor = firstScene?.actors.find((actor) => actor.id === "local/t2");
+    expect(managedActor).toMatchObject({ factoryId: created!.id, kind: "managed_orche", role: "orche" });
+    expect(adoptedActor).toMatchObject({ factoryId: created!.id, adoptionMode: "adopted_external" });
+    expect(managedActor?.factoryId).toBe(adoptedActor?.factoryId);
+    expect(Array.isArray(firstScene?.exchanges)).toBe(true);
+    expect(Array.isArray(firstScene?.recentExchanges)).toBe(true);
+    expect(firstScene?.hcLabelSyncEnabled).toBe(true);
+    await first.dispose();
+
+    const second = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      now: () => nowMs,
+      hubMind: fakeMindcoreHandle("hub"),
+      factoryMindFor: () => null,
+      mcpBinaryPath: "/opt/mind/mstar-factory-mind",
+    });
+    const secondScene = await second.getSceneSnapshot?.();
+    const persistedAdopted = secondScene?.actors.find((actor) => actor.id === "local/t2");
+    expect(persistedAdopted).toMatchObject({
+      factoryId: created!.id,
+      adoptionMode: "adopted_external",
+      alias: "adopted-orche",
+    });
+    const persistedManaged = secondScene?.actors.find((actor) => actor.id === "local/t1");
+    expect(persistedManaged?.factoryId).toBe(persistedAdopted?.factoryId);
+    expect(secondScene?.memories.find((memory) => memory.scope === "hub")).toMatchObject({
+      mcpBinaryAvailable: true,
+      mcpCommandHint: "/opt/mind/mstar-factory-mind mcp",
+    });
+    expect(listActorIdentityRows(shared).find((row) => row.actorId === "local/t3")?.factoryId).toBe(created!.id);
+    await second.dispose();
+  } finally {
+    db.close();
+  }
+});
