@@ -531,8 +531,17 @@ test("exchange_observed updates the canvas in place without resetting pan, zoom 
   const logBefore = app.texts("id:action-log").join("|");
   expect(viewportBefore).toContain("zoom 112%");
 
-  await app.press("id:btn-emit-exchange");
+  // Resting pair capsule is a numeric dot; activation flips it to active and reveals the topic.
   const pairKey = "a-orche::a-taking";
+  const activePill = `id:${collabPillTestID(pairKey)}`;
+  expect(app.count("id:scene-collab-topic-a-orche-a-taking")).toBe(0);
+  expect(app.accessibility(activePill)?.value).toBe("resting");
+  const restingPillText = app.texts(activePill).join(" ").trim();
+  expect(restingPillText).toBe("5");
+  expect(restingPillText).not.toContain("⇄");
+  expect(restingPillText).not.toContain("→");
+
+  await app.press("id:btn-emit-exchange");
   await app.waitUntil(() => {
     const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
     return text.includes("pulseCount=1") && text.includes("pulseNode=1") && text.includes(pairKey);
@@ -546,7 +555,13 @@ test("exchange_observed updates the canvas in place without resetting pan, zoom 
   expect((/arrows=([^;]*)/.exec(activeSummary)?.[1] ?? "").split(",")).toContain(pairKey);
   expect((/topics=([^;]*)/.exec(activeSummary)?.[1] ?? "").split(",")).toContain(pairKey);
   expect(app.shows("id:scene-collab-topic-a-orche-a-taking")).toBe(true);
+  expect(app.accessibility(activePill)?.value).toBe("active");
+  expect(app.texts("id:scene-collab-topic-a-orche-a-taking").join(" ")).toContain("⇄ 异常接管协作同步");
   expect(app.texts(`id:${collabPillTestID(pairKey)}`).join(" ")).toContain("异常接管协作同步");
+  const activePillBox = app.layout(activePill)!;
+  for (const id of FOREMAN_IDS) {
+    expect(rectsOverlap(activePillBox, app.layout(`id:scene-actor-${id}`)!)).toBe(false);
+  }
 
   // The canvas subtree was not remounted: viewport, selection and zoom log stay intact.
   expect(app.accessibility("id:scene-canvas-viewport")?.value).toBe(viewportBefore);
@@ -1045,6 +1060,24 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   expect(app.layout("id:scene-minimap-canvas")?.width).toBeCloseTo(198, 0);
   expect(app.layout("id:scene-minimap-canvas")?.height).toBeCloseTo(110, 0);
 
+  // Resting collaboration capsules are micro numeric dots only; no topic text or direction arrows.
+  expect(countTestIdsWithPrefix(app.layoutTree(), "scene-collab-topic-")).toBe(0);
+  const restingPills: readonly (readonly [string, string])[] = [
+    ["a-mind::a-orche", "4"],
+    ["a-mini::a-orche", "3"],
+    ["a-hub::a-taking", "2"],
+    ["a-orche::a-taking", "5"],
+    ["a-hub::a-mini", "1"],
+  ];
+  for (const [key, count] of restingPills) {
+    const pillId = `id:${collabPillTestID(key)}`;
+    expect(app.accessibility(pillId)?.value).toBe("resting");
+    const restingText = app.texts(pillId).join(" ").trim();
+    expect(restingText).toBe(count);
+    expect(restingText).not.toContain("⇄");
+    expect(restingText).not.toContain("→");
+  }
+
   const worldNode = findLayoutNode(app.layoutTree(), "scene-canvas-world")!;
   const crossIdx = worldNode.children.findIndex((node) => node.testID === "scene-cross-zone-edges");
   const gridIdx = worldNode.children.findIndex((node) => node.testID === "scene-zones-grid");
@@ -1061,6 +1094,18 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
     // Pure headless engines draw no pixels; --target macos --headless draws real PNGs.
     if (!String(error).includes("needs a real platform")) throw error;
   }
+
+  // Hover expands the topic capsule and must clear every card bounding box; other capsules stay numeric.
+  const hoveredPill = `id:${collabPillTestID("a-mind::a-orche")}`;
+  await app.hover(hoveredPill);
+  await app.waitUntil(() => app.shows("id:scene-collab-topic-a-mind-a-orche"), { timeout: 5000 });
+  expect(app.accessibility(hoveredPill)?.value).toBe("active");
+  expect(app.texts("id:scene-collab-topic-a-mind-a-orche").join(" ")).toContain("⇄ 检索快照进度同步");
+  const expandedPillBox = app.layout(hoveredPill)!;
+  for (const id of FOREMAN_IDS) {
+    expect(rectsOverlap(expandedPillBox, app.layout(`id:scene-actor-${id}`)!)).toBe(false);
+  }
+  expect(app.texts(`id:${collabPillTestID("a-hub::a-mini")}`).join(" ").trim()).toBe("1");
 });
 
 function labelRectAt(point: Point, width: number, height: number): Rect {
@@ -1474,7 +1519,8 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
   expect(gap).toBeGreaterThanOrEqual(LEVEL1_CHILD_GAP_X);
   const arcMid = pointAt(model.internalArcs[0]!.route, 0.5);
   expect(arcMid.y).toBeGreaterThan(m1Rect.y + m1Rect.height / 2 + 12);
-  const innerLabelBox = labelRectAt(model.internalArcs[0]!.labelPoint, COLLAB_PILL_RESTING_WIDTH, COLLAB_PILL_HEIGHT);
+  const innerLabelBox = labelRectAt(model.internalArcs[0]!.labelPoint, model.internalArcs[0]!.labelWidth, COLLAB_PILL_HEIGHT);
+  expect(model.internalArcs[0]!.labelWidth).toBeGreaterThan(COLLAB_PILL_RESTING_WIDTH);
   for (const card of Object.values(model.rects)) {
     expect(rectsOverlap(innerLabelBox, card)).toBe(false);
   }
@@ -1547,7 +1593,12 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
   expect(internalValue).toContain("a-blocked::a-worker");
   const innerPillId = `id:${collabPillTestID("a-blocked::a-worker")}`;
   expect(app.shows(innerPillId)).toBe(true);
-  expect(app.texts(innerPillId).join(" ")).toContain("3");
+  const innerRestingText = app.texts(innerPillId).join(" ").trim();
+  expect(innerRestingText).toBe("3");
+  expect(innerRestingText).not.toContain("⇄");
+  expect(innerRestingText).not.toContain("→");
+  expect(app.accessibility(innerPillId)?.value).toBe("resting");
+  expect(app.count("id:scene-collab-topic-a-blocked-a-worker")).toBe(0);
   const stageBox = app.layout("id:scene-subcanvas-stage")!;
   const childCardsAtRuntime: Rect[] = ["a-worker", "a-blocked", "a-verify"].map((id) => worldRect(app, `scene-actor-${id}`, stageBox));
   childCardsAtRuntime.sort((a, b) => a.x - b.x);
@@ -1555,6 +1606,13 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
     .toBeGreaterThanOrEqual(LEVEL1_CHILD_GAP_X - 1);
   await app.press(innerPillId);
   await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-blocked::a-worker"), { timeout: 5000 });
+  await app.waitUntil(() => app.shows("id:scene-collab-topic-a-blocked-a-worker"), { timeout: 5000 });
+  expect(app.accessibility(innerPillId)?.value).toBe("active");
+  expect(app.texts("id:scene-collab-topic-a-blocked-a-worker").join(" ")).toContain("⇄ 配色方案核验同步");
+  const expandedInnerPill = app.layout(innerPillId)!;
+  for (const id of ["a-worker", "a-blocked", "a-verify", "a-orche"]) {
+    expect(rectsOverlap(expandedInnerPill, app.layout(`id:scene-actor-${id}`)!)).toBe(false);
+  }
 
   // Whole external port chip opens onSelectExchange without leaving the sub-canvas; no jump button.
   expect(app.shows("id:scene-external-ports")).toBe(true);
@@ -1730,7 +1788,7 @@ test("populated multi-machine fixture keeps labels clear of all cards and endpoi
       expect(pathIntersectsRect(model.route, expandRect(card, SAFE_MARGIN))).toBe(false);
     }
 
-    const labelBox = labelRectAt(model.labelPoint, COLLAB_PILL_RESTING_WIDTH, COLLAB_PILL_HEIGHT);
+    const labelBox = labelRectAt(model.labelPoint, model.labelWidth, COLLAB_PILL_HEIGHT);
     const overlaps = cardOverlaps(labelBox, cards);
     labelCardIntersections += overlaps.length;
     expect(overlaps).toEqual([]);

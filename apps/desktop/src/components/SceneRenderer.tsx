@@ -24,10 +24,13 @@ import type {
 } from "./scene-ir-contract";
 import {
   BUS_CORNER_RADIUS,
+  SAFE_MARGIN,
   chooseFacingPorts,
   expandRect,
+  pathIntersectsRect,
   placeRouteLabel,
   pointAt,
+  rectsOverlap,
   routeOrthogonalBus,
   routeSmoothArc,
   spreadSidePorts,
@@ -754,9 +757,22 @@ export function buildCollabArcModels(input: {
   const routeNodes = Object.entries(input.rects).map(([id, rect]) => ({ id, rect }));
   const labelObstacles = allCards.map((rect) => expandRect(rect, 4));
   const placedLabels: Rect[] = [];
+  const labelFits = (point: Point, width: number): boolean => {
+    const box = { x: point.x - width / 2, y: point.y - COLLAB_PILL_HEIGHT / 2, width, height: COLLAB_PILL_HEIGHT };
+    for (const obstacle of labelObstacles) if (rectsOverlap(box, obstacle)) return false;
+    for (const other of placedLabels) if (rectsOverlap(box, other)) return false;
+    return true;
+  };
+  const routeClearsCards = (route: RouteGeometry, pair: SceneExchangePairIR): boolean => {
+    for (const [id, rect] of Object.entries(input.rects)) {
+      if (id === pair.actorAId || id === pair.actorBId) continue;
+      if (pathIntersectsRect(route, expandRect(rect, SAFE_MARGIN))) return false;
+    }
+    return true;
+  };
 
   const bowDown = input.bowDown ?? 0;
-  return pairs.map((pair, index) => {
+  const routes = pairs.map((pair, index) => {
     const baseRoute = routeSmoothArc({
       id: collabPairKey(pair.actorAId, pair.actorBId),
       fromRect: input.rects[pair.actorAId]!,
@@ -767,44 +783,85 @@ export function buildCollabArcModels(input: {
       kind: pair.crossSpace ? "cross_machine" : "collab",
       sideSlots: slotsByLink[index]!,
     });
-    const route =
-      bowDown > 0 &&
-      baseRoute.kind === "bezier" &&
-      (baseRoute.fromSide === "left" || baseRoute.fromSide === "right") &&
-      (baseRoute.toSide === "left" || baseRoute.toSide === "right") &&
-      Math.abs(baseRoute.from.y - baseRoute.to.y) < 1
-        ? bowHorizontalRoute(baseRoute, bowDown)
-        : baseRoute;
     const topic = collabPairTopic(pair);
     const labelWidth = Math.max(96, Math.min(220, 64 + topic.length * 10));
+    const horizontal =
+      baseRoute.kind === "bezier" &&
+      (baseRoute.fromSide === "left" || baseRoute.fromSide === "right") &&
+      (baseRoute.toSide === "left" || baseRoute.toSide === "right");
+    const midpoint = horizontal && bowDown > 0
+      ? { x: (baseRoute.from.x + baseRoute.to.x) / 2, y: (baseRoute.from.y + baseRoute.to.y) / 2 + 0.75 * bowDown }
+      : pointAt(baseRoute, 0.5);
+    return { pair, baseRoute, labelWidth, horizontal, midpoint };
+  });
+  const placements: Array<{ readonly route: RouteGeometry; readonly point: Point; readonly t: number } | undefined> =
+    routes.map(() => undefined);
+  const remember = (index: number, route: RouteGeometry, point: Point, t: number) => {
+    placements[index] = { route, point, t };
+    placedLabels.push({
+      x: point.x - routes[index]!.labelWidth / 2,
+      y: point.y - COLLAB_PILL_HEIGHT / 2,
+      width: routes[index]!.labelWidth,
+      height: COLLAB_PILL_HEIGHT,
+    });
+  };
+
+  // Pass 1: base-route midpoints; cheap and keeps most expanded topic capsules off cards.
+  routes.forEach((entry, index) => {
+    if (!labelFits(entry.midpoint, entry.labelWidth)) return;
+    const route = entry.horizontal && bowDown > 0 ? bowHorizontalRoute(entry.baseRoute, bowDown) : entry.baseRoute;
+    remember(index, route, entry.midpoint, 0.5);
+  });
+
+  // Pass 2: short horizontal arcs bow vertically so wide active capsules clear neighbouring cards.
+  routes.forEach((entry, index) => {
+    if (placements[index] !== undefined) return;
+    if (entry.horizontal) {
+      const baseMid = { x: (entry.baseRoute.from.x + entry.baseRoute.to.x) / 2, y: (entry.baseRoute.from.y + entry.baseRoute.to.y) / 2 };
+      for (let bow = bowDown > 0 ? bowDown + 16 : 16; bow <= 240; bow += 16) {
+        let placed = false;
+        for (const direction of [1, -1]) {
+          const candidate = bowHorizontalRoute(entry.baseRoute, direction * bow);
+          const point = { x: baseMid.x, y: baseMid.y + 0.75 * direction * bow };
+          if (!labelFits(point, entry.labelWidth)) continue;
+          if (!routeClearsCards(candidate, entry.pair)) continue;
+          remember(index, candidate, point, 0.5);
+          placed = true;
+          break;
+        }
+        if (placed) break;
+      }
+    }
+    if (placements[index] !== undefined) return;
+    const fallbackRoute =
+      entry.horizontal && bowDown > 0 ? bowHorizontalRoute(entry.baseRoute, bowDown) : entry.baseRoute;
     const placement = placeRouteLabel(
-      route,
-      { width: COLLAB_PILL_RESTING_WIDTH, height: COLLAB_PILL_HEIGHT },
+      fallbackRoute,
+      { width: entry.labelWidth, height: COLLAB_PILL_HEIGHT },
       labelObstacles,
       placedLabels,
     );
-    placedLabels.push({
-      x: placement.point.x - COLLAB_PILL_RESTING_WIDTH / 2,
-      y: placement.point.y - COLLAB_PILL_HEIGHT / 2,
-      width: COLLAB_PILL_RESTING_WIDTH,
-      height: COLLAB_PILL_HEIGHT,
-    });
-    const reverse = pair.latestDirection === "b_to_a";
-    const rawAngle = tangentAngleAt(route, reverse ? 0 : 1) + (reverse ? Math.PI : 0);
+    remember(index, fallbackRoute, placement.point, placement.t);
+  });
+
+  return routes.map((entry, index) => {
+    const placement = placements[index]!;
+    const reverse = entry.pair.latestDirection === "b_to_a";
+    const rawAngle = tangentAngleAt(placement.route, reverse ? 0 : 1) + (reverse ? Math.PI : 0);
     const arrowAngle = Math.atan2(Math.sin(rawAngle), Math.cos(rawAngle));
     return {
-      pair,
-      pairKey: collabPairKey(pair.actorAId, pair.actorBId),
-      fromActorId: pair.actorAId,
-      toActorId: pair.actorBId,
-      route,
+      pair: entry.pair,
+      pairKey: collabPairKey(entry.pair.actorAId, entry.pair.actorBId),
+      fromActorId: entry.pair.actorAId,
+      toActorId: entry.pair.actorBId,
+      route: placement.route,
       labelPoint: placement.point,
       labelT: placement.t,
-      labelWidth,
-      arrowPoint: pointAt(route, reverse ? 0 : 1),
+      labelWidth: entry.labelWidth,
+      arrowPoint: pointAt(placement.route, reverse ? 0 : 1),
       arrowAngle,
       reverse,
-      crossSpace: pair.crossSpace,
+      crossSpace: entry.pair.crossSpace,
     };
   });
 }
