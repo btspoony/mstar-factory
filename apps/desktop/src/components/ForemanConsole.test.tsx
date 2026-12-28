@@ -1249,6 +1249,51 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
   expect(decisionBody).not.toContain("#42");
 });
 
+test("ForemanConsole sceneRendererId swaps themes via registerSceneRenderer with full v0.8 IR and restores default on unregister", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1360,
+    height: 860,
+    storage: { "mstar.w2.sceneRendererId": "w2-v08-theme-swap" },
+  });
+  await app.waitUntil(() => app.shows("id:w2-v08-custom-theme"), { timeout: 15000 });
+  expect(app.count("id:scene-dashboard")).toBe(0);
+  expect(app.texts("id:w2-theme-registry-probe").join("")).toContain("w2-v08-theme-swap:w2-v08-theme-swap");
+
+  const initial = JSON.parse(app.texts("id:w2-v08-custom-payload").join(""));
+  expect(initial.ir.factories[0].repos).toEqual([
+    { repoHandle: "repo-core", displayName: "core-app", defaultBranch: "main", path: "/work/core" },
+    { repoHandle: "repo-ui", displayName: "ui-app", defaultBranch: "feat/ui", path: "/work/ui" },
+  ]);
+  expect(initial.ir.factories[0].harnessSummary).toEqual({
+    activeWorkflows: 2, pendingBundleCount: 3, pendingDecisionCount: 1,
+    updatedAtMs: 1_735_193_000_000, source: "snapshot",
+  });
+  expect(initial.ir.memories[0].mcpBinaryAvailable).toBe(true);
+  expect(initial.ir.memories[0].mcpCommandHint).toBe("mstar-mcp --serve");
+  expect(initial.ir.decisions[0].source).toBe("outbox");
+  expect(initial.ir.decisions[0].targetAlias).toBe("@chief-v08");
+  for (const actionType of Object.values(initial.actionTypes)) expect(actionType).toBe("function");
+  expect(initial.detailMode).toBe(false);
+
+  await app.press("id:harness-emit-v08-event");
+  await app.waitUntil(() => {
+    const text = app.texts("id:w2-v08-custom-payload").join("");
+    return text.includes("ev-v08-swap") && text.includes("chief_route");
+  }, { timeout: 10000 });
+  const withEvent = JSON.parse(app.texts("id:w2-v08-custom-payload").join(""));
+  expect(withEvent.events).toContainEqual({
+    id: "ev-v08-swap", kind: "exchange_observed", exchangeKind: "report", protocol: "chief_route",
+  });
+
+  await app.press("id:w2-unregister-theme");
+  await app.waitUntil(
+    () => app.shows("id:scene-dashboard") && app.texts("id:w2-theme-registry-probe").join("") === "default:factory-soft-dashboard",
+    { timeout: 15000 },
+  );
+  expect(app.count("id:w2-v08-custom-theme")).toBe(0);
+});
+
 test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline and captures PNG", async () => {
   const app = await open(ENTRY, {
     platform: "macos",

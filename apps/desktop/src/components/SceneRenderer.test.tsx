@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
+import * as sceneRendererModule from "./SceneRenderer";
 import {
   COLLAB_ACTIVE_STROKE_WIDTH,
   COLLAB_DIM_ARC_OPACITY,
@@ -1554,6 +1555,106 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
     }
   }
   expect(narrow.height).toBeGreaterThan(narrow.ports.y + narrow.ports.height);
+});
+
+test("I-000424 Level 1 narrow widths never overlap and buses/arcs clear memory and external-port boxes", () => {
+  const actors: SceneActorIR[] = [
+    buildActor("f1", { alias: "alpha", duty: "主线编排", factoryId: "fac-1" }),
+    ...["pm", "mgr", "drt", "pm", "mgr"].map((role, index) =>
+      buildActor(`c${index}`, {
+        parentId: "f1",
+        kind: "managed_subagent",
+        role: role as SceneActorIR["role"],
+        title: `子任务 ${index}`,
+        factoryId: "fac-1",
+      }),
+    ),
+    ...Array.from({ length: 7 }, (_, index) =>
+      buildActor(`peer-${index}`, { alias: `ext${index}`, duty: `外部协作 ${index}`, machineId: "mini" }),
+    ),
+  ];
+  const mkPair = (a: string, b: string): SceneExchangePairIR => ({
+    pairKey: `${a}::${b}`, actorAId: a, actorBId: b, count: 2, bidirectional: true,
+    latestDirection: "a_to_b", latestAtMs: 1, latestKind: "sync", latestSummary: "同步进度", crossSpace: false,
+  });
+  const ir: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 1000,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{ id: "fac-1", name: "fac-1", activeActorCount: 6, pendingDecisionCount: 0, takingOverCount: 0 }],
+    actors,
+    exchanges: [
+      mkPair("c0", "c1"), mkPair("c2", "c3"), mkPair("c1", "c4"),
+      ...Array.from({ length: 7 }, (_, index) => mkPair("f1", `peer-${index}`)),
+    ],
+    decisions: [],
+    memories: [{
+      scope: "factory", factoryId: "fac-1", label: "fac-1", rev: 2, rememberedCount: 4, pendingCount: 0,
+      notes: [], candidates: [], liveConnected: true,
+    }],
+    summary: { ...EMPTY_SUMMARY, runningActors: 6 },
+  };
+
+  for (const width of [520, 606, 780]) {
+    const model = buildLevel1Model(ir, "f1", width)!;
+    expect(model).not.toBeNull();
+    expect(model.memory).not.toBeNull();
+    expect(model.externalPorts).toHaveLength(7);
+    expect(model.layout.ports.height).toBeGreaterThan(168);
+    expect(model.internalArcs.length).toBeGreaterThan(0);
+
+    const sideBoxes = [model.layout.memory, model.layout.ports];
+    const boxes = [model.layout.parent, ...sideBoxes, ...Object.values(model.layout.children)];
+    for (const box of boxes) {
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+    }
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        expect(rectsOverlap(expandRect(boxes[i]!, 10), boxes[j]!)).toBe(false);
+      }
+    }
+    if (width < 640) {
+      expect(model.layout.memory.y).toBeGreaterThanOrEqual(model.layout.parent.y + model.layout.parent.height);
+      expect(model.layout.ports.y).toBeGreaterThanOrEqual(model.layout.memory.y + model.layout.memory.height);
+    }
+
+    for (const bus of model.buses) {
+      expect(bus.route.kind).toBe("orthogonal_bus");
+      for (const sideBox of sideBoxes) {
+        expect(pathIntersectsRect(bus.route, sideBox)).toBe(false);
+        expect(pathIntersectsRect(bus.route, expandRect(sideBox, SAFE_MARGIN))).toBe(false);
+      }
+      for (const [id, card] of Object.entries(model.rects)) {
+        if (id === model.parent.id || id === bus.childId) continue;
+        expect(pathIntersectsRect(bus.route, expandRect(card, SAFE_MARGIN))).toBe(false);
+      }
+    }
+    for (const arc of model.internalArcs) {
+      for (const sideBox of sideBoxes) {
+        expect(pathIntersectsRect(arc.route, sideBox)).toBe(false);
+        expect(pathIntersectsRect(arc.route, expandRect(sideBox, SAFE_MARGIN))).toBe(false);
+      }
+    }
+    for (const count of [0, 1, 3, 5, 7]) {
+      const layout = level1Layout(Array.from({ length: count }, (_, i) => `kid-${i}`), width, 7);
+      const layoutBoxes = [layout.parent, layout.memory, layout.ports, ...Object.values(layout.children)];
+      for (const box of layoutBoxes) {
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width);
+      }
+      for (let i = 0; i < layoutBoxes.length; i += 1) {
+        for (let j = i + 1; j < layoutBoxes.length; j += 1) {
+          expect(rectsOverlap(expandRect(layoutBoxes[i]!, 10), layoutBoxes[j]!)).toBe(false);
+        }
+      }
+    }
+  }
+});
+
+test("SceneRenderer pure-IR import boundary exposes no runtime/hub bridge bindings", () => {
+  for (const forbidden of ["SingleProcessHub", "mindcoreBridge", "mstarViewBridge", "factoryExec", "hcEvents"]) {
+    expect(forbidden in sceneRendererModule).toBe(false);
+  }
 });
 
 test("collab arc routing output stays stable across 50ms pulse timer re-renders", async () => {

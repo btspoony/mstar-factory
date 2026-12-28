@@ -1109,28 +1109,35 @@ export interface Level1Layout {
 export const LEVEL1_CHILD_GAP_X = 72;
 export const LEVEL1_INTERNAL_BOW_PX = 32;
 
-export function level1Layout(childIds: readonly string[], stageWidth: number): Level1Layout {
+const LEVEL1_MEMORY_OBSTACLE_ID = "level1:memory";
+const LEVEL1_PORTS_OBSTACLE_ID = "level1:ports";
+
+export function level1Layout(childIds: readonly string[], stageWidth: number, portCount = 0): Level1Layout {
   const compact = stageWidth < 820;
-  const parentW = compact ? 190 : 220;
-  const sideW = compact ? 200 : 232;
-  const cardW = compact ? 196 : 224;
+  const narrow = compact && stageWidth < 640;
+  const maxBoxW = Math.max(120, stageWidth - 32);
+  const parentW = Math.min(compact ? 190 : 220, maxBoxW);
+  const sideW = Math.min(compact ? 200 : 232, maxBoxW);
+  const cardW = Math.min(compact ? 196 : 224, maxBoxW);
   const cardH = 112;
   const gapX = LEVEL1_CHILD_GAP_X;
   const rowPitch = 150;
   const parent: Rect = { x: Math.round((stageWidth - parentW) / 2), y: 36, width: parentW, height: 104 };
-  const sideBySide = stageWidth >= sideW * 2 + 32;
-  const memory: Rect = {
-    x: compact ? (sideBySide ? 8 : Math.max(8, Math.round((stageWidth - sideW) / 2))) : 8,
-    y: compact ? parent.y + parent.height + 16 : 36,
-    width: sideW,
-    height: 104,
-  };
-  const ports: Rect = {
-    x: compact ? (sideBySide ? stageWidth - sideW - 8 : memory.x) : stageWidth - sideW - 8,
-    y: compact ? (sideBySide ? memory.y : memory.y + memory.height + 16) : 36,
-    width: sideW,
-    height: 168,
-  };
+  // Ports box must reserve its rendered list height so children never overlap extra external ports.
+  const portsH = Math.max(168, 28 + portCount * 38);
+  let memory: Rect;
+  let ports: Rect;
+  if (!compact) {
+    memory = { x: 8, y: 36, width: sideW, height: 104 };
+    ports = { x: stageWidth - sideW - 8, y: 36, width: sideW, height: portsH };
+  } else if (narrow) {
+    const sideX = Math.round((stageWidth - sideW) / 2);
+    memory = { x: sideX, y: parent.y + parent.height + 32, width: sideW, height: 104 };
+    ports = { x: sideX, y: memory.y + memory.height + 32, width: sideW, height: portsH };
+  } else {
+    memory = { x: 8, y: parent.y + parent.height + 16, width: sideW, height: 104 };
+    ports = { x: stageWidth - sideW - 8, y: parent.y + parent.height + 16, width: sideW, height: portsH };
+  }
   const row0Y = Math.max(memory.y + memory.height, ports.y + ports.height) + 72;
   const perRow = Math.max(1, Math.floor((stageWidth - 16 + gapX) / (cardW + gapX)));
   const children: Record<string, Rect> = {};
@@ -1143,12 +1150,13 @@ export function level1Layout(childIds: readonly string[], stageWidth: number): L
     children[id] = { x: startX + col * (cardW + gapX), y: row0Y + row * rowPitch, width: cardW, height: cardH };
   });
   const rowCount = Math.max(1, Math.ceil(childIds.length / perRow));
+  const emptyW = Math.min(400, maxBoxW);
   return {
     parent,
     children,
     memory,
     ports,
-    empty: { x: Math.round(stageWidth / 2 - 200), y: row0Y + 18, width: 400, height: 56 },
+    empty: { x: Math.round((stageWidth - emptyW) / 2), y: row0Y + 18, width: emptyW, height: 56 },
     height: Math.max(500, row0Y + rowCount * rowPitch + 12),
   };
 }
@@ -1198,37 +1206,9 @@ export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidt
   if (!parent) return null;
   const children = subteamSummary(parent.id, ir.actors).children;
   const childIds = children.map((child) => child.id);
-  const layout = level1Layout(childIds, stageWidth);
-  const rects: Record<string, Rect> = { [parent.id]: layout.parent };
-  for (const id of childIds) rects[id] = layout.children[id]!;
-
-  const routeNodes = Object.entries(rects).map(([id, rect]) => ({ id, rect }));
-  const buses = childIds.map((childId) => ({
-    childId,
-    route: routeOrthogonalBus({
-      id: `bus:${parent.id}>${childId}`,
-      fromRect: layout.parent,
-      toRect: layout.children[childId]!,
-      otherNodes: routeNodes,
-      fromId: parent.id,
-      toId: childId,
-      kind: "hierarchy",
-    }),
-  }));
-
   const childIdSet = new Set(childIds);
   const memberIds = new Set([parent.id, ...childIds]);
   const allPairs = collaborationPairs(ir);
-  const internalPairs = allPairs.filter(
-    (pair) => pair.actorAId !== pair.actorBId && childIdSet.has(pair.actorAId) && childIdSet.has(pair.actorBId),
-  );
-  const internalArcs = buildCollabArcModels({
-    pairs: internalPairs,
-    rects,
-    nodeIds: childIds,
-    bowDown: LEVEL1_INTERNAL_BOW_PX,
-  });
-
   const actorById = new Map(ir.actors.map((actor) => [actor.id, actor]));
   const externalPorts: Level1ExternalPort[] = [];
   for (const pair of allPairs) {
@@ -1250,6 +1230,40 @@ export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidt
   }
   externalPorts.sort((a, b) => a.pairKey.localeCompare(b.pairKey));
 
+  const layout = level1Layout(childIds, stageWidth, externalPorts.length);
+  const rects: Record<string, Rect> = { [parent.id]: layout.parent };
+  for (const id of childIds) rects[id] = layout.children[id]!;
+  // Memory and external-port boxes are non-endpoint obstacles for both buses and internal arcs.
+  const routingRects: Record<string, Rect> = {
+    ...rects,
+    [LEVEL1_MEMORY_OBSTACLE_ID]: layout.memory,
+    [LEVEL1_PORTS_OBSTACLE_ID]: layout.ports,
+  };
+  const routeNodes = Object.entries(routingRects).map(([id, rect]) => ({ id, rect }));
+  const buses = childIds.map((childId) => ({
+    childId,
+    route: routeOrthogonalBus({
+      id: `bus:${parent.id}>${childId}`,
+      fromRect: layout.parent,
+      toRect: layout.children[childId]!,
+      otherNodes: routeNodes,
+      fromId: parent.id,
+      toId: childId,
+      kind: "hierarchy",
+    }),
+  }));
+
+  const internalPairs = allPairs.filter(
+    (pair) => pair.actorAId !== pair.actorBId && childIdSet.has(pair.actorAId) && childIdSet.has(pair.actorBId),
+  );
+  const internalArcs = buildCollabArcModels({
+    pairs: internalPairs,
+    rects: routingRects,
+    nodeIds: childIds,
+    bowDown: LEVEL1_INTERNAL_BOW_PX,
+  });
+  const memoryModel = zoneMemory([parent, ...children], ir.memories);
+
   return {
     parent,
     children,
@@ -1258,7 +1272,7 @@ export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidt
     buses,
     internalArcs,
     externalPorts,
-    memory: zoneMemory([parent, ...children], ir.memories),
+    memory: memoryModel,
   };
 }
 
@@ -2478,11 +2492,23 @@ function FactoryDashboardCanvas(props: {
     }
     if (model.memory !== null) {
       const { memory, parent } = model.layout;
+      const memoryRoute = routeOrthogonalBus({
+        id: `level1-memory:${model.parent.id}`,
+        fromRect: memory,
+        toRect: parent,
+        otherNodes: [
+          ...Object.entries(model.rects).map(([id, rect]) => ({ id, rect })),
+          { id: LEVEL1_MEMORY_OBSTACLE_ID, rect: memory },
+          { id: LEVEL1_PORTS_OBSTACLE_ID, rect: model.layout.ports },
+        ],
+        fromId: LEVEL1_MEMORY_OBSTACLE_ID,
+        toId: model.parent.id,
+        kind: "hierarchy",
+      });
       cx.beginPath();
       cx.strokeStyle = withAlpha(token("edge-strong"), 0.7);
       cx.setLineDash([4, 4]);
-      cx.moveTo(memory.x + memory.width, memory.y + 44);
-      cx.lineTo(parent.x, parent.y + 44);
+      traceRoute(cx, memoryRoute);
       cx.stroke();
       cx.setLineDash([]);
     }

@@ -1,4 +1,5 @@
 import { Storage, Text, View, mount, signal } from "nsh";
+import type { JSX } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
@@ -12,6 +13,13 @@ import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { CellId, FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
 import { ForemanConsole } from "./ForemanConsole";
+import {
+  registerSceneRenderer,
+  sceneRendererById,
+  type SceneRenderer,
+  type SceneRendererId,
+  type SceneRendererProps,
+} from "./SceneRenderer";
 import type { SingleProcessHub } from "../single-process-hub";
 import type { AttachedRepo } from "../factory-exec";
 import type { LoginState } from "../login";
@@ -414,6 +422,102 @@ const fakeSteerActor = async (actorId: string, text: string) => {
   return { ok: true as const, value: { sent: true } };
 };
 
+const V08_THEME_ID = "w2-v08-theme-swap";
+const V08_THEME_EVENT: SceneEventIR = {
+  id: "ev-v08-swap",
+  kind: "exchange_observed",
+  occurredAtMs: P2_CONSOLE_NOW + 1,
+  fromActorId: "fac-v08:orche",
+  toActorId: "fac-v08:pm",
+  exchangeKind: "report",
+  protocol: "chief_route",
+  label: "子进程汇报进度",
+};
+
+function buildV08ThemeSwapSceneIR(): FactorySceneIR {
+  return {
+    schemaVersion: 1,
+    generatedAtMs: P2_CONSOLE_NOW,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{
+      id: "fac-v08",
+      name: "指挥闭环项目",
+      repoHandle: "repo-core",
+      repoDisplayName: "core-app",
+      defaultBranch: "main",
+      activeActorCount: 2,
+      pendingDecisionCount: 1,
+      takingOverCount: 0,
+      repos: [
+        { repoHandle: "repo-core", displayName: "core-app", defaultBranch: "main", path: "/work/core" },
+        { repoHandle: "repo-ui", displayName: "ui-app", defaultBranch: "feat/ui", path: "/work/ui" },
+      ],
+      harnessSummary: {
+        activeWorkflows: 2,
+        pendingBundleCount: 3,
+        pendingDecisionCount: 1,
+        updatedAtMs: P2_CONSOLE_NOW,
+        source: "snapshot",
+      },
+    }],
+    actors: [
+      {
+        id: "fac-v08:orche", address: "local/orche-v08", machineId: "local", factoryId: "fac-v08",
+        kind: "managed_orche", role: "orche", title: "编排主线", statusSummary: "推进中", alias: "chief-v08",
+        state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+      },
+      {
+        id: "fac-v08:pm", address: "local/pm-v08", machineId: "local", factoryId: "fac-v08", parentId: "fac-v08:orche",
+        kind: "managed_subagent", role: "pm", title: "界面任务", statusSummary: "开发中",
+        state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+      },
+    ],
+    decisions: [{
+      id: "dec-v08-1", factoryId: "fac-v08", actorId: "fac-v08:orche",
+      title: "确认合并方案", summary: "是否合入双目录改动",
+      options: [{ id: "approve", label: "同意" }], createdMs: P2_CONSOLE_NOW,
+      source: "outbox", targetAlias: "@chief-v08",
+    }],
+    memories: [{
+      scope: "factory", factoryId: "fac-v08", label: "项目记忆", rev: 4, rememberedCount: 9, pendingCount: 1,
+      notes: ["保持目录约定"], candidates: [], liveConnected: true,
+      mcpBinaryAvailable: true, mcpCommandHint: "mstar-mcp --serve",
+    }],
+    summary: {
+      activeFactories: 1, runningActors: 2, externalActors: 0, pendingDecisions: 1,
+      takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  };
+}
+
+function V08ThemeCaptureCanvas(props: SceneRendererProps): JSX.Element {
+  return (
+    <View testID="w2-v08-custom-theme" class="p-4">
+      <Text testID="w2-v08-custom-payload">
+        {JSON.stringify({
+          ir: props.ir,
+          events: props.events.map((event) => ({
+            id: event.id,
+            kind: event.kind,
+            exchangeKind: event.exchangeKind,
+            protocol: event.protocol,
+          })),
+          detailMode: props.detailMode,
+          actionTypes: {
+            onSelectActor: typeof props.actions.onSelectActor,
+            onSelectDecision: typeof props.actions.onSelectDecision,
+            onSelectMemory: typeof props.actions.onSelectMemory,
+            onOpenPreview: typeof props.actions.onOpenPreview,
+            onTakeOver: typeof props.actions.onTakeOver,
+            onHandBack: typeof props.actions.onHandBack,
+            onJumpDecision: typeof props.actions.onJumpDecision,
+          },
+        })}
+      </Text>
+    </View>
+  );
+}
+
 function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
   readonly withPrefixExternalSnapshot?: boolean;
@@ -424,6 +528,7 @@ function createFakeHub(options?: {
   readonly withCollabAliasScene?: boolean;
   readonly withSubPortOrderings?: boolean;
   readonly withoutAliasActorId?: string;
+  readonly withV08ThemeSnapshot?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -596,6 +701,10 @@ function createFakeHub(options?: {
   };
 
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  if (options?.withV08ThemeSnapshot === true) {
+    factories.push({ id: "fac-v08" as FactoryId, name: "指挥闭环项目", charterPath: null, runState: "running" });
+    factoryCounter = 1;
+  }
   if (options?.withFullP2Console === true) {
     factories.push(
       { id: "factory-1" as FactoryId, name: "一号项目", charterPath: null, runState: "running" },
@@ -1003,7 +1112,9 @@ function createFakeHub(options?: {
       summary: { activeFactories: factories.length, runningActors: effectiveTakingOver ? 0 : 1, externalActors: 0, pendingDecisions: 0, takingOverActors: effectiveTakingOver ? 1 : 0, blockedActors: 0, filteredNoiseCount: 0 },
     };
   };
-  if (options?.withFullP2Console === true) {
+  if (options?.withV08ThemeSnapshot === true) {
+    getSceneSnapshot = async () => buildV08ThemeSwapSceneIR();
+  } else if (options?.withFullP2Console === true) {
     getSceneSnapshot = async () => buildFullP2ConsoleSceneIR();
   } else if (options?.withSubPortOrderings === true) {
     getSceneSnapshot = async () => buildSubPortOrderingsSceneIR();
@@ -1104,7 +1215,8 @@ function createFakeHub(options?: {
     options?.withCollabAliasScene === true ||
     options?.withSubPortOrderings === true ||
     options?.withDecisionSceneSnapshot === true ||
-    options?.withTakeoverSnapshot === true
+    options?.withTakeoverSnapshot === true ||
+    options?.withV08ThemeSnapshot === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
             sceneListeners.add(listener);
@@ -1249,6 +1361,8 @@ const switcherClient: AgentsHubEngineClient = {
 };
 
 const liveHub = signal<SingleProcessHub | null>(createFakeHub());
+const sceneRendererIdOverride = signal<SceneRendererId | undefined>(undefined);
+let unregisterV08Theme: (() => void) | null = null;
 
 function switchHub(options: Parameters<typeof createFakeHub>[0], factoryName?: string): void {
   resetCollabState();
@@ -1436,6 +1550,7 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-takeover-snapshot-fail", label: "败", onPress: () => takeoverSnapshotFail.set(!takeoverSnapshotFail()) },
   { testID: "harness-takeover-snapshot", label: "接", onPress: () => switchHub({ withTakeoverSnapshot: true }, "接管快照工厂") },
   { testID: "harness-mind-hub", label: "心", onPress: () => switchHub({ withMindSnapshot: true }, "心智工厂") },
+  { testID: "harness-emit-v08-event", label: "事", onPress: () => { (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.(V08_THEME_EVENT); } },
   { testID: "harness-collab-alias", label: "别", onPress: () => switchHub({ withCollabAliasScene: true }) },
   { testID: "harness-collab-no-alias", label: "缺别", onPress: () => switchHub({ withCollabAliasScene: true, withoutAliasActorId: "c-mind" }) },
   { testID: "harness-collab-sub-ports", label: "端", onPress: () => switchHub({ withCollabAliasScene: true, withSubPortOrderings: true }) },
@@ -1479,10 +1594,24 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-steer-actor", label: "员", onPress: () => refusalSteerMode.set("actor") },
 ];
 
-function mountConsole(fullCapture: boolean) {
+function mountConsole(fullCapture: boolean, withV08Theme = false) {
   if (fullCapture) {
     liveHub.set(createFakeHub({ withFullP2Console: true }));
     engineAlert.set(null);
+  }
+  if (withV08Theme) {
+    liveHub.set(createFakeHub({ withV08ThemeSnapshot: true }));
+    engineAlert.set(null);
+    const customTheme: SceneRenderer = {
+      id: V08_THEME_ID,
+      label: "v0.8 IR 捕获主题",
+      Component: V08ThemeCaptureCanvas,
+      render: (ir, events, actions, detailMode) => (
+        <V08ThemeCaptureCanvas ir={ir} events={events} actions={actions} detailMode={detailMode} />
+      ),
+    };
+    unregisterV08Theme = registerSceneRenderer(customTheme);
+    sceneRendererIdOverride.set(V08_THEME_ID);
   }
   mount(() => (
   <Window
@@ -1534,7 +1663,34 @@ function mountConsole(fullCapture: boolean) {
           }, 50);
         }}
         engineSwitcherClient={switcherClient}
+        sceneRendererId={sceneRendererIdOverride()}
       />
+      {withV08Theme ? (
+        <>
+          <Text
+            testID="w2-theme-registry-probe"
+            style={{ position: "absolute", left: 8, bottom: 44, zIndex: 9999 }}
+            class="text-(length:--text-label) text-ink-faint"
+          >
+            {`${sceneRendererIdOverride() ?? "default"}:${sceneRendererById(V08_THEME_ID).id}`}
+          </Text>
+          {sceneRendererIdOverride() !== undefined ? (
+            <Button
+              testID="w2-unregister-theme"
+              accessibilityLabel="注销自定义主题并恢复默认"
+              onPress={() => {
+                unregisterV08Theme?.();
+                unregisterV08Theme = null;
+                sceneRendererIdOverride.set(undefined);
+              }}
+              style={{ position: "absolute", left: 8, bottom: 64, zIndex: 9999 }}
+              class="rounded-(--radius-sm) border border-edge bg-surface-raised px-2 py-1"
+            >
+              <Text class="text-(length:--text-label) text-ink">恢复默认主题</Text>
+            </Button>
+          ) : null}
+        </>
+      ) : null}
       <Text
         testID="exit-port-log"
         style={{ position: "absolute", left: 0, bottom: 22, width: 220, opacity: 0, pointerEvents: "none" }}
@@ -1591,6 +1747,9 @@ function mountConsole(fullCapture: boolean) {
   ));
 }
 
-Storage.getItem("mstar.p2.fullConsoleCapture")
-  .then((value) => mountConsole(value === "1"))
+Promise.all([
+  Storage.getItem("mstar.p2.fullConsoleCapture"),
+  Storage.getItem("mstar.w2.sceneRendererId"),
+])
+  .then(([fullCapture, rendererId]) => mountConsole(fullCapture === "1", rendererId === V08_THEME_ID))
   .catch(() => mountConsole(false));

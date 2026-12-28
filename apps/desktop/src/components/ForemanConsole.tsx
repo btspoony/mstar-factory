@@ -97,6 +97,7 @@ import {
   SceneRendererSurface,
   subCanvasRootActorId,
   type SceneRenderActions,
+  type SceneRendererId,
 } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
@@ -189,6 +190,7 @@ export interface ForemanConsoleProps {
   readonly petJumpSeq?: Accessor<number>;
   readonly detailModeDefault?: boolean;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
+  readonly sceneRendererId?: SceneRendererId;
 }
 
 interface SceneHubExtensions extends CollabHubExtensions, SceneHubV08Extensions {
@@ -3839,7 +3841,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           ) : null}
           <View class="min-h-0 flex-1">
             <SceneRendererSurface
-              rendererId="factory-soft-dashboard"
+              rendererId={props.sceneRendererId ?? "factory-soft-dashboard"}
               ir={sceneIr()}
               events={sceneEvents()}
               actions={sceneActions()}
