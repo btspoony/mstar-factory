@@ -810,7 +810,7 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
 
     await app.press("id:btn-detail-mode");
     if (themeMode === "list") {
-      await app.waitUntil(() => app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
+      await app.waitUntil(() => app.texts().join("\n").includes("Mindcore 0.4.0"), { timeout: 10000 });
       const expertBody = app.texts().join("\n");
       const sharedExpert = [
         "local", "local-mini", "100.108.6.56", "gcp-vps", "mstar.tailnet.ts.net",
@@ -825,9 +825,9 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
       expect(app.texts().join("\n")).toContain("02:05");
 
       await app.press("id:btn-detail-mode");
-      await app.waitUntil(() => !app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
+      await app.waitUntil(() => !app.texts().join("\n").includes("Mindcore 0.4.0"), { timeout: 10000 });
       const collapsedList = app.texts().join("\n");
-      for (const expertOnly of ["Mindcore 0.2.0", "OpenUI", "bundleId", "prRef", "PetCue:", "0 Token", "feat/home-visual", "claude-sonnet-4"]) {
+      for (const expertOnly of ["Mindcore 0.4.0", "OpenUI", "bundleId", "prRef", "PetCue:", "0 Token", "feat/home-visual", "claude-sonnet-4"]) {
         expect(collapsedList).not.toContain(expertOnly);
       }
       for (const banned of LAYER1_BANNED) expect(collapsedList).not.toContain(banned);

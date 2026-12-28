@@ -103,20 +103,12 @@ test("12 canonical leaf roles accordion starts collapsed in Layer 1 and expands 
     expect(app.shows(`id:leaf-role-${role}`)).toBe(true);
   }
 
-  // Disabled while in plugin mode
-  expect(app.enabled("id:leaf-role-architect-engine-codex")).toBe(false);
-
-  // Switch architect to override mode -> engine/model controls enable
-  await app.press("id:leaf-mode-architect-override");
-  await app.waitUntil(() => app.enabled("id:leaf-role-architect-engine-codex"), { timeout: 10000 });
-  expect(app.texts().join("\n")).toContain("当前已覆写 1 项");
-  expect(app.texts()).toContain("leaf:architect:override::");
-
-  await app.press("id:leaf-role-architect-engine-codex");
-  await app.waitUntil(() => app.texts().includes("leaf:architect::Codex:gpt-5-codex"), { timeout: 10000 });
-
-  await app.press("id:leaf-role-architect-model-codex-mini");
-  await app.waitUntil(() => app.texts().includes("leaf:architect:::codex-mini"), { timeout: 10000 });
+  // Non-launch leaf overrides and model options are read-only, never interactive fake switches.
+  expect(app.shows("id:leaf-role-architect-engine-codex")).toBe(false);
+  expect(app.shows("id:leaf-mode-architect-override")).toBe(false);
+  expect(app.shows("id:leaf-role-architect-model-codex-mini")).toBe(false);
+  expect(app.texts("id:advanced-roles-list").join("\n")).toContain("只读");
+  expect(app.texts()).toContain("leaf:none");
 });
 
 test("detailMode auto-expands advanced roles and toggle collapses and re-expands them", async () => {
@@ -154,19 +146,20 @@ test("detailMode auto-expands advanced roles and toggle collapses and re-expands
   expect(app.shows("id:advanced-roles-list")).toBe(false);
 });
 
-test("role card engine/model changes and save button invoke callbacks in detailMode", async () => {
+test("only launch-effective role engine switch is interactive in detailMode and save invokes callbacks", async () => {
   const app = await ready();
-  expect(app.shows("id:role-card-pm-engine-codex")).toBe(false);
+  expect(app.shows("id:role-card-foreman-engine-codex")).toBe(false);
   await app.press("id:toggle-detail-mode");
-  await app.waitUntil(() => app.shows("id:role-card-pm-engine-codex"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:role-card-foreman-engine-codex"), { timeout: 10000 });
 
-  await app.press("id:role-card-pm-engine-codex");
-  await app.waitUntil(() => app.texts().includes("role:pm:Codex:gpt-5-codex"), { timeout: 10000 });
+  expect(app.shows("id:role-card-pm-engine-codex")).toBe(false);
+  expect(app.shows("id:role-card-mgr-engine-codex")).toBe(false);
+  expect(app.shows("id:role-card-drt-engine-codex")).toBe(false);
+  expect(app.shows("id:role-card-pm-engine-readonly")).toBe(true);
+
+  await app.press("id:role-card-foreman-engine-codex");
+  await app.waitUntil(() => app.texts().includes("role:foreman:Codex:"), { timeout: 10000 });
   expect(app.texts()).toContain("已调整 1 项");
-
-  await app.press("id:role-card-pm-model-codex-mini");
-  await app.waitUntil(() => app.texts().includes("role:pm::codex-mini"), { timeout: 10000 });
-  expect(app.texts()).toContain("已调整 2 项");
 
   await app.press("id:templates-save-btn");
   await app.waitUntil(() => app.texts().includes("saved:1"), {
@@ -174,6 +167,19 @@ test("role card engine/model changes and save button invoke callbacks in detailM
   });
   expect(app.shows("id:templates-save-notice")).toBe(true);
   expect(app.texts()).toContain("与默认推荐一致");
+});
+
+test("de-faked team view never renders non-effective model options or model chips", async () => {
+  const app = await ready();
+  await app.press("id:toggle-detail-mode");
+  await app.waitUntil(() => app.shows("id:role-card-foreman-engine-codex"), { timeout: 10000 });
+
+  for (const model of ["default-high", "reasoning-pro", "fast-draft", "gpt-5-codex", "codex-mini", "claude-sonnet-4", "claude-opus-4", "dsh-default", "dsh-fast"]) {
+    expect(app.texts("id:work-templates-view").join("\n")).not.toContain(model);
+    expect(app.shows(`id:role-card-foreman-model-${model}`)).toBe(false);
+    expect(app.shows(`id:leaf-role-architect-model-${model}`)).toBe(false);
+  }
+  expect(app.shows("id:role-card-foreman-model-default-high")).toBe(false);
 });
 
 test("imported templates read-only preview lives in detailMode and shows empty/populated files", async () => {
@@ -249,7 +255,7 @@ test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore
     timeout: 10000,
   });
   expect(app.texts()).toContain("驱动与设置");
-  expect(app.texts().join("\n")).toContain("Mindcore 0.2.0");
+  expect(app.texts().join("\n")).toContain("Mindcore 0.4.0");
   expect(app.texts().join("\n")).toContain("引擎");
   expect(app.texts().join("\n")).toContain("模型");
   expect(app.shows("id:settings-engine-name")).toBe(true);

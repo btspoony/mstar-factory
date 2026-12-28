@@ -9,7 +9,6 @@ import type {
 } from "../console-state-ports";
 import {
   HARNESS_ENGINE_OPTIONS,
-  MODEL_OPTIONS_BY_ENGINE,
   TASK_ROUTING_ROWS,
   countLeafRoleOverrides,
 } from "../console-state-v3";
@@ -46,18 +45,6 @@ function engineSlug(engine: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function modelOptionsFor(harness: string): readonly string[] {
-  return (
-    (MODEL_OPTIONS_BY_ENGINE as Readonly<Record<string, readonly string[]>>)[
-      harness
-    ] ?? ["default"]
-  );
-}
-
-function defaultModelFor(harness: string): string {
-  return modelOptionsFor(harness)[0] ?? "default";
-}
-
 function chipClass(active: boolean, disabled = false): string {
   const base = `min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING}`;
   if (disabled) {
@@ -77,8 +64,9 @@ function chipTextClass(active: boolean, disabled = false): string {
 
 /**
  * Simplified 4-card Work Assignment Template view aligned to `hub-canvas-p2.html@p2`.
- * Keeps the 12 canonical leaf role overrides collapsed by default under the expert card
- * and exposes local template markdown files strictly as a collapsed read-only preview.
+ * Only the Foreman launch engine is exposed as a switch because dispatch passes
+ * `roleEngines.foreman` into `RunSessionRequest.workerProfile`; model names and
+ * per-leaf engine overrides never enter the launch command and render read-only.
  */
 export function WorkTemplatesView(props: WorkTemplatesViewProps) {
   const advancedOverride = signal<boolean | null>(null);
@@ -96,7 +84,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
     props.snapshot.roleCards.filter((card) => card.id === "drt");
 
   const renderRoleCard = (card: RoleCardConfig, cardClass: string) => {
-    const models = modelOptionsFor(card.harness);
+    const isLaunchEngine = card.id === "foreman";
     return (
       <View
         testID={`role-card-${card.id}`}
@@ -124,70 +112,64 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </Text>
         ) : null}
 
-        {/* Engine selector chips */}
         {detailMode() ? (
         <View class="gap-1.5">
           <Text class="text-(length:--text-label) text-ink-faint">
             驱动引擎
           </Text>
-          <View
-            role="radiogroup"
-            accessibilityLabel={`${card.title} 驱动引擎`}
-            class="flex-row flex-wrap gap-1.5"
-          >
-            {HARNESS_ENGINE_OPTIONS.map((engine) => {
-              const active = card.harness === engine;
-              return (
-                <Button
-                  testID={`role-card-${card.id}-engine-${engineSlug(engine)}`}
-                  role="radio"
-                  accessibilityState={{ checked: active }}
-                  onPress={() => {
-                    if (active) return;
-                    props.onChangeRoleCard(card.id, {
-                      harness: engine,
-                      model: defaultModelFor(engine),
-                    });
-                  }}
-                  class={chipClass(active)}
-                >
-                  <Text class={chipTextClass(active)}>{engine}</Text>
-                </Button>
-              );
-            })}
-          </View>
+          {isLaunchEngine ? (
+            <>
+              <View
+                role="radiogroup"
+                accessibilityLabel={`${card.title} 驱动引擎`}
+                class="flex-row flex-wrap gap-1.5"
+              >
+                {HARNESS_ENGINE_OPTIONS.map((engine) => {
+                  const active = card.harness === engine;
+                  return (
+                    <Button
+                      testID={`role-card-${card.id}-engine-${engineSlug(engine)}`}
+                      role="radio"
+                      accessibilityState={{ checked: active }}
+                      onPress={() => {
+                        if (active) return;
+                        props.onChangeRoleCard(card.id, { harness: engine });
+                      }}
+                      class={chipClass(active)}
+                    >
+                      <Text class={chipTextClass(active)}>{engine}</Text>
+                    </Button>
+                  );
+                })}
+              </View>
+              <Text
+                testID={`role-card-${card.id}-launch-note`}
+                class="text-(length:--text-label) text-ink-faint"
+              >
+                此项驱动引擎会作为启动参数真实随派活注入。
+              </Text>
+            </>
+          ) : (
+            <View
+              testID={`role-card-${card.id}-engine-readonly`}
+              class="rounded-(--radius-sm) border border-edge bg-surface px-3 py-2"
+            >
+              <Text class="text-(length:--text-label) text-ink-dim">
+                {`${card.harness}（模板记录只读展示，当前派活启动命令未传入此角色引擎）`}
+              </Text>
+            </View>
+          )}
         </View>
         ) : null}
 
-        {/* Model selector chips */}
         {detailMode() ? (
         <View class="gap-1.5">
           <Text class="text-(length:--text-label) text-ink-faint">
             默认模型
           </Text>
-          <View
-            role="radiogroup"
-            accessibilityLabel={`${card.title} 默认模型`}
-            class="flex-row flex-wrap gap-1.5"
-          >
-            {models.map((model) => {
-              const active = card.model === model;
-              return (
-                <Button
-                  testID={`role-card-${card.id}-model-${model}`}
-                  role="radio"
-                  accessibilityState={{ checked: active }}
-                  onPress={() => {
-                    if (active) return;
-                    props.onChangeRoleCard(card.id, { model });
-                  }}
-                  class={chipClass(active)}
-                >
-                  <Text class={chipTextClass(active)}>{model}</Text>
-                </Button>
-              );
-            })}
-          </View>
+          <Text class="text-(length:--text-label) text-ink-dim">
+            由驱动引擎自身配置决定；模板不指定模型，不提供不生效的模型开关。
+          </Text>
         </View>
         ) : null}
 
@@ -212,129 +194,33 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
 
             {advancedShown() ? (
               <View testID="advanced-roles-list" class="gap-2">
-                {props.snapshot.leafRoles.map((row) => {
-                  const isOverride = row.mode === "override";
-                  const leafModels = modelOptionsFor(row.harness);
-                  return (
-                    <View
-                      testID={`leaf-role-${row.role}`}
-                      class="gap-2 rounded-(--radius-sm) border border-edge bg-surface p-3"
-                    >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="flex-row flex-wrap items-center gap-2">
-                          <Text class="text-(length:--text-label) font-semibold text-ink">
-                            {row.zh}
-                          </Text>
-                          <Text class="text-(length:--text-label) text-ink-faint">
-                            {row.role}
-                          </Text>
-                        </View>
-
-                        <View class="flex-row flex-wrap gap-1.5">
-                          <Button
-                            testID={`leaf-mode-${row.role}-plugin`}
-                            role="radio"
-                            accessibilityState={{ checked: !isOverride }}
-                            onPress={() => {
-                              if (!isOverride) return;
-                              props.onChangeLeafRole(row.role, {
-                                mode: "plugin",
-                              });
-                            }}
-                            class={chipClass(!isOverride)}
-                          >
-                            <Text class={chipTextClass(!isOverride)}>
-                              跟随插件默认安排
-                            </Text>
-                          </Button>
-                          <Button
-                            testID={`leaf-mode-${row.role}-override`}
-                            role="radio"
-                            accessibilityState={{ checked: isOverride }}
-                            onPress={() => {
-                              if (isOverride) return;
-                              props.onChangeLeafRole(row.role, {
-                                mode: "override",
-                              });
-                            }}
-                            class={chipClass(isOverride)}
-                          >
-                            <Text class={chipTextClass(isOverride)}>
-                              {detailMode() ? "单独指定驱动引擎" : "单独指定方式"}
-                            </Text>
-                          </Button>
-                        </View>
-                      </View>
-
-                      <View class="gap-1.5">
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <Text class="text-(length:--text-label) text-ink-faint">
-                            {detailMode() ? "引擎" : "方式"}
-                          </Text>
-                          {HARNESS_ENGINE_OPTIONS.map((engine) => {
-                            const active = row.harness === engine;
-                            return (
-                              <Button
-                                testID={`leaf-role-${row.role}-engine-${engineSlug(engine)}`}
-                                disabled={!isOverride}
-                                accessibilityState={{
-                                  selected: active,
-                                  disabled: !isOverride,
-                                }}
-                                onPress={() => {
-                                  if (!isOverride || active) return;
-                                  props.onChangeLeafRole(row.role, {
-                                    harness: engine,
-                                    model: defaultModelFor(engine),
-                                  });
-                                }}
-                                class={chipClass(active, !isOverride)}
-                              >
-                                <Text
-                                  class={chipTextClass(active, !isOverride)}
-                                >
-                                  {engine}
-                                </Text>
-                              </Button>
-                            );
-                          })}
-                        </View>
-
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <Text class="text-(length:--text-label) text-ink-faint">
-                            {detailMode() ? "模型" : "方案"}
-                          </Text>
-                          {leafModels.map((model) => {
-                            const active = row.model === model;
-                            return (
-                              <Button
-                                testID={`leaf-role-${row.role}-model-${model}`}
-                                disabled={!isOverride}
-                                accessibilityState={{
-                                  selected: active,
-                                  disabled: !isOverride,
-                                }}
-                                onPress={() => {
-                                  if (!isOverride || active) return;
-                                  props.onChangeLeafRole(row.role, {
-                                    model,
-                                  });
-                                }}
-                                class={chipClass(active, !isOverride)}
-                              >
-                                <Text
-                                  class={chipTextClass(active, !isOverride)}
-                                >
-                                  {model}
-                                </Text>
-                              </Button>
-                            );
-                          })}
-                        </View>
-                      </View>
+                {detailMode() ? (
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    专业席位细分覆写当前不传给派活启动命令，仅作只读配置记录展示，不再提供假开关。
+                  </Text>
+                ) : null}
+                {props.snapshot.leafRoles.map((row) => (
+                  <View
+                    testID={`leaf-role-${row.role}`}
+                    class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface p-3"
+                  >
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Text class="text-(length:--text-label) font-semibold text-ink">
+                        {row.zh}
+                      </Text>
+                      <Text class="text-(length:--text-label) text-ink-faint">
+                        {row.role}
+                      </Text>
                     </View>
-                  );
-                })}
+                    <Text class="text-(length:--text-label) text-ink-dim">
+                      {detailMode()
+                        ? `当前记录：${row.mode === "override" ? row.harness : "跟随插件默认"}（只读）`
+                        : row.mode === "override"
+                          ? "已单独记录安排（只读）"
+                          : "跟随默认安排"}
+                    </Text>
+                  </View>
+                ))}
               </View>
             ) : null}
           </View>

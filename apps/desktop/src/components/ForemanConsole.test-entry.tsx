@@ -216,21 +216,21 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
     ],
     memories: [
       {
-        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.2.0", rev: 12,
+        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.4.0", rev: 12,
         rememberedCount: 8, pendingCount: 2, notes: ["喜欢简洁排版"], liveConnected: true,
         candidates: [
           { id: "mc-full-1", scope: "factory", factoryId: "factory-1", summary: "偏好留白多一点", kind: "preference", principal: "owner", source: "capture", status: "pending" },
         ],
       },
       {
-        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.2.0", rev: 7,
+        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.4.0", rev: 7,
         rememberedCount: 5, pendingCount: 1, notes: ["先给结论和效果"], liveConnected: true,
         candidates: [
           { id: "mc-full-2", scope: "factory", factoryId: "factory-2", summary: "预览链接优先给局域网直连", kind: "preference", principal: "owner", source: "capture", status: "pending" },
         ],
       },
       {
-        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.2.0", rev: 4,
+        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.4.0", rev: 4,
         rememberedCount: 16, pendingCount: 0, notes: ["只展示真实已耗时"], candidates: [], liveConnected: true,
       },
     ],

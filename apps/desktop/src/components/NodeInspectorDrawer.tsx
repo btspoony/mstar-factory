@@ -825,7 +825,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     }
     if (showMind() && props.mind !== null) {
       return detailMode()
-        ? `Mindcore 0.2.0 · rev ${props.mind.rev} · ${pendingCount()} 条 capture 待归并`
+        ? `Mindcore 0.4.0 · rev ${props.mind.rev} · ${pendingCount()} 条 capture 待归并`
         : `已记住 ${props.mind.cognitionCount} 条偏好 · ${pendingCount()} 条新经验等你点头`;
     }
     if (showCollab()) {
@@ -2197,7 +2197,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           {/* Scrollable drawer body: separate conditional trees reset scroll to top on tab switch. */}
           {props.memoryPanelProps !== undefined ? (
             <Scroll testID="inspector-scroll-memory" class="flex-1" contentClass="p-3 pb-6">
-              <MemoryPanel {...props.memoryPanelProps} inDrawer={true} />
+              <MemoryPanel
+                {...props.memoryPanelProps}
+                inDrawer={true}
+                detailMode={detailMode()}
+                mindcoreLiveConnected={props.mind?.liveConnected}
+                mcpBinaryAvailable={props.sceneMemory?.mcpBinaryAvailable}
+                mcpCommandHint={props.sceneMemory?.mcpCommandHint}
+              />
             </Scroll>
           ) : null}
           {!isMemoryMode() && showMind() && props.mind !== null ? (

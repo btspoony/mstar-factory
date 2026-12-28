@@ -30,6 +30,16 @@ export interface MemoryPanelProps {
   readonly onIgnore: (item: MemoryPanelItem) => void;
   readonly onKeepAll: (scopeId: string) => void;
   readonly onSync: (item: MemoryPanelItem, targetScopeId: string) => void;
+  readonly detailMode?: boolean;
+  readonly mindcoreLiveConnected?: boolean;
+  readonly mcpBinaryAvailable?: boolean;
+  readonly mcpCommandHint?: string;
+}
+
+export function memoryMcpStatusText(mcpBinaryAvailable?: boolean): string {
+  if (mcpBinaryAvailable === true) return "mstar-factory-mind MCP：可用（stdio）";
+  if (mcpBinaryAvailable === false) return "mstar-factory-mind MCP：未就绪";
+  return "mstar-factory-mind MCP：状态未提供";
 }
 
 export interface MemorySyncResult {
@@ -137,6 +147,39 @@ export function MemoryPanel(props: MemoryPanelProps) {
       testID={inDrawer() ? "memory-panel-drawer" : "memory-panel"}
       class="gap-3"
     >
+      <View
+        testID="memory-denoise-banner"
+        class="gap-1.5 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2.5"
+      >
+        <Text
+          testID="memory-denoise-hint"
+          class="text-(length:--text-label) font-semibold text-ink-dim"
+        >
+          已去噪：仅沉淀规矩/决定/纠偏
+        </Text>
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text testID="memory-version-status" class="text-(length:--text-label) text-ink-faint">
+            {`${
+              props.detailMode === true ? "Mindcore 0.4.0" : "记忆底座 0.4.0"
+            }${
+              props.mindcoreLiveConnected === true
+                ? " · 实时已连接"
+                : props.mindcoreLiveConnected === false
+                  ? " · 暂未实时连接"
+                  : ""
+            }`}
+          </Text>
+          <Text testID="memory-mcp-status" class="text-(length:--text-label) text-ink-faint">
+            {memoryMcpStatusText(props.mcpBinaryAvailable)}
+          </Text>
+          <Text testID="memory-mcp-hint" class="text-(length:--text-label) text-ink-faint">
+            {props.mcpCommandHint !== undefined && props.mcpCommandHint.trim() !== ""
+              ? props.mcpCommandHint
+              : "stdio 接入命令未提供"}
+          </Text>
+        </View>
+      </View>
+
       <View class="flex-row flex-wrap items-center justify-between gap-2">
         <View
           role="tablist"

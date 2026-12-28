@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
-import { syncKeptMemoryItem } from "./MemoryPanel";
+import { memoryMcpStatusText, syncKeptMemoryItem } from "./MemoryPanel";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -283,4 +283,48 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   // No matching record -> port.adopt never invoked (no fake local-only sync).
   expect(app.texts("id:exit-port-log").join("")).not.toContain("采纳条目:");
   expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
+});
+
+test("memoryMcpStatusText reports ready, unavailable and unknown states honestly", () => {
+  expect(memoryMcpStatusText(true)).toContain("可用");
+  expect(memoryMcpStatusText(true)).toContain("stdio");
+  expect(memoryMcpStatusText(false)).toContain("未就绪");
+  expect(memoryMcpStatusText(false)).not.toContain("可用");
+  expect(memoryMcpStatusText(undefined)).toContain("未提供");
+  expect(memoryMcpStatusText(undefined)).not.toContain("可用");
+});
+
+test("MemoryPanel shows denoise rule, Mindcore 0.4.0 in expert mode and honest MCP absence without fabrication", async () => {
+  const app = await open(ENTRY, {
+    ...WIDE,
+    storage: { "mstar.p2.fullConsoleCapture": "1" },
+  });
+  await app.waitUntil(
+    () => app.shows("id:workbench-topbar") && app.shows("id:scene-actor-select-p2-orche"),
+    { timeout: 20000 },
+  );
+
+  await app.press("id:rail-item-memory");
+  await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });
+  const bossTexts = app.texts("id:memory-panel").join("\n");
+  expect(bossTexts).toContain("已去噪：仅沉淀规矩/决定/纠偏");
+  expect(bossTexts).toContain("0.4.0");
+  expect(bossTexts).toContain("mstar-factory-mind MCP：状态未提供");
+  expect(bossTexts).toContain("stdio 接入命令未提供");
+  expect(bossTexts).not.toContain("mstar-factory-mind MCP：可用");
+  // Layer 1 boss surface keeps raw Mindcore jargon out (shared console contract).
+  expect(app.texts().join("\n")).not.toContain("Mindcore");
+
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-p2-orche"), { timeout: 10000 });
+  await enterSubCanvas(app, "p2-orche");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
+
+  expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.4.0");
+  expect(app.texts("id:memory-mcp-status").join("\n")).toContain("mstar-factory-mind MCP：");
 });
