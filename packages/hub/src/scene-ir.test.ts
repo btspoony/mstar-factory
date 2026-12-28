@@ -7,8 +7,13 @@ import {
   type FactorySceneIR,
   type FactorySceneInput,
   type PetCueKind,
+  type SceneActorAdoptionMode,
   type SceneActorIR,
   type SceneActorState,
+  type SceneExchangeKind,
+  type SceneExchangePairIR,
+  type SceneExchangeProtocol,
+  type SceneExchangeRecordIR,
   type SceneActorUsageIR,
   type SceneDecisionIR,
   type SceneRefusalNoticeIR,
@@ -228,6 +233,51 @@ describe("scene IR type shape", () => {
     expectTypeOf<SceneActorState>().toEqualTypeOf<
       "idle" | "working" | "waiting_decision" | "blocked" | "done" | "taking_over"
     >();
+    expectTypeOf<SceneActorAdoptionMode>().toEqualTypeOf<
+      "managed" | "adopted_external" | "readonly_external"
+    >();
+    expectTypeOf<SceneExchangeKind>().toEqualTypeOf<
+      "sync" | "verdict" | "task" | "report" | "memo" | "question"
+    >();
+    expectTypeOf<SceneExchangeProtocol>().toEqualTypeOf<
+      "hc_envelope" | "chief_route" | "steer" | "outbox" | "hc_doc"
+    >();
+    expectTypeOf<SceneExchangeRecordIR>().toEqualTypeOf<{
+      readonly id: string;
+      readonly fromActorId: string;
+      readonly toActorId: string;
+      readonly fromAlias: string;
+      readonly toAlias: string;
+      readonly protocol: SceneExchangeProtocol;
+      readonly kind: SceneExchangeKind;
+      readonly summary: string;
+      readonly body: string;
+      readonly occurredAtMs: number;
+      readonly correlationId?: string;
+    }>();
+    expectTypeOf<SceneExchangePairIR>().toEqualTypeOf<{
+      readonly pairKey: string;
+      readonly actorAId: string;
+      readonly actorBId: string;
+      readonly count: number;
+      readonly bidirectional: boolean;
+      readonly latestDirection: "a_to_b" | "b_to_a";
+      readonly latestAtMs: number;
+      readonly latestKind: SceneExchangeKind;
+      readonly latestSummary: string;
+      readonly crossSpace: boolean;
+    }>();
+    expectTypeOf<SceneActorIR["alias"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneActorIR["duty"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneActorIR["adoptionMode"]>().toEqualTypeOf<SceneActorAdoptionMode | undefined>();
+    expectTypeOf<SceneActorIR["isShellNoise"]>().toEqualTypeOf<boolean | undefined>();
+    expectTypeOf<SceneActorIR["agentKind"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneActorIR["workspaceLabel"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneActorIR["hcLabelSynced"]>().toEqualTypeOf<boolean | undefined>();
+    expectTypeOf<FactorySceneIR["exchanges"]>().toEqualTypeOf<readonly SceneExchangePairIR[] | undefined>();
+    expectTypeOf<FactorySceneIR["recentExchanges"]>().toEqualTypeOf<readonly SceneExchangeRecordIR[] | undefined>();
+    expectTypeOf<FactorySceneIR["collapsedShellCount"]>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<FactorySceneIR["hcLabelSyncEnabled"]>().toEqualTypeOf<boolean | undefined>();
     expectTypeOf<SceneEventKind>().toEqualTypeOf<
       | "actor_started"
       | "actor_progressed"
@@ -238,7 +288,13 @@ describe("scene IR type shape", () => {
       | "takeover_changed"
       | "noise_filtered"
       | "memory_updated"
+      | "exchange_observed"
     >();
+    expectTypeOf<SceneEventIR["fromActorId"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneEventIR["toActorId"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneEventIR["exchangeId"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneEventIR["exchangeKind"]>().toEqualTypeOf<SceneExchangeKind | undefined>();
+    expectTypeOf<SceneEventIR["protocol"]>().toEqualTypeOf<SceneExchangeProtocol | undefined>();
     expectTypeOf<PetCueKind>().toEqualTypeOf<
       "idle" | "working" | "collaborating" | "deliverable_ready" | "needs_control" | "taking_over"
     >();
@@ -286,6 +342,49 @@ describe("scene IR type shape", () => {
 });
 
 describe("buildFactorySceneIR", () => {
+  it("passes collaboration scene fields through only when provided", () => {
+    const base = scene();
+    expect("exchanges" in base).toBe(false);
+    expect("recentExchanges" in base).toBe(false);
+    expect("collapsedShellCount" in base).toBe(false);
+    expect("hcLabelSyncEnabled" in base).toBe(false);
+
+    const record: SceneExchangeRecordIR = {
+      id: "e1",
+      fromActorId: "t1",
+      toActorId: "t2",
+      fromAlias: "one",
+      toAlias: "two",
+      protocol: "hc_envelope",
+      kind: "sync",
+      summary: "hello",
+      body: "hello",
+      occurredAtMs: 10,
+    };
+    const pair: SceneExchangePairIR = {
+      pairKey: "t1|t2",
+      actorAId: "t1",
+      actorBId: "t2",
+      count: 1,
+      bidirectional: false,
+      latestDirection: "a_to_b",
+      latestAtMs: 10,
+      latestKind: "sync",
+      latestSummary: "hello",
+      crossSpace: false,
+    };
+    const built = scene({
+      exchanges: [pair],
+      recentExchanges: [record],
+      collapsedShellCount: 2,
+      hcLabelSyncEnabled: true,
+    });
+    expect(built.exchanges).toEqual([pair]);
+    expect(built.recentExchanges).toEqual([record]);
+    expect(built.collapsedShellCount).toBe(2);
+    expect(built.hcLabelSyncEnabled).toBe(true);
+  });
+
   it("sorts machines, factories, actors and decisions by id and orders memories hub-before-factory", () => {
     const built = scene({
       machines: [machine("m_c"), machine("m_a"), machine("m_b")],
@@ -392,6 +491,48 @@ describe("buildFactorySceneIR", () => {
 });
 
 describe("toSceneEventIR", () => {
+  it("emits collaboration fields only when defined and appends them to the default id array", () => {
+    const plain = event("actor_started", 10);
+    expect(Object.keys(plain).sort()).toEqual(["id", "kind", "occurredAtMs"]);
+    expect((JSON.parse(plain.id) as unknown[]).length).toBe(9);
+
+    const exchange = toSceneEventIR({
+      kind: "exchange_observed",
+      occurredAtMs: 1,
+      fromActorId: "a",
+      toActorId: "b",
+      exchangeId: "e1",
+      exchangeKind: "sync",
+      protocol: "chief_route",
+    });
+    expect(exchange).toEqual({
+      id: exchange.id,
+      kind: "exchange_observed",
+      occurredAtMs: 1,
+      fromActorId: "a",
+      toActorId: "b",
+      exchangeId: "e1",
+      exchangeKind: "sync",
+      protocol: "chief_route",
+    });
+    expect(JSON.parse(exchange.id)).toEqual([
+      "exchange_observed",
+      1,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      "a",
+      "b",
+      "e1",
+      "sync",
+      "chief_route",
+      expect.any(Number),
+    ]);
+  });
+
   it("derives a field-encoded default id with a monotonic sequence suffix", () => {
     const full = event("actor_progressed", 1_234, {
       actorId: "a1",
