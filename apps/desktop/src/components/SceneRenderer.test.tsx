@@ -10,8 +10,11 @@ import {
   SCENE_RENDERERS,
   SCENE_ZONES_GRID_Z_INDEX,
   SOFT_TERRITORY_SPEC,
+  SUB_CANVAS_BUS_STROKE_WIDTH,
+  SUB_CANVAS_TRANSITION_MS,
   actorDisplayTitle,
   buildCollabArcModels,
+  buildLevel1Model,
   canvasFocusLinkSet,
   canvasTopologySpecs,
   clampDashboardZoom,
@@ -24,15 +27,18 @@ import {
   isShellNoiseActor,
   level0Actors,
   level0AttentionIds,
+  level1Layout,
   orderedSceneZones,
   registerSceneRenderer,
   sceneRendererById,
+  subCanvasRootActorId,
   subteamSummary,
   visibleZoneExternalActors,
   zoneMemory,
 } from "./SceneRenderer";
 import type { FactorySceneIR, SceneActorIR, SceneExchangePairIR, SceneMemoryIR } from "./scene-ir-contract";
 import {
+  BUS_CORNER_RADIUS,
   CORRIDOR_CORNER_RADIUS,
   PORT_SPREAD_MAX,
   PORT_SPREAD_MIN,
@@ -314,6 +320,10 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   await app.press("id:scene-subteam-pill-a-orche");
   await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("enter-sub-canvas:a-orche"), { timeout: 5000 });
   expect(app.texts("id:action-log").join("\n")).not.toContain("select-actor:a-orche");
+  // Task 3: sub-team capsule now also drills into Level 1; return to Level 0 for remaining L0 checks.
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb"), { timeout: 5000 });
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 5000 });
 
   // Resting card minimal 3 elements; ID/repo and @他 progressively disclosed on hover.
   const calmTexts = app.texts("id:scene-actor-a-hub").join("\n");
@@ -1306,4 +1316,218 @@ test("buildCollabArcModels routes arcs with 0 card penetration, spread ports, cl
   // nodeIds filter (仅看需处理 induced subgraph) keeps only pairs whose endpoints are both visible.
   const filtered = buildCollabArcModels({ pairs, rects, nodeIds: ["n4", "n5"] });
   expect(filtered.map((m) => m.pairKey)).toEqual(["n4::n5"]);
+});
+
+test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, external ports and project memory", () => {
+  expect(SUB_CANVAS_TRANSITION_MS).toBe(200);
+  expect(BUS_CORNER_RADIUS).toBe(12);
+  expect(SUB_CANVAS_BUS_STROKE_WIDTH).toBe(1.4);
+
+  const actors: SceneActorIR[] = [
+    buildActor("f1", { alias: "alpha", duty: "主线编排", factoryId: "fac-1" }),
+    buildActor("f2", { alias: "beta", duty: "远端构建", factoryId: "fac-2", machineId: "mini" }),
+    buildActor("f3", { alias: "gamma", duty: "文档校验", factoryId: "fac-3", machineId: "mini" }),
+    buildActor("p1", { parentId: "f1", kind: "managed_subagent", role: "pm", title: "界面任务", factoryId: "fac-1" }),
+    buildActor("m1", { parentId: "f1", kind: "managed_subagent", role: "mgr", title: "质量核对", factoryId: "fac-1" }),
+    buildActor("d1", { parentId: "f1", kind: "managed_subagent", role: "drt", title: "专项修补", factoryId: "fac-1" }),
+    buildActor("other-child", { parentId: "f2", kind: "managed_subagent", role: "pm", title: "冒烟脚本" }),
+    buildActor("shell-1", { parentId: "f1", kind: "external_hc", role: "external", isShellNoise: true }),
+  ];
+  const mkPair = (a: string, b: string): SceneExchangePairIR => ({
+    pairKey: `${a}::${b}`, actorAId: a, actorBId: b, count: 2, bidirectional: true,
+    latestDirection: "a_to_b", latestAtMs: 1, latestKind: "sync", latestSummary: "进度同步", crossSpace: false,
+  });
+  const facMem: SceneMemoryIR = {
+    scope: "factory", factoryId: "fac-1", label: "fac-1", rev: 3, rememberedCount: 5, pendingCount: 1,
+    notes: [], candidates: [], liveConnected: true,
+  };
+  const ir: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 1000,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{ id: "fac-1", name: "fac-1", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0 }],
+    actors,
+    exchanges: [mkPair("p1", "m1"), mkPair("f1", "f2"), mkPair("f2", "f3"), mkPair("f1", "m1")],
+    decisions: [],
+    memories: [
+      { scope: "hub", label: "hub", rev: 1, rememberedCount: 2, pendingCount: 0, notes: [], candidates: [], liveConnected: true },
+      facMem,
+    ],
+    summary: { ...EMPTY_SUMMARY, runningActors: 3 },
+  };
+
+  expect(subCanvasRootActorId("p1", actors)).toBe("f1");
+  expect(subCanvasRootActorId("f1", actors)).toBe("f1");
+  expect(subCanvasRootActorId("missing", actors)).toBeNull();
+  expect(subCanvasRootActorId("shell-1", actors)).toBeNull();
+
+  const model = buildLevel1Model(ir, "p1", 1016)!;
+  expect(model).not.toBeNull();
+  expect(model.parent.id).toBe("f1");
+  expect(model.children.map((c) => c.id).sort()).toEqual(["d1", "m1", "p1"]);
+  expect(model.memory?.memory).toBe(facMem);
+
+  // Orthogonal hierarchy buses vs smooth collaboration arcs, zero card penetration.
+  expect(model.buses).toHaveLength(3);
+  for (const bus of model.buses) {
+    expect(bus.route.kind).toBe("orthogonal_bus");
+    for (const [id, card] of Object.entries(model.rects)) {
+      if (id === "f1" || id === bus.childId) continue;
+      expect(pathIntersectsRect(bus.route, card)).toBe(false);
+      expect(pathIntersectsRect(bus.route, expandRect(card, SAFE_MARGIN))).toBe(false);
+    }
+  }
+  expect(model.internalArcs).toHaveLength(1);
+  expect(model.internalArcs[0]!.pairKey).toBe("m1::p1");
+  expect(model.internalArcs[0]!.route.kind).not.toBe("orthogonal_bus");
+  for (const [id, card] of Object.entries(model.rects)) {
+    if (id === "m1" || id === "p1") continue;
+    expect(pathIntersectsRect(model.internalArcs[0]!.route, expandRect(card, SAFE_MARGIN))).toBe(false);
+  }
+
+  // External ports are exactly the boundary-crossing peers of this team.
+  expect(model.externalPorts.map((p) => p.peer.id).sort()).toEqual(["f2"]);
+  expect(model.externalPorts[0]!.peerLabel).toBe("@beta");
+
+  // Pure layout never overlaps across cardinalities or compact widths.
+  for (const width of [1016, 760]) {
+    for (const count of [0, 1, 3, 5, 7]) {
+      const ids = Array.from({ length: count }, (_, i) => `kid-${i}`);
+      const layout = level1Layout(ids, width);
+      const boxes = [layout.memory, layout.parent, layout.ports, ...Object.values(layout.children)];
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          expect(rectsOverlap(expandRect(boxes[i]!, 10), boxes[j]!)).toBe(false);
+        }
+      }
+    }
+  }
+});
+
+test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports, jumps peer and exits via breadcrumb and Esc", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+
+  await app.press("id:scene-subteam-pill-a-orche");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb") && app.shows("id:scene-subcanvas-stage"), { timeout: 10000 });
+  await app.waitUntil(() => (app.accessibility("id:scene-dashboard")?.value ?? "").includes("level=1; sub=a-orche"), { timeout: 5000 });
+
+  const enterEntries = app.texts("id:action-log").join(" ").split("|").filter((entry) => entry === "enter-sub-canvas:a-orche");
+  expect(enterEntries).toHaveLength(1);
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("transitionMs=200");
+
+  // Breadcrumb 全局画布 › @factory + 返回全局 (Esc); Level 0 zones and cross-zone arcs unmounted.
+  expect(app.accessibility("id:scene-subcanvas-breadcrumb")?.label).toBe("全局画布 › @factory");
+  const crumbText = app.texts("id:scene-subcanvas-breadcrumb").join(" ");
+  for (const piece of ["全局画布", "›", "@factory", "返回全局 (Esc)"]) expect(crumbText).toContain(piece);
+  expect(app.count("id:scene-zones-grid")).toBe(0);
+  expect(app.count("id:scene-loc-filters")).toBe(0);
+  expect(app.count("id:scene-cross-zone-edges")).toBe(0);
+  expect(app.count("id:scene-actor-a-mind")).toBe(0);
+
+  // Parent Foreman, child process cards and frame label.
+  expect(app.shows("id:scene-actor-a-orche")).toBe(true);
+  for (const id of ["a-worker", "a-blocked", "a-verify"]) expect(app.shows(`id:scene-actor-${id}`)).toBe(true);
+  expect(app.texts("id:scene-subcanvas-frame-label").join(" ")).toContain("@factory 专属子画布 · 本机电脑");
+
+  // Orthogonal 12px edge-strong hierarchy buses under cards.
+  const hierarchyValue = app.accessibility("id:scene-subcanvas-hierarchy-edges")?.value ?? "";
+  expect(hierarchyValue).toContain(`kind=orthogonal_bus; radius=${BUS_CORNER_RADIUS}`);
+  expect(hierarchyValue).toContain("color=edge-strong");
+  expect(hierarchyValue).toContain("buses=3");
+  const stageNode = findLayoutNode(app.layoutTree(), "scene-subcanvas-stage")!;
+  const hierIdx = stageNode.children.findIndex((node) => node.testID === "scene-subcanvas-hierarchy-edges");
+  const cardIdx = stageNode.children.findIndex((node) => node.testID === "scene-actor-a-orche");
+  expect(hierIdx).toBeGreaterThanOrEqual(0);
+  expect(cardIdx).toBeGreaterThan(hierIdx);
+
+  // Project 偏好与经验 memory card moved into Level 1.
+  expect(app.shows("id:scene-memory-select-f-1")).toBe(true);
+  expect(app.texts("id:scene-subcanvas-memory-slot").join(" ")).toContain("项目偏好与经验");
+
+  // Internal PM⇄MGR smooth arcs and clickable count capsule opening exchange flow.
+  const internalValue = app.accessibility("id:scene-subcanvas-internal-edges")?.value ?? "";
+  expect(internalValue).toContain("kind=smooth_arc");
+  expect(internalValue).toContain("pairs=1");
+  expect(internalValue).toContain("a-blocked::a-worker");
+  const innerPillId = `id:${collabPillTestID("a-blocked::a-worker")}`;
+  expect(app.shows(innerPillId)).toBe(true);
+  await app.press(innerPillId);
+  await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-blocked::a-worker"), { timeout: 5000 });
+
+  // Edge external collaboration ports fire onSelectExchange without leaving the sub-canvas.
+  expect(app.shows("id:scene-external-ports")).toBe(true);
+  for (const peer of ["a-mind", "a-mini", "a-taking"]) expect(app.shows(`id:scene-ext-port-${peer}`)).toBe(true);
+  for (const child of ["a-worker", "a-blocked", "a-verify"]) expect(app.count(`id:scene-ext-port-${child}`)).toBe(0);
+  await app.press("id:scene-ext-port-a-mind");
+  await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-mind::a-orche"), { timeout: 5000 });
+  expect(app.texts("id:scene-crumb-current").join("")).toContain("@factory");
+
+  // Explicit peer jump enters peer's Level 1; memory + empty sub-team + peer external ports follow actor.
+  await app.press("id:scene-ext-jump-a-mind");
+  await app.waitUntil(() => app.texts("id:scene-crumb-current").join("").includes("@mindcore"), { timeout: 10000 });
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("sub=a-mind");
+  expect(app.texts("id:action-log").join(" ")).toContain("enter-sub-canvas:a-mind");
+  expect(app.shows("id:scene-subcanvas-empty")).toBe(true);
+  expect(app.shows("id:scene-ext-port-a-orche")).toBe(true);
+
+  // Level 1 copy obeys LAYER1_BANNED and R-COPY-MINIMAL forbidden terms.
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+  await app.press("id:scene-subteam-pill-a-orche");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb"), { timeout: 10000 });
+  const level1Body = app.texts("id:scene-dashboard").join("\n");
+  for (const banned of LAYER1_BANNED) expect(level1Body).not.toContain(banned);
+  for (const forbidden of ["大脑", "Foreman 脑", "DesignMe"]) expect(level1Body).not.toContain(forbidden);
+
+  // Esc returns to Level 0 and emits onExitSubCanvas.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("level=0");
+  expect(app.texts("id:action-log").join(" ")).toContain("exit-sub-canvas");
+});
+
+test("Level 1 double-click enters Foreman sub-canvas, reduced motion skips zoom and SceneRenderActions controls entry/exit", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+  if (app.accessibility("id:scene-toggle-reduce-motion")?.selected !== false) {
+    await app.press("id:scene-toggle-reduce-motion");
+  }
+
+  // Double-click on Foreman card body (not sub-team capsule) drills into that actor's Level 1.
+  await app.press("id:scene-actor-select-a-hub", { position: { x: 30, y: 18 } });
+  await app.press("id:scene-actor-select-a-hub", { position: { x: 30, y: 18 } });
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb") && app.texts("id:scene-crumb-current").join("").includes("@harness"), { timeout: 10000 });
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("sub=a-hub");
+  expect(app.texts("id:action-log").join(" ")).toContain("enter-sub-canvas:a-hub");
+  expect(app.shows("id:scene-actor-a-hub")).toBe(true);
+  expect(app.shows("id:scene-subcanvas-empty")).toBe(true);
+  expect(app.shows("id:scene-ext-port-a-taking")).toBe(true);
+  expect(app.shows("id:scene-ext-port-a-mini")).toBe(true);
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+
+  // Reduced motion: enter/exit transitions land immediately with transitionMs=0.
+  await app.press("id:scene-toggle-reduce-motion");
+  expect(app.accessibility("id:scene-toggle-reduce-motion")?.selected).toBe(true);
+  await app.press("id:scene-subteam-pill-a-mini");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-stage") && (app.accessibility("id:scene-dashboard")?.value ?? "").includes("sub=a-mini"), { timeout: 10000 });
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("transitionMs=0");
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("reduceMotion=1");
+  expect(app.shows("id:scene-memory-select-f-2")).toBe(true);
+  expect(app.shows("id:scene-actor-a-done")).toBe(true);
+
+  // Sub-canvas survives a parent .render(...) re-invocation (detailMode toggle remount).
+  await app.press("id:btn-detail-mode");
+  await app.waitUntil(() => app.shows("id:scene-actor-expert-a-done"), { timeout: 10000 });
+  expect(app.shows("id:scene-subcanvas-stage")).toBe(true);
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("sub=a-mini");
+  await app.press("id:btn-detail-mode");
+  await app.waitUntil(() => app.count("id:scene-actor-expert-a-done") === 0, { timeout: 10000 });
+
+  // Host-driven control via SceneRenderActions.subCanvasActorId.
+  await app.press("id:btn-controlled-enter-sub");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-stage") && (app.accessibility("id:scene-dashboard")?.value ?? "").includes("sub=a-mind"), { timeout: 10000 });
+  await app.press("id:btn-controlled-exit-sub");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
 });

@@ -1,4 +1,4 @@
-import { Canvas, Scroll, Text, View, createAnimatedValue, effect, signal, token } from "nsh";
+import { Canvas, Scroll, Text, View, createAnimatedValue, effect, keymap, signal, token } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewRef } from "nsh";
 import {
   Button,
@@ -23,10 +23,12 @@ import type {
   SceneMemoryIR,
 } from "./scene-ir-contract";
 import {
+  BUS_CORNER_RADIUS,
   chooseFacingPorts,
   expandRect,
   placeRouteLabel,
   pointAt,
+  routeOrthogonalBus,
   routeSmoothArc,
   spreadSidePorts,
   tangentAngleAt,
@@ -47,6 +49,8 @@ export interface SceneRenderActions {
   readonly onSelectExchange?: (pair: SceneExchangePairIR) => void;
   readonly onEnterSubCanvas?: (actorId: string) => void;
   readonly onExitSubCanvas?: () => void;
+  /** Optional controlled Level 1 actorId; `undefined` leaves sub-canvas state local. */
+  readonly subCanvasActorId?: string | null;
   readonly onFocusAttentionChange?: (enabled: boolean) => void;
   readonly onCollabFlowChange?: (enabled: boolean) => void;
   readonly onReduceMotionChange?: (enabled: boolean) => void;
@@ -1017,6 +1021,163 @@ export function ZoneMemoryCard(props: {
   );
 }
 
+export const SUB_CANVAS_TRANSITION_MS = 200;
+export const SUB_CANVAS_BUS_STROKE_WIDTH = 1.4;
+
+export const dashboardSubCanvasActorId = signal<string | null>(null);
+
+export interface Level1Layout {
+  readonly parent: Rect;
+  readonly children: Readonly<Record<string, Rect>>;
+  readonly memory: Rect;
+  readonly ports: Rect;
+  readonly empty: Rect;
+  readonly height: number;
+}
+
+export function level1Layout(childIds: readonly string[], stageWidth: number): Level1Layout {
+  const compact = stageWidth < 820;
+  const parentW = compact ? 190 : 220;
+  const sideW = compact ? 200 : 232;
+  const cardW = compact ? 196 : 224;
+  const cardH = 112;
+  const gapX = 28;
+  const rowPitch = 150;
+  const row0Y = 276;
+  const parent: Rect = { x: Math.round((stageWidth - parentW) / 2), y: 36, width: parentW, height: 104 };
+  const memory: Rect = { x: 8, y: 36, width: sideW, height: 104 };
+  const ports: Rect = { x: stageWidth - sideW - 8, y: 36, width: sideW, height: 168 };
+  const perRow = Math.max(1, Math.floor((stageWidth - 16 + gapX) / (cardW + gapX)));
+  const children: Record<string, Rect> = {};
+  childIds.forEach((id, index) => {
+    const row = Math.floor(index / perRow);
+    const col = index % perRow;
+    const rowCount = Math.min(perRow, childIds.length - row * perRow);
+    const rowWidth = rowCount * cardW + (rowCount - 1) * gapX;
+    const startX = Math.round((stageWidth - rowWidth) / 2);
+    children[id] = { x: startX + col * (cardW + gapX), y: row0Y + row * rowPitch, width: cardW, height: cardH };
+  });
+  const rowCount = Math.max(1, Math.ceil(childIds.length / perRow));
+  return {
+    parent,
+    children,
+    memory,
+    ports,
+    empty: { x: Math.round(stageWidth / 2 - 200), y: row0Y + 18, width: 400, height: 56 },
+    height: Math.max(500, row0Y + rowCount * rowPitch + 12),
+  };
+}
+
+export interface Level1ExternalPort {
+  readonly pair: SceneExchangePairIR;
+  readonly pairKey: string;
+  readonly peer: SceneActorIR;
+  readonly peerLabel: string;
+  readonly directionSymbol: string;
+}
+
+export interface Level1BusModel {
+  readonly childId: string;
+  readonly route: RouteGeometry;
+}
+
+export interface Level1Model {
+  readonly parent: SceneActorIR;
+  readonly children: readonly SceneActorIR[];
+  readonly layout: Level1Layout;
+  readonly rects: Readonly<Record<string, Rect>>;
+  readonly buses: readonly Level1BusModel[];
+  readonly internalArcs: readonly CollabArcModel[];
+  readonly externalPorts: readonly Level1ExternalPort[];
+  readonly memory: { readonly memory: SceneMemoryIR; readonly index: number } | null;
+}
+
+export function subCanvasRootActorId(actorId: string, actors: readonly SceneActorIR[]): string | null {
+  const byId = new Map(actors.map((actor) => [actor.id, actor]));
+  const roots = new Set(level0Actors(actors).map((actor) => actor.id));
+  let current = byId.get(actorId);
+  if (!current || isShellNoiseActor(current)) return null;
+  const visited = new Set<string>();
+  while (!roots.has(current.id) && current.parentId !== undefined && !visited.has(current.id)) {
+    visited.add(current.id);
+    const parent = byId.get(current.parentId);
+    if (!parent || isShellNoiseActor(parent)) break;
+    current = parent;
+  }
+  return roots.has(current.id) ? current.id : null;
+}
+
+export function buildLevel1Model(ir: FactorySceneIR, parentId: string, stageWidth: number): Level1Model | null {
+  const rootId = subCanvasRootActorId(parentId, ir.actors);
+  const parent = rootId !== null ? ir.actors.find((actor) => actor.id === rootId) : undefined;
+  if (!parent) return null;
+  const children = subteamSummary(parent.id, ir.actors).children;
+  const childIds = children.map((child) => child.id);
+  const layout = level1Layout(childIds, stageWidth);
+  const rects: Record<string, Rect> = { [parent.id]: layout.parent };
+  for (const id of childIds) rects[id] = layout.children[id]!;
+
+  const routeNodes = Object.entries(rects).map(([id, rect]) => ({ id, rect }));
+  const buses = childIds.map((childId) => ({
+    childId,
+    route: routeOrthogonalBus({
+      id: `bus:${parent.id}>${childId}`,
+      fromRect: layout.parent,
+      toRect: layout.children[childId]!,
+      otherNodes: routeNodes,
+      fromId: parent.id,
+      toId: childId,
+      kind: "hierarchy",
+    }),
+  }));
+
+  const childIdSet = new Set(childIds);
+  const memberIds = new Set([parent.id, ...childIds]);
+  const allPairs = collaborationPairs(ir);
+  const internalPairs = allPairs.filter(
+    (pair) => pair.actorAId !== pair.actorBId && childIdSet.has(pair.actorAId) && childIdSet.has(pair.actorBId),
+  );
+  const internalArcs = buildCollabArcModels({
+    pairs: internalPairs,
+    rects,
+    nodeIds: childIds,
+  });
+
+  const actorById = new Map(ir.actors.map((actor) => [actor.id, actor]));
+  const externalPorts: Level1ExternalPort[] = [];
+  for (const pair of allPairs) {
+    const aIn = memberIds.has(pair.actorAId);
+    const bIn = memberIds.has(pair.actorBId);
+    if (aIn === bIn) continue;
+    const peerId = aIn ? pair.actorBId : pair.actorAId;
+    const peer = actorById.get(peerId);
+    if (!peer || isShellNoiseActor(peer)) continue;
+    const cleanAlias = peer.alias?.trim().replace(/^@+/, "") ?? "";
+    const outgoing = pair.latestDirection === "b_to_a" ? pair.actorBId === peerId : pair.actorAId === peerId;
+    externalPorts.push({
+      pair,
+      pairKey: collabPairKey(pair.actorAId, pair.actorBId),
+      peer,
+      peerLabel: cleanAlias !== "" ? `@${cleanAlias}` : actorDisplayTitle(peer, false),
+      directionSymbol: pair.bidirectional ? "⇄" : outgoing ? "→" : "←",
+    });
+  }
+  externalPorts.sort((a, b) => a.pairKey.localeCompare(b.pairKey));
+
+  return {
+    parent,
+    children,
+    layout,
+    rects,
+    buses,
+    internalArcs,
+    externalPorts,
+    memory: zoneMemory([parent, ...children], ir.memories),
+  };
+}
+
+const lastForemanPressMs = new Map<string, number>();
+
 function Level0ForemanCard(props: {
   readonly actor: SceneActorIR;
   readonly allActors: readonly SceneActorIR[];
@@ -1094,7 +1255,11 @@ function Level0ForemanCard(props: {
         role="button"
         accessibilityLabel={`查看详情 ${titleText}`}
         onPress={(event) => {
-          if (event.clickCount === 2) {
+          const now = Date.now();
+          const prev = lastForemanPressMs.get(actor.id) ?? 0;
+          lastForemanPressMs.set(actor.id, now);
+          if (event.clickCount === 2 || now - prev < 350) {
+            lastForemanPressMs.delete(actor.id);
             actions.onEnterSubCanvas?.(actor.id);
             return;
           }
@@ -1249,6 +1414,11 @@ function FactoryDashboardCanvas(props: {
   const zoneRects = signal<Readonly<Record<string, Rect>>>({});
   const cardRects = signal<Readonly<Record<string, Rect>>>({});
   const pulseClock = signal(Date.now());
+  const subCanvasId = dashboardSubCanvasActorId;
+  const lastTransitionMs = signal(SUB_CANVAS_TRANSITION_MS);
+  const zoomOpacity = createAnimatedValue(1);
+  const zoomScale = createAnimatedValue(1);
+  let transitionTimer: Parameters<typeof clearTimeout>[0];
   let disposed = false;
   const pulseTimer = setInterval(() => {
     if (disposed) return;
@@ -1301,6 +1471,7 @@ function FactoryDashboardCanvas(props: {
   effect(() => () => {
     disposed = true;
     clearTimeout(measureTimer);
+    clearTimeout(transitionTimer);
     clearInterval(pulseTimer);
   });
 
@@ -1544,6 +1715,7 @@ function FactoryDashboardCanvas(props: {
     focusAttention.set(next);
     if (next && selectedId() !== null && !attentionIds().has(selectedId()!)) selectedId.set(null);
     selectedPairKey.set(null);
+    if (next && subCanvasId() !== null) exitSubCanvas();
     actions().onFocusAttentionChange?.(next);
   };
   const toggleReduceMotion = () => {
@@ -1551,6 +1723,70 @@ function FactoryDashboardCanvas(props: {
     reduceMotion.set(next);
     actions().onReduceMotionChange?.(next);
   };
+
+  const stageWidth = () => Math.max(320, worldWidth() - 88);
+  const subModel = (): Level1Model | null => {
+    const id = subCanvasId();
+    return id !== null ? buildLevel1Model(ir(), id, stageWidth()) : null;
+  };
+
+  const startLevelTransition = (nextId: string | null) => {
+    if (transitionTimer !== undefined) {
+      clearTimeout(transitionTimer);
+      transitionTimer = undefined;
+    }
+    hoveredId.set(null);
+    hoveredPairKey.set(null);
+    selectedId.set(null);
+    selectedPairKey.set(null);
+    if (reduceMotion() || systemPrefersReducedMotion()) {
+      lastTransitionMs.set(0);
+      zoomOpacity.set(1);
+      zoomScale.set(1);
+      subCanvasId.set(nextId);
+      scheduleLayoutMeasure();
+      return;
+    }
+    lastTransitionMs.set(SUB_CANVAS_TRANSITION_MS);
+    void zoomOpacity.timing(0, { duration: SUB_CANVAS_TRANSITION_MS / 2 });
+    void zoomScale.timing(0.965, { duration: SUB_CANVAS_TRANSITION_MS / 2 });
+    transitionTimer = setTimeout(() => {
+      transitionTimer = undefined;
+      if (disposed) return;
+      subCanvasId.set(nextId);
+      scheduleLayoutMeasure();
+      void zoomOpacity.timing(1, { duration: SUB_CANVAS_TRANSITION_MS / 2 });
+      void zoomScale.timing(1, { duration: SUB_CANVAS_TRANSITION_MS / 2 });
+    }, SUB_CANVAS_TRANSITION_MS / 2);
+  };
+
+  function exitSubCanvas() {
+    if (subCanvasId() === null) return;
+    actions().onExitSubCanvas?.();
+    startLevelTransition(null);
+  }
+
+  function enterSubCanvasById(actorId: string) {
+    const rootId = subCanvasRootActorId(actorId, ir().actors);
+    if (rootId === null) return;
+    const sameTarget = subCanvasId() === rootId;
+    actions().onEnterSubCanvas?.(rootId);
+    if (!sameTarget) startLevelTransition(rootId);
+  }
+
+  effect(() => {
+    if (subCanvasId() === null) return;
+    return keymap.bind("escape", () => exitSubCanvas());
+  });
+
+  effect(() => {
+    const controlled = actions().subCanvasActorId;
+    if (controlled === undefined || controlled === subCanvasId()) return;
+    const timer = setTimeout(() => {
+      if (!disposed) startLevelTransition(controlled);
+    }, 0);
+    return () => clearTimeout(timer);
+  });
 
   const worldContentHeight = () => {
     let bottom = WORLD_MIN_HEIGHT;
@@ -1713,7 +1949,7 @@ function FactoryDashboardCanvas(props: {
                     selected={selectedId() === actor.id}
                     hovered={hoveredId() === actor.id}
                     dimmed={linked.size > 0 && !linked.has(actor.id)}
-                    actions={actions()}
+                    actions={{ ...actions(), onEnterSubCanvas: enterSubCanvasById }}
                     onHoverChange={(hovered) => {
                       if (hovered) hoveredId.set(actor.id);
                       else if (hoveredId() === actor.id) hoveredId.set(null);
@@ -1734,8 +1970,466 @@ function FactoryDashboardCanvas(props: {
     );
   };
 
+  const renderArcPill = (model: CollabArcModel) => {
+    const lit = activePairKeys([model]).has(model.pairKey);
+    const dim = activeFocusId() !== null && !lit;
+    const sym = model.pair.bidirectional ? "⇄" : "→";
+    return (
+      <View
+        class="pointer-events-none flex-row items-center justify-center"
+        style={{
+          position: "absolute",
+          left: model.labelPoint.x - model.labelWidth / 2,
+          top: model.labelPoint.y - COLLAB_PILL_HEIGHT / 2,
+          width: model.labelWidth,
+          height: COLLAB_PILL_HEIGHT,
+          pointerEvents: "none",
+        }}
+      >
+        <Button
+          testID={collabPillTestID(model.pairKey)}
+          accessibilityLabel={`协作往来 ${model.pair.count} 次`}
+          accessibilityState={{ selected: lit }}
+          accessibilityValue={{ text: lit ? "active" : "resting" }}
+          onMouseEnter={() => hoveredPairKey.set(model.pairKey)}
+          onMouseLeave={() => {
+            if (hoveredPairKey() === model.pairKey) hoveredPairKey.set(null);
+          }}
+          onPress={() => {
+            selectedPairKey.set(model.pairKey);
+            selectedId.set(null);
+            actions().onSelectExchange?.(model.pair);
+          }}
+          class={`flex-row items-center gap-1.5 rounded-(--radius-full) ${FOCUS_RING}`}
+          style={{
+            borderWidth: COLLAB_ISOLATION_RING_PX,
+            borderStyle: "solid",
+            borderColor: token("canvas-bg"),
+            borderRadius: 9999,
+            backgroundColor: lit ? token("bubble") : token("surface"),
+            paddingHorizontal: lit ? 9 : 6,
+            paddingVertical: 1,
+            pointerEvents: "auto",
+            opacity: dim ? 0.3 : 1,
+            boxShadow: [{ x: 0, y: 3, blur: 10, color: "rgba(0,0,0,0.38)" }],
+          }}
+        >
+          <Text
+            style={{ fontSize: 10.5, color: lit ? token("accent") : token("ink-dim") }}
+            class="font-mono font-semibold"
+          >
+            {String(model.pair.count)}
+          </Text>
+          {lit ? (
+            <Text
+              testID={`scene-collab-topic-${collabPillTestID(model.pairKey).slice("scene-collab-pill-".length)}`}
+              style={{ fontSize: 10.5, color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
+              class="font-medium"
+            >
+              {`${sym} ${collabPairTopic(model.pair)}`}
+            </Text>
+          ) : null}
+        </Button>
+      </View>
+    );
+  };
+
+  const subAliasTitle = (actor: SceneActorIR) => {
+    const clean = actor.alias?.trim().replace(/^@+/, "") ?? "";
+    return clean !== "" ? `@${clean}` : actorDisplayTitle(actor, detailMode());
+  };
+
+  const roleTagText = (actor: SceneActorIR) =>
+    actor.takingOver || actor.state === "taking_over"
+      ? "亲自处理"
+      : actor.adoptionMode === "readonly_external"
+        ? "只读"
+        : actor.adoptionMode === "adopted_external"
+          ? "已认领"
+          : actor.kind === "managed_orche"
+            ? "主控"
+            : "";
+
+  const renderBreadcrumb = (model: Level1Model) => (
+    <View
+      testID="scene-subcanvas-breadcrumb"
+      role="group"
+      accessibilityLabel={`全局画布 › ${subAliasTitle(model.parent)}`}
+      class="absolute flex-row items-center rounded-(--radius-full) border"
+      onMouseEnter={() => hoveredId.set(null)}
+      onTouchStart={(event) => event.stopPropagation()}
+      style={{ top: 12, left: 14, zIndex: 20, gap: 5, padding: 4, paddingLeft: 10, backgroundColor: withAlpha(token("chrome-bg"), 0.88), borderColor: token("edge"), boxShadow: floatShadow }}
+    >
+      <Button
+        testID="scene-crumb-global"
+        accessibilityLabel="返回全局画布"
+        onPress={exitSubCanvas}
+        class={`rounded-(--radius-full) px-1.5 py-1 ${FOCUS_RING}`}
+        style={{ backgroundColor: "transparent" }}
+      >
+        <Text style={{ fontSize: 11.5 }} class="font-medium text-ink-dim">全局画布</Text>
+      </Button>
+      <Text style={{ fontSize: 11.5 }} class="text-ink-faint">›</Text>
+      <Text testID="scene-crumb-current" style={{ fontSize: 12, color: token("accent") }} class="font-semibold">
+        {subAliasTitle(model.parent)}
+      </Text>
+      {model.parent.duty?.trim() ? (
+        <Text style={{ fontSize: 11, maxWidth: 180, numberOfLines: 1 }} class="text-ink-faint">{`· ${model.parent.duty.trim()}`}</Text>
+      ) : null}
+      <Button
+        testID="scene-subcanvas-back"
+        accessibilityLabel="返回全局 (Esc)"
+        onPress={exitSubCanvas}
+        class={`rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`}
+      >
+        <Text style={{ fontSize: 11.5 }} class="font-semibold text-ink">返回全局 (Esc)</Text>
+      </Button>
+    </View>
+  );
+
+  const drawHierarchyBuses = (cx: CanvasRenderingContext2D, model: Level1Model) => {
+    cx.save();
+    cx.setLineDash([]);
+    cx.strokeStyle = token("edge-strong");
+    cx.lineWidth = SUB_CANVAS_BUS_STROKE_WIDTH;
+    cx.lineCap = "round";
+    for (const bus of model.buses) {
+      traceRoute(cx, bus.route);
+      cx.stroke();
+      cx.beginPath();
+      cx.fillStyle = token("canvas-bg");
+      cx.arc(bus.route.to.x, bus.route.to.y, 4.5, 0, Math.PI * 2);
+      cx.fill();
+      cx.beginPath();
+      cx.fillStyle = token("edge-strong");
+      cx.arc(bus.route.to.x, bus.route.to.y, 2.8, 0, Math.PI * 2);
+      cx.fill();
+    }
+    if (model.memory !== null) {
+      const { memory, parent } = model.layout;
+      cx.beginPath();
+      cx.strokeStyle = withAlpha(token("edge-strong"), 0.7);
+      cx.setLineDash([4, 4]);
+      cx.moveTo(memory.x + memory.width, memory.y + 44);
+      cx.lineTo(parent.x, parent.y + 44);
+      cx.stroke();
+      cx.setLineDash([]);
+    }
+    cx.restore();
+  };
+
+  const renderLevel1 = (model: Level1Model) => {
+    const { layout, parent } = model;
+    const sw = stageWidth();
+    const factory = parent.factoryId !== undefined ? ir().factories.find((f) => f.id === parent.factoryId) : undefined;
+    const repoLabel = parent.repoDisplayName ?? factory?.repoDisplayName ?? factory?.name ?? "";
+    const machine = machineForActor(parent, ir().machines);
+    const machineName = bossMachineName(machine.id, machine.rawName || machine.ownerLabel);
+    const parentRoleTag = roleTagText(parent);
+    const parentAccentBorder = isAttentionActor(parent) ? withAlpha(token("warn"), 0.52) : token("edge-strong");
+    const internalSummary = () => {
+      const arcs = model.internalArcs;
+      return `kind=smooth_arc; z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; pairs=${arcs.length}; keys=${arcs.map((m) => m.pairKey).join(",")}`;
+    };
+
+    return (
+      <View
+        testID="scene-subcanvas-stage"
+        accessibilityValue={{ text: `sub=${parent.id}; children=${model.children.length}; buses=${model.buses.length}; internal=${model.internalArcs.length}; ports=${model.externalPorts.length}` }}
+        class="relative w-full"
+        style={{ width: "100%", height: layout.height, zIndex: SCENE_ZONES_GRID_Z_INDEX }}
+      >
+        <View
+          testID="scene-subcanvas-frame"
+          class="pointer-events-none absolute"
+          style={{
+            left: 0,
+            top: 4,
+            width: "100%",
+            height: layout.height - 8,
+            borderWidth: 1,
+            borderStyle: "dashed",
+            borderRadius: 26,
+            borderColor: withAlpha(token("ink"), 0.075),
+            backgroundColor: withAlpha(token("surface"), 0.24),
+            pointerEvents: "none",
+            zIndex: 0,
+          }}
+        >
+          <Text
+            testID="scene-subcanvas-frame-label"
+            style={{ position: "absolute", left: 18, top: 10, fontSize: 11.5 }}
+            class="font-medium text-ink-faint"
+          >
+            {`${subAliasTitle(parent)} 专属子画布 · ${machineName}${repoLabel !== "" ? ` · ${repoLabel}` : ""}`}
+          </Text>
+        </View>
+
+        <Canvas
+          testID="scene-subcanvas-hierarchy-edges"
+          accessibilityLabel="父子正交层级总线"
+          accessibilityValue={{ text: `kind=orthogonal_bus; radius=${BUS_CORNER_RADIUS}; stroke=${SUB_CANVAS_BUS_STROKE_WIDTH}; color=edge-strong; buses=${model.buses.length}; ids=${model.buses.map((b) => b.childId).join(",")}` }}
+          class="pointer-events-none absolute left-0 top-0"
+          style={{ width: sw, height: layout.height, pointerEvents: "none", zIndex: SCENE_CROSS_ZONE_EDGES_Z_INDEX }}
+          draw={(cx) => drawHierarchyBuses(cx, model)}
+        />
+
+        {collabFlow() ? (
+          <Canvas
+            testID="scene-subcanvas-internal-edges"
+            accessibilityLabel="内部协作弧"
+            accessibilityValue={{ text: internalSummary() }}
+            class="pointer-events-none absolute left-0 top-0"
+            style={{ width: sw, height: layout.height, pointerEvents: "none", zIndex: SCENE_CROSS_ZONE_EDGES_Z_INDEX }}
+            draw={(cx) => drawRestingCollabArcs(cx, model.internalArcs, { activeKeys: activePairKeys(model.internalArcs), focusId: activeFocusId() })}
+          />
+        ) : null}
+
+        {model.memory !== null ? (
+          <View
+            testID="scene-subcanvas-memory-slot"
+            class="absolute"
+            style={{ position: "absolute", left: layout.memory.x, top: layout.memory.y, width: layout.memory.width, zIndex: 2 }}
+          >
+            <ZoneMemoryCard
+              memory={model.memory.memory}
+              zoneId={parent.id}
+              selected={selectedId() === "memory"}
+              detailMode={detailMode()}
+              onPress={() => {
+                selectedId.set("memory");
+                actions().onSelectMemory(model.memory!.memory.factoryId ?? "hub");
+              }}
+              onRef={() => {}}
+              onLayout={() => {}}
+            />
+          </View>
+        ) : null}
+
+        <View
+          testID={`scene-actor-${parent.id}`}
+          class="w-full gap-1.5 rounded-2xl border px-3 py-2.5"
+          style={{
+            position: "absolute",
+            left: layout.parent.x,
+            top: layout.parent.y,
+            width: layout.parent.width,
+            minHeight: layout.parent.height,
+            zIndex: SCENE_ZONES_GRID_Z_INDEX,
+            borderWidth: 1,
+            borderRadius: 16,
+            borderStyle: "solid",
+            borderColor: selectedId() === parent.id ? token("accent") : parentAccentBorder,
+            backgroundColor: token("surface-raised"),
+            boxShadow: [{ x: 0, y: 6, blur: 20, color: "rgba(0,0,0,0.36)" }],
+          }}
+        >
+          <View
+            testID={`scene-actor-select-${parent.id}`}
+            role="button"
+            accessibilityLabel={`查看详情 ${subAliasTitle(parent)}`}
+            onPress={() => {
+              selectedId.set(parent.id);
+              actions().onSelectActor(parent.id);
+            }}
+            class="w-full gap-1.5"
+          >
+            <View class="w-full flex-row items-center gap-1.5">
+              <View style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: statusDotColor(parent), flexShrink: 0 }} />
+              <Text style={{ fontSize: 14, numberOfLines: 1 }} class="min-w-0 flex-1 font-semibold text-ink">{subAliasTitle(parent)}</Text>
+              {parentRoleTag !== "" ? (
+                <Text style={{ fontSize: 10, color: token("ink-faint") }} class="font-semibold">{parentRoleTag}</Text>
+              ) : null}
+            </View>
+            <Text style={{ fontSize: 11.5, numberOfLines: 1 }} class="text-ink-dim">
+              {parent.duty?.trim() || bossTaskSummary(parent) || stateLabel(parent)}
+            </Text>
+            <View class="w-full flex-row items-center justify-between gap-1">
+              <Text style={{ fontSize: 10.5, numberOfLines: 1 }} class="text-ink-faint">{`${stateLabel(parent)} · ${machineName}`}</Text>
+              <Button
+                testID={`scene-actor-at-${parent.id}`}
+                accessibilityLabel={`填入 ${subAliasTitle(parent)}`}
+                onPress={() => actions().onQuickAtMention?.(parent.id)}
+                class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
+              >
+                <Text style={{ fontSize: 10 }} class="font-semibold text-ink-dim">@他</Text>
+              </Button>
+            </View>
+          </View>
+        </View>
+
+        {model.children.length === 0 ? (
+          <View
+            testID="scene-subcanvas-empty"
+            class="absolute items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong"
+            style={{ position: "absolute", left: layout.empty.x, top: layout.empty.y, width: layout.empty.width, height: layout.empty.height, zIndex: SCENE_ZONES_GRID_Z_INDEX }}
+          >
+            <Text style={{ fontSize: 12 }} class="text-ink-faint">{`当前无下属子进程 · 可向 ${subAliasTitle(parent)} 派活`}</Text>
+          </View>
+        ) : (
+          model.children.map((child) => {
+            const rect = layout.children[child.id]!;
+            const childAttention = isAttentionActor(child);
+            const summary = bossTaskSummary(child) || child.duty?.trim() || "";
+            return (
+              <View
+                testID={`scene-actor-${child.id}`}
+                onMouseEnter={() => hoveredId.set(child.id)}
+                onMouseLeave={() => {
+                  if (hoveredId() === child.id) hoveredId.set(null);
+                }}
+                class="w-full"
+                style={{
+                  position: "absolute",
+                  left: rect.x,
+                  top: rect.y,
+                  width: rect.width,
+                  minHeight: rect.height,
+                  zIndex: SCENE_ZONES_GRID_Z_INDEX,
+                  borderWidth: 1,
+                  borderRadius: 16,
+                  borderStyle: isExternalHcActor(child) ? "dashed" : "solid",
+                  borderColor: selectedId() === child.id ? token("accent") : childAttention ? withAlpha(token("warn"), 0.52) : token("edge"),
+                  backgroundColor: token("surface-raised"),
+                  boxShadow: [{ x: 0, y: 4, blur: 14, color: "rgba(0,0,0,0.3)" }],
+                }}
+              >
+                <View
+                  testID={`scene-actor-select-${child.id}`}
+                  role="button"
+                  accessibilityLabel={`查看详情 ${actorDisplayTitle(child, detailMode())}`}
+                  onPress={() => {
+                    selectedId.set(child.id);
+                    actions().onSelectActor(child.id);
+                  }}
+                  class="w-full gap-1.5 px-3 py-2.5"
+                >
+                  <View class="w-full flex-row items-center gap-1.5">
+                    <View style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: statusDotColor(child), flexShrink: 0 }} />
+                    <Text style={{ fontSize: 13, numberOfLines: 1 }} class="min-w-0 flex-1 font-semibold text-ink">
+                      {actorDisplayTitle(child, detailMode())}
+                    </Text>
+                    <Text style={{ fontSize: 10.5, color: childAttention ? token("warn") : token("ink-faint") }} class="font-medium">
+                      {stateLabel(child)}
+                    </Text>
+                  </View>
+                  {summary !== "" ? (
+                    <Text style={{ fontSize: 11.5, numberOfLines: 1 }} class="text-ink-dim">{summary}</Text>
+                  ) : null}
+                  <View class="w-full flex-row items-center justify-between gap-1">
+                    <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{bossRoleLabel(child.role, false)}</Text>
+                    {hoveredId() === child.id || selectedId() === child.id ? (
+                      <Button
+                        testID={`scene-actor-at-${child.id}`}
+                        accessibilityLabel={`填入 @${child.alias ?? child.id}`}
+                        onPress={() => actions().onQuickAtMention?.(child.id)}
+                        class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
+                      >
+                        <Text style={{ fontSize: 10 }} class="font-semibold text-ink-dim">@他</Text>
+                      </Button>
+                    ) : null}
+                  </View>
+                  {detailMode() ? (
+                    <View testID={`scene-actor-expert-${child.id}`} class="flex-row flex-wrap items-center gap-1 border-t border-dashed border-edge pt-1">
+                      <MonoChip label={child.alias ? `@${child.alias}` : child.id} />
+                      <MonoChip label={child.role} />
+                      {child.engineProfile ? <MonoChip label={child.engineProfile} /> : null}
+                    </View>
+                  ) : null}
+                </View>
+              </View>
+            );
+          })
+        )}
+
+        <View
+          testID="scene-external-ports"
+          accessibilityLabel="外部协作端口"
+          class="absolute flex-col gap-1.5"
+          style={{ position: "absolute", left: layout.ports.x, top: layout.ports.y, width: layout.ports.width, zIndex: 4 }}
+        >
+          <Text testID="scene-external-ports-title" style={{ fontSize: 10.5, paddingLeft: 2 }} class="font-medium text-ink-faint">外部协作端口</Text>
+          {model.externalPorts.length === 0 ? (
+            <Text testID="scene-external-ports-empty" style={{ fontSize: 11, paddingLeft: 2 }} class="text-ink-faint">暂无外部协作往来</Text>
+          ) : (
+            model.externalPorts.map((port) => {
+              const selected = selectedPairKey() === port.pairKey;
+              return (
+                <View class="w-full flex-row items-center gap-1" style={{ gap: 6 }}>
+                  <Button
+                    testID={`scene-ext-port-${port.peer.id}`}
+                    accessibilityLabel={`协作往来 ${port.peerLabel} ${port.pair.count} 次`}
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      selectedPairKey.set(port.pairKey);
+                      selectedId.set(null);
+                      actions().onSelectExchange?.(port.pair);
+                    }}
+                    class={`min-w-0 flex-1 flex-row items-center justify-between rounded-xl border px-2.5 py-1.5 ${FOCUS_RING}`}
+                    style={{
+                      borderWidth: 1,
+                      borderRadius: 12,
+                      borderColor: selected ? token("accent") : token("edge-strong"),
+                      backgroundColor: selected ? token("bubble") : token("surface-raised"),
+                    }}
+                  >
+                    <Text style={{ fontSize: 11.5, color: selected ? token("accent") : token("ink-dim"), numberOfLines: 1 }} class="min-w-0 flex-1 font-medium">
+                      {`${port.directionSymbol} ${port.peerLabel}`}
+                    </Text>
+                    <Text style={{ fontSize: 11, color: selected ? token("accent") : token("ink") }} class="font-mono font-semibold">
+                      {String(port.pair.count)}
+                    </Text>
+                  </Button>
+                  <Button
+                    testID={`scene-ext-jump-${port.peer.id}`}
+                    accessibilityLabel={`跳转 ${port.peerLabel} 子画布`}
+                    onPress={() => enterSubCanvasById(port.peer.id)}
+                    class={`rounded-(--radius-full) border border-edge px-2 py-1.5 ${FOCUS_RING}`}
+                    style={{ backgroundColor: token("surface") }}
+                  >
+                    <Text style={{ fontSize: 10.5 }} class="font-medium text-ink-dim">跳转 ↗</Text>
+                  </Button>
+                </View>
+              );
+            })
+          )}
+        </View>
+
+        {collabFlow() ? (
+          <>
+            <Canvas
+              testID="scene-subcanvas-internal-active"
+              accessibilityLabel="内部活跃协作弧"
+              accessibilityValue={{ text: `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=#a9d5ff; active=${[...activePairKeys(model.internalArcs)].join(",")}; motion=${reduceMotion() ? 0 : 1}` }}
+              class="pointer-events-none absolute left-0 top-0"
+              style={{ width: sw, height: layout.height, pointerEvents: "none", zIndex: 3 }}
+              draw={(cx) => drawActiveCollabArcs(cx, model.internalArcs, {
+                activeKeys: activePairKeys(model.internalArcs),
+                pulseKey: null,
+                pulseProgress: 0,
+                reduceMotion: reduceMotion(),
+              })}
+            />
+            <View
+              testID="scene-subcanvas-internal-pills"
+              accessibilityLabel="内部协作计数胶囊层"
+              class="pointer-events-none absolute left-0 top-0"
+              style={{ width: sw, height: layout.height, pointerEvents: "none", zIndex: 5 }}
+            >
+              {model.internalArcs.map(renderArcPill)}
+            </View>
+          </>
+        ) : null}
+      </View>
+    );
+  };
+
   return (
-    <View testID="scene-dashboard" class="min-h-0 flex-1 flex-col bg-canvas-bg font-sans">
+    <View
+      testID="scene-dashboard"
+      accessibilityValue={{ text: `level=${subModel() !== null ? 1 : 0}; sub=${subCanvasId() ?? ""}; transitionMs=${lastTransitionMs()}; reduceMotion=${reduceMotion() ? 1 : 0}` }}
+      class="min-h-0 flex-1 flex-col bg-canvas-bg font-sans"
+    >
       <View
         testID="scene-canvas-viewport"
         accessibilityValue={{ text: `zoom ${Math.round(zoom() * 100)}%; pan ${panPos().x},${panPos().y}` }}
@@ -1835,15 +2529,18 @@ function FactoryDashboardCanvas(props: {
             paddingBottom: 72,
             paddingLeft: 44,
             paddingRight: 44,
+            opacity: zoomOpacity,
             transform: [
               { translateX: panXAnim },
               { translateY: panYAnim },
               { scale: zoom() },
+              { scale: zoomScale },
             ],
             transformOrigin: "0 0",
           }}
         >
-          {collabFlow() ? (
+          {subModel() !== null ? renderLevel1(subModel()!) : null}
+          {subModel() === null && collabFlow() ? (
             <>
               <Canvas
                 testID="scene-cross-zone-edges"
@@ -1946,7 +2643,7 @@ function FactoryDashboardCanvas(props: {
               </View>
             </>
           ) : null}
-          {orderedZones().length > 0 ? (
+          {subModel() === null && orderedZones().length > 0 ? (
             <View
               testID="scene-zones-grid"
               accessibilityLabel={narrow() ? "空间分区 单列" : "空间分区 双列"}
@@ -1969,6 +2666,8 @@ function FactoryDashboardCanvas(props: {
           ) : null}
         </View>
 
+        {subModel() !== null ? renderBreadcrumb(subModel()!) : null}
+        {subModel() === null ? (
         <View
           testID="scene-loc-filters"
           role="group"
@@ -2022,6 +2721,7 @@ function FactoryDashboardCanvas(props: {
             );
           })}
         </View>
+        ) : null}
 
         <View
           testID="scene-top-bar-hud"
@@ -2088,6 +2788,7 @@ function FactoryDashboardCanvas(props: {
           </Button>
         </View>
 
+        {subModel() === null ? (
         <View
           testID="scene-minimap-hud"
           class="absolute flex-col items-start gap-1.5"
@@ -2154,6 +2855,7 @@ function FactoryDashboardCanvas(props: {
             </Button>
           )}
         </View>
+        ) : null}
 
         <View
           testID="scene-bottom-right-hud"

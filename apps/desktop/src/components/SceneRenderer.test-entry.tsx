@@ -131,6 +131,11 @@ const SAMPLE_IR: FactorySceneIR = {
       latestDirection: "a_to_b", latestAtMs: NOW - 60_000, latestKind: "memo",
       latestSummary: "远端心跳备忘", crossSpace: true,
     },
+    {
+      pairKey: "a-blocked::a-worker", actorAId: "a-blocked", actorBId: "a-worker", count: 3, bidirectional: true,
+      latestDirection: "a_to_b", latestAtMs: NOW - 25_000, latestKind: "verdict",
+      latestSummary: "配色方案核验同步", crossSpace: false,
+    },
   ],
   recentExchanges: [
     {
@@ -191,6 +196,7 @@ const detailMode = signal(false);
 const useCustomTheme = signal(false);
 const actionLog = signal<readonly string[]>([]);
 const extraEvents = signal<readonly SceneEventIR[]>([]);
+const controlledSubActor = signal<string | null | undefined>(undefined);
 let emitSeq = 0;
 
 const record = (entry: string) => actionLog.set([...actionLog(), entry]);
@@ -277,6 +283,12 @@ function renderHarness() {
         <Button testID="btn-emit-exchange" accessibilityLabel="模拟协作事件" onPress={emitExchangeObserved}>
           <Text class="text-(length:--text-label) text-ink">新往来</Text>
         </Button>
+        <Button testID="btn-controlled-enter-sub" accessibilityLabel="宿主进入子画布" onPress={() => controlledSubActor.set("a-mind")}>
+          <Text class="text-(length:--text-label) text-ink">进子画布</Text>
+        </Button>
+        <Button testID="btn-controlled-exit-sub" accessibilityLabel="宿主退出子画布" onPress={() => controlledSubActor.set(null)}>
+          <Text class="text-(length:--text-label) text-ink">退子画布</Text>
+        </Button>
       </View>
       <Text testID="harness-meta" class="px-2 py-1 text-(length:--text-label) text-ink-faint">
         {`${CUSTOM_THEME.id}:${sceneRendererById(CUSTOM_THEME.id).label}`}
@@ -286,7 +298,7 @@ function renderHarness() {
       </Text>
       {useCustomTheme()
         ? sceneRendererById(CUSTOM_THEME.id).render(SAMPLE_IR, allEvents(), ACTIONS, detailMode())
-        : sceneRendererById(themeId()).render(SAMPLE_IR, allEvents(), ACTIONS, detailMode())}
+        : sceneRendererById(themeId()).render(SAMPLE_IR, allEvents(), { ...ACTIONS, subCanvasActorId: controlledSubActor() }, detailMode())}
     </View>
   );
 }
