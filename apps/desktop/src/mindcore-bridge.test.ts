@@ -26,6 +26,7 @@ async function removeTree(target: string): Promise<void> {
 }
 import type { MindcoreClientPort, MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import {
+  borrowMindcoreWrite,
   createMindcoreBridge,
   type MindcoreBridgeIo,
   type MindcoreBridgeOptions,
@@ -723,6 +724,57 @@ async function openHandle(
 ) {
   return openFromDeps(makeFakeDeps(overrides), options);
 }
+
+test("borrowMindcoreWrite opens read_write, runs the write, and closes even on throw", async () => {
+  const deps = makeFakeDeps();
+  let closed = 0;
+  const native: MindcoreNativeBinding = {
+    async open(options) {
+      const client = await deps.native.open(options);
+      return {
+        ...client,
+        async close() {
+          closed += 1;
+        },
+      };
+    },
+    parseRefusal: (error) => deps.native.parseRefusal(error),
+  };
+  const ok = await borrowMindcoreWrite(
+    {
+      dataDir: "/safe/data",
+      scope: { kind: "hub" },
+      tenant: "mstar",
+      principalId: "hub-admin",
+      io: deps.io,
+      native,
+    },
+    async (client) => client.accessMode(),
+  );
+  expect(ok).toEqual({ ok: true, value: "read_write" });
+  expect(closed).toBe(1);
+  const threw = await borrowMindcoreWrite(
+    {
+      dataDir: "/safe/data",
+      scope: { kind: "hub" },
+      tenant: "mstar",
+      principalId: "hub-admin",
+      io: deps.io,
+      native,
+    },
+    async () => {
+      throw new Error("write failed");
+    },
+  );
+  expect(threw.ok).toBe(false);
+  if (!threw.ok) expect(threw.code).toBe("INTERNAL_ERROR");
+  expect(closed).toBe(2);
+  const modes = deps.state.openCalls.map((call) => {
+    if (typeof call !== "object" || call === null || !("mode" in call)) return undefined;
+    return call.mode;
+  });
+  expect(modes.every((mode) => mode === "read_write")).toBe(true);
+});
 
 test("rejects scope escapes before calling mkdir or MindcoreClient.open", async () => {
   const { state, opened } = await openResult(makeFakeDeps(), { scope: { kind: "factory", factoryId: "../escape" } });

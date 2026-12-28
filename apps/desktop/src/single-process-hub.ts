@@ -169,12 +169,13 @@ import {
   type MindcoreContextPack,
   type MindcoreErrorCode,
   type MindcoreHandlePort,
+  type MindcoreOpenMode,
   type MindcoreResult,
 } from "../../../packages/hub/src/mindcore-port.ts";
 import { createStore, type Store } from "../../../packages/hub/src/store.ts";
 import { createAgentsHubBrainPort, createDefaultHandoffCompactor } from "./agents-hub-brain";
 import { appDataPaths, factoryPaths, type FactoryPaths } from "./app-data";
-import { createMindcoreBridge } from "./mindcore-bridge";
+import { borrowMindcoreWrite, createMindcoreBridge } from "./mindcore-bridge";
 import { OPENUI_SYSTEM_PREFIX } from "./openui/prompt";
 import { createFactory as createFactoryDomain, listArchiveEntries } from "./nsh-node-domain";
 import { openHubStore } from "./store-nsh";
@@ -348,6 +349,12 @@ interface SingleProcessHubOptions {
   readonly mindcore?: {
     readonly openHub?: (dataDir: string) => Promise<MindcoreResult<MindcoreClientPort>>;
     readonly openFactory?: (
+      dataDir: string,
+      factoryId: FactoryId,
+    ) => Promise<MindcoreResult<MindcoreClientPort>>;
+    /** Optional short-lived write openers; defaults to a `read_write` bridge closed after one write. */
+    readonly writeHub?: (dataDir: string) => Promise<MindcoreResult<MindcoreClientPort>>;
+    readonly writeFactory?: (
       dataDir: string,
       factoryId: FactoryId,
     ) => Promise<MindcoreResult<MindcoreClientPort>>;
@@ -1061,27 +1068,121 @@ function formatChiefRecallContext(pack: MindcoreContextPack): string {
   return output;
 }
 
-function openHubMindBridge(dataDir: string): Promise<MindcoreResult<MindcoreClientPort>> {
+function openHubMindBridge(
+  dataDir: string,
+  mode: MindcoreOpenMode = "read_only",
+): Promise<MindcoreResult<MindcoreClientPort>> {
   return createMindcoreBridge({
     dataDir,
     scope: { kind: "hub" },
     tenant: "mstar-factory",
     principalId: "hub-chief",
+    mode,
   });
 }
 
 function openFactoryMindBridge(
   dataDir: string,
   factoryId: FactoryId,
+  mode: MindcoreOpenMode = "read_only",
 ): Promise<MindcoreResult<MindcoreClientPort>> {
   return createMindcoreBridge({
     dataDir,
     scope: { kind: "factory", factoryId },
     tenant: "mstar-factory",
     principalId: `factory:${factoryId}`,
+    mode,
   });
 }
 
+const EXPLICIT_MEMORY_TRIGGER_PATTERNS: readonly RegExp[] = [
+  /记住|记下|记一下|请记|帮我记|牢记|铭记/,
+  /以后都|以后一律|以后必须|以后不要|以后别|今后都|今后一律|今后必须|此后都|从此以后/,
+  /规矩是|规矩：|定个规矩|立个规矩|按规矩/,
+  /不要再|别再|不许再|禁止再|不能再/,
+  /拍板|定为|敲定|就这么定|决定用|决定以后/,
+  /默认用|默认走|统一用|统一走|一律用|一律走|必须用|必须走/,
+  /我偏好|我们偏好|偏好用|习惯用/,
+  /\bremember\b|\bfrom now on\b|\balways (?:use|do|run|go with)\b|\bnever (?:use|do|run)\b|\bdon'?t ever\b|\brule is\b|\bdecision:\s|\bpreference:\s|\bkeep in mind\b/i,
+];
+
+/** Conservative deterministic gate for explicit rules/decisions/corrections/remember requests. */
+function isExplicitMemoryText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return false;
+  return EXPLICIT_MEMORY_TRIGGER_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+/**
+ * Ensures the Mind exists and has a saved profile, creating/saving only when missing.
+ * Must run inside a short-lived `read_write` borrow so read-only opens never write.
+ */
+async function ensureMindForWrite(
+  client: MindcoreClientPort,
+  mindId: string,
+  label: string,
+): Promise<MindcoreResult<string>> {
+  const listed = await client.listMinds();
+  if (!listed.ok) return listed;
+  const existing = listed.value.find((mind) => mind.mindId === mindId);
+  let targetMindId = existing?.mindId;
+  let created = false;
+  if (targetMindId === undefined) {
+    const createdMind = await client.createMind({ mindId, label });
+    if (!createdMind.ok) return createdMind;
+    targetMindId = createdMind.value.mindId;
+    created = true;
+  }
+  if (!created) {
+    const opened = await client.openMind(targetMindId);
+    if (!opened.ok) return opened;
+    try {
+      if (typeof opened.value.profile !== "function") {
+        return { ok: true, value: targetMindId };
+      }
+      const profile = await opened.value.profile();
+      if (!profile.ok) return profile;
+      if (profile.value !== null) return { ok: true, value: targetMindId };
+    } finally {
+      await opened.value.close();
+    }
+  }
+  const saved = await client.saveProfile(targetMindId, { name: label, tags: [], aliases: [] });
+  if (!saved.ok) return saved;
+  return { ok: true, value: targetMindId };
+}
+
+interface MindProbe {
+  readonly needsCreate: boolean;
+  readonly needsProfile: boolean;
+}
+
+/** Read-only probe of whether a Mind or its saved profile still needs initialization. */
+async function inspectMind(
+  client: MindcoreClientPort,
+  mindId: string,
+): Promise<MindcoreResult<MindProbe>> {
+  const listed = await client.listMinds();
+  if (!listed.ok) return listed;
+  const existing = listed.value.find((mind) => mind.mindId === mindId);
+  if (existing === undefined) {
+    return { ok: true, value: { needsCreate: true, needsProfile: true } };
+  }
+  const opened = await client.openMind(existing.mindId);
+  if (!opened.ok) return opened;
+  try {
+    if (typeof opened.value.profile !== "function") {
+      return { ok: true, value: { needsCreate: false, needsProfile: false } };
+    }
+    const profile = await opened.value.profile();
+    if (!profile.ok) return profile;
+    return { ok: true, value: { needsCreate: false, needsProfile: profile.value === null } };
+  } finally {
+    await opened.value.close();
+  }
+}
+
+/** Ensures a Mind and its profile exist, writing only when the Mind or profile is missing. */
 async function ensureMindHandle(
   client: MindcoreClientPort,
   mindId: string,
@@ -1095,7 +1196,21 @@ async function ensureMindHandle(
     const created = await client.createMind({ mindId, label });
     if (!created.ok) return created;
     targetMindId = created.value.mindId;
+    const saved = await client.saveProfile(targetMindId, { name: label, tags: [], aliases: [] });
+    if (!saved.ok) return saved;
+    return client.openMind(targetMindId);
   }
+  const opened = await client.openMind(targetMindId);
+  if (!opened.ok) return opened;
+  if (typeof opened.value.profile === "function") {
+    const profile = await opened.value.profile();
+    if (!profile.ok) {
+      await opened.value.close();
+      return profile;
+    }
+    if (profile.value !== null) return opened;
+  }
+  await opened.value.close();
   const saved = await client.saveProfile(targetMindId, { name: label, tags: [], aliases: [] });
   if (!saved.ok) return saved;
   return client.openMind(targetMindId);
@@ -1191,6 +1306,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let db: LeaseDb | null = null;
   const attentionGate = options.attentionGate ?? createAttentionGate({ bus, getDb: () => db, now });
   const scheduler = createSessionScheduler();
+  const isInjectedHubMind = options.hubMind !== undefined || options.mindcore?.openHub !== undefined;
+  const isInjectedFactoryMind =
+    options.factoryMindFor !== undefined || options.mindcore?.openFactory !== undefined;
   let hubMindHandle: MindcoreHandlePort | null = options.hubMind ?? null;
   let hubMindClient: MindcoreClientPort | null = null;
   const cachedFactoryMinds = new Map<FactoryId, MindcoreHandlePort>();
@@ -1520,32 +1638,286 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  type MindScopeInput =
+    | { readonly kind: "hub"; readonly mindId: string; readonly label: string }
+    | {
+        readonly kind: "factory";
+        readonly factoryId: FactoryId;
+        readonly mindId: string;
+        readonly label: string;
+      };
+
+  /**
+   * Opens a short-lived `read_write` client, ensures the Mind/profile exists, runs one
+   * write on a fresh handle, and closes handle + client in `finally`.
+   */
+  const borrowMindWrite = async <T>(
+    scope: MindScopeInput,
+    fn: (handle: MindcoreHandlePort) => Promise<MindcoreResult<T>>,
+  ): Promise<MindcoreResult<T>> => {
+    const dataDir = resolveDataDir();
+    if (dataDir === null) {
+      return { ok: false, code: "UNAVAILABLE", message: "Mindcore dataDir is unavailable." };
+    }
+    const runOnClient = async (
+      client: MindcoreClientPort,
+    ): Promise<MindcoreResult<T>> => {
+      const ensured = await ensureMindForWrite(client, scope.mindId, scope.label);
+      if (!ensured.ok) return ensured;
+      const opened = await client.openMind(ensured.value);
+      if (!opened.ok) return opened;
+      try {
+        return await fn(opened.value);
+      } catch (cause) {
+        return {
+          ok: false,
+          code: "INTERNAL_ERROR",
+          message: cause instanceof Error ? cause.message : String(cause),
+        };
+      } finally {
+        await opened.value.close();
+      }
+    };
+    if (scope.kind === "hub") {
+      const custom = options.mindcore?.writeHub;
+      if (custom !== undefined) {
+        const opened = await custom(dataDir);
+        if (!opened.ok) return opened;
+        try {
+          return await runOnClient(opened.value);
+        } finally {
+          await closeMindClient(opened.value, "hub mind write client");
+        }
+      }
+      const borrowed = await borrowMindcoreWrite(
+        { dataDir, scope: { kind: "hub" }, tenant: "mstar-factory", principalId: "hub-chief" },
+        runOnClient,
+      );
+      return borrowed.ok ? borrowed.value : borrowed;
+    }
+    const custom = options.mindcore?.writeFactory;
+    if (custom !== undefined) {
+      const opened = await custom(dataDir, scope.factoryId);
+      if (!opened.ok) return opened;
+      try {
+        return await runOnClient(opened.value);
+      } finally {
+        await closeMindClient(opened.value, `factory mind write client ${scope.factoryId}`);
+      }
+    }
+    const borrowed = await borrowMindcoreWrite(
+      {
+        dataDir,
+        scope: { kind: "factory", factoryId: scope.factoryId },
+        tenant: "mstar-factory",
+        principalId: `factory:${scope.factoryId}`,
+      },
+      runOnClient,
+    );
+    return borrowed.ok ? borrowed.value : borrowed;
+  };
+
+  /** Wraps a non-exclusive read handle so every mutating method borrows `read_write` briefly. */
+  const wrapBorrowingMindHandle = (
+    scope: MindScopeInput,
+    readHandle: MindcoreHandlePort,
+  ): MindcoreHandlePort => {
+    const write = <T>(fn: (handle: MindcoreHandlePort) => Promise<MindcoreResult<T>>) =>
+      borrowMindWrite(scope, fn);
+    const wrapped: MindcoreHandlePort = {
+      mindId: readHandle.mindId,
+      principalId: readHandle.principalId,
+      recallContext: (request) => readHandle.recallContext(request),
+      listProfileRecords: (options) => readHandle.listProfileRecords(options),
+      capture: (request) => write((handle) => handle.capture(request)),
+      review: (request) => write((handle) => handle.review(request)),
+      absorb: (request) => write((handle) => handle.absorb(request)),
+      adopt: (request) => write((handle) => handle.adopt(request)),
+      issueGrant: (request) => readHandle.issueGrant(request),
+      listGrants: () => readHandle.listGrants(),
+      revokeGrant: (grantId) => readHandle.revokeGrant(grantId),
+      startIngest: (request) => readHandle.startIngest(request),
+      ingestStep: (runId) => readHandle.ingestStep(runId),
+      ingestAnswer: (runId, reply) => readHandle.ingestAnswer(runId, reply),
+      ingestStatus: (runId) => readHandle.ingestStatus(runId),
+      runContributions: (runId) => readHandle.runContributions(runId),
+      knowledgeListPage: (options) => readHandle.knowledgeListPage(options),
+      ...(typeof readHandle.profile === "function"
+        ? { profile: () => readHandle.profile!() }
+        : {}),
+      ...(typeof readHandle.listCandidates === "function"
+        ? { listCandidates: (request) => readHandle.listCandidates!(request) }
+        : {}),
+      ...(typeof readHandle.assembleMindFrame === "function"
+        ? { assembleMindFrame: (request) => readHandle.assembleMindFrame!(request) }
+        : {}),
+      ...(typeof readHandle.supersedeKnowledge === "function"
+        ? {
+            supersedeKnowledge: (request) =>
+              write((handle) =>
+                typeof handle.supersedeKnowledge === "function"
+                  ? handle.supersedeKnowledge(request)
+                  : Promise.resolve({
+                      ok: false as const,
+                      code: "UNAVAILABLE" as const,
+                      message: "Mindcore supersedeKnowledge is not available.",
+                    }),
+              ),
+          }
+        : {}),
+      ...(typeof readHandle.revokeKnowledge === "function"
+        ? {
+            revokeKnowledge: (request) =>
+              write((handle) =>
+                typeof handle.revokeKnowledge === "function"
+                  ? handle.revokeKnowledge(request)
+                  : Promise.resolve({
+                      ok: false as const,
+                      code: "UNAVAILABLE" as const,
+                      message: "Mindcore revokeKnowledge is not available.",
+                    }),
+              ),
+          }
+        : {}),
+      ...(typeof readHandle.listRetiredKnowledge === "function"
+        ? { listRetiredKnowledge: (options) => readHandle.listRetiredKnowledge!(options) }
+        : {}),
+      ...(typeof readHandle.knowledgeHistory === "function"
+        ? { knowledgeHistory: (entryId) => readHandle.knowledgeHistory!(entryId) }
+        : {}),
+      ...(typeof readHandle.updateRecord === "function"
+        ? {
+            updateRecord: (request) =>
+              write((handle) =>
+                typeof handle.updateRecord === "function"
+                  ? handle.updateRecord(request)
+                  : Promise.resolve({
+                      ok: false as const,
+                      code: "UNAVAILABLE" as const,
+                      message: "Mindcore updateRecord is not available.",
+                    }),
+              ),
+          }
+        : {}),
+      ...(typeof readHandle.deleteRecord === "function"
+        ? {
+            deleteRecord: (request) =>
+              write((handle) =>
+                typeof handle.deleteRecord === "function"
+                  ? handle.deleteRecord(request)
+                  : Promise.resolve({
+                      ok: false as const,
+                      code: "UNAVAILABLE" as const,
+                      message: "Mindcore deleteRecord is not available.",
+                    }),
+              ),
+          }
+        : {}),
+      close: () => readHandle.close(),
+    };
+    return wrapped;
+  };
+
+  /**
+   * Opens a long-lived non-exclusive read handle. On a fresh authority root the
+   * read-only open fails, so bootstrap once with a short write borrow, then reopen.
+   */
+  const openReadMindHandle = async (
+    scope: MindScopeInput,
+    clientLabel: string,
+  ): Promise<
+    | { readonly ok: true; readonly client: MindcoreClientPort; readonly handle: MindcoreHandlePort }
+    | { readonly ok: false; readonly code: MindcoreErrorCode; readonly stage: "open" | "handle" }
+  > => {
+    const dataDir = resolveDataDir();
+    if (dataDir === null) {
+      return { ok: false, code: "UNAVAILABLE", stage: "open" };
+    }
+    const openRead = (): Promise<MindcoreResult<MindcoreClientPort>> => {
+      if (scope.kind === "hub") {
+        return options.mindcore?.openHub !== undefined
+          ? options.mindcore.openHub(dataDir)
+          : openHubMindBridge(dataDir, "read_only");
+      }
+      return options.mindcore?.openFactory !== undefined
+        ? options.mindcore.openFactory(dataDir, scope.factoryId)
+        : openFactoryMindBridge(dataDir, scope.factoryId, "read_only");
+    };
+    let opened = await openRead();
+    if (!opened.ok && !isInjectedHubMind && !isInjectedFactoryMind) {
+      const seeded = await borrowMindWrite(scope, async () => ({ ok: true, value: undefined }));
+      if (seeded.ok) opened = await openRead();
+    }
+    if (!opened.ok) return { ok: false, code: opened.code, stage: "open" };
+    const client = opened.value;
+    const wrapsWrites =
+      scope.kind === "hub"
+        ? options.hubMind === undefined &&
+          (options.mindcore?.openHub === undefined || options.mindcore?.writeHub !== undefined)
+        : options.factoryMindFor === undefined &&
+          (options.mindcore?.openFactory === undefined || options.mindcore?.writeFactory !== undefined);
+    if (isInjectedHubMind || isInjectedFactoryMind) {
+      // Injected test clients keep their historical ensure path (profile save included).
+      const handleResult = await ensureMindHandle(client, scope.mindId, scope.label);
+      if (!handleResult.ok) {
+        await closeMindClient(client, clientLabel);
+        return { ok: false, code: handleResult.code, stage: "handle" };
+      }
+      return {
+        ok: true,
+        client,
+        handle: wrapsWrites ? wrapBorrowingMindHandle(scope, handleResult.value) : handleResult.value,
+      };
+    }
+    const probe = await inspectMind(client, scope.mindId);
+    if (!probe.ok) {
+      await closeMindClient(client, clientLabel);
+      return { ok: false, code: probe.code, stage: "handle" };
+    }
+    if (probe.value.needsCreate || probe.value.needsProfile) {
+      const seeded = await borrowMindWrite(scope, async () => ({ ok: true, value: undefined }));
+      if (!seeded.ok) {
+        await closeMindClient(client, clientLabel);
+        return { ok: false, code: seeded.code, stage: "handle" };
+      }
+    }
+    const handleResult = await client.openMind(scope.mindId);
+    if (!handleResult.ok) {
+      await closeMindClient(client, clientLabel);
+      return { ok: false, code: handleResult.code, stage: "handle" };
+    }
+    return {
+      ok: true,
+      client,
+      handle: wrapBorrowingMindHandle(scope, handleResult.value),
+    };
+  };
+
   const openDefaultHubMind = async (): Promise<void> => {
     if (options.hubMind !== undefined) return;
     const dataDir = resolveDataDir();
     if (dataDir === null) return;
     let client: MindcoreClientPort | null = null;
     try {
-      const open = options.mindcore?.openHub ?? openHubMindBridge;
-      const opened = await open(dataDir);
-      if (!opened.ok) {
-        report("hub mind open failed", opened.code);
+      const result = await openReadMindHandle(
+        { kind: "hub", mindId: "hub", label: "Hub Mind" },
+        "hub mind client",
+      );
+      if (!result.ok) {
+        report(
+          result.stage === "open" ? "hub mind open failed" : "hub mind handle open failed",
+          result.code,
+        );
         return;
       }
-      client = opened.value;
-      const handleResult = await ensureMindHandle(client, "hub", "Hub Mind");
-      if (!handleResult.ok) {
-        report("hub mind handle open failed", handleResult.code);
-        await closeMindClient(client, "hub mind client");
-        return;
-      }
+      client = result.client;
       if (disposed) {
-        await closeMindHandle(handleResult.value, "hub mind");
+        await closeMindHandle(result.handle, "hub mind");
         await closeMindClient(client, "hub mind client");
         return;
       }
       hubMindClient = client;
-      hubMindHandle = handleResult.value;
+      hubMindHandle = result.handle;
     } catch (cause) {
       report("hub mind open failed", cause);
       if (client !== null) await closeMindClient(client, "hub mind client");
@@ -1560,29 +1932,29 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     const task = (async (): Promise<void> => {
       let client: MindcoreClientPort | null = null;
       try {
-        const open = options.mindcore?.openFactory ?? openFactoryMindBridge;
-        const opened = await open(dataDir, factoryIdValue);
-        if (!opened.ok) {
-          report(`factory mind open failed for ${factoryIdValue}`, opened.code);
+        const scope: MindScopeInput = {
+          kind: "factory",
+          factoryId: factoryIdValue,
+          mindId: `factory:${factoryIdValue}`,
+          label: `Factory Mind ${factoryIdValue}`,
+        };
+        const result = await openReadMindHandle(scope, `factory mind client ${factoryIdValue}`);
+        if (!result.ok) {
+          report(
+            result.stage === "open"
+              ? `factory mind open failed for ${factoryIdValue}`
+              : `factory mind handle open failed for ${factoryIdValue}`,
+            result.code,
+          );
           return;
         }
-        client = opened.value;
-        const handleResult = await ensureMindHandle(
-          client,
-          `factory:${factoryIdValue}`,
-          `Factory Mind ${factoryIdValue}`,
-        );
-        if (!handleResult.ok) {
-          report(`factory mind handle open failed for ${factoryIdValue}`, handleResult.code);
-          await closeMindClient(client, `factory mind client ${factoryIdValue}`);
-          return;
-        }
+        client = result.client;
         if (disposed) {
-          await closeMindHandle(handleResult.value, `factory mind ${factoryIdValue}`);
+          await closeMindHandle(result.handle, `factory mind ${factoryIdValue}`);
           await closeMindClient(client, `factory mind client ${factoryIdValue}`);
           return;
         }
-        cachedFactoryMinds.set(factoryIdValue, handleResult.value);
+        cachedFactoryMinds.set(factoryIdValue, result.handle);
         factoryMindClients.set(factoryIdValue, client);
       } catch (cause) {
         report(`factory mind open failed for ${factoryIdValue}`, cause);
@@ -1617,6 +1989,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     turnId: string,
   ): Promise<void> => {
     if (replyText.trim().length === 0) return;
+    // Only explicit rules/decisions/corrections/remember requests enter candidates.
+    if (!isExplicitMemoryText(userText)) return;
     const handle = hubMindHandle;
     if (handle === null) return;
     try {

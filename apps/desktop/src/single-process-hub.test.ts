@@ -2866,6 +2866,7 @@ function fakeMindcoreHandle(
     readonly principalId?: string;
     readonly recallContext?: MindcoreHandlePort["recallContext"];
     readonly listProfileRecords?: MindcoreHandlePort["listProfileRecords"];
+    readonly profile?: MindcoreHandlePort["profile"];
     readonly capture?: MindcoreHandlePort["capture"];
     readonly listCandidates?: MindcoreHandlePort["listCandidates"];
     readonly review?: MindcoreHandlePort["review"];
@@ -2898,6 +2899,14 @@ function fakeMindcoreHandle(
         ? options.listProfileRecords(...args)
         : { ok: true, value: [] };
     },
+    ...(options.profile === undefined
+      ? {}
+      : {
+          async profile() {
+            calls.push({ method: "profile", args: [] });
+            return options.profile!();
+          },
+        }),
     async capture(request) {
       calls.push({ method: "capture", args: [request] });
       if (options.capture) return options.capture(request);
@@ -3786,7 +3795,13 @@ test("hub chief intent-only reply stores the natural fallback without Mindcore c
     },
   });
   const brain = fakeBrain({
-    replies: [intentText("reply", "main", "进度正常"), "这是正常回复"],
+    replies: [
+      intentText("reply", "main", "进度正常"),
+      "这是正常回复",
+      "好的",
+      "记住了",
+      "收到",
+    ],
   });
   const hub = hubOn(db, { brain: brain.port, hubMind });
   await hub.whenReady();
@@ -3800,12 +3815,40 @@ test("hub chief intent-only reply stores the natural fallback without Mindcore c
   expect(listed).toEqual(snapshot!.entries);
   expect(listed.map((entry) => entry.sequence)).toEqual([1, 2]);
   expect(captured).toEqual([]);
+  // Plain small talk never enters pending candidates; explicit "记住" does.
+  expect((await hub.sendChiefMessage("今天天气不错")).status).toBe("admitted");
+  const smallTalk = await chiefConversationWith(hub, 4);
+  expect(smallTalk!.entries.map((entry) => entry.role)).toEqual([
+    "human",
+    "foreman",
+    "human",
+    "foreman",
+  ]);
+  expect(captured).toEqual([]);
+  expect((await hub.sendChiefMessage("以后都用 pnpm 跑测试")).status).toBe("admitted");
+  const afterRule = await chiefConversationWith(hub, 6);
+  expect(afterRule!.entries[5]!.role).toBe("foreman");
+  expect(captured).toEqual([
+    { content: "user: 以后都用 pnpm 跑测试\nassistant: 好的" },
+  ]);
 
-  expect((await hub.sendChiefMessage("再说一次")).status).toBe("admitted");
-  const after = await chiefConversationWith(hub, 4);
-  expect(after!.entries.map((entry) => entry.role)).toEqual(["human", "foreman", "human", "foreman"]);
-  expect(after!.entries[3]!.text).toBe("这是正常回复");
-  expect(captured).toEqual([{ content: "user: 再说一次\nassistant: 这是正常回复" }]);
+  expect((await hub.sendChiefMessage("记住：再说一次")).status).toBe("admitted");
+  const after = await chiefConversationWith(hub, 8);
+  expect(after!.entries.map((entry) => entry.role)).toEqual([
+    "human",
+    "foreman",
+    "human",
+    "foreman",
+    "human",
+    "foreman",
+    "human",
+    "foreman",
+  ]);
+  expect(after!.entries[7]!.text).toBe("记住了");
+  expect(captured).toEqual([
+    { content: "user: 以后都用 pnpm 跑测试\nassistant: 好的" },
+    { content: "user: 记住：再说一次\nassistant: 记住了" },
+  ]);
   expect(hub.listChiefMessages?.()).toEqual(after!.entries);
   await hub.dispose();
 });
@@ -5587,7 +5630,7 @@ test("hub chief injects recalled Hub Mind context and captures the conversation 
       },
     });
     await hub.whenReady();
-    const admission = await hub.sendChiefMessage("帮我回忆一下");
+    const admission = await hub.sendChiefMessage("记住：帮我回忆一下");
     expect(admission.status).toBe("admitted");
     if (admission.status !== "admitted") throw new Error("expected admitted chief turn");
     const snapshot = await chiefConversationWith(hub, 2);
@@ -5596,9 +5639,9 @@ test("hub chief injects recalled Hub Mind context and captures the conversation 
     expect(prompt).toContain("RECALL-MEMORY-MARKER");
     expect(prompt).toContain("RECALL-KNOWLEDGE-MARKER");
     expect(handleCalls.find((call) => call.method === "recallContext")?.args[0]).toEqual({
-      query: "帮我回忆一下",
+      query: "记住：帮我回忆一下",
     });
-    const content = "user: 帮我回忆一下\nassistant: 答复已收到";
+    const content = "user: 记住：帮我回忆一下\nassistant: 答复已收到";
     expect(handleCalls.find((call) => call.method === "capture")?.args[0]).toEqual({
       content,
       kind: "conversation",
@@ -5632,7 +5675,7 @@ test("hub chief still answers when Hub Mind recall and capture fail", async () =
       },
     });
     await hub.whenReady();
-    expect((await hub.sendChiefMessage("试一下")).status).toBe("admitted");
+    expect((await hub.sendChiefMessage("记住：试一下")).status).toBe("admitted");
     const snapshot = await chiefConversationWith(hub, 2);
     expect(snapshot!.entries[1]!.text).toBe("仍然可以回答");
     const output = logged.join("\n");
@@ -5736,13 +5779,25 @@ test("default Mindcore wiring saves existing profiles and closes the client when
         value: fakeMindcoreClient({
           calls: existingCalls,
           minds: [{ mindId: "hub", label: "Hub Mind" }],
+          handle: fakeMindcoreHandle("hub", {
+            profile: async () => ({
+              ok: true,
+              value: {
+                name: "Hub Mind",
+                tags: [],
+                aliases: [],
+                profileDigest: "digest:hub",
+                savedAt: "2026-01-01T00:00:00.000Z",
+              },
+            }),
+          }),
         }),
       }),
     },
   });
   await hub.whenReady();
-  expect(existingCalls.map((call) => call.method)).toEqual(["listMinds", "saveProfile", "openMind"]);
-  expect(existingCalls[1]!.args).toEqual(["hub", { name: "Hub Mind", tags: [], aliases: [] }]);
+  // A saved profile is not rewritten on open; no `saveProfile` on an existing Mind.
+  expect(existingCalls.map((call) => call.method)).toEqual(["listMinds", "openMind"]);
   expect(hub.hubMind()).not.toBeNull();
   await hub.dispose();
 
@@ -5761,9 +5816,22 @@ test("default Mindcore wiring saves existing profiles and closes the client when
           onClose: () => {
             closed += 1;
           },
+          ...(failure === "saveProfile"
+            ? {
+                handle: fakeMindcoreHandle("hub", {
+                  profile: async () => ({ ok: true, value: null }),
+                }),
+              }
+            : {}),
         }),
         ...(failure === "saveProfile"
-          ? { saveProfile: async () => ({ ok: false, code: "UNAVAILABLE" as const, message: "profile down" }) }
+          ? {
+              listMinds: async () => ({
+                ok: true,
+                value: [{ mindId: "hub", label: "Hub Mind" }],
+              }),
+              saveProfile: async () => ({ ok: false, code: "UNAVAILABLE" as const, message: "profile down" }),
+            }
           : { listMinds: async () => ({ ok: false, code: "UNAVAILABLE" as const, message: "list down" }) }),
       };
       const failingHub = hubOn(failingDb, {
@@ -5780,6 +5848,65 @@ test("default Mindcore wiring saves existing profiles and closes the client when
   } finally {
     console.error = original;
   }
+});
+
+test("management writes borrow a short-lived read_write client and close it after each write", async () => {
+  const { db } = memoryDb();
+  const writeEvents: string[] = [];
+  const writeHandle = fakeMindcoreHandle("hub", {
+    review: async () => {
+      writeEvents.push("review");
+      return { ok: true, value: undefined };
+    },
+    close: async () => {
+      writeEvents.push("handle.close");
+      return { ok: true, value: undefined };
+    },
+  });
+  const writeClient = fakeMindcoreClient({
+    handle: writeHandle,
+    minds: [{ mindId: "hub", label: "Hub Mind" }],
+    onClose: () => {
+      writeEvents.push("client.close");
+    },
+  });
+  const readHandle = fakeMindcoreHandle("hub", {
+    profile: async () => ({
+      ok: true,
+      value: {
+        name: "Hub Mind",
+        tags: [],
+        aliases: [],
+        profileDigest: "digest:hub",
+        savedAt: "2026-01-01T00:00:00.000Z",
+      },
+    }),
+  });
+  const hub = hubOn(db, {
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: readHandle }) }),
+      writeHub: async () => ({ ok: true, value: writeClient }),
+    },
+  });
+  await hub.whenReady();
+  expect(await hub.reviewChiefCandidate?.("cnd-1", "promote")).toEqual({
+    ok: true,
+    value: { candidateId: "cnd-1", status: "promoted" },
+  });
+  expect(writeEvents.at(-3)).toBe("review");
+  expect(writeEvents.at(-2)).toBe("handle.close");
+  expect(writeEvents.at(-1)).toBe("client.close");
+  expect(writeEvents.filter((event) => event === "client.close")).toHaveLength(1);
+  expect(await hub.reviewChiefCandidate?.("cnd-2", "drop")).toEqual({
+    ok: true,
+    value: { candidateId: "cnd-2", status: "dropped" },
+  });
+  expect(writeEvents.at(-3)).toBe("review");
+  expect(writeEvents.at(-2)).toBe("handle.close");
+  expect(writeEvents.at(-1)).toBe("client.close");
+  expect(writeEvents.filter((event) => event === "client.close")).toHaveLength(2);
+  await hub.dispose();
 });
 
 test("v0.4 optional hub methods exist on the live hub object", async () => {
