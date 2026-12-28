@@ -2162,6 +2162,78 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
     assert_eq!(killed, json!({"killed": true, "state": "finished"}));
 }
 
+#[test]
+fn scratch_hc_interactive_orche_receives_composed_task_sections() {
+    let (_lock, _dir, _env, core) = scratch_begin();
+    let Some(core) = core else {
+        eprintln!("skipping scratch-hc test: hc is not installed");
+        return;
+    };
+
+    let repo = TempRepo::new(true);
+    let repo_handle = attach_repo(&repo);
+    let (worktree_handle, _, _) = create_cell(&repo, &repo_handle, "c1");
+    core.bin("pi", "#!/bin/sh\nexec /bin/cat\n");
+
+    let mut labels = valid_labels();
+    labels["session_role"] = json!("orche");
+    let worker = value_of(hc::run_session(
+        &json!({
+            "worktreeHandle": worktree_handle,
+            "workerProfile": "pi",
+            "labels": labels,
+            "keep": true,
+        })
+        .to_string(),
+    ));
+    let address = worker["address"].as_str().unwrap().to_string();
+    assert_eq!(worker["mode"], "interactive");
+    assert_eq!(worker["labels"]["session_role"], "orche");
+
+    let composed = "ORIGINAL-TASK-MARKER: add a badge\n---\n## Factory Mindcore 规矩/决策摘要\n- MIND-RULE-MARKER: always run tests\n## 团队分工配置\n- TEAM-DIVISION-MARKER: pm=claude mgr=opencode\n## mstar-factory-mind stdio MCP\n- MCP-COMMAND-MARKER: mstar-factory-mind mcp";
+    let sent = value_of(hc::send(
+        &json!({
+            "address": address,
+            "expectedFactoryId": "f1",
+            "expectedDispatchId": "o1/c1/1",
+            "text": composed,
+        })
+        .to_string(),
+    ));
+    assert_eq!(sent["sent"], true);
+    assert!(sent.get("turn").is_some(), "expected turn in SendResult: {sent}");
+
+    let mut seen = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        let read = value_of(hc::read(
+            &json!({"address": address, "expectedFactoryId": "f1", "lines": 200}).to_string(),
+        ));
+        seen = read["text"].as_str().unwrap_or("").to_string();
+        if ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"]
+            .iter()
+            .all(|marker| seen.contains(marker))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for marker in ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"] {
+        assert!(seen.contains(marker), "worker output missed {marker}:\n{seen}");
+    }
+
+    let killed = value_of(hc::kill(
+        &json!({
+            "address": address,
+            "expectedFactoryId": "f1",
+            "expectedCellId": "c1",
+            "expectedDispatchId": "o1/c1/1",
+        })
+        .to_string(),
+    ));
+    assert_eq!(killed, json!({"killed": true, "state": "finished"}));
+}
+
 // --- V2 Track tests -----------------------------------------------------------------
 
 #[test]

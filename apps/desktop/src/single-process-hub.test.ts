@@ -102,9 +102,19 @@ const fixtureMindcore = {
   }),
 };
 const createSingleProcessHub: typeof createHub = (options = {}) =>
-  createHub({ eventCore: false, mindcore: fixtureMindcore, ...options });
+  createHub({
+    eventCore: false,
+    mindcore: fixtureMindcore,
+    readinessWait: async () => {},
+    ...options,
+  });
 const holdSingleProcessHub: typeof holdHub = (options = {}) =>
-  holdHub({ eventCore: false, mindcore: fixtureMindcore, ...options });
+  holdHub({
+    eventCore: false,
+    mindcore: fixtureMindcore,
+    readinessWait: async () => {},
+    ...options,
+  });
 
 const ATTACHED_REPO: AttachedRepo = {
   repoHandle: REPO_HANDLE,
@@ -532,6 +542,7 @@ function eventCoreHub(db: LeaseDb, options: HubOptions = {}) {
     outboxIngest: null,
     inboxPollMs: 10,
     outboxPollMs: 10,
+    readinessWait: async () => {},
     ...options,
   });
 }
@@ -649,7 +660,11 @@ test("steerActor resolves tracked dispatches by id or address and maps failures 
       ok: true,
       value: { sent: true },
     });
-    expect(fake.calls.find((call) => call.method === "sendToWorker")?.args[0]).toEqual({
+    expect(
+      fake.calls
+        .filter((call) => call.method === "sendToWorker")
+        .find((call) => (call.args[0] as { readonly text?: string }).text === "focus on tests")?.args[0],
+    ).toEqual({
       address: "t7",
       expectedFactoryId: FACTORY,
       expectedDispatchId: "o1/c1/1",
@@ -660,7 +675,10 @@ test("steerActor resolves tracked dispatches by id or address and maps failures 
     await hub.dispose();
 
     const failing = fakeFactoryExec({
-      sendToWorker: async () => ({ ok: false, code: "WORKER_NOT_FOUND" }),
+      sendToWorker: async (request) =>
+        request.text === "nudge"
+          ? { ok: false, code: "WORKER_NOT_FOUND" }
+          : { ok: true, value: { sent: true, started: true } },
     });
     const failingHub = await repoHub(shared, {
       factoryExec: failing.port,
@@ -1720,6 +1738,7 @@ test("dispatchIntent records the intent pending before worktree and orchestrator
     "createWorktree",
     "worktreeHead",
     "runSession",
+    "sendToWorker",
   ]);
   expect(fake.calls.find((call) => call.method === "createWorktree")?.args[0]).toEqual({
     repoHandle: REPO_HANDLE,
@@ -1778,6 +1797,216 @@ test("dispatchIntent records the intent pending before worktree and orchestrator
     receipt: { ok: true, workerAddress: "t7" },
   });
   await hub.dispose();
+});
+
+test("interactive dispatch sends the composed task after the readiness wait and injects mind, team and MCP guidance", async () => {
+  const { db } = memoryDb();
+  const waitCalls: number[] = [];
+  const recallCalls: { readonly query: string; readonly maxBytes?: number }[] = [];
+  const factoryMind = fakeMindcoreHandle(`factory:${FACTORY}`, {
+    recallContext: async (request) => {
+      recallCalls.push(request);
+      return {
+        ok: true,
+        value: {
+          records: [
+            { recordId: "r1", content: "始终使用 pnpm token=supersecretvalue123 跑测试" },
+          ],
+          knowledge: [{ entryId: "k1", title: "提交规矩", content: "提交前先跑定向测试" }],
+        },
+      };
+    },
+  });
+  const fake = fakeFactoryExec();
+  const template = {
+    id: "team",
+    name: "项目团队",
+    defaultEngine: "claude",
+    roleEngines: { foreman: "codex", pm: "claude", mgr: "opencode", drt: "dsh" },
+    leafRoleMode: "inherit-plugin",
+  } as const;
+  const hub = await repoHub(db, {
+    factoryExec: fake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [template],
+    factoryMindFor: () => factoryMind,
+    readinessWait: async (ms) => {
+      waitCalls.push(ms);
+    },
+    mcpBinaryPath: "/opt/mind/mstar-factory-mind",
+  });
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Add a badge"),
+  );
+
+  expect(outcome).toMatchObject({ ok: true, dispatched: true, workerAddress: "t7" });
+  // Foreman engine is codex from the template; Codex readiness floor is 10s.
+  expect(waitCalls).toEqual([10_000]);
+  expect(recallCalls).toHaveLength(1);
+  expect(recallCalls[0]?.maxBytes).toBeLessThanOrEqual(2_048);
+  const sendCall = fake.calls.find((call) => call.method === "sendToWorker");
+  expect(sendCall?.args[0]).toMatchObject({
+    address: "t7",
+    expectedFactoryId: FACTORY,
+    expectedDispatchId: "o1/c1/1",
+  });
+  const sent = (sendCall?.args[0] as { readonly text: string }).text;
+  expect(sent).toContain("Add a badge");
+  expect(sent).toContain("## Factory Mindcore 规矩/决策摘要");
+  expect(sent).toContain("始终使用 pnpm");
+  expect(sent).toContain("[redacted]");
+  expect(sent).not.toContain("supersecretvalue123");
+  expect(sent).toContain("提交规矩: 提交前先跑定向测试");
+  expect(sent).toContain("pm（研发 / session_role=pm）: claude");
+  expect(sent).toContain("mgr（管理 / session_role=mgr）: opencode");
+  expect(sent).toContain("未设置模型偏好");
+  expect(sent).toContain("/opt/mind/mstar-factory-mind mcp");
+  expect(sent).toContain("factory_mind_ask");
+  expect(sent).toContain("MINDCORE_MIND_ID=factory:factory-1");
+  expect(hub.listAlarms()).toEqual([]);
+  await hub.dispose();
+});
+
+test("interactive dispatch fails, alarms and cleans up when the task send is unconfirmed", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const fake = fakeFactoryExec({
+      sendToWorker: async () => ({ ok: true, value: { sent: false } }),
+    });
+    const hub = await repoHub(db, {
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    const alarms: ForemanAlarm[] = [];
+    hub.bus.on("foreman.alarm", (event) => alarms.push(event.alarm));
+
+    const outcome = await hub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Unconfirmed delivery"),
+    );
+
+    expect(outcome).toEqual({ ok: false, code: "IO_FAILED", intentId: "o1/c1/1:dispatch" });
+    expect(fake.calls.map((call) => call.method)).toEqual([
+      "attachRepo",
+      "createWorktree",
+      "worktreeHead",
+      "runSession",
+      "sendToWorker",
+      "removeWorktree",
+    ]);
+    expect(hub.listIntents(FACTORY)).toMatchObject([
+      { status: "failed", receipt: { ok: false, code: "IO_FAILED" } },
+    ]);
+    expect(hub.listAlarms()).toMatchObject([{ factoryId: FACTORY, reason: "IO_FAILED" }]);
+    expect(alarms).toEqual(hub.listAlarms());
+  } finally {
+    console.error = original;
+    await db.close();
+  }
+});
+
+test("template dispatch verifies first_message.sent and skips interactive delivery", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const failedFake = fakeFactoryExec({
+      runSession: async (request) => ({
+        ok: true,
+        value: {
+          ...runSessionOk(request),
+          mode: "template",
+          isTemplateRun: true,
+          firstMessageSent: false,
+        },
+      }),
+    });
+    const failedHub = await repoHub(db, {
+      factoryExec: failedFake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    const failed = await failedHub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Template task"),
+    );
+    expect(failed).toEqual({ ok: false, code: "IO_FAILED", intentId: "o1/c1/1:dispatch" });
+    expect(failedFake.calls.some((call) => call.method === "sendToWorker")).toBe(false);
+    expect(failedFake.calls.some((call) => call.method === "removeWorktree")).toBe(true);
+  } finally {
+    console.error = original;
+    await db.close();
+  }
+
+  const second = memoryDb();
+  const okFake = fakeFactoryExec({
+    runSession: async (request) => ({
+      ok: true,
+      value: {
+        ...runSessionOk(request),
+        mode: "template",
+        isTemplateRun: true,
+        firstMessageSent: true,
+      },
+    }),
+  });
+  const okHub = await repoHub(second.db, {
+    factoryExec: okFake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+  });
+  const okOutcome = await okHub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+    dispatchText("c1", "Template task"),
+  );
+  expect(okOutcome).toMatchObject({ ok: true, dispatched: true });
+  const templateRequest = okFake.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
+  expect(templateRequest.task).toContain("Template task");
+  expect(okFake.calls.some((call) => call.method === "sendToWorker")).toBe(false);
+  expect(okFake.calls.some((call) => call.method === "removeWorktree")).toBe(false);
+  await okHub.dispose();
+});
+
+test("chief reports an honest dispatch failure instead of claiming the work is arranged", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const fake = fakeFactoryExec({
+      sendToWorker: async () => ({ ok: false, code: "WORKER_NOT_FOUND" }),
+    });
+    const brain = fakeBrain({ reply: dispatchText("Fixture", "Add a badge") });
+    const hub = await repoHub(db, {
+      brain: brain.port,
+      factoryExec: fake.port,
+      intentContext: (_factoryId, ids) => ({ ...ids, workerProfile: "omp" }),
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+    });
+    const created = await hub.createFactory("Fixture");
+    expect(created).not.toBeNull();
+    const id = created!.id;
+
+    expect((await hub.sendChiefMessage("给 Fixture 派个活")).status).toBe("admitted");
+    await waitFor(() => hub.listAlarms().length === 1);
+    const snapshot = await chiefConversationWith(hub, 2);
+    expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
+    expect(snapshot!.entries[1]!.text).toBe("派活失败（WORKER_NOT_FOUND），任务未送达。");
+    expect(snapshot!.entries[1]!.text).not.toContain("已收到，正在安排");
+    expect(hub.listAlarms()).toMatchObject([{ factoryId: id, reason: "WORKER_NOT_FOUND" }]);
+  } finally {
+    console.error = original;
+    await db.close();
+  }
 });
 
 test("dispatchIntent uses a context worktree request and worker name when provided", async () => {
@@ -2088,6 +2317,7 @@ test("a settled Foreman reply with one mstar-intent dispatch block creates the w
     "createWorktree",
     "worktreeHead",
     "runSession",
+    "sendToWorker",
   ]);
   expect(workers[0]).toMatchObject({ address: "t7", state: "live" });
   expect(hub.listAlarms()).toEqual([]);
@@ -5007,6 +5237,7 @@ test("hub chief dispatch resolves a factory by name and runs the orchestrator se
     "createWorktree",
     "worktreeHead",
     "runSession",
+    "sendToWorker",
   ]);
   expect(hub.listIntents(id)).toMatchObject([
     {

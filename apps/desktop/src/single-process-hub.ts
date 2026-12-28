@@ -220,6 +220,8 @@ import {
 import {
   createHcEventConsumer,
   isTerminalActivityEvent,
+  resolveReadinessWaitMs,
+  verifyInitialDispatch,
   type HcEventConsumer,
   type HcEventConsumerOptions,
 } from "./hc-events";
@@ -244,6 +246,7 @@ import {
   buildMultiOrcheLaunchSpecs,
   DEFAULT_WORK_TEMPLATE,
   readWorkTemplatesFile,
+  renderTeamDivisionGuidance,
   type WorkTemplate,
 } from "./work-templates";
 
@@ -374,6 +377,8 @@ interface SingleProcessHubOptions {
   readonly externalExchangeCapture?: boolean;
   /** Resolved `mstar-factory-mind` companion binary path; absent means `mcpBinaryAvailable: false`. */
   readonly mcpBinaryPath?: string;
+  /** Readiness wait seam for initial interactive delivery; defaults to a real timer. */
+  readonly readinessWait?: (ms: number) => Promise<void>;
 }
 
 export type ActorIdentityView = ActorIdentity;
@@ -805,6 +810,53 @@ export const HUB_CHIEF_SYSTEM_PROMPT = [
 
 const CHIEF_HISTORY_LIMIT = 20;
 const CHIEF_RECALL_MAX_BYTES = 8_192;
+const DISPATCH_MIND_SUMMARY_MAX_BYTES = 2_048;
+
+interface DispatchMindBinding {
+  readonly authorityRoot: string;
+  readonly journalDir: string;
+  readonly tenant: string;
+  readonly mindId: string;
+  readonly principalId: string;
+}
+
+/** Renders a budget-limited, redacted Factory Mind rule/decision summary. */
+function formatDispatchMindSummary(pack: MindcoreContextPack): string {
+  const lines: string[] = [];
+  for (const record of pack.records) {
+    const content = redact((record.summary ?? record.content).trim());
+    if (content.length > 0) lines.push(`- ${content}`);
+  }
+  for (const entry of pack.knowledge) {
+    const title = redact(entry.title?.trim() ?? "");
+    const content = redact(entry.content.trim());
+    const text = title.length > 0 ? `${title}: ${content}` : content;
+    if (text.length > 0) lines.push(`- ${text}`);
+  }
+  let output = "";
+  for (const line of lines) {
+    const next = output.length === 0 ? line : `${output}\n${line}`;
+    if (utf8ByteLength(next) > DISPATCH_MIND_SUMMARY_MAX_BYTES) break;
+    output = next;
+  }
+  return output;
+}
+
+/** Renders the stdio MCP server parameters for `mstar-factory-mind` (no global config writes). */
+function renderMcpGuidance(commandHint: string, binding: DispatchMindBinding): string {
+  return [
+    "## mstar-factory-mind stdio MCP",
+    `- command: ${commandHint}`,
+    "- transport: stdio",
+    "- env:",
+    `  - MINDCORE_AUTHORITY_ROOT=${binding.authorityRoot}`,
+    `  - MINDCORE_TENANT=${binding.tenant}`,
+    `  - MINDCORE_MIND_ID=${binding.mindId}`,
+    `  - MINDCORE_PRINCIPAL_ID=${binding.principalId}`,
+    "- tool: factory_mind_ask（按需查询项目记忆/规矩并返回带引用回答）",
+    "- 不修改外部 Harness 全局配置；仅在本会话按需使用上述参数。",
+  ].join("\n");
+}
 const CHIEF_INTENT_ONLY_FALLBACK = "已收到，正在安排…";
 const CHIEF_CANCELLED_COPY = "已停止本轮生成，可继续留言。";
 const CHIEF_TURN_EVENT_FACTORY_ID = "hub";
@@ -1617,6 +1669,60 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     return binary !== undefined
       ? { available: true, commandHint: `${binary} mcp` }
       : { available: false, commandHint: "mstar-factory-mind mcp" };
+  };
+  // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade when lib >= es2024.
+  const waitForReadiness =
+    options.readinessWait ??
+    ((ms: number): Promise<void> =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }));
+  /** Composes the delivered task: original task + Mindcore summary + team guidance + MCP config. */
+  const composeDispatchTask = async (
+    factoryIdValue: FactoryId,
+    binding: DispatchMindBinding,
+    template: WorkTemplate,
+    task: string,
+  ): Promise<string> => {
+    const sections: readonly string[] = [task, ""];
+    const parts: string[] = [...sections, "---", "## Factory Mindcore 规矩/决策摘要（预算受限、已脱敏）"];
+    let summaryText = "（当前不可用，未注入记忆摘要）";
+    if (!cachedFactoryMinds.has(factoryIdValue) && options.factoryMindFor === undefined) {
+      resolveFactoryMind(factoryIdValue);
+      const pending = openingFactoryMinds.get(factoryIdValue);
+      if (pending !== undefined) await pending.catch(() => undefined);
+    }
+    const mindHandle =
+      cachedFactoryMinds.get(factoryIdValue) ??
+      (options.factoryMindFor !== undefined ? options.factoryMindFor(factoryIdValue) : null);
+    if (mindHandle !== null) {
+      try {
+        const recalled = await mindHandle.recallContext({
+          query: task,
+          maxBytes: DISPATCH_MIND_SUMMARY_MAX_BYTES,
+        });
+        if (recalled.ok) {
+          const formatted = formatDispatchMindSummary(recalled.value);
+          summaryText = formatted.length > 0 ? formatted : "（暂无已记录的规矩或决策）";
+        } else {
+          summaryText = `（读取失败：${recalled.code}，未注入记忆摘要）`;
+        }
+      } catch {
+        summaryText = "（读取失败，未注入记忆摘要）";
+      }
+    }
+    parts.push(summaryText, "");
+    const dataDir = resolveDataDir();
+    const prefs =
+      dataDir === null
+        ? null
+        : await readPreferences(dataDir, options.preferencesIo).catch(() => null);
+    parts.push(renderTeamDivisionGuidance(template, { modelPreference: prefs?.model ?? null }));
+    const mcp = resolveMcpBinaryStatus();
+    if (mcp.available) {
+      parts.push("", renderMcpGuidance(mcp.commandHint, binding));
+    }
+    return parts.join("\n");
   };
 
   const closeMindClient = async (client: MindcoreClientPort, label: string): Promise<void> => {
@@ -3331,6 +3437,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           await cleanup();
           return fail("INVALID_INPUT");
         }
+        const composedTask = await composeDispatchTask(
+          ctx.factoryId as FactoryId,
+          binding,
+          template,
+          intent.task,
+        );
+        const templateMode = typeof template.templateName === "string" && template.templateName.trim().length > 0;
 
         const built = buildMultiOrcheLaunchSpecs({
           factoryId: ctx.factoryId,
@@ -3349,7 +3462,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               cellId: ctx.cellId,
               dispatchId: ctx.dispatchId,
               attemptNo: ctx.attemptNo,
-              task: intent.task,
+              task: templateMode ? composedTask : intent.task,
               repoHandle,
               worktreeHandle,
             },
@@ -3370,6 +3483,38 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           if (!session.ok) {
             await cleanup();
             return fail(session.code);
+          }
+          const isTemplateRun =
+            session.value.isTemplateRun || session.value.mode === "template";
+          if (isTemplateRun) {
+            if (!verifyInitialDispatch(session.value, true).ok) {
+              await cleanup();
+              return fail("IO_FAILED");
+            }
+          } else {
+            const profile = session.value.profile ?? spec.workerProfile ?? "omp";
+            const waitMs = resolveReadinessWaitMs(profile, session.value.readyWaitMs);
+            hcEvents?.registerPendingReadiness({
+              address: session.value.address,
+              profile,
+              startedAt: now(),
+              waitMs,
+            });
+            await waitForReadiness(waitMs);
+            const sent = await factoryExec.sendToWorker({
+              address: session.value.address,
+              expectedFactoryId: ctx.factoryId,
+              expectedDispatchId: ctx.dispatchId,
+              text: composedTask,
+            });
+            if (!sent.ok) {
+              await cleanup();
+              return fail(sent.code);
+            }
+            if (!verifyInitialDispatch(sent.value, false).ok) {
+              await cleanup();
+              return fail("IO_FAILED");
+            }
           }
           trackedDispatches.set(ctx.dispatchId, {
             factoryId: ctx.factoryId,
@@ -3593,11 +3738,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (handle === null) return;
       const visibleText = stripIntentBlocks(reply);
       const replyText = visibleText.length > 0 ? visibleText : CHIEF_INTENT_ONLY_FALLBACK;
-      appendChiefMessage(handle, {
-        role: "foreman",
-        text: replyText,
-        occurredAt: new Date(now()).toISOString(),
-      });
+      const appendForeman = (text: string): void => {
+        appendChiefMessage(handle, {
+          role: "foreman",
+          text,
+          occurredAt: new Date(now()).toISOString(),
+        });
+      };
+      const deferredDispatch = parsed.ok && parsed.intent.action === "dispatch";
+      if (!deferredDispatch) appendForeman(replyText);
       await captureChiefReply(userText, visibleText, turnId);
       if (!parsed.ok) {
         if (parsed.code !== "INTENT_MISSING" || repaired) onAlarm(parsed.code);
@@ -3616,12 +3765,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             userText,
           );
         if (resolvedFactory === null) {
+          appendForeman(replyText);
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
         }
         const context =
           options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory)) ?? null;
         if (context === null) {
+          appendForeman(replyText);
           onAlarm("CHIEF_DISPATCH_UNRESOLVED", resolvedFactory);
           return;
         }
@@ -3636,8 +3787,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           }),
           "```",
         ].join("\n");
-        await dispatchIntent(resolvedFactory, context, dispatchReply);
+        const dispatched = await dispatchIntent(resolvedFactory, context, dispatchReply);
+        appendForeman(
+          dispatched.ok ? replyText : `派活失败（${dispatched.code}），任务未送达。`,
+        );
       } catch (cause) {
+        appendForeman(replyText);
         report("hub chief dispatch failed", cause);
         onAlarm("IO_FAILED", resolvedFactory ?? undefined);
       }
