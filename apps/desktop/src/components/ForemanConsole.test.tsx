@@ -122,6 +122,19 @@ async function openFactoryDrawer(app: App, name: string) {
   await openActorDrawer(app);
 }
 
+async function enterActorSubCanvas(app: App, actorId: string) {
+  const selector = `id:scene-actor-select-${actorId}`;
+  await app.press(selector, { position: { x: 24, y: 14 } });
+  await app.press(selector, { position: { x: 24, y: 14 } });
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb") && app.shows("id:scene-subcanvas-stage"), {
+    timeout: 10000,
+  });
+  if (app.shows("id:node-inspector-drawer")) {
+    await app.press("id:inspector-close");
+    await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  }
+}
+
 async function sendComposer(app: App, text: string) {
   await app.paste("id:hub-composer-input", { text });
   await app.waitUntil(() => app.enabled("id:hub-composer-send"), { timeout: 10000 });
@@ -207,7 +220,7 @@ test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses ba
   });
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   const expertBody = app.texts().join("\n");
-  for (const expert of ["rev ", "capture", "Cognition"]) {
+  for (const expert of ["Claude Code", "feat/console-test", "claude-sonnet-4"]) {
     expect(expertBody).toContain(expert);
   }
 
@@ -356,8 +369,11 @@ test("create factory flow updates SceneRenderer actors and memory card, and memo
   await app.clear("id:new-factory-input");
   await app.paste("id:new-factory-input", { text: "首个工厂" });
   await app.press("id:new-factory-create");
-  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
   expect(app.shows("id:scene-empty")).toBe(false);
+
+  await enterActorSubCanvas(app, "factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
   expect(app.texts()).toContain("项目偏好与经验");
 
   await app.press("id:scene-memory-select-factory-1");
@@ -627,7 +643,7 @@ test("external_hc actor detail click opens node inspector drawer with synthesize
   await app.press(`id:scene-actor-select-${externalId}`);
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expect(app.texts()).toContain("外部联调终端");
-  expect(app.texts()).toContain("外部协作");
+  expect(app.texts().join("\n")).toContain("外部协作");
 
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
@@ -717,7 +733,7 @@ test("external brief drawer renders honest unknown elapsed and absent optional f
   };
 
   await app.waitUntil(() => drawerElapsed() === "—", { timeout: 10000 });
-  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).toContain("—");
+  expect(app.texts(`id:scene-actor-${externalId}`).join(" ")).not.toContain("已耗时");
   await app.press("id:detail-mode-toggle");
   expect(drawerElapsed()).toBe("—");
   expect(app.texts()).toContain("未提供");
@@ -738,13 +754,13 @@ test("takeover and handback refresh the cached scene snapshot so the Canvas card
   const beforeTakeover = snapshotCalls();
 
   await takeOverViaDrawer(app);
-  await app.waitUntil(() => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("已暂停自动推进"), { timeout: 10000 });
   await app.waitUntil(() => snapshotCalls() > beforeTakeover, { timeout: 10000 });
   const afterTakeover = snapshotCalls();
 
   await app.press("id:taking-over-hand-back");
   await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
-  await app.waitUntil(() => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(() => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("已暂停自动推进"), { timeout: 10000 });
   await app.waitUntil(() => snapshotCalls() > afterTakeover, { timeout: 10000 });
   expect(app.texts("id:scene-actor-factory-1:wk-1").join("\n")).not.toContain("⏸");
   expect(app.shows("id:scene-actor-handback-factory-1:wk-1")).toBe(false);
@@ -762,20 +778,20 @@ test("stale or failed scene snapshot refresh does not hide an active taking-over
 
   await app.press("id:harness-takeover-snapshot-stale");
   await app.press("id:taking-over-hand-back");
-  await app.waitUntil(() => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("已暂停自动推进"), { timeout: 10000 });
   await app.waitUntil(() => app.texts("id:inspector-action-notice").join("\n").includes("交还请求已发送，等待场景刷新确认。"), { timeout: 10000 });
   expect(app.shows("id:taking-over-banner")).toBe(true);
 
   await app.press("id:harness-takeover-snapshot-stale");
   await app.press("id:harness-takeover-snapshot-fail");
   await app.press("id:taking-over-hand-back");
-  await app.waitUntil(() => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("已暂停自动推进"), { timeout: 10000 });
   expect(app.shows("id:taking-over-banner")).toBe(true);
 
   await app.press("id:harness-takeover-snapshot-fail");
   await app.press("id:harness-emit-collab");
   await app.waitUntil(() => app.texts("id:inspector-action-notice").join("\n").includes("已交还给团队继续处理。"), { timeout: 10000 });
-  await app.waitUntil(() => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("你正在亲自处理"), { timeout: 10000 });
+  await app.waitUntil(() => !app.texts("id:scene-actor-factory-1:wk-1").join("\n").includes("已暂停自动推进"), { timeout: 10000 });
   await app.waitUntil(() => !app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts().join("\n")).not.toContain("交还请求已发送，等待场景刷新确认。");
   await app.press("id:harness-herdr-ok");
@@ -1071,7 +1087,7 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
 test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom context, and list inspect still works", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "驻留画布工厂");
-  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
   expect(app.shows("id:scene-factory-strip")).toBe(false);
   expect(app.shows("id:scene-footer-bar")).toBe(false);
 
@@ -1080,6 +1096,13 @@ test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom
   const zoomAfterWheel = app.texts("id:statusbar-zoom")[0];
   const dashboardBefore = app.layout("id:scene-dashboard");
   expect(dashboardBefore).not.toBeNull();
+
+  await enterActorSubCanvas(app, "factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  expect(app.shows("id:scene-dashboard")).toBe(true);
+  expect(app.layout("id:scene-dashboard")?.width).toBe(dashboardBefore!.width);
+  expect(app.texts("id:statusbar-zoom")[0]).toBe(zoomAfterWheel);
 
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
@@ -1160,8 +1183,8 @@ test("console keeps the hub chief dispatch target aligned with the selected fact
   await createFactoryViaUi(app, "选择工厂甲");
   await createFactoryViaUi(app, "选择工厂乙");
   await app.waitUntil(() => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-2"), { timeout: 10000 });
-  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
-  await app.press("id:scene-memory-select-factory-1");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await app.press("id:scene-actor-select-factory-1:wk-1");
   await app.waitUntil(() => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-1"), { timeout: 10000 });
 });
 
@@ -1171,6 +1194,9 @@ test("hub switch resets the previous hub chief selected factory", async () => {
   await app.waitUntil(() => app.texts("id:exit-port-log").join("").includes("选厂:hub-1:factory-1"), { timeout: 10000 });
   await app.press("id:harness-scene-hub");
   await app.waitUntil(() => { const log = app.texts("id:exit-port-log").join(""); const selectedIdx = log.lastIndexOf("选厂:hub-1:factory-1"); const resetIdx = log.lastIndexOf("选厂:hub-1:none"); return selectedIdx >= 0 && resetIdx > selectedIdx; }, { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await enterActorSubCanvas(app, "factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   expect(app.texts("id:memory-scope-factory-1")).toContain("场景工厂");
@@ -1221,23 +1247,34 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   });
   await app.setViewport(1600, 1000);
   await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard") && app.shows("id:hub-assistant-panel"), { timeout: 15000 });
-  await app.waitUntil(() => (app.accessibility("id:scene-topology-edges-local")?.value ?? "").includes("actor:p2-orche>actor:p2-color(d)"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:scene-cross-zone-edges"), { timeout: 10000 });
   for (const machineId of ["local", "local-mini", "gcp-vps"]) {
     expect(app.shows(`id:scene-zone-${machineId}`)).toBe(true);
   }
-  for (const memoryId of ["scene-memory-factory-1", "scene-memory-factory-2", "scene-memory-hub-gcp-vps"]) {
-    expect(app.shows(`id:${memoryId}`)).toBe(true);
+  // This fixture carries no exchange records, so the collab arc layer is present and empty.
+  expect(app.accessibility("id:scene-cross-zone-edges")?.value ?? "").toContain("pairs=0");
+  // Level 0 renders only Foreman cards; child process and project memory live in Level 1.
+  for (const actorId of ["p2-orche", "p2-mini-visual", "p2-mini-bench", "p2-taking"]) {
+    expect(app.shows(`id:scene-actor-${actorId}`)).toBe(true);
+  }
+  expect(app.count("id:scene-actor-p2-color")).toBe(0);
+  expect(app.count("id:scene-memory-select-factory-1")).toBe(0);
+  const level0Text = app.texts().join("\n");
+  for (const title of ["首页视觉方向统筹", "远程预览联调", "预览基准耗时核对", "夜间巡检报告复核"]) {
+    expect(level0Text).toContain(title);
   }
   expect(app.texts()).toContain("⏸ 已暂停自动推进，等你处理完再交还给团队");
-  expect(app.texts().join("\n")).toContain("移动端配色核对");
-  expect(app.texts().join("\n")).toContain("已进行 2 分钟");
-  // Cross-engine dashed and external dashed edges rendered by per-zone native Canvas layers.
-  expect(app.accessibility("id:scene-topology-edges-local")?.value ?? "").toContain("actor:p2-orche>actor:p2-color(d)");
-  expect(app.accessibility("id:scene-topology-edges-gcp-vps")?.value ?? "").toContain("actor:p2-taking(d)");
   // Clean p2 task cards without inline action buttons.
   expect(app.count("id:scene-actor-takeover-p2-color")).toBe(0);
   expect(app.count("id:scene-actor-preview-p2-orche")).toBe(0);
   expect(app.count("id:scene-decision-jump-d-full-1")).toBe(0);
+
+  // Level 1 drill exposes the child cards and the project memory card.
+  await app.press("id:scene-subteam-pill-p2-orche");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-stage") && app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
+  expect(app.texts().join("\n")).toContain("移动端配色核对");
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
 
   // Right resident chief panel shows seeded chief timeline and pending L2 decision card.
   await app.waitUntil(() => app.shows("id:l2-card-alarm-1"), { timeout: 10000 });

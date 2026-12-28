@@ -2,9 +2,10 @@ import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
 import {
-  CANVAS_BG_HEX,
   COLLAB_ACTIVE_STROKE_WIDTH,
   COLLAB_ISOLATION_RING_PX,
+  COLLAB_PILL_HEIGHT,
+  COLLAB_PILL_RESTING_WIDTH,
   COLLAB_RESTING_STROKE_WIDTH,
   SCENE_CROSS_ZONE_EDGES_Z_INDEX,
   SCENE_RENDERERS,
@@ -15,6 +16,7 @@ import {
   actorDisplayTitle,
   buildCollabArcModels,
   buildLevel1Model,
+  collabPairKey,
   canvasFocusLinkSet,
   canvasTopologySpecs,
   clampDashboardZoom,
@@ -329,7 +331,7 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   const calmTexts = app.texts("id:scene-actor-a-hub").join("\n");
   expect(calmTexts).toContain("@harness");
   expect(calmTexts).toContain("工作流编排与视图桥接");
-  expect(calmTexts).toContain("只读");
+  expect(calmTexts.split("只读").length - 1).toBe(1);
   expect(app.count("id:scene-actor-at-a-hub")).toBe(0);
   expect(app.count("id:scene-actor-meta-a-hub")).toBe(0);
   await app.hover("id:scene-actor-select-a-hub");
@@ -346,7 +348,6 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   expect(COLLAB_RESTING_STROKE_WIDTH).toBe(1.25);
   expect(COLLAB_ACTIVE_STROKE_WIDTH).toBe(1.9);
   expect(COLLAB_ISOLATION_RING_PX).toBe(2);
-  expect(CANVAS_BG_HEX).toBe("#090a0d");
   const worldNode = findLayoutNode(app.layoutTree(), "scene-canvas-world")!;
   const crossIdx = worldNode.children.findIndex((node) => node.testID === "scene-cross-zone-edges");
   const gridIdx = worldNode.children.findIndex((node) => node.testID === "scene-zones-grid");
@@ -375,7 +376,7 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   expect(app.texts(quietPill).join(" ")).toContain("远端心跳备忘");
   const activeSummary = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
   expect(activeSummary).toContain("stroke=1.9");
-  expect(activeSummary).toContain("color=#a9d5ff");
+  expect(activeSummary).toContain("color=accent");
   expect(activeSummary).toContain("a-hub::a-mini");
   await app.press(quietPill);
   await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-hub::a-mini"), { timeout: 5000 });
@@ -456,20 +457,40 @@ test("exchange_observed events trigger restrained arc pulses respecting reduced 
   }
   expect(app.accessibility("id:scene-toggle-reduce-motion")?.selected).toBe(false);
 
-  // Pulse 1 (motion enabled): a-taking -> a-orche resolves to pair a-orche::a-taking.
+  // Pulse 1 (motion enabled): active arc keeps accent stroke, tangent arrow, expanded topic and pulse node.
   await app.press("id:btn-emit-exchange");
   await app.waitUntil(() => {
     const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
-    return text.includes("pulseCount=1") && text.includes("lastPulse=a-orche::a-taking") && text.includes("motion=1");
+    return (
+      text.includes("pulseCount=1") &&
+      text.includes("lastPulse=a-orche::a-taking") &&
+      text.includes("motion=1") &&
+      text.includes("pulseNode=1") &&
+      text.includes("active=a-orche::a-taking") &&
+      text.includes("arrows=a-orche::a-taking") &&
+      text.includes("topics=a-orche::a-taking") &&
+      text.includes("color=accent")
+    );
   }, { timeout: 10000 });
+  expect(app.texts(`id:${collabPillTestID("a-orche::a-taking")}`).join(" ")).toContain("异常接管协作同步");
 
-  // Enable 减弱动效: a second exchange_observed still pulses state but with motion=0.
+  // Enable 减弱动效: active arc/topic/arrow still render without a transient pulse node.
   await app.press("id:scene-toggle-reduce-motion");
   await app.press("id:btn-emit-exchange");
   await app.waitUntil(() => {
     const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
-    return text.includes("pulseCount=2") && text.includes("lastPulse=a-mind::a-orche") && text.includes("motion=0") && text.includes("reduceMotion=1");
+    return (
+      text.includes("pulseCount=2") &&
+      text.includes("lastPulse=a-mind::a-orche") &&
+      text.includes("motion=0") &&
+      text.includes("reduceMotion=1") &&
+      text.includes("pulseNode=0") &&
+      text.includes("active=a-mind::a-orche") &&
+      text.includes("arrows=a-mind::a-orche") &&
+      text.includes("topics=a-mind::a-orche")
+    );
   }, { timeout: 10000 });
+  expect(app.texts(`id:${collabPillTestID("a-mind::a-orche")}`).join(" ")).toContain("检索快照进度同步");
 });
 
 test("location capsule and zoom/fit/reset/wheel update transform and onZoomChange", async () => {
@@ -1403,7 +1424,7 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
   }
 });
 
-test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports, jumps peer and exits via breadcrumb and Esc", async () => {
+test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and exits via breadcrumb and Esc", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
 
@@ -1454,16 +1475,20 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports, ju
   await app.press(innerPillId);
   await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-blocked::a-worker"), { timeout: 5000 });
 
-  // Edge external collaboration ports fire onSelectExchange without leaving the sub-canvas.
+  // Whole external port chip opens onSelectExchange without leaving the sub-canvas; no jump button.
   expect(app.shows("id:scene-external-ports")).toBe(true);
   for (const peer of ["a-mind", "a-mini", "a-taking"]) expect(app.shows(`id:scene-ext-port-${peer}`)).toBe(true);
   for (const child of ["a-worker", "a-blocked", "a-verify"]) expect(app.count(`id:scene-ext-port-${child}`)).toBe(0);
+  for (const peer of ["a-mind", "a-mini", "a-taking"]) expect(app.count(`id:scene-ext-jump-${peer}`)).toBe(0);
   await app.press("id:scene-ext-port-a-mind");
   await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("select-exchange:a-mind::a-orche"), { timeout: 5000 });
   expect(app.texts("id:scene-crumb-current").join("")).toContain("@factory");
 
-  // Explicit peer jump enters peer's Level 1; memory + empty sub-team + peer external ports follow actor.
-  await app.press("id:scene-ext-jump-a-mind");
+  // Return to Level 0 and double-click @mindcore: empty sub-team carries its own memory and ports.
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+  await app.press("id:scene-actor-select-a-mind", { position: { x: 30, y: 18 } });
+  await app.press("id:scene-actor-select-a-mind", { position: { x: 30, y: 18 } });
   await app.waitUntil(() => app.texts("id:scene-crumb-current").join("").includes("@mindcore"), { timeout: 10000 });
   expect(app.accessibility("id:scene-dashboard")?.value).toContain("sub=a-mind");
   expect(app.texts("id:action-log").join(" ")).toContain("enter-sub-canvas:a-mind");
@@ -1530,4 +1555,144 @@ test("Level 1 double-click enters Foreman sub-canvas, reduced motion skips zoom 
   await app.waitUntil(() => app.shows("id:scene-subcanvas-stage") && (app.accessibility("id:scene-dashboard")?.value ?? "").includes("sub=a-mind"), { timeout: 10000 });
   await app.press("id:btn-controlled-exit-sub");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+});
+
+function cardOverlaps(box: Rect, cards: Readonly<Record<string, Rect>>): string[] {
+  return Object.entries(cards)
+    .filter(([, card]) => rectsOverlap(box, card))
+    .map(([id]) => id);
+}
+
+function onFacingEdge(point: Point, card: Rect, side: "left" | "right" | "top" | "bottom"): boolean {
+  const tol = 0.75;
+  const inBand = (value: number, start: number, size: number) =>
+    value >= start + size * PORT_SPREAD_MIN - tol && value <= start + size * PORT_SPREAD_MAX + tol;
+  if (side === "left") return Math.abs(point.x - card.x) <= tol && inBand(point.y, card.y, card.height);
+  if (side === "right") return Math.abs(point.x - (card.x + card.width)) <= tol && inBand(point.y, card.y, card.height);
+  if (side === "top") return Math.abs(point.y - card.y) <= tol && inBand(point.x, card.x, card.width);
+  return Math.abs(point.y - (card.y + card.height)) <= tol && inBand(point.x, card.x, card.width);
+}
+
+function worldRect(app: App, testID: string, origin: { readonly x: number; readonly y: number }): Rect {
+  const box = app.layout(`id:${testID}`);
+  expect(box).not.toBeNull();
+  return { x: box!.x - origin.x, y: box!.y - origin.y, width: box!.width, height: box!.height };
+}
+
+function populatedPairs(): readonly SceneExchangePairIR[] {
+  const pair = (
+    actorAId: string,
+    actorBId: string,
+    count: number,
+    bidirectional: boolean,
+    latestDirection: "a_to_b" | "b_to_a",
+    latestSummary: string,
+    crossSpace: boolean,
+  ): SceneExchangePairIR => ({
+    pairKey: collabPairKey(actorAId, actorBId),
+    actorAId,
+    actorBId,
+    count,
+    bidirectional,
+    latestDirection,
+    latestAtMs: 1,
+    latestKind: "sync",
+    latestSummary,
+    crossSpace,
+  });
+  return [
+    pair("a-mind", "a-orche", 4, true, "a_to_b", "检索快照进度同步", false),
+    pair("a-mini", "a-orche", 3, false, "b_to_a", "构建冒烟任务派发", true),
+    pair("a-hub", "a-taking", 2, true, "a_to_b", "中继心跳结论回报", true),
+    pair("a-orche", "a-taking", 5, true, "a_to_b", "异常接管协作同步", true),
+    pair("a-hub", "a-mini", 1, false, "a_to_b", "远端心跳备忘", true),
+  ];
+}
+
+test("populated multi-machine fixture keeps labels clear of all cards and endpoints on facing-edge ports", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.setViewport(1440, 960);
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 10000 });
+  for (const key of PAIR_KEYS) {
+    await app.waitUntil(() => app.shows(`id:${collabPillTestID(key)}`), { timeout: 10000 });
+  }
+  const world = app.layout("id:scene-canvas-world")!;
+  const cards: Record<string, Rect> = {};
+  for (const id of FOREMAN_IDS) {
+    cards[id] = worldRect(app, `scene-actor-${id}`, world);
+  }
+  const models = buildCollabArcModels({
+    pairs: populatedPairs(),
+    rects: cards,
+    nodeIds: Object.keys(cards),
+  });
+  expect(models.map((model) => model.pairKey).sort()).toEqual([...PAIR_KEYS].sort());
+
+  const labelBoxes: Rect[] = [];
+  const renderedPillBoxes: Rect[] = [];
+  let labelCardIntersections = 0;
+  for (const model of models) {
+    const fromCard = cards[model.fromActorId]!;
+    const toCard = cards[model.toActorId]!;
+    const facing = chooseFacingPorts(fromCard, toCard);
+    expect(onFacingEdge(model.route.from, fromCard, facing.fromSide)).toBe(true);
+    expect(onFacingEdge(model.route.to, toCard, facing.toSide)).toBe(true);
+    for (const [id, card] of Object.entries(cards)) {
+      if (id === model.fromActorId || id === model.toActorId) continue;
+      expect(pathIntersectsRect(model.route, expandRect(card, SAFE_MARGIN))).toBe(false);
+    }
+
+    const labelBox = labelRectAt(model.labelPoint, COLLAB_PILL_RESTING_WIDTH, COLLAB_PILL_HEIGHT);
+    const overlaps = cardOverlaps(labelBox, cards);
+    labelCardIntersections += overlaps.length;
+    expect(overlaps).toEqual([]);
+    for (const other of labelBoxes) expect(rectsOverlap(labelBox, other)).toBe(false);
+    labelBoxes.push(labelBox);
+
+    const renderedPill = worldRect(app, collabPillTestID(model.pairKey), world);
+    expect(cardOverlaps(renderedPill, cards)).toEqual([]);
+    for (const other of renderedPillBoxes) expect(rectsOverlap(renderedPill, other)).toBe(false);
+    renderedPillBoxes.push(renderedPill);
+    const pillCenter = { x: renderedPill.x + renderedPill.width / 2, y: renderedPill.y + renderedPill.height / 2 };
+    expect(Math.hypot(pillCenter.x - model.labelPoint.x, pillCenter.y - model.labelPoint.y)).toBeLessThan(2);
+  }
+  expect(labelCardIntersections).toBe(0);
+
+  // Level 1 internal arc label sits fully inside a gap between child cards (not clipped or covered).
+  await app.press("id:scene-subteam-pill-a-orche");
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-stage"), { timeout: 10000 });
+  const innerPillId = collabPillTestID("a-blocked::a-worker");
+  await app.waitUntil(() => app.shows(`id:${innerPillId}`), { timeout: 10000 });
+  const stage = app.layout("id:scene-subcanvas-stage")!;
+  const childCards: Record<string, Rect> = {};
+  for (const id of ["a-worker", "a-blocked", "a-verify"]) {
+    childCards[id] = worldRect(app, `scene-actor-${id}`, stage);
+  }
+  const innerPair: SceneExchangePairIR = {
+    pairKey: "a-blocked::a-worker",
+    actorAId: "a-blocked",
+    actorBId: "a-worker",
+    count: 3,
+    bidirectional: true,
+    latestDirection: "a_to_b",
+    latestAtMs: 1,
+    latestKind: "verdict",
+    latestSummary: "配色方案核验同步",
+    crossSpace: false,
+  };
+  const innerModels = buildCollabArcModels({ pairs: [innerPair], rects: childCards, nodeIds: Object.keys(childCards) });
+  expect(innerModels).toHaveLength(1);
+  const innerModel = innerModels[0]!;
+  const innerFacing = chooseFacingPorts(childCards["a-blocked"]!, childCards["a-worker"]!);
+  expect(onFacingEdge(innerModel.route.from, childCards["a-blocked"]!, innerFacing.fromSide)).toBe(true);
+  expect(onFacingEdge(innerModel.route.to, childCards["a-worker"]!, innerFacing.toSide)).toBe(true);
+  expect(pathIntersectsRect(innerModel.route, expandRect(childCards["a-verify"]!, SAFE_MARGIN))).toBe(false);
+  expect(cardOverlaps(labelRectAt(innerModel.labelPoint, COLLAB_PILL_RESTING_WIDTH, COLLAB_PILL_HEIGHT), childCards)).toEqual([]);
+  const innerPill = worldRect(app, innerPillId, stage);
+  expect(cardOverlaps(innerPill, childCards)).toEqual([]);
+  expect(innerPill.x).toBeGreaterThanOrEqual(0);
+  expect(innerPill.y).toBeGreaterThanOrEqual(0);
+  expect(innerPill.x + innerPill.width).toBeLessThanOrEqual(stage.width);
+  expect(innerPill.y + innerPill.height).toBeLessThanOrEqual(stage.height);
 });

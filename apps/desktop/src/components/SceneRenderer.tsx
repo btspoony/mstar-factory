@@ -494,14 +494,16 @@ function statusDotColor(actor: SceneActorIR): string {
   }
 }
 
-export const CANVAS_BG_HEX = "#090a0d";
 export const SCENE_CROSS_ZONE_EDGES_Z_INDEX = 1;
 export const SCENE_ZONES_GRID_Z_INDEX = 2;
 export const COLLAB_RESTING_STROKE_WIDTH = 1.25;
 export const COLLAB_ACTIVE_STROKE_WIDTH = 1.9;
 export const COLLAB_ISOLATION_RING_PX = 2;
 export const COLLAB_PULSE_DURATION_MS = 780;
-const COLLAB_PILL_HEIGHT = 26;
+export const COLLAB_ACTIVE_WINDOW_MS = 2600;
+export const COLLAB_PILL_HEIGHT = 26;
+export const COLLAB_PILL_RESTING_WIDTH = 24;
+const TAKEOVER_BANNER_TEXT = "⏸ 已暂停自动推进，等你处理完再交还给团队";
 
 export const SOFT_TERRITORY_SPEC = {
   borderWidth: 1,
@@ -734,14 +736,14 @@ export function buildCollabArcModels(input: {
     const labelWidth = Math.max(96, Math.min(220, 64 + topic.length * 10));
     const placement = placeRouteLabel(
       route,
-      { width: labelWidth, height: COLLAB_PILL_HEIGHT },
+      { width: COLLAB_PILL_RESTING_WIDTH, height: COLLAB_PILL_HEIGHT },
       labelObstacles,
       placedLabels,
     );
     placedLabels.push({
-      x: placement.point.x - labelWidth / 2,
+      x: placement.point.x - COLLAB_PILL_RESTING_WIDTH / 2,
       y: placement.point.y - COLLAB_PILL_HEIGHT / 2,
-      width: labelWidth,
+      width: COLLAB_PILL_RESTING_WIDTH,
       height: COLLAB_PILL_HEIGHT,
     });
     const reverse = pair.latestDirection === "b_to_a";
@@ -858,19 +860,27 @@ function drawActiveCollabArcs(
     cx.stroke();
     cx.restore();
 
-    cx.save();
-    cx.translate(model.arrowPoint.x, model.arrowPoint.y);
-    cx.rotate(model.arrowAngle);
-    cx.strokeStyle = token("accent");
-    cx.lineWidth = COLLAB_ACTIVE_STROKE_WIDTH;
-    cx.lineCap = "round";
-    cx.shadowBlur = 0;
-    cx.beginPath();
-    cx.moveTo(-7, -4.5);
-    cx.lineTo(0, 0);
-    cx.lineTo(-7, 4.5);
-    cx.stroke();
-    cx.restore();
+    const drawArrow = (point: Point, angle: number) => {
+      cx.save();
+      cx.translate(point.x, point.y);
+      cx.rotate(angle);
+      cx.strokeStyle = token("accent");
+      cx.lineWidth = COLLAB_ACTIVE_STROKE_WIDTH;
+      cx.lineCap = "round";
+      cx.shadowBlur = 0;
+      cx.beginPath();
+      cx.moveTo(-7, -4.5);
+      cx.lineTo(0, 0);
+      cx.lineTo(-7, 4.5);
+      cx.stroke();
+      cx.restore();
+    };
+    drawArrow(model.arrowPoint, model.arrowAngle);
+    if (model.pair.bidirectional) {
+      const startT = model.reverse ? 1 : 0;
+      const raw = tangentAngleAt(model.route, startT) + (model.reverse ? 0 : Math.PI);
+      drawArrow(pointAt(model.route, startT), Math.atan2(Math.sin(raw), Math.cos(raw)));
+    }
   }
   if (pulseKey !== null && !reduceMotion) {
     const target = models.find((model) => model.pairKey === pulseKey);
@@ -1041,7 +1051,7 @@ export function level1Layout(childIds: readonly string[], stageWidth: number): L
   const sideW = compact ? 200 : 232;
   const cardW = compact ? 196 : 224;
   const cardH = 112;
-  const gapX = 28;
+  const gapX = 36;
   const rowPitch = 150;
   const row0Y = 276;
   const parent: Rect = { x: Math.round((stageWidth - parentW) / 2), y: 36, width: parentW, height: 104 };
@@ -1200,11 +1210,13 @@ function Level0ForemanCard(props: {
   const takingOver = actor.takingOver || actor.state === "taking_over";
   const attention = isAttentionActor(actor);
   const hasAttnVisual = attention || sub.hasAttention;
-  const revealed = props.selected || props.hovered;
+  const showAt = props.selected || props.hovered || hasAttnVisual;
   const cleanAlias = actor.alias?.trim().replace(/^@+/, "") ?? "";
   const displayTitle = actorDisplayTitle(actor, props.detailMode, props.factoryName);
   const titleText = cleanAlias !== "" ? `@${cleanAlias}` : displayTitle;
   const dutyText = actor.duty?.trim() || bossTaskSummary(actor) || stateLabel(actor);
+  const attnSummary = bossTaskSummary(actor);
+  const showAttnLine = !takingOver && attention && attnSummary !== "" && attnSummary !== dutyText;
   const roleTag = takingOver
     ? "亲自处理"
     : actor.adoptionMode === "readonly_external"
@@ -1214,12 +1226,12 @@ function Level0ForemanCard(props: {
         : actor.kind === "managed_orche"
           ? "主控"
           : "";
-  const quietRole = roleTag !== "" ? roleTag : bossRoleLabel(actor.role, false);
   const anomalyColors = [
     ...sub.children.filter((child) => child.state === "blocked").map(() => token("danger")),
     ...sub.children.filter((child) => child.state === "blocked" ? false : isAttentionActor(child)).map(() => token("warn")),
   ].slice(0, 4);
   const metaText = [actor.id, props.repoLabel].filter((part) => typeof part === "string" && part.trim() !== "").join(" · ");
+  const showMeta = (props.selected || props.hovered) && sub.count === 0 && metaText !== "";
   const borderColor = props.selected
     ? token("accent")
     : hasAttnVisual
@@ -1285,14 +1297,28 @@ function Level0ForemanCard(props: {
           ) : null}
         </View>
         <Text style={{ fontSize: 12, numberOfLines: 1 }} class="text-ink-dim">{dutyText}</Text>
-        {attention && bossTaskSummary(actor) !== "" ? (
+        {takingOver ? (
+          <View
+            testID={`scene-actor-takeover-banner-${actor.id}`}
+            class="rounded-(--radius-sm) border px-2 py-1"
+            style={{ borderColor: token("focus"), backgroundColor: withAlpha(token("focus"), 0.14) }}
+          >
+            <Text style={{ fontSize: 10, numberOfLines: 2, color: token("focus") }} class="font-semibold">
+              {TAKEOVER_BANNER_TEXT}
+            </Text>
+          </View>
+        ) : null}
+        {showAttnLine ? (
           <Text testID={`scene-actor-attn-${actor.id}`} style={{ fontSize: 11, numberOfLines: 1 }} class="text-warn">
-            {bossTaskSummary(actor)}
+            {attnSummary}
           </Text>
         ) : null}
       </View>
 
-      <View class="w-full flex-row items-center justify-between gap-1.5 px-3 pb-2.5" style={{ marginTop: 8, minHeight: 24 }}>
+      <View
+        class={`w-full flex-row items-center gap-1.5 px-3 pb-2.5 ${sub.count > 0 ? "justify-between" : "justify-end"}`}
+        style={{ marginTop: 8, minHeight: 24 }}
+      >
         {sub.count > 0 ? (
           <Button
             testID={`scene-subteam-pill-${actor.id}`}
@@ -1324,26 +1350,22 @@ function Level0ForemanCard(props: {
               {sub.label}
             </Text>
           </Button>
-        ) : (
-          <Text style={{ fontSize: 11, numberOfLines: 1 }} class="text-ink-faint">{quietRole}</Text>
-        )}
+        ) : null}
 
-        {revealed ? (
-          <View class="min-w-0 flex-row items-center gap-1.5">
-            {metaText !== "" ? (
-              <Text testID={`scene-actor-meta-${actor.id}`} style={{ fontSize: 10, numberOfLines: 1 }} class="font-mono text-ink-faint">
-                {metaText}
-              </Text>
-            ) : null}
-            <Button
-              testID={`scene-actor-at-${actor.id}`}
-              accessibilityLabel={`填入 @${cleanAlias !== "" ? cleanAlias : titleText}`}
-              onPress={() => actions.onQuickAtMention?.(actor.id)}
-              class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
-            >
-              <Text style={{ fontSize: 10.5 }} class="font-semibold text-ink-dim">@他</Text>
-            </Button>
-          </View>
+        {showMeta ? (
+          <Text testID={`scene-actor-meta-${actor.id}`} style={{ fontSize: 10, numberOfLines: 1 }} class="min-w-0 flex-1 font-mono text-ink-faint">
+            {metaText}
+          </Text>
+        ) : null}
+        {showAt ? (
+          <Button
+            testID={`scene-actor-at-${actor.id}`}
+            accessibilityLabel={`填入 @${cleanAlias !== "" ? cleanAlias : titleText}`}
+            onPress={() => actions.onQuickAtMention?.(actor.id)}
+            class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
+          >
+            <Text style={{ fontSize: 10.5 }} class="font-semibold text-ink-dim">@他</Text>
+          </Button>
         ) : null}
       </View>
 
@@ -1424,8 +1446,7 @@ function FactoryDashboardCanvas(props: {
     if (disposed) return;
     const latest = latestExchangeEvent(props.events);
     if (latest === undefined) return;
-    const windowMs = reduceMotion() ? 650 : COLLAB_PULSE_DURATION_MS + 370;
-    if (Date.now() - latest.occurredAtMs >= -20 && Date.now() - latest.occurredAtMs < windowMs + 120) {
+    if (Date.now() - latest.occurredAtMs >= -20 && Date.now() - latest.occurredAtMs < COLLAB_ACTIVE_WINDOW_MS + 120) {
       pulseClock.set(Date.now());
     }
   }, 50);
@@ -1675,10 +1696,9 @@ function FactoryDashboardCanvas(props: {
       return { key: "none", count, active: false, progress: 0, motion: !reduceMotion() };
     }
     const motion = !reduceMotion();
-    const windowMs = motion ? COLLAB_PULSE_DURATION_MS + 370 : 650;
     pulseClock();
     const age = Date.now() - latest.occurredAtMs;
-    const active = age >= 0 && age < windowMs;
+    const active = age >= 0 && age < COLLAB_ACTIVE_WINDOW_MS;
     return {
       key: collabPairKey(rootFrom, rootTo),
       count,
@@ -1702,7 +1722,8 @@ function FactoryDashboardCanvas(props: {
     const models = arcModels();
     const keys = [...activePairKeys(models)];
     const meta = latestPulseMeta();
-    return `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=#a9d5ff; active=${keys.join(",")}; pulseActive=${meta.active ? 1 : 0}; lastPulse=${meta.key}; pulseCount=${meta.count}; motion=${meta.motion ? 1 : 0}; reduceMotion=${reduceMotion() ? 1 : 0}`;
+    const pulseNode = meta.active && meta.motion && meta.key !== "none" && models.some((model) => model.pairKey === meta.key);
+    return `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=accent; active=${keys.join(",")}; arrows=${keys.join(",")}; topics=${keys.join(",")}; pulseActive=${meta.active ? 1 : 0}; pulseNode=${pulseNode ? 1 : 0}; lastPulse=${meta.key}; pulseCount=${meta.count}; motion=${meta.motion ? 1 : 0}; reduceMotion=${reduceMotion() ? 1 : 0}`;
   };
 
   const toggleCollabFlow = () => {
@@ -1863,6 +1884,7 @@ function FactoryDashboardCanvas(props: {
     const shellsOpen = openShellZones()[zoneId] === true;
     const models = arcModels();
     const linked = focusLinkedIds(models, activeFocusId());
+    const emptyZoneMemory = foremen.length === 0 ? zoneMemory(zone.actors, ir().memories) : null;
 
     return (
       <View
@@ -1880,7 +1902,9 @@ function FactoryDashboardCanvas(props: {
           paddingBottom: 16,
           paddingLeft: 14,
           opacity: dimmed ? 0.22 : 1,
-          backgroundColor: withAlpha(token("ink"), isPrimary ? SOFT_TERRITORY_SPEC.primaryBgAlpha : SOFT_TERRITORY_SPEC.remoteBgAlpha),
+          backgroundColor: isPrimary
+            ? withAlpha(token("zone-local"), 0.55)
+            : withAlpha(token("zone-bg"), 0.42),
           borderColor: withAlpha(token("ink"), isPrimary ? SOFT_TERRITORY_SPEC.primaryBorderAlpha : SOFT_TERRITORY_SPEC.remoteBorderAlpha),
         }}
       >
@@ -1931,14 +1955,30 @@ function FactoryDashboardCanvas(props: {
           </View>
         ) : null}
         {foremen.length === 0 ? (
-          <Text class="text-(length:--text-label) text-ink-faint">当前空间暂无主力节点。</Text>
+          <View class="gap-2">
+            <Text class="text-(length:--text-label) text-ink-faint">当前空间暂无主力节点。</Text>
+            {emptyZoneMemory !== null ? (
+              <ZoneMemoryCard
+                memory={emptyZoneMemory.memory}
+                zoneId={zoneId}
+                selected={selectedId() === "memory"}
+                detailMode={detailMode()}
+                onPress={() => {
+                  selectedId.set("memory");
+                  actions().onSelectMemory(emptyZoneMemory.memory.factoryId ?? "hub");
+                }}
+                onRef={() => {}}
+                onLayout={() => {}}
+              />
+            ) : null}
+          </View>
         ) : (
-          <View class="flex-row flex-wrap items-start gap-3">
+          <View class="flex-row flex-wrap items-start gap-[36px]" style={{ marginTop: 28 }}>
             {foremen.map((actor) => {
               const factory = actor.factoryId !== undefined ? ir().factories.find((f) => f.id === actor.factoryId) : undefined;
               const repoLabel = actor.repoDisplayName ?? factory?.repoDisplayName ?? factory?.name ?? "";
               return (
-                <View style={{ width: narrow() ? "100%" : "48%", minWidth: 0 }}>
+                <View style={{ width: narrow() ? "100%" : "46%", minWidth: 0 }}>
                   <Level0ForemanCard
                     actor={actor}
                     allActors={ir().actors}
@@ -2127,9 +2167,15 @@ function FactoryDashboardCanvas(props: {
     const machineName = bossMachineName(machine.id, machine.rawName || machine.ownerLabel);
     const parentRoleTag = roleTagText(parent);
     const parentAccentBorder = isAttentionActor(parent) ? withAlpha(token("warn"), 0.52) : token("edge-strong");
+    const parentAttention = isAttentionActor(parent) || model.children.some(isAttentionActor);
+    const parentShowAt = hoveredId() === parent.id || selectedId() === parent.id || parentAttention;
     const internalSummary = () => {
       const arcs = model.internalArcs;
       return `kind=smooth_arc; z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; pairs=${arcs.length}; keys=${arcs.map((m) => m.pairKey).join(",")}`;
+    };
+    const internalActiveSummary = () => {
+      const keys = [...activePairKeys(model.internalArcs)];
+      return `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=accent; active=${keys.join(",")}; arrows=${keys.join(",")}; topics=${keys.join(",")}; pulseNode=0; motion=${reduceMotion() ? 0 : 1}`;
     };
 
     return (
@@ -2208,6 +2254,10 @@ function FactoryDashboardCanvas(props: {
 
         <View
           testID={`scene-actor-${parent.id}`}
+          onMouseEnter={() => hoveredId.set(parent.id)}
+          onMouseLeave={() => {
+            if (hoveredId() === parent.id) hoveredId.set(null);
+          }}
           class="w-full gap-1.5 rounded-2xl border px-3 py-2.5"
           style={{
             position: "absolute",
@@ -2246,14 +2296,16 @@ function FactoryDashboardCanvas(props: {
             </Text>
             <View class="w-full flex-row items-center justify-between gap-1">
               <Text style={{ fontSize: 10.5, numberOfLines: 1 }} class="text-ink-faint">{`${stateLabel(parent)} · ${machineName}`}</Text>
-              <Button
-                testID={`scene-actor-at-${parent.id}`}
-                accessibilityLabel={`填入 ${subAliasTitle(parent)}`}
-                onPress={() => actions().onQuickAtMention?.(parent.id)}
-                class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
-              >
-                <Text style={{ fontSize: 10 }} class="font-semibold text-ink-dim">@他</Text>
-              </Button>
+              {parentShowAt ? (
+                <Button
+                  testID={`scene-actor-at-${parent.id}`}
+                  accessibilityLabel={`填入 ${subAliasTitle(parent)}`}
+                  onPress={() => actions().onQuickAtMention?.(parent.id)}
+                  class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
+                >
+                  <Text style={{ fontSize: 10 }} class="font-semibold text-ink-dim">@他</Text>
+                </Button>
+              ) : null}
             </View>
           </View>
         </View>
@@ -2318,7 +2370,7 @@ function FactoryDashboardCanvas(props: {
                   ) : null}
                   <View class="w-full flex-row items-center justify-between gap-1">
                     <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{bossRoleLabel(child.role, false)}</Text>
-                    {hoveredId() === child.id || selectedId() === child.id ? (
+                    {hoveredId() === child.id || selectedId() === child.id || childAttention ? (
                       <Button
                         testID={`scene-actor-at-${child.id}`}
                         accessibilityLabel={`填入 @${child.alias ?? child.id}`}
@@ -2355,41 +2407,30 @@ function FactoryDashboardCanvas(props: {
             model.externalPorts.map((port) => {
               const selected = selectedPairKey() === port.pairKey;
               return (
-                <View class="w-full flex-row items-center gap-1" style={{ gap: 6 }}>
-                  <Button
-                    testID={`scene-ext-port-${port.peer.id}`}
-                    accessibilityLabel={`协作往来 ${port.peerLabel} ${port.pair.count} 次`}
-                    accessibilityState={{ selected }}
-                    onPress={() => {
-                      selectedPairKey.set(port.pairKey);
-                      selectedId.set(null);
-                      actions().onSelectExchange?.(port.pair);
-                    }}
-                    class={`min-w-0 flex-1 flex-row items-center justify-between rounded-xl border px-2.5 py-1.5 ${FOCUS_RING}`}
-                    style={{
-                      borderWidth: 1,
-                      borderRadius: 12,
-                      borderColor: selected ? token("accent") : token("edge-strong"),
-                      backgroundColor: selected ? token("bubble") : token("surface-raised"),
-                    }}
-                  >
-                    <Text style={{ fontSize: 11.5, color: selected ? token("accent") : token("ink-dim"), numberOfLines: 1 }} class="min-w-0 flex-1 font-medium">
-                      {`${port.directionSymbol} ${port.peerLabel}`}
-                    </Text>
-                    <Text style={{ fontSize: 11, color: selected ? token("accent") : token("ink") }} class="font-mono font-semibold">
-                      {String(port.pair.count)}
-                    </Text>
-                  </Button>
-                  <Button
-                    testID={`scene-ext-jump-${port.peer.id}`}
-                    accessibilityLabel={`跳转 ${port.peerLabel} 子画布`}
-                    onPress={() => enterSubCanvasById(port.peer.id)}
-                    class={`rounded-(--radius-full) border border-edge px-2 py-1.5 ${FOCUS_RING}`}
-                    style={{ backgroundColor: token("surface") }}
-                  >
-                    <Text style={{ fontSize: 10.5 }} class="font-medium text-ink-dim">跳转 ↗</Text>
-                  </Button>
-                </View>
+                <Button
+                  testID={`scene-ext-port-${port.peer.id}`}
+                  accessibilityLabel={`协作往来 ${port.peerLabel} ${port.pair.count} 次`}
+                  accessibilityState={{ selected }}
+                  onPress={() => {
+                    selectedPairKey.set(port.pairKey);
+                    selectedId.set(null);
+                    actions().onSelectExchange?.(port.pair);
+                  }}
+                  class={`w-full min-w-0 flex-row items-center justify-between rounded-xl border px-2.5 py-1.5 ${FOCUS_RING}`}
+                  style={{
+                    borderWidth: 1,
+                    borderRadius: 12,
+                    borderColor: selected ? token("accent") : token("edge-strong"),
+                    backgroundColor: selected ? token("bubble") : token("surface-raised"),
+                  }}
+                >
+                  <Text style={{ fontSize: 11.5, color: selected ? token("accent") : token("ink-dim"), numberOfLines: 1 }} class="min-w-0 flex-1 font-medium">
+                    {`${port.directionSymbol} ${port.peerLabel}`}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: selected ? token("accent") : token("ink") }} class="font-mono font-semibold">
+                    {String(port.pair.count)}
+                  </Text>
+                </Button>
               );
             })
           )}
@@ -2400,7 +2441,7 @@ function FactoryDashboardCanvas(props: {
             <Canvas
               testID="scene-subcanvas-internal-active"
               accessibilityLabel="内部活跃协作弧"
-              accessibilityValue={{ text: `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=#a9d5ff; active=${[...activePairKeys(model.internalArcs)].join(",")}; motion=${reduceMotion() ? 0 : 1}` }}
+              accessibilityValue={{ text: internalActiveSummary() }}
               class="pointer-events-none absolute left-0 top-0"
               style={{ width: sw, height: layout.height, pointerEvents: "none", zIndex: 3 }}
               draw={(cx) => drawActiveCollabArcs(cx, model.internalArcs, {
