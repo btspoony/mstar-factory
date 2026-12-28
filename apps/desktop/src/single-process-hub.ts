@@ -39,7 +39,6 @@ import {
   findActorIdentityByBinding,
   findActorIdentityForActor,
   listActorExchangeRows,
-  listActorIdentityRows,
   normalizeAlias,
   parseHcEnvelopes,
   recordActorExchange,
@@ -3264,19 +3263,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         occurredAt: new Date(now()).toISOString(),
       });
       let rosterActors: readonly SceneActorIR[] = [];
-      let hasIdentities = false;
       try {
-        hasIdentities = listActorIdentityRows(handle).length > 0;
+        rosterActors = (await getSceneSnapshot()).actors;
       } catch {
-        hasIdentities = false;
-      }
-      // shortcut: roster snapshot only builds when identities exist so strict fake.calls assertions stay untouched
-      if (hasIdentities) {
-        try {
-          rosterActors = (await getSceneSnapshot()).actors;
-        } catch {
-          rosterActors = [];
-        }
+        rosterActors = [];
       }
       const prompt = buildChiefPrompt(
         history,

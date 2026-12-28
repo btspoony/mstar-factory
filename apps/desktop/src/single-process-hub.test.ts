@@ -4967,6 +4967,7 @@ test("hub chief dispatch resolves a factory by name and runs the orchestrator se
   expect(snapshot!.entries[1]!.text).toBe("已收到，正在安排…");
   expect(fake.calls.map((call) => call.method)).toEqual([
     "attachRepo",
+    "listAllHcTerminals",
     "createWorktree",
     "worktreeHead",
     "runSession",
@@ -5003,7 +5004,7 @@ test("hub chief dispatch with an unmatched target records an alarm without crash
     const snapshot = await chiefConversationWith(hub, 2);
     expect(snapshot!.entries.map((entry) => entry.role)).toEqual(["human", "foreman"]);
     expect(snapshot!.turn.inFlight).toBe(false);
-    expect(fake.calls).toEqual([]);
+    expect(fake.calls.map((call) => call.method)).toEqual(["listAllHcTerminals"]);
     await hub.dispose();
   } finally {
     console.error = original;
@@ -7371,6 +7372,45 @@ test("chief prompt injects Live Foremen & Aliases roster and (none) when empty",
     expect(emptyBrain.prompts()[0]).toContain("### Live Foremen & Aliases");
     expect(emptyBrain.prompts()[0]).toContain("(none)");
     await emptyHub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("chief prompt lists unclaimed live external Foremen with derived aliases without persisted identities", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const brain = fakeBrain({ reply: "收到" });
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t1", cwd: "/repo/mindcore", state: "live", status: "idle" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: null,
+        },
+      }),
+    });
+    const hub = await mountedHubOn(shared, { brain: brain.port, factoryExec: fake.port });
+    expect((await hub.sendChiefMessage?.("看下进度"))?.status).toBe("admitted");
+    await chiefConversationWith(hub, 2);
+    const prompt = brain.prompts()[0] ?? "";
+    expect(prompt).toContain("### Live Foremen & Aliases");
+    expect(prompt).toContain("- @mindcore | idle | readonly_external |");
+    await hub.dispose();
   } finally {
     db.close();
   }
