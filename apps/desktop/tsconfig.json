@@ -125,6 +125,7 @@
     "src/components/SceneRenderer.tsx",
     "src/components/SceneRenderer.test-entry.tsx",
     "src/components/SceneRenderer.test.tsx",
+    "src/components/canvas-routing.ts",
     "src/components/pet-skin.ts",
     "src/console-state-scene.ts",
     "src/console-state-scene.test.ts",

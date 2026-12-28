@@ -16,6 +16,24 @@ import {
   zoneMemory,
 } from "./SceneRenderer";
 import type { FactorySceneIR, SceneActorIR, SceneMemoryIR } from "./scene-ir-contract";
+import {
+  CORRIDOR_CORNER_RADIUS,
+  PORT_SPREAD_MAX,
+  PORT_SPREAD_MIN,
+  SAFE_MARGIN,
+  chooseFacingPorts,
+  expandRect,
+  pathIntersectsRect,
+  placeRouteLabel,
+  pointAt,
+  rectsOverlap,
+  routeOrthogonalBus,
+  routeSmoothArc,
+  spreadSidePorts,
+  tangentAngleAt,
+  tangentAt,
+} from "./canvas-routing";
+import type { Point, Rect, RouteGeometry } from "./canvas-routing";
 import theme from "../../theme.json";
 
 const ENTRY = "./SceneRenderer.test-entry.tsx";
@@ -829,4 +847,217 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
     // Pure headless engines draw no pixels; --target macos --headless draws real PNGs.
     if (!String(error).includes("needs a real platform")) throw error;
   }
+});
+
+function labelRectAt(point: Point, width: number, height: number): Rect {
+  return { x: point.x - width / 2, y: point.y - height / 2, width, height };
+}
+
+function angleDiff(a: number, b: number): number {
+  let delta = (a - b) % (Math.PI * 2);
+  if (delta > Math.PI) delta -= Math.PI * 2;
+  if (delta < -Math.PI) delta += Math.PI * 2;
+  return Math.abs(delta);
+}
+
+test("canvas-routing chooseFacingPorts picks facing edges and spreads same-side ports in the middle 55%", () => {
+  const from = { x: 0, y: 100, width: 160, height: 100 };
+  const rightPeer = { x: 420, y: 140, width: 160, height: 100 };
+  const horizontal = chooseFacingPorts(from, rightPeer);
+  expect(horizontal.fromSide).toBe("right");
+  expect(horizontal.toSide).toBe("left");
+  expect(horizontal.from.x).toBe(from.x + from.width);
+  expect(horizontal.to.x).toBe(rightPeer.x);
+
+  const belowPeer = { x: 30, y: 460, width: 160, height: 100 };
+  const vertical = chooseFacingPorts(from, belowPeer);
+  expect(vertical.fromSide).toBe("bottom");
+  expect(vertical.toSide).toBe("top");
+
+  // Four peers deliberately shuffled by vertical coordinate on the same right edge.
+  const peers = [
+    { x: 400, y: 420, width: 120, height: 80 },
+    { x: 420, y: 60, width: 120, height: 80 },
+    { x: 380, y: 680, width: 120, height: 80 },
+    { x: 410, y: 240, width: 120, height: 80 },
+  ];
+  const ports = spreadSidePorts(from, "right", peers);
+  const sortedByPeerY = ports
+    .map((point, index) => ({ point, peerY: peers[index]!.y + peers[index]!.height / 2 }))
+    .sort((a, b) => a.peerY - b.peerY)
+    .map((entry) => entry.point.y);
+  const bandTop = from.y + from.height * PORT_SPREAD_MIN;
+  const bandBottom = from.y + from.height * PORT_SPREAD_MAX;
+  expect(PORT_SPREAD_MAX - PORT_SPREAD_MIN).toBeCloseTo(0.55, 6);
+  for (const point of ports) {
+    expect(point.y).toBeGreaterThanOrEqual(bandTop);
+    expect(point.y).toBeLessThanOrEqual(bandBottom);
+    expect(Math.abs(point.x - (from.x + from.width))).toBeLessThan(1e-9);
+  }
+  for (let i = 1; i < sortedByPeerY.length; i += 1) {
+    expect(sortedByPeerY[i]!).toBeGreaterThan(sortedByPeerY[i - 1]!);
+  }
+  for (let i = 0; i < ports.length; i += 1) {
+    for (let j = i + 1; j < ports.length; j += 1) {
+      expect(Math.hypot(ports[i]!.x - ports[j]!.x, ports[i]!.y - ports[j]!.y)).toBeGreaterThan(8);
+    }
+  }
+
+  const slotted = chooseFacingPorts(from, rightPeer, {
+    fromIndex: 1,
+    fromCount: 4,
+    toIndex: 2,
+    toCount: 5,
+  });
+  expect(slotted.from.y).toBeGreaterThanOrEqual(bandTop);
+  expect(slotted.from.y).toBeLessThanOrEqual(bandBottom);
+});
+
+test("canvas-routing routeSmoothArc routes crowded corridors with zero card penetration and 14px margin", () => {
+  const fromRect = { x: 0, y: 200, width: 160, height: 100 };
+  const toRect = { x: 920, y: 200, width: 160, height: 100 };
+  // Staggered walls force an S-shaped detour through corridors while leaving wide gaps.
+  const obstacleRects: Rect[] = [
+    { x: 300, y: 20, width: 140, height: 250 },
+    { x: 520, y: 270, width: 140, height: 260 },
+    { x: 160, y: 10, width: 100, height: 120 },
+    { x: 740, y: 20, width: 110, height: 140 },
+  ];
+  const route = routeSmoothArc({
+    id: "arc-crowded",
+    fromRect,
+    toRect,
+    kind: "cross_machine",
+    otherNodes: obstacleRects.map((rect, index) => ({ id: `node-${index}`, rect })),
+  });
+
+  expect(route.kind).toBe("corridor");
+  expect(route.length).toBeGreaterThan(toRect.x - (fromRect.x + fromRect.width));
+  expect(route.d.startsWith("M ")).toBe(true);
+  expect(Math.hypot(route.from.x - fromRect.x - fromRect.width, route.from.y - 250)).toBeLessThan(1e-6);
+  expect(Math.hypot(route.to.x - toRect.x, route.to.y - 250)).toBeLessThan(1e-6);
+  for (const card of obstacleRects) {
+    expect(pathIntersectsRect(route, card)).toBe(false);
+    expect(pathIntersectsRect(route, expandRect(card, SAFE_MARGIN))).toBe(false);
+  }
+  expect(CORRIDOR_CORNER_RADIUS).toBe(14);
+  expect(SAFE_MARGIN).toBe(14);
+});
+
+test("canvas-routing placeRouteLabel defaults to t=0.5 and resolves collisions inside [0.36, 0.64]", () => {
+  const route = routeSmoothArc({
+    id: "label-path",
+    fromRect: { x: 0, y: 100, width: 160, height: 100 },
+    toRect: { x: 700, y: 100, width: 160, height: 100 },
+    otherNodes: [],
+  });
+  const size = { width: 56, height: 22 };
+  const clearDefault = placeRouteLabel(route, size, []);
+  expect(clearDefault.t).toBe(0.5);
+  expect(clearDefault.collides).toBe(false);
+
+  const midpoint = pointAt(route, 0.5);
+  const blocker: Rect = { x: midpoint.x - 40, y: midpoint.y - 22, width: 80, height: 44 };
+  const shifted = placeRouteLabel(route, size, [blocker]);
+  expect(shifted.collides).toBe(false);
+  expect(shifted.t).toBeGreaterThanOrEqual(0.36);
+  expect(shifted.t).toBeLessThanOrEqual(0.64);
+  expect(Math.abs(shifted.t - 0.5)).toBeGreaterThan(0);
+  expect(rectsOverlap(labelRectAt(shifted.point, size.width, size.height), blocker)).toBe(false);
+
+  // Sequential compact labels with peer label boxes avoid one another along the same arc.
+  const chipSize = { width: 48, height: 20 };
+  const placedBoxes: Rect[] = [];
+  for (let i = 0; i < 3; i += 1) {
+    const placement = placeRouteLabel(route, chipSize, [], placedBoxes);
+    expect(placement.t).toBeGreaterThanOrEqual(0.36);
+    expect(placement.t).toBeLessThanOrEqual(0.64);
+    placedBoxes.push(labelRectAt(placement.point, chipSize.width, chipSize.height));
+  }
+  for (let i = 0; i < placedBoxes.length; i += 1) {
+    for (let j = i + 1; j < placedBoxes.length; j += 1) {
+      expect(rectsOverlap(placedBoxes[i]!, placedBoxes[j]!)).toBe(false);
+    }
+  }
+});
+
+test("canvas-routing tangentAngleAt follows atan2(dy, dx) tangents including cross-machine arcs", () => {
+  const fromRect = { x: 40, y: 60, width: 180, height: 100 };
+  const toRect = { x: 980, y: 520, width: 180, height: 100 };
+  const crossBlocker: Rect = { x: 480, y: 40, width: 120, height: 300 };
+
+  const clearCross = routeSmoothArc({
+    id: "cross-clear",
+    fromRect,
+    toRect,
+    kind: "cross_machine",
+    otherNodes: [],
+  });
+  expect(clearCross.kind).toBe("bezier");
+  // Horizontal-first facing edges for cross-machine arc: exit right, enter left horizontally.
+  expect(Math.abs(tangentAngleAt(clearCross, 0))).toBeLessThan(1e-6);
+  expect(Math.abs(tangentAngleAt(clearCross, 1))).toBeLessThan(1e-6);
+
+  const detouredCross = routeSmoothArc({
+    id: "cross-detour",
+    fromRect,
+    toRect,
+    kind: "cross_machine",
+    otherNodes: [{ id: "wall", rect: crossBlocker }],
+  });
+  expect(pathIntersectsRect(detouredCross, expandRect(crossBlocker, SAFE_MARGIN))).toBe(false);
+  for (const angleT of [0.05, 0.25, 0.5, 0.75, 0.95]) {
+    const tan = tangentAt(detouredCross, angleT);
+    const expected = Math.atan2(tan.y, tan.x);
+    expect(angleDiff(tangentAngleAt(detouredCross, angleT), expected)).toBeLessThan(1e-9);
+
+    const before = pointAt(detouredCross, angleT - 0.004);
+    const after = pointAt(detouredCross, angleT + 0.004);
+    const secantAngle = Math.atan2(after.y - before.y, after.x - before.x);
+    expect(angleDiff(tangentAngleAt(detouredCross, angleT), secantAngle)).toBeLessThan(0.03);
+  }
+});
+
+test("canvas-routing routeOrthogonalBus emits orthogonal 12px-rounded hierarchy buses vs smooth arcs", () => {
+  const parent = { x: 360, y: 0, width: 180, height: 90 };
+  const child = { x: 380, y: 300, width: 160, height: 90 };
+  const sideNode: Rect = { x: 430, y: 140, width: 60, height: 90 };
+  const bus = routeOrthogonalBus({
+    id: "bus-1",
+    fromRect: parent,
+    toRect: child,
+    kind: "hierarchy",
+    otherNodes: [{ id: "side", rect: sideNode }],
+  });
+
+  expect(bus.kind).toBe("orthogonal_bus");
+  expect(pathIntersectsRect(bus, sideNode)).toBe(false);
+  expect(pathIntersectsRect(bus, expandRect(sideNode, SAFE_MARGIN))).toBe(false);
+
+  // Every straight run is axis-aligned and rounded corners bridge them with cubic curves.
+  let straightRuns = 0;
+  let curvedCorners = 0;
+  for (const seg of bus.segments) {
+    const chord = Math.hypot(seg.p3.x - seg.p0.x, seg.p3.y - seg.p0.y);
+    const p1OnChord = Math.abs((seg.p1.x - seg.p0.x) * (seg.p3.y - seg.p0.y) - (seg.p1.y - seg.p0.y) * (seg.p3.x - seg.p0.x)) < 1e-6;
+    if (p1OnChord && chord > 0) {
+      straightRuns += 1;
+      const axisAligned =
+        Math.abs(seg.p0.x - seg.p3.x) < 1e-6 || Math.abs(seg.p0.y - seg.p3.y) < 1e-6;
+      expect(axisAligned).toBe(true);
+    } else {
+      curvedCorners += 1;
+    }
+  }
+  expect(straightRuns).toBeGreaterThanOrEqual(2);
+  expect(curvedCorners).toBeGreaterThanOrEqual(1);
+
+  const smooth: RouteGeometry = routeSmoothArc({
+    id: "arc-1",
+    fromRect: parent,
+    toRect: child,
+    kind: "hierarchy",
+    otherNodes: [{ id: "side", rect: sideNode }],
+  });
+  expect(smooth.kind).not.toBe("orthogonal_bus");
 });
