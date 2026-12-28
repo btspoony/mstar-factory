@@ -546,41 +546,6 @@ export function sceneAttentionSummary(ir: FactorySceneIR): SceneAttentionSummary
   };
 }
 
-/** Keeps only attention Foremen (with their sub-teams and folded shells) for focus mode. */
-export function focusSceneIrForAttention(ir: FactorySceneIR): FactorySceneIR {
-  const summary = sceneAttentionSummary(ir);
-  if (summary.count === 0) return ir;
-  const foremanSet = new Set(summary.foremanIds);
-  const kept = new Set<string>();
-  for (const actor of ir.actors) {
-    if (foremanSet.has(actor.id) || isShellNoiseSceneActor(actor)) kept.add(actor.id);
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const actor of ir.actors) {
-      if (kept.has(actor.id)) continue;
-      if (actor.parentId !== undefined && kept.has(actor.parentId)) {
-        kept.add(actor.id);
-        changed = true;
-      }
-    }
-  }
-  const actors = ir.actors.filter((actor) => kept.has(actor.id));
-  const exchanges = ir.exchanges?.filter(
-    (pair) => kept.has(pair.actorAId) && kept.has(pair.actorBId),
-  );
-  const recentExchanges = ir.recentExchanges?.filter(
-    (record) => kept.has(record.fromActorId) && kept.has(record.toActorId),
-  );
-  return {
-    ...ir,
-    actors,
-    ...(exchanges !== undefined ? { exchanges } : {}),
-    ...(recentExchanges !== undefined ? { recentExchanges } : {}),
-  };
-}
-
 export function petCueFromSceneEvents(events: readonly SceneEventIR[], fallback?: PetCue): PetCue {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];

@@ -31,7 +31,6 @@ import {
   type ConsoleViewId,
   type DynamicSurfaceContext,
   type LeafRoleOverride,
-  type ListActorExchangesFilter,
   type MindcoreAdoptPreview,
   type MindcoreNodeSnapshot,
   type RoleCardConfig,
@@ -406,6 +405,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const inspectorMode = signal<"brief" | "mind">("brief");
   const drawerTab = signal<NodeInspectorDrawerTab>("brief");
   const selectedExchangePair = signal<SceneExchangePairIR | null>(null);
+  const drawerContextActorId = signal<string | null>(null);
   const selectedNodeId = signal<string | null>(null);
   const externalInspectedNode = signal<CanvasNodeItem | null>(null);
   const selectedMindFactoryId = signal<string | null>(null);
@@ -1273,10 +1273,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   };
 
-  const sceneEvents = (): readonly SceneEventIR[] => {
-    const fromHub = hubSceneEvents();
-    return fromHub.length > 0 ? fromHub : localSceneEvents();
-  };
+  const sceneEvents = (): readonly SceneEventIR[] => [...hubSceneEvents(), ...localSceneEvents()];
 
   const assistantTimeline = (): readonly HubTimelineItem[] => {
     const base: HubTimelineItem[] = [
@@ -1824,63 +1821,40 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const setRouteFailure = (alias: string, code: string): void => {
     const kind = aliasRouteOutcomeKind(code);
-    routeNotice.set({ kind, alias, seq: nextRouteNoticeSeq() });
+    routeNotice.set({ kind, alias, code, seq: nextRouteNoticeSeq() });
     if (kind === "unadopted") composerStatus.set(`@${alias} 尚未认领，只读保护已拦截。`);
     else if (kind === "taking_over") composerStatus.set(`@${alias} 正在被接管，已暂缓发送。`);
     else if (kind === "ambiguous") composerStatus.set(`@${alias} 存在多个匹配目标，未发送。`);
+    else if (kind === "send_failed") composerStatus.set(`@${alias} 投递未完成（${code}），请稍后重试。`);
     else composerStatus.set(`未找到 @${alias}，未发送。`);
   };
 
   const recordExchangePulse = (actorId: string | undefined, exchangeId: string, alias: string): void => {
     const ir = sceneIr();
-    const actorById = new Map(ir.actors.map((actor) => [actor.id, actor]));
-    const rootIdOf = (id: string): string => {
-      let current = actorById.get(id);
-      const visited = new Set<string>();
-      while (current !== undefined && current.parentId !== undefined && !visited.has(current.id)) {
-        visited.add(current.id);
-        const parent = actorById.get(current.parentId);
-        if (parent === undefined) break;
-        current = parent;
-      }
-      return current?.id ?? id;
-    };
-    const targetId =
-      actorId !== undefined && actorById.has(actorId)
-        ? actorId
-        : ir.actors.find((actor) => (actor.alias ?? "").trim().replace(/^@+/, "").toLowerCase() === alias)?.id;
-    const targetRootId = targetId !== undefined ? rootIdOf(targetId) : undefined;
-    const peer = ir.actors.find(
-      (actor) =>
-        actor.isShellNoise !== true &&
-        actor.id !== targetId &&
-        actor.parentId === undefined &&
-        rootIdOf(actor.id) !== targetRootId,
-    )?.id ?? ir.actors.find(
-      (actor) =>
-        actor.isShellNoise !== true &&
-        actor.id !== targetId &&
-        rootIdOf(actor.id) !== targetRootId,
-    )?.id;
+    const cleanAlias = alias.trim().replace(/^@+/, "").toLowerCase();
+    const targetActor =
+      (actorId !== undefined
+        ? ir.actors.find((actor) => actor.id === actorId || actor.address === actorId)
+        : undefined) ??
+      ir.actors.find((actor) => (actor.alias ?? "").trim().replace(/^@+/, "").toLowerCase() === cleanAlias);
+    const targetRef = targetActor?.address ?? targetActor?.id ?? actorId;
+    if (targetRef === undefined || targetRef.trim() === "") return;
+    // Real sendToAlias hub events are hub-chief -> target address; never fabricate a random Foreman peer.
     const pulseEvent: SceneEventIR = {
       id: `local-exchange-${++localSceneEventSeq}`,
       kind: "exchange_observed",
       occurredAtMs: Date.now(),
-      ...(peer !== undefined ? { fromActorId: peer } : {}),
-      ...(targetId !== undefined ? { toActorId: targetId } : { actorId: alias }),
+      actorId: "hub-chief",
+      fromActorId: "hub-chief",
+      toActorId: targetRef,
+      relatedActorId: targetRef,
       exchangeId,
       exchangeKind: "task",
       protocol: "chief_route",
     };
-    const hub = props.hub;
-    const hasHubSubscription =
-      hub !== null && typeof (hub as unknown as SceneHubExtensions).subscribeSceneEvents === "function";
+    // Keep local pulse events in localSceneEvents so the real hubSceneEvents stream stays untouched.
     untracked(() => {
-      if (hasHubSubscription) {
-        hubSceneEvents.set([...hubSceneEvents(), pulseEvent].slice(-50));
-      } else {
-        localSceneEvents.set([...localSceneEvents(), pulseEvent].slice(-50));
-      }
+      localSceneEvents.set([...localSceneEvents(), pulseEvent].slice(-50));
     });
   };
 
@@ -3106,7 +3080,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const handleSelectExchange = (pair: SceneExchangePairIR): void => {
-    const target = resolveActorDrawerTarget(pair.actorAId) ?? resolveActorDrawerTarget(pair.actorBId);
+    const actors = sceneIr().actors;
+    const subOwnerId = dashboardSubCanvasActorId();
+    const pairInSubCanvas =
+      subOwnerId !== null &&
+      (pair.actorAId === subOwnerId ||
+        pair.actorBId === subOwnerId ||
+        subCanvasRootActorId(pair.actorAId, actors) === subOwnerId ||
+        subCanvasRootActorId(pair.actorBId, actors) === subOwnerId);
+    const ownerTarget = pairInSubCanvas && subOwnerId !== null ? resolveActorDrawerTarget(subOwnerId) : null;
+    const target =
+      ownerTarget ?? resolveActorDrawerTarget(pair.actorAId) ?? resolveActorDrawerTarget(pair.actorBId);
     if (target === null) return;
     externalInspectedNode.set(target.external ? target.node : null);
     selectedNodeId.set(target.node.id);
@@ -3114,6 +3098,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     inspectorMode.set("brief");
     inspectorActionNotice.set(null);
     drawerTab.set("collab");
+    drawerContextActorId.set(ownerTarget !== null ? subOwnerId : null);
     selectedExchangePair.set(pair);
     drawerMode.set("node");
     activeView.set("canvas");
@@ -3121,7 +3106,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const openActorSubCanvas = (actorId: string): void => {
-    const rootId = subCanvasRootActorId(actorId, sceneIr().actors) ?? actorId;
+    const rootId = subCanvasRootActorId(actorId, sceneIr().actors);
+    if (rootId === null) return;
     externalInspectedNode.set(null);
     drawerMode.set(null);
     selectedExchangePair.set(null);
@@ -3553,6 +3539,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 activeTab={drawerTab()}
                 pair={selectedExchangePair()}
                 exchanges={sceneIr().recentExchanges}
+                actors={sceneIr().actors}
+                contextActorId={selectedExchangePair() !== null ? (drawerContextActorId() ?? undefined) : undefined}
                 hcLabelSyncEnabled={hcLabelSyncEnabled()}
                 node={drawerMode() === "memory" ? null : inspectedNode()}
                 mind={inspectedMind()}

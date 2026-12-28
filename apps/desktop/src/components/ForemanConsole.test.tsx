@@ -1524,6 +1524,87 @@ test("collab arc opens drawer collaboration tab and follow fills composer; setti
   expectCleanCopy(app.texts());
 });
 
+test("pair drawer fetches full history via listActorExchanges beyond recentExchanges preview slice", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-collab-pill-c-mind-c-orche"), { timeout: 15000 });
+  expect(app.texts("id:scene-collab-pill-c-mind-c-orche").join(" ")).toContain("5");
+  await app.press("id:scene-collab-pill-c-mind-c-orche");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer") && app.shows("id:exchange-list"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:inspector-tab-collab").join("") === "协作往来 (5)", { timeout: 10000 });
+  expect(app.texts("id:inspector-title").join("")).toBe("@mindcore ⇄ @factory");
+  expect(app.texts("id:inspector-subtitle").join("")).toContain("5 条往来");
+  const listText = app.texts("id:exchange-list").join("\n");
+  for (const n of [1, 2, 3]) expect(listText).toContain(`超出预览切片的旧往来 ${n}`);
+  expect(listText).toContain("检索快照进度同步");
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("list:c-mind:500");
+  expectCleanCopy(app.texts());
+});
+
+test("Level 1 external port drawer follows and jumps peer relative to owner for both ID orderings", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-sub-ports");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-b-owner"), { timeout: 15000 });
+
+  // Ordering 1: pair.actorAId = peer a-peer (< owner b-owner); pair.actorBId = owner b-owner.
+  await app.press("id:scene-actor-select-b-owner", { position: { x: 30, y: 18 } });
+  await app.press("id:scene-actor-select-b-owner", { position: { x: 30, y: 18 } });
+  await app.waitUntil(
+    () => app.shows("id:scene-subcanvas-breadcrumb") && app.texts("id:scene-crumb-current").join("").includes("@owner-b"),
+    { timeout: 10000 },
+  );
+  if (app.shows("id:inspector-close")) await app.press("id:inspector-close");
+  if (app.shows("id:stage-refusal-dismiss")) await app.press("id:stage-refusal-dismiss");
+  await app.press("id:scene-ext-port-a-peer");
+  await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@peer-a 跟进", { timeout: 10000 });
+  expect(app.texts("id:collab-open-peer").join("")).toBe("进入 @peer-a ↗");
+  expect(app.texts().join("\n")).not.toContain("@owner-b 跟进");
+  await app.press("id:collab-open-peer");
+  await app.waitUntil(
+    () =>
+      app.shows("id:scene-subcanvas-breadcrumb") &&
+      app.texts("id:scene-crumb-current").join("").includes("@peer-a") &&
+      !app.shows("id:node-inspector-drawer"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && !app.shows("id:scene-subcanvas-breadcrumb"), { timeout: 10000 });
+
+  // Ordering 2: pair.actorAId = peer z-peer (> owner a-owner); pair.actorBId = owner a-owner.
+  await app.press("id:scene-actor-select-a-owner", { position: { x: 30, y: 18 } });
+  await app.press("id:scene-actor-select-a-owner", { position: { x: 30, y: 18 } });
+  await app.waitUntil(
+    () => app.shows("id:scene-subcanvas-breadcrumb") && app.texts("id:scene-crumb-current").join("").includes("@owner-a"),
+    { timeout: 10000 },
+  );
+  if (app.shows("id:inspector-close")) await app.press("id:inspector-close");
+  if (app.shows("id:stage-refusal-dismiss")) await app.press("id:stage-refusal-dismiss");
+  await app.press("id:scene-ext-port-z-peer");
+  await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@peer-z 跟进", { timeout: 10000 });
+  expect(app.texts("id:collab-open-peer").join("")).toBe("进入 @peer-z ↗");
+  expect(app.texts().join("\n")).not.toContain("@owner-a 跟进");
+  await app.press("id:collab-open-peer");
+  await app.waitUntil(
+    () => app.texts("id:scene-crumb-current").join("").includes("@peer-z") && !app.shows("id:node-inspector-drawer"),
+    { timeout: 10000 },
+  );
+});
+
+test("real hub exchange_observed from hub-chief triggers target pulse on canvas via subscription", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-collab-active-edges"), { timeout: 15000 });
+  await app.press("id:harness-emit-hub-chief");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseNode=1") && text.includes("targetPulse=c-mind");
+  }, { timeout: 10000 });
+  const summary = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+  expect((/active=([^;]*)/.exec(summary)?.[1] ?? "").split(",")).not.toContain("c-mind::c-orche");
+  expect(app.texts("id:route-notice-title").join("")).toBe("");
+});
+
 test("drawer identity edit, external claim and sub-canvas entry wire through hub extensions", async () => {
   const app = await openWide();
   await app.press("id:harness-collab-alias");
@@ -1567,8 +1648,32 @@ test("@alias composer sends map four safe routing paths and fall back when W1 me
   await app.waitUntil(() => app.shows("id:route-notice-direct"), { timeout: 10000 });
   expect(app.texts("id:route-notice-title").join("")).toContain("已送达 @mindcore");
   expect(app.shows("id:route-notice-pulse")).toBe(true);
+  expect(app.texts("id:route-notice-text").join("")).toContain("已写入协作记录，并在画布高亮目标。");
   expect(app.value("id:hub-composer-input")).toBe("");
   expect(app.texts("id:probe-collab-log").join(" ")).toContain("send:mindcore:@mindcore 继续打包构建");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseNode=1") && text.includes("targetPulse=c-mind");
+  }, { timeout: 10000 });
+  expect(
+    (/active=([^;]*)/.exec(app.accessibility("id:scene-collab-active-edges")?.value ?? "")?.[1] ?? "").split(","),
+  ).not.toContain("c-mind::c-orche");
+
+  await sendComposer(app, "@io-fail 触发投递失败");
+  await app.waitUntil(() => app.shows("id:route-notice-send-failed"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("未发送：@io-fail 投递未完成");
+  expect(app.texts("id:route-notice-text").join("")).toContain("IO_FAILED");
+  expect(app.texts("id:route-notice-title").join("")).not.toContain("找不到");
+  await app.clear("id:hub-composer-input");
+
+  await sendComposer(app, "@missing-label 触发标签缺失");
+  await app.waitUntil(() => {
+    const texts = app.texts("id:route-notice-text").join("");
+    return app.shows("id:route-notice-send-failed") && texts.includes("WORKER_NOT_FOUND");
+  }, { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toContain("未发送：@missing-label 投递未完成");
+  expect(app.shows("id:route-suggest-mindcore")).toBe(false);
+  await app.clear("id:hub-composer-input");
 
   await sendComposer(app, "@harness 触发一轮桥接自检");
   await app.waitUntil(() => app.shows("id:route-notice-unadopted"), { timeout: 10000 });

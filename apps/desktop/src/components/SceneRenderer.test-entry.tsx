@@ -226,6 +226,57 @@ const emitExchangeObserved = () => {
   ]);
 };
 
+const emitRealHubEvent = (shape: "hub-chief-address" | "hub-chief-child" | "bare-from" | "alias-from") => {
+  emitSeq += 1;
+  const base = {
+    id: `hub-ex-ev-${emitSeq}`,
+    kind: "exchange_observed" as const,
+    occurredAtMs: Date.now(),
+    exchangeId: `hub-ex-rec-${emitSeq}`,
+  };
+  const event: SceneEventIR =
+    shape === "hub-chief-address"
+      ? {
+          ...base,
+          actorId: "hub-chief",
+          fromActorId: "hub-chief",
+          toActorId: "local/hc-mind-7",
+          relatedActorId: "local/hc-mind-7",
+          exchangeKind: "task",
+          protocol: "chief_route",
+          label: "直发消息",
+        }
+      : shape === "hub-chief-child"
+        ? {
+            ...base,
+            actorId: "hub-chief",
+            fromActorId: "hub-chief",
+            toActorId: "a-worker",
+            exchangeKind: "task",
+            protocol: "chief_route",
+            label: "直发子节点",
+          }
+        : shape === "bare-from"
+          ? {
+              ...base,
+              fromActorId: "hc-mind-7",
+              toActorId: "local/hc-orche-1",
+              exchangeKind: "sync",
+              protocol: "hc_envelope",
+              label: "裸地址段回报",
+            }
+          : {
+              ...base,
+              fromActorId: "mindcore",
+              toActorId: "a-orche",
+              exchangeKind: "sync",
+              protocol: "hc_envelope",
+              label: "别名回报",
+            };
+  record(`emit-real-hub:${shape}:${emitSeq}`);
+  extraEvents.set([...extraEvents(), event]);
+};
+
 const ACTIONS: SceneRenderActions = {
   onSelectActor: (actorId) => record(`select-actor:${actorId}`),
   onSelectDecision: (decisionId) => record(`select-decision:${decisionId}`),
@@ -289,6 +340,21 @@ function renderHarness() {
         </Button>
         <Button testID="btn-emit-exchange" accessibilityLabel="模拟协作事件" onPress={emitExchangeObserved}>
           <Text class="text-(length:--text-label) text-ink">新往来</Text>
+        </Button>
+        <Button
+          testID="btn-emit-hub-chief-address"
+          onPress={() => emitRealHubEvent("hub-chief-address")}
+        >
+          <Text class="text-(length:--text-label) text-ink">hub-chief直发地址</Text>
+        </Button>
+        <Button testID="btn-emit-hub-chief-child" onPress={() => emitRealHubEvent("hub-chief-child")}>
+          <Text class="text-(length:--text-label) text-ink">hub-chief直发子节点</Text>
+        </Button>
+        <Button testID="btn-emit-bare-from" onPress={() => emitRealHubEvent("bare-from")}>
+          <Text class="text-(length:--text-label) text-ink">裸地址段事件</Text>
+        </Button>
+        <Button testID="btn-emit-alias-from" onPress={() => emitRealHubEvent("alias-from")}>
+          <Text class="text-(length:--text-label) text-ink">别名来源事件</Text>
         </Button>
         <Button testID="btn-controlled-enter-sub" accessibilityLabel="宿主进入子画布" onPress={() => controlledSubActor.set("a-mind")}>
           <Text class="text-(length:--text-label) text-ink">进子画布</Text>

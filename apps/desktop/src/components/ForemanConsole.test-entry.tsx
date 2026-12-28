@@ -22,7 +22,12 @@ import type { AgentsHubEngineClient } from "../agents-hub-engine";
 import { engineAlertFor } from "../app-startup";
 import { createDefaultV3Ports, type MindcoreNodeSnapshot, type V3UiPorts } from "../console-state-ports";
 import { DEFAULT_ASSISTANT_NAME, createDefaultWorkTemplateSnapshot } from "../console-state-v3";
-import type { FactorySceneIR, SceneEventIR, SceneRefusalNoticeIR } from "./scene-ir-contract";
+import type {
+  FactorySceneIR,
+  SceneEventIR,
+  SceneExchangeRecordIR,
+  SceneRefusalNoticeIR,
+} from "./scene-ir-contract";
 
 let sceneSubTotal = 0;
 let sceneUnsubTotal = 0;
@@ -286,7 +291,7 @@ function buildCollabAliasConsoleSceneIR(): FactorySceneIR {
     memories: [],
     exchanges: [
       {
-        pairKey: "c-mind::c-orche", actorAId: "c-mind", actorBId: "c-orche", count: 2,
+        pairKey: "c-mind::c-orche", actorAId: "c-mind", actorBId: "c-orche", count: 5,
         bidirectional: true, latestDirection: "a_to_b", latestAtMs: P2_CONSOLE_NOW - 30_000,
         latestKind: "sync", latestSummary: "检索快照进度同步", crossSpace: false,
       },
@@ -312,6 +317,90 @@ function buildCollabAliasConsoleSceneIR(): FactorySceneIR {
   };
 }
 
+const COLLAB_ALIAS_OLDER_EXCHANGES: readonly SceneExchangeRecordIR[] = [1, 2, 3].map((n) => ({
+  id: `c-ex-old-${n}`,
+  fromActorId: "c-orche",
+  toActorId: "c-mind",
+  fromAlias: "factory",
+  toAlias: "mindcore",
+  protocol: "chief_route",
+  kind: "task",
+  summary: `超出预览切片的旧往来 ${n}`,
+  body: `<hc from="factory">task: 旧往来 ${n}</hc>`,
+  occurredAtMs: P2_CONSOLE_NOW - 100_000 - n * 1000,
+}));
+
+const COLLAB_ALIAS_FULL_EXCHANGES: readonly SceneExchangeRecordIR[] = [
+  ...(buildCollabAliasConsoleSceneIR().recentExchanges ?? []),
+  ...COLLAB_ALIAS_OLDER_EXCHANGES,
+];
+
+function buildSubPortOrderingsSceneIR(): FactorySceneIR {
+  const root = (
+    id: string,
+    alias: string,
+    address: string,
+  ): FactorySceneIR["actors"][number] => ({
+    id,
+    address,
+    machineId: "local",
+    kind: "managed_orche",
+    role: "orche",
+    title: alias,
+    statusSummary: "协作统筹中",
+    alias,
+    state: "working",
+    takingOver: false,
+    createdMs: P2_CONSOLE_NOW - 60_000,
+    updatedMs: P2_CONSOLE_NOW,
+    hasMStarView: false,
+  });
+  return {
+    schemaVersion: 1,
+    generatedAtMs: P2_CONSOLE_NOW,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{ id: "c-f1", name: "外部端口产线", activeActorCount: 4, pendingDecisionCount: 0, takingOverCount: 0 }],
+    actors: [
+      root("b-owner", "owner-b", "local/hc-b-owner"),
+      root("a-owner", "owner-a", "local/hc-a-owner"),
+      root("a-peer", "peer-a", "local/hc-a-peer"),
+      root("z-peer", "peer-z", "local/hc-z-peer"),
+    ],
+    decisions: [],
+    memories: [],
+    exchanges: [
+      {
+        pairKey: "a-peer|b-owner",
+        actorAId: "a-peer",
+        actorBId: "b-owner",
+        count: 1,
+        bidirectional: true,
+        latestDirection: "a_to_b",
+        latestAtMs: P2_CONSOLE_NOW - 10_000,
+        latestKind: "task",
+        latestSummary: "外部端口任务同步 A",
+        crossSpace: false,
+      },
+      {
+        pairKey: "z-peer|a-owner",
+        actorAId: "z-peer",
+        actorBId: "a-owner",
+        count: 1,
+        bidirectional: true,
+        latestDirection: "b_to_a",
+        latestAtMs: P2_CONSOLE_NOW - 20_000,
+        latestKind: "task",
+        latestSummary: "外部端口任务同步 Z",
+        crossSpace: false,
+      },
+    ],
+    recentExchanges: [],
+    summary: {
+      activeFactories: 1, runningActors: 4, externalActors: 0, pendingDecisions: 0,
+      takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  };
+}
 let fakeHubCounter = 0;
 
 const fakeSteerChief = async (text: string) => {
@@ -333,6 +422,7 @@ function createFakeHub(options?: {
   readonly withFullP2Console?: boolean;
   readonly withTakeoverSnapshot?: boolean;
   readonly withCollabAliasScene?: boolean;
+  readonly withSubPortOrderings?: boolean;
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -914,6 +1004,8 @@ function createFakeHub(options?: {
   };
   if (options?.withFullP2Console === true) {
     getSceneSnapshot = async () => buildFullP2ConsoleSceneIR();
+  } else if (options?.withSubPortOrderings === true) {
+    getSceneSnapshot = async () => buildSubPortOrderingsSceneIR();
   } else if (options?.withCollabAliasScene === true) {
     getSceneSnapshot = async () => buildCollabAliasConsoleSceneIR();
   } else if (options?.withDecisionSceneSnapshot === true) {
@@ -1002,6 +1094,8 @@ function createFakeHub(options?: {
     },
     ...(getSceneSnapshot !== undefined ? { getSceneSnapshot } : {}),
     ...(options?.withSceneEvents === true ||
+    options?.withCollabAliasScene === true ||
+    options?.withSubPortOrderings === true ||
     options?.withDecisionSceneSnapshot === true ||
     options?.withTakeoverSnapshot === true
       ? {
@@ -1033,18 +1127,36 @@ function createFakeHub(options?: {
         if (input.alias === "vps-relay") return { ok: false as const, code: "TAKING_OVER" as const };
         if (input.alias === "ghost") return { ok: false as const, code: "UNKNOWN_ALIAS" as const };
         if (input.alias === "dup") return { ok: false as const, code: "AMBIGUOUS_ALIAS" as const };
-        const actorId =
+        if (input.alias === "io-fail") return { ok: false as const, code: "IO_FAILED" as const };
+        if (input.alias === "missing-label") return { ok: false as const, code: "WORKER_NOT_FOUND" as const };
+        const address =
           input.alias === "mindcore"
-            ? "c-mind"
+            ? "local/hc-mind-3"
             : input.alias === "harness"
-              ? "c-harness"
-              : "c-orche";
+              ? "local/hc-hub-4"
+              : "local/hc-orche-1";
+        const exchangeId = `ex-${input.alias}-${Date.now()}`;
+        // Match W1 sendToAlias: record exchange and emit hub-chief -> target address event.
+        for (const listener of sceneListeners) {
+          listener({
+            id: `hub-send-${exchangeId}`,
+            kind: "exchange_observed",
+            occurredAtMs: Date.now(),
+            actorId: "hub-chief",
+            fromActorId: "hub-chief",
+            toActorId: address,
+            relatedActorId: address,
+            exchangeId,
+            exchangeKind: "task",
+            protocol: "chief_route",
+          });
+        }
         return {
           ok: true as const,
           value: {
             sent: true,
-            exchangeId: `ex-${input.alias}`,
-            actorId,
+            exchangeId,
+            actorId: address,
             alias: input.alias,
           },
         };
@@ -1066,7 +1178,16 @@ function createFakeHub(options?: {
         ]);
         return { ok: true as const, message: "已保存身份" };
       },
-      listActorExchanges: async () => buildCollabAliasConsoleSceneIR().recentExchanges ?? [],
+      listActorExchanges: async (filter?: { readonly actorId?: string; readonly limit?: number }) => {
+        collabLog.set([...collabLog(), `list:${filter?.actorId ?? "all"}:${String(filter?.limit ?? 0)}`]);
+        const rows =
+          filter?.actorId !== undefined
+            ? COLLAB_ALIAS_FULL_EXCHANGES.filter(
+                (row) => row.fromActorId === filter.actorId || row.toActorId === filter.actorId,
+              )
+            : COLLAB_ALIAS_FULL_EXCHANGES;
+        return rows.slice(0, filter?.limit ?? 500);
+      },
       getHcLabelSyncEnabled: () => collabHcLabelSync,
       setHcLabelSyncEnabled: async (enabled: boolean) => {
         collabHcLabelSync = enabled;
@@ -1309,6 +1430,24 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-takeover-snapshot", label: "接", onPress: () => switchHub({ withTakeoverSnapshot: true }, "接管快照工厂") },
   { testID: "harness-mind-hub", label: "心", onPress: () => switchHub({ withMindSnapshot: true }, "心智工厂") },
   { testID: "harness-collab-alias", label: "别", onPress: () => switchHub({ withCollabAliasScene: true }) },
+  { testID: "harness-collab-sub-ports", label: "端", onPress: () => switchHub({ withCollabAliasScene: true, withSubPortOrderings: true }) },
+  {
+    testID: "harness-emit-hub-chief", label: "脉",
+    onPress: () => {
+      (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.({
+        id: `se-hub-chief-${Date.now()}`,
+        kind: "exchange_observed",
+        occurredAtMs: Date.now(),
+        actorId: "hub-chief",
+        fromActorId: "hub-chief",
+        toActorId: "local/hc-mind-3",
+        relatedActorId: "local/hc-mind-3",
+        exchangeId: `se-ex-${Date.now()}`,
+        exchangeKind: "task",
+        protocol: "chief_route",
+      });
+    },
+  },
   { testID: "harness-scene-decision-hub", label: "决", onPress: () => switchHub({ withDecisionSceneSnapshot: true }, "快照决策工厂") },
   {
     testID: "harness-emit-collab", label: "协",

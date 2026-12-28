@@ -281,6 +281,14 @@ mount(() => (
         >
           <Text class="text-(length:--text-label) text-ink">r5</Text>
         </Button>
+        <Button
+          testID="probe-route-send-failed"
+          onPress={() =>
+            routeNotice.set({ kind: "send_failed", alias: "factory-ui", code: "IO_FAILED", seq: 6 })
+          }
+        >
+          <Text class="text-(length:--text-label) text-ink">r6</Text>
+        </Button>
         <Button testID="probe-settings-toggle" onPress={() => settingsOpen.set(!settingsOpen())}>
           <Text class="text-(length:--text-label) text-ink">set</Text>
         </Button>

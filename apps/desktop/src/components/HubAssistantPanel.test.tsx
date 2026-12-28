@@ -369,7 +369,7 @@ test("four-path safe routing feedback renders direct pulse, inline claim, takeov
   await app.press("id:probe-route-direct");
   await app.waitUntil(() => app.shows("id:route-notice-direct"), { timeout: 10000 });
   expect(app.texts()).toContain("已送达 @factory-ui");
-  expect(app.texts()).toContain("已写入协作记录并触发画布脉冲。");
+  expect(app.texts()).toContain("已写入协作记录，并在画布高亮目标。");
   expect(app.shows("id:route-notice-pulse")).toBe(true);
 
   await app.press("id:probe-route-unadopted");
@@ -398,6 +398,14 @@ test("four-path safe routing feedback renders direct pulse, inline claim, takeov
   await app.waitUntil(() => app.shows("id:route-notice-ambiguous"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("存在多个匹配目标");
   expect(app.texts().join("\n")).toContain("无法确定唯一目标，不会猜测发送对象");
+
+  await app.press("id:probe-route-send-failed");
+  await app.waitUntil(() => app.shows("id:route-notice-send-failed"), { timeout: 10000 });
+  expect(app.texts("id:route-notice-title").join("")).toBe("未发送：@factory-ui 投递未完成");
+  expect(app.texts().join("\n")).toContain("未发送：@factory-ui 投递未完成");
+  expect(app.texts().join("\n")).toContain("IO_FAILED");
+  expect(app.texts().join("\n")).not.toContain("找不到 @factory-ui");
+  expect(app.shows("id:route-suggest-factory-ui")).toBe(false);
   expectCleanCopy(app.texts());
 });
 

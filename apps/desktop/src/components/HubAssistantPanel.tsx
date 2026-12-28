@@ -52,12 +52,13 @@ export interface AliasCandidate {
   readonly workspaceLabel?: string;
 }
 
-export type RouteNoticeKind = "direct" | "unadopted" | "taking_over" | "unknown" | "ambiguous";
+export type RouteNoticeKind = "direct" | "unadopted" | "taking_over" | "unknown" | "ambiguous" | "send_failed";
 
 export interface RouteFeedback {
   readonly kind: RouteNoticeKind;
   readonly alias?: string;
   readonly actorId?: string;
+  readonly code?: string;
   readonly title?: string;
   readonly text?: string;
   readonly suggestions?: readonly string[];
@@ -327,7 +328,12 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     const notice = props.routeNotice;
     if (notice === undefined) return null;
     const bare = bareAliasName(notice.alias ?? "");
-    const tag = notice.kind === "taking_over" ? "taking-over" : notice.kind;
+    const tag =
+      notice.kind === "taking_over"
+        ? "taking-over"
+        : notice.kind === "send_failed"
+          ? "send-failed"
+          : notice.kind;
     const fallbackTitle = (): string => {
       switch (notice.kind) {
         case "direct":
@@ -340,12 +346,14 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
           return bare ? `未发送：找不到 @${bare}` : "未发送：未找到目标别名";
         case "ambiguous":
           return `未发送：@${bare} 存在多个匹配目标`;
+        case "send_failed":
+          return bare ? `未发送：@${bare} 投递未完成` : "未发送：投递未完成";
       }
     };
     const fallbackText = (): string => {
       switch (notice.kind) {
         case "direct":
-          return "已写入协作记录并触发画布脉冲。";
+          return "已写入协作记录，并在画布高亮目标。";
         case "unadopted":
           return "外部终端默认只读，禁止盲写。认领后可立即发送。";
         case "taking_over":
@@ -354,6 +362,10 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
           return "不会猜测目标，避免误发。请从候选列表选择明确的 @别名。";
         case "ambiguous":
           return "无法确定唯一目标，不会猜测发送对象。请补充完整别名或仓库名后重试。";
+        case "send_failed":
+          return notice.code !== undefined && notice.code.trim() !== ""
+            ? `目标别名已匹配，但投递未完成（${notice.code}），请稍后重试。`
+            : "目标别名已匹配，但投递未完成，请稍后重试。";
       }
     };
     const suggestions = (

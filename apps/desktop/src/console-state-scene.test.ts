@@ -7,7 +7,6 @@ import {
   PET_CUE_LABELS,
   aliasCandidatesFromScene,
   bossMachineName,
-  focusSceneIrForAttention,
   hydrateMindsFromScene,
   petCueFromSceneEvent,
   petCueFromSceneEvents,
@@ -242,7 +241,7 @@ test("projectSceneIr projects deterministic FactorySceneIR v1 with boss machine 
   }
 });
 
-test("sceneAttentionSummary, focusSceneIrForAttention and aliasCandidatesFromScene follow Level 0 semantics", () => {
+test("sceneAttentionSummary and aliasCandidatesFromScene follow Level 0 semantics", () => {
   const base = projectSceneIr(BASE_INPUT);
   const withIdentity: typeof base = {
     ...base,
@@ -298,21 +297,6 @@ test("sceneAttentionSummary, focusSceneIrForAttention and aliasCandidatesFromSce
       decisions: withIdentity.decisions.filter((decision) => decision.actorId !== undefined),
     }).count,
   ).toBe(2);
-
-  const focused = focusSceneIrForAttention(withIdentity);
-  const focusedIds = focused.actors.map((actor) => actor.id);
-  for (const keptId of ["n-orche", "n-pm", "external:local-mini:t-ext-2"]) {
-    expect(focusedIds.includes(keptId)).toBe(true);
-  }
-  expect(focusedIds.includes("n-mini-orche")).toBe(false);
-  expect(focused.exchanges).toEqual([]);
-  expect(focused.recentExchanges).toEqual([]);
-  const calm: typeof base = {
-    ...base,
-    actors: base.actors.map((actor) => ({ ...actor, state: "working" as const, takingOver: false })),
-    decisions: [],
-  };
-  expect(focusSceneIrForAttention(calm)).toBe(calm);
 
   const candidates = aliasCandidatesFromScene(withIdentity);
   expect(candidates.map((candidate) => candidate.alias)).toEqual(["factory", "pm-color", "vps-relay"]);

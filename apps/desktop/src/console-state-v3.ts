@@ -907,9 +907,10 @@ export type AliasRouteOutcomeKind =
   | "unadopted"
   | "taking_over"
   | "unknown"
-  | "ambiguous";
+  | "ambiguous"
+  | "send_failed";
 
-/** Maps safe alias routing result codes onto the four user-facing feedback paths. */
+/** Maps safe alias routing result codes onto user-facing feedback paths; only UNKNOWN_ALIAS means missing alias. */
 export function aliasRouteOutcomeKind(code: string): AliasRouteOutcomeKind {
   switch (code.trim().toUpperCase()) {
     case "UNADOPTED_EXTERNAL":
@@ -918,8 +919,13 @@ export function aliasRouteOutcomeKind(code: string): AliasRouteOutcomeKind {
       return "taking_over";
     case "AMBIGUOUS_ALIAS":
       return "ambiguous";
-    default:
+    case "UNKNOWN_ALIAS":
       return "unknown";
+    case "WORKER_NOT_FOUND":
+    case "IO_FAILED":
+      return "send_failed";
+    default:
+      return "send_failed";
   }
 }
 

@@ -512,6 +512,64 @@ test("collaboration tab falls back to hub listActorExchanges when exchanges prop
   expect(app.texts("id:inspector-tab-collab")).toContain("协作往来 (5)");
 });
 
+test("drawer fetches full pair history beyond preview slice via listActorExchanges filter", async () => {
+  const app = await ready();
+  await app.press("id:harness-open-old-pair");
+  await app.waitUntil(
+    () => app.texts("id:inspector-tab-collab").join("") === "协作往来 (4)",
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:inspector-subtitle").join("")).toContain("4 条往来");
+  expect(app.texts("id:probe-list-filter").join("")).toContain("actor=old-a;limit=500");
+  const listText = app.texts("id:exchange-list").join("\n");
+  for (const n of [1, 2, 3, 4]) expect(listText).toContain(`旧区间派发任务 ${n}`);
+  expect(listText).not.toContain("近期无关往来");
+  expect(app.texts("id:inspector-title").join("")).toBe("@old-alpha → @old-beta");
+  expect(app.shows("id:exchange-empty")).toBe(false);
+});
+
+test("empty pair history resolves aliases from actor identity and pair.bidirectional direction", async () => {
+  const app = await ready();
+  await app.press("id:harness-open-empty-oneway");
+  await app.waitUntil(() => app.shows("id:exchange-empty"), { timeout: 10000 });
+  expect(app.texts("id:inspector-title").join("")).toBe("@remote-ops → @factory-lead");
+  expect(app.texts("id:inspector-title").join("")).not.toContain("mstar-factory:t3a1");
+
+  await app.press("id:harness-open-empty-bidi");
+  await app.waitUntil(
+    () =>
+      app.texts("id:inspector-title").join("") === "@factory-lead ⇄ @remote-ops" &&
+      app.shows("id:exchange-empty"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:inspector-tab-collab")).toContain("协作往来 (0)");
+});
+
+test("Level 1 context follow and jump peer relative to sub-canvas owner for both ID orderings", async () => {
+  const app = await ready();
+  // Case 1: actorAId is peer a-peer (< owner b-owner); owner context is b-owner.
+  await app.press("id:harness-sub-peer-a");
+  await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@peer-a 跟进", { timeout: 10000 });
+  expect(app.texts("id:collab-open-peer").join("")).toBe("进入 @peer-a ↗");
+  expect(app.texts().join("\n")).not.toContain("@owner-b 跟进");
+  await app.press("id:collab-open-peer");
+  await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:a-peer"), { timeout: 10000 });
+
+  // Case 2: actorAId is peer z-peer (> owner a-owner); owner context is a-owner.
+  await app.press("id:harness-sub-peer-z");
+  await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@peer-z 跟进", { timeout: 10000 });
+  expect(app.texts("id:collab-open-peer").join("")).toBe("进入 @peer-z ↗");
+  expect(app.texts().join("\n")).not.toContain("@owner-a 跟进");
+  await app.press("id:collab-open-peer");
+  await app.waitUntil(() => app.texts("id:probe-event").join("").includes("event:subcanvas:z-peer"), { timeout: 10000 });
+
+  // Non-root child peer cannot be drilled into via openActorSubCanvas fallback.
+  await app.press("id:harness-sub-child");
+  await app.waitUntil(() => app.texts("id:collab-follow").join("") === "@child-b 跟进", { timeout: 10000 });
+  expect(app.shows("id:collab-open-peer")).toBe(false);
+  expect(app.texts().join("\n")).toContain("不跳离画布直接跟进");
+});
+
 test("brief inline edits @alias and duty with validation and saves via callback or hub extension", async () => {
   const app = await ready();
   expect(app.value("id:identity-alias-input")).toBe("factory-lead");

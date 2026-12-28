@@ -828,7 +828,9 @@ test("parseAliasMention extracts the first @alias directive and aliasRouteOutcom
   expect(aliasRouteOutcomeKind("TAKING_OVER")).toBe("taking_over");
   expect(aliasRouteOutcomeKind("AMBIGUOUS_ALIAS")).toBe("ambiguous");
   expect(aliasRouteOutcomeKind("UNKNOWN_ALIAS")).toBe("unknown");
-  expect(aliasRouteOutcomeKind("IO_FAILED")).toBe("unknown");
+  expect(aliasRouteOutcomeKind("WORKER_NOT_FOUND")).toBe("send_failed");
+  expect(aliasRouteOutcomeKind("IO_FAILED")).toBe("send_failed");
+  expect(aliasRouteOutcomeKind("WORKER_STATUS_MISMATCH")).toBe("send_failed");
 });
 
 test("mindcore review/absorbAll call live handle with exact args and persist snapshots", async () => {

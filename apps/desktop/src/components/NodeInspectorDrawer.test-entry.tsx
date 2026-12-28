@@ -153,8 +153,145 @@ const PAIR_FIXTURE: SceneExchangePairIR = {
   crossSpace: true,
 };
 
+const makeRootActor = (id: string, address: string, alias: string): SceneActorIR => ({
+  id,
+  address,
+  machineId: "local",
+  kind: "managed_orche",
+  role: "orche",
+  title: alias,
+  statusSummary: "工作中",
+  state: "working",
+  takingOver: false,
+  createdMs: EXCHANGE_BASE_MS,
+  updatedMs: EXCHANGE_BASE_MS,
+  hasMStarView: false,
+  alias,
+  adoptionMode: "managed",
+});
+
+const makeNodeForId = (id: string): CanvasNodeItem => {
+  const actor = ACTORS_FIXTURE.find((item) => item.id === id) ?? SAMPLE_ACTOR;
+  return { ...SAMPLE_NODE, id: actor.id, addr: actor.address, title: actor.title };
+};
+
+const ACTORS_FIXTURE: readonly SceneActorIR[] = [
+  SAMPLE_ACTOR,
+  makeRootActor("mini-1", "mini/hc-mini-1", "mini-lead"),
+  makeRootActor("cloud-1", "cloud/hc-cloud-1", "cloud-lead"),
+  makeRootActor("remote-1", "remote/hc-r1", "remote-ops"),
+  makeRootActor("old-a", "old/hc-a", "old-alpha"),
+  makeRootActor("old-b", "old/hc-b", "old-beta"),
+  makeRootActor("a-peer", "local/a-peer", "peer-a"),
+  makeRootActor("b-owner", "local/b-owner", "owner-b"),
+  makeRootActor("a-owner", "local/a-owner", "owner-a"),
+  makeRootActor("z-peer", "local/z-peer", "peer-z"),
+  { ...makeRootActor("b-child", "local/b-child", "child-b"), parentId: "b-owner", kind: "managed_subagent", role: "pm" },
+];
+
+const OLD_PAIR: SceneExchangePairIR = {
+  pairKey: "old-a|old-b",
+  actorAId: "old-a",
+  actorBId: "old-b",
+  count: 4,
+  bidirectional: false,
+  latestDirection: "a_to_b",
+  latestAtMs: EXCHANGE_BASE_MS - 10_000,
+  latestKind: "task",
+  latestSummary: "旧区间派发任务 3",
+  crossSpace: true,
+};
+
+const OLD_PAIR_RECORDS: readonly SceneExchangeRecordIR[] = [1, 2, 3, 4].map((index) => ({
+  id: `old-ex-${index}`,
+  fromActorId: "old-a",
+  toActorId: "old-b",
+  fromAlias: "old-alpha",
+  toAlias: "old-beta",
+  protocol: "chief_route",
+  kind: "task",
+  summary: `旧区间派发任务 ${index}`,
+  body: `<hc from="old-alpha">task: 旧区间第 ${index} 条</hc>`,
+  occurredAtMs: EXCHANGE_BASE_MS - 20_000 + index * 1000,
+}));
+
+const UNRELATED_RECENT_SLICE: readonly SceneExchangeRecordIR[] = Array.from({ length: 50 }, (_, i) => ({
+  id: `recent-noise-${i}`,
+  fromActorId: "mini-1",
+  toActorId: "cloud-1",
+  fromAlias: "mini-lead",
+  toAlias: "cloud-lead",
+  protocol: "hc_envelope",
+  kind: "sync",
+  summary: `近期无关往来 ${i}`,
+  body: "sync: noise",
+  occurredAtMs: EXCHANGE_BASE_MS + 100_000 + i * 1000,
+}));
+
+const HUB_ALL_EXCHANGES: readonly SceneExchangeRecordIR[] = [...EXCHANGES, ...OLD_PAIR_RECORDS];
+
+const EMPTY_ONEWAY_PAIR: SceneExchangePairIR = {
+  ...PAIR_FIXTURE,
+  pairKey: `${SAMPLE_ACTOR.id}|remote-1`,
+  actorAId: SAMPLE_ACTOR.id,
+  actorBId: "remote-1",
+  count: 0,
+  bidirectional: false,
+  latestDirection: "b_to_a",
+};
+
+const EMPTY_BIDI_PAIR: SceneExchangePairIR = {
+  ...EMPTY_ONEWAY_PAIR,
+  bidirectional: true,
+};
+
+const SUB_PAIR_A_FIRST: SceneExchangePairIR = {
+  pairKey: "a-peer|b-owner",
+  actorAId: "a-peer",
+  actorBId: "b-owner",
+  count: 1,
+  bidirectional: true,
+  latestDirection: "a_to_b",
+  latestAtMs: EXCHANGE_BASE_MS + 5000,
+  latestKind: "task",
+  latestSummary: "子画布外部端口往来",
+  crossSpace: true,
+};
+
+const SUB_PAIR_PEER_Z: SceneExchangePairIR = {
+  ...SUB_PAIR_A_FIRST,
+  pairKey: "a-owner|z-peer",
+  actorAId: "z-peer",
+  actorBId: "a-owner",
+};
+
+const SUB_CHILD_PAIR: SceneExchangePairIR = {
+  ...SUB_PAIR_A_FIRST,
+  pairKey: "b-child|b-owner",
+  actorAId: "b-child",
+  actorBId: "b-owner",
+};
+
+const SUB_PAIR_RECORDS: readonly SceneExchangeRecordIR[] = [
+  {
+    id: "sub-ex-1",
+    fromActorId: "a-peer",
+    toActorId: "b-owner",
+    fromAlias: "peer-a",
+    toAlias: "owner-b",
+    protocol: "chief_route",
+    kind: "task",
+    summary: "外部端口任务同步",
+    body: "<hc from=\"peer-a\">task: 外部端口任务同步</hc>",
+    occurredAtMs: EXCHANGE_BASE_MS + 7000,
+  },
+];
+
 const activeTab = signal<NodeInspectorDrawerTab | undefined>(undefined);
 const activePair = signal<SceneExchangePairIR | null>(null);
+const contextActorId = signal<string | null>(null);
+const previewOverride = signal<readonly SceneExchangeRecordIR[] | null>(null);
+const listFilterProbe = signal("none");
 const tabEvent = signal("none");
 const composerDraft = signal("");
 const hcSyncEnabled = signal(true);
@@ -169,7 +306,16 @@ const fakeHub = {
       ? { ok: false as const, code: "TIMEOUT" as const }
       : { ok: true as const, value: { sent: true } };
   },
-  listActorExchanges: async (_filter?: { readonly limit?: number }) => EXCHANGES,
+  listActorExchanges: async (filter?: { readonly actorId?: string; readonly limit?: number }) => {
+    listFilterProbe.set(`actor=${filter?.actorId ?? "all"};limit=${String(filter?.limit ?? 0)}`);
+    const source =
+      filter?.actorId !== undefined
+        ? HUB_ALL_EXCHANGES.concat(SUB_PAIR_RECORDS).filter(
+            (row) => row.fromActorId === filter.actorId || row.toActorId === filter.actorId,
+          )
+        : HUB_ALL_EXCHANGES.concat(SUB_PAIR_RECORDS);
+    return source.slice(0, filter?.limit ?? 500);
+  },
   upsertActorIdentity: async (input: { readonly alias?: string; readonly duty?: string }) => {
     activeActor.set({
       ...activeActor(),
@@ -227,12 +373,78 @@ const TOP_BUTTONS: readonly {
   {
     testID: "harness-open-node-collab",
     label: () => "node-collab",
-    onPress: () => { activePair.set(null); activeTab.set("collab"); mode.set("brief"); },
+    onPress: () => {
+      activePair.set(null); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set(null);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
   },
   {
     testID: "harness-open-pair-collab",
     label: () => "pair-collab",
-    onPress: () => { activePair.set(PAIR_FIXTURE); activeTab.set("collab"); mode.set("brief"); },
+    onPress: () => {
+      activePair.set(PAIR_FIXTURE); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set(null);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-open-old-pair",
+    label: () => "old-pair",
+    onPress: () => {
+      activePair.set(OLD_PAIR); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null);
+      previewOverride.set(UNRELATED_RECENT_SLICE);
+      activeNode.set(makeNodeForId("old-a")); activeActor.set(ACTORS_FIXTURE.find((a) => a.id === "old-a")!);
+    },
+  },
+  {
+    testID: "harness-open-empty-oneway",
+    label: () => "empty-oneway",
+    onPress: () => {
+      activePair.set(EMPTY_ONEWAY_PAIR); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set([]);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-open-empty-bidi",
+    label: () => "empty-bidi",
+    onPress: () => {
+      activePair.set(EMPTY_BIDI_PAIR); activeTab.set("collab"); mode.set("brief");
+      contextActorId.set(null); previewOverride.set([]);
+      activeNode.set(SAMPLE_NODE); activeActor.set(SAMPLE_ACTOR);
+    },
+  },
+  {
+    testID: "harness-sub-peer-a",
+    label: () => "sub-peer-a",
+    onPress: () => {
+      activePair.set(SUB_PAIR_A_FIRST); activeTab.set("collab"); mode.set("brief");
+      previewOverride.set([]); contextActorId.set("b-owner");
+      const owner = ACTORS_FIXTURE.find((a) => a.id === "b-owner")!;
+      activeActor.set(owner); activeNode.set(makeNodeForId("b-owner"));
+    },
+  },
+  {
+    testID: "harness-sub-peer-z",
+    label: () => "sub-peer-z",
+    onPress: () => {
+      activePair.set(SUB_PAIR_PEER_Z); activeTab.set("collab"); mode.set("brief");
+      previewOverride.set([]); contextActorId.set("a-owner");
+      const owner = ACTORS_FIXTURE.find((a) => a.id === "a-owner")!;
+      activeActor.set(owner); activeNode.set(makeNodeForId("a-owner"));
+    },
+  },
+  {
+    testID: "harness-sub-child",
+    label: () => "sub-child",
+    onPress: () => {
+      activePair.set(SUB_CHILD_PAIR); activeTab.set("collab"); mode.set("brief");
+      previewOverride.set([]); contextActorId.set("b-owner");
+      const owner = ACTORS_FIXTURE.find((a) => a.id === "b-owner")!;
+      activeActor.set(owner); activeNode.set(makeNodeForId("b-owner"));
+    },
   },
   {
     testID: "harness-actor-readonly",
@@ -334,6 +546,9 @@ mount(() => (
         <Text testID="probe-event" class="text-(length:--text-label) text-ink-faint">
           {`event:${lastEvent()}`}
         </Text>
+        <Text testID="probe-list-filter" class="text-(length:--text-label) text-ink-faint">
+          {listFilterProbe()}
+        </Text>
         <Text testID="probe-tab-event" class="text-(length:--text-label) text-ink-faint">
           {`tab:${tabEvent()}`}
         </Text>
@@ -346,7 +561,9 @@ mount(() => (
           mode={mode()}
           activeTab={activeTab()}
           pair={activePair()}
-          exchanges={usePropsExchanges() ? EXCHANGES : undefined}
+          exchanges={previewOverride() ?? (usePropsExchanges() ? EXCHANGES : undefined)}
+          actors={ACTORS_FIXTURE}
+          contextActorId={contextActorId()}
           node={activeNode()}
           mind={mind()}
           l2Card={l2Card()}

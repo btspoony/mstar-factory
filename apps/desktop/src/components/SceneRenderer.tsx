@@ -409,15 +409,6 @@ const MM_WORLD_HEIGHT = 660;
 const CANVAS_NARROW_BREAKPOINT = 900;
 const NODE_DIM_OPACITY = 0.18;
 
-export interface TopologyEdgeSpec {
-  readonly zoneId: string;
-  readonly fromKey: string;
-  readonly toKey: string;
-  readonly target: SceneActorIR;
-  readonly dashed: boolean;
-  readonly crossZone?: boolean;
-}
-
 interface ZoneModel {
   readonly machine: SceneMachineIR;
   readonly actors: readonly SceneActorIR[];
@@ -457,10 +448,6 @@ export function clampDashboardZoom(value: number): number {
   return Math.min(DASH_MAX_ZOOM, Math.max(DASH_MIN_ZOOM, Math.round(value * 100) / 100));
 }
 
-function isOrcheActor(actor: SceneActorIR): boolean {
-  return actor.kind === "managed_orche" || actor.role === "orche";
-}
-
 function isExternalHcActor(actor: SceneActorIR): boolean {
   return actor.kind === "external_hc";
 }
@@ -487,10 +474,6 @@ export function isCrossEnginePair(source: SceneActorIR | undefined, target: Scen
   const fromEngine = source.engineProfile?.trim() ?? "";
   const toEngine = target.engineProfile?.trim() ?? "";
   return fromEngine !== "" && toEngine !== "" && fromEngine !== toEngine;
-}
-
-function isDashedTopologyEdge(source: SceneActorIR | undefined, target: SceneActorIR): boolean {
-  return isExternalHcActor(target) || isCrossEnginePair(source, target);
 }
 
 function statusDotColor(actor: SceneActorIR): string {
@@ -949,9 +932,10 @@ function drawActiveCollabArcs(
     readonly pulseKey: string | null;
     readonly pulseProgress: number;
     readonly reduceMotion: boolean;
+    readonly pulseTargetRect?: Rect | null;
   },
 ): void {
-  const { activeKeys, pulseKey, pulseProgress, reduceMotion } = options;
+  const { activeKeys, pulseKey, pulseProgress, reduceMotion, pulseTargetRect } = options;
   cx.save();
   cx.setLineDash([]);
   for (const model of models) {
@@ -1005,6 +989,20 @@ function drawActiveCollabArcs(
       cx.fill();
       cx.restore();
     }
+  }
+  if (pulseTargetRect != null && !reduceMotion) {
+    cx.save();
+    cx.strokeStyle = token("accent");
+    cx.lineWidth = 2;
+    cx.shadowColor = token("accent");
+    cx.shadowBlur = 10;
+    cx.strokeRect(
+      pulseTargetRect.x - 4,
+      pulseTargetRect.y - 4,
+      pulseTargetRect.width + 8,
+      pulseTargetRect.height + 8,
+    );
+    cx.restore();
   }
   cx.restore();
 }
@@ -1310,6 +1308,7 @@ function Level0ForemanCard(props: {
   readonly selected: boolean;
   readonly hovered: boolean;
   readonly dimmed: boolean;
+  readonly pulseHighlight?: boolean;
   readonly actions: SceneRenderActions;
   readonly onSelect: () => void;
   readonly onHoverChange: (hovered: boolean) => void;
@@ -1344,7 +1343,7 @@ function Level0ForemanCard(props: {
   ].slice(0, 4);
   const metaText = [actor.id, props.repoLabel].filter((part) => typeof part === "string" && part.trim() !== "").join(" · ");
   const showMeta = (props.selected || props.hovered) && sub.count === 0 && metaText !== "";
-  const borderColor = props.selected
+  const borderColor = props.selected || props.pulseHighlight === true
     ? token("accent")
     : hasAttnVisual
       ? withAlpha(token("warn"), 0.52)
@@ -1785,33 +1784,91 @@ function FactoryDashboardCanvas(props: {
   };
 
   const latestPulseMeta = () => {
+    pulseClock();
+    const motion = !reduceMotion();
+    const count = props.events.reduce((total, item) => total + (item.kind === "exchange_observed" ? 1 : 0), 0);
     const latest = latestExchangeEvent(props.events);
-    if (latest === undefined) return { key: "none", count: 0, active: false, progress: 0, motion: !reduceMotion() };
-    const actorsById = new Map(ir().actors.map((actor) => [actor.id, actor]));
-    const resolveRootId = (id: string | undefined): string | undefined => {
-      if (id === undefined) return undefined;
-      let current = actorsById.get(id);
+    const inactive = {
+      key: "none",
+      pairKey: null as string | null,
+      targetNodeId: null as string | null,
+      count,
+      active: false,
+      progress: 0,
+      motion,
+    };
+    if (latest === undefined) return inactive;
+    const actors = ir().actors;
+    const actorsById = new Map(actors.map((actor) => [actor.id, actor]));
+    const level0Ids = new Set(level0Actors(actors).map((actor) => actor.id));
+    const normalizeRef = (value: string) =>
+      value.trim().replace(/^@+/, "").replace(/^hc:\/\//, "");
+    const lastSegment = (value: string) => {
+      const parts = normalizeRef(value).split(/[/:]+/).filter(Boolean);
+      return parts[parts.length - 1] ?? "";
+    };
+    const isHubChiefRef = (value: string | undefined): boolean => {
+      if (value === undefined) return false;
+      const clean = normalizeRef(value).toLowerCase();
+      return clean === "hub-chief" || clean === "chief";
+    };
+    const resolveActorRef = (ref: string | undefined): SceneActorIR | undefined => {
+      if (ref === undefined || isHubChiefRef(ref)) return undefined;
+      const byExact = actorsById.get(ref) ?? actors.find((actor) => actor.address === ref);
+      if (byExact !== undefined) return byExact;
+      const clean = normalizeRef(ref);
+      if (!clean.includes("/") && !clean.includes(":")) {
+        const byAlias = actors.find(
+          (actor) =>
+            (actor.alias ?? "").trim().replace(/^@+/, "").toLowerCase() === clean.toLowerCase(),
+        );
+        if (byAlias !== undefined) return byAlias;
+      }
+      const seg = lastSegment(ref);
+      if (seg === "") return undefined;
+      return actors.find(
+        (actor) =>
+          actor.id === seg ||
+          actor.address === seg ||
+          lastSegment(actor.id) === seg ||
+          lastSegment(actor.address) === seg,
+      );
+    };
+    const resolveRootId = (actor: SceneActorIR | undefined): string | undefined => {
+      if (actor === undefined) return undefined;
+      let current = actorsById.get(actor.id) ?? actor;
       const visited = new Set<string>();
-      while (current !== undefined && current.parentId !== undefined && !visited.has(current.id)) {
+      while (current.parentId !== undefined && !visited.has(current.id)) {
         visited.add(current.id);
         const parent = actorsById.get(current.parentId);
         if (parent === undefined || isShellNoiseActor(parent)) break;
         current = parent;
       }
-      return current?.id;
+      return level0Ids.has(current.id) ? current.id : undefined;
     };
-    const rootFrom = resolveRootId(latest.fromActorId ?? latest.actorId);
-    const rootTo = resolveRootId(latest.toActorId ?? latest.relatedActorId);
-    const count = props.events.reduce((total, item) => total + (item.kind === "exchange_observed" ? 1 : 0), 0);
-    if (rootFrom === undefined || rootTo === undefined || rootFrom === rootTo) {
-      return { key: "none", count, active: false, progress: 0, motion: !reduceMotion() };
-    }
-    const motion = !reduceMotion();
-    pulseClock();
+    const fromRef = latest.fromActorId ?? latest.actorId;
+    const toRef = latest.toActorId ?? latest.relatedActorId;
+    const rootFrom = resolveRootId(
+      resolveActorRef(fromRef) ??
+        (fromRef !== latest.actorId ? resolveActorRef(latest.actorId) : undefined),
+    );
+    const rootTo = resolveRootId(
+      resolveActorRef(toRef) ??
+        (toRef !== latest.relatedActorId ? resolveActorRef(latest.relatedActorId) : undefined),
+    );
+    const targetNodeId = rootTo ?? rootFrom ?? null;
+    const pairKey =
+      rootFrom !== undefined && rootTo !== undefined && rootFrom !== rootTo
+        ? collabPairKey(rootFrom, rootTo)
+        : null;
+    const key = pairKey ?? (targetNodeId !== null ? `target:${targetNodeId}` : "none");
+    if (key === "none" || targetNodeId === null) return inactive;
     const age = Date.now() - latest.occurredAtMs;
     const active = age >= 0 && age < COLLAB_ACTIVE_WINDOW_MS;
     return {
-      key: collabPairKey(rootFrom, rootTo),
+      key,
+      pairKey,
+      targetNodeId,
       count,
       active,
       progress: Math.max(0, Math.min(1, age / COLLAB_PULSE_DURATION_MS)),
@@ -1821,7 +1878,9 @@ function FactoryDashboardCanvas(props: {
 
   const activePulseModel = (models: readonly CollabArcModel[]) => {
     const meta = latestPulseMeta();
-    return meta.active && meta.key !== "none" ? models.find((model) => model.pairKey === meta.key) : undefined;
+    return meta.active && meta.pairKey !== null
+      ? models.find((model) => model.pairKey === meta.pairKey)
+      : undefined;
   };
 
   const collabRestingSummary = () => {
@@ -1837,8 +1896,10 @@ function FactoryDashboardCanvas(props: {
     const models = arcModels();
     const keys = [...activePairKeys(models)];
     const meta = latestPulseMeta();
-    const pulseNode = meta.active && meta.motion && meta.key !== "none" && models.some((model) => model.pairKey === meta.key);
-    return `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=accent; active=${keys.join(",")}; arrows=${keys.join(",")}; topics=${keys.join(",")}; pulseActive=${meta.active ? 1 : 0}; pulseNode=${pulseNode ? 1 : 0}; lastPulse=${meta.key}; pulseCount=${meta.count}; motion=${meta.motion ? 1 : 0}; reduceMotion=${reduceMotion() ? 1 : 0}`;
+    const pulseNode =
+      meta.active && meta.motion && (activePulseModel(models) !== undefined || meta.targetNodeId !== null);
+    const targetPulse = meta.active && meta.targetNodeId !== null ? meta.targetNodeId : "";
+    return `stroke=${COLLAB_ACTIVE_STROKE_WIDTH}; color=accent; active=${keys.join(",")}; arrows=${keys.join(",")}; topics=${keys.join(",")}; pulseActive=${meta.active ? 1 : 0}; pulseNode=${pulseNode ? 1 : 0}; targetPulse=${targetPulse}; lastPulse=${meta.key}; pulseCount=${meta.count}; motion=${meta.motion ? 1 : 0}; reduceMotion=${reduceMotion() ? 1 : 0}`;
   };
 
   const toggleCollabFlow = () => {
@@ -2102,6 +2163,7 @@ function FactoryDashboardCanvas(props: {
             {foremen.map((actor) => {
               const factory = actor.factoryId !== undefined ? ir().factories.find((f) => f.id === actor.factoryId) : undefined;
               const repoLabel = actor.repoDisplayName ?? factory?.repoDisplayName ?? factory?.name ?? "";
+              const pulseMeta = latestPulseMeta();
               return (
                 <View style={{ width: narrow() ? "100%" : "46%", minWidth: 0 }}>
                   <Level0ForemanCard
@@ -2114,6 +2176,7 @@ function FactoryDashboardCanvas(props: {
                     selected={selectedId() === actor.id}
                     hovered={hoveredId() === actor.id}
                     dimmed={(linked.size > 0 && !linked.has(actor.id)) || (focusAttention() && !attn.has(actor.id))}
+                    pulseHighlight={pulseMeta.active && pulseMeta.targetNodeId === actor.id}
                     actions={{ ...actions(), onEnterSubCanvas: enterSubCanvasById }}
                     onHoverChange={(hovered) => {
                       if (hovered) hoveredId.set(actor.id);
@@ -2730,9 +2793,13 @@ function FactoryDashboardCanvas(props: {
                   const meta = latestPulseMeta();
                   drawActiveCollabArcs(cx, models, {
                     activeKeys: activePairKeys(models),
-                    pulseKey: meta.active && meta.motion ? meta.key : null,
+                    pulseKey: meta.active && meta.motion ? (meta.pairKey ?? meta.key) : null,
                     pulseProgress: meta.progress,
                     reduceMotion: !meta.motion,
+                    pulseTargetRect:
+                      meta.active && meta.motion && meta.targetNodeId !== null
+                        ? (cardRects()[meta.targetNodeId] ?? null)
+                        : null,
                   });
                 }}
               />
@@ -3114,68 +3181,6 @@ function buildOrderedZones(ir: FactorySceneIR): ZoneModel[] {
 }
 
 export const orderedSceneZones = buildOrderedZones;
-
-export function canvasTopologySpecs(ir: FactorySceneIR): TopologyEdgeSpec[] {
-  const specs: TopologyEdgeSpec[] = [];
-  const crossSpecs: TopologyEdgeSpec[] = [];
-  const zones = buildOrderedZones(ir);
-  const managedById = new Map<string, SceneActorIR>();
-  for (const actor of ir.actors) {
-    if (!isExternalHcActor(actor)) managedById.set(actor.id, actor);
-  }
-  const crossKeys = new Set<string>();
-  for (const actor of ir.actors) {
-    if (isExternalHcActor(actor) || actor.parentId === undefined) continue;
-    const parent = managedById.get(actor.parentId);
-    if (!parent || parent.machineId === actor.machineId) continue;
-    const key = `${parent.id}>${actor.id}`;
-    if (crossKeys.has(key)) continue;
-    crossKeys.add(key);
-    crossSpecs.push({
-      zoneId: actor.machineId,
-      crossZone: true,
-      fromKey: `actor:${parent.id}`,
-      toKey: `actor:${actor.id}`,
-      target: actor,
-      dashed: isDashedTopologyEdge(parent, actor),
-    });
-  }
-  for (const zone of zones) {
-    const zoneId = zone.machine.id;
-    const mem = zoneMemory(zone.actors, ir.memories);
-    const memKey = mem ? `mem:${zoneId}` : null;
-    const root = zone.actors.find(isOrcheActor);
-    if (root) {
-      if (memKey) {
-        specs.push({ zoneId, fromKey: memKey, toKey: `actor:${root.id}`, target: root, dashed: isDashedTopologyEdge(undefined, root) });
-      }
-      for (const worker of zone.actors) {
-        // Never fan out from an orche to external_hc sessions; only managed subagent children.
-        if (worker.id === root.id || isExternalHcActor(worker)) continue;
-        if (worker.parentId !== undefined) {
-          const crossParent = managedById.get(worker.parentId);
-          if (crossParent && crossParent.machineId !== zoneId) continue;
-        }
-        const explicitParent = worker.parentId !== undefined
-          ? zone.actors.find((item) => item.id === worker.parentId && !isExternalHcActor(item))
-          : undefined;
-        if (worker.kind !== "managed_subagent" && explicitParent === undefined) continue;
-        const parent = explicitParent ?? root;
-        specs.push({
-          zoneId,
-          fromKey: `actor:${parent.id}`,
-          toKey: `actor:${worker.id}`,
-          target: worker,
-          dashed: isDashedTopologyEdge(parent, worker),
-        });
-      }
-    } else if (zone.actors.length > 0 && memKey) {
-      const first = zone.actors[0];
-      specs.push({ zoneId, fromKey: memKey, toKey: `actor:${first.id}`, target: first, dashed: isDashedTopologyEdge(undefined, first) });
-    }
-  }
-  return [...specs, ...crossSpecs];
-}
 
 export function visibleZoneExternalActors(
   externalActors: readonly SceneActorIR[],

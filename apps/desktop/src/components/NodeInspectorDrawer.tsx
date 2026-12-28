@@ -14,7 +14,13 @@ import type { FactoryExecResult } from "../factory-exec";
 import type { SingleProcessHub } from "../single-process-hub";
 import { L2DecisionCard } from "./L2DecisionCard";
 import { MemoryPanel, type MemoryPanelProps } from "./MemoryPanel";
-import { bossRoleLabel, bossStatusLabel, stripMstarIntentBlock } from "../console-state-copy";
+import {
+  bossRoleLabel,
+  bossStatusLabel,
+  exchangeCategoryLabel,
+  stripMstarIntentBlock,
+} from "../console-state-copy";
+import { subCanvasRootActorId } from "./SceneRenderer";
 import { formatSceneElapsed } from "../console-state-scene";
 import {
   COPIED_LABEL,
@@ -24,7 +30,6 @@ import {
 } from "../guide-copy";
 import type {
   SceneActorIR,
-  SceneExchangeKind,
   SceneExchangePairIR,
   SceneExchangeProtocol,
   SceneExchangeRecordIR,
@@ -99,23 +104,6 @@ const PROTOCOL_LABEL: Readonly<Record<SceneExchangeProtocol, string>> = {
   hc_doc: "hc 文档",
 };
 
-export function exchangeCategoryLabel(
-  kind: SceneExchangeKind,
-): Exclude<ExchangeCategoryFilter, "全部"> {
-  switch (kind) {
-    case "sync":
-    case "memo":
-      return "同步";
-    case "question":
-      return "核验";
-    case "task":
-      return "任务";
-    case "verdict":
-    case "report":
-      return "结论";
-  }
-}
-
 function bareAlias(value: string): string {
   return value.trim().replace(/^@+/, "");
 }
@@ -153,6 +141,8 @@ interface NodeInspectorDrawerProps {
   readonly initialTab?: NodeInspectorDrawerTab;
   readonly pair?: SceneExchangePairIR | null;
   readonly exchanges?: readonly SceneExchangeRecordIR[];
+  readonly actors?: readonly SceneActorIR[];
+  readonly contextActorId?: string | null;
   readonly hcLabelSyncEnabled?: boolean;
   readonly onChangeTab?: (tab: NodeInspectorDrawerTab) => void;
   readonly onMentionActor?: (alias: string) => void;
@@ -344,7 +334,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return props.activeTab ?? props.initialTab ?? (props.mode === "mind" ? "mind" : "brief");
   });
   const expandedExchangeIds = signal<Readonly<Record<string, boolean>>>({});
-  const hubExchanges = signal<readonly SceneExchangeRecordIR[] | null>(null);
+  const hubExchanges = linkedSignal<readonly SceneExchangeRecordIR[] | null>(() => {
+    void props.open;
+    void props.pair?.actorAId;
+    void props.contextActorId;
+    void props.node?.id;
+    void localTab();
+    return null;
+  });
 
   const clockNowMs = signal(Date.now());
   effect(() => {
@@ -378,12 +375,22 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   };
 
   effect(() => {
-    if (!props.open || !showCollab() || props.exchanges !== undefined) return;
+    if (!props.open || !showCollab()) return;
     const hub = (props.hub ?? null) as (SingleProcessHub & HubDrawerExtensions) | null;
     const listExchanges = hub?.listActorExchanges;
     if (typeof listExchanges !== "function") return;
+    const pair = props.pair;
+    const actorId =
+      pair != null
+        ? pair.actorAId
+        : (props.contextActorId ?? props.actor?.id ?? props.node?.id);
+    const filter: ListActorExchangesFilterInput = {
+      limit: 500,
+      ...(actorId !== undefined ? { actorId } : {}),
+    };
     let cancelled = false;
-    Promise.resolve(listExchanges.call(hub, { limit: 200 }))
+    Promise.resolve()
+      .then(() => listExchanges.call(hub, filter))
       .then((rows) => {
         if (!cancelled) hubExchanges.set(rows);
       })
@@ -394,6 +401,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       cancelled = true;
     };
   });
+
+  const actorTokensOf = (actorId: string): Set<string> => {
+    const tokens = new Set(tokenVariants(actorId));
+    for (const candidate of [...(props.actors ?? []), ...(props.actor ? [props.actor] : [])]) {
+      if (candidate.id === actorId || candidate.address === actorId) {
+        for (const value of [candidate.id, candidate.address, candidate.alias]) {
+          if (value) for (const variant of tokenVariants(value)) tokens.add(variant);
+        }
+      }
+    }
+    return tokens;
+  };
 
   const currentTokens = (): ReadonlySet<string> => {
     const tokens = new Set<string>();
@@ -422,13 +441,32 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     );
   };
 
+  const contextTokens = (): ReadonlySet<string> => {
+    const contextId = props.contextActorId;
+    return contextId !== undefined && contextId !== null && contextId !== ""
+      ? actorTokensOf(contextId)
+      : currentTokens();
+  };
+
   const scopedExchanges = (): readonly SceneExchangeRecordIR[] => {
-    const source = props.exchanges ?? hubExchanges() ?? [];
+    const fetched = hubExchanges();
+    const preview = props.exchanges ?? [];
+    let source: readonly SceneExchangeRecordIR[];
+    if (fetched === null) {
+      source = preview;
+    } else if (preview.length === 0) {
+      source = fetched;
+    } else {
+      const byId = new Map<string, SceneExchangeRecordIR>();
+      for (const row of fetched) byId.set(row.id, row);
+      for (const row of preview) if (!byId.has(row.id)) byId.set(row.id, row);
+      source = [...byId.values()];
+    }
     const pair = props.pair;
     let scoped: readonly SceneExchangeRecordIR[];
     if (pair != null) {
-      const aTokens = new Set(tokenVariants(pair.actorAId));
-      const bTokens = new Set(tokenVariants(pair.actorBId));
+      const aTokens = actorTokensOf(pair.actorAId);
+      const bTokens = actorTokensOf(pair.actorBId);
       scoped = source.filter(
         (record) =>
           (recordMatchesTokens(record, aTokens, "from") && recordMatchesTokens(record, bTokens, "to")) ||
@@ -453,7 +491,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const pair = props.pair;
     if (pair === null || pair === undefined) return { a: "", b: "" };
     const resolveAlias = (actorId: string): string => {
-      const tokens = new Set(tokenVariants(actorId));
+      const tokens = actorTokensOf(actorId);
       for (const record of scopedExchanges()) {
         if (recordMatchesTokens(record, tokens, "from") && bareAlias(record.fromAlias) !== "") {
           return bareAlias(record.fromAlias);
@@ -461,6 +499,16 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         if (recordMatchesTokens(record, tokens, "to") && bareAlias(record.toAlias) !== "") {
           return bareAlias(record.toAlias);
         }
+      }
+      for (const candidate of [...(props.actors ?? []), ...(props.actor ? [props.actor] : [])]) {
+        const matches =
+          candidate.id === actorId ||
+          candidate.address === actorId ||
+          tokenVariants(candidate.id).some((token) => tokens.has(token)) ||
+          tokenVariants(candidate.address).some((token) => tokens.has(token));
+        if (!matches) continue;
+        const alias = bareAlias(candidate.alias ?? "");
+        if (alias !== "") return alias;
       }
       return bareAlias(actorId);
     };
@@ -472,22 +520,25 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     if (pair === null || pair === undefined) return "";
     const { a, b } = pairAliases();
     const list = scopedExchanges();
-    const aTokens = new Set(tokenVariants(pair.actorAId));
+    const aTokens = actorTokensOf(pair.actorAId);
     const ab = list.some((record) => recordMatchesTokens(record, aTokens, "from"));
     const ba = list.some((record) => recordMatchesTokens(record, aTokens, "to"));
     if (ab && !ba) return `@${a} → @${b}`;
     if (ba && !ab) return `@${b} → @${a}`;
-    return `@${a} ⇄ @${b}`;
+    if (ab && ba) return `@${a} ⇄ @${b}`;
+    if (pair.bidirectional) return `@${a} ⇄ @${b}`;
+    return pair.latestDirection === "b_to_a" ? `@${b} → @${a}` : `@${a} → @${b}`;
   };
 
   const followTarget = (): { readonly alias: string; readonly actorId?: string } | null => {
     const list = scopedExchanges();
     const current = currentTokens();
+    const ownerTokens = contextTokens();
     const latest = list[0];
     if (props.pair != null) {
       const { a, b } = pairAliases();
-      const aIsCurrent = tokenVariants(props.pair.actorAId).some((token) => current.has(token));
-      const bIsCurrent = tokenVariants(props.pair.actorBId).some((token) => current.has(token));
+      const aIsCurrent = tokenVariants(props.pair.actorAId).some((token) => ownerTokens.has(token));
+      const bIsCurrent = tokenVariants(props.pair.actorBId).some((token) => ownerTokens.has(token));
       if (bIsCurrent && !aIsCurrent) {
         return { alias: a, actorId: props.pair.actorAId };
       }
@@ -1748,10 +1799,19 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
   const renderCollabFooter = () => {
     const target = followTarget();
     const peerActorId = target?.actorId;
+    const actorList = props.actors ?? [];
+    const peerIsOwner =
+      peerActorId !== undefined &&
+      tokenVariants(peerActorId).some((token) => contextTokens().has(token));
+    const peerIsRoot =
+      peerActorId !== undefined &&
+      (actorList.length === 0 || subCanvasRootActorId(peerActorId, actorList) === peerActorId);
     const canJumpPeer =
       props.pair != null &&
       typeof props.onOpenActorSubCanvas === "function" &&
-      peerActorId !== undefined;
+      peerActorId !== undefined &&
+      !peerIsOwner &&
+      peerIsRoot;
     return (
       <>
         {canJumpPeer ? (

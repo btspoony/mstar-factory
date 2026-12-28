@@ -22,7 +22,6 @@ import {
   buildLevel1Model,
   collabPairKey,
   canvasFocusLinkSet,
-  canvasTopologySpecs,
   clampDashboardZoom,
   collabPillTestID,
   collaborationPairs,
@@ -515,6 +514,53 @@ test("exchange_observed events trigger restrained arc pulses respecting reduced 
   expect(app.texts(`id:${collabPillTestID("a-mind::a-orche")}`).join(" ")).toContain("检索快照进度同步");
 });
 
+test("real W1 exchange_observed shapes light target card pulse without fabricated Foreman peers", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
+  if (app.accessibility("id:scene-toggle-reduce-motion")?.selected !== false) {
+    await app.press("id:scene-toggle-reduce-motion");
+  }
+
+  // Real sendToAlias shape: fromActorId "hub-chief", toActorId target address (no matching pair model).
+  await app.press("id:btn-emit-hub-chief-address");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return (
+      text.includes("pulseNode=1") &&
+      text.includes("targetPulse=a-mind") &&
+      text.includes("lastPulse=target:a-mind") &&
+      text.includes("pulseActive=1")
+    );
+  }, { timeout: 10000 });
+  // No random Foreman pair arc is lit for a hub-chief -> target direct send.
+  expect(/active=([^;]*)/.exec(app.accessibility("id:scene-collab-active-edges")?.value ?? "")?.[1]).toBe("");
+
+  // Target is a child actor id: resolves to its Level 0 root card (a-orche).
+  await app.press("id:btn-emit-hub-chief-child");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseNode=1") && text.includes("targetPulse=a-orche") && text.includes("lastPulse=target:a-orche");
+  }, { timeout: 10000 });
+
+  // Bare address segment fromAddr (e.g. HC_FROM without machine prefix) resolves to pair arc.
+  await app.press("id:btn-emit-bare-from");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return (
+      text.includes("pulseNode=1") &&
+      text.includes("lastPulse=a-mind::a-orche") &&
+      /active=([^;]*)/.exec(text)?.[1] === "a-mind::a-orche"
+    );
+  }, { timeout: 10000 });
+
+  // Alias fromActorId also maps to the actor id pair.
+  await app.press("id:btn-emit-alias-from");
+  await app.waitUntil(() => {
+    const text = app.accessibility("id:scene-collab-active-edges")?.value ?? "";
+    return text.includes("pulseNode=1") && /active=([^;]*)/.exec(text)?.[1] === "a-mind::a-orche";
+  }, { timeout: 10000 });
+});
+
 test("exchange_observed updates the canvas in place without resetting pan, zoom or selection", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
@@ -841,67 +887,15 @@ test("actorDisplayTitle hides raw mf ids on managed_orche Layer 1 and uses exter
   expect(actorDisplayTitle({ ...extBase, title: "夜间巡检报告复核" }, false)).toBe("夜间巡检报告复核");
 });
 
-test("canvasTopologySpecs never draws orche-to-external starburst edges or external chains", () => {
-  const makeActor = (id: string, kind: SceneActorIR["kind"], parentId?: string): SceneActorIR => ({
-    id, address: `local/${id}`, machineId: "local", kind,
-    role: kind === "managed_orche" ? "orche" : kind === "external_hc" ? "external" : "pm",
-    title: id, statusSummary: "", state: "working", takingOver: false,
-    createdMs: null, updatedMs: null, engineProfile: "OMP", hasMStarView: false,
-    ...(parentId !== undefined ? { parentId } : {}),
-  });
-  const externals = Array.from({ length: 20 }, (_, i) => makeActor(`ext-${i}`, "external_hc", "o-1"));
-  const ir: FactorySceneIR = {
-    schemaVersion: 1, generatedAtMs: 1000,
-    machines: [
-      { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" },
-      { id: "remote-ext", ownerLabel: "远程外部机", rawName: "remote-ext", kind: "lan", status: "connected" },
-    ],
-    factories: [{ id: "f-1", name: "Gamma 产线", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0 }],
-    actors: [
-      makeActor("o-1", "managed_orche"), makeActor("w-1", "managed_subagent", "o-1"),
-      ...externals,
-      { ...makeActor("re-1", "external_hc"), machineId: "remote-ext" },
-      { ...makeActor("re-2", "external_hc"), machineId: "remote-ext" },
-    ],
-    decisions: [],
-    memories: [{ scope: "hub", label: "hub", rev: 1, rememberedCount: 1, pendingCount: 0, notes: [], candidates: [], liveConnected: true }],
-    summary: { ...EMPTY_SUMMARY, activeFactories: 1, runningActors: 3, externalActors: 22 },
-  };
-  const specs = canvasTopologySpecs(ir);
-  expect(specs.some((s) => s.fromKey === "actor:o-1" && s.toKey.startsWith("actor:ext-"))).toBe(false);
-  expect(specs.filter((s) => s.zoneId === "local" && s.target.kind === "external_hc")).toHaveLength(0);
-  expect(specs.some((s) => s.fromKey === "actor:o-1" && s.toKey === "actor:w-1")).toBe(true);
-  // Non-orche external zones never chain external cards to other external cards.
-  expect(specs.every((s) => s.fromKey.startsWith("mem:") || !s.target.kind || s.target.kind !== "external_hc")).toBe(true);
-});
-
-test("canvasTopologySpecs routes cross-machine parentId to global cross-zone wires without local fallback", () => {
+test("canvasFocusLinkSet links cross-machine children to their parent Foreman", () => {
   const base = buildActor("o-local", { address: "local/o", title: "本机总管", engineProfile: "OMP" });
-  const ir: FactorySceneIR = {
-    schemaVersion: 1, generatedAtMs: 1000,
-    machines: [
-      { id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" },
-      { id: "mini", ownerLabel: "工作室 Mini", rawName: "local-mini", kind: "lan", status: "connected" },
-    ],
-    factories: [],
-    actors: [
-      base,
-      { ...base, id: "o-mini", machineId: "mini", address: "mini/o" },
-      { ...base, id: "w-remote", machineId: "mini", address: "mini/w", kind: "managed_subagent", role: "pm", parentId: "o-local", engineProfile: "Codex" },
-    ],
-    decisions: [], memories: [],
-    summary: { ...EMPTY_SUMMARY, runningActors: 3 },
-  };
-  const specs = canvasTopologySpecs(ir);
-  const cross = specs.find((s) => s.crossZone);
-  expect(cross?.fromKey).toBe("actor:o-local");
-  expect(cross?.toKey).toBe("actor:w-remote");
-  expect(cross?.dashed).toBe(true);
-  expect(specs.some((s) => !s.crossZone && s.toKey === "actor:w-remote")).toBe(false);
-
-  const linkedChild = canvasFocusLinkSet(ir.actors, "w-remote");
-  expect([...linkedChild].sort()).toEqual(["o-local", "w-remote"]);
-  expect(canvasFocusLinkSet(ir.actors, null).size).toBe(0);
+  const actors = [
+    base,
+    { ...base, id: "o-mini", machineId: "mini", address: "mini/o" },
+    { ...base, id: "w-remote", machineId: "mini", address: "mini/w", kind: "managed_subagent" as const, role: "pm" as const, parentId: "o-local", engineProfile: "Codex" },
+  ];
+  expect([...canvasFocusLinkSet(actors, "w-remote")].sort()).toEqual(["o-local", "w-remote"]);
+  expect(canvasFocusLinkSet(actors, null).size).toBe(0);
 });
 
 test("visibleZoneExternalActors slices top 3 until expanded", () => {
