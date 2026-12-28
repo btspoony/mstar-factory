@@ -13,8 +13,9 @@ import type { WorkerSnapshot } from "../../../packages/hub/src/bus.ts";
 import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import type { ConversationSnapshot } from "../../../packages/hub/src/foreman-conversation.ts";
 import type { HandoffHeaderRecord } from "../../../packages/hub/src/handoff-header.ts";
-import type { SceneDecisionIR } from "./components/scene-ir-contract";
+import type { FactorySceneIR, SceneDecisionIR } from "./components/scene-ir-contract";
 import { appDataPaths } from "./app-data";
+import { verifyInitialDispatch } from "./hc-events";
 import { formatClockTime, isTerminalWorkerState } from "./console-state";
 import type {
   LeafRoleOverride,
@@ -324,6 +325,58 @@ export interface L2DecisionCardItem {
   readonly revision?: string | number;
   readonly source?: "outbox" | "alarm" | "mstar_view";
   readonly targetAlias?: string;
+  readonly targetActorId?: string;
+  readonly deliveryFeedback?: L2DeliveryFeedback;
+}
+
+export type L2DeliveryFeedbackKind = "delivered" | "deferred" | "failed";
+
+export interface L2DeliveryFeedback {
+  readonly state: L2DeliveryFeedbackKind;
+  readonly text: string;
+  readonly retryable: boolean;
+  readonly optionId: string;
+  readonly code?: string;
+}
+
+/** Maps acknowledgeDecision's receipt into the honest three-state owner feedback. */
+export function l2FeedbackFromAcknowledgeResult(
+  result: {
+    readonly ok: boolean;
+    readonly acknowledged: boolean;
+    readonly deliveredToOrche: boolean;
+    readonly deliveryCode?: string;
+  },
+  optionId: string,
+  targetAlias?: string,
+): L2DeliveryFeedback {
+  const code = result.deliveryCode !== undefined && result.deliveryCode.trim() !== "" ? result.deliveryCode : undefined;
+  if (result.ok && result.acknowledged && result.deliveredToOrche) {
+    const bare = (targetAlias ?? "").trim().replace(/^@+/, "");
+    return {
+      state: "delivered",
+      text: bare !== "" ? `已送达 @${bare}` : "已送达目标工头",
+      retryable: false,
+      optionId,
+      ...(code !== undefined ? { code } : {}),
+    };
+  }
+  if (result.acknowledged) {
+    return {
+      state: "deferred",
+      text: "已落账（对方接管中或未认领，暂缓发送）",
+      retryable: true,
+      optionId,
+      ...(code !== undefined ? { code } : {}),
+    };
+  }
+  return {
+    state: "failed",
+    text: "发送失败可重试",
+    retryable: true,
+    optionId,
+    ...(code !== undefined ? { code } : {}),
+  };
 }
 
 export interface ContextSegmentSummary {
@@ -725,9 +778,14 @@ export function projectUnifiedL2Cards(
   selections: Readonly<Record<string, string | null>> = {},
   resolved: Readonly<Record<string, L2ResolvedRecord>> = {},
   factoriesById: Readonly<Record<string, Factory>> = {},
+  deliveryFeedback: Readonly<Record<string, L2DeliveryFeedback>> = {},
 ): readonly L2DecisionCardItem[] {
   const alarmCards: L2DecisionCardItem[] = projectL2Cards(alarms, selections, resolved, factoriesById).map(
-    (card) => ({ ...card, source: "alarm" }),
+    (card) => ({
+      ...card,
+      source: "alarm",
+      ...(deliveryFeedback[card.id] !== undefined ? { deliveryFeedback: deliveryFeedback[card.id] } : {}),
+    }),
   );
   const seen = new Set(alarmCards.map((card) => card.id));
   const decisionCards: L2DecisionCardItem[] = [];
@@ -774,7 +832,7 @@ export function projectUnifiedL2Cards(
       badge,
       title: decision.title,
       action: decision.summary || "确认拍板选项并回流给目标工头",
-      target: decision.targetAlias !== undefined ? `@${decision.targetAlias}` : factoryName,
+      target: decision.targetAlias !== undefined ? `@${decision.targetAlias.replace(/^@+/, "")}` : factoryName,
       scope:
         decision.actorId !== undefined
           ? `来源 ${decision.source ?? "场景"} · 关联执行体 ${decision.actorId}`
@@ -790,14 +848,222 @@ export function projectUnifiedL2Cards(
       syncNote: resolvedOptionId !== null ? (resolvedEntry?.syncNote ?? null) : null,
       ...(decision.source !== undefined ? { source: decision.source } : {}),
       ...(decision.targetAlias !== undefined ? { targetAlias: decision.targetAlias } : {}),
+      ...(decision.actorId !== undefined ? { targetActorId: decision.actorId } : {}),
       ...(decision.key !== undefined ? { decisionKey: decision.key } : {}),
       ...(decision.revision !== undefined ? { revision: decision.revision } : {}),
+      ...(deliveryFeedback[decision.id] !== undefined ? { deliveryFeedback: deliveryFeedback[decision.id] } : {}),
     });
   }
 
   return [...alarmCards, ...decisionCards].sort(
     (a, b) => (b.sortAtMs ?? 0) - (a.sortAtMs ?? 0),
   );
+}
+
+export interface DispatchReceiptView {
+  readonly kind: "success" | "pending" | "blocked" | "failed";
+  readonly title: string;
+  readonly text: string;
+  readonly code?: string;
+}
+
+function receiptDetail(record: Record<string, unknown>): string | null {
+  if (typeof record.message === "string" && record.message.trim() !== "") return record.message.trim();
+  if (typeof record.reason === "string" && record.reason.trim() !== "") return record.reason.trim();
+  return null;
+}
+
+/**
+ * Honest dispatch / launch receipt formatting: never claims the peer received the task
+ * unless SendResult / first_message verification or an explicit sent flag confirms it.
+ */
+export function formatDispatchReceipt(result: unknown, isTemplateRun?: boolean): DispatchReceiptView {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) {
+    return { kind: "failed", title: "派活失败", text: "未返回有效的派活回执，请检查目标状态后重试。" };
+  }
+  const record = result as Record<string, unknown>;
+  const detail = receiptDetail(record);
+  const code = typeof record.code === "string" && record.code.trim() !== "" ? record.code : undefined;
+  const codeSuffix = code !== undefined ? `（${code}）` : "";
+
+  if (record.status === "admitted" || record.status === "duplicate") {
+    return {
+      kind: "pending",
+      title: "指令已受理",
+      text: "已提交给小星排队处理，尚未收到目标执行回执，不代表已送达终端。",
+    };
+  }
+  if (record.status === "busy") {
+    return { kind: "blocked", title: "派活已拦截", text: "目标正在处理上一条消息，本次未发送，请稍后重试。" };
+  }
+  if (record.status === "refused" || record.status === "blocked") {
+    return {
+      kind: "blocked",
+      title: "派活被拦截",
+      text: detail !== null ? `未向目标发送任务：${detail}` : "请求被安全策略拦截，未向目标终端写入任务。",
+      ...(code !== undefined ? { code } : {}),
+    };
+  }
+  if (record.status === "failed") {
+    return {
+      kind: "failed",
+      title: "派活失败",
+      text: detail !== null ? `派活未完成：${detail}` : "派活未完成，请检查终端后重试。",
+      ...(code !== undefined ? { code } : {}),
+    };
+  }
+
+  if (record.ok === false) {
+    if (code === "TAKING_OVER" || code === "UNADOPTED_EXTERNAL") {
+      return {
+        kind: "blocked",
+        title: code === "TAKING_OVER" ? "已暂缓发送" : "已拦截只读目标",
+        text:
+          code === "TAKING_OVER"
+            ? "对方正在被你接管，已暂缓发送，未写入任何内容。"
+            : "对方是未认领的外部终端，只读保护已拦截，未写入任何内容。",
+        code,
+      };
+    }
+    return {
+      kind: "failed",
+      title: "派活失败",
+      text: detail !== null ? `派活未完成：${detail}${codeSuffix}` : `派活未完成${codeSuffix}，请稍后重试。`,
+      ...(code !== undefined ? { code } : {}),
+    };
+  }
+
+  const templateMode =
+    isTemplateRun ??
+    (("first_message" in record || "firstMessageSent" in record) && !("sent" in record || "started" in record));
+  if (templateMode) {
+    const verified = verifyInitialDispatch(record, true);
+    if (verified.ok) {
+      return { kind: "success", title: "派活已送达", text: "首条任务消息已确认写入目标终端（模板回执校验通过）。" };
+    }
+    return { kind: "failed", title: "派活未确认送达", text: "模板首条消息未确认写入目标终端，不视为对方已收到。" };
+  }
+
+  if ("sent" in record || "started" in record) {
+    const verified = verifyInitialDispatch(record, false);
+    if (verified.ok) {
+      return { kind: "success", title: "派活已送达", text: "发送回执确认首条任务消息已写入目标终端。" };
+    }
+    return { kind: "failed", title: "派活未确认送达", text: "发送回执未确认终端已接收任务，请检查终端状态后重试。" };
+  }
+
+  if (record.dispatched === false) {
+    return { kind: "blocked", title: "本次未派发执行", text: "本次仅记录意图或无需执行派发，没有向终端写入任务。" };
+  }
+  if (record.dispatched === true) {
+    if (typeof record.sendResult === "object" && record.sendResult !== null) {
+      const nested = formatDispatchReceipt(record.sendResult, false);
+      if (nested.kind !== "success") return nested;
+    }
+    const address = typeof record.workerAddress === "string" && record.workerAddress.trim() !== ""
+      ? `（终端 ${record.workerAddress}）`
+      : "";
+    return {
+      kind: "pending",
+      title: "已拉起派活终端",
+      text: `工头终端已启动${address}并记录派活意图，首条任务是否送达以执行回执为准。`,
+    };
+  }
+  if (record.ok === true) {
+    return { kind: "pending", title: "请求已完成", text: "接口返回成功，但未提供首条消息送达凭证，暂不确认对方已收到。" };
+  }
+  return { kind: "failed", title: "派活失败", text: "派活结果无法确认，请查看目标终端后重试。" };
+}
+
+export interface ChiefSituationInput {
+  readonly pendingCards: readonly L2DecisionCardItem[];
+  readonly alarms: readonly ForemanAlarm[];
+  readonly ir: FactorySceneIR;
+  readonly factories?: readonly { readonly id: string; readonly name: string }[];
+}
+
+function quickReplyClean(text: string): string {
+  return text.replace(/```mstar-intent[\s\S]*?```/g, "").trim();
+}
+
+function quickActorStateLabel(actor: { readonly state: string; readonly takingOver?: boolean }): string {
+  if (actor.takingOver || actor.state === "taking_over") return "你正在接管";
+  switch (actor.state) {
+    case "working": return "推进中";
+    case "waiting_decision": return "等你拍板";
+    case "blocked": return "遇到阻塞";
+    case "done": return "已完成";
+    default: return "待命";
+  }
+}
+
+/** Real-data local reply for chief quick chips; never invents projects, counts or progress. */
+export function buildChiefQuickReply(kind: "status" | "decisions", input: ChiefSituationInput): string {
+  const pending = input.pendingCards.filter((card) => card.resolvedOptionId === null);
+  if (kind === "decisions") {
+    if (pending.length === 0) return "当前待拍板事项为 0 件，暂无需要你拍板的决策或告警。";
+    const shown = pending.slice(0, 10).map((card, index) => {
+      const title = quickReplyClean(card.title);
+      const target = card.targetAlias ? `@${card.targetAlias.replace(/^@+/, "")}` : card.target;
+      const opts = card.options.map((opt) => quickReplyClean(opt.label)).filter((s) => s !== "").join(" / ");
+      return `${index + 1}. ${title}（目标：${target}）${opts !== "" ? `；可选：${opts}` : "；暂无可选方案"}`;
+    });
+    const rest = pending.length > shown.length ? `\n另有 ${pending.length - shown.length} 件未在此展开，可在列表下方继续查看。` : "";
+    return [`当前共有 ${pending.length} 件待拍板事项，请逐项选择后再确认：`, ...shown].join("\n") + rest;
+  }
+
+  const factoryNames = new Map<string, string>();
+  for (const f of input.ir.factories) factoryNames.set(f.id, f.name);
+  for (const f of input.factories ?? []) if (!factoryNames.has(f.id)) factoryNames.set(f.id, f.name);
+
+  const repoProjectLines: string[] = [];
+  for (const f of input.ir.factories) {
+    if (f.repos !== undefined && f.repos.length > 0) {
+      repoProjectLines.push(`「${f.name}」${f.repos.length} 个目录（${f.repos.map((r) => r.displayName).join("、")}）`);
+    } else if (f.repoDisplayName) {
+      repoProjectLines.push(`「${f.name}」目录 ${f.repoDisplayName}`);
+    } else {
+      repoProjectLines.push(`「${f.name}」目录信息未提供`);
+    }
+  }
+  for (const f of input.factories ?? []) {
+    if (!input.ir.factories.some((irf) => irf.id === f.id)) repoProjectLines.push(`「${f.name}」目录信息未提供`);
+  }
+  const projectLine = repoProjectLines.length === 0
+    ? "项目与目录：暂未获取到已登记项目或挂载目录信息。"
+    : `项目与目录：共 ${repoProjectLines.length} 个项目 — ${repoProjectLines.slice(0, 6).join("；")}`;
+
+  const openAlarms = input.alarms.filter((a) => a.acknowledgedAt === null);
+  let alarmLine = "未确认告警：0 条。";
+  if (openAlarms.length > 0) {
+    const involved = [...new Set(openAlarms.map((a) => (a.factoryId !== null ? factoryNames.get(a.factoryId) ?? "所属项目未命名" : "全局告警")))];
+    alarmLine = `未确认告警：${openAlarms.length} 条（涉及：${involved.join("、")}）。`;
+  }
+
+  const machinesLine = input.ir.machines.length === 0
+    ? "机器状态：未获取到机器在线信息。"
+    : `机器状态：${input.ir.machines.filter((m) => m.status === "connected").length}/${input.ir.machines.length} 台在线。`;
+
+  const orchestrators = input.ir.actors.filter(
+    (actor) => (actor.role === "orche" || actor.kind === "managed_orche") && actor.state !== "done",
+  );
+  const orchestrLine = orchestrators.length === 0
+    ? "活跃工头：当前没有活跃工头记录。"
+    : `活跃工头：${orchestrators.length} 个 — ${orchestrators.slice(0, 6).map((actor) => {
+        const alias = actor.alias ? `@${actor.alias.replace(/^@+/, "")}` : actor.title;
+        const project = actor.factoryId ? factoryNames.get(actor.factoryId) ?? "未归属项目" : "未归属项目";
+        const pr = actor.prRef && actor.prRef.trim() !== "" ? `，关联 ${actor.prRef}` : "";
+        return `${alias}（${project}，${quickActorStateLabel(actor)}${pr}）`;
+      }).join("；")}。`;
+
+  return [
+    "当前产线真实概况（来自当前场景快照与告警数据）：",
+    projectLine,
+    `待拍板：当前 ${pending.length} 件待拍板事项。`,
+    alarmLine,
+    machinesLine,
+    orchestrLine,
+  ].join("\n");
 }
 
 export interface ProjectContextSegmentsInput {

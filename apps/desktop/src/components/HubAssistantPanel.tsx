@@ -6,6 +6,7 @@ import {
   MAX_ASSISTANT_NAME_LENGTH,
   normalizeAssistantName,
   type HubGateEventLine,
+  type DispatchReceiptView,
   type HubL1BriefMessage,
   type HubUserMessage,
   type L2DecisionCardItem,
@@ -129,6 +130,8 @@ export interface HubAssistantPanelProps {
   readonly onOpenContextModal: () => void;
   readonly onSelectL2Option: (cardId: string, optionId: string) => void;
   readonly onConfirmL2: (cardId: string) => void;
+  readonly onRetryL2?: (cardId: string) => void;
+  readonly dispatchReceipt?: DispatchReceiptView | null;
   readonly onJumpNode: (nodeId: string) => void;
   readonly onJumpSurface?: (surfaceId: string) => void;
   readonly onChangeDraft: (text: string) => void;
@@ -322,6 +325,28 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   const followUpAlias = (bare: string) => {
     if (props.onFollowUpAlias !== undefined) props.onFollowUpAlias(bare);
     else fillComposer(formatMentionDraft(bare, "跟进"));
+  };
+
+  const renderDispatchReceipt = () => {
+    const receipt = props.dispatchReceipt;
+    if (receipt == null) return null;
+    const toneClass =
+      receipt.kind === "success"
+        ? "border-accent bg-bubble"
+        : receipt.kind === "pending"
+          ? "border-edge-strong bg-surface"
+          : receipt.kind === "blocked"
+            ? "border-warn bg-surface"
+            : "border-danger bg-surface";
+    return (
+      <View testID="dispatch-receipt" accessibilityLiveRegion="polite" class={`gap-1 rounded-(--radius-md) border px-2.5 py-2 ${toneClass}`}>
+        <Text testID="dispatch-receipt-title" class="text-(length:--text-label) font-semibold text-ink">{receipt.title}</Text>
+        <Text testID="dispatch-receipt-text" class="text-(length:--text-label) text-ink-dim">{receipt.text}</Text>
+        {detailMode() && receipt.code !== undefined ? (
+          <Text testID="dispatch-receipt-code" class="text-(length:--text-label) text-ink-faint">{receipt.code}</Text>
+        ) : null}
+      </View>
+    );
   };
 
   const renderRouteNotice = () => {
@@ -874,6 +899,12 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         </View>
       ) : null}
 
+      <View class="flex-row items-center justify-between border-b border-edge bg-surface px-3 py-1">
+        <Text testID="l2-pending-count" class="text-(length:--text-label) text-ink-faint">
+          {`${props.l2Cards.filter((card) => card.resolvedOptionId === null).length} 项待拍板`}
+        </Text>
+      </View>
+
       {/* Single interleaved timeline */}
       <Scroll testID="hub-assistant-stream" class="flex-1" contentClass="gap-3 p-3">
         {timelineItems().map((item) => {
@@ -890,6 +921,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                   highlighted={props.highlightedL2Id === item.card.id}
                   onSelectOption={props.onSelectL2Option}
                   onConfirm={confirmL2}
+                  onRetryL2={props.onRetryL2}
                   onJumpNode={props.onJumpNode}
                 />
               );
@@ -902,6 +934,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
       {/* Composer */}
       <View class="relative gap-2 border-t border-edge bg-surface-raised px-3 py-2.5">
         {renderRouteNotice()}
+        {renderDispatchReceipt()}
         {renderMentionMenu()}
         {props.quickChips && props.quickChips.length > 0 && props.onQuickChip ? (
           <View testID="hub-quick-chips" class="flex-row flex-wrap gap-1.5">

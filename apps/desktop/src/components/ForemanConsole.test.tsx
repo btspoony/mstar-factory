@@ -4,6 +4,7 @@ import {
   buildConsoleAdoptExternalRequest,
   buildConsoleIdentityUpsertRequest,
   createSceneSnapshotRefreshGuard,
+  executeL2Confirmation,
   projectOrchestratorCounts,
   readExternalTerminalTail,
   sanitizeTerminalTailText,
@@ -2113,4 +2114,209 @@ test("PR deep link direct URL selection only allows http/https URLs", () => {
   expect(selectPrDirectUrl("https://github.com/o/r/pull/42")).toBe("https://github.com/o/r/pull/42");
   expect(selectPrDirectUrl("#42")).toBeNull();
   expect(selectPrDirectUrl("javascript:alert(1)")).toBeNull();
+});
+
+test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {
+  const calls: unknown[] = [];
+  let ackAlarmCalls = 0;
+  const baseInput = {
+    decisionId: "d-outbox-1",
+    optionId: "approve",
+    source: "outbox" as const,
+    targetAlias: "@ops-lead",
+    targetActorId: "actor-ops",
+    alarmOnly: false,
+  };
+
+  const deliveredHub = {
+    acknowledgeAlarm: () => { ackAlarmCalls += 1; return true; },
+    acknowledgeDecision: async (input: unknown) => {
+      calls.push(input);
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+  const delivered = await executeL2Confirmation(deliveredHub, baseInput);
+  expect(delivered.acknowledged).toBe(true);
+  expect(delivered.feedback).toMatchObject({ state: "delivered", text: "已送达 @ops-lead", retryable: false });
+  expect(calls).toEqual([{ decisionId: "d-outbox-1", optionId: "approve", source: "outbox", targetActorId: "actor-ops" }]);
+  expect(ackAlarmCalls).toBe(0);
+
+  const deferredHub = {
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => ({
+      ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "UNADOPTED_EXTERNAL", message: "readonly",
+    }),
+  };
+  const deferred = await executeL2Confirmation(deferredHub, baseInput);
+  expect(deferred.acknowledged).toBe(true);
+  expect(deferred.feedback).toMatchObject({
+    state: "deferred",
+    text: "已落账（对方接管中或未认领，暂缓发送）",
+    retryable: true,
+  });
+
+  const failedByReceipt = await executeL2Confirmation({
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => ({ ok: false, acknowledged: false, deliveredToOrche: false, message: "boom" }),
+  }, baseInput);
+  expect(failedByReceipt.acknowledged).toBe(false);
+  expect(failedByReceipt.feedback?.text).toBe("发送失败可重试");
+
+  const failedByThrow = await executeL2Confirmation({
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => { throw new Error("ipc failed"); },
+  }, baseInput);
+  expect(failedByThrow.acknowledged).toBe(false);
+  expect(failedByThrow.feedback).toMatchObject({ state: "failed", retryable: true });
+});
+
+test("executeL2Confirmation uses acknowledgeAlarm for alarm-only cards and honest fallback when extension missing", async () => {
+  const log: string[] = [];
+  const bothHub = {
+    acknowledgeAlarm: (id: string) => { log.push(`alarm:${id}`); return true; },
+    acknowledgeDecision: async () => {
+      log.push("decision");
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+  const alarmOutcome = await executeL2Confirmation(bothHub, {
+    decisionId: "alarm-7", optionId: "acknowledge", source: "alarm", alarmOnly: true,
+  });
+  expect(alarmOutcome).toEqual({ acknowledged: true, feedback: null });
+  expect(log).toEqual(["alarm:alarm-7"]);
+
+  const alarmFail = await executeL2Confirmation({ acknowledgeAlarm: () => false }, {
+    decisionId: "alarm-8", optionId: "acknowledge", alarmOnly: true,
+  });
+  expect(alarmFail.acknowledged).toBe(false);
+  expect(alarmFail.feedback?.text).toBe("发送失败可重试");
+
+  const missingExtFallback = await executeL2Confirmation({ acknowledgeAlarm: () => false }, {
+    decisionId: "d-outbox-missing", optionId: "approve", source: "outbox", alarmOnly: false,
+  });
+  expect(missingExtFallback.acknowledged).toBe(false);
+  expect(missingExtFallback.feedback?.text).toBe("发送失败可重试");
+});
+
+test("scene snapshot decisions enter the unified L2 list with strict badge parity, zero preselection and retry on failure", async () => {
+  const app = await openWide();
+  await app.press("id:harness-scene-decision-hub");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-card-dec-snapshot-1");
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.texts("id:l2-card-dec-snapshot-1").join("\n")).toContain("快照拍板事项");
+  expect(app.enabled("id:l2-confirm-dec-snapshot-1")).toBe(false);
+  expect(app.accessibility("id:l2-option-dec-snapshot-1-approve")?.checked).toBe("false");
+  expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
+
+  await app.press("id:l2-option-dec-snapshot-1-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-snapshot-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-snapshot-1");
+  await app.press("id:l2-confirm-dec-snapshot-1");
+  await app.waitUntil(() => app.shows("id:l2-feedback-dec-snapshot-1"), { timeout: 10000 });
+
+  expect(app.texts("id:l2-feedback-text-dec-snapshot-1").join("")).toBe("发送失败可重试");
+  expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+
+  await showInAssistantStream(app, "l2-retry-dec-snapshot-1");
+  await app.press("id:l2-retry-dec-snapshot-1");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-snapshot-1").join("").includes("发送失败可重试"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:l2-option-dec-snapshot-1-approve")?.checked).toBe("true");
+  expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+});
+
+test("mixed alarm and outbox decisions share one pending count and drop only on confirmed acknowledgement", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1600,
+    height: 1000,
+    storage: { "mstar.p2.fullConsoleCapture": "1" },
+  });
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-d-full-1");
+  await showInAssistantStream(app, "l2-card-alarm-1");
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("2");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 2");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("2 项待拍板");
+  expect(app.enabled("id:l2-confirm-d-full-1")).toBe(false);
+  expect(app.enabled("id:l2-confirm-alarm-1")).toBe(false);
+
+  await showInAssistantStream(app, "l2-option-d-full-1-warm");
+  await app.press("id:l2-option-d-full-1-warm");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-d-full-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-d-full-1");
+  await app.press("id:l2-confirm-d-full-1");
+  await app.waitUntil(() => app.shows("id:l2-feedback-d-full-1"), { timeout: 10000 });
+  expect(app.texts("id:l2-feedback-text-d-full-1").join("")).toBe("发送失败可重试");
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("2");
+
+  await showInAssistantStream(app, "l2-option-alarm-1-acknowledge");
+  await app.press("id:l2-option-alarm-1-acknowledge");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-alarm-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-alarm-1");
+  await app.press("id:l2-confirm-alarm-1");
+  await app.waitUntil(() => app.shows("id:l2-record-alarm-1"), { timeout: 10000 });
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.shows("id:l2-record-d-full-1")).toBe(false);
+  expect(app.shows("id:l2-retry-d-full-1")).toBe(true);
+});
+
+test("chief quick chips answer from real scenario data without sending fake turns and show honest dispatch receipts", async () => {
+  const app = await openWide();
+  await app.waitUntil(() => app.shows("id:hub-quick-chip-0"), { timeout: 10000 });
+
+  await app.press("id:hub-quick-chip-0");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("当前产线真实概况")),
+    { timeout: 10000 },
+  );
+  const statusReply = app.texts().find((text) => text.includes("当前产线真实概况")) ?? "";
+  expect(statusReply).toContain("待拍板：当前 0 件待拍板事项");
+  expect(statusReply).toContain("未确认告警：0 条");
+  expect(app.value("id:hub-composer-input")).toBe("");
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("0|");
+
+  await app.press("id:harness-scene-decision-hub");
+  await app.waitUntil(() => app.texts("id:l2-pending-count").join("").includes("1 项待拍板"), { timeout: 15000 });
+  await app.press("id:hub-quick-chip-1");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("当前共有 1 件待拍板事项") && text.includes("快照拍板事项")),
+    { timeout: 10000 },
+  );
+  const listReply = app.texts().find((text) => text.includes("当前共有 1 件待拍板事项")) ?? "";
+  expect(listReply).toContain("同意");
+  expect(findForbiddenUiCopy(`${statusReply}\n${listReply}`)).toEqual([]);
+  expect(app.value("id:hub-composer-input")).toBe("");
+
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-c-orche"), { timeout: 15000 });
+  await sendComposer(app, "@vps-relay 请继续推进");
+  await app.waitUntil(() => app.shows("id:dispatch-receipt"), { timeout: 10000 });
+  expect(app.texts("id:dispatch-receipt-title").join("")).toBe("发送已拦截");
+  expect(app.texts("id:dispatch-receipt-text").join("")).toContain("正在被接管，已暂缓发送");
+
+  await app.clear("id:hub-composer-input");
+  await sendComposer(app, "@factory 请同步进展");
+  await app.waitUntil(
+    () => app.texts("id:dispatch-receipt-title").join("").includes("已送达目标"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:dispatch-receipt-text").join("")).toContain("已送达 @factory");
+  expectCleanCopy(app.texts("id:dispatch-receipt"));
 });
