@@ -2,7 +2,8 @@
  * Multi-foreman collaboration kernel: alias registry, exchange records, pair aggregation
  * and the strict zero-LLM parser for `<hc from="...">` collaboration envelopes.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "crypto";
+import { randomUUID } from "node:crypto";
 import type { LeaseDb } from "@mstar-factory/node";
 import { redact } from "./foreman-redact.js";
 import type {
@@ -388,8 +389,9 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
     if (created) {
       db.connection
         .prepare(
-          `INSERT INTO actor_identities (${IDENTITY_COLUMNS}, last_address)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO actor_identities
+             (actor_id, address, alias, display_name, duty, adoption_mode, machine_id, repo_key, cwd, role, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           actorId,
@@ -402,18 +404,21 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
           repoKey,
           cwd,
           role,
-          effectiveBindingKey,
-          hcLabelSynced ? 1 : 0,
           now,
-          input.address ?? input.actorId ?? null,
         );
+      db.connection
+        .prepare(
+          `UPDATE actor_identities
+             SET binding_key = ?, hc_label_synced = ?, last_address = ?
+           WHERE actor_id = ?`,
+        )
+        .run(effectiveBindingKey, hcLabelSynced ? 1 : 0, input.address ?? input.actorId ?? null, actorId);
     } else {
       db.connection
         .prepare(
           `UPDATE actor_identities
            SET address = ?, alias = ?, display_name = ?, duty = ?, adoption_mode = ?, machine_id = ?,
-               repo_key = ?, cwd = ?, role = ?, binding_key = ?, last_address = COALESCE(?, last_address),
-               hc_label_synced = ?, updated_at = ?
+               repo_key = ?, cwd = ?, role = ?, binding_key = ?
            WHERE actor_id = ?`,
         )
         .run(
@@ -427,11 +432,15 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
           cwd,
           role,
           effectiveBindingKey,
-          input.address ?? null,
-          hcLabelSynced ? 1 : 0,
-          now,
           actorId,
         );
+      db.connection
+        .prepare(
+          `UPDATE actor_identities
+           SET last_address = COALESCE(?, last_address), hc_label_synced = ?, updated_at = ?
+           WHERE actor_id = ?`,
+        )
+        .run(input.address ?? null, hcLabelSynced ? 1 : 0, now, actorId);
     }
 
     const persisted = selectIdentityByActorId(db, actorId);
@@ -474,8 +483,10 @@ export function recordActorExchange(
     const exchangeId = input.id ?? randomUUID();
     db.connection
       .prepare(
-        `INSERT INTO actor_exchanges (${EXCHANGE_COLUMNS}, dedupe_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO actor_exchanges
+           (exchange_id, from_actor_id, to_actor_id, from_alias, to_alias, protocol, kind, summary, body,
+            source, dedupe_hash, occurred_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
       )
       .run(
         exchangeId,
@@ -487,11 +498,12 @@ export function recordActorExchange(
         input.kind,
         summary,
         body,
-        input.correlationId ?? null,
         input.source,
-        input.occurredAtMs,
         dedupeHash,
       );
+    db.connection
+      .prepare("UPDATE actor_exchanges SET occurred_at_ms = ?, correlation_id = ? WHERE exchange_id = ?")
+      .run(input.occurredAtMs, input.correlationId ?? null, exchangeId);
 
     const row = db.connection
       .prepare(`SELECT ${EXCHANGE_COLUMNS} FROM actor_exchanges WHERE exchange_id = ?`)

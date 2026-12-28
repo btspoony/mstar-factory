@@ -44,6 +44,36 @@ function withDb(run: (db: LeaseDb) => void): void {
   }
 }
 
+const MAX_PARAMETERS = 11;
+
+function guardedArityDb(db: LeaseDb): LeaseDb {
+  const connection = db.connection;
+  const guardedConnection: typeof connection = {
+    exec: (sql) => connection.exec(sql),
+    prepare: (sql) => {
+      const statement = connection.prepare(sql);
+      const withinArity = <T extends readonly unknown[]>(params: T): T => {
+        if (params.length > MAX_PARAMETERS) {
+          throw new RangeError(
+            `SQL parameter count ${params.length} is above the binding's ${MAX_PARAMETERS}; nothing was executed`,
+          );
+        }
+        return params;
+      };
+      return {
+        get: (...params) => statement.get(...withinArity(params)),
+        all: (...params) => statement.all(...withinArity(params)),
+        run: (...params) => statement.run(...withinArity(params)),
+      };
+    },
+    get isTransaction() {
+      return connection.isTransaction;
+    },
+    close: () => connection.close(),
+  };
+  return { path: db.path, connection: guardedConnection, close: () => db.close() };
+}
+
 function exchange(db: LeaseDb, overrides: Partial<ActorExchangeInput> = {}) {
   return recordActorExchange(db, {
     fromActorId: "t1tr",
@@ -94,6 +124,49 @@ describe("actor identity schema and alias registry", () => {
       expect(findActorIdentityByAlias(db, "@mindcore")).toEqual(result.identity);
       expect(findActorIdentityForActor(db, "t1tr")).toEqual(result.identity);
       expect(listActorIdentityRows(db)).toEqual([result.identity]);
+    });
+  });
+
+  it("keeps every statement within the store's eleven-parameter arity limit", () => {
+    withDb((db) => {
+      const guarded = guardedArityDb(db);
+      expect(() =>
+        guarded.connection
+          .prepare("SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?")
+          .get(...Array(MAX_PARAMETERS + 1).fill(null)),
+      ).toThrow(RangeError);
+
+      const created = upsertActorIdentityRow(guarded, {
+        actorId: "t1tr",
+        address: "t1tr",
+        alias: "mindcore",
+        duty: "verify PRs",
+        adoptionMode: "managed",
+        repoKey: "mindcore",
+        cwd: "/repo/mindcore",
+        role: "pm",
+        now: 10,
+      });
+      expect(created.ok).toBe(true);
+
+      const updated = upsertActorIdentityRow(guarded, {
+        actorId: "t1tr",
+        address: "t1tr@host2",
+        alias: "mindcore",
+        adoptionMode: "managed",
+        now: 20,
+      });
+      expect(updated.ok).toBe(true);
+      if (updated.ok) {
+        expect(updated.created).toBe(false);
+        expect(updated.identity.address).toBe("t1tr@host2");
+        expect(updated.identity.updatedAtMs).toBe(20);
+      }
+
+      const recorded = exchange(guarded, { id: "ex-arity", occurredAtMs: 50, correlationId: "corr-1" });
+      expect(recorded.inserted).toBe(true);
+      expect(recorded.record.occurredAtMs).toBe(50);
+      expect(recorded.record.correlationId).toBe("corr-1");
     });
   });
 
