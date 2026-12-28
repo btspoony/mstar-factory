@@ -209,6 +209,67 @@ describe("actor identity schema and alias registry", () => {
     expect(deriveActorAlias({})).toBe("actor");
   });
 
+  it("keeps the stored alias on a no-alias upsert and renames only on an explicit alias", () => {
+    withDb((db) => {
+      const created = upsertActorIdentityRow(db, {
+        actorId: "t1",
+        address: "t1",
+        alias: "alpha",
+        adoptionMode: "adopted_external",
+      });
+      expect(created.ok).toBe(true);
+      const kept = upsertActorIdentityRow(db, {
+        actorId: "t1",
+        address: "t1",
+        displayName: "beta",
+        duty: "watcher",
+        adoptionMode: "adopted_external",
+      });
+      expect(kept.ok).toBe(true);
+      if (!kept.ok) return;
+      expect(kept.created).toBe(false);
+      expect(kept.identity.alias).toBe("alpha");
+      expect(kept.identity.displayName).toBe("beta");
+      const renamed = upsertActorIdentityRow(db, {
+        actorId: "t1",
+        address: "t1",
+        alias: "gamma",
+        adoptionMode: "adopted_external",
+      });
+      expect(renamed.ok).toBe(true);
+      if (!renamed.ok) return;
+      expect(renamed.identity.alias).toBe("gamma");
+    });
+  });
+
+  it("redacts displayName and duty before persisting", () => {
+    withDb((db) => {
+      const result = upsertActorIdentityRow(db, {
+        actorId: "t1",
+        alias: "alpha",
+        displayName: "name token=secretvalue123",
+        duty: "duty token=secretvalue123",
+        adoptionMode: "adopted_external",
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.identity.displayName).toContain("[redacted]");
+      expect(result.identity.duty).toContain("[redacted]");
+      expect(result.identity.displayName).not.toContain("secretvalue123");
+      expect(result.identity.duty).not.toContain("secretvalue123");
+      expect(JSON.stringify(listActorIdentityRows(db))).not.toContain("secretvalue123");
+    });
+  });
+
+  it("lists multiple persisted identities ordered by alias", () => {
+    withDb((db) => {
+      const b = upsertActorIdentityRow(db, { actorId: "t2", alias: "beta", adoptionMode: "managed" });
+      const a = upsertActorIdentityRow(db, { actorId: "t1", alias: "alpha", adoptionMode: "adopted_external" });
+      expect(b.ok && a.ok).toBe(true);
+      expect(listActorIdentityRows(db).map((row) => row.alias)).toEqual(["alpha", "beta"]);
+    });
+  });
+
   it("builds binding keys only when repoKey or cwd is present", () => {
     expect(bindingKeyFor({ repoKey: "mstar-factory", cwd: "/repo/mf", role: "pm" })).toBe(
       "mstar-factory|/repo/mf|pm",

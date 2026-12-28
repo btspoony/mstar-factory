@@ -676,16 +676,18 @@ function sceneActorFromTerminal(
   const agentKind = nonEmptyText(terminal.agent);
   const isShellNoise = isShellAgent(terminal.agent);
   const workspaceLabel = nonEmptyText(terminal.where);
-  const alias =
+  const alias = redact(
     identity?.alias ??
-    deriveActorAlias({
-      hcLabelAlias: labels["mstar.alias"],
-      hcName: terminal.name ?? undefined,
-      where: terminal.where ?? undefined,
-      cwd: terminal.cwd ?? undefined,
-      address,
-    });
-  const duty = identity?.duty ?? nonEmptyText(labels["mstar.duty"]);
+      deriveActorAlias({
+        hcLabelAlias: labels["mstar.alias"],
+        hcName: terminal.name ?? undefined,
+        where: terminal.where ?? undefined,
+        cwd: terminal.cwd ?? undefined,
+        address,
+      }),
+  );
+  const rawDuty = identity?.duty ?? nonEmptyText(labels["mstar.duty"]);
+  const duty = rawDuty !== undefined ? redact(rawDuty) : undefined;
   const adoptionMode: SceneActorAdoptionMode =
     identity?.adoptionMode ?? (managed ? "managed" : "readonly_external");
   const hcLabelSynced = identity?.hcLabelSynced ?? false;
@@ -711,9 +713,9 @@ function sceneActorFromTerminal(
     hasMStarView: previewUrl !== undefined || nonEmptyText(labels["mstar.view"]) !== undefined,
     ...(bundleId !== undefined ? { bundleId } : {}),
     ...(prRef !== undefined ? { prRef } : {}),
-    ...(agentKind !== undefined ? { agentKind } : {}),
+    ...(agentKind !== undefined ? { agentKind: redact(agentKind) } : {}),
     isShellNoise,
-    ...(workspaceLabel !== undefined ? { workspaceLabel } : {}),
+    ...(workspaceLabel !== undefined ? { workspaceLabel: redact(workspaceLabel) } : {}),
     alias,
     ...(duty !== undefined ? { duty } : {}),
     adoptionMode,
@@ -1101,7 +1103,7 @@ function buildChiefPrompt(
     .slice(0, 20)
     .map(
       (actor) =>
-        `- @${actor.alias ?? ""} | ${actor.state} | ${actor.adoptionMode ?? "readonly_external"} | ${actor.duty ?? ""}`,
+        `- @${redact(actor.alias ?? "")} | ${actor.state} | ${actor.adoptionMode ?? "readonly_external"} | ${redact(actor.duty ?? "")}`,
     );
   parts.push(
     "",
@@ -2253,6 +2255,43 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       isDuplicate: (key) => {
         const handle = db;
         return handle !== null && hasInboxDedupeKey(handle, key);
+      },
+      onEnvelope: async (envelope) => {
+        const handle = db;
+        if (handle === null) return;
+        try {
+          const factory = store.listFactories().find((item) => item.id === factoryId);
+          const fromActorId = `factory:${factoryId}`;
+          const fromAlias = factory !== undefined ? redact(factory.name) : normalizeAlias(factoryId);
+          const body = redact(envelope.summary);
+          const recorded = recordActorExchange(handle, {
+            fromActorId,
+            toActorId: "hub-chief",
+            fromAlias,
+            toAlias: "chief",
+            protocol: "outbox",
+            kind: classifyExchangeKind(`${envelope.kind} ${envelope.summary}`),
+            summary: summarizeExchange(body),
+            body,
+            source: "outbox",
+            occurredAtMs: now(),
+          });
+          if (!recorded.inserted) return;
+          emitSceneEvent({
+            kind: "exchange_observed",
+            occurredAtMs: now(),
+            actorId: fromActorId,
+            relatedActorId: "hub-chief",
+            fromActorId,
+            toActorId: "hub-chief",
+            exchangeId: recorded.record.id,
+            exchangeKind: recorded.record.kind,
+            protocol: "outbox",
+            label: recorded.record.summary,
+          });
+        } catch (cause) {
+          report(`outbox exchange record failed for ${factoryId}`, cause);
+        }
       },
     });
   };
@@ -3627,12 +3666,28 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       }
     }
+    const sessionRole = labels.session_role;
+    const managed =
+      nonEmptyText(labels.factory_id) !== undefined ||
+      (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
+    const cwd = input.cwd ?? nonEmptyText(terminal?.cwd) ?? foregroundCwd;
+    const displayName = input.displayName ?? title ?? nonEmptyText(terminal?.name);
+    const duty = input.duty ?? nonEmptyText(labels["mstar.duty"]);
+    const repoKey = input.repoKey ?? nonEmptyText(labels.repo_display_name);
+    const role = input.role ?? sceneActorRoleOrExternal(sessionRole);
+    const existing =
+      findActorIdentityForActor(handle, actorId) ??
+      (address !== undefined && address !== actorId ? findActorIdentityForActor(handle, address) : null) ??
+      findActorIdentityByBinding(handle, { repoKey, cwd, role });
+    const adoptionMode: SceneActorAdoptionMode =
+      input.adoptionMode ?? existing?.adoptionMode ?? (managed ? "managed" : "readonly_external");
     let alias: string | undefined;
     if (input.alias !== undefined) {
       alias = normalizeAlias(input.alias);
       if (alias.length === 0) return { ok: false, code: "INVALID_INPUT" };
     } else {
       alias = deriveActorAlias({
+        storedAlias: existing?.alias,
         hcLabelAlias: labels["mstar.alias"],
         hcName: title ?? terminal?.name ?? input.displayName,
         where: terminal?.where ?? undefined,
@@ -3640,16 +3695,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         address: address ?? input.actorId,
       });
     }
-    const sessionRole = labels.session_role;
-    const managed =
-      nonEmptyText(labels.factory_id) !== undefined ||
-      (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
-    const adoptionMode: SceneActorAdoptionMode =
-      input.adoptionMode ?? (managed ? "managed" : "readonly_external");
-    const cwd = input.cwd ?? nonEmptyText(terminal?.cwd) ?? foregroundCwd;
-    const displayName = input.displayName ?? title ?? nonEmptyText(terminal?.name);
-    const duty = input.duty ?? nonEmptyText(labels["mstar.duty"]);
-    const repoKey = input.repoKey ?? nonEmptyText(labels.repo_display_name);
     const upserted = upsertActorIdentityRow(handle, {
       actorId,
       ...(address !== undefined ? { address } : {}),
@@ -3660,7 +3705,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ...(input.machineId !== undefined ? { machineId: input.machineId } : {}),
       ...(repoKey !== undefined ? { repoKey } : {}),
       ...(cwd !== undefined ? { cwd } : {}),
-      role: input.role ?? sceneActorRoleOrExternal(sessionRole),
+      role,
       hcLabelSynced: false,
       now: now(),
     });
@@ -3672,7 +3717,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     let hcLabelSynced = false;
     const setLabels = factoryExec.setHcTerminalLabels;
-    if (hcLabelSyncEnabled && address !== undefined && typeof setLabels === "function") {
+    const takingOver =
+      takingOverKeys.has(actorId) || (address !== undefined && takingOverKeys.has(address));
+    if (
+      hcLabelSyncEnabled &&
+      adoptionMode !== "readonly_external" &&
+      address !== undefined &&
+      typeof setLabels === "function" &&
+      !takingOver
+    ) {
       const duty = upserted.identity.duty;
       const update: HcTerminalLabelUpdate = {
         "mstar.alias": upserted.identity.alias,
@@ -3713,9 +3766,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       nonEmptyText(labels.factory_id) !== undefined ||
       (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
     if (managed) return { ok: false, code: "INVALID_INPUT" };
+    const existing = findActorIdentityForActor(handle, address);
     const alias =
       input.alias ??
       deriveActorAlias({
+        storedAlias: existing?.alias,
         hcLabelAlias: labels["mstar.alias"],
         hcName: detail.value.title ?? undefined,
         address,
@@ -4380,9 +4435,40 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         text: prompt,
         onlyIfStatus: "working",
       });
-      return result.ok
-        ? { ok: true, value: { sent: result.value.sent } }
-        : { ok: false, code: result.code };
+      if (!result.ok) return { ok: false, code: result.code };
+      if (result.value.sent === true) {
+        const handle = db;
+        if (handle !== null) {
+          const identity = findActorIdentityForActor(handle, address);
+          const recorded = recordActorExchange(handle, {
+            fromActorId: "hub-chief",
+            toActorId: address,
+            fromAlias: "chief",
+            toAlias: identity?.alias ?? deriveActorAlias({ address }),
+            protocol: "steer",
+            kind: classifyExchangeKind(prompt),
+            summary: summarizeExchange(prompt),
+            body: redact(prompt),
+            source: "steer",
+            occurredAtMs: now(),
+          });
+          if (recorded.inserted) {
+            emitSceneEvent({
+              kind: "exchange_observed",
+              occurredAtMs: now(),
+              actorId: "hub-chief",
+              relatedActorId: address,
+              fromActorId: "hub-chief",
+              toActorId: address,
+              exchangeId: recorded.record.id,
+              exchangeKind: recorded.record.kind,
+              protocol: "steer",
+              label: recorded.record.summary,
+            });
+          }
+        }
+      }
+      return { ok: true, value: { sent: result.value.sent } };
     },
     steerChief: async (prompt) => {
       if (prompt.trim().length === 0) return { ok: false, code: "INVALID_INPUT" };

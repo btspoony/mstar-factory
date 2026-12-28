@@ -36,7 +36,7 @@ Every actor has an `adoption_mode` of `managed`, `adopted_external` or `readonly
 
 ### Default-on `hc label` sync with off switch
 
-Writing or claiming an identity writes `mstar.alias` and `mstar.duty` to the terminal through `set_hc_terminal_labels` by default (`preferences.syncHcLabels` absent means enabled). A persisted `syncHcLabels: false` disables the write-back; `getHcLabelSyncEnabled`/`setHcLabelSyncEnabled` expose the toggle for the settings surface. A failed label write records `hcLabelSynced: false` and never blocks identity persistence.
+Writing or claiming an identity writes `mstar.alias` and `mstar.duty` to the terminal through `set_hc_terminal_labels` by default (`preferences.syncHcLabels` absent means enabled) only for `managed` and `adopted_external` actors and only outside `TAKING_OVER`; a `readonly_external` upsert persists locally with zero terminal writes, and a takeover suppresses automatic label writes. A no-alias upsert preserves the stored alias unless an explicit alias renames it, and persisted `displayName`/`duty` and projected roster text are redacted. A persisted `syncHcLabels: false` disables the write-back; `getHcLabelSyncEnabled`/`setHcLabelSyncEnabled` expose the toggle for the settings surface. A failed label write records `hcLabelSynced: false` and never blocks identity persistence.
 
 ### `sendToAlias` four-path routing
 

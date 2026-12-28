@@ -333,16 +333,9 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
     return { ok: false, code: "INVALID_INPUT" };
   }
 
-  let alias: string;
   if (input.alias !== undefined) {
-    alias = normalizeAlias(input.alias);
-    if (alias.length === 0) return { ok: false, code: "INVALID_INPUT" };
-  } else {
-    alias = deriveActorAlias({
-      cwd: input.cwd,
-      hcName: input.displayName,
-      address: input.address ?? input.actorId,
-    });
+    const explicitAlias = normalizeAlias(input.alias);
+    if (explicitAlias.length === 0) return { ok: false, code: "INVALID_INPUT" };
   }
 
   return runImmediate(db, () => {
@@ -357,6 +350,16 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
     if (existing === null && bindingKey !== null) {
       existing = findActorIdentityByBinding(db, { repoKey: input.repoKey, cwd: input.cwd, role: input.role });
     }
+
+    const alias =
+      input.alias !== undefined
+        ? normalizeAlias(input.alias)
+        : deriveActorAlias({
+            storedAlias: existing?.alias,
+            cwd: input.cwd,
+            hcName: input.displayName,
+            address: input.address ?? input.actorId,
+          });
 
     const aliasOwner = selectIdentityByAlias(db, alias);
     if (aliasOwner !== null && aliasOwner.actorId !== existing?.actorId) {
@@ -377,8 +380,10 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
             .get(existing.actorId) as { readonly binding_key?: string | null } | undefined)?.binding_key ?? null);
     const effectiveBindingKey = bindingKey ?? existingBindingKey;
     const address = input.address ?? existing?.address ?? null;
-    const displayName = input.displayName ?? existing?.displayName ?? null;
-    const duty = input.duty ?? existing?.duty ?? null;
+    const rawDisplayName = input.displayName ?? existing?.displayName ?? null;
+    const displayName = rawDisplayName !== null ? redact(rawDisplayName) : null;
+    const rawDuty = input.duty ?? existing?.duty ?? null;
+    const duty = rawDuty !== null ? redact(rawDuty) : null;
     const machineId = input.machineId ?? existing?.machineId ?? null;
     const repoKey = input.repoKey ?? existing?.repoKey ?? null;
     const cwd = input.cwd ?? existing?.cwd ?? null;
