@@ -3,9 +3,11 @@ import type { App, LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
 import {
   COLLAB_ACTIVE_STROKE_WIDTH,
+  COLLAB_DIM_ARC_OPACITY,
   COLLAB_ISOLATION_RING_PX,
   COLLAB_PILL_HEIGHT,
   COLLAB_PILL_RESTING_WIDTH,
+  COLLAB_RESTING_DASH,
   COLLAB_RESTING_STROKE_WIDTH,
   LEVEL1_CHILD_GAP_X,
   LEVEL1_INTERNAL_BOW_PX,
@@ -360,6 +362,8 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   expect(restingSummary).toContain("z=1");
   expect(restingSummary).toContain("stroke=1.25");
   expect(restingSummary).toContain("ring=2");
+  expect(restingSummary).toContain("dash=4 4");
+  expect(restingSummary).toContain(`dimOpacity=${COLLAB_DIM_ARC_OPACITY}`);
 
   // Count capsules carry 2px canvas-bg isolation rings; resting silent, active topic capsule + arc lit.
   expect(countTestIdsWithPrefix(app.layoutTree(), "scene-collab-pill-")).toBe(5);
@@ -408,26 +412,39 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   }
 });
 
-test("HUD toggles filter attention nodes and connected arcs, collab flow and motion", async () => {
+test("HUD toggles dim attention focus in place, collab flow and motion", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
 
-  // 仅看需处理 (N): keeps only waiting/blocked/taking_over + bubbled Foreman nodes and their induced arcs.
+  // 仅看需处理 (N): keeps every node/arc and dims non-attention ones (p2 semantics: node .18, arc .09).
   await app.press("id:scene-toggle-attention");
   expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(true);
-  expect(app.shows("id:scene-actor-a-orche")).toBe(true);
-  expect(app.shows("id:scene-actor-a-taking")).toBe(true);
-  for (const id of ["a-mind", "a-hub", "a-mini"]) {
-    expect(app.count(`id:scene-actor-${id}`)).toBe(0);
-  }
-  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=1"), { timeout: 10000 });
-  expect(app.shows(`id:${collabPillTestID("a-orche::a-taking")}`)).toBe(true);
-  for (const key of ["a-mind::a-orche", "a-mini::a-orche", "a-hub::a-taking", "a-hub::a-mini"]) {
-    expect(app.count(`id:${collabPillTestID(key)}`)).toBe(0);
-  }
-  await app.press("id:scene-toggle-attention");
-  await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 10000 });
   for (const id of FOREMAN_IDS) expect(app.shows(`id:scene-actor-${id}`)).toBe(true);
+  expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(1, 5);
+  for (const id of ["a-mind", "a-hub", "a-mini"]) {
+    expect(app.viewStyle(`id:scene-actor-${id}`)?.effectiveOpacity).toBeCloseTo(0.18, 5);
+  }
+  await app.waitUntil(() => {
+    const value = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+    return value.includes("focus=1") && value.includes("pairs=5");
+  }, { timeout: 10000 });
+  const focusedSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  expect(focusedSummary).toContain("dash=4 4");
+  expect(focusedSummary).toContain(`dimOpacity=${COLLAB_DIM_ARC_OPACITY}`);
+  expect(COLLAB_RESTING_DASH).toEqual([4, 4]);
+  const dimKeys = (/dimKeys=([^;]*)/.exec(focusedSummary)?.[1] ?? "").split(",").filter((key) => key !== "");
+  expect(dimKeys).toEqual(["a-hub::a-mini"]);
+  for (const key of PAIR_KEYS) expect(app.shows(`id:${collabPillTestID(key)}`)).toBe(true);
+  expect(app.viewStyle(`id:${collabPillTestID("a-orche::a-taking")}`)?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle(`id:${collabPillTestID("a-mind::a-orche")}`)?.effectiveOpacity).toBeCloseTo(1, 5);
+  expect(app.viewStyle(`id:${collabPillTestID("a-hub::a-mini")}`)?.effectiveOpacity).toBeCloseTo(0.14, 5);
+  await app.press("id:scene-toggle-attention");
+  await app.waitUntil(() => {
+    const value = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+    return value.includes("focus=0") && value.includes("pairs=5");
+  }, { timeout: 10000 });
+  for (const id of FOREMAN_IDS) expect(app.viewStyle(`id:scene-actor-${id}`)?.effectiveOpacity).toBeCloseTo(1, 5);
 
   // 协作流 toggle hides/shows the whole collaboration arc + capsule layer.
   await app.press("id:scene-toggle-collab-flow");
@@ -468,6 +485,7 @@ test("exchange_observed events trigger restrained arc pulses respecting reduced 
       text.includes("pulseCount=1") &&
       text.includes("lastPulse=a-orche::a-taking") &&
       text.includes("motion=1") &&
+      text.includes("pulseActive=1") &&
       text.includes("pulseNode=1") &&
       text.includes("active=a-orche::a-taking") &&
       text.includes("arrows=a-orche::a-taking") &&
@@ -487,6 +505,7 @@ test("exchange_observed events trigger restrained arc pulses respecting reduced 
       text.includes("lastPulse=a-mind::a-orche") &&
       text.includes("motion=0") &&
       text.includes("reduceMotion=1") &&
+      text.includes("pulseActive=1") &&
       text.includes("pulseNode=0") &&
       text.includes("active=a-mind::a-orche") &&
       text.includes("arrows=a-mind::a-orche") &&
@@ -622,9 +641,9 @@ test("Mini-map collapse/restore/jump and hover/selected focus dim update Canvas"
   await app.waitUntil(() => (app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity ?? 1) < 0.5, { timeout: 5000 });
   expect(app.viewStyle("id:scene-actor-a-mind")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
-  expect(app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity).toBeCloseTo(0.25, 5);
-  expect(app.viewStyle("id:scene-actor-a-mini")?.effectiveOpacity).toBeCloseTo(0.25, 5);
-  expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(0.25, 5);
+  expect(app.viewStyle("id:scene-actor-a-hub")?.effectiveOpacity).toBeCloseTo(0.18, 5);
+  expect(app.viewStyle("id:scene-actor-a-mini")?.effectiveOpacity).toBeCloseTo(0.18, 5);
+  expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(0.18, 5);
   expect(app.accessibility("id:scene-collab-active-edges")?.value ?? "").toContain("a-mind::a-orche");
 
   await app.hover("id:scene-zoom-in");
@@ -1523,6 +1542,7 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
   // Internal PM⇄MGR smooth arcs and clickable count capsule opening exchange flow.
   const internalValue = app.accessibility("id:scene-subcanvas-internal-edges")?.value ?? "";
   expect(internalValue).toContain("kind=smooth_arc");
+  expect(internalValue).toContain("dash=4 4");
   expect(internalValue).toContain("pairs=1");
   expect(internalValue).toContain("a-blocked::a-worker");
   const innerPillId = `id:${collabPillTestID("a-blocked::a-worker")}`;
@@ -1590,6 +1610,12 @@ test("Level 1 double-click enters Foreman sub-canvas, reduced motion skips zoom 
   expect(app.shows("id:scene-ext-port-a-taking")).toBe(true);
   expect(app.shows("id:scene-ext-port-a-mini")).toBe(true);
 
+  // Breadcrumb returns to Level 0; second double-click then Esc returns.
+  await app.press("id:scene-subcanvas-back");
+  await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+  await app.press("id:scene-actor-select-a-hub", { position: { x: 30, y: 18 } });
+  await app.press("id:scene-actor-select-a-hub", { position: { x: 30, y: 18 } });
+  await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb") && app.texts("id:scene-crumb-current").join("").includes("@harness"), { timeout: 10000 });
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
 

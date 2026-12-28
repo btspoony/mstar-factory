@@ -73,7 +73,6 @@ import {
   PET_CUE_LABELS,
   actorTakeoverKeys,
   aliasCandidatesFromScene,
-  focusSceneIrForAttention,
   formatSceneElapsed,
   hydrateMindsFromScene,
   petCueFromSceneEvent,
@@ -3068,11 +3067,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     void performHandBack(actorId);
   };
 
-  const canvasSceneIr = (): FactorySceneIR => {
-    const full = sceneIr();
-    return consoleFocusAttention() ? focusSceneIrForAttention(full) : full;
-  };
-
   const attentionSummary = () => sceneAttentionSummary(sceneIr());
 
   const handleAttentionLocate = (): void => {
@@ -3164,6 +3158,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onExitSubCanvas: () => {
       dashboardSubCanvasActorId.set(null);
     },
+    focusAttention: consoleFocusAttention(),
     onFocusAttentionChange: (enabled) => consoleFocusAttention.set(enabled),
     onCollabFlowChange: (enabled) => collabFlowEnabled.set(enabled),
     onReduceMotionChange: (enabled) => reduceMotionEnabled.set(enabled),
@@ -3517,7 +3512,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           <View class="min-h-0 flex-1">
             <SceneRendererSurface
               rendererId="factory-soft-dashboard"
-              ir={canvasSceneIr()}
+              ir={sceneIr()}
               events={sceneEvents()}
               actions={sceneActions()}
               detailMode={detailMode()}

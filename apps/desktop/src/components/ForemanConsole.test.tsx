@@ -1451,15 +1451,26 @@ test("attention bar locates attention, drills into sub-canvas and card @他 fill
 
   await app.press("id:attention-locate");
   await app.waitUntil(
-    () => !app.shows("id:scene-actor-c-mind") && app.shows("id:scene-actor-c-orche"),
+    () => (app.viewStyle("id:scene-actor-c-mind")?.effectiveOpacity ?? 1) < 0.5 && app.shows("id:scene-actor-c-orche"),
     { timeout: 10000 },
   );
   expect(app.accessibility("id:attention-locate")?.selected).toBe(true);
+  expect(app.shows("id:scene-actor-c-mind")).toBe(true);
+  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(true);
+  expect(app.viewStyle("id:scene-actor-c-mind")?.effectiveOpacity).toBeCloseTo(0.18, 5);
+  expect(app.viewStyle("id:scene-actor-c-harness")?.effectiveOpacity).toBeCloseTo(0.18, 5);
+  expect(app.viewStyle("id:scene-actor-c-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.shows("id:scene-actor-c-taking")).toBe(true);
   expect(app.shows("id:scene-subteam-pill-c-orche")).toBe(true);
+  const focusSummary = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
+  expect(focusSummary).toContain("focus=1");
+  expect(focusSummary).toContain("dash=4 4");
+  expect(focusSummary).toContain("pairs=1");
+  expect((/dimKeys=([^;]*)/.exec(focusSummary)?.[1] ?? "")).not.toContain("c-mind::c-orche");
 
   await app.press("id:attention-locate");
-  await app.waitUntil(() => app.shows("id:scene-actor-c-mind"), { timeout: 10000 });
+  await app.waitUntil(() => Math.abs((app.viewStyle("id:scene-actor-c-mind")?.effectiveOpacity ?? 0) - 1) < 0.001, { timeout: 10000 });
+  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(false);
 
   await app.hover("id:scene-actor-c-mind");
   await app.waitUntil(() => app.shows("id:scene-actor-at-c-mind"), { timeout: 5000 });

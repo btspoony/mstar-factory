@@ -51,6 +51,8 @@ export interface SceneRenderActions {
   readonly onExitSubCanvas?: () => void;
   /** Optional controlled Level 1 actorId; `undefined` leaves sub-canvas state local. */
   readonly subCanvasActorId?: string | null;
+  /** Optional controlled focus-attention state; `undefined` leaves toggle state local. */
+  readonly focusAttention?: boolean;
   readonly onFocusAttentionChange?: (enabled: boolean) => void;
   readonly onCollabFlowChange?: (enabled: boolean) => void;
   readonly onReduceMotionChange?: (enabled: boolean) => void;
@@ -402,7 +404,7 @@ const MM_HEIGHT = 110;
 const MM_WORLD_WIDTH = 1120;
 const MM_WORLD_HEIGHT = 660;
 const CANVAS_NARROW_BREAKPOINT = 900;
-const NODE_DIM_OPACITY = 0.25;
+const NODE_DIM_OPACITY = 0.18;
 
 export interface TopologyEdgeSpec {
   readonly zoneId: string;
@@ -508,6 +510,8 @@ export const SCENE_CROSS_ZONE_EDGES_Z_INDEX = 1;
 export const SCENE_ZONES_GRID_Z_INDEX = 2;
 export const COLLAB_RESTING_STROKE_WIDTH = 1.25;
 export const COLLAB_ACTIVE_STROKE_WIDTH = 1.9;
+export const COLLAB_DIM_ARC_OPACITY = 0.09;
+export const COLLAB_RESTING_DASH: readonly [number, number] = [4, 4];
 export const COLLAB_ISOLATION_RING_PX = 2;
 export const COLLAB_PULSE_DURATION_MS = 780;
 export const COLLAB_ACTIVE_WINDOW_MS = 2600;
@@ -842,16 +846,24 @@ function traceRoute(cx: CanvasRenderingContext2D, route: RouteGeometry): void {
 function drawRestingCollabArcs(
   cx: CanvasRenderingContext2D,
   models: readonly CollabArcModel[],
-  options: { readonly activeKeys: ReadonlySet<string>; readonly focusId: string | null },
+  options: {
+    readonly activeKeys: ReadonlySet<string>;
+    readonly focusId: string | null;
+    readonly focusAttention: boolean;
+    readonly attentionIds: ReadonlySet<string>;
+  },
 ): void {
-  const { activeKeys, focusId } = options;
+  const { activeKeys, focusId, focusAttention, attentionIds } = options;
   cx.save();
-  cx.setLineDash([]);
   for (const model of models) {
     const lit = activeKeys.has(model.pairKey);
-    const dim = focusId !== null && !lit;
+    const attentionDim =
+      focusAttention && !attentionIds.has(model.fromActorId) && !attentionIds.has(model.toActorId);
+    const dim = attentionDim || (focusId !== null && !lit);
     cx.save();
-    cx.strokeStyle = withAlpha(token("accent"), dim ? 0.07 : lit ? 0.16 : 0.3);
+    cx.globalAlpha = dim ? COLLAB_DIM_ARC_OPACITY : 1;
+    cx.setLineDash(lit ? [] : [...COLLAB_RESTING_DASH]);
+    cx.strokeStyle = withAlpha(token("accent"), lit ? 0.16 : 0.3);
     cx.lineWidth = COLLAB_RESTING_STROKE_WIDTH;
     cx.lineCap = "round";
     cx.shadowBlur = 0;
@@ -863,7 +875,7 @@ function drawRestingCollabArcs(
       cx.arc(pt.x, pt.y, 3.5 + COLLAB_ISOLATION_RING_PX, 0, Math.PI * 2);
       cx.fill();
       cx.beginPath();
-      cx.fillStyle = withAlpha(token("accent"), dim ? 0.25 : 0.85);
+      cx.fillStyle = withAlpha(token("accent"), 0.85);
       cx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
       cx.fill();
     }
@@ -1663,8 +1675,8 @@ function FactoryDashboardCanvas(props: {
 
   const allForemen = () => level0Actors(ir().actors);
   const attentionIds = () => level0AttentionIds(ir().actors);
-  const isForemanVisible = (actor: SceneActorIR) =>
-    !focusAttention() || attentionIds().has(actor.id);
+  const pairAttentionDim = (model: CollabArcModel) =>
+    focusAttention() && !attentionIds().has(model.fromActorId) && !attentionIds().has(model.toActorId);
 
   const activeFocusId = (): string | null => {
     const hov = hoveredId();
@@ -1675,16 +1687,15 @@ function FactoryDashboardCanvas(props: {
 
   const arcModels = (): CollabArcModel[] => {
     const rects = cardRects();
-    const filtered: Record<string, Rect> = {};
+    const visible: Record<string, Rect> = {};
     for (const actor of allForemen()) {
-      if (!isForemanVisible(actor)) continue;
       const rect = rects[actor.id];
-      if (rect) filtered[actor.id] = rect;
+      if (rect) visible[actor.id] = rect;
     }
     return buildCollabArcModels({
       pairs: collaborationPairs(ir()),
-      rects: filtered,
-      nodeIds: Object.keys(filtered),
+      rects: visible,
+      nodeIds: Object.keys(visible),
     });
   };
 
@@ -1758,7 +1769,11 @@ function FactoryDashboardCanvas(props: {
 
   const collabRestingSummary = () => {
     const models = arcModels();
-    return `z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; ring=${COLLAB_ISOLATION_RING_PX}; pairs=${models.length}; keys=${models.map((m) => m.pairKey).join(",")}`;
+    const activeKeys = activePairKeys(models);
+    const dimKeys = models
+      .filter((model) => pairAttentionDim(model) || (activeFocusId() !== null && !activeKeys.has(model.pairKey)))
+      .map((model) => model.pairKey);
+    return `z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; ring=${COLLAB_ISOLATION_RING_PX}; dash=${COLLAB_RESTING_DASH.join(" ")}; dimOpacity=${COLLAB_DIM_ARC_OPACITY}; focus=${focusAttention() ? 1 : 0}; dimKeys=${dimKeys.join(",")}; pairs=${models.length}; keys=${models.map((m) => m.pairKey).join(",")}`;
   };
 
   const activeArcSummary = () => {
@@ -1852,6 +1867,15 @@ function FactoryDashboardCanvas(props: {
     return () => clearTimeout(timer);
   });
 
+  effect(() => {
+    const controlled = actions().focusAttention;
+    if (controlled === undefined || controlled === focusAttention()) return;
+    const timer = setTimeout(() => {
+      if (!disposed) focusAttention.set(controlled);
+    }, 0);
+    return () => clearTimeout(timer);
+  });
+
   const worldContentHeight = () => {
     let bottom = WORLD_MIN_HEIGHT;
     for (const rect of Object.values(zoneRects())) bottom = Math.max(bottom, rect.y + rect.height);
@@ -1896,7 +1920,7 @@ function FactoryDashboardCanvas(props: {
       cx.strokeRect(r.x * sx, r.y * sy, r.width * sx, r.height * sy);
       cx.setLineDash([]);
       for (const actor of foremen) {
-        if (actor.machineId !== zone.machine.id || (focusAttention() && !attn.has(actor.id))) continue;
+        if (actor.machineId !== zone.machine.id) continue;
         const rect = cr[actor.id];
         if (!rect) continue;
         cx.fillStyle = attn.has(actor.id) ? token("warn") : token("ink-dim");
@@ -1921,7 +1945,8 @@ function FactoryDashboardCanvas(props: {
     const zoneId = zone.machine.id;
     const dimmed = locFilter() !== "all" && locFilter() !== zoneId;
     const machineName = bossMachineName(zone.machine.id, zone.machine.rawName || zone.machine.ownerLabel);
-    const foremen = allForemen().filter((actor) => actor.machineId === zoneId && isForemanVisible(actor));
+    const attn = attentionIds();
+    const foremen = allForemen().filter((actor) => actor.machineId === zoneId);
     const shellActors = zone.actors.filter(isShellNoiseActor);
     const shellCount = collapsedShellCountForZone(zone.actors, isPrimary, ir().collapsedShellCount);
     const shellsOpen = openShellZones()[zoneId] === true;
@@ -2031,7 +2056,7 @@ function FactoryDashboardCanvas(props: {
                     detailMode={detailMode()}
                     selected={selectedId() === actor.id}
                     hovered={hoveredId() === actor.id}
-                    dimmed={linked.size > 0 && !linked.has(actor.id)}
+                    dimmed={(linked.size > 0 && !linked.has(actor.id)) || (focusAttention() && !attn.has(actor.id))}
                     actions={{ ...actions(), onEnterSubCanvas: enterSubCanvasById }}
                     onHoverChange={(hovered) => {
                       if (hovered) hoveredId.set(actor.id);
@@ -2055,7 +2080,7 @@ function FactoryDashboardCanvas(props: {
 
   const renderArcPill = (model: CollabArcModel) => {
     const lit = activePairKeys([model]).has(model.pairKey);
-    const dim = activeFocusId() !== null && !lit;
+    const dim = pairAttentionDim(model) || (activeFocusId() !== null && !lit);
     const sym = model.pair.bidirectional ? "⇄" : "→";
     return (
       <View
@@ -2093,7 +2118,7 @@ function FactoryDashboardCanvas(props: {
             paddingHorizontal: lit ? 9 : 6,
             paddingVertical: 1,
             pointerEvents: "auto",
-            opacity: dim ? 0.3 : 1,
+            opacity: dim ? 0.14 : 1,
             boxShadow: [{ x: 0, y: 3, blur: 10, color: "rgba(0,0,0,0.38)" }],
           }}
         >
@@ -2214,7 +2239,7 @@ function FactoryDashboardCanvas(props: {
     const parentShowAt = hoveredId() === parent.id || selectedId() === parent.id || parentAttention;
     const internalSummary = () => {
       const arcs = model.internalArcs;
-      return `kind=smooth_arc; z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; pairs=${arcs.length}; keys=${arcs.map((m) => m.pairKey).join(",")}`;
+      return `kind=smooth_arc; z=${SCENE_CROSS_ZONE_EDGES_Z_INDEX}; stroke=${COLLAB_RESTING_STROKE_WIDTH}; dash=${COLLAB_RESTING_DASH.join(" ")}; dimOpacity=${COLLAB_DIM_ARC_OPACITY}; pairs=${arcs.length}; keys=${arcs.map((m) => m.pairKey).join(",")}`;
     };
     const internalActiveSummary = () => {
       const keys = [...activePairKeys(model.internalArcs)];
@@ -2270,7 +2295,7 @@ function FactoryDashboardCanvas(props: {
             accessibilityValue={{ text: internalSummary() }}
             class="pointer-events-none absolute left-0 top-0"
             style={{ width: sw, height: layout.height, pointerEvents: "none", zIndex: SCENE_CROSS_ZONE_EDGES_Z_INDEX }}
-            draw={(cx) => drawRestingCollabArcs(cx, model.internalArcs, { activeKeys: activePairKeys(model.internalArcs), focusId: activeFocusId() })}
+            draw={(cx) => drawRestingCollabArcs(cx, model.internalArcs, { activeKeys: activePairKeys(model.internalArcs), focusId: activeFocusId(), focusAttention: focusAttention(), attentionIds: attentionIds() })}
           />
         ) : null}
 
@@ -2634,7 +2659,7 @@ function FactoryDashboardCanvas(props: {
                 style={{ width: worldWidth(), height: worldContentHeight(), pointerEvents: "none", zIndex: SCENE_CROSS_ZONE_EDGES_Z_INDEX }}
                 draw={(cx) => {
                   const models = arcModels();
-                  drawRestingCollabArcs(cx, models, { activeKeys: activePairKeys(models), focusId: activeFocusId() });
+                  drawRestingCollabArcs(cx, models, { activeKeys: activePairKeys(models), focusId: activeFocusId(), focusAttention: focusAttention(), attentionIds: attentionIds() });
                 }}
               />
               <Canvas
@@ -2663,7 +2688,7 @@ function FactoryDashboardCanvas(props: {
                 {arcModels().map((model) => {
                   const activeKeys = activePairKeys(arcModels());
                   const lit = activeKeys.has(model.pairKey);
-                  const dim = (activeFocusId() !== null && !lit) || false;
+                  const dim = pairAttentionDim(model) || (activeFocusId() !== null && !lit);
                   const sym = model.pair.bidirectional ? "⇄" : "→";
                   return (
                       <View
@@ -2701,7 +2726,7 @@ function FactoryDashboardCanvas(props: {
                           paddingHorizontal: lit ? 9 : 6,
                           paddingVertical: 1,
                           pointerEvents: "auto",
-                          opacity: dim ? 0.3 : 1,
+                          opacity: dim ? 0.14 : 1,
                           boxShadow: [{ x: 0, y: 3, blur: 10, color: "rgba(0,0,0,0.38)" }],
                         }}
                       >
