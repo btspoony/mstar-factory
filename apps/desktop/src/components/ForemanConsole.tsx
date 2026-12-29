@@ -532,6 +532,7 @@ export async function runL2ConfirmationAttempt(input: {
   readonly synced: boolean;
   readonly syncNote: string | null;
   readonly deliveryFeedback: L2DeliveryFeedback | null;
+  readonly persistedStale: boolean;
 } | null> {
   const { card, hub } = input;
   const chosen =
@@ -547,6 +548,7 @@ export async function runL2ConfirmationAttempt(input: {
   const deliveryRetryOnly = card.resolvedOptionId !== null;
   let synced = false;
   let syncNote: string | null = null;
+  let persistedStale = false;
   if (!deliveryRetryOnly && card.factoryId !== "global") {
     try {
       const recorded = await input.recordDecision({
@@ -561,17 +563,22 @@ export async function runL2ConfirmationAttempt(input: {
         ...(card.revision !== undefined ? { revision: card.revision } : {}),
         action: chosen,
       });
-      if (input.isStale?.() === true) return null;
       synced = recorded.ok && recorded.connected && recorded.persisted === true;
       syncNote = recorded.message || null;
-      if (recorded.message) input.onRecordedMessage?.(recorded.message);
+      if (input.isStale?.() === true) {
+        if (recorded.persisted !== true) return null;
+        // bridge.decide cannot be rolled back once persisted; ack the persisted option so stores converge.
+        persistedStale = true;
+      } else if (recorded.message) {
+        input.onRecordedMessage?.(recorded.message);
+      }
     } catch {
       if (input.isStale?.() === true) return null;
       // Keep acknowledgement flowing even if optional V2 port throws.
     }
   }
 
-  if (input.isStale?.() === true) return null;
+  if (!persistedStale && input.isStale?.() === true) return null;
   const outcome = await executeL2Confirmation(hub, {
     decisionId: card.id,
     optionId: chosen,
@@ -580,7 +587,7 @@ export async function runL2ConfirmationAttempt(input: {
     targetActorId: card.targetActorId,
     alarmOnly: card.source === "alarm",
   });
-  if (input.isStale?.() === true) return null;
+  if (!persistedStale && input.isStale?.() === true) return null;
 
   return {
     chosen,
@@ -589,6 +596,7 @@ export async function runL2ConfirmationAttempt(input: {
     synced,
     syncNote,
     deliveryFeedback: outcome.feedback,
+    persistedStale,
   };
 }
 
@@ -2299,14 +2307,27 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       isStale: isAttemptStale,
     });
     if (disposed || props.hub !== hub) return;
-    if (l2AttemptRevisions.get(cardId) !== attemptRevision) {
+    const revisionMismatch = l2AttemptRevisions.get(cardId) !== attemptRevision;
+    if (revisionMismatch && attempt?.persistedStale !== true) {
       // A cancelled attempt may still have settled an in-flight write upstream; adopt server state.
       await loadSnapshot(hub, isDisposed);
       return;
     }
     if (attempt === null) return;
 
+    const persistedLabel = attempt.persistedStale
+      ? (card.options.find((opt) => opt.id === attempt.chosen)?.label ?? attempt.chosen)
+      : null;
+    const persistedNotice = persistedLabel !== null
+      ? attempt.outcome.acknowledged
+        ? `改选时在线看板已写入「${persistedLabel}」，已按已写入的选项完成确认并刷新现场。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
+        : `改选时在线看板已写入「${persistedLabel}」，但确认送达未完成；已保留该选项供重试。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
+      : null;
+
     l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
+    if (attempt.persistedStale) {
+      l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
+    }
     if (attempt.outcome.acknowledged) {
       l2Resolved.set({
         ...l2Resolved(),
@@ -2319,7 +2340,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       });
       if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
       focusComposerSeq.set(focusComposerSeq() + 1);
-      if (attempt.outcome.feedback !== null) {
+      if (persistedNotice !== null) {
+        inspectorActionNotice.set(persistedNotice);
+        composerStatus.set(persistedNotice);
+      } else if (attempt.outcome.feedback !== null) {
         composerStatus.set(attempt.outcome.feedback.text);
       } else if (!detailMode()) {
         composerStatus.set("已记录你的拍板，团队会按此继续。");
@@ -2337,7 +2361,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         l2Resolved.set(nextResolved);
         l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
       }
-      composerStatus.set(attempt.outcome.feedback?.text ?? "发送失败可重试");
+      if (persistedNotice !== null) {
+        inspectorActionNotice.set(persistedNotice);
+        composerStatus.set(persistedNotice);
+      } else {
+        composerStatus.set(attempt.outcome.feedback?.text ?? "发送失败可重试");
+      }
     }
     await loadSnapshot(hub, isDisposed);
   };

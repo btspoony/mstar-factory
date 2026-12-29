@@ -68,12 +68,14 @@ type SameCardAckReceipt = {
   ok: boolean; acknowledged: boolean; deliveredToOrche: boolean; deliveryCode?: string; message: string;
 };
 const sameCardAckResolvers: Array<(value: SameCardAckReceipt) => void> = [];
+let releaseStalePersistView: (() => void) | null = null;
 
 function resetCollabState(): void {
   collabLog.set([]);
   adoptedAliases.clear();
   collabHcLabelSync = true;
   sameCardAckResolvers.length = 0;
+  releaseStalePersistView = null;
 }
 const prefixExternalActor = {
   id: "external:local:term-mid/wk-1",
@@ -539,7 +541,7 @@ function createFakeHub(options?: {
   readonly withV08ThemeSnapshot?: boolean;
   readonly withMultiRepoLaunch?: boolean;
   readonly withL2LoopSnapshot?: boolean;
-  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred";
+  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred" | "stale-persist-view";
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -1176,7 +1178,7 @@ function createFakeHub(options?: {
         decisions: settled ? [] : [{
           id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
           title: "确认发布窗口拍板", summary: "是否按方案发布",
-          options: options.l2LoopScenario === "same-card-deferred"
+          options: options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "stale-persist-view"
             ? [{ id: "approve", label: "同意发布" }, { id: "hold", label: "暂缓发布" }]
             : [{ id: "approve", label: "同意发布" }],
           createdMs: P2_CONSOLE_NOW,
@@ -1434,6 +1436,10 @@ function createFakeHub(options?: {
             deliveryCode: "MSTAR_VIEW_DECIDE_FAILED", message: "已落账并送达；MStar View 回写失败",
           };
         }
+        if (options.l2LoopScenario === "stale-persist-view") {
+          sameCardAckedOption = input.optionId;
+          return { ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达" };
+        }
         if (l2AckCallCount === 1) {
           return {
             ok: true, acknowledged: true, deliveredToOrche: false,
@@ -1449,12 +1455,18 @@ function createFakeHub(options?: {
         return { ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达" };
       },
       mstarViewBridge: {
-        decide: async (request: { readonly bundle: string; readonly humanConfirmed?: boolean; readonly source?: string }) => {
+        decide: (request: { readonly bundle: string; readonly option?: string; readonly humanConfirmed?: boolean; readonly source?: string }) => {
           collabLog.set([
             ...collabLog(),
             `view-decide:${request.bundle}:${String(request.humanConfirmed)}:${String(request.source)}`,
+            ...(options.l2LoopScenario === "stale-persist-view" ? [`view-option:${request.option}`] : []),
           ]);
-          return { ok: true as const, data: { recorded: true } };
+          if (options.l2LoopScenario === "stale-persist-view") {
+            return new Promise<{ ok: true; data: { recorded: boolean } }>((resolve) => {
+              releaseStalePersistView = () => resolve({ ok: true, data: { recorded: true } });
+            });
+          }
+          return Promise.resolve({ ok: true as const, data: { recorded: true } });
         },
       },
     });
@@ -1727,6 +1739,14 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-l2-ack-retry", label: "拍重", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "deferred-retry" }) },
   { testID: "harness-l2-view-warn", label: "拍警", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "view-fail-delivered" }) },
   { testID: "harness-l2-same-card", label: "同卡", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "same-card-deferred" }) },
+  { testID: "harness-l2-stale-persist", label: "滞写", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "stale-persist-view" }) },
+  {
+    testID: "harness-l2-release-view", label: "放写",
+    onPress: () => {
+      releaseStalePersistView?.();
+      releaseStalePersistView = null;
+    },
+  },
   {
     testID: "harness-l2-ack-fail", label: "败回",
     onPress: () => {

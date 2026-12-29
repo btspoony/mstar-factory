@@ -2353,7 +2353,7 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
   expect(recordOptionIds).toEqual([]);
   expect(ackOptionIds).toEqual([]);
 
-  // Re-selection during recordDecision cancels the attempt before acknowledgeDecision.
+  // Re-selection during a non-persisting recordDecision still cancels before acknowledgeDecision.
   let stale = false;
   const inFlight = runL2ConfirmationAttempt({
     card,
@@ -2362,7 +2362,7 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
       recordOptionIds.push(request.optionId);
       recordStarted = true;
       await recordGate;
-      return { ok: true, connected: true, persisted: true, message: "" };
+      return { ok: true, connected: true, persisted: false, message: "" };
     },
     hub,
     isStale: () => stale,
@@ -2373,6 +2373,69 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
   expect(await inFlight).toBeNull();
   expect(recordOptionIds).toEqual(["approve"]);
   expect(ackOptionIds).toEqual([]);
+});
+
+test("runL2ConfirmationAttempt acks the persisted option when stale flips after recordDecision persisted", async () => {
+  const card: L2DecisionCardItem = {
+    id: "d-stale-persist",
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    bundle: "bundle-stale-persist",
+  };
+  const recordOptionIds: string[] = [];
+  const ackOptionIds: string[] = [];
+  let releaseRecord: () => void = () => {};
+  const recordGate = new Promise<void>((resolve) => { releaseRecord = resolve; });
+  let recordStarted = false;
+  let stale = false;
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: async (input: { readonly optionId: string }) => {
+      ackOptionIds.push(input.optionId);
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+
+  const inFlight = runL2ConfirmationAttempt({
+    card,
+    selection: "approve",
+    recordDecision: async (request) => {
+      recordOptionIds.push(request.optionId);
+      recordStarted = true;
+      await recordGate;
+      return { ok: true, connected: true, persisted: true, message: "已同步回写至 MStar View 决策记录。" };
+    },
+    hub,
+    isStale: () => stale,
+  });
+  while (!recordStarted) await Promise.resolve();
+  stale = true;
+  releaseRecord();
+  const reconciled = await inFlight;
+
+  // MStar View already holds approve: ack must converge on approve, never return null or ack a divergent option.
+  expect(reconciled).not.toBeNull();
+  expect(reconciled!.persistedStale).toBe(true);
+  expect(reconciled!.chosen).toBe("approve");
+  expect(reconciled!.synced).toBe(true);
+  expect(reconciled!.syncNote).toContain("MStar View");
+  expect(reconciled!.outcome.acknowledged).toBe(true);
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(ackOptionIds).toEqual(["approve"]);
 });
 
 test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {
@@ -2741,6 +2804,48 @@ test("QC2-W-003 same-card in-flight re-selection keeps failed attempt pending an
   const log = app.texts("id:probe-collab-log").join(" ");
   expect(log).not.toContain("ack:dec-l2-loop:hold:");
   expect(log.split(" ").filter((entry) => entry.startsWith("view-decide:"))).toHaveLength(2);
+  expectCleanCopy(app.texts());
+});
+
+test("L2 re-selection during MStar View persist reconciles persisted option without divergent ack/decide", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-stale-persist");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes("view-option:approve"),
+    { timeout: 10000 },
+  );
+
+  // Re-select hold while bridge.decide is still in flight, then let the MStar View write land.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(
+    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「同意发布」")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    { timeout: 10000 },
+  );
+  const notice = app.texts("id:hub-composer-status").join("");
+  expect(notice).toContain("在线看板已写入「同意发布」");
+  expect(notice).toContain("MStar View");
+
+  const log = app.texts("id:probe-collab-log").join(" ");
+  expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
+  expect(log).not.toContain("ack:dec-l2-loop:hold:");
+  expect(log.split(" ").filter((entry) => entry.startsWith("view-option:"))).toEqual(["view-option:approve"]);
   expectCleanCopy(app.texts());
 });
 
