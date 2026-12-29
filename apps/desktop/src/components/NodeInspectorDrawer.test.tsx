@@ -716,7 +716,7 @@ test("brief mention action requires a routable alias and never falls back to nod
   expectCleanCopy(app.texts());
 });
 
-test("identity and adopt request payloads carry factoryId only when a project is chosen", () => {
+test("identity and adopt request payloads send factoryId when bound and explicit empty clear when unbound", () => {
   const withProject = buildIdentityUpsertInput({
     actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-1",
   });
@@ -726,15 +726,16 @@ test("identity and adopt request payloads carry factoryId only when a project is
   const withoutProject = buildIdentityUpsertInput({
     actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: null,
   });
-  expect(withoutProject).toEqual({ actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹" });
-  expect("factoryId" in withoutProject).toBe(false);
+  expect(withoutProject).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "",
+  });
 
   expect(buildAdoptExternalInput({ address: "hc://x", alias: "ext", factoryId: "f-2" })).toEqual({
     address: "hc://x", alias: "ext", factoryId: "f-2",
   });
   const unboundAdopt = buildAdoptExternalInput({ address: "hc://x", factoryId: null });
-  expect(unboundAdopt).toEqual({ address: "hc://x" });
-  expect("factoryId" in unboundAdopt).toBe(false);
+  expect(unboundAdopt).toEqual({ address: "hc://x", factoryId: "" });
+  expect(buildAdoptExternalInput({ address: "hc://x", factoryId: "  " }).factoryId).toBe("");
 
   const choices = drawerFactoryChoices([{ id: "f-1", name: "一号项目" }], "f-1");
   expect(choices[0]).toEqual({ id: null, label: "不归属 / 未认领只读" });

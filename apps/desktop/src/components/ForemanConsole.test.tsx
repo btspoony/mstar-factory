@@ -1845,7 +1845,7 @@ test("alias mention falls back to existing chief send when hub lacks sendToAlias
   expect(app.shows("id:route-notice-direct")).toBe(false);
 });
 
-test("console identity and adopt handlers build hub requests with explicit factoryId only when provided", () => {
+test("console identity and adopt handlers build hub requests with explicit empty factoryId for unbind", () => {
   const withFactory = buildConsoleIdentityUpsertRequest(
     { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "f-9" },
     "hc://local/a-1",
@@ -1854,18 +1854,21 @@ test("console identity and adopt handlers build hub requests with explicit facto
     actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-9",
   });
   const withoutFactory = buildConsoleIdentityUpsertRequest(
-    { actorId: "a-1", alias: "lead", duty: "统筹" },
+    { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "" },
     "hc://local/a-1",
   );
-  expect(withoutFactory).toEqual({ actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹" });
-  expect("factoryId" in withoutFactory).toBe(false);
+  expect(withoutFactory).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "",
+  });
+  expect(
+    buildConsoleIdentityUpsertRequest({ actorId: "a-1", alias: "lead", duty: "统筹" }).factoryId,
+  ).toBe("");
 
   expect(buildConsoleAdoptExternalRequest({ address: "hc://x", alias: "ext", factoryId: "f-8" })).toEqual({
     address: "hc://x", alias: "ext", factoryId: "f-8",
   });
-  const unbound = buildConsoleAdoptExternalRequest({ address: "hc://x" });
-  expect(unbound).toEqual({ address: "hc://x" });
-  expect("factoryId" in unbound).toBe(false);
+  const unbound = buildConsoleAdoptExternalRequest({ address: "hc://x", factoryId: "" });
+  expect(unbound).toEqual({ address: "hc://x", factoryId: "" });
 
   const actor = (id: string, factoryId: string, kind: SceneActorIR["kind"], role: SceneActorIR["role"]): SceneActorIR => ({
     id, address: id, machineId: "local", factoryId, kind, role, title: id, statusSummary: "",
@@ -1890,6 +1893,10 @@ test("repos page binds directories to projects and canvas additively renders pro
   expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 目录");
 
   await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  // One click opens the draft for confirmation; it never auto-fills or launches immediately.
+  expect(app.value("id:hub-composer-input")).toBe("");
+  await app.press("id:repo-launch-confirm-factory-1");
   await app.waitUntil(
     () => app.value("id:hub-composer-input") === "新开工头推进项目「多目录项目」任务",
     { timeout: 10000 },
@@ -2155,6 +2162,19 @@ test("executeL2Confirmation calls acknowledgeDecision for scene decisions and ma
     retryable: true,
   });
 
+  const viewFailedDelivered = await executeL2Confirmation({
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => ({
+      ok: false, acknowledged: true, deliveredToOrche: true,
+      deliveryCode: "MSTAR_VIEW_DECIDE_FAILED", message: "view write failed",
+    }),
+  }, baseInput);
+  expect(viewFailedDelivered.acknowledged).toBe(true);
+  expect(viewFailedDelivered.feedback).toMatchObject({
+    state: "delivered", text: "已送达 @ops-lead", retryable: false,
+  });
+  expect(viewFailedDelivered.feedback?.warning).toContain("回写未成功");
+
   const failedByReceipt = await executeL2Confirmation({
     acknowledgeAlarm: () => true,
     acknowledgeDecision: async () => ({ ok: false, acknowledged: false, deliveredToOrche: false, message: "boom" }),
@@ -2275,6 +2295,156 @@ test("mixed alarm and outbox decisions share one pending count and drop only on 
   expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
   expect(app.shows("id:l2-record-d-full-1")).toBe(false);
   expect(app.shows("id:l2-retry-d-full-1")).toBe(true);
+});
+
+test("unbinding a project-bound terminal sends explicit factoryId clear and detaches snapshot binding", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-harness"), { timeout: 15000 });
+  await app.press("id:scene-actor-select-c-harness");
+  await app.waitUntil(
+    () => app.shows("id:identity-factory-c-f1") && app.shows("id:identity-save"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:identity-factory-c-f1")).toMatchObject({ selected: true });
+
+  await app.press("id:identity-factory-none");
+  await app.press("id:identity-save");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes('identity:c-harness:')
+      && app.texts("id:probe-collab-log").join(" ").includes('factoryId=""'),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => !app.shows("id:identity-factory-c-f1"), { timeout: 10000 });
+  expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain('factoryId=""');
+  expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("factoryId=omit");
+
+  // Adopting with 不归属 also forwards explicit clear factoryId="" to adoptExternalActor.
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes('adopt:harness:factoryId=""'),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("+ 新开工头 confirms owner-chosen directory and edited task through launchFactoryOrche", async () => {
+  const app = await openWide();
+  await app.press("id:harness-multi-repo-launch");
+  await app.waitUntil(() => app.shows("id:rail-item-repos"), { timeout: 15000 });
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("2 目录");
+
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("launch:");
+
+  await app.press("id:repo-launch-dir-factory-1-repo_beta");
+  expect(app.accessibility("id:repo-launch-dir-factory-1-repo_beta")).toMatchObject({ selected: true });
+  await app.clear("id:repo-launch-task-factory-1");
+  await app.paste("id:repo-launch-task-factory-1", { text: "推进双目录联调" });
+  await app.press("id:repo-launch-confirm-factory-1");
+
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes("launch:factory-1:repo_beta:推进双目录联调"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-project-notice").join("")).toContain("已发起新开工头请求");
+  expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("推进当前项目任务");
+});
+
+test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → delivered transitions and exact-bundle view confirm", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-ack-retry");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.enabled("id:l2-confirm-dec-l2-loop")).toBe(false);
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "已落账（对方接管中或未认领，暂缓发送）",
+    { timeout: 10000 },
+  );
+
+  // Deferred acknowledgement persists exact-bundle MStar View decision once and shows retry.
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("view-decide:bundle-exact-1:true:owner_click");
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(true);
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(true);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+
+  // Retry #1 fails acknowledgement: card must keep retry action and re-enter pending counts.
+  await showInAssistantStream(app, "l2-retry-dec-l2-loop");
+  await app.press("id:l2-retry-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "发送失败可重试",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(true);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("true");
+
+  // Retry #2 delivers to orche: banner reports 已送达 @ops-lead and retry affordance clears.
+  await showInAssistantStream(app, "l2-retry-dec-l2-loop");
+  await app.press("id:l2-retry-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "已送达 @ops-lead",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:rail-badge-canvas")).toBe(false);
+  expect(app.texts("id:hub-composer-status").join("")).toBe("已送达 @ops-lead");
+
+  // Request payload preserved across all three attempts; every local view write uses exact bundle + owner_click.
+  const log = app.texts("id:probe-collab-log").join(" ");
+  expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#3");
+  const viewWrites = log.split(" ").filter((entry) => entry.startsWith("view-decide:"));
+  expect(viewWrites.length).toBeGreaterThan(0);
+  expect(viewWrites.every((entry) => entry === "view-decide:bundle-exact-1:true:owner_click")).toBe(true);
+  expectCleanCopy(app.texts());
+});
+
+test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and independent warning without retry-send", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-view-warn");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "已送达 @ops-lead",
+    { timeout: 10000 },
+  );
+
+  expect(app.texts("id:l2-feedback-text-dec-l2-loop").join("")).not.toContain("暂缓发送");
+  expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).toContain("在线看板回写未成功");
+  expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).not.toContain("MStar View");
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:rail-badge-canvas")).toBe(false);
+
+  // Detail mode surfaces the raw MStar View warning + receipt code.
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await showInAssistantStream(app, "l2-feedback-warning-dec-l2-loop");
+  expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).toContain("MStar View");
+  expectCleanCopy(app.texts());
 });
 
 test("chief quick chips answer from real scenario data without sending fake turns and show honest dispatch receipts", async () => {

@@ -140,10 +140,46 @@ test("new-project failure and missing launch capability report honestly without 
   expect(app.count("id:repo-project-counts-factory-1")).toBe(1);
 
   await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  // Opening the draft never fires launch by itself and reports no fake launch failure/success yet.
+  expect(app.texts("id:repo-project-notice").join("")).not.toContain("一键新开工头暂不可用");
+  expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
+  await app.press("id:repo-launch-confirm-factory-1");
   await app.waitUntil(
     () => app.texts("id:repo-project-notice").join("").includes("一键新开工头暂不可用"),
     { timeout: 10000 },
   );
   expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 工头");
   expect(FORBIDDEN_COPY.every((word) => !app.texts().join("\n").includes(word))).toBe(true);
+});
+
+test("+ 新开工头 opens editable task and target directory draft and requires confirmation", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  await fillAndAttach(app, "/tmp/alpha");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  await fillAndAttach(app, "/tmp/beta");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
+
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  // Default target directory is explicit and switchable; nothing launched on one click.
+  expect(app.accessibility("id:repo-launch-dir-factory-1-repo_alpha")).toMatchObject({ selected: true });
+  expect(app.accessibility("id:repo-launch-dir-factory-1-repo_beta")).toMatchObject({ selected: false });
+  expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
+
+  await app.press("id:repo-launch-dir-factory-1-repo_beta");
+  expect(app.accessibility("id:repo-launch-dir-factory-1-repo_beta")).toMatchObject({ selected: true });
+  expect(app.accessibility("id:repo-launch-dir-factory-1-repo_alpha")).toMatchObject({ selected: false });
+
+  // Owner can edit task text; empty task disables confirm until filled.
+  await app.clear("id:repo-launch-task-factory-1");
+  expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(false);
+  await app.paste("id:repo-launch-task-factory-1", { text: "联调 beta 分支验收" });
+  expect(app.value("id:repo-launch-task-factory-1")).toBe("联调 beta 分支验收");
+  expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(true);
+
+  await app.press("id:repo-launch-cancel-factory-1");
+  await app.waitUntil(() => !app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
 });

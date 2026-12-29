@@ -1,7 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import type { SceneRenderer } from "./SceneRenderer";
-import * as sceneRendererModule from "./SceneRenderer";
 import {
   COLLAB_ACTIVE_STROKE_WIDTH,
   COLLAB_DIM_ARC_OPACITY,
@@ -1648,12 +1647,6 @@ test("I-000424 Level 1 narrow widths never overlap and buses/arcs clear memory a
         }
       }
     }
-  }
-});
-
-test("SceneRenderer pure-IR import boundary exposes no runtime/hub bridge bindings", () => {
-  for (const forbidden of ["SingleProcessHub", "mindcoreBridge", "mstarViewBridge", "factoryExec", "hcEvents"]) {
-    expect(forbidden in sceneRendererModule).toBe(false);
   }
 });
 

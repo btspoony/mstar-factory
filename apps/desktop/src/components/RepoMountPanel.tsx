@@ -83,6 +83,11 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const projectNotice = signal<string | null>(null);
   const creatingProject = signal(false);
   const launchingFactoryId = signal<string | null>(null);
+  const launchDraft = signal<{
+    readonly factoryId: string;
+    readonly repoHandle: string | null;
+    readonly task: string;
+  } | null>(null);
   const localFactories = signal<readonly { readonly id: string; readonly name: string }[]>([]);
 
   const allFactories = (): readonly { readonly id: string; readonly name: string }[] => {
@@ -122,6 +127,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       projectNotice.set(null);
       creatingProject.set(false);
       launchingFactoryId.set(null);
+      launchDraft.set(null);
       localFactories.set([]);
       repos.set(hub?.listMountedRepos?.() ?? []);
     });
@@ -232,8 +238,27 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     }
   };
 
-  const launchOrche = async (factoryId: string, repoHandle?: string): Promise<void> => {
+  const openLaunchDraft = (group: RepoProjectGroup): void => {
+    projectNotice.set(null);
+    const current = launchDraft();
+    launchDraft.set(
+      current?.factoryId === group.factoryId
+        ? current
+        : {
+            factoryId: group.factoryId,
+            repoHandle: group.repos[0]?.repoHandle ?? null,
+            task: `新开工头推进项目「${group.factoryName}」任务`,
+          },
+    );
+  };
+
+  const launchOrche = async (factoryId: string, repoHandle: string | undefined, task: string): Promise<void> => {
     if (launchingFactoryId() !== null) return;
+    const trimmedTask = task.trim();
+    if (trimmedTask === "") {
+      projectNotice.set("请先填写开工任务内容");
+      return;
+    }
     const hub = props.hub;
     const launch = hub ? (hub as unknown as SceneHubV08Extensions).launchFactoryOrche : undefined;
     if (typeof launch !== "function") {
@@ -251,16 +276,91 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       const result = await launch.call(hub, {
         factoryId: factoryId as FactoryId,
         ...(repoHandle !== undefined ? { repoHandle } : {}),
-        task: "推进当前项目任务",
+        task: trimmedTask,
       });
       if (props.hub !== hub) return;
       const failure = explicitLaunchFailure(result);
       projectNotice.set(failure ?? "已发起新开工头请求，工头上线进度请在画布确认");
+      if (failure === null) launchDraft.set(null);
     } catch {
       projectNotice.set("新开工头请求失败，请稍后重试");
     } finally {
       launchingFactoryId.set(null);
     }
+  };
+
+  const renderLaunchDraft = (group: RepoProjectGroup) => {
+    const draft = launchDraft();
+    if (draft === null || draft.factoryId !== group.factoryId) return null;
+    return (
+      <View
+        testID={`repo-launch-draft-${group.factoryId}`}
+        class="gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised p-3"
+      >
+        <Text class="text-(length:--text-label) font-semibold text-ink">确认新开工头任务与目录</Text>
+        {group.repos.length > 0 ? (
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Text class="text-(length:--text-label) text-ink-dim">目标目录</Text>
+            {group.repos.map((repo) => {
+              const isTarget = () => launchDraft()?.repoHandle === repo.repoHandle;
+              return (
+                <Button
+                  testID={`repo-launch-dir-${group.factoryId}-${repo.repoHandle}`}
+                  accessibilityState={{ selected: isTarget() }}
+                  onPress={() => {
+                    const current = launchDraft();
+                    if (current !== null) launchDraft.set({ ...current, repoHandle: repo.repoHandle });
+                  }}
+                  class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
+                    isTarget() ? "border-accent bg-bubble" : "border-edge bg-surface"
+                  }`}
+                >
+                  <Text class={`text-(length:--text-label) ${isTarget() ? "font-semibold text-accent" : "text-ink-dim"}`}>
+                    {repo.displayName}
+                  </Text>
+                </Button>
+              );
+            })}
+          </View>
+        ) : (
+          <Text class="text-(length:--text-label) text-ink-dim">未挂载目录，将按项目级工头发起</Text>
+        )}
+        <Input
+          testID={`repo-launch-task-${group.factoryId}`}
+          accessibilityLabel="新开工头任务"
+          value={draft.task}
+          placeholder="输入工头要推进的任务"
+          onChange={(event) => {
+            const current = launchDraft();
+            if (current !== null) launchDraft.set({ ...current, task: event.value });
+          }}
+          class={`min-h-8 min-w-0 rounded-(--radius-sm) border border-edge-strong bg-surface px-2 py-1 text-(length:--text-label) text-ink ${focusRing}`}
+        />
+        <View class="flex-row items-center gap-2">
+          <Button
+            testID={`repo-launch-confirm-${group.factoryId}`}
+            disabled={launchingFactoryId() !== null || draft.task.trim() === ""}
+            onPress={() => {
+              const current = launchDraft();
+              if (current === null) return;
+              void launchOrche(current.factoryId, current.repoHandle ?? undefined, current.task);
+            }}
+            class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+              {launchingFactoryId() === group.factoryId ? "发起中..." : "确认开工"}
+            </Text>
+          </Button>
+          <Button
+            testID={`repo-launch-cancel-${group.factoryId}`}
+            onPress={() => launchDraft.set(null)}
+            class={secondaryButton}
+          >
+            <Text class="text-(length:--text-label) text-ink">取消</Text>
+          </Button>
+        </View>
+      </View>
+    );
   };
 
   const renderRepoRow = (repo: AttachedRepo) => (
@@ -467,14 +567,13 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                   <Button
                     testID={`repo-launch-orche-${group.factoryId}`}
                     disabled={launchingFactoryId() !== null}
-                    onPress={() => void launchOrche(group.factoryId, group.repos[0]?.repoHandle)}
+                    onPress={() => openLaunchDraft(group)}
                     class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
                   >
-                    <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                      {launchingFactoryId() === group.factoryId ? "发起中..." : "+ 新开工头"}
-                    </Text>
+                    <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新开工头</Text>
                   </Button>
                 </View>
+                {renderLaunchDraft(group)}
                 {group.repos.length > 0 ? group.repos.map((repo) => renderRepoRow(repo)) : null}
               </View>
             ))}

@@ -287,7 +287,7 @@ export function buildConsoleIdentityUpsertRequest(
     ...(address ? { address } : {}),
     alias: input.alias,
     duty: input.duty,
-    ...(input.factoryId !== undefined ? { factoryId: input.factoryId } : {}),
+    factoryId: input.factoryId !== undefined && input.factoryId.trim() !== "" ? input.factoryId : "",
   };
 }
 
@@ -301,7 +301,7 @@ export function buildConsoleAdoptExternalRequest(input: {
     address: input.address,
     ...(input.alias !== undefined ? { alias: input.alias } : {}),
     ...(input.duty !== undefined ? { duty: input.duty } : {}),
-    ...(input.factoryId !== undefined ? { factoryId: input.factoryId } : {}),
+    factoryId: input.factoryId !== undefined && input.factoryId.trim() !== "" ? input.factoryId : "",
   };
 }
 
@@ -2248,6 +2248,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         composerStatus.set("已确认处理，提醒角标已同步清除");
       }
     } else {
+      if (deliveryRetryOnly) {
+        const nextResolved = { ...l2Resolved() };
+        delete nextResolved[card.id];
+        l2Resolved.set(nextResolved);
+        l2Selections.set({ ...l2Selections(), [card.id]: chosen });
+      }
       composerStatus.set(outcome.feedback?.text ?? "发送失败可重试");
     }
     await loadSnapshot(hub, isDisposed);
@@ -3787,12 +3793,27 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const scopes = memoryScopes();
     const rawScope = memoryScope();
     const scopeId = inDrawer && rawScope === "all" ? (scopes[0]?.id ?? "all") : rawScope;
+    const memories = sceneIr().memories;
+    const sceneMemory =
+      scopeId === "all"
+        ? (memories.find((memory) => memory.scope === "hub") ?? memories[0])
+        : scopeId === "hub"
+          ? memories.find((memory) => memory.scope === "hub")
+          : memories.find((memory) => memory.scope === "factory" && memory.factoryId === scopeId);
     return {
       scopeId,
       scopes,
       items: memoryItems(),
       inDrawer,
       actionNotice: inspectorActionNotice(),
+      detailMode: detailMode(),
+      ...(sceneMemory !== undefined ? { mindcoreLiveConnected: sceneMemory.liveConnected } : {}),
+      ...(sceneMemory?.mcpBinaryAvailable !== undefined
+        ? { mcpBinaryAvailable: sceneMemory.mcpBinaryAvailable }
+        : {}),
+      ...(sceneMemory?.mcpCommandHint !== undefined
+        ? { mcpCommandHint: sceneMemory.mcpCommandHint }
+        : {}),
       onScopeChange: (nextScope) => memoryScope.set(nextScope),
       onKeep: (item) => void handleReviewCandidate(item.scopeId, item.id, "promote"),
       onIgnore: (item) => void handleReviewCandidate(item.scopeId, item.id, "drop"),

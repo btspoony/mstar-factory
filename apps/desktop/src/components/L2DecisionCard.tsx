@@ -100,10 +100,15 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
         <Text testID={`l2-feedback-text-${props.card.id}`} class={`text-(length:--text-label) font-semibold ${toneText}`}>
           {fb.text}
         </Text>
+        {fb.warning !== undefined ? (
+          <Text testID={`l2-feedback-warning-${props.card.id}`} class="text-(length:--text-label) text-warn">
+            {displayText(fb.warning)}
+          </Text>
+        ) : null}
         {detailMode() && fb.code !== undefined ? (
           <Text class="text-(length:--text-label) text-ink-faint">{fb.code}</Text>
         ) : null}
-        {fb.retryable && fb.state === "deferred" ? (
+        {fb.retryable && (isResolved() || fb.state === "deferred") ? (
           <Button
             testID={`l2-retry-${props.card.id}`}
             onPress={retry}

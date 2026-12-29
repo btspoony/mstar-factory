@@ -218,6 +218,7 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
       {
         scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.4.0", rev: 12,
         rememberedCount: 8, pendingCount: 2, notes: ["喜欢简洁排版"], liveConnected: true,
+        mcpBinaryAvailable: true, mcpCommandHint: "mstar-factory-mind --stdio --factory factory-1",
         candidates: [
           { id: "mc-full-1", scope: "factory", factoryId: "factory-1", summary: "偏好留白多一点", kind: "preference", principal: "owner", source: "capture", status: "pending" },
         ],
@@ -225,6 +226,7 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
       {
         scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.4.0", rev: 7,
         rememberedCount: 5, pendingCount: 1, notes: ["先给结论和效果"], liveConnected: true,
+        mcpBinaryAvailable: false,
         candidates: [
           { id: "mc-full-2", scope: "factory", factoryId: "factory-2", summary: "预览链接优先给局域网直连", kind: "preference", principal: "owner", source: "capture", status: "pending" },
         ],
@@ -529,6 +531,9 @@ function createFakeHub(options?: {
   readonly withSubPortOrderings?: boolean;
   readonly withoutAliasActorId?: string;
   readonly withV08ThemeSnapshot?: boolean;
+  readonly withMultiRepoLaunch?: boolean;
+  readonly withL2LoopSnapshot?: boolean;
+  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered";
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -701,9 +706,23 @@ function createFakeHub(options?: {
   };
 
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  let cHarnessFactoryId: string | undefined = "c-f1";
+  let l2AckCallCount = 0;
   if (options?.withV08ThemeSnapshot === true) {
     factories.push({ id: "fac-v08" as FactoryId, name: "指挥闭环项目", charterPath: null, runState: "running" });
     factoryCounter = 1;
+  }
+  if (options?.withMultiRepoLaunch === true || options?.withL2LoopSnapshot === true) {
+    factories.push({ id: "factory-1" as FactoryId, name: "多目录开工项目", charterPath: null, runState: "running" });
+    factoryCounter = 1;
+  }
+  if (options?.withMultiRepoLaunch === true) {
+    mountedRepos.push(
+      { repoHandle: "repo_alpha", displayName: "alpha", defaultBranch: "main", headCommit: "111122223333", ignoresMstar: true },
+      { repoHandle: "repo_beta", displayName: "beta", defaultBranch: "feat/ui", headCommit: "444455556666", ignoresMstar: true },
+    );
+    repoBindings.set("repo_alpha", "factory-1" as FactoryId);
+    repoBindings.set("repo_beta", "factory-1" as FactoryId);
   }
   if (options?.withFullP2Console === true) {
     factories.push(
@@ -1122,10 +1141,38 @@ function createFakeHub(options?: {
     const omitId = options.withoutAliasActorId;
     getSceneSnapshot = async () => {
       const ir = buildCollabAliasConsoleSceneIR();
-      return omitId === undefined
-        ? ir
-        : { ...ir, actors: ir.actors.map((actor) => (actor.id === omitId ? { ...actor, alias: undefined } : actor)) };
+      return {
+        ...ir,
+        actors: ir.actors.map((actor) => {
+          const base = omitId !== undefined && actor.id === omitId ? { ...actor, alias: undefined } : actor;
+          return actor.id === "c-harness"
+            ? { ...base, ...(cHarnessFactoryId !== undefined ? { factoryId: cHarnessFactoryId } : {}) }
+            : base;
+        }),
+      };
     };
+  } else if (options?.withL2LoopSnapshot === true) {
+    getSceneSnapshot = async () => ({
+      schemaVersion: 1, generatedAtMs: Date.now(),
+      machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+      factories: [{
+        id: "factory-1", name: "多目录开工项目", repoHandle: "repo_alpha", repoDisplayName: "alpha",
+        activeActorCount: 1, pendingDecisionCount: 1, takingOverCount: 0,
+      }],
+      actors: [{
+        id: "actor-ops", address: "local/ops-lead", machineId: "local", factoryId: "factory-1",
+        kind: "managed_orche", role: "orche", title: "发布工头", statusSummary: "等待拍板",
+        alias: "ops-lead", state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+      }],
+      decisions: [{
+        id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
+        title: "确认发布窗口拍板", summary: "是否按方案发布",
+        options: [{ id: "approve", label: "同意发布" }], createdMs: P2_CONSOLE_NOW,
+        source: "outbox", targetAlias: "ops-lead", bundleId: "bundle-exact-1", key: "release-key", revision: 2,
+      }],
+      memories: [],
+      summary: { activeFactories: 1, runningActors: 1, externalActors: 0, pendingDecisions: 1, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+    });
   } else if (options?.withDecisionSceneSnapshot === true) {
     getSceneSnapshot = async () => ({
       schemaVersion: 1, generatedAtMs: Date.now(), machines: [], factories: [], actors: [],
@@ -1216,7 +1263,8 @@ function createFakeHub(options?: {
     options?.withSubPortOrderings === true ||
     options?.withDecisionSceneSnapshot === true ||
     options?.withTakeoverSnapshot === true ||
-    options?.withV08ThemeSnapshot === true
+    options?.withV08ThemeSnapshot === true ||
+    options?.withL2LoopSnapshot === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
             sceneListeners.add(listener);
@@ -1280,20 +1328,34 @@ function createFakeHub(options?: {
           },
         };
       },
-      adoptExternalActor: async (input: { readonly address: string; readonly alias?: string }) => {
+      adoptExternalActor: async (input: {
+        readonly address: string;
+        readonly alias?: string;
+        readonly factoryId?: string;
+      }) => {
         const alias = input.alias ?? input.address;
         adoptedAliases.add(alias);
-        collabLog.set([...collabLog(), `adopt:${alias}`]);
+        if (input.factoryId !== undefined) {
+          cHarnessFactoryId = input.factoryId.trim() === "" ? undefined : input.factoryId;
+        }
+        collabLog.set([
+          ...collabLog(),
+          `adopt:${alias}:factoryId=${input.factoryId === undefined ? "omit" : JSON.stringify(input.factoryId)}`,
+        ]);
         return { ok: true as const, message: "已认领" };
       },
       upsertActorIdentity: async (input: {
         readonly actorId?: string;
         readonly alias?: string;
         readonly duty?: string;
+        readonly factoryId?: string;
       }) => {
+        if (input.actorId === "c-harness" && input.factoryId !== undefined) {
+          cHarnessFactoryId = input.factoryId.trim() === "" ? undefined : input.factoryId;
+        }
         collabLog.set([
           ...collabLog(),
-          `identity:${input.actorId ?? ""}:${input.alias ?? ""}:${input.duty ?? ""}`,
+          `identity:${input.actorId ?? ""}:${input.alias ?? ""}:${input.duty ?? ""}:factoryId=${input.factoryId === undefined ? "omit" : JSON.stringify(input.factoryId)}`,
         ]);
         return { ok: true as const, message: "已保存身份" };
       },
@@ -1312,6 +1374,61 @@ function createFakeHub(options?: {
         collabHcLabelSync = enabled;
         collabLog.set([...collabLog(), `hc-sync:${String(enabled)}`]);
         return enabled;
+      },
+    });
+  }
+  if (options?.withMultiRepoLaunch === true) {
+    Object.assign(hub, {
+      launchFactoryOrche: async (input: { readonly factoryId: FactoryId; readonly repoHandle?: string; readonly task: string }) => {
+        collabLog.set([
+          ...collabLog(),
+          `launch:${input.factoryId}:${input.repoHandle ?? "none"}:${input.task}`,
+        ]);
+        return { ok: true as const, status: "started" };
+      },
+    });
+  }
+  if (options?.withL2LoopSnapshot === true) {
+    Object.assign(hub, {
+      acknowledgeDecision: async (input: {
+        readonly decisionId: string;
+        readonly optionId: string;
+        readonly source: "outbox" | "alarm" | "mstar_view";
+        readonly targetActorId?: string;
+      }) => {
+        l2AckCallCount += 1;
+        collabLog.set([
+          ...collabLog(),
+          `ack:${input.decisionId}:${input.optionId}:${input.source}:${input.targetActorId ?? "none"}#${l2AckCallCount}`,
+        ]);
+        if (options.l2LoopScenario === "view-fail-delivered") {
+          return {
+            ok: false, acknowledged: true, deliveredToOrche: true,
+            deliveryCode: "MSTAR_VIEW_DECIDE_FAILED", message: "已落账并送达；MStar View 回写失败",
+          };
+        }
+        if (l2AckCallCount === 1) {
+          return {
+            ok: true, acknowledged: true, deliveredToOrche: false,
+            deliveryCode: "TAKING_OVER", message: "已落账；接管中暂缓发送",
+          };
+        }
+        if (l2AckCallCount === 2) {
+          return {
+            ok: false, acknowledged: false, deliveredToOrche: false,
+            deliveryCode: "IO_FAILED", message: "回流消息发送失败",
+          };
+        }
+        return { ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达" };
+      },
+      mstarViewBridge: {
+        decide: async (request: { readonly bundle: string; readonly humanConfirmed?: boolean; readonly source?: string }) => {
+          collabLog.set([
+            ...collabLog(),
+            `view-decide:${request.bundle}:${String(request.humanConfirmed)}:${String(request.source)}`,
+          ]);
+          return { ok: true as const, data: { recorded: true } };
+        },
       },
     });
   }
@@ -1381,9 +1498,7 @@ const baseTestPorts = createDefaultV3Ports({
 
 const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
   const hubPortsByHub = new WeakMap<SingleProcessHub, V3UiPorts>();
-  const hubAwareMindcore = (): V3UiPorts["mindcore"] => {
-    const hub = liveHub();
-    if (hub === null) return baseTestPorts.mindcore;
+  const hubPortsFor = (hub: SingleProcessHub): V3UiPorts => {
     let hubPorts = hubPortsByHub.get(hub);
     if (hubPorts === undefined) {
       hubPorts = createDefaultV3Ports({
@@ -1393,7 +1508,11 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
       });
       hubPortsByHub.set(hub, hubPorts);
     }
-    return hubPorts.mindcore;
+    return hubPorts;
+  };
+  const hubAwareMindcore = (): V3UiPorts["mindcore"] => {
+    const hub = liveHub();
+    return hub === null ? baseTestPorts.mindcore : hubPortsFor(hub).mindcore;
   };
   const base: V3UiPorts = {
     ...baseTestPorts,
@@ -1411,7 +1530,12 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
           message: "预览链接已就绪",
         };
       },
-      recordDecision: (request) => baseTestPorts.mstarView.recordDecision(request),
+      recordDecision: (request) => {
+        const hub = liveHub();
+        return hub === null
+          ? baseTestPorts.mstarView.recordDecision(request)
+          : hubPortsFor(hub).mstarView.recordDecision(request);
+      },
     },
     herdr: {
       focus: async (request) => {
@@ -1572,6 +1696,9 @@ const HARNESS_BUTTONS: readonly {
     },
   },
   { testID: "harness-scene-decision-hub", label: "决", onPress: () => switchHub({ withDecisionSceneSnapshot: true }, "快照决策工厂") },
+  { testID: "harness-multi-repo-launch", label: "多工", onPress: () => switchHub({ withMultiRepoLaunch: true }) },
+  { testID: "harness-l2-ack-retry", label: "拍重", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "deferred-retry" }) },
+  { testID: "harness-l2-view-warn", label: "拍警", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "view-fail-delivered" }) },
   {
     testID: "harness-emit-collab", label: "协",
     onPress: () => {

@@ -337,6 +337,7 @@ export interface L2DeliveryFeedback {
   readonly retryable: boolean;
   readonly optionId: string;
   readonly code?: string;
+  readonly warning?: string;
 }
 
 /** Maps acknowledgeDecision's receipt into the honest three-state owner feedback. */
@@ -351,14 +352,18 @@ export function l2FeedbackFromAcknowledgeResult(
   targetAlias?: string,
 ): L2DeliveryFeedback {
   const code = result.deliveryCode !== undefined && result.deliveryCode.trim() !== "" ? result.deliveryCode : undefined;
-  if (result.ok && result.acknowledged && result.deliveredToOrche) {
+  if (result.acknowledged && result.deliveredToOrche) {
     const bare = (targetAlias ?? "").trim().replace(/^@+/, "");
+    const viewFailed = !result.ok || code === "MSTAR_VIEW_DECIDE_FAILED";
     return {
       state: "delivered",
       text: bare !== "" ? `已送达 @${bare}` : "已送达目标工头",
       retryable: false,
       optionId,
       ...(code !== undefined ? { code } : {}),
+      ...(viewFailed
+        ? { warning: "已送达工头，但MStar View回写未成功，请核对在线看板记录" }
+        : {}),
     };
   }
   if (result.acknowledged) {
@@ -368,6 +373,9 @@ export function l2FeedbackFromAcknowledgeResult(
       retryable: true,
       optionId,
       ...(code !== undefined ? { code } : {}),
+      ...(code === "MSTAR_VIEW_DECIDE_FAILED"
+        ? { warning: "MStar View回写未成功，请核对在线看板记录" }
+        : {}),
     };
   }
   return {
@@ -769,7 +777,8 @@ export function projectL2Cards(
 /**
  * Unified L2 projection merging factory `alarms` and hub `sceneDecisions` by `id`.
  * Alarm cards keep their existing projection (`source: "alarm"`); scene decision
- * cards preserve `source`/`targetAlias`/`options` without fabricating `bundleId`/`prRef`.
+ * cards preserve `source`/`targetAlias`/`options` and pass exact `bundleId` through
+ * as `bundle` without fabricating it when absent. `prRef` is not fabricated.
  * Strictly zero preselection: `selectedOptionId` is null unless explicitly chosen.
  */
 export function projectUnifiedL2Cards(
@@ -851,6 +860,7 @@ export function projectUnifiedL2Cards(
       ...(decision.actorId !== undefined ? { targetActorId: decision.actorId } : {}),
       ...(decision.key !== undefined ? { decisionKey: decision.key } : {}),
       ...(decision.revision !== undefined ? { revision: decision.revision } : {}),
+      ...(decision.bundleId !== undefined ? { bundle: decision.bundleId } : {}),
       ...(deliveryFeedback[decision.id] !== undefined ? { deliveryFeedback: deliveryFeedback[decision.id] } : {}),
     });
   }

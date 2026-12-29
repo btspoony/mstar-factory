@@ -294,7 +294,7 @@ test("memoryMcpStatusText reports ready, unavailable and unknown states honestly
   expect(memoryMcpStatusText(undefined)).not.toContain("可用");
 });
 
-test("MemoryPanel shows denoise rule, Mindcore 0.4.0 in expert mode and honest MCP absence without fabrication", async () => {
+test("MemoryPanel full page wires real MCP three states and command hints per scope, and keeps drawer wiring", async () => {
   const app = await open(ENTRY, {
     ...WIDE,
     storage: { "mstar.p2.fullConsoleCapture": "1" },
@@ -306,15 +306,40 @@ test("MemoryPanel shows denoise rule, Mindcore 0.4.0 in expert mode and honest M
 
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });
-  const bossTexts = app.texts("id:memory-panel").join("\n");
-  expect(bossTexts).toContain("已去噪：仅沉淀规矩/决定/纠偏");
-  expect(bossTexts).toContain("0.4.0");
-  expect(bossTexts).toContain("mstar-factory-mind MCP：状态未提供");
-  expect(bossTexts).toContain("stdio 接入命令未提供");
-  expect(bossTexts).not.toContain("mstar-factory-mind MCP：可用");
+  expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("0.4.0");
+
+  // Scope factory-1: binary ready + real command hint + live connection from sceneIr().memories.
+  await app.press("id:memory-scope-factory-1");
+  await app.waitUntil(
+    () => app.accessibility("id:memory-scope-factory-1")?.selected === true,
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-mcp-status").join("\n")).toBe("mstar-factory-mind MCP：可用（stdio）");
+  expect(app.texts("id:memory-mcp-hint").join("\n")).toBe("mstar-factory-mind --stdio --factory factory-1");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("实时已连接");
+
+  // Scope factory-2: binary unavailable -> 未就绪, never 可用.
+  await app.press("id:memory-scope-factory-2");
+  await app.waitUntil(
+    () => app.accessibility("id:memory-scope-factory-2")?.selected === true,
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-mcp-status").join("\n")).toBe("mstar-factory-mind MCP：未就绪");
+  expect(app.texts("id:memory-mcp-status").join("\n")).not.toContain("可用");
+  expect(app.texts("id:memory-mcp-hint").join("\n")).toBe("stdio 接入命令未提供");
+
+  // Hub scope omits mcpBinaryAvailable in IR -> honest 状态未提供 third state.
+  await app.press("id:memory-scope-hub");
+  await app.waitUntil(
+    () => app.accessibility("id:memory-scope-hub")?.selected === true,
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-mcp-status").join("\n")).toBe("mstar-factory-mind MCP：状态未提供");
   // Layer 1 boss surface keeps raw Mindcore jargon out (shared console contract).
   expect(app.texts().join("\n")).not.toContain("Mindcore");
 
+  await app.press("id:memory-scope-factory-1");
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
   await app.press("id:rail-item-canvas");

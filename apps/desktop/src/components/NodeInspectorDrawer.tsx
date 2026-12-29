@@ -259,7 +259,7 @@ export function buildIdentityUpsertInput(input: {
     ...(input.address !== undefined ? { address: input.address } : {}),
     alias: input.alias,
     duty: input.duty,
-    ...(input.factoryId !== null && input.factoryId.trim() !== "" ? { factoryId: input.factoryId } : {}),
+    factoryId: input.factoryId !== null && input.factoryId.trim() !== "" ? input.factoryId : "",
   };
 }
 
@@ -273,7 +273,7 @@ export function buildAdoptExternalInput(input: {
     address: input.address,
     ...(input.alias !== undefined && input.alias !== "" ? { alias: input.alias } : {}),
     ...(input.duty !== undefined && input.duty !== "" ? { duty: input.duty } : {}),
-    ...(input.factoryId !== null && input.factoryId.trim() !== "" ? { factoryId: input.factoryId } : {}),
+    factoryId: input.factoryId !== null && input.factoryId.trim() !== "" ? input.factoryId : "",
   };
 }
 
@@ -735,7 +735,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           actorId,
           alias,
           duty,
-          ...(request.factoryId !== undefined ? { factoryId: request.factoryId } : {}),
+          factoryId: request.factoryId ?? "",
         });
       } else if (typeof upsert === "function" && hub !== null) {
         const result = await upsert.call(hub, request);

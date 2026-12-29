@@ -546,12 +546,13 @@ test("projectUnifiedL2Cards merges alarms and scene decisions by id with zero pr
     { id: "approve", label: "同意合并", detail: "将创建合并提交" },
     { id: "reject", label: "驳回修改", detail: "" },
   ]);
-  expect("bundle" in outboxCard).toBe(false);
+  expect(outboxCard.bundle).toBe("bundle-123");
   expect("prRef" in outboxCard).toBe(false);
 
   const viewCard = initial.find((card) => card.id === "d-view")!;
   expect(viewCard).toMatchObject({ source: "mstar_view", title: "确认视图发布窗口" });
   expect(viewCard.targetAlias).toBeUndefined();
+  expect("bundle" in viewCard).toBe(false);
   const selfDeduped = initial.find((card) => card.id === "d-dup-self")!;
   expect(selfDeduped.title).toBe("第一条同 id 决策");
   expect(selfDeduped.source).toBe("outbox");
@@ -1331,6 +1332,25 @@ test("l2FeedbackFromAcknowledgeResult maps the three honest states and never fak
   );
   expect(delivered).toMatchObject({ state: "delivered", text: "已送达 @ops-lead", retryable: false, optionId: "approve" });
 
+  expect(delivered.warning).toBeUndefined();
+
+  const deliveredWithViewFailure = l2FeedbackFromAcknowledgeResult(
+    { ok: false, acknowledged: true, deliveredToOrche: true, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" },
+    "approve",
+    "@ops-lead",
+  );
+  expect(deliveredWithViewFailure).toMatchObject({
+    state: "delivered",
+    text: "已送达 @ops-lead",
+    retryable: false,
+    optionId: "approve",
+    code: "MSTAR_VIEW_DECIDE_FAILED",
+  });
+  expect(deliveredWithViewFailure.warning).toContain("MStar View");
+  expect(deliveredWithViewFailure.warning).toContain("回写未成功");
+  expect(deliveredWithViewFailure.text).not.toContain("暂缓");
+  expect(findForbiddenUiCopy(deliveredWithViewFailure.warning ?? "")).toEqual([]);
+
   const deferred = l2FeedbackFromAcknowledgeResult(
     { ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "TAKING_OVER" },
     "approve",
@@ -1342,6 +1362,7 @@ test("l2FeedbackFromAcknowledgeResult maps the three honest states and never fak
     retryable: true,
     code: "TAKING_OVER",
   });
+  expect(deferred.warning).toBeUndefined();
 
   for (const failedResult of [
     { ok: false, acknowledged: false, deliveredToOrche: false },
