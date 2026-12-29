@@ -56,6 +56,7 @@ import type {
   MindcoreListCandidatesRequest,
   MindcoreMindInfo,
   MindcoreResult,
+  MindcoreRunContributions,
 } from "../../../packages/hub/src/mindcore-port.ts";
 import { factoryPaths } from "./app-data";
 import { createDefaultV3Ports } from "./console-state-ports";
@@ -3121,6 +3122,8 @@ function fakeMindcoreHandle(
     readonly absorb?: MindcoreHandlePort["absorb"];
     readonly adopt?: MindcoreHandlePort["adopt"];
     readonly ingestStep?: MindcoreHandlePort["ingestStep"];
+    readonly ingestStatus?: MindcoreHandlePort["ingestStatus"];
+    readonly runContributions?: MindcoreHandlePort["runContributions"];
     readonly ingestAnswer?: MindcoreHandlePort["ingestAnswer"];
     readonly issueGrant?: MindcoreHandlePort["issueGrant"];
     readonly listGrants?: MindcoreHandlePort["listGrants"];
@@ -3224,8 +3227,14 @@ function fakeMindcoreHandle(
       calls.push({ method: "ingestAnswer", args: [runId, reply] });
       return options.ingestAnswer ? options.ingestAnswer(runId, reply) : unsupported();
     },
-    ingestStatus: unsupported,
-    runContributions: unsupported,
+    async ingestStatus(runId) {
+      calls.push({ method: "ingestStatus", args: [runId] });
+      return options.ingestStatus ? options.ingestStatus(runId) : unsupported();
+    },
+    async runContributions(runId) {
+      calls.push({ method: "runContributions", args: [runId] });
+      return options.runContributions ? options.runContributions(runId) : unsupported();
+    },
     async knowledgeListPage(optionsArg) {
       calls.push({ method: "knowledgeListPage", args: optionsArg === undefined ? [] : [optionsArg] });
       return { ok: true, value: { entries: [] } };
@@ -10053,6 +10062,10 @@ test("grant and ingest mutations borrow read_write and close while reads stay on
       events.push("startIngest");
       return { ok: true, value: { runId: "run-1", state: "running" } };
     },
+    ingestStep: async () => {
+      events.push("ingestStep");
+      return { ok: true, value: { kind: "completed", status: { runId: "run-1", state: "completed" } } };
+    },
     ingestAnswer: async () => {
       events.push("ingestAnswer");
       return { ok: true, value: { runId: "run-1", state: "running", detail: "c1" } };
@@ -10074,6 +10087,25 @@ test("grant and ingest mutations borrow read_write and close while reads stay on
       events.push("listGrants");
       return { ok: true, value: [] };
     },
+    ingestStep: async () => {
+      events.push("read.ingestStep");
+      return { ok: false, code: "UNAVAILABLE", message: "read handle must not step ingest" };
+    },
+    ingestStatus: async (runId) => {
+      events.push("ingestStatus");
+      return { ok: true, value: { runId, state: "running" } };
+    },
+    runContributions: async (runId) => {
+      events.push("runContributions");
+      const value: MindcoreRunContributions = {
+        runId,
+        memoryRecordIds: [],
+        knowledgeEntryIds: [],
+        cognitionAppendSeqs: [],
+        revisedCognitionAppendSeqs: [],
+      };
+      return { ok: true, value };
+    },
   });
   let readOpens = 0;
   const hub = hubOn(db, {
@@ -10092,16 +10124,87 @@ test("grant and ingest mutations borrow read_write and close while reads stay on
   if (handle === null) return;
   expect(await handle.listGrants()).toEqual({ ok: true, value: [] });
   expect(events).toContain("listGrants");
+  expect((await handle.ingestStatus("run-1")).ok).toBe(true);
+  expect((await handle.runContributions("run-1")).ok).toBe(true);
+  expect(events).toContain("ingestStatus");
+  expect(events).toContain("runContributions");
   expect(events).not.toContain("client.close");
   expect(readOpens).toBeGreaterThan(0);
 
   expect((await handle.issueGrant({ principalId: "p", permissions: ["read"] })).ok).toBe(true);
   expect((await handle.revokeGrant("g1")).ok).toBe(true);
   expect((await handle.startIngest({ content: "doc" })).ok).toBe(true);
+  expect((await handle.ingestStep("run-1")).ok).toBe(true);
+  expect(events).toContain("ingestStep");
+  expect(events).not.toContain("read.ingestStep");
   expect((await handle.ingestAnswer("run-1", { callId: "c1", role: "reviewer", output: {} })).ok).toBe(true);
-  expect(events.filter((event) => event === "client.close")).toHaveLength(4);
+  expect(events.filter((event) => event === "client.close")).toHaveLength(5);
   await hub.dispose();
   db.close();
+});
+
+test("template dispatch delivers the composed task as initial message and verifies first_message.sent", async () => {
+  const { db } = memoryDb();
+  try {
+    const composedMind = fakeMindcoreHandle(`factory:${FACTORY}`, {
+      recallContext: async () => ({
+        ok: true,
+        value: {
+          records: [{ recordId: "r1", content: "始终使用 pnpm token=supersecretvalue123 跑测试" }],
+          knowledge: [{ entryId: "k1", title: "提交规矩", content: "提交前先跑定向测试" }],
+        },
+      }),
+    });
+    const templateFake = fakeFactoryExec({
+      runSession: async (request) => ({
+        ok: true,
+        value: {
+          ...runSessionOk(request),
+          mode: "template",
+          isTemplateRun: true,
+          firstMessageSent: true,
+        },
+      }),
+    });
+    const template = {
+      id: "team-template",
+      name: "项目团队模板",
+      templateName: "team-run",
+      defaultEngine: "claude",
+      roleEngines: { foreman: "codex", pm: "claude", mgr: "opencode", drt: "dsh" },
+      leafRoleMode: "inherit-plugin",
+    } as const;
+    const templateHub = await repoHub(db, {
+      factoryExec: templateFake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [template],
+      factoryMindFor: () => composedMind,
+      readinessWait: async () => {},
+      mcpBinaryPath: "/opt/mind/mstar-factory-mind",
+    });
+    const templateOutcome = await templateHub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Template composed task"),
+    );
+    expect(templateOutcome).toMatchObject({ ok: true, dispatched: true });
+    const templateSpec = templateFake.calls.find((call) => call.method === "runSession")
+      ?.args[0] as RunSessionRequest;
+    expect(templateSpec.templateName).toBe("team-run");
+    expect(templateSpec.task).toContain("Template composed task");
+    expect(templateSpec.task).toContain("## Factory Mindcore 规矩/决策摘要");
+    expect(templateSpec.task).toContain("始终使用 pnpm");
+    expect(templateSpec.task).toContain("[redacted]");
+    expect(templateSpec.task).not.toContain("supersecretvalue123");
+    expect(templateSpec.task).toContain("提交规矩: 提交前先跑定向测试");
+    expect(templateSpec.task).toContain("pm（研发 / session_role=pm）: claude");
+    expect(templateSpec.task).toContain("/opt/mind/mstar-factory-mind mcp");
+    expect(templateSpec.task).toContain("MINDCORE_MIND_ID=factory:factory-1");
+    expect(templateFake.calls.some((call) => call.method === "sendToWorker")).toBe(false);
+    await templateHub.dispose();
+  } finally {
+    await db.close();
+  }
 });
 
 test("mstar view decide is idempotent for a duplicate owner click and acknowledgeDecision routes per factory", async () => {

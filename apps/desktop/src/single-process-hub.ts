@@ -2327,7 +2327,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       listGrants: () => readHandle.listGrants(),
       revokeGrant: (grantId) => write((handle) => handle.revokeGrant(grantId)),
       startIngest: (request) => write((handle) => handle.startIngest(request)),
-      ingestStep: (runId) => readHandle.ingestStep(runId),
+      ingestStep: (runId) => write((handle) => handle.ingestStep(runId)),
       ingestAnswer: (runId, reply) => write((handle) => handle.ingestAnswer(runId, reply)),
       ingestStatus: (runId) => readHandle.ingestStatus(runId),
       runContributions: (runId) => readHandle.runContributions(runId),
@@ -3976,7 +3976,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const templates: readonly WorkTemplate[] =
           storedTemplates.length > 0 ? storedTemplates : [DEFAULT_WORK_TEMPLATE];
         const template =
-          templates.find((item) => item.templateName === undefined) ?? DEFAULT_WORK_TEMPLATE;
+          templates.find((item) => item.templateName === undefined) ?? templates[0] ?? DEFAULT_WORK_TEMPLATE;
 
         let binding: {
           readonly authorityRoot: string;
@@ -4018,6 +4018,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           template,
           intent.task,
         );
+        // Template runs own initial delivery of composedTask in the template spec; first_message.sent verifies it.
         const templateMode = typeof template.templateName === "string" && template.templateName.trim().length > 0;
 
         const built = buildMultiOrcheLaunchSpecs({
