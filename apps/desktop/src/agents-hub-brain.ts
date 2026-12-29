@@ -47,6 +47,7 @@ export type AgentsHubBrainSession = Pick<
 
 /** The hub surface this adapter needs from an `agents-hub` boundary. */
 export type AgentsHubBrainHub = Pick<AgentsHub, "discover" | "probeFor" | "listModels"> & {
+  findRuntime?: (entry: string) => Promise<RuntimeView | null>;
   openSession(runtime: RuntimeView, contract: ContractView): Promise<AgentsHubBrainSession>;
 };
 
@@ -378,6 +379,17 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
   ): Promise<RuntimeView | ExternalBrainResult<never>> => {
     let runtime = runtimeFor(target);
     if (runtime) return runtime;
+    if (typeof hub.findRuntime === "function") {
+      try {
+        const found = await hub.findRuntime(target.id);
+        if (found) {
+          runtimes.set(target.id, found);
+          return found;
+        }
+      } catch {
+        // A failed single-entry lookup falls back to full discovery.
+      }
+    }
     try {
       await refreshRuntimes();
     } catch (error) {
@@ -412,38 +424,25 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
       const runtime = await runtimeOrRefresh(request.target, "turn");
       if ("ok" in runtime) return runtime;
       let model: ContractView["model"];
+      let reasoningEffort: ContractView["reasoningEffort"];
       if (request.model) {
-        const reasoningEffort =
+        const effort =
           request.reasoningBudget !== undefined
             ? (request.model.reasoningEffort ?? request.reasoningBudget)
             : request.model.reasoningEffort;
         model = {
           modelId: request.model.modelId,
           ...(request.model.provider ? { provider: request.model.provider } : {}),
-          ...(reasoningEffort != null ? { reasoningEffort } : {}),
+          ...(effort != null ? { reasoningEffort: effort } : {}),
         };
       } else if (request.reasoningBudget !== undefined) {
-        try {
-          const catalog = await hub.listModels(runtime);
-          const defaultModel = catalog.defaultModel;
-          if (typeof defaultModel === "string" && defaultModel.length > 0) {
-            const defaultProvider = catalog.defaultProvider;
-            model = {
-              modelId: defaultModel,
-              ...(typeof defaultProvider === "string" && defaultProvider.length > 0
-                ? { provider: defaultProvider }
-                : {}),
-              reasoningEffort: request.reasoningBudget,
-            };
-          }
-        } catch {
-          // A catalog refusal keeps the session openable without an explicit model.
-        }
+        reasoningEffort = request.reasoningBudget;
       }
       const contract: ContractView = {
         profile: "agentic",
         ...(request.cwd ? { cwd: request.cwd } : {}),
         ...(model !== undefined ? { model } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       };
       try {
         if (request.cwd) await io.mkdir(request.cwd, { recursive: true });

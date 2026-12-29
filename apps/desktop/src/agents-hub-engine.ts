@@ -33,7 +33,11 @@ export interface AgentsHubDiscoveryView {
   readonly untrusted: readonly string[];
   readonly probeFailed: readonly string[];
   readonly probeFailedReasons?: readonly { readonly entry: string; readonly reason: string }[];
-  readonly untrustedReasons?: readonly { readonly entry: string; readonly reason: string }[];
+  readonly untrustedReasons?: readonly {
+    readonly entry: string;
+    readonly reason: string;
+    readonly trustReason?: TrustFailureReason | null;
+  }[];
   readonly adaptations: readonly {
     readonly entry: string;
     readonly supportedProfiles: readonly string[];
@@ -206,6 +210,7 @@ export function createAgentsHubClient(
         untrustedReasons: (view.untrustedReasons ?? []).map((item) => ({
           entry: item.entry,
           reason: item.reason,
+          ...(item.trustReason != null ? { trustReason: item.trustReason } : {}),
         })),
         adaptations: view.adaptations.map((adaptation) => ({
           entry: adaptation.entry,
@@ -250,6 +255,12 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
       tiers.set(adaptation.entry, adaptation.catalogTier ?? "unavailable");
     }
   }
+  const trustReasons = new Map<string, TrustFailureReason>();
+  for (const item of discovery.untrustedReasons ?? []) {
+    if (item.trustReason != null && !trustReasons.has(item.entry)) {
+      trustReasons.set(item.entry, item.trustReason);
+    }
+  }
   const engines: DiscoveredEngine[] = [];
   const seen = new Set<string>();
   for (const runtime of discovery.runtimes) {
@@ -265,7 +276,14 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
   for (const entry of discovery.untrusted) {
     if (seen.has(entry)) continue;
     seen.add(entry);
-    engines.push({ entry, runtime: null, catalogTier: tiers.get(entry) ?? "unavailable", state: "untrusted" });
+    const trustReason = trustReasons.get(entry);
+    engines.push({
+      entry,
+      runtime: null,
+      catalogTier: tiers.get(entry) ?? "unavailable",
+      state: "untrusted",
+      ...(trustReason !== undefined ? { trustReason } : {}),
+    });
   }
   for (const entry of discovery.probeFailed) {
     if (seen.has(entry)) continue;
