@@ -12,6 +12,8 @@ import {
   parseHerdrTemplateMarkdown,
   parseStoredWorkTemplates,
   readWorkTemplatesFile,
+  renderTeamDivisionGuidance,
+  resolveEffectiveRoleEngine,
   resolveSessionPolicy,
   TASK_ROUTE_MAP,
   toWorkTemplateUiDto,
@@ -250,6 +252,82 @@ test("mergeHerdrTemplates parses front matter, skips duplicates and empty conten
     leafRoleMode: "inherit-plugin",
   });
   expect(merged[2]?.defaultEngine).toBe("claude");
+});
+
+test("buildMultiOrcheLaunchSpecs honors non-foreman roles, engines and leaf overrides", () => {
+  const template: WorkTemplate = {
+    ...SAMPLE_TEMPLATE,
+    leafRoleMode: "override",
+    leafOverrides: { "fullstack-dev": "omp" },
+  };
+  expect(resolveEffectiveRoleEngine(template, "foreman")).toBe("codex");
+  expect(resolveEffectiveRoleEngine(template, "pm")).toBe("claude");
+  expect(resolveEffectiveRoleEngine(template, "mgr")).toBe("opencode");
+  expect(resolveEffectiveRoleEngine(template, "drt")).toBe("omp");
+  expect(resolveEffectiveRoleEngine(template, "fullstack-dev")).toBe("omp");
+  expect(resolveEffectiveRoleEngine(template, "research")).toBe("claude");
+  expect(resolveEffectiveRoleEngine(template, "pm", "dsh")).toBe("dsh");
+
+  const built = buildMultiOrcheLaunchSpecs({
+    factoryId: "f1",
+    template,
+    mindcore: MINDCORE,
+    instances: [
+      {
+        principalId: "p-pm",
+        orderId: "o1",
+        cellId: "c1",
+        dispatchId: "o1/c1/1",
+        repoHandle: "repo_1",
+        task: "Plan work",
+        role: "pm",
+      },
+      {
+        principalId: "p-mgr",
+        orderId: "o1",
+        cellId: "c2",
+        dispatchId: "o1/c2/1",
+        repoHandle: "repo_1",
+        task: "Audit work",
+        role: "mgr",
+      },
+      {
+        principalId: "p-drt-override",
+        orderId: "o1",
+        cellId: "c3",
+        dispatchId: "o1/c3/1",
+        repoHandle: "repo_1",
+        task: "Fix bug",
+        role: "drt",
+        engine: "dsh",
+      },
+    ],
+  });
+  expect(built.ok).toBe(true);
+  if (built.ok) {
+    expect(built.specs.map((spec) => spec.workerProfile)).toEqual(["claude", "opencode", "dsh"]);
+    expect(built.specs.map((spec) => spec.labels.session_role)).toEqual(["pm", "mgr", "drt"]);
+  }
+});
+
+test("renderTeamDivisionGuidance includes roles, engines, model guidance and hc attachment note", () => {
+  const withModel = renderTeamDivisionGuidance(SAMPLE_TEMPLATE, {
+    modelPreference: { provider: "openai", modelId: "gpt-5" },
+  });
+  expect(withModel).toContain("foreman");
+  expect(withModel).toContain("codex");
+  expect(withModel).toContain("mgr（管理 / session_role=mgr）: opencode");
+  expect(withModel).toContain("openai/gpt-5");
+  expect(withModel).toContain("hc run --parent");
+  expect(withModel).toContain("inherit-plugin");
+
+  const withoutModel = renderTeamDivisionGuidance({
+    ...SAMPLE_TEMPLATE,
+    leafRoleMode: "override",
+    leafOverrides: { "qc-specialist": "claude" },
+  });
+  expect(withoutModel).toContain("qc-specialist=claude");
+  expect(withoutModel).toContain("未设置模型偏好");
 });
 
 test("buildMultiOrcheLaunchSpecs binds concurrent orchestrators to one mindId with unique principalIds", () => {

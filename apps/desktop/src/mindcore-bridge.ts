@@ -148,6 +148,7 @@ export interface MindcoreNativeHandle {
   readonly principalId: string;
   recallContext(input: RecallContextInput): Promise<ContextPackView>;
   recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>;
+  profile?(): Promise<ProfileView | null>;
   capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>;
   review(input: ReviewWriteRequest): Promise<ReviewWriteResult>;
   absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>;
@@ -550,6 +551,17 @@ function mapKnowledgeHistory(chain: KnowledgeHistoryChainView): MindcoreKnowledg
     nodes: chain.nodes.map(mapKnowledgeHistoryNode),
     cycle: chain.cycle,
     truncated: chain.truncated,
+  };
+}
+
+function mapProfileView(view: ProfileView): MindcoreProfileView {
+  return {
+    name: view.name,
+    tags: [...view.tags],
+    ...(view.description !== undefined ? { description: view.description } : {}),
+    aliases: [...view.aliases],
+    profileDigest: view.profileDigest,
+    savedAt: view.savedAt,
   };
 }
 
@@ -969,6 +981,19 @@ export async function createMindcoreBridge(
           return translateError(binding, error);
         }
       },
+
+      ...(typeof nativeHandle.profile === "function"
+        ? {
+            async profile(): Promise<MindcoreResult<MindcoreProfileView | null>> {
+              try {
+                const view = await nativeHandle.profile!();
+                return { ok: true, value: view === null ? null : mapProfileView(view) };
+              } catch (error) {
+                return translateError(binding, error);
+              }
+            },
+          }
+        : {}),
 
       async listProfileRecords(
         opts?: MindcoreListProfileRecordsOptions,
@@ -1668,17 +1693,7 @@ export async function createMindcoreBridge(
           ...(input.description !== undefined ? { description: input.description } : {}),
           aliases: [...input.aliases],
         });
-        return {
-          ok: true,
-          value: {
-            name: view.name,
-            tags: [...view.tags],
-            ...(view.description !== undefined ? { description: view.description } : {}),
-            aliases: [...view.aliases],
-            profileDigest: view.profileDigest,
-            savedAt: view.savedAt,
-          },
-        };
+        return { ok: true, value: mapProfileView(view) };
       } catch (error) {
         return translateError(binding, error);
       }
@@ -1717,4 +1732,24 @@ export async function createMindcoreBridge(
   };
 
   return { ok: true, value: client };
+}
+
+/**
+ * Opens a `read_write` bridge for one transient write, invokes `fn`, and closes it
+ * in `finally` so no caller can cache an exclusive writer client/handle.
+ */
+export async function borrowMindcoreWrite<T>(
+  options: Omit<MindcoreBridgeOptions, "mode">,
+  fn: (client: MindcoreClientPort) => Promise<T>,
+): Promise<MindcoreResult<T>> {
+  const opened = await createMindcoreBridge({ ...options, mode: "read_write" });
+  if (!opened.ok) return opened;
+  const client = opened.value;
+  try {
+    return { ok: true, value: await fn(client) };
+  } catch {
+    return fail("INTERNAL_ERROR");
+  } finally {
+    await client.close();
+  }
 }

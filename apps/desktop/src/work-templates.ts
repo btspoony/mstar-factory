@@ -492,7 +492,63 @@ interface MultiOrcheInstanceInput {
   readonly repoHandle?: string;
   readonly worktreeHandle?: string;
   readonly parentAddress?: string;
+  readonly role?: CoreRoleCardId | CanonicalLeafRole;
   readonly engine?: WorkerProfile;
+}
+
+/** Resolves an instance's effective engine from its role, template role/leaf maps, then default. */
+export function resolveEffectiveRoleEngine(
+  template: WorkTemplate,
+  role?: CoreRoleCardId | CanonicalLeafRole,
+  engine?: WorkerProfile,
+): WorkerProfile {
+  if (engine !== undefined) return engine;
+  const roleId = role ?? "foreman";
+  if (isCoreRoleCardId(roleId)) {
+    return template.roleEngines[roleId] ?? template.defaultEngine;
+  }
+  if (template.leafRoleMode === "override") {
+    return template.leafOverrides?.[roleId] ?? template.defaultEngine;
+  }
+  return template.defaultEngine;
+}
+
+export interface TeamDivisionGuidanceOptions {
+  readonly modelPreference?: { readonly provider?: string; readonly modelId: string } | null;
+}
+
+/** Renders the effective team division (roles, engines, model guidance, hc parent attachment). */
+export function renderTeamDivisionGuidance(
+  template: WorkTemplate,
+  options: TeamDivisionGuidanceOptions = {},
+): string {
+  const lines = [`## 团队分工配置（${template.name}）`];
+  for (const card of CORE_ROLE_CARD_DEFS) {
+    const engine = resolveEffectiveRoleEngine(template, card.id);
+    const catalogEntry = agentByEntry(engine);
+    lines.push(
+      `- ${card.id}（${card.label} / session_role=${card.sessionRole}）: ${engine}${catalogEntry !== undefined ? ` (${catalogEntry.name})` : ""}`,
+    );
+  }
+  if (template.leafRoleMode === "override" && template.leafOverrides !== undefined) {
+    const overrides = CANONICAL_LEAF_ROLES.filter((role) => template.leafOverrides?.[role] !== undefined);
+    lines.push(
+      overrides.length > 0
+        ? `- 叶子角色覆盖: ${overrides.map((role) => `${role}=${template.leafOverrides?.[role]}`).join(", ")}`
+        : "- 叶子角色覆盖: override 模式但无显式覆盖",
+    );
+  } else {
+    lines.push("- 叶子角色: inherit-plugin（继承插件默认角色配置）");
+  }
+  const model = options.modelPreference ?? null;
+  if (model !== null && model.modelId.trim().length > 0) {
+    const provider = model.provider !== undefined && model.provider.trim().length > 0 ? `${model.provider}/` : "";
+    lines.push(`- 模型指引: ${provider}${model.modelId}（来自当前偏好设置）`);
+  } else {
+    lines.push("- 模型指引: 未设置模型偏好，按各引擎默认模型运行");
+  }
+  lines.push("- hc 父子挂靠: 当前 orche 作为父终端，pm/mgr/drt 等子终端通过 `hc run --parent <orche-address>` 挂靠同一项目与标签。");
+  return lines.join("\n");
 }
 
 interface MultiOrcheLaunchInput {
@@ -555,8 +611,13 @@ export function buildMultiOrcheLaunchSpecs(input: MultiOrcheLaunchInput): MultiO
       return envResult;
     }
 
-    const engine = instance.engine ?? input.template.roleEngines.foreman ?? input.template.defaultEngine;
-    const policy = resolveSessionPolicy(input.template, "foreman", engine);
+    const roleId = instance.role ?? "foreman";
+    const engine = resolveEffectiveRoleEngine(input.template, instance.role, instance.engine);
+    const policy = resolveSessionPolicy(
+      input.template,
+      isCoreRoleCardId(roleId) ? roleId : "worker",
+      engine,
+    );
     const useTemplate = policy.isTemplateRun && input.template.templateName !== undefined;
 
     specs.push({
@@ -569,7 +630,7 @@ export function buildMultiOrcheLaunchSpecs(input: MultiOrcheLaunchInput): MultiO
         order_id: instance.orderId,
         cell_id: instance.cellId,
         dispatch_id: instance.dispatchId,
-        session_role: "orche",
+        session_role: policy.sessionRole,
         attempt_no: String(instance.attemptNo ?? 1),
       },
       ...(instance.name !== undefined ? { name: instance.name } : {}),

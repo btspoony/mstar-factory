@@ -563,6 +563,7 @@ export interface MindcoreHandlePort {
   listProfileRecords(
     options?: MindcoreListProfileRecordsOptions,
   ): Promise<MindcoreResult<readonly MindcoreMemoryRecord[]>>;
+  profile?(): Promise<MindcoreResult<MindcoreProfileView | null>>;
   capture(request: MindcoreCaptureRequest): Promise<MindcoreResult<unknown>>;
   review(request: MindcoreReviewRequest): Promise<MindcoreResult<unknown>>;
   absorb(request?: MindcoreAbsorbRequest): Promise<MindcoreResult<unknown>>;

@@ -26,6 +26,7 @@ export interface ActorIdentityInput {
   repoKey?: string;
   cwd?: string;
   role?: SceneActorRole;
+  factoryId?: string;
   hcLabelSynced?: boolean;
   now?: number;
   liveAddresses?: readonly string[];
@@ -43,6 +44,7 @@ export interface ActorIdentity {
   repoKey?: string;
   cwd?: string;
   role?: SceneActorRole;
+  factoryId?: string;
   hcLabelSynced: boolean;
   updatedAtMs: number;
 }
@@ -95,6 +97,7 @@ CREATE TABLE IF NOT EXISTS actor_identities (
   role            TEXT,
   binding_key     TEXT,
   last_address    TEXT,
+  factory_id      TEXT,
   hc_label_synced INTEGER NOT NULL DEFAULT 0,
   updated_at      INTEGER NOT NULL
 );
@@ -121,7 +124,7 @@ CREATE INDEX IF NOT EXISTS actor_exchanges_occurred ON actor_exchanges(occurred_
 `;
 
 const IDENTITY_COLUMNS =
-  "actor_id, address, alias, display_name, duty, adoption_mode, machine_id, repo_key, cwd, role, binding_key, hc_label_synced, updated_at";
+  "actor_id, address, alias, display_name, duty, adoption_mode, machine_id, repo_key, cwd, role, binding_key, hc_label_synced, updated_at, factory_id";
 
 const EXCHANGE_COLUMNS =
   "exchange_id, from_actor_id, to_actor_id, from_alias, to_alias, protocol, kind, summary, body, correlation_id, source, occurred_at_ms";
@@ -147,6 +150,7 @@ interface IdentityRow {
   readonly binding_key: string | null;
   readonly hc_label_synced: number;
   readonly updated_at: number;
+  readonly factory_id: string | null;
 }
 
 interface ExchangeRow {
@@ -176,6 +180,7 @@ function toIdentity(row: IdentityRow): ActorIdentity {
     ...(row.repo_key !== null ? { repoKey: row.repo_key } : {}),
     ...(row.cwd !== null ? { cwd: row.cwd } : {}),
     ...(row.role !== null ? { role: row.role } : {}),
+    ...(row.factory_id !== null ? { factoryId: row.factory_id } : {}),
     hcLabelSynced: row.hc_label_synced !== 0,
     updatedAtMs: row.updated_at,
   };
@@ -211,6 +216,12 @@ function runImmediate<T>(db: LeaseDb, fn: () => T): T {
 
 export function ensureActorCollabSchema(db: LeaseDb): void {
   db.connection.exec(SCHEMA);
+  const columns = db.connection
+    .prepare("PRAGMA table_info(actor_identities)")
+    .all() as unknown as { readonly name: string }[];
+  if (!columns.some((column) => column.name === "factory_id")) {
+    db.connection.exec("ALTER TABLE actor_identities ADD COLUMN factory_id TEXT");
+  }
 }
 
 export function normalizeAlias(raw: string): string {
@@ -433,6 +444,13 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
     const repoKey = input.repoKey ?? existing?.repoKey ?? null;
     const cwd = input.cwd ?? existing?.cwd ?? null;
     const role = input.role ?? existing?.role ?? null;
+    const trimmedFactoryId = input.factoryId?.trim();
+    const factoryId =
+      input.factoryId === undefined
+        ? (existing?.factoryId ?? null)
+        : trimmedFactoryId !== undefined && trimmedFactoryId.length > 0
+          ? trimmedFactoryId
+          : null;
     const hcLabelSynced = input.hcLabelSynced ?? existing?.hcLabelSynced ?? false;
     const created = existing === null;
 
@@ -459,10 +477,16 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
       db.connection
         .prepare(
           `UPDATE actor_identities
-             SET binding_key = ?, hc_label_synced = ?, last_address = ?
+             SET binding_key = ?, hc_label_synced = ?, last_address = ?, factory_id = ?
            WHERE actor_id = ?`,
         )
-        .run(effectiveBindingKey, hcLabelSynced ? 1 : 0, input.address ?? input.actorId ?? null, actorId);
+        .run(
+          effectiveBindingKey,
+          hcLabelSynced ? 1 : 0,
+          input.address ?? input.actorId ?? null,
+          factoryId,
+          actorId,
+        );
     } else {
       db.connection
         .prepare(
@@ -487,10 +511,10 @@ export function upsertActorIdentityRow(db: LeaseDb, input: ActorIdentityInput): 
       db.connection
         .prepare(
           `UPDATE actor_identities
-           SET last_address = COALESCE(?, last_address), hc_label_synced = ?, updated_at = ?
+           SET last_address = COALESCE(?, last_address), hc_label_synced = ?, updated_at = ?, factory_id = ?
            WHERE actor_id = ?`,
         )
-        .run(input.address ?? null, hcLabelSynced ? 1 : 0, now, actorId);
+        .run(input.address ?? null, hcLabelSynced ? 1 : 0, now, factoryId, actorId);
     }
 
     const persisted = selectIdentityByActorId(db, actorId);

@@ -21,8 +21,10 @@ import {
   type SceneEventIR,
   type SceneEventKind,
   type SceneFactoryIR,
+  type SceneHarnessSummaryIR,
   type SceneMachineIR,
   type SceneMemoryIR,
+  type SceneRepoRefIR,
 } from "./scene-ir.js";
 
 function machine(id: string, overrides: Partial<SceneMachineIR> = {}): SceneMachineIR {
@@ -418,6 +420,62 @@ describe("buildFactorySceneIR", () => {
     expect(built.recentExchanges).toEqual([record]);
     expect(built.collapsedShellCount).toBe(2);
     expect(built.hcLabelSyncEnabled).toBe(true);
+  });
+
+  it("accepts v0.8 optional fields and passes them through without fabricating", () => {
+    expectTypeOf<SceneFactoryIR["repos"]>().toEqualTypeOf<readonly SceneRepoRefIR[] | undefined>();
+    expectTypeOf<SceneFactoryIR["harnessSummary"]>().toEqualTypeOf<SceneHarnessSummaryIR | undefined>();
+    expectTypeOf<SceneDecisionIR["source"]>().toEqualTypeOf<
+      "outbox" | "alarm" | "mstar_view" | undefined
+    >();
+    expectTypeOf<SceneDecisionIR["targetAlias"]>().toEqualTypeOf<string | undefined>();
+    expectTypeOf<SceneMemoryIR["mcpBinaryAvailable"]>().toEqualTypeOf<boolean | undefined>();
+    expectTypeOf<SceneMemoryIR["mcpCommandHint"]>().toEqualTypeOf<string | undefined>();
+
+    const repos: readonly SceneRepoRefIR[] = [
+      { repoHandle: "repo_a", displayName: "Repo A", defaultBranch: "main", path: "/repos/a" },
+      { repoHandle: "repo_b", displayName: "Repo B", defaultBranch: "develop" },
+    ];
+    const harnessSummary: SceneHarnessSummaryIR = {
+      activeWorkflows: 2,
+      pendingBundleCount: 1,
+      pendingDecisionCount: 3,
+      updatedAtMs: 500,
+      source: "snapshot",
+    };
+    const populated = scene({
+      factories: [factory("f1", { repos, harnessSummary })],
+      decisions: [decision("d1", { source: "outbox", targetAlias: "orche-lead" })],
+      memories: [
+        memory("factory", {
+          factoryId: "f1",
+          mcpBinaryAvailable: false,
+          mcpCommandHint: "mstar-factory-mind mcp",
+        }),
+      ],
+    });
+    expect(populated.factories[0]?.repos).toEqual(repos);
+    expect(populated.factories[0]?.harnessSummary).toEqual(harnessSummary);
+    expect(populated.decisions[0]).toMatchObject({ source: "outbox", targetAlias: "orche-lead" });
+    expect(populated.memories[0]).toMatchObject({
+      mcpBinaryAvailable: false,
+      mcpCommandHint: "mstar-factory-mind mcp",
+    });
+
+    const bare = scene({
+      factories: [factory("f1")],
+      decisions: [decision("d1")],
+      memories: [memory("hub")],
+    });
+    for (const key of ["repos", "harnessSummary"]) {
+      expect(Object.hasOwn(bare.factories[0]!, key), key).toBe(false);
+    }
+    for (const key of ["source", "targetAlias"]) {
+      expect(Object.hasOwn(bare.decisions[0]!, key), key).toBe(false);
+    }
+    for (const key of ["mcpBinaryAvailable", "mcpCommandHint"]) {
+      expect(Object.hasOwn(bare.memories[0]!, key), key).toBe(false);
+    }
   });
 
   it("sorts machines, factories, actors and decisions by id and orders memories hub-before-factory", () => {
