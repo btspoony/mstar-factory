@@ -1,5 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
-import { findForbiddenUiCopy } from "../console-state-v3";
+import { findForbiddenUiCopy, l2FeedbackFromAcknowledgeResult, projectUnifiedL2Cards } from "../console-state-v3";
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 760 } as const;
@@ -435,4 +435,63 @@ test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls 
   );
   await app.waitUntil(() => app.texts().includes("sync:true"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("L2 pending count matches open cards through zero-preselection confirm and live card replacement", async () => {
+  const app = await ready();
+  expect(app.texts("id:l2-pending-count")).toEqual(["2 项待拍板"]);
+  expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
+  expect(app.enabled("id:l2-confirm-card-perm")).toBe(false);
+
+  await app.press("id:l2-option-card-ci-merge");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-card-ci"), { timeout: 10000 });
+  await app.press("id:l2-confirm-card-ci");
+  await app.waitUntil(() => app.shows("id:l2-record-card-ci"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "1 项待拍板", { timeout: 10000 });
+  await app.press("id:l2-option-card-perm-deny");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-card-perm"), { timeout: 10000 });
+  await app.press("id:l2-confirm-card-perm");
+  await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "0 项待拍板", { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:l2-record-card-perm"), { timeout: 10000 });
+
+  await app.press("id:probe-same-minute");
+  await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "2 项待拍板", { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("L2 card feedback model keeps failed cards un-resolved with selected option and retry, and never fakes success", () => {
+  const sceneDecision = {
+    id: "d-retry", factoryId: "f1", actorId: "a-1", targetAlias: "ops-lead", source: "outbox" as const,
+    title: "发布审批", summary: "确认后发送给工头", options: [{ id: "ship", label: "同意发布" }], createdMs: 1,
+  };
+  const cards = projectUnifiedL2Cards([], [sceneDecision], { "d-retry": "ship" }, {}, {}, {
+    "d-retry": l2FeedbackFromAcknowledgeResult(
+      { ok: false, acknowledged: false, deliveredToOrche: false },
+      "ship",
+      "ops-lead",
+    ),
+  });
+  const failedCard = cards[0]!;
+  expect(failedCard.resolvedOptionId).toBeNull();
+  expect(failedCard.selectedOptionId).toBe("ship");
+  expect(failedCard.deliveryFeedback).toMatchObject({ state: "failed", text: "发送失败可重试", retryable: true });
+
+  const deferredCards = projectUnifiedL2Cards(
+    [], [sceneDecision], { "d-retry": "ship" },
+    { "d-retry": { optionId: "ship", resolvedAt: "10:05" } }, {}, {
+      "d-retry": l2FeedbackFromAcknowledgeResult(
+        { ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "TAKING_OVER" },
+        "ship",
+        "ops-lead",
+      ),
+    },
+  );
+  const deferredCard = deferredCards[0]!;
+  expect(deferredCard.resolvedOptionId).toBe("ship");
+  expect(deferredCard.deliveryFeedback).toMatchObject({
+    state: "deferred",
+    text: "已落账（对方接管中或未认领，暂缓发送）",
+    retryable: true,
+  });
+  expect(findForbiddenUiCopy(deferredCard.deliveryFeedback!.text)).toEqual([]);
 });

@@ -19,6 +19,7 @@ import {
   SUB_CANVAS_TRANSITION_MS,
   actorDisplayTitle,
   buildCollabArcModels,
+  buildLevel0ProjectCards,
   buildLevel1Model,
   collabPairKey,
   canvasFocusLinkSet,
@@ -31,6 +32,7 @@ import {
   isCrossEnginePair,
   isShellNoiseActor,
   level0Actors,
+  prLinkDisplayLabel,
   level0AttentionIds,
   level1Layout,
   orderedSceneZones,
@@ -807,7 +809,7 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
 
     await app.press("id:btn-detail-mode");
     if (themeMode === "list") {
-      await app.waitUntil(() => app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
+      await app.waitUntil(() => app.texts().join("\n").includes("Mindcore 0.4.0"), { timeout: 10000 });
       const expertBody = app.texts().join("\n");
       const sharedExpert = [
         "local", "local-mini", "100.108.6.56", "gcp-vps", "mstar.tailnet.ts.net",
@@ -822,9 +824,9 @@ test("detailMode toggles Layer 1 and Layer 2 expert fields in both themes", asyn
       expect(app.texts().join("\n")).toContain("02:05");
 
       await app.press("id:btn-detail-mode");
-      await app.waitUntil(() => !app.texts().join("\n").includes("Mindcore 0.2.0"), { timeout: 10000 });
+      await app.waitUntil(() => !app.texts().join("\n").includes("Mindcore 0.4.0"), { timeout: 10000 });
       const collapsedList = app.texts().join("\n");
-      for (const expertOnly of ["Mindcore 0.2.0", "OpenUI", "bundleId", "prRef", "PetCue:", "0 Token", "feat/home-visual", "claude-sonnet-4"]) {
+      for (const expertOnly of ["Mindcore 0.4.0", "OpenUI", "bundleId", "prRef", "PetCue:", "0 Token", "feat/home-visual", "claude-sonnet-4"]) {
         expect(collapsedList).not.toContain(expertOnly);
       }
       for (const banned of LAYER1_BANNED) expect(collapsedList).not.toContain(banned);
@@ -1554,6 +1556,100 @@ test("Level 1 model builds 12px orthogonal buses, obstacle-aware internal arcs, 
   expect(narrow.height).toBeGreaterThan(narrow.ports.y + narrow.ports.height);
 });
 
+test("I-000424 Level 1 narrow widths never overlap and buses/arcs clear memory and external-port boxes", () => {
+  const actors: SceneActorIR[] = [
+    buildActor("f1", { alias: "alpha", duty: "主线编排", factoryId: "fac-1" }),
+    ...["pm", "mgr", "drt", "pm", "mgr"].map((role, index) =>
+      buildActor(`c${index}`, {
+        parentId: "f1",
+        kind: "managed_subagent",
+        role: role as SceneActorIR["role"],
+        title: `子任务 ${index}`,
+        factoryId: "fac-1",
+      }),
+    ),
+    ...Array.from({ length: 7 }, (_, index) =>
+      buildActor(`peer-${index}`, { alias: `ext${index}`, duty: `外部协作 ${index}`, machineId: "mini" }),
+    ),
+  ];
+  const mkPair = (a: string, b: string): SceneExchangePairIR => ({
+    pairKey: `${a}::${b}`, actorAId: a, actorBId: b, count: 2, bidirectional: true,
+    latestDirection: "a_to_b", latestAtMs: 1, latestKind: "sync", latestSummary: "同步进度", crossSpace: false,
+  });
+  const ir: FactorySceneIR = {
+    schemaVersion: 1, generatedAtMs: 1000,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{ id: "fac-1", name: "fac-1", activeActorCount: 6, pendingDecisionCount: 0, takingOverCount: 0 }],
+    actors,
+    exchanges: [
+      mkPair("c0", "c1"), mkPair("c2", "c3"), mkPair("c1", "c4"),
+      ...Array.from({ length: 7 }, (_, index) => mkPair("f1", `peer-${index}`)),
+    ],
+    decisions: [],
+    memories: [{
+      scope: "factory", factoryId: "fac-1", label: "fac-1", rev: 2, rememberedCount: 4, pendingCount: 0,
+      notes: [], candidates: [], liveConnected: true,
+    }],
+    summary: { ...EMPTY_SUMMARY, runningActors: 6 },
+  };
+
+  for (const width of [520, 606, 780]) {
+    const model = buildLevel1Model(ir, "f1", width)!;
+    expect(model).not.toBeNull();
+    expect(model.memory).not.toBeNull();
+    expect(model.externalPorts).toHaveLength(7);
+    expect(model.layout.ports.height).toBeGreaterThan(168);
+    expect(model.internalArcs.length).toBeGreaterThan(0);
+
+    const sideBoxes = [model.layout.memory, model.layout.ports];
+    const boxes = [model.layout.parent, ...sideBoxes, ...Object.values(model.layout.children)];
+    for (const box of boxes) {
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+    }
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        expect(rectsOverlap(expandRect(boxes[i]!, 10), boxes[j]!)).toBe(false);
+      }
+    }
+    if (width < 640) {
+      expect(model.layout.memory.y).toBeGreaterThanOrEqual(model.layout.parent.y + model.layout.parent.height);
+      expect(model.layout.ports.y).toBeGreaterThanOrEqual(model.layout.memory.y + model.layout.memory.height);
+    }
+
+    for (const bus of model.buses) {
+      expect(bus.route.kind).toBe("orthogonal_bus");
+      for (const sideBox of sideBoxes) {
+        expect(pathIntersectsRect(bus.route, sideBox)).toBe(false);
+        expect(pathIntersectsRect(bus.route, expandRect(sideBox, SAFE_MARGIN))).toBe(false);
+      }
+      for (const [id, card] of Object.entries(model.rects)) {
+        if (id === model.parent.id || id === bus.childId) continue;
+        expect(pathIntersectsRect(bus.route, expandRect(card, SAFE_MARGIN))).toBe(false);
+      }
+    }
+    for (const arc of model.internalArcs) {
+      for (const sideBox of sideBoxes) {
+        expect(pathIntersectsRect(arc.route, sideBox)).toBe(false);
+        expect(pathIntersectsRect(arc.route, expandRect(sideBox, SAFE_MARGIN))).toBe(false);
+      }
+    }
+    for (const count of [0, 1, 3, 5, 7]) {
+      const layout = level1Layout(Array.from({ length: count }, (_, i) => `kid-${i}`), width, 7);
+      const layoutBoxes = [layout.parent, layout.memory, layout.ports, ...Object.values(layout.children)];
+      for (const box of layoutBoxes) {
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width);
+      }
+      for (let i = 0; i < layoutBoxes.length; i += 1) {
+        for (let j = i + 1; j < layoutBoxes.length; j += 1) {
+          expect(rectsOverlap(expandRect(layoutBoxes[i]!, 10), layoutBoxes[j]!)).toBe(false);
+        }
+      }
+    }
+  }
+});
+
 test("collab arc routing output stays stable across 50ms pulse timer re-renders", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
@@ -1882,4 +1978,111 @@ test("populated multi-machine fixture keeps labels clear of all cards and endpoi
   expect(innerPill.y).toBeGreaterThanOrEqual(0);
   expect(innerPill.x + innerPill.width).toBeLessThanOrEqual(stage.width);
   expect(innerPill.y + innerPill.height).toBeLessThanOrEqual(stage.height);
+});
+
+test("Level 0 project cards render repos and harnessSummary only from IR fields without fabrication", () => {
+  const ir: FactorySceneIR = {
+    schemaVersion: 1,
+    generatedAtMs: 1_000_000,
+    machines: [],
+    factories: [
+      {
+        id: "p-full", name: "全量项目", activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0,
+        repos: [
+          { repoHandle: "r-core", displayName: "core-app", defaultBranch: "main" },
+          { repoHandle: "r-docs", displayName: "docs-site", defaultBranch: "main" },
+        ],
+        harnessSummary: {
+          activeWorkflows: 3, pendingBundleCount: 1, pendingDecisionCount: 2,
+          updatedAtMs: 999_000, source: "snapshot",
+        },
+      },
+      {
+        id: "p-repos", name: "仅目录项目", activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0,
+        repos: [{ repoHandle: "r-web", displayName: "web-app", defaultBranch: "dev" }],
+      },
+      { id: "p-bare", name: "无扩展项目", activeActorCount: 0, pendingDecisionCount: 0, takingOverCount: 0 },
+    ],
+    actors: [
+      buildActor("o-1", { factoryId: "p-full", kind: "managed_orche", role: "orche" }),
+      buildActor("o-2", { factoryId: "p-full", kind: "external_hc", role: "orche", adoptionMode: "adopted_external" }),
+      buildActor("c-1", { factoryId: "p-full", kind: "managed_subagent", role: "pm" }),
+      buildActor("o-3", { factoryId: "p-bare", kind: "managed_orche", role: "orche" }),
+    ],
+    exchanges: [], recentExchanges: [], decisions: [], memories: [], summary: EMPTY_SUMMARY,
+  };
+
+  const cards = buildLevel0ProjectCards(ir);
+  expect(cards.map((card) => card.factoryId)).toEqual(["p-full", "p-repos"]);
+  expect(cards[0]).toEqual({
+    factoryId: "p-full",
+    name: "全量项目",
+    repoCount: 2,
+    repoNames: ["core-app", "docs-site"],
+    orchestratorCount: 2,
+    harness: { activeWorkflows: 3, pendingBundleCount: 1, pendingDecisionCount: 2 },
+  });
+  expect(cards[1]!.repoCount).toBe(1);
+  expect(cards[1]!.repoNames).toEqual(["web-app"]);
+  expect(cards[1]!.harness).toBeNull();
+  expect(buildLevel0ProjectCards(ir, new Set(["p-bare"]))).toEqual([]);
+});
+
+test("project cards and node cards surface PR links only from IR prRef/previewUrl", () => {
+  expect(prLinkDisplayLabel("#7", undefined)).toBe("PR #7");
+  expect(prLinkDisplayLabel("https://github.com/o/r/pull/7", undefined)).toBe("打开 PR 链接");
+  expect(prLinkDisplayLabel("", "http://127.0.0.1:4173/x")).toBe("打开在线预览");
+  expect(prLinkDisplayLabel(undefined, undefined)).toBeNull();
+
+  const ir: FactorySceneIR = {
+    schemaVersion: 1,
+    generatedAtMs: 2_000_000,
+    machines: [],
+    factories: [
+      {
+        id: "fp", name: "带 PR 项目", activeActorCount: 2, pendingDecisionCount: 0, takingOverCount: 0,
+        harnessSummary: {
+          activeWorkflows: 2, pendingBundleCount: 3, pendingDecisionCount: 1,
+          updatedAtMs: 1_999_000, source: "snapshot",
+        },
+      },
+      {
+        id: "fn", name: "无 PR 项目", activeActorCount: 1, pendingDecisionCount: 0, takingOverCount: 0,
+        harnessSummary: {
+          activeWorkflows: 1, pendingBundleCount: 0, pendingDecisionCount: 0,
+          updatedAtMs: 1_999_000, source: "fallback",
+        },
+      },
+    ],
+    actors: [
+      buildActor("po1", { factoryId: "fp", kind: "managed_orche", role: "orche", prRef: "#88" }),
+      buildActor("po2", { factoryId: "fp", kind: "managed_orche", role: "orche", prRef: "#88" }),
+      buildActor("po3", { factoryId: "fp", kind: "managed_orche", role: "orche", previewUrl: "http://127.0.0.1:4000/pr" }),
+      buildActor("no1", { factoryId: "fn", kind: "managed_orche", role: "orche" }),
+    ],
+    exchanges: [], recentExchanges: [], decisions: [], memories: [], summary: EMPTY_SUMMARY,
+  };
+  const cards = buildLevel0ProjectCards(ir);
+  expect(cards[0]!.harness).toEqual({ activeWorkflows: 2, pendingBundleCount: 3, pendingDecisionCount: 1 });
+  expect(cards[0]!.prLinks).toEqual([
+    { label: "PR #88", prRef: "#88" },
+    { label: "打开在线预览", prRef: "http://127.0.0.1:4000/pr", previewUrl: "http://127.0.0.1:4000/pr" },
+  ]);
+  expect("prLinks" in cards[1]!).toBe(false);
+});
+
+test("node card PR button opens existing preview deep link and stays absent without PR fields", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:scene-actor-pr-a-orche"), { timeout: 15000 });
+  expect(app.shows("id:scene-actor-pr-a-worker")).toBe(false);
+  expect(app.texts("id:scene-actor-pr-a-orche").join("")).toContain("PR-42");
+
+  await app.press("id:scene-actor-pr-a-orche");
+  await app.waitUntil(
+    () => app.texts("id:action-log").join(" ").includes("preview:http://127.0.0.1:4173/orche"),
+    { timeout: 10000 },
+  );
+  const log = app.texts("id:action-log").join(" ");
+  expect(log).toContain("preview:http://127.0.0.1:4173/orche");
+  expect(log).not.toContain("select-actor:a-orche");
 });

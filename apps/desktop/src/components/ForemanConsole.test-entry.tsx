@@ -1,4 +1,5 @@
 import { Storage, Text, View, mount, signal } from "nsh";
+import type { JSX } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
@@ -12,6 +13,13 @@ import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { CellId, FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
 import { ForemanConsole } from "./ForemanConsole";
+import {
+  registerSceneRenderer,
+  sceneRendererById,
+  type SceneRenderer,
+  type SceneRendererId,
+  type SceneRendererProps,
+} from "./SceneRenderer";
 import type { SingleProcessHub } from "../single-process-hub";
 import type { AttachedRepo } from "../factory-exec";
 import type { LoginState } from "../login";
@@ -56,10 +64,18 @@ const collabLog = signal<readonly string[]>([]);
 const adoptedAliases = new Set<string>();
 let collabHcLabelSync = true;
 
+type SameCardAckReceipt = {
+  ok: boolean; acknowledged: boolean; deliveredToOrche: boolean; deliveryCode?: string; message: string;
+};
+const sameCardAckResolvers: Array<(value: SameCardAckReceipt) => void> = [];
+let releaseStalePersistView: (() => void) | null = null;
+
 function resetCollabState(): void {
   collabLog.set([]);
   adoptedAliases.clear();
   collabHcLabelSync = true;
+  sameCardAckResolvers.length = 0;
+  releaseStalePersistView = null;
 }
 const prefixExternalActor = {
   id: "external:local:term-mid/wk-1",
@@ -208,21 +224,23 @@ function buildFullP2ConsoleSceneIR(): FactorySceneIR {
     ],
     memories: [
       {
-        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.2.0", rev: 12,
+        scope: "factory", factoryId: "factory-1", label: "mstar-factory · Mindcore 0.4.0", rev: 12,
         rememberedCount: 8, pendingCount: 2, notes: ["喜欢简洁排版"], liveConnected: true,
+        mcpBinaryAvailable: true, mcpCommandHint: "mstar-factory-mind --stdio --factory factory-1",
         candidates: [
           { id: "mc-full-1", scope: "factory", factoryId: "factory-1", summary: "偏好留白多一点", kind: "preference", principal: "owner", source: "capture", status: "pending" },
         ],
       },
       {
-        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.2.0", rev: 7,
+        scope: "factory", factoryId: "factory-2", label: "预览项目 · Mindcore 0.4.0", rev: 7,
         rememberedCount: 5, pendingCount: 1, notes: ["先给结论和效果"], liveConnected: true,
+        mcpBinaryAvailable: false,
         candidates: [
           { id: "mc-full-2", scope: "factory", factoryId: "factory-2", summary: "预览链接优先给局域网直连", kind: "preference", principal: "owner", source: "capture", status: "pending" },
         ],
       },
       {
-        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.2.0", rev: 4,
+        scope: "hub", label: "跨项目共享偏好 · Mindcore 0.4.0", rev: 4,
         rememberedCount: 16, pendingCount: 0, notes: ["只展示真实已耗时"], candidates: [], liveConnected: true,
       },
     ],
@@ -414,6 +432,102 @@ const fakeSteerActor = async (actorId: string, text: string) => {
   return { ok: true as const, value: { sent: true } };
 };
 
+const V08_THEME_ID = "w2-v08-theme-swap";
+const V08_THEME_EVENT: SceneEventIR = {
+  id: "ev-v08-swap",
+  kind: "exchange_observed",
+  occurredAtMs: P2_CONSOLE_NOW + 1,
+  fromActorId: "fac-v08:orche",
+  toActorId: "fac-v08:pm",
+  exchangeKind: "report",
+  protocol: "chief_route",
+  label: "子进程汇报进度",
+};
+
+function buildV08ThemeSwapSceneIR(): FactorySceneIR {
+  return {
+    schemaVersion: 1,
+    generatedAtMs: P2_CONSOLE_NOW,
+    machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+    factories: [{
+      id: "fac-v08",
+      name: "指挥闭环项目",
+      repoHandle: "repo-core",
+      repoDisplayName: "core-app",
+      defaultBranch: "main",
+      activeActorCount: 2,
+      pendingDecisionCount: 1,
+      takingOverCount: 0,
+      repos: [
+        { repoHandle: "repo-core", displayName: "core-app", defaultBranch: "main", path: "/work/core" },
+        { repoHandle: "repo-ui", displayName: "ui-app", defaultBranch: "feat/ui", path: "/work/ui" },
+      ],
+      harnessSummary: {
+        activeWorkflows: 2,
+        pendingBundleCount: 3,
+        pendingDecisionCount: 1,
+        updatedAtMs: P2_CONSOLE_NOW,
+        source: "snapshot",
+      },
+    }],
+    actors: [
+      {
+        id: "fac-v08:orche", address: "local/orche-v08", machineId: "local", factoryId: "fac-v08",
+        kind: "managed_orche", role: "orche", title: "编排主线", statusSummary: "推进中", alias: "chief-v08",
+        state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+      },
+      {
+        id: "fac-v08:pm", address: "local/pm-v08", machineId: "local", factoryId: "fac-v08", parentId: "fac-v08:orche",
+        kind: "managed_subagent", role: "pm", title: "界面任务", statusSummary: "开发中",
+        state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+      },
+    ],
+    decisions: [{
+      id: "dec-v08-1", factoryId: "fac-v08", actorId: "fac-v08:orche",
+      title: "确认合并方案", summary: "是否合入双目录改动",
+      options: [{ id: "approve", label: "同意" }], createdMs: P2_CONSOLE_NOW,
+      source: "outbox", targetAlias: "@chief-v08",
+    }],
+    memories: [{
+      scope: "factory", factoryId: "fac-v08", label: "项目记忆", rev: 4, rememberedCount: 9, pendingCount: 1,
+      notes: ["保持目录约定"], candidates: [], liveConnected: true,
+      mcpBinaryAvailable: true, mcpCommandHint: "mstar-mcp --serve",
+    }],
+    summary: {
+      activeFactories: 1, runningActors: 2, externalActors: 0, pendingDecisions: 1,
+      takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  };
+}
+
+function V08ThemeCaptureCanvas(props: SceneRendererProps): JSX.Element {
+  return (
+    <View testID="w2-v08-custom-theme" class="p-4">
+      <Text testID="w2-v08-custom-payload">
+        {JSON.stringify({
+          ir: props.ir,
+          events: props.events.map((event) => ({
+            id: event.id,
+            kind: event.kind,
+            exchangeKind: event.exchangeKind,
+            protocol: event.protocol,
+          })),
+          detailMode: props.detailMode,
+          actionTypes: {
+            onSelectActor: typeof props.actions.onSelectActor,
+            onSelectDecision: typeof props.actions.onSelectDecision,
+            onSelectMemory: typeof props.actions.onSelectMemory,
+            onOpenPreview: typeof props.actions.onOpenPreview,
+            onTakeOver: typeof props.actions.onTakeOver,
+            onHandBack: typeof props.actions.onHandBack,
+            onJumpDecision: typeof props.actions.onJumpDecision,
+          },
+        })}
+      </Text>
+    </View>
+  );
+}
+
 function createFakeHub(options?: {
   readonly withSceneEvents?: boolean;
   readonly withPrefixExternalSnapshot?: boolean;
@@ -424,6 +538,10 @@ function createFakeHub(options?: {
   readonly withCollabAliasScene?: boolean;
   readonly withSubPortOrderings?: boolean;
   readonly withoutAliasActorId?: string;
+  readonly withV08ThemeSnapshot?: boolean;
+  readonly withMultiRepoLaunch?: boolean;
+  readonly withL2LoopSnapshot?: boolean;
+  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred" | "stale-persist-view" | "overlap-persist";
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -596,6 +714,25 @@ function createFakeHub(options?: {
   };
 
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
+  let cHarnessFactoryId: string | undefined = "c-f1";
+  let l2AckCallCount = 0;
+  let sameCardAckedOption: string | null = null;
+  if (options?.withV08ThemeSnapshot === true) {
+    factories.push({ id: "fac-v08" as FactoryId, name: "指挥闭环项目", charterPath: null, runState: "running" });
+    factoryCounter = 1;
+  }
+  if (options?.withMultiRepoLaunch === true || options?.withL2LoopSnapshot === true) {
+    factories.push({ id: "factory-1" as FactoryId, name: "多目录开工项目", charterPath: null, runState: "running" });
+    factoryCounter = 1;
+  }
+  if (options?.withMultiRepoLaunch === true) {
+    mountedRepos.push(
+      { repoHandle: "repo_alpha", displayName: "alpha", defaultBranch: "main", headCommit: "111122223333", ignoresMstar: true },
+      { repoHandle: "repo_beta", displayName: "beta", defaultBranch: "feat/ui", headCommit: "444455556666", ignoresMstar: true },
+    );
+    repoBindings.set("repo_alpha", "factory-1" as FactoryId);
+    repoBindings.set("repo_beta", "factory-1" as FactoryId);
+  }
   if (options?.withFullP2Console === true) {
     factories.push(
       { id: "factory-1" as FactoryId, name: "一号项目", charterPath: null, runState: "running" },
@@ -1003,7 +1140,9 @@ function createFakeHub(options?: {
       summary: { activeFactories: factories.length, runningActors: effectiveTakingOver ? 0 : 1, externalActors: 0, pendingDecisions: 0, takingOverActors: effectiveTakingOver ? 1 : 0, blockedActors: 0, filteredNoiseCount: 0 },
     };
   };
-  if (options?.withFullP2Console === true) {
+  if (options?.withV08ThemeSnapshot === true) {
+    getSceneSnapshot = async () => buildV08ThemeSwapSceneIR();
+  } else if (options?.withFullP2Console === true) {
     getSceneSnapshot = async () => buildFullP2ConsoleSceneIR();
   } else if (options?.withSubPortOrderings === true) {
     getSceneSnapshot = async () => buildSubPortOrderingsSceneIR();
@@ -1011,9 +1150,43 @@ function createFakeHub(options?: {
     const omitId = options.withoutAliasActorId;
     getSceneSnapshot = async () => {
       const ir = buildCollabAliasConsoleSceneIR();
-      return omitId === undefined
-        ? ir
-        : { ...ir, actors: ir.actors.map((actor) => (actor.id === omitId ? { ...actor, alias: undefined } : actor)) };
+      return {
+        ...ir,
+        actors: ir.actors.map((actor) => {
+          const base = omitId !== undefined && actor.id === omitId ? { ...actor, alias: undefined } : actor;
+          return actor.id === "c-harness"
+            ? { ...base, ...(cHarnessFactoryId !== undefined ? { factoryId: cHarnessFactoryId } : {}) }
+            : base;
+        }),
+      };
+    };
+  } else if (options?.withL2LoopSnapshot === true) {
+    getSceneSnapshot = async () => {
+      const settled = sameCardAckedOption !== null;
+      return {
+        schemaVersion: 1, generatedAtMs: Date.now(),
+        machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+        factories: [{
+          id: "factory-1", name: "多目录开工项目", repoHandle: "repo_alpha", repoDisplayName: "alpha",
+          activeActorCount: 1, pendingDecisionCount: settled ? 0 : 1, takingOverCount: 0,
+        }],
+        actors: [{
+          id: "actor-ops", address: "local/ops-lead", machineId: "local", factoryId: "factory-1",
+          kind: "managed_orche", role: "orche", title: "发布工头", statusSummary: "等待拍板",
+          alias: "ops-lead", state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+        }],
+        decisions: settled ? [] : [{
+          id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
+          title: "确认发布窗口拍板", summary: "是否按方案发布",
+          options: options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist"
+            ? [{ id: "approve", label: "同意发布" }, { id: "hold", label: "暂缓发布" }]
+            : [{ id: "approve", label: "同意发布" }],
+          createdMs: P2_CONSOLE_NOW,
+          source: "outbox", targetAlias: "ops-lead", bundleId: "bundle-exact-1", key: "release-key", revision: 2,
+        }],
+        memories: [],
+        summary: { activeFactories: 1, runningActors: 1, externalActors: 0, pendingDecisions: settled ? 0 : 1, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+      };
     };
   } else if (options?.withDecisionSceneSnapshot === true) {
     getSceneSnapshot = async () => ({
@@ -1104,7 +1277,9 @@ function createFakeHub(options?: {
     options?.withCollabAliasScene === true ||
     options?.withSubPortOrderings === true ||
     options?.withDecisionSceneSnapshot === true ||
-    options?.withTakeoverSnapshot === true
+    options?.withTakeoverSnapshot === true ||
+    options?.withV08ThemeSnapshot === true ||
+    options?.withL2LoopSnapshot === true
       ? {
           subscribeSceneEvents: (listener: (event: SceneEventIR) => void) => {
             sceneListeners.add(listener);
@@ -1168,20 +1343,34 @@ function createFakeHub(options?: {
           },
         };
       },
-      adoptExternalActor: async (input: { readonly address: string; readonly alias?: string }) => {
+      adoptExternalActor: async (input: {
+        readonly address: string;
+        readonly alias?: string;
+        readonly factoryId?: string;
+      }) => {
         const alias = input.alias ?? input.address;
         adoptedAliases.add(alias);
-        collabLog.set([...collabLog(), `adopt:${alias}`]);
+        if (input.factoryId !== undefined) {
+          cHarnessFactoryId = input.factoryId.trim() === "" ? undefined : input.factoryId;
+        }
+        collabLog.set([
+          ...collabLog(),
+          `adopt:${alias}:factoryId=${input.factoryId === undefined ? "omit" : JSON.stringify(input.factoryId)}`,
+        ]);
         return { ok: true as const, message: "已认领" };
       },
       upsertActorIdentity: async (input: {
         readonly actorId?: string;
         readonly alias?: string;
         readonly duty?: string;
+        readonly factoryId?: string;
       }) => {
+        if (input.actorId === "c-harness" && input.factoryId !== undefined) {
+          cHarnessFactoryId = input.factoryId.trim() === "" ? undefined : input.factoryId;
+        }
         collabLog.set([
           ...collabLog(),
-          `identity:${input.actorId ?? ""}:${input.alias ?? ""}:${input.duty ?? ""}`,
+          `identity:${input.actorId ?? ""}:${input.alias ?? ""}:${input.duty ?? ""}:factoryId=${input.factoryId === undefined ? "omit" : JSON.stringify(input.factoryId)}`,
         ]);
         return { ok: true as const, message: "已保存身份" };
       },
@@ -1200,6 +1389,85 @@ function createFakeHub(options?: {
         collabHcLabelSync = enabled;
         collabLog.set([...collabLog(), `hc-sync:${String(enabled)}`]);
         return enabled;
+      },
+    });
+  }
+  if (options?.withMultiRepoLaunch === true) {
+    Object.assign(hub, {
+      launchFactoryOrche: async (input: { readonly factoryId: FactoryId; readonly repoHandle?: string; readonly task: string }) => {
+        collabLog.set([
+          ...collabLog(),
+          `launch:${input.factoryId}:${input.repoHandle ?? "none"}:${input.task}`,
+        ]);
+        return { ok: true as const, status: "started" };
+      },
+    });
+  }
+  if (options?.withL2LoopSnapshot === true) {
+    Object.assign(hub, {
+      acknowledgeDecision: async (input: {
+        readonly decisionId: string;
+        readonly optionId: string;
+        readonly source: "outbox" | "alarm" | "mstar_view";
+        readonly targetActorId?: string;
+      }) => {
+        l2AckCallCount += 1;
+        collabLog.set([
+          ...collabLog(),
+          `ack:${input.decisionId}:${input.optionId}:${input.source}:${input.targetActorId ?? "none"}#${l2AckCallCount}`,
+        ]);
+        if (options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "overlap-persist") {
+          const ackSeq = l2AckCallCount;
+          // App lib target is ES2023, so Promise.withResolvers is unavailable.
+          let resolve!: (value: SameCardAckReceipt) => void;
+          const deferred = new Promise<SameCardAckReceipt>((res) => { resolve = res; });
+          sameCardAckResolvers.push(resolve);
+          const receipt = await deferred;
+          if (receipt.acknowledged) sameCardAckedOption = input.optionId;
+          // Emit after microtask continuations of this attempt have had a chance to run.
+          setTimeout(() => {
+            collabLog.set([...collabLog(), `ack-settled:${input.optionId}#${ackSeq}`]);
+          }, 0);
+          return receipt;
+        }
+        if (options.l2LoopScenario === "view-fail-delivered") {
+          return {
+            ok: false, acknowledged: true, deliveredToOrche: true,
+            deliveryCode: "MSTAR_VIEW_DECIDE_FAILED", message: "已落账并送达；MStar View 回写失败",
+          };
+        }
+        if (options.l2LoopScenario === "stale-persist-view") {
+          sameCardAckedOption = input.optionId;
+          return { ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达" };
+        }
+        if (l2AckCallCount === 1) {
+          return {
+            ok: true, acknowledged: true, deliveredToOrche: false,
+            deliveryCode: "TAKING_OVER", message: "已落账；接管中暂缓发送",
+          };
+        }
+        if (l2AckCallCount === 2) {
+          return {
+            ok: false, acknowledged: false, deliveredToOrche: false,
+            deliveryCode: "IO_FAILED", message: "回流消息发送失败",
+          };
+        }
+        return { ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达" };
+      },
+      mstarViewBridge: {
+        decide: (request: { readonly bundle: string; readonly option?: string; readonly humanConfirmed?: boolean; readonly source?: string }) => {
+          collabLog.set([
+            ...collabLog(),
+            `view-decide:${request.bundle}:${String(request.humanConfirmed)}:${String(request.source)}`,
+            ...(options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist" ? [`view-option:${request.option}`] : []),
+          ]);
+          if (options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist") {
+            return new Promise<{ ok: true; data: { recorded: boolean } }>((resolve) => {
+              releaseStalePersistView = () => resolve({ ok: true, data: { recorded: true } });
+            });
+          }
+          return Promise.resolve({ ok: true as const, data: { recorded: true } });
+        },
       },
     });
   }
@@ -1249,6 +1517,8 @@ const switcherClient: AgentsHubEngineClient = {
 };
 
 const liveHub = signal<SingleProcessHub | null>(createFakeHub());
+const sceneRendererIdOverride = signal<SceneRendererId | undefined>(undefined);
+let unregisterV08Theme: (() => void) | null = null;
 
 function switchHub(options: Parameters<typeof createFakeHub>[0], factoryName?: string): void {
   resetCollabState();
@@ -1267,9 +1537,7 @@ const baseTestPorts = createDefaultV3Ports({
 
 const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
   const hubPortsByHub = new WeakMap<SingleProcessHub, V3UiPorts>();
-  const hubAwareMindcore = (): V3UiPorts["mindcore"] => {
-    const hub = liveHub();
-    if (hub === null) return baseTestPorts.mindcore;
+  const hubPortsFor = (hub: SingleProcessHub): V3UiPorts => {
     let hubPorts = hubPortsByHub.get(hub);
     if (hubPorts === undefined) {
       hubPorts = createDefaultV3Ports({
@@ -1279,7 +1547,11 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
       });
       hubPortsByHub.set(hub, hubPorts);
     }
-    return hubPorts.mindcore;
+    return hubPorts;
+  };
+  const hubAwareMindcore = (): V3UiPorts["mindcore"] => {
+    const hub = liveHub();
+    return hub === null ? baseTestPorts.mindcore : hubPortsFor(hub).mindcore;
   };
   const base: V3UiPorts = {
     ...baseTestPorts,
@@ -1297,7 +1569,12 @@ const buildTestPorts = (withOpenUrl: boolean): V3UiPorts => {
           message: "预览链接已就绪",
         };
       },
-      recordDecision: (request) => baseTestPorts.mstarView.recordDecision(request),
+      recordDecision: (request) => {
+        const hub = liveHub();
+        return hub === null
+          ? baseTestPorts.mstarView.recordDecision(request)
+          : hubPortsFor(hub).mstarView.recordDecision(request);
+      },
     },
     herdr: {
       focus: async (request) => {
@@ -1436,6 +1713,7 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-takeover-snapshot-fail", label: "败", onPress: () => takeoverSnapshotFail.set(!takeoverSnapshotFail()) },
   { testID: "harness-takeover-snapshot", label: "接", onPress: () => switchHub({ withTakeoverSnapshot: true }, "接管快照工厂") },
   { testID: "harness-mind-hub", label: "心", onPress: () => switchHub({ withMindSnapshot: true }, "心智工厂") },
+  { testID: "harness-emit-v08-event", label: "事", onPress: () => { (liveHub() as unknown as { emitTestSceneEvent?: (event: SceneEventIR) => void } | null)?.emitTestSceneEvent?.(V08_THEME_EVENT); } },
   { testID: "harness-collab-alias", label: "别", onPress: () => switchHub({ withCollabAliasScene: true }) },
   { testID: "harness-collab-no-alias", label: "缺别", onPress: () => switchHub({ withCollabAliasScene: true, withoutAliasActorId: "c-mind" }) },
   { testID: "harness-collab-sub-ports", label: "端", onPress: () => switchHub({ withCollabAliasScene: true, withSubPortOrderings: true }) },
@@ -1457,6 +1735,35 @@ const HARNESS_BUTTONS: readonly {
     },
   },
   { testID: "harness-scene-decision-hub", label: "决", onPress: () => switchHub({ withDecisionSceneSnapshot: true }, "快照决策工厂") },
+  { testID: "harness-multi-repo-launch", label: "多工", onPress: () => switchHub({ withMultiRepoLaunch: true }) },
+  { testID: "harness-l2-ack-retry", label: "拍重", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "deferred-retry" }) },
+  { testID: "harness-l2-view-warn", label: "拍警", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "view-fail-delivered" }) },
+  { testID: "harness-l2-same-card", label: "同卡", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "same-card-deferred" }) },
+  { testID: "harness-l2-stale-persist", label: "滞写", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "stale-persist-view" }) },
+  { testID: "harness-l2-overlap-persist", label: "重确", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "overlap-persist" }) },
+  {
+    testID: "harness-l2-release-view", label: "放写",
+    onPress: () => {
+      releaseStalePersistView?.();
+      releaseStalePersistView = null;
+    },
+  },
+  {
+    testID: "harness-l2-ack-fail", label: "败回",
+    onPress: () => {
+      sameCardAckResolvers.shift()?.({
+        ok: false, acknowledged: false, deliveredToOrche: false, deliveryCode: "IO_FAILED", message: "回流消息发送失败",
+      });
+    },
+  },
+  {
+    testID: "harness-l2-ack-ok", label: "成回",
+    onPress: () => {
+      sameCardAckResolvers.shift()?.({
+        ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达",
+      });
+    },
+  },
   {
     testID: "harness-emit-collab", label: "协",
     onPress: () => {
@@ -1479,10 +1786,24 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-steer-actor", label: "员", onPress: () => refusalSteerMode.set("actor") },
 ];
 
-function mountConsole(fullCapture: boolean) {
+function mountConsole(fullCapture: boolean, withV08Theme = false) {
   if (fullCapture) {
     liveHub.set(createFakeHub({ withFullP2Console: true }));
     engineAlert.set(null);
+  }
+  if (withV08Theme) {
+    liveHub.set(createFakeHub({ withV08ThemeSnapshot: true }));
+    engineAlert.set(null);
+    const customTheme: SceneRenderer = {
+      id: V08_THEME_ID,
+      label: "v0.8 IR 捕获主题",
+      Component: V08ThemeCaptureCanvas,
+      render: (ir, events, actions, detailMode) => (
+        <V08ThemeCaptureCanvas ir={ir} events={events} actions={actions} detailMode={detailMode} />
+      ),
+    };
+    unregisterV08Theme = registerSceneRenderer(customTheme);
+    sceneRendererIdOverride.set(V08_THEME_ID);
   }
   mount(() => (
   <Window
@@ -1534,7 +1855,34 @@ function mountConsole(fullCapture: boolean) {
           }, 50);
         }}
         engineSwitcherClient={switcherClient}
+        sceneRendererId={sceneRendererIdOverride()}
       />
+      {withV08Theme ? (
+        <>
+          <Text
+            testID="w2-theme-registry-probe"
+            style={{ position: "absolute", left: 8, bottom: 44, zIndex: 9999 }}
+            class="text-(length:--text-label) text-ink-faint"
+          >
+            {`${sceneRendererIdOverride() ?? "default"}:${sceneRendererById(V08_THEME_ID).id}`}
+          </Text>
+          {sceneRendererIdOverride() !== undefined ? (
+            <Button
+              testID="w2-unregister-theme"
+              accessibilityLabel="注销自定义主题并恢复默认"
+              onPress={() => {
+                unregisterV08Theme?.();
+                unregisterV08Theme = null;
+                sceneRendererIdOverride.set(undefined);
+              }}
+              style={{ position: "absolute", left: 8, bottom: 64, zIndex: 9999 }}
+              class="rounded-(--radius-sm) border border-edge bg-surface-raised px-2 py-1"
+            >
+              <Text class="text-(length:--text-label) text-ink">恢复默认主题</Text>
+            </Button>
+          ) : null}
+        </>
+      ) : null}
       <Text
         testID="exit-port-log"
         style={{ position: "absolute", left: 0, bottom: 22, width: 220, opacity: 0, pointerEvents: "none" }}
@@ -1591,6 +1939,9 @@ function mountConsole(fullCapture: boolean) {
   ));
 }
 
-Storage.getItem("mstar.p2.fullConsoleCapture")
-  .then((value) => mountConsole(value === "1"))
+Promise.all([
+  Storage.getItem("mstar.p2.fullConsoleCapture"),
+  Storage.getItem("mstar.w2.sceneRendererId"),
+])
+  .then(([fullCapture, rendererId]) => mountConsole(fullCapture === "1", rendererId === V08_THEME_ID))
   .catch(() => mountConsole(false));

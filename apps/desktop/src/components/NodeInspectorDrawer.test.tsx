@@ -1,5 +1,15 @@
 import { expect, open, test } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
+import {
+  buildAdoptExternalInput,
+  buildIdentityUpsertInput,
+  drawerFactoryChoices,
+  drawerPrLinkLabel,
+  factoryMcpStatusText,
+  formatHarnessSummaryText,
+  terminalTailDisplayText,
+} from "./NodeInspectorDrawer";
+import type { SceneActorIR } from "./scene-ir-contract";
 
 const ENTRY = "./NodeInspectorDrawer.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 820 } as const;
@@ -197,7 +207,7 @@ test("mind mode uses boss preference copy by default and expert Mindcore fields 
   await app.waitUntil(() => app.texts().join("\n").includes("mindcore-nshm"), { timeout: 10000 });
   const joined = app.texts().join("\n");
   expect(joined).toContain("Mindcore · factory:mstar-factory");
-  expect(joined).toContain("Mindcore 0.2.0 · rev 4 · 2 条 capture 待归并");
+  expect(joined).toContain("Mindcore 0.4.0 · rev 4 · 2 条 capture 待归并");
   expect(joined).toContain("零 Unix Socket · 零 daemon");
   expect(joined).toContain("recall");
   expect(joined).toContain("knowledge_write");
@@ -703,5 +713,106 @@ test("brief mention action requires a routable alias and never falls back to nod
   await app.press("id:harness-actor-no-alias");
   await app.waitUntil(() => app.shows("id:brief-footer-mention"), { timeout: 10000 });
   expect(app.texts("id:brief-footer-mention").join("")).toContain("@factory-lead 发消息");
+  expectCleanCopy(app.texts());
+});
+
+test("identity and adopt request payloads send factoryId when bound and explicit empty clear when unbound", () => {
+  const withProject = buildIdentityUpsertInput({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-1",
+  });
+  expect(withProject).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-1",
+  });
+  const withoutProject = buildIdentityUpsertInput({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: null,
+  });
+  expect(withoutProject).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "",
+  });
+
+  expect(buildAdoptExternalInput({ address: "hc://x", alias: "ext", factoryId: "f-2" })).toEqual({
+    address: "hc://x", alias: "ext", factoryId: "f-2",
+  });
+  const unboundAdopt = buildAdoptExternalInput({ address: "hc://x", factoryId: null });
+  expect(unboundAdopt).toEqual({ address: "hc://x", factoryId: "" });
+  expect(buildAdoptExternalInput({ address: "hc://x", factoryId: "  " }).factoryId).toBe("");
+
+  const choices = drawerFactoryChoices([{ id: "f-1", name: "一号项目" }], "f-1");
+  expect(choices[0]).toEqual({ id: null, label: "不归属 / 未认领只读" });
+  expect(choices[1]?.id).toBe("f-1");
+  expect(drawerFactoryChoices(undefined, "c-f1").map((item) => item.id)).toEqual([null, "c-f1"]);
+});
+
+test("MCP status copy reflects binary availability honestly and never invents a ready state", () => {
+  const base = {
+    scope: "factory" as const, factoryId: "f-1", label: "m", rev: 1, rememberedCount: 0,
+    pendingCount: 0, notes: [], candidates: [], liveConnected: true,
+  };
+  expect(factoryMcpStatusText({ ...base, mcpBinaryAvailable: true })).toContain("可用");
+  expect(factoryMcpStatusText({ ...base, mcpBinaryAvailable: false })).toContain("未就绪");
+  expect(factoryMcpStatusText(base)).toBe("mstar-factory-mind MCP：状态未提供");
+  expect(factoryMcpStatusText(null)).toBe("mstar-factory-mind MCP：状态未提供");
+});
+
+test("brief shows project ownership selector, shared memory and honest MCP status", async () => {
+  const app = await ready();
+  expect(app.shows("id:identity-factory-section")).toBe(true);
+  expect(app.accessibility("id:identity-factory-mstar-factory")).toMatchObject({ selected: true });
+
+  await app.press("id:identity-factory-none");
+  expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
+  await app.press("id:identity-factory-mstar-factory");
+  expect(app.accessibility("id:identity-factory-mstar-factory")).toMatchObject({ selected: true });
+
+  expect(app.texts("id:project-shared-memory").join("")).toContain("共享项目记忆：已加载 2 条偏好与判断");
+  expect(app.texts("id:project-mcp-status").join("")).toBe("mstar-factory-mind MCP：状态未提供");
+  expect(app.shows("id:project-mcp-hint")).toBe(false);
+
+  await app.press("id:harness-actor-readonly");
+  await app.waitUntil(() => app.shows("id:adopt-external-btn"), { timeout: 10000 });
+  await app.press("id:identity-factory-none");
+  expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(() => app.texts("id:identity-save-notice").join("").includes("已认领"), { timeout: 10000 });
+  expectCleanCopy(app.texts());
+});
+
+test("harnessSummary, terminal tail display and PR link helpers never fabricate values", () => {
+  expect(formatHarnessSummaryText(null)).toBeNull();
+  expect(formatHarnessSummaryText(undefined)).toBeNull();
+  expect(
+    formatHarnessSummaryText({
+      activeWorkflows: 3, pendingBundleCount: 2, pendingDecisionCount: 5,
+      updatedAtMs: 1_700_000_000_000, source: "snapshot",
+    }),
+  ).toBe("活跃工作流 3 · 待审交付 2 · 待拍板 5");
+
+  expect(terminalTailDisplayText({ address: "a", status: "ready", text: "real output line" })).toBe("real output line");
+  expect(terminalTailDisplayText({ address: "a", status: "loading", text: "" })).toContain("正在读取");
+  expect(terminalTailDisplayText({ address: "a", status: "empty", text: "" })).toBe("终端暂无输出。");
+  expect(terminalTailDisplayText({ address: "a", status: "ready", text: "  " })).toBe("终端暂无输出。");
+  expect(terminalTailDisplayText({ address: "a", status: "error", text: "" })).toContain("读取失败");
+  expect(terminalTailDisplayText({ address: "a", status: "unavailable", text: "" })).toContain("未提供终端尾行读取能力");
+  expect(terminalTailDisplayText(null)).toBe("暂未获取到终端尾行。");
+  expect(terminalTailDisplayText(undefined, "snippet tail")).toBe("snippet tail");
+
+  const baseActor: SceneActorIR = {
+    id: "a1", address: "hc://a1", machineId: "local", kind: "external_hc", role: "external",
+    title: "外部终端", statusSummary: "", state: "working", takingOver: false,
+    createdMs: null, updatedMs: null, hasMStarView: false,
+  };
+  expect(drawerPrLinkLabel(null)).toBeNull();
+  expect(drawerPrLinkLabel(baseActor)).toBeNull();
+  expect(drawerPrLinkLabel({ ...baseActor, prRef: "#142" })).toBe("PR #142");
+  expect(drawerPrLinkLabel({ ...baseActor, prRef: "https://github.com/o/r/pull/142" })).toBe("打开 PR 链接");
+  expect(drawerPrLinkLabel({ ...baseActor, previewUrl: "http://127.0.0.1:4173/p" })).toBe("打开在线预览");
+});
+
+test("brief shows terminal tail section directly and omits absent harnessSummary and PR link", async () => {
+  const app = await ready();
+  expect(app.shows("id:external-terminal-tail-section")).toBe(true);
+  expect(app.texts("id:external-terminal-tail-text").join("")).toContain("write tmp -> rename inbox-004.json (atomic)");
+  expect(app.shows("id:project-harness-summary")).toBe(false);
+  expect(app.shows("id:brief-pr-link")).toBe(false);
   expectCleanCopy(app.texts());
 });

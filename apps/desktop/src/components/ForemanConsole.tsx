@@ -8,6 +8,7 @@ import type {
   ConversationSnapshot,
 } from "../../../../packages/hub/src/foreman-conversation.ts";
 import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
+import { redact } from "../../../../packages/hub/src/foreman-redact.ts";
 import type {
   ExternalBrainModel,
   ExternalBrainModelCatalog,
@@ -35,6 +36,7 @@ import {
   type MindcoreNodeSnapshot,
   type RoleCardConfig,
   type RoleCardId,
+  type SceneHubV08Extensions,
   type SendToAliasRequest,
   type UpsertActorIdentityInput,
   type V3UiPorts,
@@ -43,20 +45,26 @@ import {
 import {
   DEFAULT_ASSISTANT_NAME,
   aliasRouteOutcomeKind,
+  buildChiefQuickReply,
   buildGateEventLines,
   createDefaultWorkTemplateSnapshot,
+  formatDispatchReceipt,
   hydratePinnedCanvasSurfaces,
+  l2FeedbackFromAcknowledgeResult,
   normalizeAssistantName,
   parseAliasMention,
   projectContextSegments,
   projectFactoryClusters,
-  projectL2Cards,
+  projectUnifiedL2Cards,
   type AliasMentionDirective,
   type CanvasNodeItem,
   type CanvasNodeRealDetails,
+  type DispatchReceiptView,
   type FactoryClusterItem,
   type GateEventSource,
   type HydratedCanvasSurface,
+  type L2DecisionCardItem,
+  type L2DeliveryFeedback,
   type L2ResolvedRecord,
 } from "../console-state-v3";
 import {
@@ -84,14 +92,19 @@ import type {
   FactorySceneIR,
   SceneActorIR,
   SceneEventIR,
+  SceneDecisionIR,
   SceneExchangePairIR,
+  SceneMemoryIR,
   SceneRefusalNoticeIR,
+  SceneRepoRefIR,
+  SceneHarnessSummaryIR,
 } from "./scene-ir-contract";
 import {
   dashboardSubCanvasActorId,
   SceneRendererSurface,
   subCanvasRootActorId,
   type SceneRenderActions,
+  type SceneRendererId,
 } from "./SceneRenderer";
 import type { SafeOpenUIAction } from "../openui/actions";
 import type { LiveRefDataSource } from "../openui/live-ref";
@@ -143,6 +156,7 @@ import { ModelDrawer } from "./ModelDrawer";
 import {
   NodeInspectorDrawer,
   refusalLayer1Copy,
+  type ExternalTerminalTailView,
   type NodeInspectorDrawerTab,
 } from "./NodeInspectorDrawer";
 import { ReadinessHull } from "./ReadinessHull";
@@ -183,9 +197,10 @@ export interface ForemanConsoleProps {
   readonly petJumpSeq?: Accessor<number>;
   readonly detailModeDefault?: boolean;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
+  readonly sceneRendererId?: SceneRendererId;
 }
 
-interface SceneHubExtensions extends CollabHubExtensions {
+interface SceneHubExtensions extends CollabHubExtensions, SceneHubV08Extensions {
   getSceneSnapshot?: () => Promise<FactorySceneIR>;
   subscribeSceneEvents?: (listener: (event: SceneEventIR) => void) => () => void;
   setTakingOver?: (
@@ -256,6 +271,392 @@ function isSceneRefusalNotice(value: unknown): value is SceneRefusalNoticeIR {
     "retryable" in value &&
     typeof value.retryable === "boolean"
   );
+}
+
+export function buildConsoleIdentityUpsertRequest(
+  input: {
+    readonly actorId: string;
+    readonly alias: string;
+    readonly duty: string;
+    readonly factoryId?: string;
+  },
+  address?: string,
+): UpsertActorIdentityInput {
+  return {
+    actorId: input.actorId,
+    ...(address ? { address } : {}),
+    alias: input.alias,
+    duty: input.duty,
+    factoryId: input.factoryId !== undefined && input.factoryId.trim() !== "" ? input.factoryId : "",
+  };
+}
+
+export function buildConsoleAdoptExternalRequest(input: {
+  readonly address: string;
+  readonly alias?: string;
+  readonly duty?: string;
+  readonly factoryId?: string;
+}): AdoptExternalActorInput {
+  return {
+    address: input.address,
+    ...(input.alias !== undefined ? { alias: input.alias } : {}),
+    ...(input.duty !== undefined ? { duty: input.duty } : {}),
+    factoryId: input.factoryId !== undefined && input.factoryId.trim() !== "" ? input.factoryId : "",
+  };
+}
+
+export function projectOrchestratorCounts(actors: readonly SceneActorIR[]): Readonly<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const actor of actors) {
+    if (actor.factoryId === undefined) continue;
+    if (actor.kind !== "managed_orche" && actor.role !== "orche") continue;
+    counts[actor.factoryId] = (counts[actor.factoryId] ?? 0) + 1;
+  }
+  return counts;
+}
+
+export interface SceneSnapshotRefreshGuardOptions {
+  readonly applySnapshot: (snapshot: FactorySceneIR) => void;
+  readonly isStale?: () => boolean;
+  readonly debounceMs?: number;
+}
+
+export interface SceneSnapshotRefreshGuard {
+  refreshNow(
+    fetcher: () => Promise<FactorySceneIR>,
+    stale?: () => boolean,
+  ): Promise<boolean>;
+  scheduleRefresh(
+    fetcher: () => Promise<FactorySceneIR>,
+    stale?: () => boolean,
+  ): void;
+  cancelPending(): void;
+  dispose(): void;
+}
+
+/** Debounce/coalesce scene-event refreshes and drop responses older than the last applied sequence (I-000422). */
+export function createSceneSnapshotRefreshGuard(
+  options: SceneSnapshotRefreshGuardOptions,
+): SceneSnapshotRefreshGuard {
+  const debounceMs = options.debounceMs ?? 80;
+  let requestSeq = 0;
+  let appliedSeq = 0;
+  let inFlightCount = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let trailingFetcher: (() => Promise<FactorySceneIR>) | null = null;
+  let trailingStale: (() => boolean) | undefined;
+  let disposed = false;
+
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const startFetch = async (
+    fetcher: () => Promise<FactorySceneIR>,
+    stale?: () => boolean,
+  ): Promise<boolean> => {
+    const seq = ++requestSeq;
+    inFlightCount += 1;
+    try {
+      const snapshot = await fetcher();
+      if (
+        disposed ||
+        options.isStale?.() === true ||
+        stale?.() === true ||
+        snapshot === null ||
+        seq <= appliedSeq
+      ) {
+        return false;
+      }
+      appliedSeq = seq;
+      options.applySnapshot(snapshot);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightCount -= 1;
+      if (inFlightCount === 0 && trailingFetcher !== null && !disposed) {
+        const nextFetcher = trailingFetcher;
+        const nextStale = trailingStale;
+        trailingFetcher = null;
+        trailingStale = undefined;
+        void startFetch(nextFetcher, nextStale);
+      }
+    }
+  };
+
+  return {
+    refreshNow(fetcher, stale) {
+      clearTimer();
+      trailingFetcher = null;
+      trailingStale = undefined;
+      return startFetch(fetcher, stale);
+    },
+    scheduleRefresh(fetcher, stale) {
+      if (disposed) return;
+      trailingFetcher = fetcher;
+      trailingStale = stale;
+      if (inFlightCount > 0 || timer !== null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (disposed || inFlightCount > 0) return;
+        const nextFetcher = trailingFetcher;
+        const nextStale = trailingStale;
+        trailingFetcher = null;
+        trailingStale = undefined;
+        if (nextFetcher !== null) void startFetch(nextFetcher, nextStale);
+      }, debounceMs);
+    },
+    cancelPending() {
+      clearTimer();
+      trailingFetcher = null;
+      trailingStale = undefined;
+      appliedSeq = ++requestSeq;
+    },
+    dispose() {
+      disposed = true;
+      clearTimer();
+      trailingFetcher = null;
+      trailingStale = undefined;
+    },
+  };
+}
+
+export type ExternalTerminalTailReadResult = {
+  readonly status: Exclude<ExternalTerminalTailView["status"], "loading">;
+  readonly text: string;
+};
+
+export function sanitizeTerminalTailText(
+  raw: string,
+  maxLines = 40,
+  maxChars = 4000,
+): string {
+  const plain = raw
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, "");
+  const lines = redact(plain)
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== "")
+    .slice(-Math.max(1, maxLines))
+    .map((line) => (line.length > 400 ? `${line.slice(0, 397)}...` : line));
+  const joined = lines.join("\n");
+  return joined.length > maxChars ? joined.slice(joined.length - maxChars) : joined;
+}
+
+export async function readExternalTerminalTail(
+  hub: SingleProcessHub | null,
+  address: string,
+  factoryId?: string,
+  maxLines = 40,
+): Promise<ExternalTerminalTailReadResult> {
+  const cleanAddress = address.trim();
+  if (hub === null || cleanAddress === "") return { status: "unavailable", text: "" };
+  const ext = hub as unknown as SceneHubExtensions;
+  try {
+    if (typeof ext.readActorTail === "function") {
+      const res = await ext.readActorTail.call(hub, { address: cleanAddress, lines: maxLines });
+      if (!res.ok || typeof res.value?.text !== "string") return { status: "error", text: "" };
+      const text = sanitizeTerminalTailText(res.value.text, maxLines);
+      return text === "" ? { status: "empty", text: "" } : { status: "ready", text };
+    }
+    const factoryExec = hub.factoryExec;
+    if (factoryExec != null && typeof factoryExec.readHcTerminalTail === "function") {
+      const res = await factoryExec.readHcTerminalTail.call(factoryExec, { address: cleanAddress, lines: maxLines });
+      if (!res.ok || typeof res.value?.text !== "string") return { status: "error", text: "" };
+      const text = sanitizeTerminalTailText(res.value.text, maxLines);
+      return text === "" ? { status: "empty", text: "" } : { status: "ready", text };
+    }
+    if (typeof hub.readWorker === "function") {
+      const res = await hub.readWorker({ address: cleanAddress, expectedFactoryId: factoryId ?? "", lines: maxLines });
+      if (!res.ok || typeof res.value?.text !== "string") return { status: "error", text: "" };
+      const text = sanitizeTerminalTailText(res.value.text, maxLines);
+      return text === "" ? { status: "empty", text: "" } : { status: "ready", text };
+    }
+    return { status: "unavailable", text: "" };
+  } catch {
+    return { status: "error", text: "" };
+  }
+}
+
+export function selectPrDirectUrl(prRef: string, previewUrl?: string): string | null {
+  const ref = prRef.trim();
+  if (ref.startsWith("http://") || ref.startsWith("https://")) return ref;
+  const preview = (previewUrl ?? "").trim();
+  if (preview.startsWith("http://") || preview.startsWith("https://")) return preview;
+  return null;
+}
+
+export function selectL2OptionState(
+  selections: Readonly<Record<string, string | null>>,
+  delivery: Readonly<Record<string, L2DeliveryFeedback>>,
+  cardId: string,
+  optionId: string,
+): {
+  readonly selections: Record<string, string | null>;
+  readonly delivery: Record<string, L2DeliveryFeedback>;
+} {
+  const nextDelivery = { ...delivery };
+  delete nextDelivery[cardId];
+  return { selections: { ...selections, [cardId]: optionId }, delivery: nextDelivery };
+}
+
+export function mergeL2DeliveryFeedback(
+  delivery: Readonly<Record<string, L2DeliveryFeedback>>,
+  cardId: string,
+  feedback: L2DeliveryFeedback | null,
+): Record<string, L2DeliveryFeedback> {
+  const nextDelivery = { ...delivery };
+  if (feedback !== null) nextDelivery[cardId] = feedback;
+  else delete nextDelivery[cardId];
+  return nextDelivery;
+}
+
+export async function runL2ConfirmationAttempt(input: {
+  readonly card: L2DecisionCardItem;
+  readonly optionOverride?: string;
+  readonly selection?: string | null;
+  readonly recordDecision: V3UiPorts["mstarView"]["recordDecision"];
+  readonly hub: Parameters<typeof executeL2Confirmation>[0];
+  readonly onRecordedMessage?: (message: string) => void;
+  readonly isStale?: () => boolean;
+}): Promise<{
+  readonly chosen: string;
+  readonly deliveryRetryOnly: boolean;
+  readonly outcome: L2ConfirmationOutcome;
+  readonly synced: boolean;
+  readonly syncNote: string | null;
+  readonly deliveryFeedback: L2DeliveryFeedback | null;
+  readonly persistedStale: boolean;
+} | null> {
+  const { card, hub } = input;
+  const chosen =
+    input.optionOverride ??
+    input.selection ??
+    card.deliveryFeedback?.optionId ??
+    card.selectedOptionId ??
+    null;
+  if (chosen === null) return null;
+  if (card.resolvedOptionId !== null && card.deliveryFeedback?.retryable !== true) return null;
+  if (input.isStale?.() === true) return null;
+
+  const deliveryRetryOnly = card.resolvedOptionId !== null;
+  let synced = false;
+  let syncNote: string | null = null;
+  let persistedStale = false;
+  if (!deliveryRetryOnly && card.factoryId !== "global") {
+    try {
+      const recorded = await input.recordDecision({
+        factoryId: card.factoryId,
+        nodeId: card.nodeId,
+        decisionId: card.id,
+        optionId: chosen,
+        humanConfirmed: true,
+        source: "owner_click",
+        ...(card.bundle !== undefined ? { bundle: card.bundle } : {}),
+        ...(card.decisionKey !== undefined ? { key: card.decisionKey } : {}),
+        ...(card.revision !== undefined ? { revision: card.revision } : {}),
+        action: chosen,
+      });
+      synced = recorded.ok && recorded.connected && recorded.persisted === true;
+      syncNote = recorded.message || null;
+      if (input.isStale?.() === true) {
+        if (recorded.persisted !== true) return null;
+        // bridge.decide cannot be rolled back once persisted; ack the persisted option so stores converge.
+        persistedStale = true;
+      } else if (recorded.message) {
+        input.onRecordedMessage?.(recorded.message);
+      }
+    } catch {
+      if (input.isStale?.() === true) return null;
+      // Keep acknowledgement flowing even if optional V2 port throws.
+    }
+  }
+
+  if (!persistedStale && input.isStale?.() === true) return null;
+  const outcome = await executeL2Confirmation(hub, {
+    decisionId: card.id,
+    optionId: chosen,
+    source: card.source,
+    targetAlias: card.targetAlias,
+    targetActorId: card.targetActorId,
+    alarmOnly: card.source === "alarm",
+  });
+  if (!persistedStale && input.isStale?.() === true) return null;
+
+  return {
+    chosen,
+    deliveryRetryOnly,
+    outcome,
+    synced,
+    syncNote,
+    deliveryFeedback: outcome.feedback,
+    persistedStale,
+  };
+}
+
+export interface L2ConfirmationOutcome {
+  readonly acknowledged: boolean;
+  readonly feedback: L2DeliveryFeedback | null;
+}
+
+/**
+ * Executes L2 owner confirmation against hub: scene decisions use optional
+ * `acknowledgeDecision` (three-state honest feedback); alarm-only cards use
+ * `acknowledgeAlarm`. Missing capability or failures never report fake success.
+ */
+export async function executeL2Confirmation(
+  hub: {
+    readonly acknowledgeAlarm: (alarmId: string) => boolean | Promise<boolean>;
+    readonly acknowledgeDecision?: SceneHubV08Extensions["acknowledgeDecision"];
+  },
+  input: {
+    readonly decisionId: string;
+    readonly optionId: string;
+    readonly source?: "outbox" | "alarm" | "mstar_view";
+    readonly targetAlias?: string;
+    readonly targetActorId?: string;
+    readonly alarmOnly: boolean;
+  },
+): Promise<L2ConfirmationOutcome> {
+  const failed = (): L2ConfirmationOutcome => ({
+    acknowledged: false,
+    feedback: {
+      state: "failed",
+      text: "发送失败可重试",
+      retryable: true,
+      optionId: input.optionId,
+    },
+  });
+  const runAlarmFallback = async (): Promise<L2ConfirmationOutcome> => {
+    try {
+      const ok = await hub.acknowledgeAlarm(input.decisionId);
+      return ok === true ? { acknowledged: true, feedback: null } : failed();
+    } catch {
+      return failed();
+    }
+  };
+  if (input.alarmOnly) return runAlarmFallback();
+
+  const ackDecision = hub.acknowledgeDecision;
+  if (typeof ackDecision !== "function") return runAlarmFallback();
+  try {
+    const result = await ackDecision.call(hub, {
+      decisionId: input.decisionId,
+      optionId: input.optionId,
+      source: input.source ?? "outbox",
+      ...(input.targetActorId !== undefined && input.targetActorId !== "" ? { targetActorId: input.targetActorId } : {}),
+    });
+    const feedback = l2FeedbackFromAcknowledgeResult(result, input.optionId, input.targetAlias);
+    return { acknowledged: feedback.state !== "failed", feedback };
+  } catch {
+    return failed();
+  }
 }
 
 function readHubRefusalNotice(hub: SingleProcessHub | null): SceneRefusalNoticeIR | null {
@@ -350,6 +751,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const localMessages = signal<readonly HubAssistantUserItem[]>([]);
   const l2Selections = signal<Readonly<Record<string, string | null>>>({});
   const l2Resolved = signal<Readonly<Record<string, L2ResolvedRecord>>>({});
+  const l2Delivery = signal<Readonly<Record<string, L2DeliveryFeedback>>>({});
+  // Per-card monotonic token: bumped on re-selection and on each new attempt start.
+  const l2AttemptRevisions = new Map<string, number>();
+  // Serializes same-card View write + ack so overlapping attempts cannot settle out of order.
+  const l2InFlightAttempts = new Set<string>();
+  let l2AttemptRevisionSeq = 0;
+  const bumpL2AttemptRevision = (cardId: string): number => {
+    l2AttemptRevisionSeq += 1;
+    l2AttemptRevisions.set(cardId, l2AttemptRevisionSeq);
+    return l2AttemptRevisionSeq;
+  };
+  const sceneDecisionArchive = new Map<string, SceneDecisionIR>();
+  const dispatchReceipt = signal<DispatchReceiptView | null>(null);
   const highlightedL2Id = signal<string | null>(null);
   const pinnedSurfaces = signal<readonly OpenUISurfaceItem[]>([]);
   const dismissedSurfaceIds = signal<readonly string[]>([]);
@@ -409,6 +823,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const drawerContextActorId = signal<string | null>(null);
   const selectedNodeId = signal<string | null>(null);
   const externalInspectedNode = signal<CanvasNodeItem | null>(null);
+  const externalTerminalTail = signal<ExternalTerminalTailView | null>(null);
   const selectedMindFactoryId = signal<string | null>(null);
   const inspectorActionNotice = signal<string | null>(null);
   const routeNotice = signal<RouteFeedback | null>(null);
@@ -463,11 +878,9 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   let disposed = false;
   const isDisposed = () => disposed;
-  effect(() => () => {
-    disposed = true;
-  });
 
   let modelLoadSeq = 0;
+  let tailRequestSeq = 0;
   let localMsgSeq = 0;
   let localSceneEventSeq = 0;
   let routeNoticeSeq = 0;
@@ -508,14 +921,11 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
   };
 
-  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<boolean> => {
-    const getSceneSnapshot = (hub as unknown as SceneHubExtensions).getSceneSnapshot;
-    if (typeof getSceneSnapshot !== "function") return false;
-    try {
-      const snapshot = await getSceneSnapshot.call(hub);
-      if (stale() || props.hub !== hub || snapshot === null) return false;
+  const snapshotRefreshGuard = createSceneSnapshotRefreshGuard({
+    applySnapshot: (snapshot) => {
       untracked(() => {
         sceneSnapshot.set(snapshot);
+        for (const decision of snapshot.decisions) sceneDecisionArchive.set(decision.id, decision);
         if (snapshot.hcLabelSyncEnabled !== undefined) {
           hcLabelSyncEnabled.set(snapshot.hcLabelSyncEnabled);
         }
@@ -524,11 +934,22 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         }
         reconcilePendingHandbacks(snapshot);
       });
-      return true;
-    } catch {
-      // Fall back to projectSceneIr when the optional hub snapshot is unavailable.
-      return false;
-    }
+    },
+    isStale: () => disposed,
+  });
+
+  effect(() => () => {
+    disposed = true;
+    snapshotRefreshGuard.dispose();
+  });
+
+  const refreshSceneSnapshot = async (hub: SingleProcessHub, stale: () => boolean): Promise<boolean> => {
+    const getSceneSnapshot = (hub as unknown as SceneHubExtensions).getSceneSnapshot;
+    if (typeof getSceneSnapshot !== "function") return false;
+    return snapshotRefreshGuard.refreshNow(
+      () => getSceneSnapshot.call(hub),
+      () => stale() || props.hub !== hub,
+    );
   };
 
   const loadWorkerDetails = async (
@@ -779,7 +1200,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       pinnedSurfaces.set([]);
       dismissedSurfaceIds.set([]);
       sceneSnapshot.set(null);
+      sceneDecisionArchive.clear();
+      l2Delivery.set({});
+      l2AttemptRevisions.clear();
+      dispatchReceipt.set(null);
       externalInspectedNode.set(null);
+      externalTerminalTail.set(null);
       hubSceneEvents.set([]);
       localSceneEvents.set([]);
       hubReady.set(false);
@@ -794,6 +1220,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       dashboardSubCanvasActorId.set(null);
       hcLabelSyncEnabled.set(readHcLabelSyncEnabled(hub as unknown as SceneHubExtensions | null));
     });
+    snapshotRefreshGuard.cancelPending();
+    tailRequestSeq += 1;
     if (hub === null) {
       untracked(() => {
         factories.set([]);
@@ -808,6 +1236,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     let stale = false;
     const isStale = () => stale;
     const sceneExtensions = hub as unknown as SceneHubExtensions;
+    const getSceneSnapshot = sceneExtensions.getSceneSnapshot;
     const offSceneEvents =
       typeof sceneExtensions.subscribeSceneEvents === "function"
         ? sceneExtensions.subscribeSceneEvents((sceneEvent) => {
@@ -816,7 +1245,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               hubSceneEvents.set([...hubSceneEvents(), sceneEvent].slice(-50));
               petCue.set(petCueFromSceneEvent(sceneEvent, petCue()));
             });
-            void refreshSceneSnapshot(hub, isStale);
+            if (typeof getSceneSnapshot === "function") {
+              snapshotRefreshGuard.scheduleRefresh(
+                () => getSceneSnapshot.call(hub),
+                () => stale || props.hub !== hub,
+              );
+            }
           })
         : undefined;
     const recordLocalSceneEvent = (event: SceneEventIR): void => {
@@ -979,6 +1413,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
     return () => {
       stale = true;
+      snapshotRefreshGuard.cancelPending();
+      tailRequestSeq += 1;
       off();
       offSceneEvents?.();
     };
@@ -1034,8 +1470,28 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       isMindLive: (factoryId) => isFactoryMindConnected(props.hub, factoryId),
     });
 
-  const l2Cards = () =>
-    projectL2Cards(alarms(), l2Selections(), l2Resolved(), factoriesById());
+  const l2SceneDecisions = (): readonly SceneDecisionIR[] => {
+    const out: SceneDecisionIR[] = [];
+    const seen = new Set<string>();
+    for (const decision of sceneSnapshot()?.decisions ?? []) {
+      if (seen.has(decision.id)) continue;
+      seen.add(decision.id);
+      out.push(decision);
+    }
+    for (const id of new Set([...Object.keys(l2Resolved()), ...Object.keys(l2Delivery())])) {
+      if (seen.has(id)) continue;
+      const archived = sceneDecisionArchive.get(id);
+      if (archived !== undefined) {
+        seen.add(id);
+        out.push(archived);
+      }
+    }
+    const globalAlarmIds = new Set(alarms().filter((a) => a.factoryId === null).map((a) => a.alarmId));
+    return out.filter((decision) => !globalAlarmIds.has(decision.id));
+  };
+
+  const l2Cards = (): readonly L2DecisionCardItem[] =>
+    projectUnifiedL2Cards(alarms(), l2SceneDecisions(), l2Selections(), l2Resolved(), factoriesById(), l2Delivery());
 
   const pendingL2Cards = () =>
     l2Cards().filter((card) => card.resolvedOptionId === null);
@@ -1229,6 +1685,20 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     } else {
       const hub = props.hub;
       const hcStats = hub?.hcEvents != null ? hub.hcEvents.stats() : null;
+      const factoryRepos: Record<string, SceneRepoRefIR[]> = {};
+      if (hub !== null && typeof hub.listMountedRepos === "function") {
+        for (const repo of hub.listMountedRepos()) {
+          const boundFactoryId = hub.repoBindingFor?.(repo.repoHandle) ?? null;
+          if (boundFactoryId === null) continue;
+          const bucket = factoryRepos[boundFactoryId] ?? [];
+          bucket.push({
+            repoHandle: repo.repoHandle,
+            displayName: repo.displayName,
+            defaultBranch: repo.defaultBranch,
+          });
+          factoryRepos[boundFactoryId] = bucket;
+        }
+      }
       base = projectSceneIr({
         clusters: clusters(),
         alarms: alarms(),
@@ -1236,6 +1706,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         machines: hcMachines(),
         terminals: hcTerminals(),
         filteredNoiseCount: hcStats !== null ? hcStats.titleNoiseFiltered : gateSources().length,
+        factoryRepos,
       });
     }
     const overlayLocal = Object.keys(takingMap).length > 0;
@@ -1276,6 +1747,32 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const sceneEvents = (): readonly SceneEventIR[] => [...hubSceneEvents(), ...localSceneEvents()];
 
+  const canvasIr = (): FactorySceneIR => {
+    const ir = sceneIr();
+    const pending = pendingL2Cards();
+    const sceneById = new Map(l2SceneDecisions().map((decision) => [decision.id, decision] as const));
+    const decisions: SceneDecisionIR[] = pending.map((card) => {
+      const existing = sceneById.get(card.id) ?? ir.decisions.find((d) => d.id === card.id);
+      if (existing !== undefined) return existing;
+      return {
+        id: card.id,
+        ...(card.factoryId !== "" && card.factoryId !== "global" ? { factoryId: card.factoryId } : {}),
+        ...(card.targetActorId !== undefined ? { actorId: card.targetActorId } : {}),
+        title: card.title,
+        summary: card.action,
+        options: card.options.map((opt) => ({
+          id: opt.id,
+          label: opt.label,
+          ...(opt.detail !== "" ? { impactSummary: opt.detail } : {}),
+        })),
+        createdMs: card.sortAtMs ?? 0,
+        ...(card.source !== undefined ? { source: card.source } : {}),
+        ...(card.targetAlias !== undefined ? { targetAlias: card.targetAlias } : {}),
+      };
+    });
+    return { ...ir, decisions, summary: { ...ir.summary, pendingDecisions: pending.length } };
+  };
+
   const assistantTimeline = (): readonly HubTimelineItem[] => {
     const base: HubTimelineItem[] = [
       ...userMessages().map(
@@ -1307,7 +1804,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         id: "global-summary",
         lines: [
           `${ir.summary.runningActors} 条线在推进`,
-          `${ir.summary.pendingDecisions} 件等你拿主意`,
+          `${pendingL2Cards().length} 件等你拿主意`,
           `${pendingExperience} 条新经验待点头`,
         ],
       },
@@ -1454,6 +1951,25 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     if (factoryId === null) return null;
     if (factoryId === "hub") return mindsByFactory()["hub"] ?? null;
     return clusters().find((cluster) => cluster.id === factoryId)?.mind ?? null;
+  };
+
+  const inspectedSceneMemory = (): SceneMemoryIR | null => {
+    const factoryId = inspectedActor()?.factoryId ?? inspectedNode()?.factoryId;
+    if (factoryId === undefined || factoryId === "" || factoryId === "hub") return null;
+    return sceneIr().memories.find((m) => m.scope === "factory" && m.factoryId === factoryId) ?? null;
+  };
+
+  const inspectedHarnessSummary = (): SceneHarnessSummaryIR | null => {
+    const factoryId = inspectedActor()?.factoryId ?? inspectedNode()?.factoryId;
+    if (factoryId === undefined || factoryId === "") return null;
+    return sceneIr().factories.find((f) => f.id === factoryId)?.harnessSummary ?? null;
+  };
+
+  const inspectedExternalTerminalTail = (): ExternalTerminalTailView | null => {
+    const tail = externalTerminalTail();
+    const node = inspectedNode();
+    if (tail === null || node === null || tail.address !== node.addr) return null;
+    return tail;
   };
 
   const inspectedL2Card = () => {
@@ -1629,6 +2145,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const openInspector = (nodeId: string, mode: "brief" | "mind"): void => {
+    tailRequestSeq += 1;
+    externalTerminalTail.set(null);
     externalInspectedNode.set(null);
     inspectorActionNotice.set(null);
     selectedExchangePair.set(null);
@@ -1728,8 +2246,23 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   };
 
+  const loadExternalTerminalTail = (address: string, factoryId?: string): void => {
+    const hub = props.hub;
+    const seq = ++tailRequestSeq;
+    if (hub === null || address.trim() === "") {
+      externalTerminalTail.set({ address, status: "unavailable", text: "" });
+      return;
+    }
+    externalTerminalTail.set({ address, status: "loading", text: "" });
+    void readExternalTerminalTail(hub, address, factoryId).then((result) => {
+      if (disposed || props.hub !== hub || seq !== tailRequestSeq) return;
+      externalTerminalTail.set({ address, ...result });
+    });
+  };
+
   const openExternalActorInspector = (actor: SceneActorIR): void => {
     const node = synthesizeNodeFromActor(actor);
+    loadExternalTerminalTail(actor.address, actor.factoryId);
     externalInspectedNode.set(node);
     selectedNodeId.set(node.id);
     selectedMindFactoryId.set(actor.factoryId ?? null);
@@ -1750,69 +2283,111 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const selectL2Option = (cardId: string, optionId: string): void => {
-    l2Selections.set({ ...l2Selections(), [cardId]: optionId });
+    bumpL2AttemptRevision(cardId);
+    const next = selectL2OptionState(l2Selections(), l2Delivery(), cardId, optionId);
+    l2Selections.set(next.selections);
+    l2Delivery.set(next.delivery);
   };
 
-  const confirmL2 = async (cardId: string): Promise<void> => {
+  const confirmL2WithOption = async (cardId: string, optionOverride?: string): Promise<void> => {
     const hub = props.hub;
     const card = l2Cards().find((item) => item.id === cardId);
-    const chosen = l2Selections()[cardId] ?? null;
-    if (hub === null || card === undefined || chosen === null) return;
-
-    let synced = false;
-    let syncNote: string | null = null;
-    if (card.factoryId !== "global") {
-      try {
-        const recorded = await activePorts().mstarView.recordDecision({
-          factoryId: card.factoryId,
-          nodeId: card.nodeId,
-          decisionId: card.id,
-          optionId: chosen,
-          humanConfirmed: true,
-          source: "owner_click",
-          ...(card.bundle !== undefined ? { bundle: card.bundle } : {}),
-          ...(card.decisionKey !== undefined ? { key: card.decisionKey } : {}),
-          ...(card.revision !== undefined ? { revision: card.revision } : {}),
-          action: chosen,
-        });
-        if (disposed || props.hub !== hub) return;
-        synced = recorded.ok && recorded.connected && recorded.persisted === true;
-        syncNote = recorded.message || null;
-        if (recorded.message) inspectorActionNotice.set(recorded.message);
-      } catch {
-        if (disposed || props.hub !== hub) return;
-        // Keep alarm acknowledgement flowing even if optional V2 port throws.
-      }
+    if (hub === null || card === undefined) return;
+    if (l2InFlightAttempts.has(cardId)) {
+      composerStatus.set("确认处理中，请稍候");
+      inspectorActionNotice.set("确认处理中，请稍候");
+      return;
     }
+    l2InFlightAttempts.add(cardId);
+    try {
+      const attemptRevision = bumpL2AttemptRevision(cardId);
+      const isAttemptStale = (): boolean =>
+        disposed || props.hub !== hub || l2AttemptRevisions.get(cardId) !== attemptRevision;
 
-    const ok = await hub.acknowledgeAlarm(card.id);
-    if (disposed || props.hub !== hub) return;
-    if (ok) {
-      l2Resolved.set({
-        ...l2Resolved(),
-        [card.id]: {
-          optionId: chosen,
-          resolvedAt: formatClockTime(Date.now()),
-          synced,
-          syncNote,
+      const attempt = await runL2ConfirmationAttempt({
+        card,
+        ...(optionOverride !== undefined ? { optionOverride } : {}),
+        selection: l2Selections()[cardId] ?? null,
+        recordDecision: (request) => activePorts().mstarView.recordDecision(request),
+        hub: hub as unknown as Parameters<typeof executeL2Confirmation>[0],
+        onRecordedMessage: (message) => {
+          if (!isAttemptStale()) inspectorActionNotice.set(message);
         },
+        isStale: isAttemptStale,
       });
-      if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
-      focusComposerSeq.set(focusComposerSeq() + 1);
-      if (!detailMode()) {
-        composerStatus.set("已记录你的拍板，团队会按此继续。");
-      } else if (!synced || drawerMode() === null) {
-        composerStatus.set(
-          syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
-        );
-      } else {
-        composerStatus.set("已确认处理，提醒角标已同步清除");
+      if (disposed || props.hub !== hub) return;
+      const revisionMismatch = l2AttemptRevisions.get(cardId) !== attemptRevision;
+      if (revisionMismatch && attempt?.persistedStale !== true) {
+        // A cancelled attempt may still have settled an in-flight write upstream; adopt server state.
+        await loadSnapshot(hub, isDisposed);
+        if (!disposed && props.hub === hub) {
+          if (composerStatus() === "确认处理中，请稍候") composerStatus.set("改选尚未确认，请重新确认最新选项。");
+          if (inspectorActionNotice() === "确认处理中，请稍候") inspectorActionNotice.set("改选尚未确认，请重新确认最新选项。");
+        }
+        return;
       }
-    } else {
-      composerStatus.set("暂时无法确认，请稍后重试");
+      if (attempt === null) return;
+
+      const persistedLabel = attempt.persistedStale
+        ? (card.options.find((opt) => opt.id === attempt.chosen)?.label ?? attempt.chosen)
+        : null;
+      const persistedNotice = persistedLabel !== null
+        ? attempt.outcome.acknowledged
+          ? `改选时在线看板已写入「${persistedLabel}」，已按已写入的选项完成确认并刷新现场。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
+          : `改选时在线看板已写入「${persistedLabel}」，但确认送达未完成；已保留该选项供重试。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
+        : null;
+
+      l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
+      if (attempt.persistedStale) {
+        l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
+      }
+      if (attempt.outcome.acknowledged) {
+        l2Resolved.set({
+          ...l2Resolved(),
+          [card.id]: {
+            optionId: attempt.chosen,
+            resolvedAt: formatClockTime(Date.now()),
+            synced: attempt.synced,
+            syncNote: attempt.syncNote,
+          },
+        });
+        if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
+        focusComposerSeq.set(focusComposerSeq() + 1);
+        if (persistedNotice !== null) {
+          inspectorActionNotice.set(persistedNotice);
+          composerStatus.set(persistedNotice);
+        } else if (attempt.outcome.feedback !== null) {
+          composerStatus.set(attempt.outcome.feedback.text);
+        } else if (!detailMode()) {
+          composerStatus.set("已记录你的拍板，团队会按此继续。");
+        } else if (!attempt.synced || drawerMode() === null) {
+          composerStatus.set(
+            attempt.syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
+          );
+        } else {
+          composerStatus.set("已确认处理，提醒角标已同步清除");
+        }
+      } else {
+        if (attempt.deliveryRetryOnly) {
+          const nextResolved = { ...l2Resolved() };
+          delete nextResolved[card.id];
+          l2Resolved.set(nextResolved);
+          l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
+        }
+        if (persistedNotice !== null) {
+          inspectorActionNotice.set(persistedNotice);
+          composerStatus.set(persistedNotice);
+        } else {
+          composerStatus.set(attempt.outcome.feedback?.text ?? "发送失败可重试");
+        }
+      }
+      await loadSnapshot(hub, isDisposed);
+    } finally {
+      l2InFlightAttempts.delete(cardId);
     }
-    await loadSnapshot(hub, isDisposed);
   };
+
+  const confirmL2 = (cardId: string): Promise<void> => confirmL2WithOption(cardId);
 
 
   const nextRouteNoticeSeq = (): number => {
@@ -1823,11 +2398,19 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const setRouteFailure = (alias: string, code: string): void => {
     const kind = aliasRouteOutcomeKind(code);
     routeNotice.set({ kind, alias, code, seq: nextRouteNoticeSeq() });
-    if (kind === "unadopted") composerStatus.set(`@${alias} 尚未认领，只读保护已拦截。`);
-    else if (kind === "taking_over") composerStatus.set(`@${alias} 正在被接管，已暂缓发送。`);
-    else if (kind === "ambiguous") composerStatus.set(`@${alias} 存在多个匹配目标，未发送。`);
-    else if (kind === "send_failed") composerStatus.set(`@${alias} 投递未完成（${code}），请稍后重试。`);
-    else composerStatus.set(`未找到 @${alias}，未发送。`);
+    let message: string;
+    if (kind === "unadopted") message = `@${alias} 尚未认领，只读保护已拦截。`;
+    else if (kind === "taking_over") message = `@${alias} 正在被接管，已暂缓发送。`;
+    else if (kind === "ambiguous") message = `@${alias} 存在多个匹配目标，未发送。`;
+    else if (kind === "send_failed") message = `@${alias} 投递未完成（${code}），请稍后重试。`;
+    else message = `未找到 @${alias}，未发送。`;
+    composerStatus.set(message);
+    dispatchReceipt.set({
+      kind: kind === "unadopted" || kind === "taking_over" ? "blocked" : "failed",
+      title: kind === "unadopted" || kind === "taking_over" ? "发送已拦截" : "发送未完成",
+      text: message,
+      code,
+    });
   };
 
   const recordExchangePulse = (actorId: string | undefined, exchangeId: string, alias: string): void => {
@@ -1868,6 +2451,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     hubDraft.set("");
     routeNotice.set({ kind: "direct", alias, actorId, seq: nextRouteNoticeSeq() });
     composerStatus.set(`已送达 @${alias}`);
+    dispatchReceipt.set({ kind: "success", title: "已送达目标", text: `已送达 @${alias}，并已记录协作往来。` });
     recordExchangePulse(actorId, exchangeId, alias);
     await refreshSceneSnapshot(hub, isDisposed);
   };
@@ -1960,6 +2544,43 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     focusComposerSeq.set(focusComposerSeq() + 1);
   };
 
+  const handleQuickChip = (chip: string): void => {
+    if (chip !== "汇报当前产线状态" && chip !== "列出待拍板事项") {
+      hubDraft.set(chip);
+      return;
+    }
+    const nowMs = Date.now();
+    localMsgSeq += 1;
+    const reply = buildChiefQuickReply(chip === "汇报当前产线状态" ? "status" : "decisions", {
+      pendingCards: pendingL2Cards(),
+      alarms: alarms(),
+      ir: sceneIr(),
+      factories: factories().map((factory) => ({ id: factory.id, name: factory.name })),
+    });
+    localMessages.set([
+      ...localMessages(),
+      {
+        id: `local-quick-u-${localMsgSeq}`,
+        at: formatClockTime(nowMs),
+        sortAtMs: nowMs,
+        text: chip,
+        factoryId: null,
+        sender: "user",
+      },
+      {
+        id: `local-quick-a-${localMsgSeq}`,
+        at: formatClockTime(nowMs),
+        sortAtMs: nowMs + 1,
+        text: reply,
+        factoryId: null,
+        sender: "assistant",
+        badge: "当前真实快照",
+      },
+    ]);
+    hubOpen.set(true);
+    composerStatus.set("已按当前真实场景数据直接回答");
+  };
+
   const handleMentionActor = (alias: string): void => {
     const bare = routableMentionAlias(alias);
     if (bare === "") {
@@ -2002,6 +2623,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     readonly actorId: string;
     readonly alias: string;
     readonly duty: string;
+    readonly factoryId?: string;
   }): Promise<void> => {
     const hub = props.hub;
     const upsert = hub ? (hub as unknown as SceneHubExtensions).upsertActorIdentity : undefined;
@@ -2009,12 +2631,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       throw new Error("upsertActorIdentity unavailable");
     }
     const actor = sceneIr().actors.find((item) => item.id === input.actorId);
-    const request: UpsertActorIdentityInput = {
-      actorId: input.actorId,
-      ...(actor?.address ? { address: actor.address } : {}),
-      alias: input.alias,
-      duty: input.duty,
-    };
+    const request = buildConsoleIdentityUpsertRequest(input, actor?.address);
     const result = await upsert.call(hub, request);
     if (disposed || props.hub !== hub) return;
     if (!result.ok) throw new Error(result.code ?? "upsert_failed");
@@ -2026,17 +2643,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     readonly address: string;
     readonly alias?: string;
     readonly duty?: string;
+    readonly factoryId?: string;
   }): Promise<void> => {
     const hub = props.hub;
     const adopt = hub ? (hub as unknown as SceneHubExtensions).adoptExternalActor : undefined;
     if (hub === null || typeof adopt !== "function") {
       throw new Error("adoptExternalActor unavailable");
     }
-    const request: AdoptExternalActorInput = {
-      address: input.address,
-      ...(input.alias !== undefined ? { alias: input.alias } : {}),
-      ...(input.duty !== undefined ? { duty: input.duty } : {}),
-    };
+    const request = buildConsoleAdoptExternalRequest(input);
     const result = await adopt.call(hub, request);
     if (disposed || props.hub !== hub) return;
     if (!result.ok) throw new Error(result.code ?? "adopt_failed");
@@ -2093,6 +2707,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       try {
         const admission = await sendChief(text);
         if (disposed || props.hub !== hub) return;
+        dispatchReceipt.set(formatDispatchReceipt(admission));
         if (admission.status === "admitted" || admission.status === "duplicate") {
           hubDraft.set("");
           composerStatus.set(`已提交给${assistantName()}`);
@@ -2107,6 +2722,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         if (disposed || props.hub !== hub) return;
         untracked(() => chiefTurnInFlight.set(false));
         composerStatus.set("发送未完成，请稍后重试");
+        dispatchReceipt.set(formatDispatchReceipt({ status: "failed" }));
       }
       return;
     }
@@ -2139,6 +2755,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (disposed || props.hub !== hub) {
         return;
       }
+      dispatchReceipt.set(formatDispatchReceipt(admission));
       if (admission.status === "admitted" || admission.status === "duplicate") {
         hubDraft.set("");
         composerStatus.set(`已提交给${assistantName()}`);
@@ -2154,6 +2771,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       clearWorking();
       if (props.hub !== hub) return;
       composerStatus.set("发送未完成，请稍后重试");
+      dispatchReceipt.set(formatDispatchReceipt({ status: "failed" }));
     }
   };
 
@@ -2389,11 +3007,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
   };
 
-  const handleOpenMStarView = async (node: CanvasNodeItem): Promise<void> => {
+  const openMStarViewDeepLink = async (input: {
+    readonly factoryId: string;
+    readonly nodeId: string;
+    readonly label: string;
+  }): Promise<void> => {
     const res = await activePorts().mstarView.open({
-      factoryId: node.factoryId,
-      nodeId: node.id,
-      label: node.mstarViewLabel ?? node.title,
+      factoryId: input.factoryId,
+      nodeId: input.nodeId,
+      label: input.label,
     });
     if (disposed) return;
     if (!res.ok || res.url === undefined || res.url.trim() === "") {
@@ -2810,59 +3432,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           return;
         }
 
-        void (async () => {
-          let synced = false;
-          let syncNote: string | null = null;
-          try {
-            const recorded = await activePorts().mstarView.recordDecision({
-              factoryId: matchingCard.factoryId,
-              nodeId: matchingCard.nodeId,
-              decisionId: matchingCard.id,
-              optionId: chosenOptionId,
-              humanConfirmed: true,
-              source: "owner_click",
-              ...(matchingCard.bundle !== undefined ? { bundle: matchingCard.bundle } : {}),
-              ...(matchingCard.decisionKey !== undefined
-                ? { key: matchingCard.decisionKey }
-                : {}),
-              ...(matchingCard.revision !== undefined
-                ? { revision: matchingCard.revision }
-                : {}),
-              action: chosenOptionId,
-            });
-            if (disposed || props.hub !== hub) return;
-            synced = recorded.ok && recorded.connected && recorded.persisted === true;
-            syncNote = recorded.message || null;
-            if (recorded.message) inspectorActionNotice.set(recorded.message);
-          } catch {
-            if (disposed || props.hub !== hub) return;
-          }
-
-          const ok = await hub.acknowledgeAlarm(matchingCard.id);
-          if (disposed || props.hub !== hub) return;
-          if (ok) {
-            l2Resolved.set({
-              ...l2Resolved(),
-              [matchingCard.id]: {
-                optionId: chosenOptionId,
-                resolvedAt: formatClockTime(Date.now()),
-                synced,
-                syncNote,
-              },
-            });
-            if (highlightedL2Id() === matchingCard.id) {
-              highlightedL2Id.set(null);
-            }
-          }
-          await loadSnapshot(hub, isDisposed);
-          if (disposed || props.hub !== hub) return;
-          composerStatus.set(
-            syncNote ??
-              (synced
-                ? "已同步回写至 MStar View 决策记录。"
-                : "已记录拍板选择；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。"),
-          );
-        })();
+        void confirmL2WithOption(matchingCard.id, chosenOptionId);
         return;
       }
 
@@ -3027,6 +3597,33 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       });
   };
 
+  const handleOpenMStarView = async (node: CanvasNodeItem): Promise<void> => {
+    await openMStarViewDeepLink({
+      factoryId: node.factoryId,
+      nodeId: node.id,
+      label: node.mstarViewLabel ?? node.title,
+    });
+  };
+
+  const handleOpenPrDeepLink = (input: {
+    readonly factoryId: string;
+    readonly nodeId: string;
+    readonly label: string;
+    readonly prRef: string;
+    readonly previewUrl?: string;
+  }): void => {
+    const directUrl = selectPrDirectUrl(input.prRef, input.previewUrl);
+    if (directUrl !== null) {
+      handleScenePreview(directUrl);
+      return;
+    }
+    void openMStarViewDeepLink({
+      factoryId: input.factoryId || "hub",
+      nodeId: input.nodeId,
+      label: input.label,
+    });
+  };
+
   const handleSceneTakeOver = (actorId: string): void => {
     const actor = sceneIr().actors.find((item) => item.id === actorId);
     if (actor !== undefined && actor.kind === "external_hc") {
@@ -3139,6 +3736,15 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onSelectDecision: (decisionId) => jumpToL2(decisionId),
     onSelectMemory: (factoryId) => openInspector(factoryId, "mind"),
     onOpenPreview: handleScenePreview,
+    onOpenPrLink: (factoryId, prRef, previewUrl) => {
+      handleOpenPrDeepLink({
+        factoryId: factoryId || inspectedNode()?.factoryId || "hub",
+        nodeId: prRef,
+        label: prRef,
+        prRef,
+        ...(previewUrl !== undefined ? { previewUrl } : {}),
+      });
+    },
     onTakeOver: handleSceneTakeOver,
     onHandBack: handleSceneHandBack,
     onJumpDecision: (decisionId) => jumpToL2(decisionId),
@@ -3228,12 +3834,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       onOpenContextModal={() => contextModalOpen.set(true)}
       onSelectL2Option={selectL2Option}
       onConfirmL2={(cardId) => void confirmL2(cardId)}
+      onRetryL2={(cardId) => void confirmL2(cardId)}
+      dispatchReceipt={dispatchReceipt() ?? undefined}
       onJumpNode={(nodeId) => openInspector(nodeId, "brief")}
       onJumpSurface={handleJumpSurface}
       onChangeDraft={(text) => hubDraft.set(text)}
       onSend={() => void sendHubMessage()}
       onCancel={activeCancelHandler()}
-      onQuickChip={(chip) => hubDraft.set(chip)}
+      onQuickChip={handleQuickChip}
       onAdoptAndSend={(alias) => void adoptAndSendAlias(alias)}
       onFollowUpAlias={handleMentionActor}
     />
@@ -3313,12 +3921,27 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const scopes = memoryScopes();
     const rawScope = memoryScope();
     const scopeId = inDrawer && rawScope === "all" ? (scopes[0]?.id ?? "all") : rawScope;
+    const memories = sceneIr().memories;
+    const sceneMemory =
+      scopeId === "all"
+        ? (memories.find((memory) => memory.scope === "hub") ?? memories[0])
+        : scopeId === "hub"
+          ? memories.find((memory) => memory.scope === "hub")
+          : memories.find((memory) => memory.scope === "factory" && memory.factoryId === scopeId);
     return {
       scopeId,
       scopes,
       items: memoryItems(),
       inDrawer,
       actionNotice: inspectorActionNotice(),
+      detailMode: detailMode(),
+      ...(sceneMemory !== undefined ? { mindcoreLiveConnected: sceneMemory.liveConnected } : {}),
+      ...(sceneMemory?.mcpBinaryAvailable !== undefined
+        ? { mcpBinaryAvailable: sceneMemory.mcpBinaryAvailable }
+        : {}),
+      ...(sceneMemory?.mcpCommandHint !== undefined
+        ? { mcpCommandHint: sceneMemory.mcpCommandHint }
+        : {}),
       onScopeChange: (nextScope) => memoryScope.set(nextScope),
       onKeep: (item) => void handleReviewCandidate(item.scopeId, item.id, "promote"),
       onIgnore: (item) => void handleReviewCandidate(item.scopeId, item.id, "drop"),
@@ -3437,6 +4060,16 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             open={true}
             factories={factories()}
             selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
+            orchestratorCounts={projectOrchestratorCounts(sceneIr().actors)}
+            onFactoryCreated={async () => {
+              const hub = props.hub;
+              if (hub !== null) await loadSnapshot(hub, isDisposed);
+            }}
+            onFallbackLaunchOrche={(factoryId) => {
+              const projectName = factories().find((f) => f.id === factoryId)?.name ?? factoryId;
+              fillAssistantDraft(`新开工头推进项目「${projectName}」任务`, "已填入派活草稿，确认后发送");
+              activeView.set("canvas");
+            }}
             onClose={() => selectModuleView("canvas")}
           />
         </View>
@@ -3503,8 +4136,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           ) : null}
           <View class="min-h-0 flex-1">
             <SceneRendererSurface
-              rendererId="factory-soft-dashboard"
-              ir={sceneIr()}
+              rendererId={props.sceneRendererId ?? "factory-soft-dashboard"}
+              ir={canvasIr()}
               events={sceneEvents()}
               actions={sceneActions()}
               detailMode={detailMode()}
@@ -3559,6 +4192,24 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 takingOver={isNodeTakingOver(inspectedNode())}
                 hub={props.hub}
                 actor={inspectedActor()}
+                factories={factories().map((f) => ({ id: f.id, name: f.name }))}
+                sceneMemory={inspectedSceneMemory()}
+                harnessSummary={inspectedHarnessSummary()}
+                externalTerminalTail={inspectedExternalTerminalTail()}
+                onRefreshExternalTerminalTail={() => {
+                  const node = inspectedNode();
+                  if (node !== null) loadExternalTerminalTail(node.addr, inspectedActor()?.factoryId ?? node.factoryId);
+                }}
+                onOpenPrLink={(prRef, previewUrl) => {
+                  const node = inspectedNode();
+                  handleOpenPrDeepLink({
+                    factoryId: inspectedActor()?.factoryId ?? node?.factoryId ?? "hub",
+                    nodeId: node?.id ?? prRef,
+                    label: prRef,
+                    prRef,
+                    ...(previewUrl !== undefined ? { previewUrl } : {}),
+                  });
+                }}
                 refusalNotice={props.refusalNotice}
                 onRetryRefusal={retryLatestRefusal}
                 refusalRetryAvailable={lastDispatchAttempt() !== null}
@@ -3856,7 +4507,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           <View testID="workbench-body" class="min-h-0 min-w-0 flex-1 flex-row">
             <WorkbenchRail
               active={activeView()}
-              pendingDecisionCount={sceneIr().decisions.length}
+              pendingDecisionCount={pendingL2Cards().length}
               pendingMemoryCount={memoryMinds().reduce(
                 (sum, mind) => sum + mind.candidates.filter((cand) => cand.status === "pending").length,
                 0,
@@ -3911,7 +4562,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               ))}
               <View class="h-3 w-px bg-edge" />
               <Text testID="statusbar-counts" class="shrink-0 text-(length:--text-label) text-ink-faint">
-                {`活跃 ${sceneIr().actors.filter((actor) => actor.state === "working").length} · 待定 ${sceneIr().decisions.length} · 接管 ${sceneIr().actors.filter((actor) => actor.takingOver || actor.state === "taking_over").length}`}
+                {`活跃 ${sceneIr().actors.filter((actor) => actor.state === "working").length} · 待定 ${pendingL2Cards().length} · 接管 ${sceneIr().actors.filter((actor) => actor.takingOver || actor.state === "taking_over").length}`}
               </Text>
             </View>
             <View class="shrink-0 flex-row items-center gap-2">

@@ -1,7 +1,7 @@
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
-import type { L2DecisionCardItem } from "../console-state-v3";
+import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
 
 interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
@@ -12,6 +12,7 @@ interface L2DecisionCardProps {
   readonly syncNote?: string | null;
   readonly onSelectOption: (cardId: string, optionId: string) => void;
   readonly onConfirm: (cardId: string) => void;
+  readonly onRetryL2?: (cardId: string) => void;
   readonly onConfirmFocus?: () => void;
   readonly onJumpNode?: (nodeId: string) => void;
 }
@@ -86,6 +87,39 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
     props.onConfirm(props.card.id);
     props.onConfirmFocus?.();
   };
+  const retry = () => {
+    (props.onRetryL2 ?? props.onConfirm)(props.card.id);
+  };
+  const renderFeedback = (fb: L2DeliveryFeedback) => {
+    const toneText = fb.state === "delivered" ? "text-positive" : fb.state === "deferred" ? "text-warn" : "text-danger";
+    return (
+      <View
+        testID={`l2-feedback-${props.card.id}`}
+        class={`gap-1.5 rounded-(--radius-sm) border px-2.5 py-2 ${fb.state === "failed" ? "border-danger bg-surface" : fb.state === "delivered" ? "border-edge bg-surface" : "border-edge bg-surface-raised"}`}
+      >
+        <Text testID={`l2-feedback-text-${props.card.id}`} class={`text-(length:--text-label) font-semibold ${toneText}`}>
+          {fb.text}
+        </Text>
+        {fb.warning !== undefined ? (
+          <Text testID={`l2-feedback-warning-${props.card.id}`} class="text-(length:--text-label) text-warn">
+            {displayText(fb.warning)}
+          </Text>
+        ) : null}
+        {detailMode() && fb.code !== undefined ? (
+          <Text class="text-(length:--text-label) text-ink-faint">{fb.code}</Text>
+        ) : null}
+        {fb.retryable && (isResolved() || fb.state === "deferred") ? (
+          <Button
+            testID={`l2-retry-${props.card.id}`}
+            onPress={retry}
+            class={`self-start min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-3 py-1 ${focusRing}`}
+          >
+            <Text class="text-(length:--text-label) font-semibold text-accent">重试发送</Text>
+          </Button>
+        ) : null}
+      </View>
+    );
+  };
 
   return (
     <View
@@ -152,9 +186,13 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
           <Text class="text-(length:--text-label) font-semibold text-positive">
             {`决策记录（${props.card.resolvedAt ?? "已记录"}）：已选「${pickedLabel()}」`}
           </Text>
-          <Text class="text-(length:--text-label) text-ink-dim">
-            {resolvedSyncText()}
-          </Text>
+          {props.card.deliveryFeedback ? (
+            renderFeedback(props.card.deliveryFeedback)
+          ) : (
+            <Text class="text-(length:--text-label) text-ink-dim">
+              {resolvedSyncText()}
+            </Text>
+          )}
         </View>
       ) : (
         <View class="gap-2">
@@ -194,18 +232,30 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
             })}
           </View>
 
+          {props.card.deliveryFeedback ? renderFeedback(props.card.deliveryFeedback) : null}
           <View class="flex-row items-center justify-between gap-2">
             <Text class="text-(length:--text-label) text-ink-faint">等待选择</Text>
-            <Button
-              testID={`l2-confirm-${props.card.id}`}
-              disabled={props.card.selectedOptionId === null}
-              onPress={confirm}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                确认拍板
-              </Text>
-            </Button>
+            <View class="flex-row items-center gap-2">
+              {props.card.deliveryFeedback?.retryable ? (
+                <Button
+                  testID={`l2-retry-${props.card.id}`}
+                  onPress={retry}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${focusRing}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">重试</Text>
+                </Button>
+              ) : null}
+              <Button
+                testID={`l2-confirm-${props.card.id}`}
+                disabled={props.card.selectedOptionId === null}
+                onPress={confirm}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                  确认拍板
+                </Text>
+              </Button>
+            </View>
           </View>
         </View>
       )}

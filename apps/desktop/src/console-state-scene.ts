@@ -16,8 +16,10 @@ import type {
   SceneActorState,
   SceneDecisionIR,
   SceneEventIR,
+  SceneHarnessSummaryIR,
   SceneMachineIR,
   SceneMemoryIR,
+  SceneRepoRefIR,
 } from "./components/scene-ir-contract";
 
 export interface SceneProjectionInput {
@@ -33,6 +35,11 @@ export interface SceneProjectionInput {
   }[];
   readonly filteredNoiseCount?: number;
   readonly nowMs?: number;
+  readonly sceneDecisions?: readonly SceneDecisionIR[];
+  readonly factoryRepos?: Readonly<Record<string, readonly SceneRepoRefIR[]>>;
+  readonly factoryHarnessSummaries?: Readonly<Record<string, SceneHarnessSummaryIR>>;
+  readonly mcpBinaryAvailable?: boolean;
+  readonly mcpCommandHint?: string;
 }
 
 type SceneTerminal = NonNullable<SceneProjectionInput["terminals"]>[number];
@@ -292,7 +299,7 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
     });
 
   const factoryNameById = new Map(input.clusters.map((cluster) => [cluster.id, cluster.name]));
-  const decisions: SceneDecisionIR[] = openAlarms.map((alarm) => {
+  const alarmDecisions: SceneDecisionIR[] = openAlarms.map((alarm) => {
     const parsedMs = Date.parse(alarm.createdAt);
     const createdMs = Number.isFinite(parsedMs) ? parsedMs : 0;
     const factoryName = alarm.factoryId !== null ? factoryNameById.get(alarm.factoryId) ?? null : null;
@@ -320,6 +327,20 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
       createdMs,
     };
   });
+
+  const decisions: SceneDecisionIR[] = [...alarmDecisions];
+  if (input.sceneDecisions !== undefined && input.sceneDecisions.length > 0) {
+    const indexById = new Map(decisions.map((decision, index) => [decision.id, index]));
+    for (const extra of input.sceneDecisions) {
+      const existingIndex = indexById.get(extra.id);
+      if (existingIndex !== undefined) {
+        decisions[existingIndex] = { ...decisions[existingIndex], ...extra };
+      } else {
+        indexById.set(extra.id, decisions.length);
+        decisions.push({ ...extra });
+      }
+    }
+  }
 
   const memorySnapshots = new Map<string, { readonly mind: MindcoreNodeSnapshot; readonly factoryId: string }>();
   for (const cluster of input.clusters) {
@@ -354,11 +375,15 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
           status: candidate.status,
         })),
         liveConnected: mind.liveConnected,
+        ...(input.mcpBinaryAvailable !== undefined ? { mcpBinaryAvailable: input.mcpBinaryAvailable } : {}),
+        ...(input.mcpCommandHint !== undefined ? { mcpCommandHint: input.mcpCommandHint } : {}),
       };
     });
 
   const factories = input.clusters.map((cluster) => {
     const factoryActors = actors.filter((actor) => actor.factoryId === cluster.id && actor.kind !== "external_hc");
+    const repos = input.factoryRepos?.[cluster.id];
+    const harnessSummary = input.factoryHarnessSummaries?.[cluster.id];
     return {
       id: cluster.id,
       name: cluster.name,
@@ -366,6 +391,8 @@ export function projectSceneIr(input: SceneProjectionInput): FactorySceneIR {
       activeActorCount: factoryActors.filter((actor) => actor.state === "working").length,
       pendingDecisionCount: decisions.filter((decision) => decision.factoryId === cluster.id).length,
       takingOverCount: factoryActors.filter((actor) => actor.takingOver).length,
+      ...(repos !== undefined ? { repos } : {}),
+      ...(harnessSummary !== undefined ? { harnessSummary } : {}),
     };
   });
 

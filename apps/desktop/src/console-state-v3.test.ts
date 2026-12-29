@@ -15,14 +15,23 @@ import {
 } from "./console-state-ports";
 import { CANONICAL_LEAF_ROLES, validateTemplateEngines } from "./work-templates";
 import {
+  buildFactorySceneIR,
+  derivePetCueFromScene,
+  toSceneEventIR,
+  type SceneDecisionIR,
+  type SceneMachineIR,
+} from "./components/scene-ir-contract";
+import {
   DEFAULT_ASSISTANT_NAME,
   HARNESS_ENGINE_OPTIONS,
   MAX_ASSISTANT_NAME_LENGTH,
   MODEL_OPTIONS_BY_ENGINE,
   TASK_ROUTING_ROWS,
   aliasRouteOutcomeKind,
+  buildChiefQuickReply,
   buildGateEventLines,
   buildPetBubbleState,
+  formatDispatchReceipt,
   clampZoom,
   countLeafRoleOverrides,
   createDefaultWorkTemplateSnapshot,
@@ -35,9 +44,12 @@ import {
   projectContextSegments,
   projectFactoryClusters,
   projectL2Cards,
+  projectUnifiedL2Cards,
+  l2FeedbackFromAcknowledgeResult,
   readAssistantName,
   writeAssistantName,
   type AssistantMetaIo,
+  type L2DecisionCardItem,
 } from "./console-state-v3";
 
 const ROOT = "/Users/example/Library/Application Support/dev.42ch.mstar-factory";
@@ -442,6 +454,243 @@ test("buildPetBubbleState syncs with assistantName and alarm tone", () => {
   const calm = buildPetBubbleState({ assistantName: "  ", pendingL2Cards: [], runningCount: 3 });
   expect(calm).toMatchObject({ badgeCount: 0, badgeTone: "zero", bubbleTone: "calm" });
   expect(calm.bubbleText).toContain("小星");
+});
+
+test("projectUnifiedL2Cards merges alarms and scene decisions by id with zero preselection and honest fields", () => {
+  const alarms = [
+    alarm("a-open", "f1", "触发越界目录写入阻塞", "2026-12-29T10:00:00.000Z"),
+    alarm("a-only", "f1", "普通告警提醒", "2026-12-29T09:00:00.000Z"),
+  ];
+  const sceneDecisions: readonly SceneDecisionIR[] = [
+    {
+      id: "a-open",
+      factoryId: "f1",
+      title: "重复告警不应覆盖 alarm 卡",
+      summary: "duplicate alarm projection",
+      options: [{ id: "other", label: "不应出现的重复选项" }],
+      createdMs: Date.parse("2026-12-29T10:00:00.000Z"),
+      source: "alarm",
+    },
+    {
+      id: "d-outbox",
+      factoryId: "f1",
+      actorId: "actor-orche",
+      targetAlias: "pm-alpha",
+      source: "outbox",
+      title: "是否合并这批改动？",
+      summary: "Orche 请求确认合并方案",
+      options: [
+        { id: "approve", label: "同意合并", impactSummary: "将创建合并提交" },
+        { id: "reject", label: "驳回修改" },
+      ],
+      createdMs: Date.parse("2026-12-29T11:00:00.000Z"),
+      key: "bundle-merge-1",
+      revision: 3,
+      bundleId: "bundle-123",
+      prRef: "PR#9",
+    },
+    {
+      id: "d-view",
+      factoryId: "f1",
+      source: "mstar_view",
+      title: "确认视图发布窗口",
+      summary: "mstar-view 待确认发布窗口",
+      options: [{ id: "window-a", label: "窗口 A" }],
+      createdMs: Date.parse("2026-12-29T10:30:00.000Z"),
+    },
+    {
+      id: "d-dup-self",
+      factoryId: "f1",
+      source: "outbox",
+      title: "第一条同 id 决策",
+      summary: "first wins",
+      options: [{ id: "ok", label: "好" }],
+      createdMs: Date.parse("2026-12-29T08:00:00.000Z"),
+    },
+    {
+      id: "d-dup-self",
+      title: "第二条同 id 决策应去重",
+      summary: "duplicate",
+      options: [],
+      createdMs: Date.parse("2026-12-29T08:01:00.000Z"),
+    },
+  ];
+  const factoriesById = { f1: factory("f1", "一号项目") };
+
+  const initial = projectUnifiedL2Cards(alarms, sceneDecisions, {}, {}, factoriesById);
+  expect(initial.map((card) => card.id).sort()).toEqual(
+    ["a-open", "a-only", "d-dup-self", "d-outbox", "d-view"].sort(),
+  );
+  for (const card of initial) {
+    expect(card.selectedOptionId).toBeNull();
+  }
+
+  const alarmCard = initial.find((card) => card.id === "a-open")!;
+  expect(alarmCard).toMatchObject({
+    tone: "blocked",
+    rawReason: "触发越界目录写入阻塞",
+    source: "alarm",
+  });
+  expect(alarmCard.options.map((opt) => opt.id)).toEqual(["acknowledge", "hold-takeover"]);
+
+  const outboxCard = initial.find((card) => card.id === "d-outbox")!;
+  expect(outboxCard).toMatchObject({
+    source: "outbox",
+    targetAlias: "pm-alpha",
+    factoryId: "f1",
+    nodeId: "actor-orche",
+    decisionKey: "bundle-merge-1",
+    revision: 3,
+  });
+  expect(outboxCard.options).toEqual([
+    { id: "approve", label: "同意合并", detail: "将创建合并提交" },
+    { id: "reject", label: "驳回修改", detail: "" },
+  ]);
+  expect(outboxCard.bundle).toBe("bundle-123");
+  expect("prRef" in outboxCard).toBe(false);
+
+  const viewCard = initial.find((card) => card.id === "d-view")!;
+  expect(viewCard).toMatchObject({ source: "mstar_view", title: "确认视图发布窗口" });
+  expect(viewCard.targetAlias).toBeUndefined();
+  expect("bundle" in viewCard).toBe(false);
+  const selfDeduped = initial.find((card) => card.id === "d-dup-self")!;
+  expect(selfDeduped.title).toBe("第一条同 id 决策");
+  expect(selfDeduped.source).toBe("outbox");
+  expect(selfDeduped.targetAlias).toBeUndefined();
+
+  const invalid = projectUnifiedL2Cards(alarms, sceneDecisions, { "d-outbox": "not-an-option" });
+  expect(invalid.find((card) => card.id === "d-outbox")?.selectedOptionId).toBeNull();
+
+  const chosen = projectUnifiedL2Cards(
+    alarms,
+    sceneDecisions,
+    { "d-outbox": "approve", "a-only": "acknowledge" },
+    { "d-outbox": { optionId: "approve", resolvedAt: "11:05", synced: true } },
+    factoriesById,
+  );
+  expect(chosen.find((card) => card.id === "d-outbox")).toMatchObject({
+    selectedOptionId: "approve",
+    resolvedOptionId: "approve",
+    resolvedAt: "11:05",
+    synced: true,
+  });
+  expect(chosen.find((card) => card.id === "a-only")?.selectedOptionId).toBe("acknowledge");
+  expect(chosen.find((card) => card.id === "a-open")?.selectedOptionId).toBeNull();
+});
+
+test("scene-ir-contract stub preserves builder/event/cue behavior and passes v0.8 optional fields without fabrication", () => {
+  const bareScene = buildFactorySceneIR({
+    generatedAtMs: 1_735_000_000_000,
+    machines: [],
+    factories: [
+      {
+        id: "f1",
+        name: "项目一",
+        activeActorCount: 0,
+        pendingDecisionCount: 0,
+        takingOverCount: 0,
+      },
+    ],
+    actors: [],
+    decisions: [
+      {
+        id: "d1",
+        title: "待确认",
+        summary: "摘要",
+        options: [],
+        createdMs: 1_735_000_000_000,
+      },
+    ],
+    memories: [
+      {
+        scope: "hub",
+        label: "hub",
+        rev: 1,
+        rememberedCount: 0,
+        pendingCount: 0,
+        notes: [],
+        candidates: [],
+        liveConnected: false,
+      },
+    ],
+  });
+  expect("repos" in bareScene.factories[0]!).toBe(false);
+  expect("harnessSummary" in bareScene.factories[0]!).toBe(false);
+  expect("source" in bareScene.decisions[0]!).toBe(false);
+  expect("mcpBinaryAvailable" in bareScene.memories[0]!).toBe(false);
+
+  const machines: readonly SceneMachineIR[] = [];
+  const richScene = buildFactorySceneIR({
+    generatedAtMs: 1_735_000_001_000,
+    machines,
+    factories: [
+      {
+        id: "f1",
+        name: "项目一",
+        activeActorCount: 1,
+        pendingDecisionCount: 1,
+        takingOverCount: 0,
+        repos: [{ repoHandle: "repo-a", displayName: "仓库 A", defaultBranch: "main", path: "/tmp/a" }],
+        harnessSummary: {
+          activeWorkflows: 2,
+          pendingBundleCount: 1,
+          pendingDecisionCount: 1,
+          updatedAtMs: 1_735_000_000_500,
+          source: "snapshot",
+        },
+      },
+    ],
+    actors: [],
+    decisions: [
+      {
+        id: "d1",
+        title: "待确认",
+        summary: "摘要",
+        options: [{ id: "ok", label: "确认" }],
+        createdMs: 1_735_000_000_000,
+        source: "outbox",
+        targetAlias: "orche-a",
+      },
+    ],
+    memories: [
+      {
+        scope: "hub",
+        label: "hub",
+        rev: 2,
+        rememberedCount: 1,
+        pendingCount: 0,
+        notes: [],
+        candidates: [],
+        liveConnected: true,
+        mcpBinaryAvailable: true,
+        mcpCommandHint: "mstar-factory-mind --stdio",
+      },
+    ],
+    exchanges: [],
+    recentExchanges: [],
+    collapsedShellCount: 3,
+    hcLabelSyncEnabled: true,
+  });
+  expect(richScene.factories[0]?.repos?.[0]?.repoHandle).toBe("repo-a");
+  expect(richScene.factories[0]?.harnessSummary?.source).toBe("snapshot");
+  expect(richScene.decisions[0]).toMatchObject({ source: "outbox", targetAlias: "orche-a" });
+  expect(richScene.memories[0]).toMatchObject({
+    mcpBinaryAvailable: true,
+    mcpCommandHint: "mstar-factory-mind --stdio",
+  });
+  expect(richScene.collapsedShellCount).toBe(3);
+  expect(richScene.hcLabelSyncEnabled).toBe(true);
+
+  const evt = toSceneEventIR({
+    kind: "exchange_observed",
+    occurredAtMs: 1_735_000_001_000,
+    fromActorId: "a1",
+    toActorId: "a2",
+    exchangeKind: "task",
+    protocol: "chief_route",
+  });
+  expect(evt.exchangeKind).toBe("task");
+  expect(derivePetCueFromScene(richScene, [evt]).kind).toBe("needs_control");
 });
 
 test("formatElapsed, clampZoom and buildGateEventLines behave strictly", () => {
@@ -1046,4 +1295,207 @@ test("projectFactoryClusters projects workerDetailsByAddress and preserves fallb
     hasMStarView: false,
   });
   expect(withoutDetails.lanes[0]?.workers[0]?.createdMs).toBeNull();
+});
+
+test("projectUnifiedL2Cards propagates targetActorId and explicit delivery feedback without fabricating extra fields", () => {
+  const alarms = [alarm("a-1", "f1", "模型请求超时", "2026-12-29T10:00:00.000Z")];
+  const decisions: readonly SceneDecisionIR[] = [
+    {
+      id: "d-1",
+      factoryId: "f1",
+      actorId: "actor-ops",
+      targetAlias: "@ops-lead",
+      source: "outbox",
+      title: "确认发布窗口",
+      summary: "是否现在发布",
+      options: [{ id: "go", label: "发布" }],
+      createdMs: Date.parse("2026-12-29T11:00:00.000Z"),
+    },
+  ];
+  const bare = projectUnifiedL2Cards(alarms, decisions);
+  expect("deliveryFeedback" in bare[0]!).toBe(false);
+  expect(bare.find((c) => c.id === "d-1")).toMatchObject({ targetActorId: "actor-ops", target: "@ops-lead" });
+
+  const withFeedback = projectUnifiedL2Cards(alarms, decisions, {}, {}, {}, {
+    "d-1": { state: "deferred", text: "已落账（对方接管中或未认领，暂缓发送）", retryable: true, optionId: "go" },
+    "a-1": { state: "failed", text: "发送失败可重试", retryable: true, optionId: "acknowledge" },
+  });
+  expect(withFeedback.find((c) => c.id === "d-1")?.deliveryFeedback?.state).toBe("deferred");
+  expect(withFeedback.find((c) => c.id === "a-1")?.deliveryFeedback?.state).toBe("failed");
+});
+
+test("l2FeedbackFromAcknowledgeResult maps the three honest states and never fakes delivery", () => {
+  const delivered = l2FeedbackFromAcknowledgeResult(
+    { ok: true, acknowledged: true, deliveredToOrche: true, deliveryCode: "OK" },
+    "approve",
+    "@ops-lead",
+  );
+  expect(delivered).toMatchObject({ state: "delivered", text: "已送达 @ops-lead", retryable: false, optionId: "approve" });
+
+  expect(delivered.warning).toBeUndefined();
+
+  const deliveredWithViewFailure = l2FeedbackFromAcknowledgeResult(
+    { ok: false, acknowledged: true, deliveredToOrche: true, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" },
+    "approve",
+    "@ops-lead",
+  );
+  expect(deliveredWithViewFailure).toMatchObject({
+    state: "delivered",
+    text: "已送达 @ops-lead",
+    retryable: false,
+    optionId: "approve",
+    code: "MSTAR_VIEW_DECIDE_FAILED",
+  });
+  expect(deliveredWithViewFailure.warning).toContain("MStar View");
+  expect(deliveredWithViewFailure.warning).toContain("回写未成功");
+  expect(deliveredWithViewFailure.text).not.toContain("暂缓");
+  expect(findForbiddenUiCopy(deliveredWithViewFailure.warning ?? "")).toEqual([]);
+
+  const deferred = l2FeedbackFromAcknowledgeResult(
+    { ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "TAKING_OVER" },
+    "approve",
+    "ops-lead",
+  );
+  expect(deferred).toMatchObject({
+    state: "deferred",
+    text: "已落账（对方接管中或未认领，暂缓发送）",
+    retryable: true,
+    code: "TAKING_OVER",
+  });
+  expect(deferred.warning).toBeUndefined();
+
+  for (const failedResult of [
+    { ok: false, acknowledged: false, deliveredToOrche: false },
+    { ok: true, acknowledged: false, deliveredToOrche: true },
+    { ok: true, acknowledged: true, deliveredToOrche: false },
+  ]) {
+    const mapped = l2FeedbackFromAcknowledgeResult(failedResult, "approve");
+    if (failedResult.acknowledged) {
+      expect(mapped.state).toBe("deferred");
+    } else {
+      expect(mapped).toMatchObject({ state: "failed", text: "发送失败可重试", retryable: true });
+    }
+    expect(findForbiddenUiCopy(mapped.text)).toEqual([]);
+  }
+});
+
+test("formatDispatchReceipt distinguishes verified delivery, admission, interception and failure", () => {
+  const verified = formatDispatchReceipt({ sent: true, started: true, status: "working", turn: 1 });
+  expect(verified.kind).toBe("success");
+
+  const templateMiss = formatDispatchReceipt({ first_message: { sent: false } }, true);
+  expect(templateMiss.kind).toBe("failed");
+
+  const rawIgnoresFirstMessage = formatDispatchReceipt(
+    { first_message: { sent: true }, sent: false, started: false },
+    false,
+  );
+  expect(rawIgnoresFirstMessage.kind).toBe("failed");
+
+  const admitted = formatDispatchReceipt({ status: "admitted" });
+  expect(admitted.kind).toBe("pending");
+  expect(admitted.text).toContain("不代表已送达");
+
+  expect(formatDispatchReceipt({ status: "refused", reason: "latched" }).kind).toBe("blocked");
+  expect(formatDispatchReceipt({ ok: false, code: "TAKING_OVER" })).toMatchObject({ kind: "blocked" });
+  expect(formatDispatchReceipt({ ok: false, code: "UNADOPTED_EXTERNAL" })).toMatchObject({ kind: "blocked" });
+  expect(formatDispatchReceipt({ ok: false, code: "IO_FAILED" }).kind).toBe("failed");
+
+  const launchedOnly = formatDispatchReceipt({ ok: true, dispatched: true, workerAddress: "local/hc-1" });
+  expect(launchedOnly.kind).toBe("pending");
+  expect(formatDispatchReceipt({ ok: true, dispatched: false }).kind).toBe("blocked");
+
+  for (const receipt of [verified, templateMiss, rawIgnoresFirstMessage, admitted, launchedOnly]) {
+    expect(findForbiddenUiCopy(`${receipt.title}\n${receipt.text}`)).toEqual([]);
+    expect(receipt.text).not.toContain("已收到，正在安排");
+  }
+});
+
+test("buildChiefQuickReply answers with real IR/alarm/L2 facts and stays honest when data is missing", () => {
+  const ir = {
+    schemaVersion: 1,
+    generatedAtMs: 1_735_193_000_000,
+    machines: [
+      { id: "m1", ownerLabel: "本机", rawName: "local", kind: "local", status: "connected" },
+      { id: "m2", ownerLabel: "云端", rawName: "vps", kind: "lan", status: "offline" },
+    ],
+    factories: [
+      {
+        id: "f1",
+        name: "前端项目",
+        activeActorCount: 1,
+        pendingDecisionCount: 1,
+        takingOverCount: 0,
+        repos: [
+          { repoHandle: "r1", displayName: "core-app", defaultBranch: "main" },
+          { repoHandle: "r2", displayName: "ui-app", defaultBranch: "main" },
+        ],
+      },
+      { id: "f2", name: "文档项目", activeActorCount: 0, pendingDecisionCount: 1, takingOverCount: 0 },
+    ],
+    actors: [
+      {
+        id: "a1", address: "m1/hc-1", machineId: "m1", factoryId: "f1", kind: "managed_orche", role: "orche",
+        title: "工头一", statusSummary: "正在推进", state: "working", takingOver: false,
+        createdMs: null, updatedMs: null, hasMStarView: false, alias: "lead-a", prRef: "#42",
+      },
+      {
+        id: "a2", address: "m2/hc-2", machineId: "m2", factoryId: "f2", kind: "managed_orche", role: "orche",
+        title: "工头二", statusSummary: "接管中", state: "taking_over", takingOver: true,
+        createdMs: null, updatedMs: null, hasMStarView: false, alias: "ops-b",
+      },
+    ],
+    decisions: [],
+    memories: [],
+    exchanges: [],
+    summary: {
+      activeFactories: 2, runningActors: 1, externalActors: 0, pendingDecisions: 2,
+      takingOverActors: 1, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  } as const;
+  const cards = projectUnifiedL2Cards(
+    [
+      alarm("al-open", "f1", "模型请求超时", "2026-12-29T10:00:00.000Z"),
+      alarm("al-acked", "f1", "已处理告警", "2026-12-29T09:00:00.000Z", "2026-12-29T09:30:00.000Z"),
+    ],
+    [
+      {
+        id: "d-1", factoryId: "f1", targetAlias: "lead-a", source: "outbox",
+        title: "是否发布 1.2 版", summary: "请拍板", options: [{ id: "yes", label: "立即发布" }],
+        createdMs: Date.parse("2026-12-29T11:00:00.000Z"),
+      },
+    ],
+  ).filter((card) => card.resolvedOptionId === null) as L2DecisionCardItem[];
+
+  const statusReply = buildChiefQuickReply("status", {
+    pendingCards: cards,
+    alarms: [
+      alarm("al-open", "f1", "模型请求超时", "2026-12-29T10:00:00.000Z"),
+      alarm("al-acked", "f1", "已处理告警", "2026-12-29T09:00:00.000Z", "2026-12-29T09:30:00.000Z"),
+    ],
+    ir,
+  });
+  expect(statusReply).toContain("共 2 个项目");
+  expect(statusReply).toContain("2 个目录（core-app、ui-app）");
+  expect(statusReply).toContain("待拍板：当前 2 件待拍板事项");
+  expect(statusReply).toContain("未确认告警：1 条");
+  expect(statusReply).toContain("1/2 台在线");
+  expect(statusReply).toContain("@lead-a");
+  expect(statusReply).toContain("#42");
+  expect(statusReply).toContain("你正在接管");
+  expect(findForbiddenUiCopy(statusReply)).toEqual([]);
+
+  const decisionsReply = buildChiefQuickReply("decisions", { pendingCards: cards, alarms: [], ir });
+  expect(decisionsReply).toContain("当前共有 2 件待拍板事项");
+  expect(decisionsReply).toContain("是否发布 1.2 版");
+  expect(decisionsReply).toContain("立即发布");
+
+  const emptyIr = { ...ir, machines: [], factories: [], actors: [] };
+  const emptyDecisions = buildChiefQuickReply("decisions", { pendingCards: [], alarms: [], ir: emptyIr });
+  expect(emptyDecisions).toContain("当前待拍板事项为 0 件");
+  const emptyStatus = buildChiefQuickReply("status", { pendingCards: [], alarms: [], ir: emptyIr });
+  expect(emptyStatus).toContain("暂未获取到已登记项目");
+  expect(emptyStatus).toContain("未获取到机器在线信息");
+  expect(emptyStatus).toContain("当前没有活跃工头记录");
+  expect(findForbiddenUiCopy(emptyStatus)).toEqual([]);
 });

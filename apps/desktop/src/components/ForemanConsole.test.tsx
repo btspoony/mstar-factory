@@ -1,5 +1,21 @@
 import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
+import {
+  buildConsoleAdoptExternalRequest,
+  buildConsoleIdentityUpsertRequest,
+  createSceneSnapshotRefreshGuard,
+  executeL2Confirmation,
+  mergeL2DeliveryFeedback,
+  projectOrchestratorCounts,
+  readExternalTerminalTail,
+  runL2ConfirmationAttempt,
+  sanitizeTerminalTailText,
+  selectL2OptionState,
+  selectPrDirectUrl,
+} from "./ForemanConsole";
+import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
+import type { FactorySceneIR, SceneActorIR } from "./scene-ir-contract";
+import type { SingleProcessHub } from "../single-process-hub";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
@@ -1238,6 +1254,51 @@ test("fallback projectSceneIr decision never fabricates bundleId or prRef in Lay
   expect(decisionBody).not.toContain("#42");
 });
 
+test("ForemanConsole sceneRendererId swaps themes via registerSceneRenderer with full v0.8 IR and restores default on unregister", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1360,
+    height: 860,
+    storage: { "mstar.w2.sceneRendererId": "w2-v08-theme-swap" },
+  });
+  await app.waitUntil(() => app.shows("id:w2-v08-custom-theme"), { timeout: 15000 });
+  expect(app.count("id:scene-dashboard")).toBe(0);
+  expect(app.texts("id:w2-theme-registry-probe").join("")).toContain("w2-v08-theme-swap:w2-v08-theme-swap");
+
+  const initial = JSON.parse(app.texts("id:w2-v08-custom-payload").join(""));
+  expect(initial.ir.factories[0].repos).toEqual([
+    { repoHandle: "repo-core", displayName: "core-app", defaultBranch: "main", path: "/work/core" },
+    { repoHandle: "repo-ui", displayName: "ui-app", defaultBranch: "feat/ui", path: "/work/ui" },
+  ]);
+  expect(initial.ir.factories[0].harnessSummary).toEqual({
+    activeWorkflows: 2, pendingBundleCount: 3, pendingDecisionCount: 1,
+    updatedAtMs: 1_735_193_000_000, source: "snapshot",
+  });
+  expect(initial.ir.memories[0].mcpBinaryAvailable).toBe(true);
+  expect(initial.ir.memories[0].mcpCommandHint).toBe("mstar-mcp --serve");
+  expect(initial.ir.decisions[0].source).toBe("outbox");
+  expect(initial.ir.decisions[0].targetAlias).toBe("@chief-v08");
+  for (const actionType of Object.values(initial.actionTypes)) expect(actionType).toBe("function");
+  expect(initial.detailMode).toBe(false);
+
+  await app.press("id:harness-emit-v08-event");
+  await app.waitUntil(() => {
+    const text = app.texts("id:w2-v08-custom-payload").join("");
+    return text.includes("ev-v08-swap") && text.includes("chief_route");
+  }, { timeout: 10000 });
+  const withEvent = JSON.parse(app.texts("id:w2-v08-custom-payload").join(""));
+  expect(withEvent.events).toContainEqual({
+    id: "ev-v08-swap", kind: "exchange_observed", exchangeKind: "report", protocol: "chief_route",
+  });
+
+  await app.press("id:w2-unregister-theme");
+  await app.waitUntil(
+    () => app.shows("id:scene-dashboard") && app.texts("id:w2-theme-registry-probe").join("") === "default:factory-soft-dashboard",
+    { timeout: 15000 },
+  );
+  expect(app.count("id:w2-v08-custom-theme")).toBe(0);
+});
+
 test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline and captures PNG", async () => {
   const app = await open(ENTRY, {
     platform: "macos",
@@ -1786,4 +1847,1211 @@ test("alias mention falls back to existing chief send when hub lacks sendToAlias
   });
   expect(app.texts("id:probe-console-send-log").join("")).toContain("@harness 继续核对");
   expect(app.shows("id:route-notice-direct")).toBe(false);
+});
+
+test("console identity and adopt handlers build hub requests with explicit empty factoryId for unbind", () => {
+  const withFactory = buildConsoleIdentityUpsertRequest(
+    { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "f-9" },
+    "hc://local/a-1",
+  );
+  expect(withFactory).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "f-9",
+  });
+  const withoutFactory = buildConsoleIdentityUpsertRequest(
+    { actorId: "a-1", alias: "lead", duty: "统筹", factoryId: "" },
+    "hc://local/a-1",
+  );
+  expect(withoutFactory).toEqual({
+    actorId: "a-1", address: "hc://local/a-1", alias: "lead", duty: "统筹", factoryId: "",
+  });
+  expect(
+    buildConsoleIdentityUpsertRequest({ actorId: "a-1", alias: "lead", duty: "统筹" }).factoryId,
+  ).toBe("");
+
+  expect(buildConsoleAdoptExternalRequest({ address: "hc://x", alias: "ext", factoryId: "f-8" })).toEqual({
+    address: "hc://x", alias: "ext", factoryId: "f-8",
+  });
+  const unbound = buildConsoleAdoptExternalRequest({ address: "hc://x", factoryId: "" });
+  expect(unbound).toEqual({ address: "hc://x", factoryId: "" });
+
+  const actor = (id: string, factoryId: string, kind: SceneActorIR["kind"], role: SceneActorIR["role"]): SceneActorIR => ({
+    id, address: id, machineId: "local", factoryId, kind, role, title: id, statusSummary: "",
+    state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+  });
+  expect(projectOrchestratorCounts([
+    actor("o1", "f-1", "managed_orche", "orche"),
+    actor("o2", "f-1", "external_hc", "orche"),
+    actor("w1", "f-1", "managed_subagent", "pm"),
+    actor("o3", "f-2", "managed_orche", "orche"),
+  ])).toEqual({ "f-1": 2, "f-2": 1 });
+});
+
+test("repos page binds directories to projects and canvas additively renders project card with v0.7 cards intact", async () => {
+  const app = await openWide();
+  await createFactoryViaUi(app, "多目录项目");
+  await app.waitUntil(() => app.shows(ACTOR), { timeout: 10000 });
+
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
+  expect(app.shows("id:repo-project-group-factory-1")).toBe(true);
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 目录");
+
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  // One click opens the draft for confirmation; it never auto-fills or launches immediately.
+  expect(app.value("id:hub-composer-input")).toBe("");
+  await app.press("id:repo-launch-confirm-factory-1");
+  await app.waitUntil(
+    () => app.value("id:hub-composer-input") === "新开工头推进项目「多目录项目」任务",
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("0|");
+  expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
+
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 10000 });
+  await app.press("id:repo-attach-target-factory-1");
+  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
+  await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
+
+  await app.press("id:repo-panel-close");
+  await app.waitUntil(() => app.shows("id:scene-project-card-factory-1"), { timeout: 10000 });
+  expect(app.texts("id:scene-project-card-factory-1").join("\n")).toContain("多目录项目");
+  expect(app.texts("id:scene-project-counts-factory-1").join("")).toContain("1 目录");
+  expect(app.texts("id:scene-project-repos-factory-1").join("")).toContain("repo-alpha");
+  expect(app.shows("id:scene-project-harness-factory-1")).toBe(false);
+  expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
+  expectLayer1NoJargon(app.texts());
+  expectCleanCopy(app.texts());
+});
+
+function sceneSnap(generatedAtMs: number): FactorySceneIR {
+  return {
+    schemaVersion: 1,
+    generatedAtMs,
+    machines: [],
+    factories: [],
+    actors: [],
+    decisions: [],
+    memories: [],
+    summary: {
+      activeFactories: 0, runningActors: 0, externalActors: 0, pendingDecisions: 0,
+      takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0,
+    },
+  };
+}
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+test("I-000422 snapshot refresh guard discards slow stale responses by monotonic seq", async () => {
+  const applied: string[] = [];
+  const guard = createSceneSnapshotRefreshGuard({
+    debounceMs: 20,
+    applySnapshot: (snapshot) => applied.push(snapshot.generatedAtMs.toString()),
+  });
+  let resolveOld!: (value: FactorySceneIR) => void;
+  let resolveNew!: (value: FactorySceneIR) => void;
+  const pOld = guard.refreshNow(() => new Promise<FactorySceneIR>((r) => { resolveOld = r; }));
+  const pNew = guard.refreshNow(() => new Promise<FactorySceneIR>((r) => { resolveNew = r; }));
+
+  resolveNew(sceneSnap(300));
+  expect(await pNew).toBe(true);
+  resolveOld(sceneSnap(100));
+  expect(await pOld).toBe(false);
+  expect(applied).toEqual(["300"]);
+  guard.dispose();
+});
+
+test("I-000422 scheduleRefresh coalesces event bursts and in-flight triggers into bounded fetches", async () => {
+  const applied: number[] = [];
+  let calls = 0;
+  let releaseFirst!: () => void;
+  const gateFirst = new Promise<void>((r) => { releaseFirst = r; });
+  const guard = createSceneSnapshotRefreshGuard({
+    debounceMs: 25,
+    applySnapshot: (snapshot) => applied.push(snapshot.generatedAtMs),
+  });
+  const fetcher = async () => {
+    calls += 1;
+    const current = calls;
+    if (current === 1) await gateFirst;
+    return sceneSnap(100 + current);
+  };
+
+  for (let i = 0; i < 12; i++) guard.scheduleRefresh(fetcher);
+  await sleepMs(5);
+  expect(calls).toBe(0);
+  for (let i = 0; i < 30 && calls === 0; i++) await sleepMs(10);
+  expect(calls).toBe(1);
+
+  for (let i = 0; i < 15; i++) guard.scheduleRefresh(fetcher);
+  await sleepMs(30);
+  expect(calls).toBe(1);
+
+  releaseFirst();
+  for (let i = 0; i < 40 && applied.length < 2; i++) await sleepMs(10);
+  await sleepMs(40);
+  expect(calls).toBe(2);
+  expect(applied).toEqual([101, 102]);
+
+  guard.scheduleRefresh(fetcher);
+  guard.cancelPending();
+  await sleepMs(50);
+  expect(calls).toBe(2);
+  guard.dispose();
+});
+
+test("sparse scene events still trigger debounced snapshot refreshes in console", async () => {
+  const app = await openWide();
+  await app.press("id:harness-takeover-snapshot");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
+  await sleepMs(200);
+  const snapshotCalls = () => {
+    const match = /快照:(\d+)/.exec(app.texts("id:exit-port-log").join(""));
+    return match === null ? 0 : Number(match[1]);
+  };
+  const before = snapshotCalls();
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(() => snapshotCalls() > before, { timeout: 10000 });
+  const afterFirst = snapshotCalls();
+  await app.press("id:harness-emit-collab");
+  await app.waitUntil(() => snapshotCalls() > afterFirst, { timeout: 10000 });
+});
+
+test("external terminal tail prefers readActorTail, redacts secrets, bounds lines and reports honest errors", async () => {
+  const calls: string[] = [];
+  const secretText = [
+    ...Array.from({ length: 45 }, (_, i) => `line-${i + 1}`),
+    "\u001b[32mok end\u001b[0m",
+    "token=supersecret123 api_key: abcdefgh12345",
+    "sk-abcdefghijklmnop1234567890",
+  ].join("\n");
+  const hubWithActorTail = {
+    readActorTail: async (input: { readonly address: string; readonly lines?: number }) => {
+      calls.push(`actor:${input.address}:${input.lines}`);
+      return { ok: true as const, value: { address: input.address, text: secretText } };
+    },
+    factoryExec: {
+      readHcTerminalTail: async () => {
+        calls.push("hcTail");
+        return { ok: true as const, value: { address: "a", text: "should-not-use" } };
+      },
+    },
+  } as unknown as SingleProcessHub;
+
+  const tail = await readExternalTerminalTail(hubWithActorTail, " hc://term/1 ", undefined, 40);
+  expect(calls).toEqual(["actor:hc://term/1:40"]);
+  expect(tail.status).toBe("ready");
+  expect(tail.text).toContain("line-45");
+  expect(tail.text).toContain("[redacted]");
+  expect(tail.text).not.toContain("supersecret123");
+  expect(tail.text).not.toContain("abcdefgh12345");
+  expect(tail.text).not.toContain("sk-abcdefghijklmnop");
+  expect(tail.text).not.toContain("\u001b");
+
+  const plainLines = Array.from({ length: 50 }, (_, i) => `line-${i + 1}`).join("\n");
+  expect(sanitizeTerminalTailText(plainLines, 40).split("\n")).toHaveLength(40);
+  expect(sanitizeTerminalTailText(plainLines, 40).split("\n")[0]).toBe("line-11");
+
+  const failingActorTail = {
+    readActorTail: async () => ({ ok: false as const, code: "IO_FAILED" as const }),
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(failingActorTail, "t1")).toEqual({ status: "error", text: "" });
+
+  const throwingActorTail = {
+    readActorTail: async () => { throw new Error("boom token=leak12345678"); },
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(throwingActorTail, "t1")).toEqual({ status: "error", text: "" });
+
+  const emptyTail = {
+    readActorTail: async () => ({ ok: true as const, value: { address: "t1", text: "   \n\n" } }),
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(emptyTail, "t1")).toEqual({ status: "empty", text: "" });
+
+  const hcTailHub = {
+    factoryExec: {
+      readHcTerminalTail: async (input: { readonly address: string }) => ({
+        ok: true as const, value: { address: input.address, text: "password=verylongsecret99\nready" },
+      }),
+    },
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(hcTailHub, "t-hc")).toEqual({
+    status: "ready", text: "password=[redacted]\nready",
+  });
+
+  const workerOnlyHub = {
+    readWorker: async (input: { readonly address: string }) => ({
+      ok: true as const, value: { address: input.address, text: "worker-tail-line" },
+    }),
+  } as unknown as SingleProcessHub;
+  expect(await readExternalTerminalTail(workerOnlyHub, "t-w")).toEqual({
+    status: "ready", text: "worker-tail-line",
+  });
+
+  expect(await readExternalTerminalTail({} as unknown as SingleProcessHub, "t-none")).toEqual({
+    status: "unavailable", text: "",
+  });
+  expect(await readExternalTerminalTail(null, "t-none")).toEqual({ status: "unavailable", text: "" });
+  expect(sanitizeTerminalTailText("x".repeat(500), 10)).toHaveLength(400);
+});
+
+test("external hc drawer loads and displays real terminal tail lines with refresh action", async () => {
+  const app = await openWide();
+  await app.press("id:harness-prefix-external");
+  const externalId = "external:local:term-mid/wk-1";
+  await app.waitUntil(() => app.shows(`id:scene-actor-select-${externalId}`), { timeout: 10000 });
+  await app.press(`id:scene-actor-select-${externalId}`);
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:external-terminal-tail-text").join("").includes("正在核对原子写入逻辑"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:external-terminal-tail-text").join("")).toContain("幂等重放检查通过");
+  expect(app.shows("id:external-terminal-tail-refresh")).toBe(true);
+  await app.press("id:external-terminal-tail-refresh");
+  await app.waitUntil(
+    () => app.texts("id:external-terminal-tail-text").join("").includes("幂等重放检查通过"),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("PR deep link direct URL selection only allows http/https URLs", () => {
+  expect(selectPrDirectUrl("#42", "http://127.0.0.1:4173/preview")).toBe("http://127.0.0.1:4173/preview");
+  expect(selectPrDirectUrl("https://github.com/o/r/pull/42", "http://127.0.0.1:4173/preview")).toBe("https://github.com/o/r/pull/42");
+  expect(selectPrDirectUrl("https://github.com/o/r/pull/42")).toBe("https://github.com/o/r/pull/42");
+  expect(selectPrDirectUrl("#42")).toBeNull();
+  expect(selectPrDirectUrl("javascript:alert(1)")).toBeNull();
+});
+
+test("L2 failed confirmation then re-select clears stale feedback and submits the new optionId to both ports", async () => {
+  const cardId = "d-reselect-1";
+  const baseCard: L2DecisionCardItem = {
+    id: cardId,
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板 · Orche 请示",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意发布", detail: "" }, { id: "hold", label: "暂缓发布", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    targetAlias: "ops-lead",
+    targetActorId: "actor-ops",
+    bundle: "bundle-reselect-1",
+  };
+  const recordOptionIds: string[] = [];
+  const ackOptionIds: string[] = [];
+  const recordDecision = async (request: { readonly optionId: string }) => {
+    recordOptionIds.push(request.optionId);
+    return { ok: true, connected: true, persisted: true, message: "" };
+  };
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: async (input: { readonly optionId: string }) => {
+      ackOptionIds.push(input.optionId);
+      return ackOptionIds.length === 1
+        ? { ok: false, acknowledged: false, deliveredToOrche: false, deliveryCode: "IO_FAILED", message: "发送失败" }
+        : { ok: true, acknowledged: true, deliveredToOrche: true, message: "已送达" };
+    },
+  };
+
+  const failedAttempt = await runL2ConfirmationAttempt({
+    card: baseCard,
+    selection: "approve",
+    recordDecision,
+    hub,
+  });
+  expect(failedAttempt).not.toBeNull();
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(ackOptionIds).toEqual(["approve"]);
+  expect(failedAttempt!.deliveryFeedback).toMatchObject({ state: "failed", optionId: "approve" });
+
+  // Owner picks a different option: stale failure feedback is dropped from state.
+  const reselected = selectL2OptionState(
+    { [cardId]: "approve" },
+    { [cardId]: failedAttempt!.deliveryFeedback! },
+    cardId,
+    "hold",
+  );
+  expect(reselected.selections[cardId]).toBe("hold");
+  expect(reselected.delivery[cardId]).toBeUndefined();
+
+  const retryAttempt = await runL2ConfirmationAttempt({
+    card: { ...baseCard, selectedOptionId: "hold" },
+    selection: reselected.selections[cardId],
+    recordDecision,
+    hub,
+  });
+  expect(retryAttempt).not.toBeNull();
+  expect(recordOptionIds).toEqual(["approve", "hold"]);
+  expect(ackOptionIds).toEqual(["approve", "hold"]);
+  expect(retryAttempt!.chosen).toBe("hold");
+  expect(retryAttempt!.outcome.acknowledged).toBe(true);
+  expect(retryAttempt!.deliveryFeedback).toMatchObject({ state: "delivered", optionId: "hold" });
+
+  // Precedence guard: explicit current selection beats an attached stale deliveryFeedback optionId.
+  const staleFeedbackCard: L2DecisionCardItem = {
+    ...baseCard,
+    selectedOptionId: "hold",
+    deliveryFeedback: { state: "failed", text: "发送失败可重试", retryable: true, optionId: "approve" },
+  };
+  const precedenceAttempt = await runL2ConfirmationAttempt({
+    card: staleFeedbackCard,
+    selection: "hold",
+    recordDecision,
+    hub,
+  });
+  expect(precedenceAttempt!.chosen).toBe("hold");
+  expect(recordOptionIds).toEqual(["approve", "hold", "hold"]);
+  expect(ackOptionIds).toEqual(["approve", "hold", "hold"]);
+});
+
+test("in-flight L2 confirmations merge only their card feedback into the latest delivery map", async () => {
+  const makeCard = (id: string): L2DecisionCardItem => ({
+    id,
+    factoryId: "factory-1",
+    nodeId: `node-${id}`,
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: `决定 ${id}`,
+    action: "确认",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+  });
+  type AckResult = { ok: boolean; acknowledged: boolean; deliveredToOrche: boolean; message: string };
+  interface Deferred<T> { promise: Promise<T>; resolve: (value: T) => void }
+  // App lib target is ES2023, so Promise.withResolvers is unavailable.
+  const deferred = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+  };
+  const acks = new Map<string, Deferred<AckResult>>();
+  const ackStarted = new Map<string, Deferred<void>>();
+  const armAck = (id: string) => {
+    acks.set(id, deferred<AckResult>());
+    ackStarted.set(id, deferred<void>());
+  };
+  armAck("A");
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: (input: { readonly decisionId: string }) => {
+      ackStarted.get(input.decisionId)!.resolve(undefined);
+      return acks.get(input.decisionId)!.promise;
+    },
+  };
+  const recordDecision = async () => ({ ok: true, connected: true, persisted: true, message: "" });
+  const staleB = { state: "failed" as const, text: "B 旧失败", retryable: true, optionId: "approve" };
+  let selections: Record<string, string | null> = {};
+  let delivery: Record<string, L2DeliveryFeedback> = { B: staleB };
+
+  // Card A in flight while the owner re-selects card B, clearing B's stale feedback.
+  const attemptA = runL2ConfirmationAttempt({
+    card: makeCard("A"),
+    selection: "approve",
+    recordDecision,
+    hub,
+  });
+  await ackStarted.get("A")!.promise;
+  const reselected = selectL2OptionState(selections, delivery, "B", "hold");
+  selections = reselected.selections;
+  delivery = reselected.delivery;
+  expect(delivery.B).toBeUndefined();
+  acks.get("A")!.resolve({ ok: true, acknowledged: true, deliveredToOrche: true, message: "A 已送达" });
+  const resultA = await attemptA;
+  expect(resultA).not.toBeNull();
+  delivery = mergeL2DeliveryFeedback(delivery, "A", resultA!.deliveryFeedback);
+  expect(delivery.B).toBeUndefined();
+  expect(delivery.A).toMatchObject({ state: "delivered", optionId: "approve" });
+  expect(selections.B).toBe("hold");
+
+  // Two confirmations in flight resolve out of order without clobbering each other.
+  delivery = { B: staleB };
+  armAck("A");
+  armAck("C");
+  const attemptA2 = runL2ConfirmationAttempt({ card: makeCard("A"), selection: "approve", recordDecision, hub });
+  const attemptC = runL2ConfirmationAttempt({ card: makeCard("C"), selection: "hold", recordDecision, hub });
+  await Promise.all([ackStarted.get("A")!.promise, ackStarted.get("C")!.promise]);
+  acks.get("C")!.resolve({ ok: true, acknowledged: true, deliveredToOrche: true, message: "C 已送达" });
+  const resultC = await attemptC;
+  delivery = mergeL2DeliveryFeedback(delivery, "C", resultC!.deliveryFeedback);
+  acks.get("A")!.resolve({ ok: false, acknowledged: false, deliveredToOrche: false, message: "A 发送失败" });
+  const resultA2 = await attemptA2;
+  delivery = mergeL2DeliveryFeedback(delivery, "A", resultA2!.deliveryFeedback);
+  expect(delivery.A).toMatchObject({ state: "failed", optionId: "approve" });
+  expect(delivery.C).toMatchObject({ state: "delivered", optionId: "hold" });
+  expect(delivery.B).toEqual(staleB);
+});
+
+test("runL2ConfirmationAttempt stops before outbound writes and acks once attempt is stale", async () => {
+  const card: L2DecisionCardItem = {
+    id: "d-stale-guard",
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    bundle: "bundle-stale-guard",
+  };
+  const recordOptionIds: string[] = [];
+  const ackOptionIds: string[] = [];
+  let releaseRecord: () => void = () => {};
+  const recordGate = new Promise<void>((resolve) => { releaseRecord = resolve; });
+  let recordStarted = false;
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: async (input: { readonly optionId: string }) => {
+      ackOptionIds.push(input.optionId);
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+
+  // Already stale before start: neither recordDecision nor acknowledgeDecision is issued.
+  const preStale = await runL2ConfirmationAttempt({
+    card,
+    selection: "approve",
+    recordDecision: async (request) => {
+      recordOptionIds.push(request.optionId);
+      return { ok: true, connected: true, persisted: true, message: "" };
+    },
+    hub,
+    isStale: () => true,
+  });
+  expect(preStale).toBeNull();
+  expect(recordOptionIds).toEqual([]);
+  expect(ackOptionIds).toEqual([]);
+
+  // Re-selection during a non-persisting recordDecision still cancels before acknowledgeDecision.
+  let stale = false;
+  const inFlight = runL2ConfirmationAttempt({
+    card,
+    selection: "approve",
+    recordDecision: async (request) => {
+      recordOptionIds.push(request.optionId);
+      recordStarted = true;
+      await recordGate;
+      return { ok: true, connected: true, persisted: false, message: "" };
+    },
+    hub,
+    isStale: () => stale,
+  });
+  while (!recordStarted) await Promise.resolve();
+  stale = true;
+  releaseRecord();
+  expect(await inFlight).toBeNull();
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(ackOptionIds).toEqual([]);
+});
+
+test("runL2ConfirmationAttempt acks the persisted option when stale flips after recordDecision persisted", async () => {
+  const card: L2DecisionCardItem = {
+    id: "d-stale-persist",
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    bundle: "bundle-stale-persist",
+  };
+  const recordOptionIds: string[] = [];
+  const ackOptionIds: string[] = [];
+  let releaseRecord: () => void = () => {};
+  const recordGate = new Promise<void>((resolve) => { releaseRecord = resolve; });
+  let recordStarted = false;
+  let stale = false;
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: async (input: { readonly optionId: string }) => {
+      ackOptionIds.push(input.optionId);
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+
+  const inFlight = runL2ConfirmationAttempt({
+    card,
+    selection: "approve",
+    recordDecision: async (request) => {
+      recordOptionIds.push(request.optionId);
+      recordStarted = true;
+      await recordGate;
+      return { ok: true, connected: true, persisted: true, message: "已同步回写至 MStar View 决策记录。" };
+    },
+    hub,
+    isStale: () => stale,
+  });
+  while (!recordStarted) await Promise.resolve();
+  stale = true;
+  releaseRecord();
+  const reconciled = await inFlight;
+
+  // MStar View already holds approve: ack must converge on approve, never return null or ack a divergent option.
+  expect(reconciled).not.toBeNull();
+  expect(reconciled!.persistedStale).toBe(true);
+  expect(reconciled!.chosen).toBe("approve");
+  expect(reconciled!.synced).toBe(true);
+  expect(reconciled!.syncNote).toContain("MStar View");
+  expect(reconciled!.outcome.acknowledged).toBe(true);
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(ackOptionIds).toEqual(["approve"]);
+});
+
+test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {
+  const calls: unknown[] = [];
+  let ackAlarmCalls = 0;
+  const baseInput = {
+    decisionId: "d-outbox-1",
+    optionId: "approve",
+    source: "outbox" as const,
+    targetAlias: "@ops-lead",
+    targetActorId: "actor-ops",
+    alarmOnly: false,
+  };
+
+  const deliveredHub = {
+    acknowledgeAlarm: () => { ackAlarmCalls += 1; return true; },
+    acknowledgeDecision: async (input: unknown) => {
+      calls.push(input);
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+  const delivered = await executeL2Confirmation(deliveredHub, baseInput);
+  expect(delivered.acknowledged).toBe(true);
+  expect(delivered.feedback).toMatchObject({ state: "delivered", text: "已送达 @ops-lead", retryable: false });
+  expect(calls).toEqual([{ decisionId: "d-outbox-1", optionId: "approve", source: "outbox", targetActorId: "actor-ops" }]);
+  expect(ackAlarmCalls).toBe(0);
+
+  const deferredHub = {
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => ({
+      ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "UNADOPTED_EXTERNAL", message: "readonly",
+    }),
+  };
+  const deferred = await executeL2Confirmation(deferredHub, baseInput);
+  expect(deferred.acknowledged).toBe(true);
+  expect(deferred.feedback).toMatchObject({
+    state: "deferred",
+    text: "已落账（对方接管中或未认领，暂缓发送）",
+    retryable: true,
+  });
+
+  const viewFailedDelivered = await executeL2Confirmation({
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => ({
+      ok: false, acknowledged: true, deliveredToOrche: true,
+      deliveryCode: "MSTAR_VIEW_DECIDE_FAILED", message: "view write failed",
+    }),
+  }, baseInput);
+  expect(viewFailedDelivered.acknowledged).toBe(true);
+  expect(viewFailedDelivered.feedback).toMatchObject({
+    state: "delivered", text: "已送达 @ops-lead", retryable: false,
+  });
+  expect(viewFailedDelivered.feedback?.warning).toContain("回写未成功");
+
+  const failedByReceipt = await executeL2Confirmation({
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => ({ ok: false, acknowledged: false, deliveredToOrche: false, message: "boom" }),
+  }, baseInput);
+  expect(failedByReceipt.acknowledged).toBe(false);
+  expect(failedByReceipt.feedback?.text).toBe("发送失败可重试");
+
+  const failedByThrow = await executeL2Confirmation({
+    acknowledgeAlarm: () => true,
+    acknowledgeDecision: async () => { throw new Error("ipc failed"); },
+  }, baseInput);
+  expect(failedByThrow.acknowledged).toBe(false);
+  expect(failedByThrow.feedback).toMatchObject({ state: "failed", retryable: true });
+});
+
+test("executeL2Confirmation uses acknowledgeAlarm for alarm-only cards and honest fallback when extension missing", async () => {
+  const log: string[] = [];
+  const bothHub = {
+    acknowledgeAlarm: (id: string) => { log.push(`alarm:${id}`); return true; },
+    acknowledgeDecision: async () => {
+      log.push("decision");
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+  const alarmOutcome = await executeL2Confirmation(bothHub, {
+    decisionId: "alarm-7", optionId: "acknowledge", source: "alarm", alarmOnly: true,
+  });
+  expect(alarmOutcome).toEqual({ acknowledged: true, feedback: null });
+  expect(log).toEqual(["alarm:alarm-7"]);
+
+  const alarmFail = await executeL2Confirmation({ acknowledgeAlarm: () => false }, {
+    decisionId: "alarm-8", optionId: "acknowledge", alarmOnly: true,
+  });
+  expect(alarmFail.acknowledged).toBe(false);
+  expect(alarmFail.feedback?.text).toBe("发送失败可重试");
+
+  const missingExtFallback = await executeL2Confirmation({ acknowledgeAlarm: () => false }, {
+    decisionId: "d-outbox-missing", optionId: "approve", source: "outbox", alarmOnly: false,
+  });
+  expect(missingExtFallback.acknowledged).toBe(false);
+  expect(missingExtFallback.feedback?.text).toBe("发送失败可重试");
+});
+
+test("scene snapshot decisions enter the unified L2 list with strict badge parity, zero preselection and retry on failure", async () => {
+  const app = await openWide();
+  await app.press("id:harness-scene-decision-hub");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-card-dec-snapshot-1");
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.texts("id:l2-card-dec-snapshot-1").join("\n")).toContain("快照拍板事项");
+  expect(app.enabled("id:l2-confirm-dec-snapshot-1")).toBe(false);
+  expect(app.accessibility("id:l2-option-dec-snapshot-1-approve")?.checked).toBe("false");
+  expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
+
+  await app.press("id:l2-option-dec-snapshot-1-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-snapshot-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-snapshot-1");
+  await app.press("id:l2-confirm-dec-snapshot-1");
+  await app.waitUntil(() => app.shows("id:l2-feedback-dec-snapshot-1"), { timeout: 10000 });
+
+  expect(app.texts("id:l2-feedback-text-dec-snapshot-1").join("")).toBe("发送失败可重试");
+  expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+
+  await showInAssistantStream(app, "l2-retry-dec-snapshot-1");
+  await app.press("id:l2-retry-dec-snapshot-1");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-snapshot-1").join("").includes("发送失败可重试"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:l2-option-dec-snapshot-1-approve")?.checked).toBe("true");
+  expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+});
+
+test("mixed alarm and outbox decisions share one pending count and drop only on confirmed acknowledgement", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1600,
+    height: 1000,
+    storage: { "mstar.p2.fullConsoleCapture": "1" },
+  });
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-d-full-1");
+  await showInAssistantStream(app, "l2-card-alarm-1");
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("2");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 2");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("2 项待拍板");
+  expect(app.enabled("id:l2-confirm-d-full-1")).toBe(false);
+  expect(app.enabled("id:l2-confirm-alarm-1")).toBe(false);
+
+  await showInAssistantStream(app, "l2-option-d-full-1-warm");
+  await app.press("id:l2-option-d-full-1-warm");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-d-full-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-d-full-1");
+  await app.press("id:l2-confirm-d-full-1");
+  await app.waitUntil(() => app.shows("id:l2-feedback-d-full-1"), { timeout: 10000 });
+  expect(app.texts("id:l2-feedback-text-d-full-1").join("")).toBe("发送失败可重试");
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("2");
+
+  await showInAssistantStream(app, "l2-option-alarm-1-acknowledge");
+  await app.press("id:l2-option-alarm-1-acknowledge");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-alarm-1"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-alarm-1");
+  await app.press("id:l2-confirm-alarm-1");
+  await app.waitUntil(() => app.shows("id:l2-record-alarm-1"), { timeout: 10000 });
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.shows("id:l2-record-d-full-1")).toBe(false);
+  expect(app.shows("id:l2-retry-d-full-1")).toBe(true);
+});
+
+test("unbinding a project-bound terminal sends explicit factoryId clear and detaches snapshot binding", async () => {
+  const app = await openWide();
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-select-c-harness"), { timeout: 15000 });
+  await app.press("id:scene-actor-select-c-harness");
+  await app.waitUntil(
+    () => app.shows("id:identity-factory-c-f1") && app.shows("id:identity-save"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:identity-factory-c-f1")).toMatchObject({ selected: true });
+
+  await app.press("id:identity-factory-none");
+  await app.press("id:identity-save");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes('identity:c-harness:')
+      && app.texts("id:probe-collab-log").join(" ").includes('factoryId=""'),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(() => !app.shows("id:identity-factory-c-f1"), { timeout: 10000 });
+  expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain('factoryId=""');
+  expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("factoryId=omit");
+
+  // Adopting with 不归属 also forwards explicit clear factoryId="" to adoptExternalActor.
+  await app.press("id:adopt-external-btn");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes('adopt:harness:factoryId=""'),
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("+ 新开工头 confirms owner-chosen directory and edited task through launchFactoryOrche", async () => {
+  const app = await openWide();
+  await app.press("id:harness-multi-repo-launch");
+  await app.waitUntil(() => app.shows("id:rail-item-repos"), { timeout: 15000 });
+  await app.press("id:rail-item-repos");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("2 目录");
+
+  await app.press("id:repo-launch-orche-factory-1");
+  await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("launch:");
+
+  await app.press("id:repo-launch-dir-factory-1-repo_beta");
+  expect(app.accessibility("id:repo-launch-dir-factory-1-repo_beta")).toMatchObject({ selected: true });
+  await app.clear("id:repo-launch-task-factory-1");
+  await app.paste("id:repo-launch-task-factory-1", { text: "推进双目录联调" });
+  await app.press("id:repo-launch-confirm-factory-1");
+
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes("launch:factory-1:repo_beta:推进双目录联调"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-project-notice").join("")).toContain("已发起新开工头请求");
+  expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("推进当前项目任务");
+});
+
+test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → delivered transitions and exact-bundle view confirm", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-ack-retry");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.enabled("id:l2-confirm-dec-l2-loop")).toBe(false);
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "已落账（对方接管中或未认领，暂缓发送）",
+    { timeout: 10000 },
+  );
+
+  // Deferred acknowledgement persists exact-bundle MStar View decision once and shows retry.
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("view-decide:bundle-exact-1:true:owner_click");
+  expect(app.texts("id:probe-collab-log").join(" ")).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(true);
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(true);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+
+  // Retry #1 fails acknowledgement: card must keep retry action and re-enter pending counts.
+  await showInAssistantStream(app, "l2-retry-dec-l2-loop");
+  await app.press("id:l2-retry-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "发送失败可重试",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(true);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+  expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("true");
+
+  // Retry #2 delivers to orche: banner reports 已送达 @ops-lead and retry affordance clears.
+  await showInAssistantStream(app, "l2-retry-dec-l2-loop");
+  await app.press("id:l2-retry-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "已送达 @ops-lead",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:rail-badge-canvas")).toBe(false);
+  expect(app.texts("id:hub-composer-status").join("")).toBe("已送达 @ops-lead");
+
+  // Request payload preserved across all three attempts; every local view write uses exact bundle + owner_click.
+  const log = app.texts("id:probe-collab-log").join(" ");
+  expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#3");
+  const viewWrites = log.split(" ").filter((entry) => entry.startsWith("view-decide:"));
+  expect(viewWrites.length).toBeGreaterThan(0);
+  expect(viewWrites.every((entry) => entry === "view-decide:bundle-exact-1:true:owner_click")).toBe(true);
+  expectCleanCopy(app.texts());
+});
+
+test("QC2-W-003 same-card in-flight re-selection keeps failed attempt pending and reconciles late ack from snapshot", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-same-card");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  const ackLogHas = (tag: string) => app.texts("id:probe-collab-log").join(" ").includes(tag);
+  const expectHoldStillPending = async () => {
+    await app.waitUntil(
+      () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+      { timeout: 10000 },
+    );
+    expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("false");
+    expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+    expect(app.shows("id:l2-feedback-dec-l2-loop")).toBe(false);
+    expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
+    expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+    expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  };
+
+  // Failure path: approve confirm in flight, owner re-selects hold, approve ack fails late.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => ackLogHas("ack:dec-l2-loop:approve:outbox:actor-ops#1"), { timeout: 10000 });
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-l2-ack-fail");
+  await app.waitUntil(() => ackLogHas("ack-settled:approve#1"), { timeout: 10000 });
+  await expectHoldStillPending();
+
+  // Success path: approve ack already in flight settles after re-selecting hold; snapshot reconciliation wins.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked === "true"
+      && app.enabled("id:l2-confirm-dec-l2-loop"),
+    { timeout: 10000 },
+  );
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => ackLogHas("ack:dec-l2-loop:approve:outbox:actor-ops#2"), { timeout: 10000 });
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(() => ackLogHas("ack-settled:approve#2"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:l2-pending-count").join("") === "0 项待拍板"
+      && !app.shows("id:l2-card-dec-l2-loop"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-confirm-dec-l2-loop")).toBe(false);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+
+  // No divergent hold confirmation or extra MStar View write was issued for the re-selected option.
+  const log = app.texts("id:probe-collab-log").join(" ");
+  expect(log).not.toContain("ack:dec-l2-loop:hold:");
+  expect(log.split(" ").filter((entry) => entry.startsWith("view-decide:"))).toHaveLength(2);
+  expectCleanCopy(app.texts());
+});
+
+test("L2 re-selection during MStar View persist reconciles persisted option without divergent ack/decide", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-stale-persist");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:probe-collab-log").join(" ").includes("view-option:approve"),
+    { timeout: 10000 },
+  );
+
+  // Re-select hold while bridge.decide is still in flight, then let the MStar View write land.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(
+    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「同意发布」")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    { timeout: 10000 },
+  );
+  const notice = app.texts("id:hub-composer-status").join("");
+  expect(notice).toContain("在线看板已写入「同意发布」");
+  expect(notice).toContain("MStar View");
+
+  const log = app.texts("id:probe-collab-log").join(" ");
+  expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
+  expect(log).not.toContain("ack:dec-l2-loop:hold:");
+  expect(log.split(" ").filter((entry) => entry.startsWith("view-option:"))).toEqual(["view-option:approve"]);
+  expectCleanCopy(app.texts());
+});
+
+test("QC2-W-004 overlapping same-card confirm during View write is rejected; post-completion newest selection wins", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-overlap-persist");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  const logText = () => app.texts("id:probe-collab-log").join(" ");
+  const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
+  const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
+
+  // Order 1: re-select hold and attempt a second confirm while first View write is still pending.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
+  await app.press("id:l2-confirm-dec-l2-loop");
+
+  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+  expect(viewOptions()).toEqual(["view-option:approve"]);
+  expect(acks()).toEqual([]);
+  expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
+  expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("false");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  // Release View write; first attempt reconciles into deferred ack, still holding the per-card lock.
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().length === 1, { timeout: 10000 });
+  expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+  expect(viewOptions()).toEqual(["view-option:approve"]);
+  expect(acks()).toHaveLength(1);
+
+  await app.press("id:harness-l2-ack-fail");
+  await app.waitUntil(
+    () => logText().includes("ack-settled:approve#1")
+      && app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "发送失败可重试",
+    { timeout: 10000 },
+  );
+
+  // After the first attempt completes, confirming the newest selection (hold) becomes authoritative.
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true"
+      && app.enabled("id:l2-confirm-dec-l2-loop"),
+    { timeout: 10000 },
+  );
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
+  expect(acks()).toEqual([
+    "ack:dec-l2-loop:approve:outbox:actor-ops#1",
+    "ack:dec-l2-loop:hold:outbox:actor-ops#2",
+  ]);
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(
+    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    { timeout: 10000 },
+  );
+  expect(viewOptions()).toEqual(["view-option:approve", "view-option:hold"]);
+  expectCleanCopy(app.texts());
+});
+
+test("QC2-W-004 overlapping same-card confirm after View write completion during pending ack is rejected", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-overlap-persist");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  const logText = () => app.texts("id:probe-collab-log").join(" ");
+  const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
+  const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
+
+  // Order 2: View write completes before ack; second confirm overlaps the pending ack instead.
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().join(",") === "ack:dec-l2-loop:approve:outbox:actor-ops#1", { timeout: 10000 });
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
+  await app.press("id:l2-confirm-dec-l2-loop");
+
+  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+  expect(viewOptions()).toEqual(["view-option:approve"]);
+  expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
+  expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  await app.press("id:harness-l2-ack-fail");
+  await app.waitUntil(() => logText().includes("ack-settled:approve#1"), { timeout: 10000 });
+  // First attempt became stale during ack: cancelled-attempt reload keeps pending card and newer hold selection.
+  await app.waitUntil(
+    () => app.texts("id:l2-pending-count").join("") === "1 项待拍板"
+      && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("") === "改选尚未确认，请重新确认最新选项。",
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:hub-composer-status").join("")).not.toContain("确认处理中，请稍候");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
+  expect(acks()).toEqual([
+    "ack:dec-l2-loop:approve:outbox:actor-ops#1",
+    "ack:dec-l2-loop:hold:outbox:actor-ops#2",
+  ]);
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(
+    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
+test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and independent warning without retry-send", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-view-warn");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(
+    () => app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "已送达 @ops-lead",
+    { timeout: 10000 },
+  );
+
+  expect(app.texts("id:l2-feedback-text-dec-l2-loop").join("")).not.toContain("暂缓发送");
+  expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).toContain("在线看板回写未成功");
+  expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).not.toContain("MStar View");
+  expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:rail-badge-canvas")).toBe(false);
+
+  // Detail mode surfaces the raw MStar View warning + receipt code.
+  await app.press("id:detail-mode-toggle");
+  await app.waitUntil(() => app.accessibility("id:detail-mode-toggle")?.selected === true, { timeout: 10000 });
+  await showInAssistantStream(app, "l2-feedback-warning-dec-l2-loop");
+  expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).toContain("MStar View");
+  expectCleanCopy(app.texts());
+});
+
+test("chief quick chips answer from real scenario data without sending fake turns and show honest dispatch receipts", async () => {
+  const app = await openWide();
+  await app.waitUntil(() => app.shows("id:hub-quick-chip-0"), { timeout: 10000 });
+
+  await app.press("id:hub-quick-chip-0");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("当前产线真实概况")),
+    { timeout: 10000 },
+  );
+  const statusReply = app.texts().find((text) => text.includes("当前产线真实概况")) ?? "";
+  expect(statusReply).toContain("待拍板：当前 0 件待拍板事项");
+  expect(statusReply).toContain("未确认告警：0 条");
+  expect(app.value("id:hub-composer-input")).toBe("");
+  expect(app.texts("id:probe-console-send-log").join("")).toBe("0|");
+
+  await app.press("id:harness-scene-decision-hub");
+  await app.waitUntil(() => app.texts("id:l2-pending-count").join("").includes("1 项待拍板"), { timeout: 15000 });
+  await app.press("id:hub-quick-chip-1");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.includes("当前共有 1 件待拍板事项") && text.includes("快照拍板事项")),
+    { timeout: 10000 },
+  );
+  const listReply = app.texts().find((text) => text.includes("当前共有 1 件待拍板事项")) ?? "";
+  expect(listReply).toContain("同意");
+  expect(findForbiddenUiCopy(`${statusReply}\n${listReply}`)).toEqual([]);
+  expect(app.value("id:hub-composer-input")).toBe("");
+
+  await app.press("id:harness-collab-alias");
+  await app.waitUntil(() => app.shows("id:scene-actor-c-orche"), { timeout: 15000 });
+  await sendComposer(app, "@vps-relay 请继续推进");
+  await app.waitUntil(() => app.shows("id:dispatch-receipt"), { timeout: 10000 });
+  expect(app.texts("id:dispatch-receipt-title").join("")).toBe("发送已拦截");
+  expect(app.texts("id:dispatch-receipt-text").join("")).toContain("正在被接管，已暂缓发送");
+
+  await app.clear("id:hub-composer-input");
+  await sendComposer(app, "@factory 请同步进展");
+  await app.waitUntil(
+    () => app.texts("id:dispatch-receipt-title").join("").includes("已送达目标"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:dispatch-receipt-text").join("")).toContain("已送达 @factory");
+  expectCleanCopy(app.texts("id:dispatch-receipt"));
 });
