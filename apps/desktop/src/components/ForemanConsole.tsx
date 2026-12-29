@@ -485,11 +485,102 @@ export async function readExternalTerminalTail(
 }
 
 export function selectPrDirectUrl(prRef: string, previewUrl?: string): string | null {
-  const preview = (previewUrl ?? "").trim();
-  if (preview.startsWith("http://") || preview.startsWith("https://")) return preview;
   const ref = prRef.trim();
   if (ref.startsWith("http://") || ref.startsWith("https://")) return ref;
+  const preview = (previewUrl ?? "").trim();
+  if (preview.startsWith("http://") || preview.startsWith("https://")) return preview;
   return null;
+}
+
+export function selectL2OptionState(
+  selections: Readonly<Record<string, string | null>>,
+  delivery: Readonly<Record<string, L2DeliveryFeedback>>,
+  cardId: string,
+  optionId: string,
+): {
+  readonly selections: Record<string, string | null>;
+  readonly delivery: Record<string, L2DeliveryFeedback>;
+} {
+  const nextDelivery = { ...delivery };
+  delete nextDelivery[cardId];
+  return { selections: { ...selections, [cardId]: optionId }, delivery: nextDelivery };
+}
+
+export async function runL2ConfirmationAttempt(input: {
+  readonly card: L2DecisionCardItem;
+  readonly optionOverride?: string;
+  readonly selection?: string | null;
+  readonly delivery: Readonly<Record<string, L2DeliveryFeedback>>;
+  readonly recordDecision: V3UiPorts["mstarView"]["recordDecision"];
+  readonly hub: Parameters<typeof executeL2Confirmation>[0];
+  readonly onRecordedMessage?: (message: string) => void;
+  readonly isStale?: () => boolean;
+}): Promise<{
+  readonly chosen: string;
+  readonly deliveryRetryOnly: boolean;
+  readonly outcome: L2ConfirmationOutcome;
+  readonly synced: boolean;
+  readonly syncNote: string | null;
+  readonly delivery: Record<string, L2DeliveryFeedback>;
+} | null> {
+  const { card, hub } = input;
+  const chosen =
+    input.optionOverride ??
+    input.selection ??
+    card.deliveryFeedback?.optionId ??
+    card.selectedOptionId ??
+    null;
+  if (chosen === null) return null;
+  if (card.resolvedOptionId !== null && card.deliveryFeedback?.retryable !== true) return null;
+
+  const deliveryRetryOnly = card.resolvedOptionId !== null;
+  let synced = false;
+  let syncNote: string | null = null;
+  if (!deliveryRetryOnly && card.factoryId !== "global") {
+    try {
+      const recorded = await input.recordDecision({
+        factoryId: card.factoryId,
+        nodeId: card.nodeId,
+        decisionId: card.id,
+        optionId: chosen,
+        humanConfirmed: true,
+        source: "owner_click",
+        ...(card.bundle !== undefined ? { bundle: card.bundle } : {}),
+        ...(card.decisionKey !== undefined ? { key: card.decisionKey } : {}),
+        ...(card.revision !== undefined ? { revision: card.revision } : {}),
+        action: chosen,
+      });
+      if (input.isStale?.() === true) return null;
+      synced = recorded.ok && recorded.connected && recorded.persisted === true;
+      syncNote = recorded.message || null;
+      if (recorded.message) input.onRecordedMessage?.(recorded.message);
+    } catch {
+      if (input.isStale?.() === true) return null;
+      // Keep acknowledgement flowing even if optional V2 port throws.
+    }
+  }
+
+  const outcome = await executeL2Confirmation(hub, {
+    decisionId: card.id,
+    optionId: chosen,
+    source: card.source,
+    targetAlias: card.targetAlias,
+    targetActorId: card.targetActorId,
+    alarmOnly: card.source === "alarm",
+  });
+  if (input.isStale?.() === true) return null;
+
+  const nextDelivery = { ...input.delivery };
+  if (outcome.feedback !== null) nextDelivery[card.id] = outcome.feedback;
+  else delete nextDelivery[card.id];
+  return {
+    chosen,
+    deliveryRetryOnly,
+    outcome,
+    synced,
+    syncNote,
+    delivery: nextDelivery,
+  };
 }
 
 export interface L2ConfirmationOutcome {
@@ -2164,97 +2255,60 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const selectL2Option = (cardId: string, optionId: string): void => {
-    l2Selections.set({ ...l2Selections(), [cardId]: optionId });
+    const next = selectL2OptionState(l2Selections(), l2Delivery(), cardId, optionId);
+    l2Selections.set(next.selections);
+    l2Delivery.set(next.delivery);
   };
 
   const confirmL2WithOption = async (cardId: string, optionOverride?: string): Promise<void> => {
     const hub = props.hub;
     const card = l2Cards().find((item) => item.id === cardId);
-    const chosen =
-      optionOverride ??
-      card?.deliveryFeedback?.optionId ??
-      l2Selections()[cardId] ??
-      card?.selectedOptionId ??
-      null;
-    if (hub === null || card === undefined || chosen === null) return;
-    if (card.resolvedOptionId !== null && card.deliveryFeedback?.retryable !== true) return;
+    if (hub === null || card === undefined) return;
 
-    const deliveryRetryOnly = card.resolvedOptionId !== null;
-    let synced = false;
-    let syncNote: string | null = null;
-    if (!deliveryRetryOnly && card.factoryId !== "global") {
-      try {
-        const recorded = await activePorts().mstarView.recordDecision({
-          factoryId: card.factoryId,
-          nodeId: card.nodeId,
-          decisionId: card.id,
-          optionId: chosen,
-          humanConfirmed: true,
-          source: "owner_click",
-          ...(card.bundle !== undefined ? { bundle: card.bundle } : {}),
-          ...(card.decisionKey !== undefined ? { key: card.decisionKey } : {}),
-          ...(card.revision !== undefined ? { revision: card.revision } : {}),
-          action: chosen,
-        });
-        if (disposed || props.hub !== hub) return;
-        synced = recorded.ok && recorded.connected && recorded.persisted === true;
-        syncNote = recorded.message || null;
-        if (recorded.message) inspectorActionNotice.set(recorded.message);
-      } catch {
-        if (disposed || props.hub !== hub) return;
-        // Keep acknowledgement flowing even if optional V2 port throws.
-      }
-    }
+    const attempt = await runL2ConfirmationAttempt({
+      card,
+      ...(optionOverride !== undefined ? { optionOverride } : {}),
+      selection: l2Selections()[cardId] ?? null,
+      delivery: l2Delivery(),
+      recordDecision: (request) => activePorts().mstarView.recordDecision(request),
+      hub: hub as unknown as Parameters<typeof executeL2Confirmation>[0],
+      onRecordedMessage: (message) => inspectorActionNotice.set(message),
+      isStale: () => disposed || props.hub !== hub,
+    });
+    if (attempt === null || disposed || props.hub !== hub) return;
 
-    const outcome = await executeL2Confirmation(
-      hub as unknown as Parameters<typeof executeL2Confirmation>[0],
-      {
-        decisionId: card.id,
-        optionId: chosen,
-        source: card.source,
-        targetAlias: card.targetAlias,
-        targetActorId: card.targetActorId,
-        alarmOnly: card.source === "alarm",
-      },
-    );
-    if (disposed || props.hub !== hub) return;
-
-    const nextFeedback = { ...l2Delivery() };
-    if (outcome.feedback !== null) nextFeedback[card.id] = outcome.feedback;
-    else delete nextFeedback[card.id];
-    l2Delivery.set(nextFeedback);
-
-    if (outcome.acknowledged) {
+    l2Delivery.set(attempt.delivery);
+    if (attempt.outcome.acknowledged) {
       l2Resolved.set({
         ...l2Resolved(),
         [card.id]: {
-          optionId: chosen,
+          optionId: attempt.chosen,
           resolvedAt: formatClockTime(Date.now()),
-          synced,
-          syncNote,
+          synced: attempt.synced,
+          syncNote: attempt.syncNote,
         },
       });
       if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
       focusComposerSeq.set(focusComposerSeq() + 1);
-      if (outcome.feedback !== null) {
-        composerStatus.set(outcome.feedback.text);
+      if (attempt.outcome.feedback !== null) {
+        composerStatus.set(attempt.outcome.feedback.text);
       } else if (!detailMode()) {
         composerStatus.set("已记录你的拍板，团队会按此继续。");
-      } else if (!synced || drawerMode() === null) {
+      } else if (!attempt.synced || drawerMode() === null) {
         composerStatus.set(
-          syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
+          attempt.syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
         );
       } else {
         composerStatus.set("已确认处理，提醒角标已同步清除");
       }
     } else {
-      if (deliveryRetryOnly) {
+      if (attempt.deliveryRetryOnly) {
         const nextResolved = { ...l2Resolved() };
         delete nextResolved[card.id];
         l2Resolved.set(nextResolved);
-        l2Selections.set({ ...l2Selections(), [card.id]: chosen });
+        l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
       }
-      composerStatus.set(outcome.feedback?.text ?? "发送失败可重试");
+      composerStatus.set(attempt.outcome.feedback?.text ?? "发送失败可重试");
     }
     await loadSnapshot(hub, isDisposed);
   };

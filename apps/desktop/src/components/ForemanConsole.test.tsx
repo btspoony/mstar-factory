@@ -7,9 +7,12 @@ import {
   executeL2Confirmation,
   projectOrchestratorCounts,
   readExternalTerminalTail,
+  runL2ConfirmationAttempt,
   sanitizeTerminalTailText,
+  selectL2OptionState,
   selectPrDirectUrl,
 } from "./ForemanConsole";
+import type { L2DecisionCardItem } from "../console-state-v3";
 import type { FactorySceneIR, SceneActorIR } from "./scene-ir-contract";
 import type { SingleProcessHub } from "../single-process-hub";
 
@@ -2118,9 +2121,99 @@ test("external hc drawer loads and displays real terminal tail lines with refres
 
 test("PR deep link direct URL selection only allows http/https URLs", () => {
   expect(selectPrDirectUrl("#42", "http://127.0.0.1:4173/preview")).toBe("http://127.0.0.1:4173/preview");
+  expect(selectPrDirectUrl("https://github.com/o/r/pull/42", "http://127.0.0.1:4173/preview")).toBe("https://github.com/o/r/pull/42");
   expect(selectPrDirectUrl("https://github.com/o/r/pull/42")).toBe("https://github.com/o/r/pull/42");
   expect(selectPrDirectUrl("#42")).toBeNull();
   expect(selectPrDirectUrl("javascript:alert(1)")).toBeNull();
+});
+
+test("L2 failed confirmation then re-select clears stale feedback and submits the new optionId to both ports", async () => {
+  const cardId = "d-reselect-1";
+  const baseCard: L2DecisionCardItem = {
+    id: cardId,
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板 · Orche 请示",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意发布", detail: "" }, { id: "hold", label: "暂缓发布", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    targetAlias: "ops-lead",
+    targetActorId: "actor-ops",
+    bundle: "bundle-reselect-1",
+  };
+  const recordOptionIds: string[] = [];
+  const ackOptionIds: string[] = [];
+  const recordDecision = async (request: { readonly optionId: string }) => {
+    recordOptionIds.push(request.optionId);
+    return { ok: true, connected: true, persisted: true, message: "" };
+  };
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: async (input: { readonly optionId: string }) => {
+      ackOptionIds.push(input.optionId);
+      return ackOptionIds.length === 1
+        ? { ok: false, acknowledged: false, deliveredToOrche: false, deliveryCode: "IO_FAILED", message: "发送失败" }
+        : { ok: true, acknowledged: true, deliveredToOrche: true, message: "已送达" };
+    },
+  };
+
+  const failedAttempt = await runL2ConfirmationAttempt({
+    card: baseCard,
+    selection: "approve",
+    delivery: {},
+    recordDecision,
+    hub,
+  });
+  expect(failedAttempt).not.toBeNull();
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(ackOptionIds).toEqual(["approve"]);
+  expect(failedAttempt!.delivery[cardId]).toMatchObject({ state: "failed", optionId: "approve" });
+
+  // Owner picks a different option: stale failure feedback is dropped from state.
+  const reselected = selectL2OptionState({ [cardId]: "approve" }, failedAttempt!.delivery, cardId, "hold");
+  expect(reselected.selections[cardId]).toBe("hold");
+  expect(reselected.delivery[cardId]).toBeUndefined();
+
+  const retryAttempt = await runL2ConfirmationAttempt({
+    card: { ...baseCard, selectedOptionId: "hold" },
+    selection: reselected.selections[cardId],
+    delivery: reselected.delivery,
+    recordDecision,
+    hub,
+  });
+  expect(retryAttempt).not.toBeNull();
+  expect(recordOptionIds).toEqual(["approve", "hold"]);
+  expect(ackOptionIds).toEqual(["approve", "hold"]);
+  expect(retryAttempt!.chosen).toBe("hold");
+  expect(retryAttempt!.outcome.acknowledged).toBe(true);
+  expect(retryAttempt!.delivery[cardId]).toMatchObject({ state: "delivered", optionId: "hold" });
+
+  // Precedence guard: explicit current selection beats an attached stale deliveryFeedback optionId.
+  const staleFeedbackCard: L2DecisionCardItem = {
+    ...baseCard,
+    selectedOptionId: "hold",
+    deliveryFeedback: { state: "failed", text: "发送失败可重试", retryable: true, optionId: "approve" },
+  };
+  const precedenceAttempt = await runL2ConfirmationAttempt({
+    card: staleFeedbackCard,
+    selection: "hold",
+    delivery: { [cardId]: staleFeedbackCard.deliveryFeedback! },
+    recordDecision,
+    hub,
+  });
+  expect(precedenceAttempt!.chosen).toBe("hold");
+  expect(recordOptionIds).toEqual(["approve", "hold", "hold"]);
+  expect(ackOptionIds).toEqual(["approve", "hold", "hold"]);
 });
 
 test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {

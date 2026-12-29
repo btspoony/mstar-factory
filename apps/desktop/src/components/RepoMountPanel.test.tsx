@@ -1,5 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
-import { groupMountedReposByProject } from "./RepoMountPanel";
+import { explicitLaunchFailure, groupMountedReposByProject } from "./RepoMountPanel";
 
 const ENTRY = "./RepoMountPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
@@ -151,6 +151,34 @@ test("new-project failure and missing launch capability report honestly without 
   );
   expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 工头");
   expect(FORBIDDEN_COPY.every((word) => !app.texts().join("\n").includes(word))).toBe(true);
+});
+
+test("explicitLaunchFailure maps refusal codes and raw statuses to Chinese notices without raw tokens", () => {
+  const notices = [
+    explicitLaunchFailure({ ok: false, code: "REPO_NOT_ATTACHED" }),
+    explicitLaunchFailure({ ok: false, code: "INVALID_INPUT" }),
+    explicitLaunchFailure({ ok: false, code: "WORKER_PROFILE_UNSUPPORTED" }),
+    explicitLaunchFailure({ ok: false, code: "IO_FAILED" }),
+    explicitLaunchFailure({ ok: false, code: "REPO_NOT_ATTACHED", message: "refused" }),
+    explicitLaunchFailure({ ok: false, message: "REPO_NOT_ATTACHED" }),
+    explicitLaunchFailure({ status: "refused" }),
+    explicitLaunchFailure({ status: "failed", message: "failed" }),
+    explicitLaunchFailure({ status: "blocked", ok: true }),
+    explicitLaunchFailure({ status: "refused", code: "REPO_NOT_ATTACHED" }),
+  ];
+  expect(notices[0]).toBe("仓库尚未挂载，请先挂载仓库");
+  expect(notices[1]).toBe("输入内容无效，请检查后重试");
+  expect(notices[2]).toBe("不支持该 Worker 驱动配置");
+  for (const notice of notices) {
+    expect(notice).not.toBeNull();
+    expect(notice!).toMatch(/[\u4e00-\u9fff]/);
+    for (const token of ["REPO_NOT_ATTACHED", "INVALID_INPUT", "WORKER_PROFILE_UNSUPPORTED", "IO_FAILED", "refused", "failed", "blocked"]) {
+      expect(notice).not.toContain(token);
+    }
+  }
+
+  expect(explicitLaunchFailure({ status: "refused", message: "该工头已在启动中，请稍候" })).toBe("该工头已在启动中，请稍候");
+  expect(explicitLaunchFailure({ ok: true, status: "started" })).toBeNull();
 });
 
 test("+ 新开工头 opens editable task and target directory draft and requires confirmation", async () => {

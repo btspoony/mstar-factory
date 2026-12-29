@@ -55,14 +55,16 @@ export function groupMountedReposByProject(input: {
   };
 }
 
-function explicitLaunchFailure(result: unknown): string | null {
+export function explicitLaunchFailure(result: unknown): string | null {
   if (result === null || typeof result !== "object") return null;
   const record = result as Record<string, unknown>;
-  const detail = typeof record.message === "string" && record.message.trim() !== ""
-    ? record.message
-    : typeof record.code === "string" && record.code.trim() !== ""
-      ? record.code
+  const code = typeof record.code === "string" && record.code.trim() !== "" ? record.code.trim() : null;
+  // Only Chinese prose is user-facing; raw codes, status enums and stderr must never render.
+  const message =
+    typeof record.message === "string" && /[\u4e00-\u9fff]/.test(record.message)
+      ? record.message.trim()
       : null;
+  const detail = code !== null ? factoryRefusalText(code) : message;
   if (record.ok === false) return detail ?? "新开工头未完成，请稍后重试";
   if (record.status === "refused" || record.status === "failed" || record.status === "blocked") {
     return detail ?? "新开工头被拒绝或未完成";
