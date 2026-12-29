@@ -388,6 +388,25 @@ fn error_codes_are_closed_and_redacted() {
 }
 
 #[test]
+fn companion_binary_resolution_checks_executable_sibling_and_explicit_paths() {
+    let dir = std::env::temp_dir().join(format!("mstar-fe-companion-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    assert!(companion_binary_in(&dir).is_none());
+    let sibling = dir.join("mstar-factory-mind");
+    std::fs::write(&sibling, "#!/bin/sh\n").expect("write");
+    assert!(companion_binary_in(&dir).is_none(), "non-executable sibling is rejected");
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(companion_binary_in(&dir), Some(sibling.clone()));
+
+    let requested = resolve_mcp_binary(&json!({ "path": sibling.to_string_lossy() }).to_string()).expect("request");
+    assert_eq!(requested["path"], json!(sibling.to_string_lossy()));
+    let missing = resolve_mcp_binary(&json!({ "path": dir.join("missing").to_string_lossy() }).to_string()).expect("missing");
+    assert_eq!(missing["path"], Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn handle_derivation_is_deterministic_fnv1a64() {
     assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
@@ -2149,6 +2168,78 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
         )),
         "LABEL_MISMATCH"
     );
+
+    let killed = value_of(hc::kill(
+        &json!({
+            "address": address,
+            "expectedFactoryId": "f1",
+            "expectedCellId": "c1",
+            "expectedDispatchId": "o1/c1/1",
+        })
+        .to_string(),
+    ));
+    assert_eq!(killed, json!({"killed": true, "state": "finished"}));
+}
+
+#[test]
+fn scratch_hc_interactive_orche_receives_composed_task_sections() {
+    let (_lock, _dir, _env, core) = scratch_begin();
+    let Some(core) = core else {
+        eprintln!("skipping scratch-hc test: hc is not installed");
+        return;
+    };
+
+    let repo = TempRepo::new(true);
+    let repo_handle = attach_repo(&repo);
+    let (worktree_handle, _, _) = create_cell(&repo, &repo_handle, "c1");
+    core.bin("pi", "#!/bin/sh\nexec /bin/cat\n");
+
+    let mut labels = valid_labels();
+    labels["session_role"] = json!("orche");
+    let worker = value_of(hc::run_session(
+        &json!({
+            "worktreeHandle": worktree_handle,
+            "workerProfile": "pi",
+            "labels": labels,
+            "keep": true,
+        })
+        .to_string(),
+    ));
+    let address = worker["address"].as_str().unwrap().to_string();
+    assert_eq!(worker["mode"], "interactive");
+    assert_eq!(worker["labels"]["session_role"], "orche");
+
+    let composed = "ORIGINAL-TASK-MARKER: add a badge\n---\n## Factory Mindcore 规矩/决策摘要\n- MIND-RULE-MARKER: always run tests\n## 团队分工配置\n- TEAM-DIVISION-MARKER: pm=claude mgr=opencode\n## mstar-factory-mind stdio MCP\n- MCP-COMMAND-MARKER: mstar-factory-mind mcp";
+    let sent = value_of(hc::send(
+        &json!({
+            "address": address,
+            "expectedFactoryId": "f1",
+            "expectedDispatchId": "o1/c1/1",
+            "text": composed,
+        })
+        .to_string(),
+    ));
+    assert_eq!(sent["sent"], true);
+    assert!(sent.get("turn").is_some(), "expected turn in SendResult: {sent}");
+
+    let mut seen = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        let read = value_of(hc::read(
+            &json!({"address": address, "expectedFactoryId": "f1", "lines": 200}).to_string(),
+        ));
+        seen = read["text"].as_str().unwrap_or("").to_string();
+        if ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"]
+            .iter()
+            .all(|marker| seen.contains(marker))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for marker in ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"] {
+        assert!(seen.contains(marker), "worker output missed {marker}:\n{seen}");
+    }
 
     let killed = value_of(hc::kill(
         &json!({

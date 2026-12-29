@@ -1,0 +1,18 @@
+[package]
+name = "mstar-factory-mind"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+agents-hub = { version = "0.5.2", default-features = false, features = ["claude", "codex", "omp-structured-shot"] }
+async-trait = "0.1"
+mindcore-cli = { version = "0.4.0", features = ["deliberation"] }
+mindcore-runtime = { version = "0.4.0", default-features = false, features = ["spoke", "deliberation"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

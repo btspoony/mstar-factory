@@ -355,11 +355,10 @@ function isReadinessSignal(event: Readonly<Record<string, unknown>>, type: strin
   return status === "idle" || status === "ready" || status === "working";
 }
 
-function requiredReadinessWaitMs(profile: string, requested?: number): number {
+export function resolveReadinessWaitMs(profile: string, requested?: number): number {
   const isCodex = profile.trim().toLowerCase() === "codex";
   const floor = isCodex ? CODEX_READINESS_WAIT_MS : DEFAULT_READINESS_WAIT_MS;
-  if (requested === undefined) return floor;
-  return isCodex ? Math.max(requested, CODEX_READINESS_WAIT_MS) : Math.max(0, requested);
+  return Math.max(requested ?? floor, floor);
 }
 
 export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventConsumer {
@@ -705,7 +704,7 @@ export function createHcEventConsumer(options: HcEventConsumerOptions): HcEventC
     processEvents,
     registerPendingReadiness: (input) => {
       const startedAt = input.startedAt ?? now();
-      const waitMs = requiredReadinessWaitMs(input.profile, input.waitMs);
+      const waitMs = resolveReadinessWaitMs(input.profile, input.waitMs);
       pendingReadiness.set(input.address, {
         address: input.address,
         profile: input.profile,

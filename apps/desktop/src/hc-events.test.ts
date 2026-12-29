@@ -8,6 +8,7 @@ import {
   isShellFallbackArgv,
   isTerminalActivityEvent,
   isTitleSpinnerNoise,
+  resolveReadinessWaitMs,
   verifyInitialDispatch,
 } from "./hc-events";
 
@@ -67,6 +68,14 @@ test("isTitleSpinnerNoise filters Codex/OMP title and spinner churn without drop
   ];
   for (const event of noise) expect(isTitleSpinnerNoise(event)).toBe(true);
   for (const event of significant) expect(isTitleSpinnerNoise(event)).toBe(false);
+});
+
+test("resolveReadinessWaitMs enforces default >= 2s and Codex >= 10s floors", () => {
+  expect(resolveReadinessWaitMs("omp")).toBe(2_000);
+  expect(resolveReadinessWaitMs("claude", 100)).toBe(2_000);
+  expect(resolveReadinessWaitMs("omp", 5_000)).toBe(5_000);
+  expect(resolveReadinessWaitMs("codex", 500)).toBe(10_000);
+  expect(resolveReadinessWaitMs("Codex")).toBe(10_000);
 });
 
 test("verifyInitialDispatch enforces first_message.sent ONLY for template runs", () => {
@@ -157,6 +166,8 @@ test("consumer drops title churn before AttentionGate, handles foreground as L0,
 
   // Register Codex readiness with a too-small wait override; consumer enforces >= 10_000 ms.
   consumer.registerPendingReadiness({ address: "t-codex", profile: "codex", startedAt: 1_000, waitMs: 500 });
+  // Non-Codex also enforces the 2_000 ms default floor even when a smaller wait is requested.
+  consumer.registerPendingReadiness({ address: "t-omp", profile: "omp", startedAt: 9_000, waitMs: 500 });
 
   const poll = await consumer.pollOnce();
   expect(poll).toEqual({ drainedCount: 3, dropped: 2 });
@@ -174,8 +185,9 @@ test("consumer drops title churn before AttentionGate, handles foreground as L0,
   // Times out at 10_000 ms elapsed.
   nowMs = 11_000;
   const timeouts = consumer.checkReadiness();
-  expect(timeouts).toHaveLength(1);
-  expect(timeouts[0]?.requiredWaitMs).toBe(10_000);
+  expect(timeouts).toHaveLength(2);
+  expect(timeouts.find((event) => event.address === "t-codex")?.requiredWaitMs).toBe(10_000);
+  expect(timeouts.find((event) => event.address === "t-omp")?.requiredWaitMs).toBe(2_000);
 
   expect(consumer.stats()).toMatchObject({
     totalEvents: 5,
@@ -184,7 +196,7 @@ test("consumer drops title churn before AttentionGate, handles foreground as L0,
     shellFallbacks: 1,
     forwarded: 1,
     dropped: 2,
-    readinessTimeouts: 1,
+    readinessTimeouts: 2,
     modelCalls: 0,
   });
 

@@ -133,6 +133,38 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
   expect(stops()).toBe(1);
 });
 
+test("bridge unwraps mstar 7.0.0-rc.2 status snapshot CLI envelope", async () => {
+  const execution = { available: false, code: "store.not-initialized" };
+  const review = { bundles: [], pendingDecisions: [] };
+  const exec = fakeExec({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: {
+        supported: true,
+        fallbackRequired: false,
+        data: {
+          version: 1,
+          command: "status.snapshot",
+          status: "ok",
+          code: "status.snapshot.ok",
+          exitCode: 0,
+          data: { execution, review },
+        },
+      },
+    }),
+  });
+  const bridge = createMstarViewBridge({ factoryExec: exec, repoHandle: "repo_1", now: () => 6_000 });
+
+  const refreshed = await bridge.refresh();
+  expect(refreshed.ok).toBe(true);
+  expect(bridge.lastSnapshot()).toMatchObject({
+    source: "snapshot",
+    refreshedAt: 6_000,
+    execution,
+    review,
+  });
+});
+
 test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards before reaching native", async () => {
   let nativeCalls = 0;
   const exec = fakeExec({
@@ -204,6 +236,51 @@ test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards 
   expect(nativeCalls).toBe(1);
 });
 
+test("bridge decide is idempotent for an identical successful request and does not re-invoke a stateful CLI", async () => {
+  let nativeCalls = 0;
+  const decided = new Set<string>();
+  const exec = fakeServe({
+    mstarViewDecide: async (request) => {
+      nativeCalls += 1;
+      const dedupe = `${request.bundle}:${request.key}:${request.revision}`;
+      if (decided.has(dedupe)) {
+        return { ok: false, code: "IO_FAILED" };
+      }
+      decided.add(dedupe);
+      return { ok: true, value: { data: { decided: true } } };
+    },
+  });
+  const shared = new Map<string, unknown>();
+  const bridge = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", recordedDecisions: shared });
+  const request = {
+    bundle: "bundle-1",
+    key: "approve",
+    revision: 2,
+    action: "approve",
+    option: "approve",
+    humanConfirmed: true,
+    source: "owner_click" as const,
+  };
+  const first = await bridge.decide(request);
+  const second = await bridge.decide({ ...request, revision: "2" });
+  expect(first).toEqual({ ok: true, data: { decided: true } });
+  expect(second).toEqual({ ok: true, data: { decided: true } });
+  expect(nativeCalls).toBe(1);
+
+  // A different option at the same revision is not deduped and reaches the CLI.
+  const other = await bridge.decide({ ...request, action: "hold", option: "hold" });
+  expect(other.ok).toBe(false);
+  expect(nativeCalls).toBe(2);
+
+  // A second bridge sharing the cache also stays idempotent.
+  const sibling = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", recordedDecisions: shared });
+  const third = await sibling.decide(request);
+  expect(third).toEqual({ ok: true, data: { decided: true } });
+  expect(nativeCalls).toBe(2);
+  await bridge.dispose();
+  await sibling.dispose();
+});
+
 test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to mstarViewServeStart", async () => {
   const dynamic = fakeServe();
   const dynamicBridge = createMstarViewBridge({
@@ -230,4 +307,45 @@ test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to 
   ).toBe(true);
   expect(target.startArgs[0]).toEqual({ repoHandle: "repo_target", lang: "zh" });
   await targetBridge.dispose();
+});
+
+test("refresh + attachWatch lifecycle dedupes watch start, records snapshot and disposes cleanly", async () => {
+  let watchStarts = 0;
+  let watchStops = 0;
+  let stops = 0;
+  const exec = fakeServe({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: {
+        supported: true,
+        fallbackRequired: false,
+        data: { execution: { workflows: [{ id: "w1", status: "running" }] }, review: { bundles: [], pendingDecisions: [] } },
+      },
+    }),
+    startMstarWatch: async () => {
+      watchStarts += 1;
+      return { ok: true, value: { watchId: "w_live", kind: "mstar", watchedSubdirs: ["notes", "evidence"] } };
+    },
+    stopWatch: async () => {
+      watchStops += 1;
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+    mstarViewServeStop: async () => {
+      stops += 1;
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+  });
+  const bridge = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", now: () => 7_000 });
+
+  const refreshed = await bridge.refresh();
+  expect(refreshed.ok).toBe(true);
+  expect(bridge.lastSnapshot()).toMatchObject({ source: "snapshot", refreshedAt: 7_000 });
+  const [first, second] = await Promise.all([bridge.attachWatch(), bridge.attachWatch()]);
+  expect(first).toEqual({ ok: true, watchId: "w_live" });
+  expect(second).toEqual(first);
+  expect(watchStarts).toBe(1);
+
+  await bridge.dispose();
+  expect(watchStops).toBe(1);
+  expect(stops).toBe(0);
 });

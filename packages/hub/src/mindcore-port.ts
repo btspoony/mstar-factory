@@ -2,7 +2,7 @@
  * Stable, version-neutral port between the Hub and the embedded Mindcore runtime.
  *
  * This module has zero imports from `"mindcore"` or any Node built-in so swapping the
- * `mindcore-nshm@0.3.0` (crates.io stable) binding
+ * `mindcore-nshm@0.4.0` (crates.io stable) binding
  * for a future multi-process upstream release only requires changing
  * `apps/desktop/src/mindcore-bridge.ts`.
  */
@@ -63,6 +63,7 @@ export interface MindcoreMemoryRecord extends MindcoreSupersedable {
   readonly recordId: string;
   readonly subjectId?: string;
   readonly kind?: string;
+  readonly revision?: number;
   readonly content: string;
   readonly summary?: string;
   readonly status?: string;
@@ -259,6 +260,16 @@ export interface MindcoreFrameTokenMeter {
   readonly m2Remain: number;
 }
 
+/** Whether one retrieval channel served a frame query (`mindcore-nshm@0.4.0`). */
+export type MindcoreChannelReadiness = "served" | "unavailable";
+
+/** Retrieval channel readiness reported in `completenessFlags.retrievalReadiness` (`mindcore-nshm@0.4.0`). */
+export interface MindcoreFrameRetrievalReadiness {
+  readonly lexical: MindcoreChannelReadiness;
+  readonly vector: MindcoreChannelReadiness;
+  readonly truncated: number;
+}
+
 /** Decisions, omissions, and token accounting reported beside a `MindcoreMindFrame`. */
 export interface MindcoreFrameCompletenessFlags {
   readonly ruleOverflow: boolean;
@@ -272,9 +283,10 @@ export interface MindcoreFrameCompletenessFlags {
   readonly unanchored: readonly string[];
   readonly truncated: readonly string[];
   readonly tokenMeter: MindcoreFrameTokenMeter;
+  readonly retrievalReadiness?: MindcoreFrameRetrievalReadiness | null;
 }
 
-/** One assembled deterministic `MindFrame` (`mindcore-nshm@0.3.0`). */
+/** One assembled deterministic `MindFrame` (`mindcore-nshm@0.4.0`). */
 export interface MindcoreMindFrame {
   readonly m0: string;
   readonly m1: readonly MindcoreFrameRule[];
@@ -285,6 +297,8 @@ export interface MindcoreMindFrame {
   readonly completenessFlags: MindcoreFrameCompletenessFlags;
   readonly watermark: unknown;
   readonly hostExtKeys: readonly string[];
+  readonly cognition?: unknown | null;
+  readonly facts: readonly unknown[];
 }
 
 /** Request passed to `supersedeKnowledge` (`mindcore-nshm@0.3.0`). */
@@ -309,6 +323,75 @@ export interface MindcoreKnowledgeRetireResult {
   readonly supersededBy?: string | null;
   readonly receipt: unknown;
   readonly replayed: boolean;
+}
+
+/** Options passed to `listRetiredKnowledge` (`mindcore-nshm@0.4.0`). */
+export interface MindcoreListRetiredKnowledgeOptions {
+  readonly limit?: number;
+  readonly cursor?: string | null;
+}
+
+/** One retired (superseded or revoked) Knowledge entry (`mindcore-nshm@0.4.0`). */
+export interface MindcoreKnowledgeRetiredEntry {
+  readonly entryId: string;
+  readonly revision: number;
+  readonly supersededBy?: string | null;
+  readonly revokedAt?: string | null;
+  readonly entry: MindcoreKnowledgeEntry;
+}
+
+/** One page of a Mind's retired Knowledge entries (`mindcore-nshm@0.4.0`). */
+export interface MindcoreKnowledgeRetiredPage {
+  readonly entries: readonly MindcoreKnowledgeRetiredEntry[];
+  readonly nextCursor?: string | null;
+}
+
+/** One node of a persisted supersession history chain (`mindcore-nshm@0.4.0`). */
+export interface MindcoreKnowledgeHistoryNode {
+  readonly entryId: string;
+  readonly revision: number;
+  readonly supersededBy?: string | null;
+  readonly revokedAt?: string | null;
+  readonly entry: MindcoreKnowledgeEntry;
+  readonly revisions: readonly number[];
+}
+
+/** One entry's persisted supersession history chain, oldest predecessor first (`mindcore-nshm@0.4.0`). */
+export interface MindcoreKnowledgeHistoryChain {
+  readonly entryId: string;
+  readonly nodes: readonly MindcoreKnowledgeHistoryNode[];
+  readonly cycle: boolean;
+  readonly truncated: boolean;
+}
+
+/** Request passed to `updateRecord` (`mindcore-nshm@0.4.0`). */
+export interface MindcoreUpdateRecordRequest {
+  readonly idempotencyKey?: string;
+  readonly recordId: string;
+  readonly expectedRevision: number;
+  readonly content: unknown;
+}
+
+/** One Memory record update's answer (`mindcore-nshm@0.4.0`). */
+export interface MindcoreUpdateRecordResult {
+  readonly recordId: string;
+  readonly revision: number;
+  readonly receipt: unknown;
+}
+
+/** Request passed to `deleteRecord` (`mindcore-nshm@0.4.0`). */
+export interface MindcoreDeleteRecordRequest {
+  readonly idempotencyKey?: string;
+  readonly recordId: string;
+  readonly expectedRevision: number;
+  readonly reason?: string | null;
+}
+
+/** One Memory record deletion's answer (`mindcore-nshm@0.4.0`). */
+export interface MindcoreDeleteRecordResult {
+  readonly recordId: string;
+  readonly tombstoned: boolean;
+  readonly receipt: unknown;
 }
 
 /**
@@ -480,6 +563,7 @@ export interface MindcoreHandlePort {
   listProfileRecords(
     options?: MindcoreListProfileRecordsOptions,
   ): Promise<MindcoreResult<readonly MindcoreMemoryRecord[]>>;
+  profile?(): Promise<MindcoreResult<MindcoreProfileView | null>>;
   capture(request: MindcoreCaptureRequest): Promise<MindcoreResult<unknown>>;
   review(request: MindcoreReviewRequest): Promise<MindcoreResult<unknown>>;
   absorb(request?: MindcoreAbsorbRequest): Promise<MindcoreResult<unknown>>;
@@ -508,6 +592,16 @@ export interface MindcoreHandlePort {
   revokeKnowledge?(
     request: MindcoreRevokeKnowledgeRequest,
   ): Promise<MindcoreResult<MindcoreKnowledgeRetireResult>>;
+  listRetiredKnowledge?(
+    options?: MindcoreListRetiredKnowledgeOptions,
+  ): Promise<MindcoreResult<MindcoreKnowledgeRetiredPage>>;
+  knowledgeHistory?(entryId: string): Promise<MindcoreResult<MindcoreKnowledgeHistoryChain>>;
+  updateRecord?(
+    request: MindcoreUpdateRecordRequest,
+  ): Promise<MindcoreResult<MindcoreUpdateRecordResult>>;
+  deleteRecord?(
+    request: MindcoreDeleteRecordRequest,
+  ): Promise<MindcoreResult<MindcoreDeleteRecordResult>>;
   close(): Promise<MindcoreResult<void>>;
 }
 

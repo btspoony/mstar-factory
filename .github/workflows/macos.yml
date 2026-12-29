@@ -41,7 +41,7 @@ jobs:
           cache: pnpm
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.11.0
+          version: v0.11.1
           build-kind: test
       - run: pnpm install --frozen-lockfile
       - name: Desktop app tests on the macOS development host
@@ -70,11 +70,19 @@ jobs:
             cargo-git-${{ runner.os }}-${{ runner.arch }}-
       - uses: ./.github/actions/install-nsh
         with:
-          version: v0.11.0
+          version: v0.11.1
           build-kind: release
       - name: Package the local macOS app
         # NSH 0.10+ signs only with --sign; "-" keeps the local ad-hoc signature.
         run: cd apps/desktop && nsh package --target macos --sign -
+      - name: Build and bundle the Factory Mind companion binary
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path apps/desktop/ext/mstar-factory-mind/Cargo.toml
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          cp apps/desktop/ext/mstar-factory-mind/target/release/mstar-factory-mind "$APP/Contents/MacOS/mstar-factory-mind"
+          chmod 755 "$APP/Contents/MacOS/mstar-factory-mind"
+          codesign --force --deep --sign - "$APP"
       - name: Inspect the packaged host
         run: |
           set -euo pipefail
@@ -146,10 +154,21 @@ jobs:
           if len(icon) < 8 or icon[:4] != b"icns" or struct.unpack(">I", icon[4:8])[0] != len(icon):
               fail("icon.icns", f"{icns}: invalid icns container (size {len(icon)})")
 
-          # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
+          # Exactly two allowlisted Mach-Os: the main executable and the Factory Mind companion. No
+          # Node, dsh or hc binary rides along.
+          main_executable = info.get("CFBundleExecutable")
+          if not isinstance(main_executable, str) or not main_executable:
+              fail("plist.CFBundleExecutable", f"expected a non-empty string, got {main_executable!r}")
+          allowlist = {f"Contents/MacOS/{main_executable}", "Contents/MacOS/mstar-factory-mind"}
           macho = sorted(str(path.relative_to(app)) for path in app.rglob("*") if path.is_file() and is_mach_o(path))
-          if len(macho) != 1:
-              fail("bundle.macho", f"expected exactly 1 Mach-O file, found {len(macho)}: {', '.join(macho) or 'none'}")
+          for forbidden in ("node", "dsh", "hc"):
+              if any(forbidden in Path(entry).name.lower() for entry in macho):
+                  fail("bundle.macho", f"forbidden runtime binary {forbidden!r} in bundle: {', '.join(macho)}")
+          seen = set(macho)
+          if seen != allowlist:
+              extra = sorted(seen - allowlist)
+              missing = sorted(allowlist - seen)
+              fail("bundle.macho", f"expected exactly 2 allowlisted Mach-Os {sorted(allowlist)}, found {len(macho)}: {', '.join(macho) or 'none'} (extra: {', '.join(extra) or 'none'}; missing: {', '.join(missing) or 'none'})")
 
           # The DesignMe MIT notice ships in the app's own bundle, not only in the repository.
           notice = read_bytes("bundle.notice", resources / "nsh/bundle.nshc")

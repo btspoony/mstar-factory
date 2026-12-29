@@ -88,6 +88,13 @@ function fakeNative(overrides: Partial<FactoryExecNativeModule> = {}) {
       ok({ serverKey: "srv_1", origin: "http://127.0.0.1:43123", token: "tok_abc", reused: false }),
     mstarViewServeStop: async () => ok({ stopped: true, count: 1 }),
     mstarViewDecide: async () => ok({ data: { decided: true } }),
+    resolveMcpBinary: async (requestJson: string) => {
+      const req = JSON.parse(requestJson || "{}") as { path?: string };
+      if (req.path !== undefined) {
+        return ok({ path: req.path.endsWith("mstar-factory-mind") ? req.path : null });
+      }
+      return ok({ path: "/opt/bundled/mstar-factory-mind" });
+    },
     listAllHcTerminals: async () =>
       ok({
         machines: [{ name: "local-mini", state: "connected" }],
@@ -337,6 +344,18 @@ test("forwards V2 envelope methods and maps malformed Herdr replies to IO_FAILED
   expect((await port.drainHcEvents({ subscriptionId: "sub_1" })).ok).toBe(true);
   expect((await port.stopHcEvents({ subscriptionId: "sub_1" })).ok).toBe(true);
 
+  expect(await port.resolveMcpBinary?.()).toEqual({
+    ok: true,
+    value: { path: "/opt/bundled/mstar-factory-mind" },
+  });
+  expect(await port.resolveMcpBinary?.({ path: "/opt/override/mstar-factory-mind" })).toEqual({
+    ok: true,
+    value: { path: "/opt/override/mstar-factory-mind" },
+  });
+  expect(await port.resolveMcpBinary?.({ path: "/opt/override/not-it" })).toEqual({
+    ok: true,
+    value: { path: null },
+  });
   const envelopes: readonly [string, () => Promise<{ ok: boolean }>][] = [
     ["getWorker", () => port.getWorker({ address: "t9", expectedFactoryId: "f1" })],
     [

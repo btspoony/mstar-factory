@@ -273,6 +273,58 @@ impl FactoryExec {
     pub async fn mstar_view_decide(request_json: String) -> String {
         off(move || mstar_cli::view_decide(&request_json)).await
     }
+
+    /// Resolves the `mstar-factory-mind` companion binary: an explicit request path is verified,
+    /// otherwise the executable sibling of the running main executable is returned.
+    pub async fn resolve_mcp_binary(request_json: String) -> String {
+        off(move || resolve_mcp_binary(&request_json)).await
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn companion_binary_in(dir: &Path) -> Option<PathBuf> {
+    let candidate = dir.join("mstar-factory-mind");
+    is_executable_file(&candidate).then_some(candidate)
+}
+
+fn resolve_mcp_binary(request_json: &str) -> Outcome {
+    let text = request_json.trim();
+    let map = if text.is_empty() {
+        Map::new()
+    } else {
+        parse_object(request_json)?
+    };
+    if let Some(requested) = optional_str(&map, "path")? {
+        if !is_safe_value(requested) {
+            return Err(Code::InvalidInput);
+        }
+        let path = PathBuf::from(requested);
+        let resolved = is_executable_file(&path).then(|| path.to_string_lossy().into_owned());
+        return Ok(json!({ "path": resolved }));
+    }
+    let resolved = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .and_then(|dir| companion_binary_in(&dir))
+        .map(|path| path.to_string_lossy().into_owned());
+    Ok(json!({ "path": resolved }))
 }
 
 /// Runs one operation off the engine thread and renders its JSON answer.

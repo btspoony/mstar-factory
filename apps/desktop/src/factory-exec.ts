@@ -511,6 +511,14 @@ export interface MstarViewServeStopResult {
   readonly count: number;
 }
 
+export interface ResolveMcpBinaryRequest {
+  readonly path?: string;
+}
+
+export interface ResolvedMcpBinary {
+  readonly path: string | null;
+}
+
 export interface MstarViewDecideRequest {
   readonly repoHandle?: string;
   readonly harnessPath?: string;
@@ -569,6 +577,7 @@ export interface FactoryExecPort {
     request?: MstarViewServeStopRequest,
   ): Promise<FactoryExecResult<MstarViewServeStopResult>>;
   mstarViewDecide?(request: MstarViewDecideRequest): Promise<FactoryExecResult<MstarViewDataResult>>;
+  resolveMcpBinary?(request?: ResolveMcpBinaryRequest): Promise<FactoryExecResult<ResolvedMcpBinary>>;
   listAllHcTerminals?(): Promise<FactoryExecResult<AllHcTerminals>>;
   getHcTerminalDetail?(address: string): Promise<FactoryExecResult<HcTerminalDetail>>;
   herdrFocus?(address: string): Promise<FactoryExecResult<HerdrFocusResult>>;
@@ -621,6 +630,7 @@ export interface FactoryExecNativeModule {
   mstarViewServeStart(requestJson: string): Promise<string>;
   mstarViewServeStop(requestJson: string): Promise<string>;
   mstarViewDecide(requestJson: string): Promise<string>;
+  resolveMcpBinary(requestJson: string): Promise<string>;
   listAllHcTerminals(): Promise<string>;
   getHcTerminalDetail(address: string): Promise<string>;
   herdrFocus(address: string): Promise<string>;
@@ -726,6 +736,7 @@ export function createFactoryExec(options: FactoryExecOptions = {}): LiveFactory
     mstarViewServeStart: (request) => call("mstarViewServeStart", JSON.stringify(request ?? {})),
     mstarViewServeStop: (request) => call("mstarViewServeStop", JSON.stringify(request ?? {})),
     mstarViewDecide: (request) => call("mstarViewDecide", JSON.stringify(request)),
+    resolveMcpBinary: (request) => call("resolveMcpBinary", JSON.stringify(request ?? {})),
     listAllHcTerminals: () => call("listAllHcTerminals"),
     getHcTerminalDetail: (address) => call("getHcTerminalDetail", address),
     herdrFocus: (address) => call("herdrFocus", address),

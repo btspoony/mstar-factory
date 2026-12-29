@@ -26,6 +26,7 @@ async function removeTree(target: string): Promise<void> {
 }
 import type { MindcoreClientPort, MindcoreHandlePort } from "../../../packages/hub/src/mindcore-port.ts";
 import {
+  borrowMindcoreWrite,
   createMindcoreBridge,
   type MindcoreBridgeIo,
   type MindcoreBridgeOptions,
@@ -40,6 +41,8 @@ interface FakeState {
   recordsListCalls: unknown[];
   recallContextCalls: unknown[];
   knowledgeListPageCalls: unknown[];
+  listRetiredKnowledgeCalls: unknown[];
+  knowledgeHistoryCalls: unknown[];
   captureCalls: unknown[];
   reviewCalls: unknown[];
   absorbCalls: unknown[];
@@ -50,6 +53,8 @@ interface FakeState {
   assembleMindFrameCalls: unknown[];
   supersedeKnowledgeCalls: unknown[];
   revokeKnowledgeCalls: unknown[];
+  updateRecordCalls: unknown[];
+  deleteRecordCalls: unknown[];
   reviewOrder: string[];
   accessMode: "read_write" | "shared_sqlite" | "read_only";
 }
@@ -72,6 +77,8 @@ function makeFakeDeps(overrides?: {
     recordsListCalls: [],
     recallContextCalls: [],
     knowledgeListPageCalls: [],
+    listRetiredKnowledgeCalls: [],
+    knowledgeHistoryCalls: [],
     captureCalls: [],
     reviewCalls: [],
     absorbCalls: [],
@@ -82,6 +89,8 @@ function makeFakeDeps(overrides?: {
     assembleMindFrameCalls: [],
     supersedeKnowledgeCalls: [],
     revokeKnowledgeCalls: [],
+    updateRecordCalls: [],
+    deleteRecordCalls: [],
     reviewOrder: [],
     accessMode: "read_write",
   };
@@ -465,9 +474,12 @@ function makeFakeDeps(overrides?: {
             mDelta: 5,
             m2Remain: 6,
           },
+          retrievalReadiness: { lexical: "served", vector: "unavailable", truncated: 2 },
         },
         watermark: input.watermark ?? { v: 1 },
         hostExtKeys: ["correlation_id"],
+        cognition: { carrierEntryId: "carrier-1", version: 4 },
+        facts: [{ entryId: "k-fact", canonicalName: "fact one", body: { text: "fact body" } }],
       };
     },
     async supersedeKnowledge(input) {
@@ -518,6 +530,95 @@ function makeFakeDeps(overrides?: {
           outcomes: [],
         },
         replayed: false,
+      };
+    },
+    async listRetiredKnowledge(limit, cursor) {
+      state.listRetiredKnowledgeCalls.push(
+        cursor === undefined ? { limit } : { limit, cursor },
+      );
+      return {
+        entries: [
+          {
+            entryId: "k-retired",
+            revision: 4,
+            supersededBy: "k-successor",
+            revokedAt: null,
+            entry: {
+              entryId: "k-retired",
+              entryType: "note",
+              canonicalName: "retired note",
+              status: "superseded",
+              revision: 4,
+              body: { text: "retired body" },
+              modules: {},
+              extensions: {},
+            },
+          },
+        ],
+        nextCursor: "retired-cursor-2",
+      };
+    },
+    async knowledgeHistory(entryId) {
+      state.knowledgeHistoryCalls.push(entryId);
+      return {
+        entryId,
+        nodes: [
+          {
+            entryId,
+            revision: 2,
+            supersededBy: "k-successor",
+            revokedAt: null,
+            entry: {
+              entryId,
+              entryType: "note",
+              canonicalName: "history node",
+              status: "superseded",
+              revision: 2,
+              body: { text: "history body" },
+              modules: {},
+              extensions: {},
+            },
+            revisions: [1, 2],
+          },
+        ],
+        cycle: false,
+        truncated: true,
+      };
+    },
+    async updateRecord(input) {
+      state.updateRecordCalls.push(input);
+      return {
+        recordId: input.recordId,
+        revision: input.expectedRevision + 1,
+        receipt: {
+          receiptId: `rcpt-upd-${input.recordId}`,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest: "digest-upd",
+          operation: "memory.records.update",
+          state: "committed",
+          principalId: "hub-admin",
+          mindId: "factory-alpha",
+          createdAt: "2026-12-28T00:00:00Z",
+          completedAt: "2026-12-28T00:00:01Z",
+        },
+      };
+    },
+    async deleteRecord(input) {
+      state.deleteRecordCalls.push(input);
+      return {
+        recordId: input.recordId,
+        tombstoned: true,
+        receipt: {
+          receiptId: `rcpt-del-${input.recordId}`,
+          idempotencyKey: input.idempotencyKey,
+          requestDigest: "digest-del",
+          operation: "memory.records.delete",
+          state: "committed",
+          principalId: "hub-admin",
+          mindId: "factory-alpha",
+          createdAt: "2026-12-28T00:00:00Z",
+          completedAt: "2026-12-28T00:00:01Z",
+        },
       };
     },
     close() {},
@@ -623,6 +724,57 @@ async function openHandle(
 ) {
   return openFromDeps(makeFakeDeps(overrides), options);
 }
+
+test("borrowMindcoreWrite opens read_write, runs the write, and closes even on throw", async () => {
+  const deps = makeFakeDeps();
+  let closed = 0;
+  const native: MindcoreNativeBinding = {
+    async open(options) {
+      const client = await deps.native.open(options);
+      return {
+        ...client,
+        async close() {
+          closed += 1;
+        },
+      };
+    },
+    parseRefusal: (error) => deps.native.parseRefusal(error),
+  };
+  const ok = await borrowMindcoreWrite(
+    {
+      dataDir: "/safe/data",
+      scope: { kind: "hub" },
+      tenant: "mstar",
+      principalId: "hub-admin",
+      io: deps.io,
+      native,
+    },
+    async (client) => client.accessMode(),
+  );
+  expect(ok).toEqual({ ok: true, value: "read_write" });
+  expect(closed).toBe(1);
+  const threw = await borrowMindcoreWrite(
+    {
+      dataDir: "/safe/data",
+      scope: { kind: "hub" },
+      tenant: "mstar",
+      principalId: "hub-admin",
+      io: deps.io,
+      native,
+    },
+    async () => {
+      throw new Error("write failed");
+    },
+  );
+  expect(threw.ok).toBe(false);
+  if (!threw.ok) expect(threw.code).toBe("INTERNAL_ERROR");
+  expect(closed).toBe(2);
+  const modes = deps.state.openCalls.map((call) => {
+    if (typeof call !== "object" || call === null || !("mode" in call)) return undefined;
+    return call.mode;
+  });
+  expect(modes.every((mode) => mode === "read_write")).toBe(true);
+});
 
 test("rejects scope escapes before calling mkdir or MindcoreClient.open", async () => {
   const { state, opened } = await openResult(makeFakeDeps(), { scope: { kind: "factory", factoryId: "../escape" } });
@@ -835,6 +987,245 @@ test("assembleMindFrame forwards fields verbatim and maps frame arrays and flags
   });
   expect(frame.value.watermark).toEqual({ version: 3 });
   expect(frame.value.hostExtKeys).toEqual(["correlation_id"]);
+  expect(frame.value.cognition).toEqual({ carrierEntryId: "carrier-1", version: 4 });
+  expect(frame.value.facts).toEqual([
+    { entryId: "k-fact", canonicalName: "fact one", body: { text: "fact body" } },
+  ]);
+  expect(frame.value.completenessFlags.retrievalReadiness).toEqual({
+    lexical: "served",
+    vector: "unavailable",
+    truncated: 2,
+  });
+});
+
+test("0.4.0: listRetiredKnowledge and knowledgeHistory validate input and map retired/history shapes", async () => {
+  const { state, handle } = await openHandle();
+  for (const badLimit of [0, 513, 1.5, Number.NaN]) {
+    const res = await handle.listRetiredKnowledge?.({ limit: badLimit });
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.listRetiredKnowledgeCalls).toHaveLength(0);
+
+  const defaulted = await handle.listRetiredKnowledge?.();
+  expect(defaulted?.ok).toBe(true);
+  if (!defaulted?.ok) return;
+  expect(state.listRetiredKnowledgeCalls[0]).toEqual({ limit: 64 });
+  expect(defaulted.value).toEqual({
+    entries: [
+      {
+        entryId: "k-retired",
+        revision: 4,
+        supersededBy: "k-successor",
+        revokedAt: null,
+        entry: {
+          entryId: "k-retired",
+          key: "retired note",
+          title: "retired note",
+          content: "retired body",
+          status: "superseded",
+          revision: 4,
+          provenance: undefined,
+          extensions: {},
+        },
+      },
+    ],
+    nextCursor: "retired-cursor-2",
+  });
+
+  const paged = await handle.listRetiredKnowledge?.({ limit: 16, cursor: "cur-r" });
+  expect(paged?.ok).toBe(true);
+  expect(state.listRetiredKnowledgeCalls[1]).toEqual({ limit: 16, cursor: "cur-r" });
+
+  for (const bad of ["", "  "]) {
+    const res = await handle.knowledgeHistory?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.knowledgeHistoryCalls).toHaveLength(0);
+
+  const history = await handle.knowledgeHistory?.("k-retired");
+  expect(history?.ok).toBe(true);
+  if (!history?.ok) return;
+  expect(state.knowledgeHistoryCalls).toEqual(["k-retired"]);
+  expect(history.value).toEqual({
+    entryId: "k-retired",
+    nodes: [
+      {
+        entryId: "k-retired",
+        revision: 2,
+        supersededBy: "k-successor",
+        revokedAt: null,
+        entry: {
+          entryId: "k-retired",
+          key: "history node",
+          title: "history node",
+          content: "history body",
+          status: "superseded",
+          revision: 2,
+          provenance: undefined,
+          extensions: {},
+        },
+        revisions: [1, 2],
+      },
+    ],
+    cycle: false,
+    truncated: true,
+  });
+});
+
+test("0.4.0: updateRecord and deleteRecord validate input, default keys, forward revision, and map results", async () => {
+  const { state, handle } = await openHandle();
+  const badUpdates = [
+    { recordId: " ", expectedRevision: 1, content: "x" },
+    { recordId: "r-1", expectedRevision: -1, content: "x" },
+    { recordId: "r-1", expectedRevision: 1.5, content: "x" },
+    { recordId: "r-1", expectedRevision: Number.NaN, content: "x" },
+    { recordId: "r-1", expectedRevision: 1, content: undefined },
+  ];
+  for (const bad of badUpdates) {
+    const res = await handle.updateRecord?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  const badDeletes = [
+    { recordId: "", expectedRevision: 1 },
+    { recordId: "r-1", expectedRevision: -1 },
+    { recordId: "r-1", expectedRevision: Number.POSITIVE_INFINITY },
+    { recordId: "r-1", expectedRevision: 1, reason: 7 as unknown as string },
+  ];
+  for (const bad of badDeletes) {
+    const res = await handle.deleteRecord?.(bad);
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("INVALID_INPUT");
+  }
+  expect(state.updateRecordCalls).toHaveLength(0);
+  expect(state.deleteRecordCalls).toHaveLength(0);
+
+  const updated = await handle.updateRecord?.({
+    recordId: "r-1",
+    expectedRevision: 3,
+    content: { text: "new content" },
+  });
+  expect(updated?.ok).toBe(true);
+  if (!updated?.ok) return;
+  expect(state.updateRecordCalls[0]).toEqual({
+    idempotencyKey: "update-1",
+    recordId: "r-1",
+    expectedRevision: 3,
+    content: { text: "new content" },
+  });
+  expect(updated.value).toMatchObject({ recordId: "r-1", revision: 4 });
+
+  const updatedExplicit = await handle.updateRecord?.({
+    idempotencyKey: "upd-explicit",
+    recordId: "r-2",
+    expectedRevision: 0,
+    content: "plain",
+  });
+  expect(updatedExplicit?.ok).toBe(true);
+  expect(state.updateRecordCalls[1]).toEqual({
+    idempotencyKey: "upd-explicit",
+    recordId: "r-2",
+    expectedRevision: 0,
+    content: "plain",
+  });
+
+  const deleted = await handle.deleteRecord?.({ recordId: "r-1", expectedRevision: 4 });
+  expect(deleted?.ok).toBe(true);
+  if (!deleted?.ok) return;
+  expect(state.deleteRecordCalls[0]).toEqual({
+    idempotencyKey: "delete-2",
+    recordId: "r-1",
+    expectedRevision: 4,
+  });
+  expect(deleted.value).toMatchObject({ recordId: "r-1", tombstoned: true });
+
+  const deletedWithReason = await handle.deleteRecord?.({
+    idempotencyKey: "del-explicit",
+    recordId: "r-2",
+    expectedRevision: 1,
+    reason: "duplicate",
+  });
+  expect(deletedWithReason?.ok).toBe(true);
+  expect(state.deleteRecordCalls[1]).toEqual({
+    idempotencyKey: "del-explicit",
+    recordId: "r-2",
+    expectedRevision: 1,
+    reason: "duplicate",
+  });
+});
+
+test("0.4.0: maps READ_ONLY_SECONDARY and REVISION_CONFLICT refusals from record writes", async () => {
+  const readOnly = {
+    code: "NOT_AUTHORIZED" as const,
+    message: "secret /Users/alice/store",
+    details: { reason: "READ_ONLY_SECONDARY" },
+  };
+  const { handle: readOnlyHandle } = await openHandle({
+    refusal: readOnly,
+    handleOverrides: {
+      async updateRecord() {
+        throw readOnly;
+      },
+    },
+  });
+  const readOnlyRes = await readOnlyHandle.updateRecord?.({
+    recordId: "r-1",
+    expectedRevision: 1,
+    content: "x",
+  });
+  expect(readOnlyRes?.ok).toBe(false);
+  if (readOnlyRes && !readOnlyRes.ok) {
+    expect(readOnlyRes.code).toBe("READ_ONLY_SECONDARY");
+    expect(readOnlyRes.message).not.toContain("/Users/alice");
+  }
+
+  const conflict = {
+    code: "REVISION_CONFLICT" as const,
+    message: "stale revision",
+  };
+  const { handle: conflictHandle } = await openHandle({
+    refusal: conflict,
+    handleOverrides: {
+      async deleteRecord() {
+        throw conflict;
+      },
+    },
+  });
+  const conflictRes = await conflictHandle.deleteRecord?.({
+    recordId: "r-1",
+    expectedRevision: 1,
+  });
+  expect(conflictRes?.ok).toBe(false);
+  if (conflictRes && !conflictRes.ok) expect(conflictRes.code).toBe("CONFLICT");
+});
+
+test("0.4.0: legacy 0.3.0 native handle without the new methods reports UNAVAILABLE", async () => {
+  const { state, handle } = await openHandle({
+    handleOverrides: {
+      listRetiredKnowledge: undefined,
+      knowledgeHistory: undefined,
+      updateRecord: undefined,
+      deleteRecord: undefined,
+    } as unknown as Partial<MindcoreNativeHandle>,
+  });
+  const retired = await handle.listRetiredKnowledge?.();
+  const history = await handle.knowledgeHistory?.("k-1");
+  const updated = await handle.updateRecord?.({
+    recordId: "r-1",
+    expectedRevision: 1,
+    content: "x",
+  });
+  const deleted = await handle.deleteRecord?.({ recordId: "r-1", expectedRevision: 1 });
+  for (const res of [retired, history, updated, deleted]) {
+    expect(res?.ok).toBe(false);
+    if (res && !res.ok) expect(res.code).toBe("UNAVAILABLE");
+  }
+  expect(state.listRetiredKnowledgeCalls).toHaveLength(0);
+  expect(state.knowledgeHistoryCalls).toHaveLength(0);
+  expect(state.updateRecordCalls).toHaveLength(0);
+  expect(state.deleteRecordCalls).toHaveLength(0);
 });
 
 test("supersedeKnowledge and revokeKnowledge validate input, default keys, and map results", async () => {
@@ -1471,6 +1862,232 @@ async function seedKnowledgeFacts(
   }
   throw new Error(`Ingest ${runId} did not complete within 16 steps`);
 }
+
+test("reached accessMode: default read_only reader stays non-exclusive under a writer, short write borrow releases the writer lock, and concurrent auto clients are not starved", async () => {
+  const base = makeFakeDeps();
+  const baseClient = await base.native.open({
+    authorityRoot: "/safe/data/hub/mind",
+    tenant: "mstar",
+    principalId: "seed",
+    mode: "read_write",
+  });
+  let writerHeld = false;
+  let writerCloses = 0;
+  const clientFor = (mode: "read_write" | "shared_sqlite" | "read_only"): MindcoreNativeClient => ({
+    ...baseClient,
+    accessMode: () => mode,
+    close: async () => {
+      if (mode === "read_write") {
+        writerHeld = false;
+        writerCloses += 1;
+      }
+    },
+  });
+  const openModes: Array<string | null | undefined> = [];
+  const native: MindcoreNativeBinding = {
+    async open(options) {
+      openModes.push(options.mode);
+      const requested = options.mode ?? "read_write";
+      if (requested === "read_only") return clientFor("read_only");
+      if (requested === "auto") {
+        if (writerHeld) return clientFor("shared_sqlite");
+        writerHeld = true;
+        return clientFor("read_write");
+      }
+      if (writerHeld) throw { code: "STORE_ALREADY_OPEN", message: "writer locked" };
+      writerHeld = true;
+      return clientFor("read_write");
+    },
+    parseRefusal: (error) => base.native.parseRefusal(error),
+  };
+  const options = {
+    dataDir: "/safe/data",
+    scope: { kind: "hub" as const },
+    tenant: "mstar",
+    principalId: "hub-chief",
+    io: base.io,
+    native,
+  };
+
+  // External writer holds the exclusive lock while the desktop default read_only opens.
+  const writer = await createMindcoreBridge({ ...options, mode: "read_write" });
+  expect(writer.ok).toBe(true);
+  if (!writer.ok) return;
+  expect(writer.value.accessMode()).toBe("read_write");
+
+  const desktop = await createMindcoreBridge({ ...options, mode: "read_only" });
+  expect(desktop.ok).toBe(true);
+  if (!desktop.ok) return;
+  expect(desktop.value.accessMode()).toBe("read_only");
+  const readOpened = await desktop.value.openMind("factory-alpha");
+  expect(readOpened.ok).toBe(true);
+  if (!readOpened.ok) return;
+  expect((await readOpened.value.recallContext({ query: "rule" })).ok).toBe(true);
+  expect((await readOpened.value.listProfileRecords({ limit: 10 })).ok).toBe(true);
+  expect((await writer.value.close()).ok).toBe(true);
+  expect(writerCloses).toBe(1);
+  expect(writerHeld).toBe(false);
+
+  // Management write borrow reaches read_write and releases the writer lock on close.
+  const borrowed = await borrowMindcoreWrite(options, async (client) => client.accessMode());
+  expect(borrowed).toEqual({ ok: true, value: "read_write" });
+  expect(writerHeld).toBe(false);
+
+  // A fresh auto open after the borrow reaches read_write (lock released).
+  const auto = await createMindcoreBridge({ ...options, mode: "auto" });
+  expect(auto.ok).toBe(true);
+  if (!auto.ok) return;
+  expect(auto.value.accessMode()).toBe("read_write");
+
+  // Two concurrent auto clients while the desktop default reader runs fall back to
+  // shared_sqlite, never read_only, and allowed operations never report READ_ONLY_SECONDARY.
+  const [autoA, autoB] = await Promise.all([
+    createMindcoreBridge({ ...options, mode: "auto", principalId: "auto-a" }),
+    createMindcoreBridge({ ...options, mode: "auto", principalId: "auto-b" }),
+  ]);
+  expect(autoA.ok).toBe(true);
+  expect(autoB.ok).toBe(true);
+  if (!autoA.ok || !autoB.ok) return;
+  expect(autoA.value.accessMode()).toBe("shared_sqlite");
+  expect(autoB.value.accessMode()).toBe("shared_sqlite");
+  for (const client of [autoA.value, autoB.value]) {
+    const opened = await client.openMind("factory-alpha");
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) continue;
+    const recalled = await opened.value.recallContext({ query: "rule" });
+    expect(recalled.ok).toBe(true);
+    if (!recalled.ok) expect(recalled.code).not.toBe("READ_ONLY_SECONDARY");
+    const captured = await opened.value.capture({ content: "concurrent auto capture" });
+    expect(captured.ok).toBe(true);
+    if (!captured.ok) expect(captured.code).not.toBe("READ_ONLY_SECONDARY");
+  }
+  await autoB.value.close();
+  await autoA.value.close();
+  await auto.value.close();
+  await desktop.value.close();
+  expect(openModes).toContain("read_only");
+  expect(openModes).toContain("read_write");
+  expect(openModes).toContain("auto");
+});
+
+test("live reached accessMode: default read_only stays non-exclusive under a writer, short write borrow releases the lock, and concurrent auto opens avoid READ_ONLY_SECONDARY (skipped when process.dataDir is null)", async () => {
+  if (process.dataDir === null) {
+    console.log("SKIP live mindcore-nshm reached accessMode test: process.dataDir is null");
+    return;
+  }
+
+  const testRoot = liveRoot(process.dataDir, "reached-mode");
+  const openLive = (mode: "read_write" | "read_only" | "auto", principalId: string) =>
+    createMindcoreBridge({
+      dataDir: testRoot,
+      scope: { kind: "hub" },
+      tenant: "reached-test",
+      principalId,
+      mode,
+    });
+  try {
+    const seeded = await borrowMindcoreWrite(
+      {
+        dataDir: testRoot,
+        scope: { kind: "hub" },
+        tenant: "reached-test",
+        principalId: "seed-admin",
+      },
+      async (client) => {
+        const created = await client.createMind({ mindId: "reach-mind", label: "Reached Mode Mind" });
+        expect(created.ok).toBe(true);
+        const saved = await client.saveProfile("reach-mind", {
+          name: "Reached Mode Mind",
+          tags: ["reached"],
+          description: "reached-state access mode",
+          aliases: [],
+        });
+        expect(saved.ok).toBe(true);
+        return client.accessMode();
+      },
+    );
+    expect(seeded).toEqual({ ok: true, value: "read_write" });
+
+    const writer = await openLive("read_write", "external-writer");
+    expect(writer.ok).toBe(true);
+    if (!writer.ok) return;
+    try {
+      expect(writer.value.accessMode()).toBe("read_write");
+      const desktop = await openLive("read_only", "hub-chief");
+      expect(desktop.ok).toBe(true);
+      if (!desktop.ok) return;
+      try {
+        expect(desktop.value.accessMode()).toBe("read_only");
+        const readOpened = await desktop.value.openMind("reach-mind");
+        expect(readOpened.ok).toBe(true);
+        if (!readOpened.ok) return;
+        const recalled = await readOpened.value.recallContext({ query: "reached" });
+        expect(recalled.ok).toBe(true);
+        if (!recalled.ok) expect(recalled.code).not.toBe("READ_ONLY_SECONDARY");
+        const listed = await readOpened.value.listProfileRecords({ limit: 10 });
+        expect(listed.ok).toBe(true);
+        if (!listed.ok) expect(listed.code).not.toBe("READ_ONLY_SECONDARY");
+        expect((await readOpened.value.close()).ok).toBe(true);
+      } finally {
+        expect((await desktop.value.close()).ok).toBe(true);
+      }
+    } finally {
+      expect((await writer.value.close()).ok).toBe(true);
+    }
+
+    const borrowed = await borrowMindcoreWrite(
+      {
+        dataDir: testRoot,
+        scope: { kind: "hub" },
+        tenant: "reached-test",
+        principalId: "hub-chief",
+      },
+      async (client) => client.accessMode(),
+    );
+    expect(borrowed).toEqual({ ok: true, value: "read_write" });
+
+    const auto = await openLive("auto", "external-auto");
+    expect(auto.ok).toBe(true);
+    if (!auto.ok) return;
+    try {
+      expect(auto.value.accessMode()).toBe("read_write");
+      const desktopReader = await openLive("read_only", "hub-chief");
+      expect(desktopReader.ok).toBe(true);
+      if (!desktopReader.ok) return;
+      try {
+        expect(desktopReader.value.accessMode()).toBe("read_only");
+        const [autoA, autoB] = await Promise.all([
+          openLive("auto", "external-auto-a"),
+          openLive("auto", "external-auto-b"),
+        ]);
+        expect(autoA.ok).toBe(true);
+        expect(autoB.ok).toBe(true);
+        if (!autoA.ok || !autoB.ok) return;
+        try {
+          for (const client of [autoA.value, autoB.value]) {
+            expect(client.accessMode()).not.toBe("read_only");
+            const opened = await client.openMind("reach-mind");
+            expect(opened.ok).toBe(true);
+            if (!opened.ok) continue;
+            const recalled = await opened.value.recallContext({ query: "reached" });
+            expect(recalled.ok).toBe(true);
+            if (!recalled.ok) expect(recalled.code).not.toBe("READ_ONLY_SECONDARY");
+            expect((await opened.value.close()).ok).toBe(true);
+          }
+        } finally {
+          expect((await autoB.value.close()).ok).toBe(true);
+          expect((await autoA.value.close()).ok).toBe(true);
+        }
+      } finally {
+        expect((await desktopReader.value.close()).ok).toBe(true);
+      }
+    } finally {
+      expect((await auto.value.close()).ok).toBe(true);
+    }
+  } finally {
+    await removeTree(testRoot);
+  }
+});
 
 test("live mindcore-nshm wire contract round-trip (skipped when process.dataDir is null)", async () => {
   if (process.dataDir === null) {
