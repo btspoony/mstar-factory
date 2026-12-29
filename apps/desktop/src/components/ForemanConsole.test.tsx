@@ -2598,6 +2598,79 @@ test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → deli
   expectCleanCopy(app.texts());
 });
 
+test("QC2-W-003 stale same-card attempt completion after re-selecting hold discards approve feedback and resolution", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-same-card");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  const ackLogHas = (tag: string) => app.texts("id:probe-collab-log").join(" ").includes(tag);
+  const expectHoldStillPending = async () => {
+    await app.waitUntil(
+      () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+      { timeout: 10000 },
+    );
+    expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("false");
+    expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+    expect(app.shows("id:l2-feedback-dec-l2-loop")).toBe(false);
+    expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
+    expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
+    expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  };
+
+  // Failure path: approve confirm in flight, owner re-selects hold, approve ack fails late.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => ackLogHas("ack:dec-l2-loop:approve:outbox:actor-ops#1"), { timeout: 10000 });
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-l2-ack-fail");
+  await app.waitUntil(() => ackLogHas("ack-settled:approve#1"), { timeout: 10000 });
+  await expectHoldStillPending();
+
+  // Success path: start approve confirm again, re-select hold, then approve ack succeeds late.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked === "true"
+      && app.enabled("id:l2-confirm-dec-l2-loop"),
+    { timeout: 10000 },
+  );
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => ackLogHas("ack:dec-l2-loop:approve:outbox:actor-ops#2"), { timeout: 10000 });
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(() => ackLogHas("ack-settled:approve#2"), { timeout: 10000 });
+  await expectHoldStillPending();
+
+  // A subsequent hold confirmation uses the latest selection and resolves the card normally.
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => ackLogHas("ack:dec-l2-loop:hold:outbox:actor-ops#3"), { timeout: 10000 });
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(() => app.shows("id:l2-record-dec-l2-loop"), { timeout: 10000 });
+  expect(app.texts("id:l2-record-dec-l2-loop").join("")).toContain("暂缓发布");
+  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+});
+
 test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and independent warning without retry-send", async () => {
   const app = await openWide();
   await app.press("id:harness-l2-view-warn");

@@ -742,6 +742,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const l2Selections = signal<Readonly<Record<string, string | null>>>({});
   const l2Resolved = signal<Readonly<Record<string, L2ResolvedRecord>>>({});
   const l2Delivery = signal<Readonly<Record<string, L2DeliveryFeedback>>>({});
+  // Per-card monotonic token: bumped on re-selection and on each new attempt start.
+  const l2AttemptRevisions = new Map<string, number>();
+  let l2AttemptRevisionSeq = 0;
+  const bumpL2AttemptRevision = (cardId: string): number => {
+    l2AttemptRevisionSeq += 1;
+    l2AttemptRevisions.set(cardId, l2AttemptRevisionSeq);
+    return l2AttemptRevisionSeq;
+  };
   const sceneDecisionArchive = new Map<string, SceneDecisionIR>();
   const dispatchReceipt = signal<DispatchReceiptView | null>(null);
   const highlightedL2Id = signal<string | null>(null);
@@ -1182,6 +1190,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       sceneSnapshot.set(null);
       sceneDecisionArchive.clear();
       l2Delivery.set({});
+      l2AttemptRevisions.clear();
       dispatchReceipt.set(null);
       externalInspectedNode.set(null);
       externalTerminalTail.set(null);
@@ -2262,6 +2271,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const selectL2Option = (cardId: string, optionId: string): void => {
+    bumpL2AttemptRevision(cardId);
     const next = selectL2OptionState(l2Selections(), l2Delivery(), cardId, optionId);
     l2Selections.set(next.selections);
     l2Delivery.set(next.delivery);
@@ -2271,6 +2281,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const hub = props.hub;
     const card = l2Cards().find((item) => item.id === cardId);
     if (hub === null || card === undefined) return;
+    const attemptRevision = bumpL2AttemptRevision(cardId);
 
     const attempt = await runL2ConfirmationAttempt({
       card,
@@ -2281,7 +2292,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       onRecordedMessage: (message) => inspectorActionNotice.set(message),
       isStale: () => disposed || props.hub !== hub,
     });
-    if (attempt === null || disposed || props.hub !== hub) return;
+    if (
+      attempt === null ||
+      disposed ||
+      props.hub !== hub ||
+      l2AttemptRevisions.get(cardId) !== attemptRevision
+    ) return;
 
     l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
     if (attempt.outcome.acknowledged) {

@@ -64,10 +64,16 @@ const collabLog = signal<readonly string[]>([]);
 const adoptedAliases = new Set<string>();
 let collabHcLabelSync = true;
 
+type SameCardAckReceipt = {
+  ok: boolean; acknowledged: boolean; deliveredToOrche: boolean; deliveryCode?: string; message: string;
+};
+const sameCardAckResolvers: Array<(value: SameCardAckReceipt) => void> = [];
+
 function resetCollabState(): void {
   collabLog.set([]);
   adoptedAliases.clear();
   collabHcLabelSync = true;
+  sameCardAckResolvers.length = 0;
 }
 const prefixExternalActor = {
   id: "external:local:term-mid/wk-1",
@@ -533,7 +539,7 @@ function createFakeHub(options?: {
   readonly withV08ThemeSnapshot?: boolean;
   readonly withMultiRepoLaunch?: boolean;
   readonly withL2LoopSnapshot?: boolean;
-  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered";
+  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred";
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -1167,7 +1173,10 @@ function createFakeHub(options?: {
       decisions: [{
         id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
         title: "确认发布窗口拍板", summary: "是否按方案发布",
-        options: [{ id: "approve", label: "同意发布" }], createdMs: P2_CONSOLE_NOW,
+        options: options.l2LoopScenario === "same-card-deferred"
+          ? [{ id: "approve", label: "同意发布" }, { id: "hold", label: "暂缓发布" }]
+          : [{ id: "approve", label: "同意发布" }],
+        createdMs: P2_CONSOLE_NOW,
         source: "outbox", targetAlias: "ops-lead", bundleId: "bundle-exact-1", key: "release-key", revision: 2,
       }],
       memories: [],
@@ -1401,6 +1410,19 @@ function createFakeHub(options?: {
           ...collabLog(),
           `ack:${input.decisionId}:${input.optionId}:${input.source}:${input.targetActorId ?? "none"}#${l2AckCallCount}`,
         ]);
+        if (options.l2LoopScenario === "same-card-deferred") {
+          const ackSeq = l2AckCallCount;
+          // App lib target is ES2023, so Promise.withResolvers is unavailable.
+          let resolve!: (value: SameCardAckReceipt) => void;
+          const deferred = new Promise<SameCardAckReceipt>((res) => { resolve = res; });
+          sameCardAckResolvers.push(resolve);
+          const receipt = await deferred;
+          // Emit after microtask continuations of this attempt have had a chance to run.
+          setTimeout(() => {
+            collabLog.set([...collabLog(), `ack-settled:${input.optionId}#${ackSeq}`]);
+          }, 0);
+          return receipt;
+        }
         if (options.l2LoopScenario === "view-fail-delivered") {
           return {
             ok: false, acknowledged: true, deliveredToOrche: true,
@@ -1699,6 +1721,23 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-multi-repo-launch", label: "多工", onPress: () => switchHub({ withMultiRepoLaunch: true }) },
   { testID: "harness-l2-ack-retry", label: "拍重", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "deferred-retry" }) },
   { testID: "harness-l2-view-warn", label: "拍警", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "view-fail-delivered" }) },
+  { testID: "harness-l2-same-card", label: "同卡", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "same-card-deferred" }) },
+  {
+    testID: "harness-l2-ack-fail", label: "败回",
+    onPress: () => {
+      sameCardAckResolvers.shift()?.({
+        ok: false, acknowledged: false, deliveredToOrche: false, deliveryCode: "IO_FAILED", message: "回流消息发送失败",
+      });
+    },
+  },
+  {
+    testID: "harness-l2-ack-ok", label: "成回",
+    onPress: () => {
+      sameCardAckResolvers.shift()?.({
+        ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达",
+      });
+    },
+  },
   {
     testID: "harness-emit-collab", label: "协",
     onPress: () => {
