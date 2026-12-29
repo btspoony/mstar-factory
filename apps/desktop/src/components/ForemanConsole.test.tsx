@@ -2958,6 +2958,11 @@ test("QC2-W-004 overlapping same-card confirm after View write completion during
       && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
     { timeout: 10000 },
   );
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("") === "改选尚未确认，请重新确认最新选项。",
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:hub-composer-status").join("")).not.toContain("确认处理中，请稍候");
   expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
 
   await app.press("id:l2-confirm-dec-l2-loop");

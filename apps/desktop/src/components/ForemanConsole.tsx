@@ -2320,6 +2320,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (revisionMismatch && attempt?.persistedStale !== true) {
         // A cancelled attempt may still have settled an in-flight write upstream; adopt server state.
         await loadSnapshot(hub, isDisposed);
+        if (!disposed && props.hub === hub) {
+          if (composerStatus() === "确认处理中，请稍候") composerStatus.set("改选尚未确认，请重新确认最新选项。");
+          if (inspectorActionNotice() === "确认处理中，请稍候") inspectorActionNotice.set("改选尚未确认，请重新确认最新选项。");
+        }
         return;
       }
       if (attempt === null) return;
