@@ -896,6 +896,58 @@ test("the default client forwards sanitized discovery failure reason categories"
   const view = await createAgentsHubClient(openHub).discover();
   expect(view.probeFailedReasons).toEqual([{ entry: "claude", reason: "probe_timeout" }]);
   expect(view.untrustedReasons).toEqual([{ entry: "dsh", reason: "untrusted_executable" }]);
+
+  const openHubWithTrust = fakeOpenHub({
+    runtimes: [],
+    notInstalled: [],
+    untrusted: ["dsh"],
+    probeFailed: [],
+    untrustedReasons: [
+      { entry: "dsh", reason: "untrusted_executable", trustReason: "world_writable" },
+    ],
+    adaptations: [],
+  });
+  const withTrust = await createAgentsHubClient(openHubWithTrust).discover();
+  expect(withTrust.untrustedReasons).toEqual([
+    { entry: "dsh", reason: "untrusted_executable", trustReason: "world_writable" },
+  ]);
+});
+
+test("discovery-untrusted engines carry trustReason and show fixed safe guidance without leaking host details", async () => {
+  const withTrust = await readyJourney({
+    discover: async () =>
+      discovery({
+        untrusted: ["dsh"],
+        untrustedReasons: [
+          { entry: "dsh", reason: "untrusted_executable", trustReason: "world_writable" },
+        ],
+      }),
+  });
+  expect(withTrust.journey.state().choices[0]).toMatchObject({
+    label: "DeepSeek Harness",
+    state: "untrusted",
+    status: "未通过信任",
+  });
+  expect(withTrust.journey.state().guide?.title).toContain("DeepSeek Harness");
+  expect(withTrust.journey.state().guide?.steps.map((step) => step.detail)).toContain(
+    "该引擎入口对其他用户可写，请收紧写权限，仅保留当前用户可写。",
+  );
+  expect(withTrust.journey.state().guide?.steps).toHaveLength(3);
+  expect(withTrust.fake.calls.probes).toHaveLength(0);
+  const copy = userFacingCopy(withTrust.journey.state());
+  expect(copy).not.toContain("/Users/");
+  expect(copy).not.toContain("4242");
+  expect(copy).not.toContain(".secret");
+
+  const withoutTrust = await readyJourney({
+    discover: async () =>
+      discovery({
+        untrusted: ["dsh"],
+        untrustedReasons: [{ entry: "dsh", reason: "untrusted_executable" }],
+      }),
+  });
+  expect(withoutTrust.journey.state().choices[0]).toMatchObject({ state: "untrusted" });
+  expect(withoutTrust.journey.state().guide?.steps).toHaveLength(2);
 });
 
 test("HANDLE_CLOSED from a disposed hub or session maps cleanly to probe failure", async () => {

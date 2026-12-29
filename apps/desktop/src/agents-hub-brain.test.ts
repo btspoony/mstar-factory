@@ -224,6 +224,7 @@ function fakeSession(options: FakeSessionOptions = {}): FakeSession {
 interface FakeHubOptions {
   readonly discovery?: () => Promise<DiscoveryView>;
   readonly probeFor?: (runtime: RuntimeView, profile: SessionProfileView) => Promise<ProbeView>;
+  readonly findRuntime?: (entry: string) => Promise<RuntimeView | null>;
   readonly openSession?: (
     runtime: RuntimeView,
     contract: ContractView,
@@ -237,6 +238,7 @@ interface FakeHub {
     readonly discover: () => number;
     readonly discoverOptions: (DiscoveryOptionsView | null | undefined)[];
     readonly probeFor: { runtime: RuntimeView; profile: SessionProfileView }[];
+    readonly findRuntime: string[];
     readonly openSession: { runtime: RuntimeView; contract: ContractView }[];
     readonly listModels: RuntimeView[];
   };
@@ -246,6 +248,7 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
   let discoverCount = 0;
   const discoverOptions: (DiscoveryOptionsView | null | undefined)[] = [];
   const probeCalls: { runtime: RuntimeView; profile: SessionProfileView }[] = [];
+  const findCalls: string[] = [];
   const openCalls: { runtime: RuntimeView; contract: ContractView }[] = [];
   const listCalls: RuntimeView[] = [];
   const hub: AgentsHubBrainHub = {
@@ -259,6 +262,14 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
       if (options.probeFor) return await options.probeFor(runtime, profile);
       return { profile } as ProbeView;
     },
+    ...(options.findRuntime
+      ? {
+          async findRuntime(entry: string) {
+            findCalls.push(entry);
+            return await options.findRuntime!(entry);
+          },
+        }
+      : {}),
     async openSession(runtime, contract) {
       openCalls.push({ runtime, contract });
       if (options.openSession) return await options.openSession(runtime, contract);
@@ -276,6 +287,7 @@ function fakeHub(options: FakeHubOptions = {}): FakeHub {
       discover: () => discoverCount,
       discoverOptions,
       probeFor: probeCalls,
+      findRuntime: findCalls,
       openSession: openCalls,
       listModels: listCalls,
     },
@@ -702,6 +714,61 @@ test("probe, openSession and listModels lazily discover agentic runtimes once", 
   expect(models.ok).toBe(true);
   expect(fake.calls.discover()).toBe(1);
   expect(fake.calls.listModels[0]).toEqual({ handle, entry });
+});
+
+test("findRuntime hits without discover and caches the runtime", async () => {
+  const entry = "omp";
+  const handle = `rt_${"e".repeat(32)}`;
+  const fake = fakeHub({
+    findRuntime: async (queried) => (queried === entry ? { handle, entry } : null),
+  });
+  const port = createAgentsHubBrainPort(fake.hub, {
+    mkdir: async () => {},
+  });
+  const target = { id: entry, executable: entry };
+
+  expect(await port.probe(target)).toEqual({ ok: true, value: undefined });
+  expect(fake.calls.findRuntime).toEqual([entry]);
+  expect(fake.calls.discover()).toBe(0);
+  expect(fake.calls.probeFor[0]?.runtime).toEqual({ handle, entry });
+
+  const opened = await port.openSession({ target, reasoningBudget: "low" });
+  expect(opened.ok).toBe(true);
+  expect(fake.calls.findRuntime).toEqual([entry]);
+  expect(fake.calls.discover()).toBe(0);
+  expect(fake.calls.openSession[0]?.runtime).toEqual({ handle, entry });
+  expect(fake.calls.openSession[0]?.contract).toEqual({ profile: "agentic", reasoningEffort: "low" });
+});
+
+test("findRuntime null or throw falls back to discovery", async () => {
+  const nullFake = fakeHub({
+    findRuntime: async () => null,
+    discovery: async () => agenticDiscovery(),
+  });
+  const nullPort = createAgentsHubBrainPort(nullFake.hub);
+  expect(await nullPort.probe(TARGET)).toEqual({ ok: true, value: undefined });
+  expect(nullFake.calls.findRuntime).toEqual([ENTRY]);
+  expect(nullFake.calls.discover()).toBe(1);
+
+  const throwingFake = fakeHub({
+    findRuntime: async () => {
+      throw new Error("fixture lookup failure");
+    },
+    discovery: async () => agenticDiscovery(),
+  });
+  const throwingPort = createAgentsHubBrainPort(throwingFake.hub);
+  expect(await throwingPort.probe(TARGET)).toEqual({ ok: true, value: undefined });
+  expect(throwingFake.calls.findRuntime).toEqual([ENTRY]);
+  expect(throwingFake.calls.discover()).toBe(1);
+});
+
+test("legacy hub doubles without findRuntime keep lazy discovery behavior", async () => {
+  const fake = fakeHub({ discovery: async () => agenticDiscovery() });
+  expect("findRuntime" in fake.hub).toBe(false);
+  const port = createAgentsHubBrainPort(fake.hub);
+  expect(await port.probe(TARGET)).toEqual({ ok: true, value: undefined });
+  expect(fake.calls.discover()).toBe(1);
+  expect(fake.calls.findRuntime).toHaveLength(0);
 });
 
 test("lazy lookups share discovery, refuse unknown targets, and map discovery failures", async () => {
@@ -1547,10 +1614,28 @@ test("createDefaultHandoffCompactor requests low reasoning effort through the ag
     compactionRequest({ transcript: "Round 1 transcript." }),
   );
   expect(result).toBe("COMPACTED-HEADER");
-  expect(fake.calls.listModels).toHaveLength(1);
+  expect(fake.calls.listModels).toHaveLength(0);
   expect(fake.calls.openSession).toHaveLength(1);
+  expect(fake.calls.openSession[0]?.contract).toEqual({
+    profile: "agentic",
+    reasoningEffort: "low",
+  });
+});
+
+test("openSession keeps explicit model with reasoningBudget in model.reasoningEffort", async () => {
+  const fake = fakeHub();
+  const port = createAgentsHubBrainPort(fake.hub);
+  expect((await port.discover()).ok).toBe(true);
+  const opened = await port.openSession({
+    target: TARGET,
+    model: { modelId: "claude-x", provider: "anthropic" },
+    reasoningBudget: "low",
+  });
+  expect(opened.ok).toBe(true);
+  expect(fake.calls.listModels).toHaveLength(0);
   expect(fake.calls.openSession[0]?.contract).toEqual({
     profile: "agentic",
     model: { modelId: "claude-x", provider: "anthropic", reasoningEffort: "low" },
   });
+  expect("reasoningEffort" in (fake.calls.openSession[0]?.contract ?? {})).toBe(false);
 });

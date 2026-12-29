@@ -2,6 +2,7 @@ import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type {
   ContractView,
+  DiscoveryFailureView,
   FrameView,
   ProfileBindingView,
   ReclaimProofView,
@@ -89,7 +90,7 @@ test(
   TARGET_TIMEOUT_MS,
 );
 
-test("the real 0.5.1 agents-hub surface exposes new contract/profile fields, recovery and trust enums, and static refusal helpers", () => {
+test("the real 0.5.4 agents-hub surface exposes contract/profile fields, recovery and trust enums, 0.5.3/0.5.4 additive surfaces, and static refusal helpers", async () => {
   const contract: ContractView = {
     profile: "agentic",
     approvalTimeoutMs: 5_000,
@@ -104,6 +105,26 @@ test("the real 0.5.1 agents-hub surface exposes new contract/profile fields, rec
   expect(contract.persistSession).toBe(true);
   expect(nullableContract.approvalTimeoutMs).toBe(null);
   expect(nullableContract.persistSession).toBe(null);
+
+  const effortContract: ContractView = { profile: "agentic", reasoningEffort: "low" };
+  const nullableEffortContract: ContractView = { profile: "agentic", reasoningEffort: null };
+  expect(effortContract.reasoningEffort).toBe("low");
+  expect(nullableEffortContract.reasoningEffort).toBe(null);
+
+  const trustFailure: DiscoveryFailureView = {
+    entry: "x",
+    reason: "untrusted_executable",
+    trustReason: "world_writable",
+  };
+  const omittedTrustFailure: DiscoveryFailureView = { entry: "x", reason: "untrusted_executable" };
+  const nullTrustFailure: DiscoveryFailureView = {
+    entry: "x",
+    reason: "untrusted_executable",
+    trustReason: null,
+  };
+  expect(trustFailure.trustReason).toBe("world_writable");
+  expect(omittedTrustFailure.trustReason).toBeUndefined();
+  expect(nullTrustFailure.trustReason).toBe(null);
 
   const binding: ProfileBindingView = {} as ProfileBindingView;
   const capabilityFlags: (boolean | null | undefined)[] = [
@@ -165,4 +186,12 @@ test("the real 0.5.1 agents-hub surface exposes new contract/profile fields, rec
   expect(AgentsHub.refusalTrustReason(new Error("x"))).toBe(null);
   expect(AgentsHub.refusalRetryable(new Error("x"))).toBe(false);
   expect(AgentsHub.refusalRecoveryClass(new Error("x"))).toBe("permanent");
+
+  const hub = await AgentsHub.open({ cwd: resolve(".") });
+  try {
+    expect(typeof hub.findRuntime).toBe("function");
+    expect(await hub.findRuntime("agents-hub-054-absent")).toBe(null);
+  } finally {
+    await hub.close();
+  }
 });
