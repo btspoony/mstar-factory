@@ -541,7 +541,7 @@ function createFakeHub(options?: {
   readonly withV08ThemeSnapshot?: boolean;
   readonly withMultiRepoLaunch?: boolean;
   readonly withL2LoopSnapshot?: boolean;
-  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred" | "stale-persist-view";
+  readonly l2LoopScenario?: "deferred-retry" | "view-fail-delivered" | "same-card-deferred" | "stale-persist-view" | "overlap-persist";
 }): SingleProcessHub {
   const bus = createBus();
   const factories: Factory[] = [];
@@ -1178,7 +1178,7 @@ function createFakeHub(options?: {
         decisions: settled ? [] : [{
           id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
           title: "确认发布窗口拍板", summary: "是否按方案发布",
-          options: options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "stale-persist-view"
+          options: options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist"
             ? [{ id: "approve", label: "同意发布" }, { id: "hold", label: "暂缓发布" }]
             : [{ id: "approve", label: "同意发布" }],
           createdMs: P2_CONSOLE_NOW,
@@ -1416,7 +1416,7 @@ function createFakeHub(options?: {
           ...collabLog(),
           `ack:${input.decisionId}:${input.optionId}:${input.source}:${input.targetActorId ?? "none"}#${l2AckCallCount}`,
         ]);
-        if (options.l2LoopScenario === "same-card-deferred") {
+        if (options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "overlap-persist") {
           const ackSeq = l2AckCallCount;
           // App lib target is ES2023, so Promise.withResolvers is unavailable.
           let resolve!: (value: SameCardAckReceipt) => void;
@@ -1459,9 +1459,9 @@ function createFakeHub(options?: {
           collabLog.set([
             ...collabLog(),
             `view-decide:${request.bundle}:${String(request.humanConfirmed)}:${String(request.source)}`,
-            ...(options.l2LoopScenario === "stale-persist-view" ? [`view-option:${request.option}`] : []),
+            ...(options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist" ? [`view-option:${request.option}`] : []),
           ]);
-          if (options.l2LoopScenario === "stale-persist-view") {
+          if (options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist") {
             return new Promise<{ ok: true; data: { recorded: boolean } }>((resolve) => {
               releaseStalePersistView = () => resolve({ ok: true, data: { recorded: true } });
             });
@@ -1740,6 +1740,7 @@ const HARNESS_BUTTONS: readonly {
   { testID: "harness-l2-view-warn", label: "拍警", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "view-fail-delivered" }) },
   { testID: "harness-l2-same-card", label: "同卡", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "same-card-deferred" }) },
   { testID: "harness-l2-stale-persist", label: "滞写", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "stale-persist-view" }) },
+  { testID: "harness-l2-overlap-persist", label: "重确", onPress: () => switchHub({ withL2LoopSnapshot: true, l2LoopScenario: "overlap-persist" }) },
   {
     testID: "harness-l2-release-view", label: "放写",
     onPress: () => {

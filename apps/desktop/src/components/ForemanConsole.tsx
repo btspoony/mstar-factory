@@ -754,6 +754,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const l2Delivery = signal<Readonly<Record<string, L2DeliveryFeedback>>>({});
   // Per-card monotonic token: bumped on re-selection and on each new attempt start.
   const l2AttemptRevisions = new Map<string, number>();
+  // Serializes same-card View write + ack so overlapping attempts cannot settle out of order.
+  const l2InFlightAttempts = new Set<string>();
   let l2AttemptRevisionSeq = 0;
   const bumpL2AttemptRevision = (cardId: string): number => {
     l2AttemptRevisionSeq += 1;
@@ -2291,84 +2293,94 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const hub = props.hub;
     const card = l2Cards().find((item) => item.id === cardId);
     if (hub === null || card === undefined) return;
-    const attemptRevision = bumpL2AttemptRevision(cardId);
-    const isAttemptStale = (): boolean =>
-      disposed || props.hub !== hub || l2AttemptRevisions.get(cardId) !== attemptRevision;
-
-    const attempt = await runL2ConfirmationAttempt({
-      card,
-      ...(optionOverride !== undefined ? { optionOverride } : {}),
-      selection: l2Selections()[cardId] ?? null,
-      recordDecision: (request) => activePorts().mstarView.recordDecision(request),
-      hub: hub as unknown as Parameters<typeof executeL2Confirmation>[0],
-      onRecordedMessage: (message) => {
-        if (!isAttemptStale()) inspectorActionNotice.set(message);
-      },
-      isStale: isAttemptStale,
-    });
-    if (disposed || props.hub !== hub) return;
-    const revisionMismatch = l2AttemptRevisions.get(cardId) !== attemptRevision;
-    if (revisionMismatch && attempt?.persistedStale !== true) {
-      // A cancelled attempt may still have settled an in-flight write upstream; adopt server state.
-      await loadSnapshot(hub, isDisposed);
+    if (l2InFlightAttempts.has(cardId)) {
+      composerStatus.set("确认处理中，请稍候");
+      inspectorActionNotice.set("确认处理中，请稍候");
       return;
     }
-    if (attempt === null) return;
+    l2InFlightAttempts.add(cardId);
+    try {
+      const attemptRevision = bumpL2AttemptRevision(cardId);
+      const isAttemptStale = (): boolean =>
+        disposed || props.hub !== hub || l2AttemptRevisions.get(cardId) !== attemptRevision;
 
-    const persistedLabel = attempt.persistedStale
-      ? (card.options.find((opt) => opt.id === attempt.chosen)?.label ?? attempt.chosen)
-      : null;
-    const persistedNotice = persistedLabel !== null
-      ? attempt.outcome.acknowledged
-        ? `改选时在线看板已写入「${persistedLabel}」，已按已写入的选项完成确认并刷新现场。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
-        : `改选时在线看板已写入「${persistedLabel}」，但确认送达未完成；已保留该选项供重试。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
-      : null;
-
-    l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
-    if (attempt.persistedStale) {
-      l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
-    }
-    if (attempt.outcome.acknowledged) {
-      l2Resolved.set({
-        ...l2Resolved(),
-        [card.id]: {
-          optionId: attempt.chosen,
-          resolvedAt: formatClockTime(Date.now()),
-          synced: attempt.synced,
-          syncNote: attempt.syncNote,
+      const attempt = await runL2ConfirmationAttempt({
+        card,
+        ...(optionOverride !== undefined ? { optionOverride } : {}),
+        selection: l2Selections()[cardId] ?? null,
+        recordDecision: (request) => activePorts().mstarView.recordDecision(request),
+        hub: hub as unknown as Parameters<typeof executeL2Confirmation>[0],
+        onRecordedMessage: (message) => {
+          if (!isAttemptStale()) inspectorActionNotice.set(message);
         },
+        isStale: isAttemptStale,
       });
-      if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
-      focusComposerSeq.set(focusComposerSeq() + 1);
-      if (persistedNotice !== null) {
-        inspectorActionNotice.set(persistedNotice);
-        composerStatus.set(persistedNotice);
-      } else if (attempt.outcome.feedback !== null) {
-        composerStatus.set(attempt.outcome.feedback.text);
-      } else if (!detailMode()) {
-        composerStatus.set("已记录你的拍板，团队会按此继续。");
-      } else if (!attempt.synced || drawerMode() === null) {
-        composerStatus.set(
-          attempt.syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
-        );
-      } else {
-        composerStatus.set("已确认处理，提醒角标已同步清除");
+      if (disposed || props.hub !== hub) return;
+      const revisionMismatch = l2AttemptRevisions.get(cardId) !== attemptRevision;
+      if (revisionMismatch && attempt?.persistedStale !== true) {
+        // A cancelled attempt may still have settled an in-flight write upstream; adopt server state.
+        await loadSnapshot(hub, isDisposed);
+        return;
       }
-    } else {
-      if (attempt.deliveryRetryOnly) {
-        const nextResolved = { ...l2Resolved() };
-        delete nextResolved[card.id];
-        l2Resolved.set(nextResolved);
+      if (attempt === null) return;
+
+      const persistedLabel = attempt.persistedStale
+        ? (card.options.find((opt) => opt.id === attempt.chosen)?.label ?? attempt.chosen)
+        : null;
+      const persistedNotice = persistedLabel !== null
+        ? attempt.outcome.acknowledged
+          ? `改选时在线看板已写入「${persistedLabel}」，已按已写入的选项完成确认并刷新现场。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
+          : `改选时在线看板已写入「${persistedLabel}」，但确认送达未完成；已保留该选项供重试。${attempt.syncNote ? ` ${attempt.syncNote}` : ""}`
+        : null;
+
+      l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
+      if (attempt.persistedStale) {
         l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
       }
-      if (persistedNotice !== null) {
-        inspectorActionNotice.set(persistedNotice);
-        composerStatus.set(persistedNotice);
+      if (attempt.outcome.acknowledged) {
+        l2Resolved.set({
+          ...l2Resolved(),
+          [card.id]: {
+            optionId: attempt.chosen,
+            resolvedAt: formatClockTime(Date.now()),
+            synced: attempt.synced,
+            syncNote: attempt.syncNote,
+          },
+        });
+        if (highlightedL2Id() === card.id) highlightedL2Id.set(null);
+        focusComposerSeq.set(focusComposerSeq() + 1);
+        if (persistedNotice !== null) {
+          inspectorActionNotice.set(persistedNotice);
+          composerStatus.set(persistedNotice);
+        } else if (attempt.outcome.feedback !== null) {
+          composerStatus.set(attempt.outcome.feedback.text);
+        } else if (!detailMode()) {
+          composerStatus.set("已记录你的拍板，团队会按此继续。");
+        } else if (!attempt.synced || drawerMode() === null) {
+          composerStatus.set(
+            attempt.syncNote ?? "已确认处理；MStar View 同步桥接尚未接入，本次选择仅保留在当前会话。",
+          );
+        } else {
+          composerStatus.set("已确认处理，提醒角标已同步清除");
+        }
       } else {
-        composerStatus.set(attempt.outcome.feedback?.text ?? "发送失败可重试");
+        if (attempt.deliveryRetryOnly) {
+          const nextResolved = { ...l2Resolved() };
+          delete nextResolved[card.id];
+          l2Resolved.set(nextResolved);
+          l2Selections.set({ ...l2Selections(), [card.id]: attempt.chosen });
+        }
+        if (persistedNotice !== null) {
+          inspectorActionNotice.set(persistedNotice);
+          composerStatus.set(persistedNotice);
+        } else {
+          composerStatus.set(attempt.outcome.feedback?.text ?? "发送失败可重试");
+        }
       }
+      await loadSnapshot(hub, isDisposed);
+    } finally {
+      l2InFlightAttempts.delete(cardId);
     }
-    await loadSnapshot(hub, isDisposed);
   };
 
   const confirmL2 = (cardId: string): Promise<void> => confirmL2WithOption(cardId);

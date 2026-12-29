@@ -2849,6 +2849,134 @@ test("L2 re-selection during MStar View persist reconciles persisted option with
   expectCleanCopy(app.texts());
 });
 
+test("QC2-W-004 overlapping same-card confirm during View write is rejected; post-completion newest selection wins", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-overlap-persist");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  const logText = () => app.texts("id:probe-collab-log").join(" ");
+  const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
+  const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
+
+  // Order 1: re-select hold and attempt a second confirm while first View write is still pending.
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-hold");
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
+  await app.press("id:l2-confirm-dec-l2-loop");
+
+  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+  expect(viewOptions()).toEqual(["view-option:approve"]);
+  expect(acks()).toEqual([]);
+  expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
+  expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("false");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  // Release View write; first attempt reconciles into deferred ack, still holding the per-card lock.
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().length === 1, { timeout: 10000 });
+  expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+  expect(viewOptions()).toEqual(["view-option:approve"]);
+  expect(acks()).toHaveLength(1);
+
+  await app.press("id:harness-l2-ack-fail");
+  await app.waitUntil(
+    () => logText().includes("ack-settled:approve#1")
+      && app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "发送失败可重试",
+    { timeout: 10000 },
+  );
+
+  // After the first attempt completes, confirming the newest selection (hold) becomes authoritative.
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(
+    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true"
+      && app.enabled("id:l2-confirm-dec-l2-loop"),
+    { timeout: 10000 },
+  );
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
+  expect(acks()).toEqual([
+    "ack:dec-l2-loop:approve:outbox:actor-ops#1",
+    "ack:dec-l2-loop:hold:outbox:actor-ops#2",
+  ]);
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(
+    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    { timeout: 10000 },
+  );
+  expect(viewOptions()).toEqual(["view-option:approve", "view-option:hold"]);
+  expectCleanCopy(app.texts());
+});
+
+test("QC2-W-004 overlapping same-card confirm after View write completion during pending ack is rejected", async () => {
+  const app = await openWide();
+  await app.press("id:harness-l2-overlap-persist");
+  await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
+  await showInAssistantStream(app, "l2-card-dec-l2-loop");
+
+  const logText = () => app.texts("id:probe-collab-log").join(" ");
+  const viewOptions = () => logText().split(" ").filter((entry) => entry.startsWith("view-option:"));
+  const acks = () => logText().split(" ").filter((entry) => entry.startsWith("ack:dec-l2-loop:"));
+
+  await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
+  await app.press("id:l2-option-dec-l2-loop-approve");
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
+  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve", { timeout: 10000 });
+
+  // Order 2: View write completes before ack; second confirm overlaps the pending ack instead.
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().join(",") === "ack:dec-l2-loop:approve:outbox:actor-ops#1", { timeout: 10000 });
+  await app.press("id:l2-option-dec-l2-loop-hold");
+  await app.waitUntil(() => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true", { timeout: 10000 });
+  await app.press("id:l2-confirm-dec-l2-loop");
+
+  await app.waitUntil(() => app.texts("id:hub-composer-status").join("") === "确认处理中，请稍候", { timeout: 10000 });
+  expect(viewOptions()).toEqual(["view-option:approve"]);
+  expect(acks()).toEqual(["ack:dec-l2-loop:approve:outbox:actor-ops#1"]);
+  expect(app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked).toBe("true");
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  await app.press("id:harness-l2-ack-fail");
+  await app.waitUntil(() => logText().includes("ack-settled:approve#1"), { timeout: 10000 });
+  // First attempt became stale during ack: cancelled-attempt reload keeps pending card and newer hold selection.
+  await app.waitUntil(
+    () => app.texts("id:l2-pending-count").join("") === "1 项待拍板"
+      && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
+
+  await app.press("id:l2-confirm-dec-l2-loop");
+  await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
+  await app.press("id:harness-l2-release-view");
+  await app.waitUntil(() => acks().length === 2, { timeout: 10000 });
+  expect(acks()).toEqual([
+    "ack:dec-l2-loop:approve:outbox:actor-ops#1",
+    "ack:dec-l2-loop:hold:outbox:actor-ops#2",
+  ]);
+  await app.press("id:harness-l2-ack-ok");
+  await app.waitUntil(
+    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    { timeout: 10000 },
+  );
+  expectCleanCopy(app.texts());
+});
+
 test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and independent warning without retry-send", async () => {
   const app = await openWide();
   await app.press("id:harness-l2-view-warn");
