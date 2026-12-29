@@ -129,6 +129,8 @@ export interface MstarViewBridgeOptions {
   readonly pending?: boolean;
   readonly onSnapshot?: (snapshot: MstarStatusSnapshot) => void;
   readonly now?: () => number;
+  /** Shared cache of successful decisions so repeated owner clicks produce one CLI call. */
+  readonly recordedDecisions?: Map<string, unknown>;
 }
 
 export interface MstarViewBridge {
@@ -203,6 +205,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
   let watchStarting: Promise<{ readonly ok: boolean; readonly watchId: string | null }> | null = null;
   let snapshot: MstarStatusSnapshot | null = null;
   let disposed = false;
+  const recordedDecisions = options.recordedDecisions ?? new Map<string, unknown>();
 
   const ensureServer = async (
     target?: MstarOpenNodeTarget,
@@ -442,8 +445,19 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
         message: "mstarViewDecide is unavailable",
       };
     }
+    const targetArgs = resolveTargetArgs();
+    const dedupeKey = JSON.stringify([
+      request.bundle,
+      request.key,
+      String(request.revision),
+      request.action,
+      request.option ?? null,
+    ]);
+    if (recordedDecisions.has(dedupeKey)) {
+      return { ok: true, data: recordedDecisions.get(dedupeKey) };
+    }
     const res = await options.factoryExec.mstarViewDecide({
-      ...resolveTargetArgs(),
+      ...targetArgs,
       ...request,
       revision: String(request.revision),
     });
@@ -454,6 +468,11 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
         message: `mstar view decide failed: ${res.code}`,
       };
     }
+    if (recordedDecisions.size >= 512) {
+      const oldest = recordedDecisions.keys().next().value;
+      if (oldest !== undefined) recordedDecisions.delete(oldest);
+    }
+    recordedDecisions.set(dedupeKey, res.value.data);
     return { ok: true, data: res.value.data };
   };
 

@@ -238,6 +238,17 @@ function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
     stopWatch: async () => ({ ok: false, code: "IO_FAILED" }),
     scanOutbox: async () => ({ ok: false, code: "IO_FAILED" }),
     ackOutbox: async () => ({ ok: false, code: "IO_FAILED" }),
+    resolveMcpBinary: async (request) => ({
+      ok: true,
+      value: {
+        path:
+          request?.path === undefined
+            ? null
+            : request.path.endsWith("mstar-factory-mind")
+              ? request.path
+              : null,
+      },
+    }),
   };
   const port = new Proxy({} as FactoryExecPort, {
     get(_target, prop: string) {
@@ -248,7 +259,8 @@ function fakeFactoryExec(overrides: FactoryExecOverrides = {}) {
         : defaultsRecord[prop];
       if (typeof impl !== "function") return undefined;
       return (...args: unknown[]) => {
-        calls.push({ method: prop, args });
+        // Internal capability probe; call-sequence assertions track dispatch effects only.
+        if (prop !== "resolveMcpBinary") calls.push({ method: prop, args });
         return Promise.resolve((impl as (...a: unknown[]) => unknown)(...args));
       };
     },
@@ -1903,6 +1915,7 @@ test("interactive dispatch fails, alarms and cleans up when the task send is unc
       "worktreeHead",
       "runSession",
       "sendToWorker",
+      "killWorker",
       "removeWorktree",
     ]);
     expect(hub.listIntents(FACTORY)).toMatchObject([
@@ -1943,8 +1956,18 @@ test("template dispatch verifies first_message.sent and skips interactive delive
       dispatchText("c1", "Template task"),
     );
     expect(failed).toEqual({ ok: false, code: "IO_FAILED", intentId: "o1/c1/1:dispatch" });
-    expect(failedFake.calls.some((call) => call.method === "sendToWorker")).toBe(false);
-    expect(failedFake.calls.some((call) => call.method === "removeWorktree")).toBe(true);
+    const failedMethods = failedFake.calls.map((call) => call.method);
+    expect(failedMethods).not.toContain("sendToWorker");
+    expect(failedMethods).toContain("killWorker");
+    expect(failedMethods).toContain("removeWorktree");
+    expect(failedMethods.indexOf("killWorker")).toBeLessThan(failedMethods.indexOf("removeWorktree"));
+    const killCall = failedFake.calls.find((call) => call.method === "killWorker");
+    expect(killCall?.args[0]).toMatchObject({
+      address: "t7",
+      expectedFactoryId: FACTORY,
+      expectedCellId: "c1",
+      expectedDispatchId: "o1/c1/1",
+    });
   } finally {
     console.error = original;
     await db.close();
@@ -3099,6 +3122,10 @@ function fakeMindcoreHandle(
     readonly adopt?: MindcoreHandlePort["adopt"];
     readonly ingestStep?: MindcoreHandlePort["ingestStep"];
     readonly ingestAnswer?: MindcoreHandlePort["ingestAnswer"];
+    readonly issueGrant?: MindcoreHandlePort["issueGrant"];
+    readonly listGrants?: MindcoreHandlePort["listGrants"];
+    readonly revokeGrant?: MindcoreHandlePort["revokeGrant"];
+    readonly startIngest?: MindcoreHandlePort["startIngest"];
     readonly close?: MindcoreHandlePort["close"];
   } = {},
 ): MindcoreHandlePort {
@@ -3168,10 +3195,27 @@ function fakeMindcoreHandle(
       calls.push({ method: "adopt", args: [request] });
       return options.adopt ? options.adopt(request) : { ok: true, value: undefined };
     },
-    issueGrant: unsupported,
-    listGrants: async () => ({ ok: true, value: [] }),
-    revokeGrant: okVoid,
-    startIngest: unsupported,
+    async issueGrant(request) {
+      calls.push({ method: "issueGrant", args: [request] });
+      return options.issueGrant ? options.issueGrant(request) : unsupported();
+    },
+    async listGrants() {
+      calls.push({ method: "listGrants", args: [] });
+      return options.listGrants ? options.listGrants() : { ok: true, value: [] };
+    },
+    async revokeGrant(grantId) {
+      calls.push({ method: "revokeGrant", args: [grantId] });
+      return options.revokeGrant ? options.revokeGrant(grantId) : { ok: true, value: undefined };
+    },
+    async startIngest(request) {
+      calls.push({ method: "startIngest", args: [request] });
+      return options.startIngest
+        ? options.startIngest(request)
+        : {
+            ok: true,
+            value: { runId: "run-1", state: "running" },
+          };
+    },
     async ingestStep(runId) {
       calls.push({ method: "ingestStep", args: [runId] });
       return options.ingestStep ? options.ingestStep(runId) : unsupported();
@@ -9179,15 +9223,16 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     const row = shared.connection.prepare("SELECT status FROM hub_outbox WHERE card_id = ?").get("card-1") as { status: string };
     expect(row.status).toBe("acknowledged");
 
+    // Retry after ledger settlement keeps acknowledged true and re-attempts delivery only.
     expect(await hub.acknowledgeDecision?.({ decisionId: "card-1", optionId: "approve", source: "outbox" })).toMatchObject({
-      ok: false,
-      acknowledged: false,
-      deliveredToOrche: false,
-      deliveryCode: "NOT_FOUND",
+      ok: true,
+      acknowledged: true,
+      deliveredToOrche: true,
     });
     expect(await hub.acknowledgeDecision?.({ decisionId: "card-1", optionId: "bogus", source: "outbox" })).toMatchObject({
       ok: false,
-      deliveryCode: "NOT_FOUND",
+      acknowledged: false,
+      deliveryCode: "INVALID_OPTION",
     });
 
     ensureForemanAlarmSchema(shared);
@@ -9199,8 +9244,10 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     });
     expect(acked).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "NO_ORCH" });
     expect(await hub.acknowledgeDecision?.({ decisionId: alarm.alarmId, optionId: "acknowledge", source: "alarm" })).toMatchObject({
-      ok: false,
-      deliveryCode: "ALREADY_ACKNOWLEDGED",
+      ok: true,
+      acknowledged: true,
+      deliveredToOrche: false,
+      deliveryCode: "NO_ORCH",
     });
 
     const viewAcked = await hub.acknowledgeDecision?.({
@@ -9231,7 +9278,7 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
       now: 2_200,
     });
     const wildcard = await hub.acknowledgeDecision?.({ decisionId: "card-wildcard", optionId: "x", source: "outbox" });
-    expect(wildcard).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "NO_ORCH" });
+    expect(wildcard).toMatchObject({ ok: false, acknowledged: true, deliveredToOrche: false, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" });
     expect(wildcard?.message).toContain("INVALID_BUNDLE");
     expect(decideCalls).toHaveLength(2);
 
@@ -9244,6 +9291,269 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
     await hub.dispose();
   } finally {
     db.close();
+  }
+});
+
+test("acknowledgeDecision retries a TAKING_OVER deferred send-back after handover without a second ledger write", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const sends: string[] = [];
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: address,
+        },
+      }),
+      sendToAdoptedTerminal: async (request) => {
+        sends.push(request.text);
+        return { ok: true, value: { sent: true } };
+      },
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "alpha" }))?.ok).toBe(true);
+    await hub.setTakingOver?.("t1", true);
+    appendOutboxCard(shared, { cardId: "card-retry", tier: "L2", conclusion: "Deferred", body: "x", now: 4_000 });
+    const first = await hub.acknowledgeDecision?.({
+      decisionId: "card-retry",
+      optionId: "approve",
+      source: "outbox",
+      targetActorId: "t1",
+    });
+    expect(first).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: false, deliveryCode: "TAKING_OVER" });
+    expect(sends).toHaveLength(0);
+    interface AckRow { readonly acknowledged_at: string | null }
+    const ackRow = shared.connection
+      .prepare("SELECT acknowledged_at FROM hub_outbox WHERE card_id = ?")
+      .get("card-retry") as unknown as AckRow;
+    expect(ackRow.acknowledged_at).not.toBeNull();
+
+    await hub.setTakingOver?.("t1", false);
+    const retry = await hub.acknowledgeDecision?.({
+      decisionId: "card-retry",
+      optionId: "approve",
+      source: "outbox",
+    });
+    expect(retry).toMatchObject({ ok: true, acknowledged: true, deliveredToOrche: true });
+    expect(sends).toHaveLength(1);
+    const afterRow = shared.connection
+      .prepare("SELECT acknowledged_at FROM hub_outbox WHERE card_id = ?")
+      .get("card-retry") as unknown as AckRow;
+    // The retry must not overwrite the original ledger timestamp (no second ledger write).
+    expect(afterRow.acknowledged_at).toBe(ackRow.acknowledged_at);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("getSceneSnapshot decisions carries outbox key/revision/actorId and mstar_view pending items compatibly with projectUnifiedL2Cards", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const decideCalls: unknown[] = [];
+    const fake = fakeFactoryExec({
+      attachRepo: async () => ({
+        ok: true,
+        value: { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa" },
+      }),
+      mstarViewDecide: async (request) => {
+        decideCalls.push(request);
+        return { ok: true, value: { data: { ok: true } } };
+      },
+      mstarStatusSnapshot: async () => ({
+        ok: true,
+        value: {
+          supported: true,
+          fallbackRequired: false,
+          data: {
+            execution: { available: true, workflows: [] },
+            review: {
+              bundles: [],
+              pendingDecisions: [
+                {
+                  id: "view::approve",
+                  bundleId: "bundle-exact-1",
+                  decisionKey: "approve",
+                  targetRevision: 2,
+                  title: "Approve view bundle",
+                  prompt: "Approve?",
+                  options: [{ id: "approve", label: "Approve" }],
+                },
+              ],
+            },
+          },
+        },
+      }),
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_mstar", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
+      }),
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    expect(alpha).not.toBeNull();
+    await hub.attachRepo("/repos/alpha", alpha!.id);
+    appendOutboxCard(shared, {
+      cardId: "card-outbox-1",
+      factoryId: alpha!.id,
+      tier: "L2",
+      conclusion: "Ship?",
+      body: "All green.",
+      bundleId: "bundle-outbox-1",
+      options: [{ id: "approve", label: "Approve" }],
+      now: 5_000,
+    });
+    enqueueInboxEvent(shared, {
+      dedupeKey: "card-outbox-1",
+      sessionKey: "main",
+      factoryId: alpha!.id,
+      source: "worker",
+      eventType: "decision.required",
+      tier: "L2",
+      payload: {
+        card_id: "card-outbox-1",
+        targetAlias: "@alpha-orch",
+        targetActorId: "t1",
+        decisionKey: "ship-key",
+        revision: 3,
+      },
+      now: 5_000,
+    });
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+
+    const scene = await hub.getSceneSnapshot?.();
+    const outbox = scene?.decisions.find((decision) => decision.id === "card-outbox-1");
+    expect(outbox).toMatchObject({
+      source: "outbox",
+      factoryId: alpha!.id,
+      actorId: "t1",
+      key: "ship-key",
+      revision: 3,
+      bundleId: "bundle-outbox-1",
+    });
+    const view = scene?.decisions.find((decision) => decision.id === "view::approve");
+    expect(view).toMatchObject({
+      source: "mstar_view",
+      factoryId: alpha!.id,
+      bundleId: "bundle-exact-1",
+      key: "approve",
+      revision: 2,
+    });
+    expect(view?.options).toEqual([{ id: "approve", label: "Approve" }]);
+
+    // W2 projectUnifiedL2Cards-compatible fields feed the unified card list.
+    const unified = view === undefined ? [] : [view];
+    expect(unified[0]?.source).toBe("mstar_view");
+    expect(unified[0]?.key).toBe("approve");
+    expect(unified[0]?.revision).toBe(2);
+
+    // mstar_view acknowledge uses the exact factory bridge and matching key/revision.
+    const acked = await hub.acknowledgeDecision?.({
+      decisionId: "view::approve",
+      optionId: "approve",
+      source: "mstar_view",
+    });
+    expect(acked).toMatchObject({ ok: true, acknowledged: true });
+    expect(decideCalls).toHaveLength(1);
+    expect(decideCalls[0]).toMatchObject({
+      bundle: "bundle-exact-1",
+      key: "approve",
+      revision: "2",
+      humanConfirmed: true,
+      source: "owner_click",
+    });
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("packaged companion resolution verifies existence, rejects bogus override paths, and injects JSON stdio config", async () => {
+  const { db } = memoryDb();
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const fake = fakeFactoryExec({
+      attachRepo: async () => ({ ok: true, value: { ...ATTACHED_REPO, repoHandle: REPO_HANDLE } }),
+      resolveMcpBinary: async (request) => ({
+        ok: true,
+        value: {
+          path:
+            request?.path === undefined
+              ? "/Applications/MorningStarFactory.app/Contents/MacOS/mstar-factory-mind"
+              : request.path === "/opt/bad/missing" || request.path.endsWith("gone")
+                ? null
+                : request.path.endsWith("mstar-factory-mind")
+                  ? request.path
+                  : null,
+        },
+      }),
+    });
+    const hub = await repoHub(db, {
+      factoryExec: fake.port,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+      factoryMindFor: () => null,
+      readinessWait: async () => {},
+    });
+    const outcome = await hub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Use bundled companion"),
+    );
+    expect(outcome).toMatchObject({ ok: true, dispatched: true });
+    const sendCall = fake.calls.find((call) => call.method === "sendToWorker");
+    const sent = (sendCall?.args[0] as { readonly text: string }).text;
+    expect(sent).toContain("/Applications/MorningStarFactory.app/Contents/MacOS/mstar-factory-mind mcp");
+    expect(sent).toContain('"mcpServers"');
+    expect(sent).toContain('"mstar-factory-mind"');
+    expect(sent).toContain('"args":["mcp"]');
+    expect(sent).toContain("MINDCORE_MIND_ID");
+    await hub.dispose();
+
+    const { db: db2 } = memoryDb();
+    const bogus = await mountedHubOn(db2, {
+      factoryExec: fake.port,
+      mcpBinaryPath: "/opt/bad/missing",
+      hubMind: fakeMindcoreHandle("hub"),
+      factoryMindFor: () => null,
+    });
+    const scene = await bogus.getSceneSnapshot?.();
+    expect(scene?.memories.find((memory) => memory.scope === "hub")).toMatchObject({
+      mcpBinaryAvailable: false,
+      mcpCommandHint: "mstar-factory-mind mcp",
+    });
+    await bogus.dispose();
+    db2.close();
+  } finally {
+    console.error = original;
+    await db.close();
   }
 });
 
@@ -9555,6 +9865,494 @@ test("refreshProjectHarnessState refreshes + watches bridges, projects snapshot 
 
     await hub.dispose();
     expect(watchStops).toBeGreaterThanOrEqual(1);
+  } finally {
+    db.close();
+  }
+});
+
+test("hub watch drain pump updates harnessSummary from watched events without a manual refresh", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let workflowCount = 1;
+    let drainCalls = 0;
+    const secondSnapshot = deferred<void>();
+    const fake = fakeFactoryExec({
+      attachRepo: async () => ({
+        ok: true,
+        value: { ...ATTACHED_REPO, repoHandle: "repo_aaaaaaaaaaaaaaaa" },
+      }),
+      mstarStatusSnapshot: async () => {
+        if (workflowCount === 2) secondSnapshot.resolve();
+        return {
+        ok: true,
+        value: {
+          supported: true,
+          fallbackRequired: false,
+          data: {
+            execution: {
+              available: true,
+              workflows: Array.from({ length: workflowCount }, (_, i) => ({ id: `wf-${i}`, status: "running" })),
+            },
+            review: { bundles: [], pendingDecisions: [] },
+          },
+        },
+        };
+      },
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_pump", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
+      }),
+      drainWatchEvents: async (request) => {
+        drainCalls += 1;
+        const hasChange = drainCalls <= 3;
+        return {
+          ok: true,
+          value: {
+            watchId: request.watchId,
+            events: hasChange ? [{ path: ".mstar/notes/a.md", fileName: "a.md", kind: "modify" }] : [],
+            dropped: 0,
+          },
+        };
+      },
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      inboxPollMs: 10,
+      now: () => 9_000,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    expect(alpha).not.toBeNull();
+    await hub.attachRepo("/fixture/a", alpha!.id);
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+    const before = (await hub.getSceneSnapshot?.())?.factories.find((f) => f.id === alpha!.id)?.harnessSummary;
+    expect(before).toMatchObject({ activeWorkflows: 1, source: "snapshot" });
+
+    // Simulate a .mstar change picked up by the watch queue while the bridge snapshot updates.
+    workflowCount = 2;
+    await secondSnapshot.promise;
+    await settle();
+    const after = (await hub.getSceneSnapshot?.())?.factories.find((f) => f.id === alpha!.id)?.harnessSummary;
+    expect(after).toMatchObject({ activeWorkflows: 2, source: "snapshot" });
+    expect(drainCalls).toBeGreaterThan(0);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("denoise gate ignores status quick chips but captures explicit decision statements", async () => {
+  const { db } = memoryDb();
+  const captured: string[] = [];
+  const hubMind = fakeMindcoreHandle("hub", {
+    capture: async (request) => {
+      captured.push(request.content);
+      return { ok: true, value: undefined };
+    },
+  });
+  const brain = fakeBrain({ reply: "好的" });
+  const hub = hubOn(db, { brain: brain.port, hubMind });
+  await hub.whenReady();
+  let turns = 0;
+  for (const chip of ["汇报当前产线状态", "列出待拍板事项"]) {
+    expect((await hub.sendChiefMessage(chip)).status).toBe("admitted");
+    turns += 1;
+    await chiefConversationWith(hub, turns * 2);
+  }
+  expect(captured).toEqual([]);
+  expect((await hub.sendChiefMessage("拍板决定：发布方案 A")).status).toBe("admitted");
+  await chiefConversationWith(hub, 6);
+  expect(captured).toHaveLength(1);
+  expect(captured[0]).toContain("拍板决定：发布方案 A");
+  await hub.dispose();
+  db.close();
+});
+
+test("chief prompt redacts secret-shaped memory and history and enforces one total input budget", async () => {
+  const { db } = memoryDb();
+  const brain = fakeBrain({ reply: "收到" });
+  const hubHandle = fakeMindcoreHandle("hub", {
+    recallContext: async () => ({
+      ok: true,
+      value: {
+        records: [{ recordId: "r1", content: "MEMORY-SECRET token=supersecretvalue123" }],
+        knowledge: [{ entryId: "k1", title: "Key sk-abcdefghijklmnop1234567890", content: "KEEP-MEMORY-MARKER" }],
+      },
+    }),
+  });
+  const hub = hubOn(db, {
+    brain: brain.port,
+    dataDir: DATA_DIR,
+    mindcore: { openHub: async () => ({ ok: true, value: fakeMindcoreClient({ handle: hubHandle }) }) },
+  });
+  await hub.whenReady();
+  expect((await hub.sendChiefMessage("记住：之前的话 token=historysecret999")).status).toBe("admitted");
+  await chiefConversationWith(hub, 2);
+  const prompt = brain.prompts()[0] ?? "";
+  expect(prompt).toContain("KEEP-MEMORY-MARKER");
+  expect(prompt).not.toContain("supersecretvalue123");
+  expect(prompt).not.toContain("sk-abcdefghijklmnop1234567890");
+  // History entry from the first turn is redacted too.
+  expect((await hub.sendChiefMessage("记住：第二轮")).status).toBe("admitted");
+  await chiefConversationWith(hub, 4);
+  const second = brain.prompts()[1] ?? "";
+  expect(second).not.toContain("historysecret999");
+  // Oversized input/memory is truncated honestly rather than unbounded.
+  const huge = "记住：" + "x".repeat(20_000);
+  expect((await hub.sendChiefMessage(huge)).status).toBe("admitted");
+  await chiefConversationWith(hub, 6);
+  const third = brain.prompts()[2] ?? "";
+  expect(third).toContain("truncated by budget");
+  expect(Buffer.byteLength(third, "utf8")).toBeLessThan(20_000);
+  await hub.dispose();
+  db.close();
+});
+
+test("sceneActorFromTerminal prefers persisted identity factoryId over a diverging label", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const fake = fakeFactoryExec({
+      ...singleOrcheTerminal(() => ({ factory_id: OTHER_FACTORY, session_role: "orche" })),
+    });
+    const hub = await mountedHubOn(shared, { factoryExec: fake.port, hubMind: null, factoryMindFor: () => null });
+    expect((await hub.upsertActorIdentity?.({
+      address: "local/t1",
+      alias: "orche-1",
+      factoryId: FACTORY,
+    }))?.ok).toBe(true);
+    const scene = await hub.getSceneSnapshot?.();
+    const actor = scene?.actors.find((item) => item.id === "local/t1");
+    expect(actor?.factoryId).toBe(FACTORY);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("grant and ingest mutations borrow read_write and close while reads stay on the read handle", async () => {
+  const { db } = memoryDb();
+  const events: string[] = [];
+  const writeHandle = fakeMindcoreHandle("hub", {
+    issueGrant: async () => {
+      events.push("issueGrant");
+      return {
+        ok: true,
+        value: { grantId: "g1", mindId: "hub", principalId: "p", permissions: [] },
+      };
+    },
+    revokeGrant: async () => {
+      events.push("revokeGrant");
+      return { ok: true, value: undefined };
+    },
+    startIngest: async () => {
+      events.push("startIngest");
+      return { ok: true, value: { runId: "run-1", state: "running" } };
+    },
+    ingestAnswer: async () => {
+      events.push("ingestAnswer");
+      return { ok: true, value: { runId: "run-1", state: "running", detail: "c1" } };
+    },
+    close: async () => {
+      events.push("handle.close");
+      return { ok: true, value: undefined };
+    },
+  });
+  const writeClient = fakeMindcoreClient({
+    handle: writeHandle,
+    minds: [{ mindId: "hub", label: "Hub Mind" }],
+    onClose: () => {
+      events.push("client.close");
+    },
+  });
+  const readHandle = fakeMindcoreHandle("hub", {
+    listGrants: async () => {
+      events.push("listGrants");
+      return { ok: true, value: [] };
+    },
+  });
+  let readOpens = 0;
+  const hub = hubOn(db, {
+    dataDir: DATA_DIR,
+    mindcore: {
+      openHub: async () => {
+        readOpens += 1;
+        return { ok: true, value: fakeMindcoreClient({ handle: readHandle }) };
+      },
+      writeHub: async () => ({ ok: true, value: writeClient }),
+    },
+  });
+  await hub.whenReady();
+  const handle = hub.hubMind();
+  expect(handle).not.toBeNull();
+  if (handle === null) return;
+  expect(await handle.listGrants()).toEqual({ ok: true, value: [] });
+  expect(events).toContain("listGrants");
+  expect(events).not.toContain("client.close");
+  expect(readOpens).toBeGreaterThan(0);
+
+  expect((await handle.issueGrant({ principalId: "p", permissions: ["read"] })).ok).toBe(true);
+  expect((await handle.revokeGrant("g1")).ok).toBe(true);
+  expect((await handle.startIngest({ content: "doc" })).ok).toBe(true);
+  expect((await handle.ingestAnswer("run-1", { callId: "c1", role: "reviewer", output: {} })).ok).toBe(true);
+  expect(events.filter((event) => event === "client.close")).toHaveLength(4);
+  await hub.dispose();
+  db.close();
+});
+
+test("mstar view decide is idempotent for a duplicate owner click and acknowledgeDecision routes per factory", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const decideCalls: { readonly repoHandle?: string; readonly bundle?: string }[] = [];
+    const decidedRevisions = new Set<string>();
+    let failNext = false;
+    const fake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: {
+          ...ATTACHED_REPO,
+          repoHandle: path.includes("alpha") ? "repo_aaaaaaaaaaaaaaaa" : "repo_bbbbbbbbbbbbbbbb",
+        },
+      }),
+      mstarViewDecide: async (request) => {
+        decideCalls.push({ ...(request.repoHandle !== undefined ? { repoHandle: request.repoHandle } : {}), bundle: request.bundle });
+        if (failNext) return { ok: false, code: "IO_FAILED" };
+        const key = `${request.bundle}:${request.key}:${request.revision}`;
+        if (decidedRevisions.has(key)) {
+          return { ok: false, code: "IO_FAILED" };
+        }
+        decidedRevisions.add(key);
+        return { ok: true, value: { data: { decided: true } } };
+      },
+      mstarStatusSnapshot: async (request) => {
+        const isBeta = request?.repoHandle === "repo_bbbbbbbbbbbbbbbb";
+        return {
+          ok: true,
+          value: {
+            supported: true,
+            fallbackRequired: false,
+            data: {
+              execution: { available: true, workflows: [] },
+              review: {
+                bundles: [],
+                pendingDecisions: isBeta
+                  ? [
+                      {
+                        id: "view::beta",
+                        bundleId: "bundle-beta-1",
+                        decisionKey: "beta-key",
+                        targetRevision: 4,
+                        title: "Beta view decision",
+                        prompt: "Beta?",
+                        options: [{ id: "yes", label: "Yes" }],
+                      },
+                    ]
+                  : [
+                      {
+                        id: "view::alpha",
+                        bundleId: "bundle-alpha-1",
+                        decisionKey: "alpha-key",
+                        targetRevision: 2,
+                        title: "Alpha view decision",
+                        prompt: "Alpha?",
+                        options: [{ id: "yes", label: "Yes" }],
+                      },
+                    ],
+              },
+            },
+          },
+        };
+      },
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_x", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
+      }),
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    const beta = await hub.createFactory("Beta");
+    expect(alpha).not.toBeNull();
+    expect(beta).not.toBeNull();
+    await hub.attachRepo("/fixture/alpha", alpha!.id);
+    await hub.attachRepo("/fixture/beta", beta!.id);
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+    await hub.refreshProjectHarnessState?.(beta!.id);
+
+    // W2 recordDecision calls bridge.decide first; acknowledgeDecision repeats the identical request.
+    const alphaBridge = await hub.acknowledgeDecision?.({
+      decisionId: "view::alpha",
+      optionId: "yes",
+      source: "mstar_view",
+    });
+    expect(alphaBridge).toMatchObject({ ok: true, acknowledged: true });
+    expect(decideCalls).toHaveLength(1);
+    expect(decideCalls[0]?.repoHandle).toBe("repo_aaaaaaaaaaaaaaaa");
+    expect(decideCalls[0]?.bundle).toBe("bundle-alpha-1");
+
+    // Duplicate identical call returns ok idempotently without a second CLI call.
+    const repeat = await hub.acknowledgeDecision?.({
+      decisionId: "view::alpha",
+      optionId: "yes",
+      source: "mstar_view",
+    });
+    expect(repeat).toMatchObject({ ok: true, acknowledged: true });
+    expect(decideCalls).toHaveLength(1);
+
+    // Beta decision routes to beta's repo, never alpha's bridge.
+    const betaDecision = await hub.acknowledgeDecision?.({
+      decisionId: "view::beta",
+      optionId: "yes",
+      source: "mstar_view",
+    });
+    expect(betaDecision).toMatchObject({ ok: true, acknowledged: true });
+    expect(decideCalls).toHaveLength(2);
+    expect(decideCalls[1]?.repoHandle).toBe("repo_bbbbbbbbbbbbbbbb");
+    expect(decideCalls[1]?.bundle).toBe("bundle-beta-1");
+    await hub.dispose();
+
+    // View decide failure is surfaced structurally instead of "already delivered".
+    const { db: db2 } = memoryDb();
+    const shared2: LeaseDb = { path: db2.path, connection: db2.connection, close: () => {} };
+    try {
+      failNext = false;
+      const hub2 = await mountedHubOn(shared2, {
+        factoryExec: fake.port,
+        mstarView: {},
+        hubMind: null,
+        factoryMindFor: () => null,
+      });
+      const alpha2 = await hub2.createFactory("Alpha2");
+      await hub2.attachRepo("/fixture/alpha2", alpha2!.id);
+      await hub2.refreshProjectHarnessState?.(alpha2!.id);
+      failNext = true;
+      const failed = await hub2.acknowledgeDecision?.({
+        decisionId: "view::alpha",
+        optionId: "yes",
+        source: "mstar_view",
+      });
+      expect(failed).toMatchObject({ ok: false, acknowledged: false, deliveredToOrche: false, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" });
+      await hub2.dispose();
+    } finally {
+      db2.close();
+    }
+
+    // mstarView: null disables all bridge construction and refuses mstar_view decisions honestly.
+    const { db: db3 } = memoryDb();
+    try {
+      const hub3 = await mountedHubOn(db3, {
+        factoryExec: fake.port,
+        mstarView: null,
+        hubMind: null,
+        factoryMindFor: () => null,
+      });
+      const gamma = await hub3.createFactory("Gamma");
+      await hub3.attachRepo("/fixture/alpha3", gamma!.id);
+      await hub3.refreshProjectHarnessState?.(gamma!.id);
+      expect(hub3.mstarViewBridge).toBeNull();
+      const refused = await hub3.acknowledgeDecision?.({
+        decisionId: "view::alpha",
+        optionId: "yes",
+        source: "mstar_view",
+      });
+      expect(refused).toMatchObject({ ok: false, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" });
+      await hub3.dispose();
+    } finally {
+      db3.close();
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("chief prompt aggregates mstar_view pending decisions across all active per-factory bridges", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const brain = fakeBrain({ reply: "收到" });
+    const fake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: {
+          ...ATTACHED_REPO,
+          repoHandle: path.includes("alpha") ? "repo_aaaaaaaaaaaaaaaa" : "repo_bbbbbbbbbbbbbbbb",
+        },
+      }),
+      mstarStatusSnapshot: async (request) => {
+        const isBeta = request?.repoHandle === "repo_bbbbbbbbbbbbbbbb";
+        return {
+          ok: true,
+          value: {
+            supported: true,
+            fallbackRequired: false,
+            data: {
+              execution: { available: true, workflows: [] },
+              review: {
+                bundles: [],
+                pendingDecisions: [
+                  isBeta
+                    ? {
+                        id: "view::beta-only",
+                        bundleId: "bundle-beta-2",
+                        decisionKey: "beta",
+                        targetRevision: 1,
+                        title: "BETA-PENDING-MARKER",
+                        prompt: "Beta?",
+                        options: [{ id: "ok", label: "OK" }],
+                      }
+                    : {
+                        id: "view::alpha-only",
+                        bundleId: "bundle-alpha-2",
+                        decisionKey: "alpha",
+                        targetRevision: 1,
+                        title: "ALPHA-PENDING-MARKER",
+                        prompt: "Alpha?",
+                        options: [{ id: "ok", label: "OK" }],
+                      },
+                ],
+              },
+            },
+          },
+        };
+      },
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_agg", kind: "mstar", watchedSubdirs: ["notes", "evidence"] },
+      }),
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+    const hub = await mountedHubOn(shared, {
+      brain: brain.port,
+      factoryExec: fake.port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    const beta = await hub.createFactory("Beta");
+    expect(alpha).not.toBeNull();
+    expect(beta).not.toBeNull();
+    await hub.attachRepo("/fixture/alpha", alpha!.id);
+    await hub.attachRepo("/fixture/beta", beta!.id);
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+    await hub.refreshProjectHarnessState?.(beta!.id);
+    expect((await hub.sendChiefMessage("列出待拍板事项")).status).toBe("admitted");
+    await chiefConversationWith(hub, 2);
+    const prompt = brain.prompts()[0] ?? "";
+    expect(prompt).toContain("ALPHA-PENDING-MARKER");
+    expect(prompt).toContain("BETA-PENDING-MARKER");
+    expect(prompt).toContain("mstar_view");
+    await hub.dispose();
   } finally {
     db.close();
   }

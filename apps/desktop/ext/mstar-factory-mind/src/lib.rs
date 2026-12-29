@@ -295,6 +295,20 @@ impl Reasoner for AgentsHubReasoner {
     }
 }
 
+/// Builds the structured synthesis prompt payload from the authorized context.
+/// Rules live under `frame.m1` / `frame.m1_proc`; `frame.m0` is only the Mind id.
+pub fn synthesis_payload(question: &str, context: &ContextBundle) -> Value {
+    let frame_rules = json!({
+        "m1": context.frame.get("m1").cloned().unwrap_or(Value::Null),
+        "m1_proc": context.frame.get("m1_proc").cloned().unwrap_or(Value::Null),
+    });
+    json!({
+        "question": question,
+        "frame_rules": frame_rules,
+        "citations": context.citations,
+    })
+}
+
 impl Synthesizer for AgentsHubReasoner {
     fn synthesize(&self, question: &str, context: &ContextBundle) -> Result<Synthesis, SpiError> {
         let schema = json!({
@@ -306,11 +320,7 @@ impl Synthesizer for AgentsHubReasoner {
             "required": ["answer", "cited_ids"],
             "additionalProperties": false
         });
-        let payload = json!({
-            "question": question,
-            "frame_rules": context.frame.get("m0").cloned().unwrap_or(Value::Null),
-            "citations": context.citations,
-        });
+        let payload = synthesis_payload(question, context);
         let prompt = serde_json::to_string(&payload)
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
         let value = self.run_structured(Some(SYNTH_SYSTEM_PROMPT), &prompt, schema)?;

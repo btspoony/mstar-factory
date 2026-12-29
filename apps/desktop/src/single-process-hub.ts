@@ -699,7 +699,7 @@ function sceneActorFromTerminal(
   const labels = detail?.labels ?? {};
   const sessionRole = labels.session_role;
   const labelFactoryId = nonEmptyText(labels.factory_id);
-  const factoryIdValue = labelFactoryId ?? nonEmptyText(identity?.factoryId);
+  const factoryIdValue = nonEmptyText(identity?.factoryId) ?? labelFactoryId;
   const managed =
     labelFactoryId !== undefined ||
     (sessionRole !== undefined && MANAGED_SCENE_ROLES[sessionRole] === true);
@@ -873,6 +873,21 @@ function formatDispatchMindSummary(pack: MindcoreContextPack): string {
 
 /** Renders the stdio MCP server parameters for `mstar-factory-mind` (no global config writes). */
 function renderMcpGuidance(commandHint: string, binding: DispatchMindBinding): string {
+  const command = commandHint.endsWith(" mcp") ? commandHint.slice(0, -4) : commandHint;
+  const config = JSON.stringify({
+    mcpServers: {
+      "mstar-factory-mind": {
+        command,
+        args: ["mcp"],
+        env: {
+          MINDCORE_AUTHORITY_ROOT: binding.authorityRoot,
+          MINDCORE_TENANT: binding.tenant,
+          MINDCORE_MIND_ID: binding.mindId,
+          MINDCORE_PRINCIPAL_ID: binding.principalId,
+        },
+      },
+    },
+  });
   return [
     "## mstar-factory-mind stdio MCP",
     `- command: ${commandHint}`,
@@ -883,6 +898,10 @@ function renderMcpGuidance(commandHint: string, binding: DispatchMindBinding): s
     `  - MINDCORE_MIND_ID=${binding.mindId}`,
     `  - MINDCORE_PRINCIPAL_ID=${binding.principalId}`,
     "- tool: factory_mind_ask（按需查询项目记忆/规矩并返回带引用回答）",
+    "- config (JSON):",
+    "```json",
+    config,
+    "```",
     "- 不修改外部 Harness 全局配置；仅在本会话按需使用上述参数。",
   ].join("\n");
 }
@@ -1130,12 +1149,12 @@ function mapNativeCandidate(
 function formatChiefRecallContext(pack: MindcoreContextPack): string {
   const lines: string[] = [];
   for (const record of pack.records) {
-    const content = (record.summary ?? record.content).trim();
+    const content = redact((record.summary ?? record.content).trim());
     if (content.length > 0) lines.push(`- ${content}`);
   }
   for (const entry of pack.knowledge) {
-    const title = entry.title?.trim() ?? "";
-    const content = entry.content.trim();
+    const title = redact(entry.title?.trim() ?? "");
+    const content = redact(entry.content.trim());
     const text = title.length > 0 ? `${title}: ${content}` : content;
     if (text.length > 0) lines.push(`- ${text}`);
   }
@@ -1180,7 +1199,7 @@ const EXPLICIT_MEMORY_TRIGGER_PATTERNS: readonly RegExp[] = [
   /以后都|以后一律|以后必须|以后不要|以后别|今后都|今后一律|今后必须|此后都|从此以后/,
   /规矩是|规矩：|定个规矩|立个规矩|按规矩/,
   /不要再|别再|不许再|禁止再|不能再/,
-  /拍板|定为|敲定|就这么定|决定用|决定以后/,
+  /拍板(?:决定|通过|偏好|[：:])|我拍板|(?:就此|已经|已)拍板|定为|敲定|就这么定|决定用|决定以后/,
   /默认用|默认走|统一用|统一走|一律用|一律走|必须用|必须走/,
   /我偏好|我们偏好|偏好用|习惯用/,
   /\bremember\b|\bfrom now on\b|\balways (?:use|do|run|go with)\b|\bnever (?:use|do|run)\b|\bdon'?t ever\b|\brule is\b|\bdecision:\s|\bpreference:\s|\bkeep in mind\b/i,
@@ -1305,7 +1324,22 @@ interface ChiefLiveFacts {
 }
 
 const CHIEF_FACTS_MAX_BYTES = 6_144;
+const CHIEF_PROMPT_INPUT_MAX_BYTES = 12_288;
 const CHIEF_FACT_LINE_MAX_CHARS = 240;
+const CHIEF_BUDGET_MARKER = "- (truncated by budget)";
+
+function clipUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let bytes = 0;
+  let out = "";
+  for (const char of text) {
+    const size = utf8ByteLength(char);
+    if (bytes + size > maxBytes) break;
+    out += char;
+    bytes += size;
+  }
+  return out;
+}
 const TERMINAL_WORKFLOW_STATUSES: Record<string, true> = {
   completed: true,
   complete: true,
@@ -1338,8 +1372,48 @@ function buildChiefPrompt(
   live: ChiefLiveFacts | null = null,
 ): string {
   const parts = [HUB_CHIEF_SYSTEM_PROMPT];
-  if (recallContext !== null && recallContext.length > 0) {
-    parts.push("", "### Hub memory context", recallContext);
+  // Memory, recent history and the current input share one byte budget with honest truncation.
+  let inputBudget = CHIEF_PROMPT_INPUT_MAX_BYTES;
+  let speakerLine = `${speaker}: ${text}`;
+  if (utf8ByteLength(speakerLine) > inputBudget) {
+    const marker = "...(truncated by budget)";
+    speakerLine = `${clipUtf8Bytes(speakerLine, Math.max(0, inputBudget - utf8ByteLength(marker)))}${marker}`;
+  }
+  inputBudget -= utf8ByteLength(speakerLine);
+  const redactedHistory = history.map((entry) => `${entry.role}: ${redact(entry.text)}`);
+  const recentHistory: string[] = [];
+  let historyTruncated = false;
+  for (let index = redactedHistory.length - 1; index >= 0; index -= 1) {
+    const line = redactedHistory[index]!;
+    const cost = utf8ByteLength(line) + (recentHistory.length > 0 ? 1 : 0);
+    if (cost > inputBudget) {
+      historyTruncated = true;
+      continue;
+    }
+    recentHistory.unshift(line);
+    inputBudget -= cost;
+  }
+  if (historyTruncated) {
+    const markerCost = utf8ByteLength(CHIEF_BUDGET_MARKER) + (recentHistory.length > 0 ? 1 : 0);
+    if (markerCost <= inputBudget) {
+      recentHistory.unshift(CHIEF_BUDGET_MARKER);
+      inputBudget -= markerCost;
+    }
+  }
+  let memoryText = recallContext ?? "";
+  if (memoryText.length > 0) {
+    const headerCost = utf8ByteLength("### Hub memory context\n");
+    if (inputBudget <= headerCost) {
+      memoryText = "";
+    } else if (headerCost + utf8ByteLength(memoryText) > inputBudget) {
+      const markerCost = utf8ByteLength(CHIEF_BUDGET_MARKER) + 1;
+      const room = Math.max(0, inputBudget - headerCost - markerCost);
+      memoryText = `${clipUtf8Bytes(memoryText, room)}\n${CHIEF_BUDGET_MARKER}`;
+    }
+    if (memoryText.length > 0) {
+      inputBudget -= Math.min(inputBudget, headerCost + utf8ByteLength(memoryText));
+      parts.push("", "### Hub memory context", memoryText);
+    }
   }
   const sceneFactoryById = new Map<string, SceneFactoryIR>();
   for (const factory of live?.factories ?? []) sceneFactoryById.set(factory.id, factory);
@@ -1446,16 +1520,12 @@ function buildChiefPrompt(
           `- ${clipFactText(exchange.fromAlias, 60)} -> ${clipFactText(exchange.toAlias, 60)} [${exchange.protocol}/${exchange.kind}]: ${clipFactText(exchange.summary, 160)}`,
       ),
   );
-  if (truncated) pushFact("- (truncated by budget)");
+  if (truncated) pushFact(CHIEF_BUDGET_MARKER);
   if (facts.length > 0) parts.push("", ...facts);
-  if (history.length > 0) {
-    parts.push(
-      "",
-      "### Recent chief conversation",
-      ...history.map((entry) => `${entry.role}: ${entry.text}`),
-    );
+  if (recentHistory.length > 0) {
+    parts.push("", "### Recent chief conversation", ...recentHistory);
   }
-  parts.push("", `${speaker}: ${text}`);
+  parts.push("", speakerLine);
   return parts.join("\n");
 }
 
@@ -1911,42 +1981,85 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefAbort: AbortController | null = null;
   let mstarViewBridge: MstarViewBridge | null = null;
   const mstarViewBridgesByFactory = new Map<string, MstarViewBridge>();
+  const recordedViewDecisions = new Map<string, unknown>();
+  const recordedViewMeta = new Map<
+    string,
+    { readonly bundle: string; readonly key: string; readonly revision: string }
+  >();
   const resolveFactoryRepoHandle = (factoryIdValue: string): string | undefined => {
     if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
       return options.mstarView.repoHandle;
     }
-    for (const repo of mountedRepos.values()) {
-      if (repoFactories.get(repo.repoHandle) === factoryIdValue) return repo.repoHandle;
-    }
-    return undefined;
+    const bound = [...mountedRepos.values()]
+      .filter((repo) => repoFactories.get(repo.repoHandle) === factoryIdValue)
+      .map((repo) => repo.repoHandle)
+      .sort();
+    return bound.length === 1 ? bound[0] : undefined;
   };
-  const ensureFactoryMstarViewBridge = (factoryIdValue: string): MstarViewBridge => {
+  const factoryRepoAmbiguous = (factoryIdValue: string): boolean => {
+    if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
+      return false;
+    }
+    const bound = [...mountedRepos.values()].filter(
+      (repo) => repoFactories.get(repo.repoHandle) === factoryIdValue,
+    );
+    return bound.length > 1;
+  };
+  const applyHarnessSnapshot = (factoryIdValue: string, snapshot: MstarStatusSnapshot): void => {
+    if (snapshot.source !== "snapshot") return;
+    harnessSummaryByFactory.set(factoryIdValue, {
+      activeWorkflows: countActiveWorkflows(snapshot.execution),
+      pendingBundleCount: countPendingBundles(snapshot.review),
+      pendingDecisionCount: countPendingDecisions(snapshot.review),
+      updatedAtMs: snapshot.refreshedAt,
+      source: "snapshot",
+    });
+  };
+  const ensureFactoryMstarViewBridge = (factoryIdValue: string): MstarViewBridge | null => {
+    if (options.mstarView == null) return null;
     const existing = mstarViewBridgesByFactory.get(factoryIdValue);
     if (existing !== undefined) return existing;
+    if (factoryRepoAmbiguous(factoryIdValue)) {
+      report(`mstar view bridge ambiguous for ${factoryIdValue}: multiple bound repos`, "AMBIGUOUS_REPO");
+      return null;
+    }
     const repoHandle = resolveFactoryRepoHandle(factoryIdValue);
+    const isDefaultScope = factoryIdValue === "hub" || factoryIdValue === "global";
+    if (repoHandle === undefined && !isDefaultScope) return null;
     const created = createMstarViewBridge({
-      ...(options.mstarView ?? {}),
+      ...options.mstarView,
       factoryExec,
       now,
       ...(repoHandle !== undefined ? { repoHandle } : {}),
-      resolveRepoHandle:
-        options.mstarView?.resolveRepoHandle ?? (() => resolveFactoryRepoHandle(factoryIdValue)),
+      resolveRepoHandle: options.mstarView.resolveRepoHandle ?? (() => factoryIdValue === undefined ? undefined : resolveFactoryRepoHandle(factoryIdValue)),
+      recordedDecisions: recordedViewDecisions,
+      onSnapshot: (snapshot) => {
+        applyHarnessSnapshot(factoryIdValue, snapshot);
+        options.mstarView?.onSnapshot?.(snapshot);
+      },
     });
     mstarViewBridgesByFactory.set(factoryIdValue, created);
     return created;
   };
+  /** Exact-factory bridge for decisions; never falls back to another factory's or global bridge. */
   const activeMstarViewBridge = (factoryIdValue?: string): MstarViewBridge | null => {
-    if (mstarViewBridge !== null) return mstarViewBridge;
+    if (options.mstarView == null) return null;
     if (factoryIdValue !== undefined) {
-      const scoped = mstarViewBridgesByFactory.get(factoryIdValue);
-      if (scoped !== undefined) return scoped;
+      return ensureFactoryMstarViewBridge(factoryIdValue);
     }
+    if (mstarViewBridge !== null) return mstarViewBridge;
     for (const bridge of mstarViewBridgesByFactory.values()) {
       if (bridge.lastSnapshot() !== null) return bridge;
     }
-    const legacy = ensureMstarViewBridge();
-    if (legacy !== null) return legacy;
-    return factoryIdValue === undefined ? null : ensureFactoryMstarViewBridge(factoryIdValue);
+    return ensureMstarViewBridge() ?? ensureFactoryMstarViewBridge("hub");
+  };
+  const activeViewBridges = (): readonly { readonly bridge: MstarViewBridge; readonly factoryId?: string }[] => {
+    const entries: { bridge: MstarViewBridge; factoryId?: string }[] = [];
+    if (mstarViewBridge !== null) entries.push({ bridge: mstarViewBridge });
+    for (const [factoryIdValue, bridge] of mstarViewBridgesByFactory) {
+      entries.push({ bridge, factoryId: factoryIdValue });
+    }
+    return entries;
   };
   const resolveMstarViewRepoHandle = (): string | undefined => {
     if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
@@ -1977,6 +2090,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       now,
       repoHandle,
       resolveRepoHandle: options.mstarView.resolveRepoHandle ?? resolveMstarViewRepoHandle,
+      recordedDecisions: recordedViewDecisions,
     });
     return mstarViewBridge;
   };
@@ -1987,6 +2101,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let outboxCursor = 0;
   let inboxTimer: ReturnType<typeof setInterval> | null = null;
   let outboxTimer: ReturnType<typeof setInterval> | null = null;
+  let watchTimer: ReturnType<typeof setInterval> | null = null;
+  let watchPump: Promise<void> | null = null;
   let inboxPump: Promise<void> | null = null;
   let outboxPump: Promise<void> | null = null;
   let sendChiefReport: ((text: string) => Promise<TurnAdmission>) | null = null;
@@ -1994,13 +2110,50 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   const resolveDataDir = (): string | null =>
     options.dataDir ?? appDataPaths(process.dataDir)?.dataDir ?? null;
 
-  const resolveMcpBinaryStatus = (): { readonly available: boolean; readonly commandHint: string } => {
-    const configured = nonEmptyText(options.mcpBinaryPath);
-    const envPath = nonEmptyText(process.env["MSTAR_FACTORY_MIND_BIN"]);
-    const binary = configured ?? envPath;
-    return binary !== undefined
-      ? { available: true, commandHint: `${binary} mcp` }
-      : { available: false, commandHint: "mstar-factory-mind mcp" };
+  let mcpBinaryStatus: Promise<{ readonly available: boolean; readonly commandHint: string }> | null = null;
+  const resolveMcpBinaryStatus = async (): Promise<{
+    readonly available: boolean;
+    readonly commandHint: string;
+  }> => {
+    if (mcpBinaryStatus !== null) return mcpBinaryStatus;
+    mcpBinaryStatus = (async () => {
+      const unavailable = { available: false, commandHint: "mstar-factory-mind mcp" } as const;
+      const helper = factoryExec.resolveMcpBinary;
+      const verify = async (path: string): Promise<string | null> => {
+        if (typeof helper !== "function") return null;
+        try {
+          const resolved = await helper.call(factoryExec, { path });
+          if (resolved.ok && typeof resolved.value.path === "string" && resolved.value.path.length > 0) {
+            return resolved.value.path;
+          }
+        } catch {
+          // Verification refusal falls through to unavailable.
+        }
+        return null;
+      };
+      const configured = nonEmptyText(options.mcpBinaryPath);
+      if (configured !== undefined) {
+        const verified = await verify(configured);
+        return verified !== null ? { available: true, commandHint: `${verified} mcp` } : unavailable;
+      }
+      const envPath = nonEmptyText(process.env["MSTAR_FACTORY_MIND_BIN"]);
+      if (envPath !== undefined) {
+        const verified = await verify(envPath);
+        return verified !== null ? { available: true, commandHint: `${verified} mcp` } : unavailable;
+      }
+      if (typeof helper === "function") {
+        try {
+          const resolved = await helper.call(factoryExec, {});
+          if (resolved.ok && typeof resolved.value.path === "string" && resolved.value.path.length > 0) {
+            return { available: true, commandHint: `${resolved.value.path} mcp` };
+          }
+        } catch {
+          // No bundled companion sibling resolved.
+        }
+      }
+      return unavailable;
+    })();
+    return mcpBinaryStatus;
   };
   // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade when lib >= es2024.
   const waitForReadiness =
@@ -2050,7 +2203,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         ? null
         : await readPreferences(dataDir, options.preferencesIo).catch(() => null);
     parts.push(renderTeamDivisionGuidance(template, { modelPreference: prefs?.model ?? null }));
-    const mcp = resolveMcpBinaryStatus();
+    const mcp = await resolveMcpBinaryStatus();
     if (mcp.available) {
       parts.push("", renderMcpGuidance(mcp.commandHint, binding));
     }
@@ -2170,12 +2323,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       review: (request) => write((handle) => handle.review(request)),
       absorb: (request) => write((handle) => handle.absorb(request)),
       adopt: (request) => write((handle) => handle.adopt(request)),
-      issueGrant: (request) => readHandle.issueGrant(request),
+      issueGrant: (request) => write((handle) => handle.issueGrant(request)),
       listGrants: () => readHandle.listGrants(),
-      revokeGrant: (grantId) => readHandle.revokeGrant(grantId),
-      startIngest: (request) => readHandle.startIngest(request),
+      revokeGrant: (grantId) => write((handle) => handle.revokeGrant(grantId)),
+      startIngest: (request) => write((handle) => handle.startIngest(request)),
       ingestStep: (runId) => readHandle.ingestStep(runId),
-      ingestAnswer: (runId, reply) => readHandle.ingestAnswer(runId, reply),
+      ingestAnswer: (runId, reply) => write((handle) => handle.ingestAnswer(runId, reply)),
       ingestStatus: (runId) => readHandle.ingestStatus(runId),
       runContributions: (runId) => readHandle.runContributions(runId),
       knowledgeListPage: (options) => readHandle.knowledgeListPage(options),
@@ -2287,12 +2440,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     if (!opened.ok) return { ok: false, code: opened.code, stage: "open" };
     const client = opened.value;
-    const wrapsWrites =
-      scope.kind === "hub"
-        ? options.hubMind === undefined &&
-          (options.mindcore?.openHub === undefined || options.mindcore?.writeHub !== undefined)
-        : options.factoryMindFor === undefined &&
-          (options.mindcore?.openFactory === undefined || options.mindcore?.writeFactory !== undefined);
     if (isInjectedHubMind || isInjectedFactoryMind) {
       // Injected test clients keep their historical ensure path (profile save included).
       const handleResult = await ensureMindHandle(client, scope.mindId, scope.label);
@@ -2300,10 +2447,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         await closeMindClient(client, clientLabel);
         return { ok: false, code: handleResult.code, stage: "handle" };
       }
+      const hasWriteOpener =
+        scope.kind === "hub"
+          ? options.mindcore?.writeHub !== undefined
+          : options.mindcore?.writeFactory !== undefined;
       return {
         ok: true,
         client,
-        handle: wrapsWrites ? wrapBorrowingMindHandle(scope, handleResult.value) : handleResult.value,
+        handle: hasWriteOpener ? wrapBorrowingMindHandle(scope, handleResult.value) : handleResult.value,
       };
     }
     const probe = await inspectMind(client, scope.mindId);
@@ -3072,6 +3223,49 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     })();
   };
 
+  const runWatchPump = (): void => {
+    if (disposed || watchPump !== null) return;
+    watchPump = (async () => {
+      try {
+        for (const { bridge, factoryId: bridgeFactoryId } of activeViewBridges()) {
+          if (disposed) return;
+          const drained = await bridge.drainWatch();
+          if (drained.changedPaths.length === 0 && !drained.refreshed) continue;
+          const snapshot = bridge.lastSnapshot();
+          if (snapshot !== null && bridgeFactoryId !== undefined) {
+            applyHarnessSnapshot(bridgeFactoryId, snapshot);
+          }
+        }
+      } catch (cause) {
+        report("watch drain pump failed", cause);
+      } finally {
+        watchPump = null;
+      }
+    })();
+  };
+
+  const startWatchPump = (): void => {
+    if (disposed || watchTimer !== null) return;
+    const intervalMs = Math.max(1, options.inboxPollMs ?? 250);
+    if (options.eventCore === false) {
+      // Event-core-disabled hubs still poll watches while any bridge is registered.
+      const tick = setInterval(runWatchPump, intervalMs);
+      watchTimer = tick;
+      unrefTimer(tick);
+      return;
+    }
+    const tick = setInterval(runWatchPump, intervalMs);
+    watchTimer = tick;
+    unrefTimer(tick);
+  };
+
+  const stopWatchPump = (): void => {
+    if (watchTimer !== null) {
+      clearInterval(watchTimer);
+      watchTimer = null;
+    }
+  };
+
   const runOutboxPump = (): void => {
     if (disposed || outboxPump !== null) return;
     outboxPump = (async () => {
@@ -3456,6 +3650,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       clearInterval(outboxTimer);
       outboxTimer = null;
     }
+    stopWatchPump();
+    const pendingWatch = watchPump;
+    if (pendingWatch !== null) {
+      try {
+        await pendingWatch;
+      } catch (cause) {
+        report("watch pump drain failed", cause);
+      }
+    }
     const pendingInbox = inboxPump;
     if (pendingInbox !== null) {
       try {
@@ -3512,6 +3715,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         outboxTimer = setInterval(runOutboxPump, outboxPollMs);
         unrefTimer(outboxTimer);
       }
+      startWatchPump();
     }
   };
 
@@ -3527,6 +3731,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (outboxTimer !== null) {
         clearInterval(outboxTimer);
         outboxTimer = null;
+      }
+      stopWatchPump();
+      const pendingWatch = watchPump;
+      if (pendingWatch !== null) {
+        try {
+          await pendingWatch;
+        } catch (cause) {
+          report("watch pump drain failed", cause);
+        }
       }
       const pendingInbox = inboxPump;
       if (pendingInbox !== null) {
@@ -3677,8 +3890,24 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       // Only a dispatch intent reaches the worktree/worker port; other actions are recorded only.
       if (intent.action !== "dispatch") return { ok: true };
       let created: WorktreeInfo | null = null;
-      // A failure before a worker starts removes the fresh worktree so the cell stays retryable.
+      let startedSession: RunSessionResult | null = null;
+      // A failure after start kills the spawned terminal, then removes the fresh worktree.
       const cleanup = async (): Promise<void> => {
+        const session = startedSession;
+        startedSession = null;
+        if (session !== null) {
+          try {
+            const killed = await factoryExec.killWorker({
+              address: session.address,
+              expectedFactoryId: ctx.factoryId,
+              expectedCellId: ctx.cellId,
+              expectedDispatchId: ctx.dispatchId,
+            });
+            if (!killed.ok) report(`dispatch orphan kill refused for ${session.address}`, killed.code);
+          } catch (cause) {
+            report(`dispatch orphan kill failed for ${session.address}`, cause);
+          }
+        }
         if (created === null) return;
         const worktree = created;
         created = null;
@@ -3831,6 +4060,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             await cleanup();
             return fail(session.code);
           }
+          startedSession = session.value;
           const isTemplateRun =
             session.value.isTemplateRun || session.value.mode === "template";
           if (isTemplateRun) {
@@ -4224,22 +4454,23 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         liveAlarms = [];
       }
       const pendingDecisions: SceneDecisionIR[] = [...(sceneSnapshot?.decisions ?? [])];
-      const viewPending = readMstarPendingDecisions(
-        activeMstarViewBridge()?.lastSnapshot() ?? null,
-      );
-      for (const item of viewPending) {
-        if (pendingDecisions.some((decision) => decision.id === item.id)) continue;
-        pendingDecisions.push({
-          id: item.id,
-          title: item.title,
-          summary: item.prompt,
-          options: item.options,
-          createdMs: 0,
-          source: "mstar_view",
-          ...(item.bundleId !== undefined ? { bundleId: item.bundleId } : {}),
-          ...(item.key !== undefined ? { key: item.key } : {}),
-          ...(item.revision !== undefined ? { revision: item.revision } : {}),
-        });
+      for (const { bridge, factoryId: bridgeFactoryId } of activeViewBridges()) {
+        const viewPending = readMstarPendingDecisions(bridge.lastSnapshot());
+        for (const item of viewPending) {
+          if (pendingDecisions.some((decision) => decision.id === item.id)) continue;
+          pendingDecisions.push({
+            id: item.id,
+            ...(bridgeFactoryId !== undefined ? { factoryId: bridgeFactoryId } : {}),
+            title: item.title,
+            summary: item.prompt,
+            options: item.options,
+            createdMs: 0,
+            source: "mstar_view",
+            ...(item.bundleId !== undefined ? { bundleId: item.bundleId } : {}),
+            ...(item.key !== undefined ? { key: item.key } : {}),
+            ...(item.revision !== undefined ? { revision: item.revision } : {}),
+          });
+        }
       }
       const liveFacts: ChiefLiveFacts = {
         alarms: liveAlarms,
@@ -4403,22 +4634,55 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               ? nonEmptyText(payload.bundleId)
               : undefined;
           const bundleId = cardBundleId ?? payloadBundleId;
+          const key = readPayloadString(payload, ["decisionKey", "decision_key", "key"]) ?? card.cardId;
+          const revision = readPayloadRevision(payload) ?? "1";
+          const targetActorId = readPayloadString(payload, [
+            "targetActorId",
+            "target_actor_id",
+            "actorId",
+            "actor_id",
+          ]);
           const createdMs = Date.parse(card.createdAt);
           decisions.push({
             id: card.cardId,
             ...(card.factoryId !== null ? { factoryId: card.factoryId } : {}),
+            ...(targetActorId !== undefined ? { actorId: targetActorId } : {}),
             title: card.conclusion,
             summary: card.body,
             options: (card.options ?? []).map((option) => ({ id: option.id, label: option.label })),
             createdMs: Number.isNaN(createdMs) ? 0 : createdMs,
             ...(bundleId !== undefined ? { bundleId } : {}),
             ...(prRef !== undefined ? { prRef } : {}),
+            ...(key !== undefined ? { key } : {}),
+            ...(revision !== undefined ? { revision } : {}),
             source: "outbox",
             ...(targetAlias !== undefined ? { targetAlias } : {}),
           });
         }
       } catch (cause) {
         report("scene snapshot outbox read failed", cause);
+      }
+    }
+    const pendingViewKeys = new Set<string>();
+    for (const { bridge, factoryId: bridgeFactoryId } of activeViewBridges()) {
+      for (const item of readMstarPendingDecisions(bridge.lastSnapshot())) {
+        const viewKey = `${bridgeFactoryId ?? ""}::${item.id}`;
+        if (pendingViewKeys.has(viewKey)) continue;
+        pendingViewKeys.add(viewKey);
+        if (decisions.some((decision) => decision.id === item.id)) continue;
+        const factoryIdValue = bridgeFactoryId;
+        decisions.push({
+          id: item.id,
+          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+          title: item.title,
+          summary: item.prompt,
+          options: item.options,
+          createdMs: 0,
+          source: "mstar_view",
+          ...(item.bundleId !== undefined ? { bundleId: item.bundleId } : {}),
+          ...(item.key !== undefined ? { key: item.key } : {}),
+          ...(item.revision !== undefined ? { revision: item.revision } : {}),
+        });
       }
     }
     const factoriesList = store.listFactories();
@@ -4489,7 +4753,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       };
     });
     const memories: SceneMemoryIR[] = [];
-    const mcpStatus = resolveMcpBinaryStatus();
+    const mcpStatus = await resolveMcpBinaryStatus();
     const addMemory = async (
       mind: MindcoreHandlePort | null,
       scope: "hub" | "factory",
@@ -4999,18 +5263,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     for (const targetId of targetIds) {
       if (disposed) return;
       const bridge = ensureFactoryMstarViewBridge(targetId);
+      if (bridge === null) continue;
       try {
         const refreshed = await bridge.refresh();
         await bridge.attachWatch();
-        if (!refreshed.ok || refreshed.snapshot.source !== "snapshot") continue;
-        const snapshot = refreshed.snapshot;
-        harnessSummaryByFactory.set(targetId, {
-          activeWorkflows: countActiveWorkflows(snapshot.execution),
-          pendingBundleCount: countPendingBundles(snapshot.review),
-          pendingDecisionCount: countPendingDecisions(snapshot.review),
-          updatedAtMs: snapshot.refreshedAt,
-          source: "snapshot",
-        });
+        if (!refreshed.ok) continue;
+        applyHarnessSnapshot(targetId, refreshed.snapshot);
+        startWatchPump();
       } catch (cause) {
         report(`harness state refresh failed for ${targetId}`, cause);
       }
@@ -5084,6 +5343,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     return outcome;
   };
 
+  interface DecisionMetadata {
+    readonly source: "outbox" | "alarm" | "mstar_view";
+    readonly optionId: string;
+    readonly targetActorId?: string;
+    readonly targetAlias?: string;
+    readonly bundleId?: string;
+    readonly key?: string;
+    readonly revision?: string | number;
+    readonly factoryId?: string;
+    readonly title: string;
+  }
+  const decisionMetadata = new Map<string, DecisionMetadata>();
   const acknowledgeDecision = async (input: {
     decisionId: string;
     optionId: string;
@@ -5121,14 +5392,26 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     let targetAlias: string | undefined;
     let targetActorId = nonEmptyText(input.targetActorId);
     let viewFailure: { readonly code: string; readonly message: string } | null = null;
+    const priorMeta = decisionMetadata.get(decisionId);
     try {
       if (input.source === "outbox") {
         const card = listUnacknowledgedOutboxCards(handle, 500).find(
           (item) => item.cardId === decisionId,
         );
         if (card === undefined) {
-          return fail("NOT_FOUND", "未找到待拍板决策（可能已处理），未记录拍板");
-        }
+          if (priorMeta === undefined || priorMeta.source !== "outbox") {
+            return fail("NOT_FOUND", "未找到待拍板决策（可能已处理），未记录拍板");
+          }
+          // Retry after deferred acknowledgement: ledger already settled; only delivery is retried.
+          if (priorMeta.optionId !== optionId) {
+            return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+          }
+          acknowledged = true;
+          title = priorMeta.title;
+          targetActorId = targetActorId ?? priorMeta.targetActorId;
+          targetAlias = targetAlias ?? priorMeta.targetAlias;
+          optionLabel = optionId;
+        } else {
         const chosen = card.options?.find((item) => item.id === optionId);
         if (card.options !== null && card.options !== undefined && card.options.length > 0 && chosen === undefined) {
           return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
@@ -5159,28 +5442,56 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const key =
           readPayloadString(payload, ["decisionKey", "decision_key", "key"]) ?? card.cardId;
         const revision = readPayloadRevision(payload) ?? "1";
+        const factoryIdValue = card.factoryId ?? undefined;
         acknowledged = acknowledgeOutboxCard(handle, card.cardId, now());
         if (!acknowledged) {
           return fail("ALREADY_ACKNOWLEDGED", "该决策已被处理，未重复落账");
         }
-        if (cardBundleId !== undefined) {
+        decisionMetadata.set(decisionId, {
+          source: "outbox",
+          optionId,
+          ...(targetActorId !== undefined ? { targetActorId } : {}),
+          ...(targetAlias !== undefined ? { targetAlias } : {}),
+          ...(cardBundleId !== undefined ? { bundleId: cardBundleId } : {}),
+          key,
+          revision,
+          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+          title,
+        });
+        if (cardBundleId !== undefined && options.mstarView != null) {
           if (!isValidExactBundle(cardBundleId)) {
             viewFailure = { code: "INVALID_BUNDLE", message: "bundleId 非精确标识，未回写 MStar View" };
           } else {
             // Owner-confirmed L2 path: acknowledgeDecision is only invoked from the owner click flow.
-            const bridge = activeMstarViewBridge(card.factoryId ?? "hub") ?? ensureFactoryMstarViewBridge("hub");
-            const decided = await bridge.decide({
-              bundle: cardBundleId,
-              key,
-              revision,
-              action: optionId,
-              option: optionId,
-              ...(input.note !== undefined ? { note: redact(input.note) } : {}),
-              humanConfirmed: true,
-              source: "owner_click",
-            });
-            if (!decided.ok) viewFailure = { code: decided.code, message: decided.message };
+            targetAlias = targetAliasFromPayload(payload);
+            if (targetActorId === undefined) {
+              targetActorId = readPayloadString(payload, [
+                "targetActorId",
+                "target_actor_id",
+                "actorId",
+                "actor_id",
+              ]);
+            }
+            const bridge = activeMstarViewBridge(factoryIdValue ?? "hub");
+            if (bridge === null) {
+              viewFailure = { code: "MSTAR_VIEW_DECIDE_FAILED", message: "该工厂未绑定唯一仓库，无法回写 MStar View" };
+            } else {
+              const decided = await bridge.decide({
+                bundle: cardBundleId,
+                key,
+                revision,
+                action: optionId,
+                option: optionId,
+                ...(input.note !== undefined ? { note: redact(input.note) } : {}),
+                humanConfirmed: true,
+                source: "owner_click",
+              });
+              if (!decided.ok) {
+                viewFailure = { code: decided.code === "IO_FAILED" ? "MSTAR_VIEW_DECIDE_FAILED" : decided.code, message: decided.message };
+              }
+            }
           }
+        }
         }
       } else if (input.source === "alarm") {
         const alarm = listForemanAlarms(handle).find((item) => item.alarmId === decisionId);
@@ -5189,45 +5500,102 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
         title = alarm.reason;
         if (alarm.acknowledgedAt !== null) {
-          return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
-        }
-        acknowledged = acknowledgeForemanAlarm(handle, decisionId, now());
-        if (!acknowledged) {
-          return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
+          if (priorMeta === undefined || priorMeta.source !== "alarm") {
+            return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
+          }
+          // Retry: ledger already settled, keep acknowledged true for delivery retry.
+          acknowledged = true;
+        } else {
+          acknowledged = acknowledgeForemanAlarm(handle, decisionId, now());
+          if (!acknowledged) {
+            return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
+          }
+          decisionMetadata.set(decisionId, { source: "alarm", optionId, title });
         }
       } else {
-        const bridge = activeMstarViewBridge() ?? ensureFactoryMstarViewBridge("hub");
-        if (bridge.lastSnapshot() === null) {
-          const refreshed = await bridge.refresh();
-          if (!refreshed.ok) {
+        if (options.mstarView == null) {
+          return fail("MSTAR_VIEW_DECIDE_FAILED", "MStar View 桥接未启用，未记录拍板");
+        }
+        // Prefer the factory bridge whose pending snapshot contains this decision.
+        let bridge: MstarViewBridge | null = null;
+        for (const { bridge: candidate } of activeViewBridges()) {
+          if (
+            readMstarPendingDecisions(candidate.lastSnapshot()).some(
+              (entry) => entry.id === decisionId,
+            )
+          ) {
+            bridge = candidate;
+            break;
+          }
+        }
+        if (bridge === null) bridge = activeMstarViewBridge();
+        const snapshotItem =
+          bridge === null
+            ? undefined
+            : readMstarPendingDecisions(bridge.lastSnapshot()).find((entry) => entry.id === decisionId);
+        if (bridge === null || bridge.lastSnapshot() === null) {
+          const refreshed = bridge === null ? null : await bridge.refresh();
+          if (refreshed !== null && !refreshed.ok) {
             return fail(refreshed.code, `MStar View 刷新失败：${redact(refreshed.message)}`);
           }
         }
-        const item = readMstarPendingDecisions(bridge.lastSnapshot()).find(
-          (entry) => entry.id === decisionId,
-        );
-        if (item === undefined) {
+        const item =
+          snapshotItem ??
+          (bridge === null
+            ? undefined
+            : readMstarPendingDecisions(bridge.lastSnapshot()).find((entry) => entry.id === decisionId));
+        const meta = decisionMetadata.get(decisionId);
+        if (item === undefined && meta === undefined) {
+          if (bridge === null) {
+            return fail("MSTAR_VIEW_DECIDE_FAILED", "MStar View 桥接不可用，未记录拍板");
+          }
           return fail("NOT_FOUND", "MStar View 中未找到该待拍板决策（请先刷新），未记录拍板");
         }
-        if (item.options.length > 0 && !item.options.some((entry) => entry.id === optionId)) {
-          return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+        if (item !== undefined) {
+          if (item.options.length > 0 && !item.options.some((entry) => entry.id === optionId)) {
+            return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+          }
+          title = item.title;
+          optionLabel = item.options.find((entry) => entry.id === optionId)?.label;
+          if (item.bundleId === undefined || !isValidExactBundle(item.bundleId)) {
+            return fail("INVALID_BUNDLE", "该决策缺少精确的 bundleId，未回写 MStar View");
+          }
+        } else {
+          title = meta!.title;
+          if (meta!.bundleId === undefined || !isValidExactBundle(meta!.bundleId)) {
+            return fail("INVALID_BUNDLE", "该决策缺少精确的 bundleId，未回写 MStar View");
+          }
         }
-        title = item.title;
-        optionLabel = item.options.find((entry) => entry.id === optionId)?.label;
-        if (item.bundleId === undefined || !isValidExactBundle(item.bundleId)) {
-          return fail("INVALID_BUNDLE", "该决策缺少精确的 bundleId，未回写 MStar View");
+        const bundleIdValue = item?.bundleId ?? meta!.bundleId!;
+        const keyValue = item?.key ?? meta?.key ?? item?.id ?? decisionId;
+        const revisionValue = item?.revision ?? meta?.revision ?? "1";
+        if (bridge === null) {
+          return fail("MSTAR_VIEW_DECIDE_FAILED", "MStar View 桥接不可用，未记录拍板");
         }
         const decided = await bridge.decide({
-          bundle: item.bundleId,
-          key: item.key ?? item.id,
-          revision: item.revision ?? "1",
+          bundle: bundleIdValue,
+          key: keyValue,
+          revision: revisionValue,
           action: optionId,
           option: optionId,
           ...(input.note !== undefined ? { note: redact(input.note) } : {}),
           humanConfirmed: true,
           source: "owner_click",
         });
-        if (!decided.ok) return fail(decided.code, `MStar View 回写失败：${redact(decided.message)}`);
+        if (!decided.ok) {
+          return fail(
+            decided.code === "IO_FAILED" ? "MSTAR_VIEW_DECIDE_FAILED" : decided.code,
+            `MStar View 回写失败：${redact(decided.message)}`,
+          );
+        }
+        decisionMetadata.set(decisionId, {
+          source: "mstar_view",
+          optionId,
+          bundleId: bundleIdValue,
+          key: keyValue,
+          revision: revisionValue,
+          title,
+        });
         acknowledged = true;
       }
 
@@ -5269,7 +5637,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       }
       if (viewFailure !== null) {
-        deliveryMessage = `${deliveryMessage}；MStar View 回写失败（${viewFailure.code}）：${redact(viewFailure.message)}`;
+        const detailMessage = `MStar View 回写失败（${viewFailure.code}）：${redact(viewFailure.message)}`;
+        return {
+          ok: false,
+          acknowledged,
+          deliveredToOrche,
+          deliveryCode: "MSTAR_VIEW_DECIDE_FAILED",
+          message: `${deliveryMessage}；${detailMessage}`,
+        };
       }
       return {
         ok: true,

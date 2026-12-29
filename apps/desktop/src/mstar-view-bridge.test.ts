@@ -236,6 +236,51 @@ test("decide enforces HARD RED LINE: rejects AI/unconfirmed calls and wildcards 
   expect(nativeCalls).toBe(1);
 });
 
+test("bridge decide is idempotent for an identical successful request and does not re-invoke a stateful CLI", async () => {
+  let nativeCalls = 0;
+  const decided = new Set<string>();
+  const exec = fakeServe({
+    mstarViewDecide: async (request) => {
+      nativeCalls += 1;
+      const dedupe = `${request.bundle}:${request.key}:${request.revision}`;
+      if (decided.has(dedupe)) {
+        return { ok: false, code: "IO_FAILED" };
+      }
+      decided.add(dedupe);
+      return { ok: true, value: { data: { decided: true } } };
+    },
+  });
+  const shared = new Map<string, unknown>();
+  const bridge = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", recordedDecisions: shared });
+  const request = {
+    bundle: "bundle-1",
+    key: "approve",
+    revision: 2,
+    action: "approve",
+    option: "approve",
+    humanConfirmed: true,
+    source: "owner_click" as const,
+  };
+  const first = await bridge.decide(request);
+  const second = await bridge.decide({ ...request, revision: "2" });
+  expect(first).toEqual({ ok: true, data: { decided: true } });
+  expect(second).toEqual({ ok: true, data: { decided: true } });
+  expect(nativeCalls).toBe(1);
+
+  // A different option at the same revision is not deduped and reaches the CLI.
+  const other = await bridge.decide({ ...request, action: "hold", option: "hold" });
+  expect(other.ok).toBe(false);
+  expect(nativeCalls).toBe(2);
+
+  // A second bridge sharing the cache also stays idempotent.
+  const sibling = createMstarViewBridge({ factoryExec: exec.exec, repoHandle: "repo_1", recordedDecisions: shared });
+  const third = await sibling.decide(request);
+  expect(third).toEqual({ ok: true, data: { decided: true } });
+  expect(nativeCalls).toBe(2);
+  await bridge.dispose();
+  await sibling.dispose();
+});
+
 test("bridge forwards dynamic repoHandle from openNode and resolveRepoHandle to mstarViewServeStart", async () => {
   const dynamic = fakeServe();
   const dynamicBridge = createMstarViewBridge({

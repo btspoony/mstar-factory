@@ -388,6 +388,25 @@ fn error_codes_are_closed_and_redacted() {
 }
 
 #[test]
+fn companion_binary_resolution_checks_executable_sibling_and_explicit_paths() {
+    let dir = std::env::temp_dir().join(format!("mstar-fe-companion-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    assert!(companion_binary_in(&dir).is_none());
+    let sibling = dir.join("mstar-factory-mind");
+    std::fs::write(&sibling, "#!/bin/sh\n").expect("write");
+    assert!(companion_binary_in(&dir).is_none(), "non-executable sibling is rejected");
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert_eq!(companion_binary_in(&dir), Some(sibling.clone()));
+
+    let requested = resolve_mcp_binary(&json!({ "path": sibling.to_string_lossy() }).to_string()).expect("request");
+    assert_eq!(requested["path"], json!(sibling.to_string_lossy()));
+    let missing = resolve_mcp_binary(&json!({ "path": dir.join("missing").to_string_lossy() }).to_string()).expect("missing");
+    assert_eq!(missing["path"], Value::Null);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn handle_derivation_is_deterministic_fnv1a64() {
     assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);

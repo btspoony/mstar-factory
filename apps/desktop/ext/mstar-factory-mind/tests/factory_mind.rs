@@ -74,6 +74,27 @@ fn builder_registers_factory_mind_ask_with_schema() {
 }
 
 #[test]
+fn synthesis_payload_sends_m1_rules_and_never_the_m0_mind_id_as_rules() {
+    let context = ContextBundle {
+        frame: json!({
+            "m0": "mind:factory-alpha",
+            "m1": [{"entry_id": "k1", "collection": "rules", "section_id": "s1", "body": "ALWAYS-RUN-TARGETED-TESTS"}],
+            "m1_proc": [{"entry_id": "k2", "collection": "rules", "body": "NEVER-COMMIT-SECRETS"}],
+        }),
+        recall: json!({}),
+        search: json!({}),
+        citations: vec![json!({"id": "knowledge:rules:k1", "source": "frame"})],
+    };
+    let payload = mstar_factory_mind::synthesis_payload("which rule applies?", &context);
+    let rules_text = payload["frame_rules"].to_string();
+    assert!(rules_text.contains("ALWAYS-RUN-TARGETED-TESTS"), "m1 rule body: {rules_text}");
+    assert!(rules_text.contains("NEVER-COMMIT-SECRETS"), "m1_proc rule body: {rules_text}");
+    assert!(!rules_text.contains("mind:factory-alpha"), "m0 Mind id must not be sent as rules: {rules_text}");
+    assert_eq!(payload["question"], "which rule applies?");
+    assert_eq!(payload["citations"][0]["id"], "knowledge:rules:k1");
+}
+
+#[test]
 fn connection_resolution_prefers_explicit_arguments() {
     let args = json!({
         "authority_root": "/tmp/a",
