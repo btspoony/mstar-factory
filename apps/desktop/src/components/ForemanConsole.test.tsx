@@ -2304,6 +2304,77 @@ test("in-flight L2 confirmations merge only their card feedback into the latest 
   expect(delivery.B).toEqual(staleB);
 });
 
+test("runL2ConfirmationAttempt stops before outbound writes and acks once attempt is stale", async () => {
+  const card: L2DecisionCardItem = {
+    id: "d-stale-guard",
+    factoryId: "factory-1",
+    nodeId: "actor-ops",
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: "是否发布",
+    action: "确认发布窗口",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+    bundle: "bundle-stale-guard",
+  };
+  const recordOptionIds: string[] = [];
+  const ackOptionIds: string[] = [];
+  let releaseRecord: () => void = () => {};
+  const recordGate = new Promise<void>((resolve) => { releaseRecord = resolve; });
+  let recordStarted = false;
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: async (input: { readonly optionId: string }) => {
+      ackOptionIds.push(input.optionId);
+      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+
+  // Already stale before start: neither recordDecision nor acknowledgeDecision is issued.
+  const preStale = await runL2ConfirmationAttempt({
+    card,
+    selection: "approve",
+    recordDecision: async (request) => {
+      recordOptionIds.push(request.optionId);
+      return { ok: true, connected: true, persisted: true, message: "" };
+    },
+    hub,
+    isStale: () => true,
+  });
+  expect(preStale).toBeNull();
+  expect(recordOptionIds).toEqual([]);
+  expect(ackOptionIds).toEqual([]);
+
+  // Re-selection during recordDecision cancels the attempt before acknowledgeDecision.
+  let stale = false;
+  const inFlight = runL2ConfirmationAttempt({
+    card,
+    selection: "approve",
+    recordDecision: async (request) => {
+      recordOptionIds.push(request.optionId);
+      recordStarted = true;
+      await recordGate;
+      return { ok: true, connected: true, persisted: true, message: "" };
+    },
+    hub,
+    isStale: () => stale,
+  });
+  while (!recordStarted) await Promise.resolve();
+  stale = true;
+  releaseRecord();
+  expect(await inFlight).toBeNull();
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(ackOptionIds).toEqual([]);
+});
+
 test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {
   const calls: unknown[] = [];
   let ackAlarmCalls = 0;
@@ -2598,7 +2669,7 @@ test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → deli
   expectCleanCopy(app.texts());
 });
 
-test("QC2-W-003 stale same-card attempt completion after re-selecting hold discards approve feedback and resolution", async () => {
+test("QC2-W-003 same-card in-flight re-selection keeps failed attempt pending and reconciles late ack from snapshot", async () => {
   const app = await openWide();
   await app.press("id:harness-l2-same-card");
   await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 15000 });
@@ -2637,7 +2708,7 @@ test("QC2-W-003 stale same-card attempt completion after re-selecting hold disca
   await app.waitUntil(() => ackLogHas("ack-settled:approve#1"), { timeout: 10000 });
   await expectHoldStillPending();
 
-  // Success path: start approve confirm again, re-select hold, then approve ack succeeds late.
+  // Success path: approve ack already in flight settles after re-selecting hold; snapshot reconciliation wins.
   await showInAssistantStream(app, "l2-option-dec-l2-loop-approve");
   await app.press("id:l2-option-dec-l2-loop-approve");
   await app.waitUntil(
@@ -2658,17 +2729,19 @@ test("QC2-W-003 stale same-card attempt completion after re-selecting hold disca
 
   await app.press("id:harness-l2-ack-ok");
   await app.waitUntil(() => ackLogHas("ack-settled:approve#2"), { timeout: 10000 });
-  await expectHoldStillPending();
-
-  // A subsequent hold confirmation uses the latest selection and resolves the card normally.
-  await showInAssistantStream(app, "l2-confirm-dec-l2-loop");
-  await app.press("id:l2-confirm-dec-l2-loop");
-  await app.waitUntil(() => ackLogHas("ack:dec-l2-loop:hold:outbox:actor-ops#3"), { timeout: 10000 });
-  await app.press("id:harness-l2-ack-ok");
-  await app.waitUntil(() => app.shows("id:l2-record-dec-l2-loop"), { timeout: 10000 });
-  expect(app.texts("id:l2-record-dec-l2-loop").join("")).toContain("暂缓发布");
-  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  await app.waitUntil(
+    () => app.texts("id:l2-pending-count").join("") === "0 项待拍板"
+      && !app.shows("id:l2-card-dec-l2-loop"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-confirm-dec-l2-loop")).toBe(false);
   expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+
+  // No divergent hold confirmation or extra MStar View write was issued for the re-selected option.
+  const log = app.texts("id:probe-collab-log").join(" ");
+  expect(log).not.toContain("ack:dec-l2-loop:hold:");
+  expect(log.split(" ").filter((entry) => entry.startsWith("view-decide:"))).toHaveLength(2);
+  expectCleanCopy(app.texts());
 });
 
 test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and independent warning without retry-send", async () => {

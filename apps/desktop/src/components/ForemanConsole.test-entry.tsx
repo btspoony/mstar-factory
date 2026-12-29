@@ -714,6 +714,7 @@ function createFakeHub(options?: {
   const sceneListeners = new Set<(event: SceneEventIR) => void>();
   let cHarnessFactoryId: string | undefined = "c-f1";
   let l2AckCallCount = 0;
+  let sameCardAckedOption: string | null = null;
   if (options?.withV08ThemeSnapshot === true) {
     factories.push({ id: "fac-v08" as FactoryId, name: "指挥闭环项目", charterPath: null, runState: "running" });
     factoryCounter = 1;
@@ -1158,30 +1159,33 @@ function createFakeHub(options?: {
       };
     };
   } else if (options?.withL2LoopSnapshot === true) {
-    getSceneSnapshot = async () => ({
-      schemaVersion: 1, generatedAtMs: Date.now(),
-      machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
-      factories: [{
-        id: "factory-1", name: "多目录开工项目", repoHandle: "repo_alpha", repoDisplayName: "alpha",
-        activeActorCount: 1, pendingDecisionCount: 1, takingOverCount: 0,
-      }],
-      actors: [{
-        id: "actor-ops", address: "local/ops-lead", machineId: "local", factoryId: "factory-1",
-        kind: "managed_orche", role: "orche", title: "发布工头", statusSummary: "等待拍板",
-        alias: "ops-lead", state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
-      }],
-      decisions: [{
-        id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
-        title: "确认发布窗口拍板", summary: "是否按方案发布",
-        options: options.l2LoopScenario === "same-card-deferred"
-          ? [{ id: "approve", label: "同意发布" }, { id: "hold", label: "暂缓发布" }]
-          : [{ id: "approve", label: "同意发布" }],
-        createdMs: P2_CONSOLE_NOW,
-        source: "outbox", targetAlias: "ops-lead", bundleId: "bundle-exact-1", key: "release-key", revision: 2,
-      }],
-      memories: [],
-      summary: { activeFactories: 1, runningActors: 1, externalActors: 0, pendingDecisions: 1, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
-    });
+    getSceneSnapshot = async () => {
+      const settled = sameCardAckedOption !== null;
+      return {
+        schemaVersion: 1, generatedAtMs: Date.now(),
+        machines: [{ id: "local", ownerLabel: "本机电脑", rawName: "local", kind: "local", status: "connected" }],
+        factories: [{
+          id: "factory-1", name: "多目录开工项目", repoHandle: "repo_alpha", repoDisplayName: "alpha",
+          activeActorCount: 1, pendingDecisionCount: settled ? 0 : 1, takingOverCount: 0,
+        }],
+        actors: [{
+          id: "actor-ops", address: "local/ops-lead", machineId: "local", factoryId: "factory-1",
+          kind: "managed_orche", role: "orche", title: "发布工头", statusSummary: "等待拍板",
+          alias: "ops-lead", state: "working", takingOver: false, createdMs: null, updatedMs: null, hasMStarView: false,
+        }],
+        decisions: settled ? [] : [{
+          id: "dec-l2-loop", factoryId: "factory-1", actorId: "actor-ops",
+          title: "确认发布窗口拍板", summary: "是否按方案发布",
+          options: options.l2LoopScenario === "same-card-deferred"
+            ? [{ id: "approve", label: "同意发布" }, { id: "hold", label: "暂缓发布" }]
+            : [{ id: "approve", label: "同意发布" }],
+          createdMs: P2_CONSOLE_NOW,
+          source: "outbox", targetAlias: "ops-lead", bundleId: "bundle-exact-1", key: "release-key", revision: 2,
+        }],
+        memories: [],
+        summary: { activeFactories: 1, runningActors: 1, externalActors: 0, pendingDecisions: settled ? 0 : 1, takingOverActors: 0, blockedActors: 0, filteredNoiseCount: 0 },
+      };
+    };
   } else if (options?.withDecisionSceneSnapshot === true) {
     getSceneSnapshot = async () => ({
       schemaVersion: 1, generatedAtMs: Date.now(), machines: [], factories: [], actors: [],
@@ -1417,6 +1421,7 @@ function createFakeHub(options?: {
           const deferred = new Promise<SameCardAckReceipt>((res) => { resolve = res; });
           sameCardAckResolvers.push(resolve);
           const receipt = await deferred;
+          if (receipt.acknowledged) sameCardAckedOption = input.optionId;
           // Emit after microtask continuations of this attempt have had a chance to run.
           setTimeout(() => {
             collabLog.set([...collabLog(), `ack-settled:${input.optionId}#${ackSeq}`]);

@@ -542,6 +542,7 @@ export async function runL2ConfirmationAttempt(input: {
     null;
   if (chosen === null) return null;
   if (card.resolvedOptionId !== null && card.deliveryFeedback?.retryable !== true) return null;
+  if (input.isStale?.() === true) return null;
 
   const deliveryRetryOnly = card.resolvedOptionId !== null;
   let synced = false;
@@ -570,6 +571,7 @@ export async function runL2ConfirmationAttempt(input: {
     }
   }
 
+  if (input.isStale?.() === true) return null;
   const outcome = await executeL2Confirmation(hub, {
     decisionId: card.id,
     optionId: chosen,
@@ -2282,6 +2284,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const card = l2Cards().find((item) => item.id === cardId);
     if (hub === null || card === undefined) return;
     const attemptRevision = bumpL2AttemptRevision(cardId);
+    const isAttemptStale = (): boolean =>
+      disposed || props.hub !== hub || l2AttemptRevisions.get(cardId) !== attemptRevision;
 
     const attempt = await runL2ConfirmationAttempt({
       card,
@@ -2289,15 +2293,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       selection: l2Selections()[cardId] ?? null,
       recordDecision: (request) => activePorts().mstarView.recordDecision(request),
       hub: hub as unknown as Parameters<typeof executeL2Confirmation>[0],
-      onRecordedMessage: (message) => inspectorActionNotice.set(message),
-      isStale: () => disposed || props.hub !== hub,
+      onRecordedMessage: (message) => {
+        if (!isAttemptStale()) inspectorActionNotice.set(message);
+      },
+      isStale: isAttemptStale,
     });
-    if (
-      attempt === null ||
-      disposed ||
-      props.hub !== hub ||
-      l2AttemptRevisions.get(cardId) !== attemptRevision
-    ) return;
+    if (disposed || props.hub !== hub) return;
+    if (l2AttemptRevisions.get(cardId) !== attemptRevision) {
+      // A cancelled attempt may still have settled an in-flight write upstream; adopt server state.
+      await loadSnapshot(hub, isDisposed);
+      return;
+    }
+    if (attempt === null) return;
 
     l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
     if (attempt.outcome.acknowledged) {
