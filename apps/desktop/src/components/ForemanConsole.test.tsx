@@ -5,6 +5,7 @@ import {
   buildConsoleIdentityUpsertRequest,
   createSceneSnapshotRefreshGuard,
   executeL2Confirmation,
+  mergeL2DeliveryFeedback,
   projectOrchestratorCounts,
   readExternalTerminalTail,
   runL2ConfirmationAttempt,
@@ -12,7 +13,7 @@ import {
   selectL2OptionState,
   selectPrDirectUrl,
 } from "./ForemanConsole";
-import type { L2DecisionCardItem } from "../console-state-v3";
+import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
 import type { FactorySceneIR, SceneActorIR } from "./scene-ir-contract";
 import type { SingleProcessHub } from "../single-process-hub";
 
@@ -2170,24 +2171,27 @@ test("L2 failed confirmation then re-select clears stale feedback and submits th
   const failedAttempt = await runL2ConfirmationAttempt({
     card: baseCard,
     selection: "approve",
-    delivery: {},
     recordDecision,
     hub,
   });
   expect(failedAttempt).not.toBeNull();
   expect(recordOptionIds).toEqual(["approve"]);
   expect(ackOptionIds).toEqual(["approve"]);
-  expect(failedAttempt!.delivery[cardId]).toMatchObject({ state: "failed", optionId: "approve" });
+  expect(failedAttempt!.deliveryFeedback).toMatchObject({ state: "failed", optionId: "approve" });
 
   // Owner picks a different option: stale failure feedback is dropped from state.
-  const reselected = selectL2OptionState({ [cardId]: "approve" }, failedAttempt!.delivery, cardId, "hold");
+  const reselected = selectL2OptionState(
+    { [cardId]: "approve" },
+    { [cardId]: failedAttempt!.deliveryFeedback! },
+    cardId,
+    "hold",
+  );
   expect(reselected.selections[cardId]).toBe("hold");
   expect(reselected.delivery[cardId]).toBeUndefined();
 
   const retryAttempt = await runL2ConfirmationAttempt({
     card: { ...baseCard, selectedOptionId: "hold" },
     selection: reselected.selections[cardId],
-    delivery: reselected.delivery,
     recordDecision,
     hub,
   });
@@ -2196,7 +2200,7 @@ test("L2 failed confirmation then re-select clears stale feedback and submits th
   expect(ackOptionIds).toEqual(["approve", "hold"]);
   expect(retryAttempt!.chosen).toBe("hold");
   expect(retryAttempt!.outcome.acknowledged).toBe(true);
-  expect(retryAttempt!.delivery[cardId]).toMatchObject({ state: "delivered", optionId: "hold" });
+  expect(retryAttempt!.deliveryFeedback).toMatchObject({ state: "delivered", optionId: "hold" });
 
   // Precedence guard: explicit current selection beats an attached stale deliveryFeedback optionId.
   const staleFeedbackCard: L2DecisionCardItem = {
@@ -2207,13 +2211,97 @@ test("L2 failed confirmation then re-select clears stale feedback and submits th
   const precedenceAttempt = await runL2ConfirmationAttempt({
     card: staleFeedbackCard,
     selection: "hold",
-    delivery: { [cardId]: staleFeedbackCard.deliveryFeedback! },
     recordDecision,
     hub,
   });
   expect(precedenceAttempt!.chosen).toBe("hold");
   expect(recordOptionIds).toEqual(["approve", "hold", "hold"]);
   expect(ackOptionIds).toEqual(["approve", "hold", "hold"]);
+});
+
+test("in-flight L2 confirmations merge only their card feedback into the latest delivery map", async () => {
+  const makeCard = (id: string): L2DecisionCardItem => ({
+    id,
+    factoryId: "factory-1",
+    nodeId: `node-${id}`,
+    shortLabel: "等你拍板",
+    tone: "attention",
+    badge: "L2 待拍板",
+    title: `决定 ${id}`,
+    action: "确认",
+    target: "@ops-lead",
+    scope: "来源 outbox",
+    risk: "未确认不生效",
+    reversible: "可改选",
+    options: [{ id: "approve", label: "同意", detail: "" }, { id: "hold", label: "暂缓", detail: "" }],
+    selectedOptionId: "approve",
+    resolvedOptionId: null,
+    resolvedAt: null,
+    source: "outbox",
+  });
+  type AckResult = { ok: boolean; acknowledged: boolean; deliveredToOrche: boolean; message: string };
+  interface Deferred<T> { promise: Promise<T>; resolve: (value: T) => void }
+  // App lib target is ES2023, so Promise.withResolvers is unavailable.
+  const deferred = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => { resolve = res; });
+    return { promise, resolve };
+  };
+  const acks = new Map<string, Deferred<AckResult>>();
+  const ackStarted = new Map<string, Deferred<void>>();
+  const armAck = (id: string) => {
+    acks.set(id, deferred<AckResult>());
+    ackStarted.set(id, deferred<void>());
+  };
+  armAck("A");
+  const hub = {
+    acknowledgeAlarm: () => false,
+    acknowledgeDecision: (input: { readonly decisionId: string }) => {
+      ackStarted.get(input.decisionId)!.resolve(undefined);
+      return acks.get(input.decisionId)!.promise;
+    },
+  };
+  const recordDecision = async () => ({ ok: true, connected: true, persisted: true, message: "" });
+  const staleB = { state: "failed" as const, text: "B 旧失败", retryable: true, optionId: "approve" };
+  let selections: Record<string, string | null> = {};
+  let delivery: Record<string, L2DeliveryFeedback> = { B: staleB };
+
+  // Card A in flight while the owner re-selects card B, clearing B's stale feedback.
+  const attemptA = runL2ConfirmationAttempt({
+    card: makeCard("A"),
+    selection: "approve",
+    recordDecision,
+    hub,
+  });
+  await ackStarted.get("A")!.promise;
+  const reselected = selectL2OptionState(selections, delivery, "B", "hold");
+  selections = reselected.selections;
+  delivery = reselected.delivery;
+  expect(delivery.B).toBeUndefined();
+  acks.get("A")!.resolve({ ok: true, acknowledged: true, deliveredToOrche: true, message: "A 已送达" });
+  const resultA = await attemptA;
+  expect(resultA).not.toBeNull();
+  delivery = mergeL2DeliveryFeedback(delivery, "A", resultA!.deliveryFeedback);
+  expect(delivery.B).toBeUndefined();
+  expect(delivery.A).toMatchObject({ state: "delivered", optionId: "approve" });
+  expect(selections.B).toBe("hold");
+
+  // Two confirmations in flight resolve out of order without clobbering each other.
+  delivery = { B: staleB };
+  armAck("A");
+  armAck("C");
+  const attemptA2 = runL2ConfirmationAttempt({ card: makeCard("A"), selection: "approve", recordDecision, hub });
+  const attemptC = runL2ConfirmationAttempt({ card: makeCard("C"), selection: "hold", recordDecision, hub });
+  await Promise.all([ackStarted.get("A")!.promise, ackStarted.get("C")!.promise]);
+  acks.get("C")!.resolve({ ok: true, acknowledged: true, deliveredToOrche: true, message: "C 已送达" });
+  const resultC = await attemptC;
+  delivery = mergeL2DeliveryFeedback(delivery, "C", resultC!.deliveryFeedback);
+  acks.get("A")!.resolve({ ok: false, acknowledged: false, deliveredToOrche: false, message: "A 发送失败" });
+  const resultA2 = await attemptA2;
+  delivery = mergeL2DeliveryFeedback(delivery, "A", resultA2!.deliveryFeedback);
+  expect(delivery.A).toMatchObject({ state: "failed", optionId: "approve" });
+  expect(delivery.C).toMatchObject({ state: "delivered", optionId: "hold" });
+  expect(delivery.B).toEqual(staleB);
 });
 
 test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {

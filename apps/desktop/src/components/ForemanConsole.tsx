@@ -506,11 +506,21 @@ export function selectL2OptionState(
   return { selections: { ...selections, [cardId]: optionId }, delivery: nextDelivery };
 }
 
+export function mergeL2DeliveryFeedback(
+  delivery: Readonly<Record<string, L2DeliveryFeedback>>,
+  cardId: string,
+  feedback: L2DeliveryFeedback | null,
+): Record<string, L2DeliveryFeedback> {
+  const nextDelivery = { ...delivery };
+  if (feedback !== null) nextDelivery[cardId] = feedback;
+  else delete nextDelivery[cardId];
+  return nextDelivery;
+}
+
 export async function runL2ConfirmationAttempt(input: {
   readonly card: L2DecisionCardItem;
   readonly optionOverride?: string;
   readonly selection?: string | null;
-  readonly delivery: Readonly<Record<string, L2DeliveryFeedback>>;
   readonly recordDecision: V3UiPorts["mstarView"]["recordDecision"];
   readonly hub: Parameters<typeof executeL2Confirmation>[0];
   readonly onRecordedMessage?: (message: string) => void;
@@ -521,7 +531,7 @@ export async function runL2ConfirmationAttempt(input: {
   readonly outcome: L2ConfirmationOutcome;
   readonly synced: boolean;
   readonly syncNote: string | null;
-  readonly delivery: Record<string, L2DeliveryFeedback>;
+  readonly deliveryFeedback: L2DeliveryFeedback | null;
 } | null> {
   const { card, hub } = input;
   const chosen =
@@ -570,16 +580,13 @@ export async function runL2ConfirmationAttempt(input: {
   });
   if (input.isStale?.() === true) return null;
 
-  const nextDelivery = { ...input.delivery };
-  if (outcome.feedback !== null) nextDelivery[card.id] = outcome.feedback;
-  else delete nextDelivery[card.id];
   return {
     chosen,
     deliveryRetryOnly,
     outcome,
     synced,
     syncNote,
-    delivery: nextDelivery,
+    deliveryFeedback: outcome.feedback,
   };
 }
 
@@ -2269,7 +2276,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       card,
       ...(optionOverride !== undefined ? { optionOverride } : {}),
       selection: l2Selections()[cardId] ?? null,
-      delivery: l2Delivery(),
       recordDecision: (request) => activePorts().mstarView.recordDecision(request),
       hub: hub as unknown as Parameters<typeof executeL2Confirmation>[0],
       onRecordedMessage: (message) => inspectorActionNotice.set(message),
@@ -2277,7 +2283,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     });
     if (attempt === null || disposed || props.hub !== hub) return;
 
-    l2Delivery.set(attempt.delivery);
+    l2Delivery.set(mergeL2DeliveryFeedback(l2Delivery(), card.id, attempt.deliveryFeedback));
     if (attempt.outcome.acknowledged) {
       l2Resolved.set({
         ...l2Resolved(),
