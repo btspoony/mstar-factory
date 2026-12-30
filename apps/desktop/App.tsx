@@ -1,4 +1,4 @@
-import { Storage, View, computed, effect, mount, signal } from "nsh";
+import { Storage, View, appInfo, computed, effect, host, mount, signal } from "nsh";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
 import {
@@ -73,11 +73,15 @@ function engineLabel(): string {
 }
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
 
-// Headless test hosts have no data directory (`process.dataDir === null`). Only that
-// branch persists non-sensitive preferences in key-value storage and accepts fixture
-// ports; a production data directory keeps NSH_IO and never reads test fixtures.
-const fixturePortsEnabled = process.dataDir === null;
-const preferenceDataDir = fixturePortsEnabled ? "/mstar-preference-store" : process.dataDir;
+// Test fixtures run only in development builds that explicitly opt in via
+// `host.params.mstarAppFixtureMode === true` (headless `nsh test` opens with a
+// per-app temp `process.dataDir` in NSH 0.12.0). Release builds have
+// `appInfo().development === false`, and standalone `nsh dev`/`nsh run` runs
+// leave `host.params` empty, so both keep NSH_IO and never read test fixtures.
+const fixturePortsEnabled =
+  appInfo().development && host.params["mstarAppFixtureMode"] === true;
+const effectiveDataDir = fixturePortsEnabled ? null : process.dataDir;
+const preferenceDataDir = fixturePortsEnabled ? "/mstar-preference-store" : effectiveDataDir;
 const preferenceIo: PreferencesIo | undefined = fixturePortsEnabled
   ? {
       async mkdir() {},
@@ -269,7 +273,7 @@ function renameAssistant(nextName: string) {
   assistantName.set(normalized);
   assistantWriteChain = assistantWriteChain
     .then(async () => {
-      const ok = await writeAssistantName(process.dataDir, normalized);
+      const ok = await writeAssistantName(effectiveDataDir, normalized);
       if (!ok) {
         console.warn("Failed to persist assistant name; keeping in-memory value.");
       }
@@ -312,7 +316,7 @@ function Shell() {
     appFixture = null;
     fixtureClient = null;
     fixtureSceneClaimed = false;
-    void readAssistantName(process.dataDir).then((savedName) => {
+    void readAssistantName(effectiveDataDir).then((savedName) => {
       if (disposed || renameSeq > 0) return;
       assistantName.set(savedName);
     });
@@ -384,11 +388,14 @@ function Shell() {
     const engineId = appliedEngineId();
     if (engineId === null) return;
     const releaseHub = holdSingleProcessHub({
-      ...(process.dataDir ? { dataDir: process.dataDir } : {}),
+      ...(effectiveDataDir ? { dataDir: effectiveDataDir } : {}),
+      // NSH 0.12.0 gives headless `nsh test` a temp `process.dataDir`, which would make
+      // the default `openHubStore()` open a real SQLite DB and fall through to `AgentsHub.open()`.
+      ...(fixturePortsEnabled ? { openDb: async () => null } : {}),
       mstarView: {},
       target: { id: engineId, executable: engineId },
       sessionRequest: (factoryId) => {
-        const paths = factoryPaths(process.dataDir, factoryId);
+        const paths = factoryPaths(effectiveDataDir, factoryId);
         const model = prefs()?.model;
         return {
           ...(paths ? { cwd: paths.workspace } : {}),
@@ -496,7 +503,7 @@ mount(() => (
         {startupView(prefs()) === "console" ? (
           <ForemanConsole
             hub={liveHub()}
-            dataDir={process.dataDir}
+            dataDir={effectiveDataDir}
             login={login.state}
             updater={{
               updater: appUpdater().state,
