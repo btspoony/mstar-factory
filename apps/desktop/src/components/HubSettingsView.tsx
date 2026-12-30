@@ -273,7 +273,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
         >
           <View class="flex-row flex-wrap items-center justify-between gap-2">
             <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-              {detailMode() ? "Mindcore 0.4.0 跨平台多进程状态" : "项目偏好与经验"}
+              {detailMode() ? "Mindcore 0.6.2 跨平台多进程状态" : "项目偏好与经验"}
             </Text>
             <View
               testID="settings-mindcore-status"

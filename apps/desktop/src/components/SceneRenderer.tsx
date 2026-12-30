@@ -290,7 +290,7 @@ function MemoryCard(props: {
       </Text>
       {props.detailMode ? (
         <Text class="text-(length:--text-label) text-ink-faint">
-          {`Mindcore 0.4.0 · ${memory.label} · rev ${memory.rev} · capture ${memory.candidates.length}`}
+          {`Mindcore 0.6.2 · ${memory.label} · rev ${memory.rev} · capture ${memory.candidates.length}`}
         </Text>
       ) : null}
       <Button

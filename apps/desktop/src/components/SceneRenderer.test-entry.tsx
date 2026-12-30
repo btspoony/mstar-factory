@@ -165,21 +165,21 @@ const SAMPLE_IR: FactorySceneIR = {
   ],
   memories: [
     {
-      scope: "factory", factoryId: "f-1", label: "mstar-factory · Mindcore 0.4.0",
+      scope: "factory", factoryId: "f-1", label: "mstar-factory · Mindcore 0.6.2",
       rev: 12, rememberedCount: 8, pendingCount: 2, notes: ["喜欢简洁排版"], liveConnected: true,
       candidates: [
         { id: "mc-1", scope: "factory", factoryId: "f-1", summary: "偏好留白多一点", kind: "preference", principal: "owner", source: "capture", status: "pending" },
       ],
     },
     {
-      scope: "factory", factoryId: "f-2", label: "mstar-factory-docs · Mindcore 0.4.0",
+      scope: "factory", factoryId: "f-2", label: "mstar-factory-docs · Mindcore 0.6.2",
       rev: 7, rememberedCount: 5, pendingCount: 1, notes: ["文档与代码同步更新"], liveConnected: true,
       candidates: [
         { id: "mc-2", scope: "factory", factoryId: "f-2", summary: "接口文档优先写示例", kind: "preference", principal: "owner", source: "capture", status: "pending" },
       ],
     },
     {
-      scope: "hub", label: "跨项目共享偏好 · Mindcore 0.4.0",
+      scope: "hub", label: "跨项目共享偏好 · Mindcore 0.6.2",
       rev: 4, rememberedCount: 16, pendingCount: 0, notes: ["先给结论和效果"], candidates: [], liveConnected: true,
     },
   ],

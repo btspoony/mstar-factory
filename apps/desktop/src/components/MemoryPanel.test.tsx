@@ -307,7 +307,7 @@ test("MemoryPanel full page wires real MCP three states and command hints per sc
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });
   expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
-  expect(app.texts("id:memory-version-status").join("\n")).toContain("0.4.0");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("0.6.2");
 
   // Scope factory-1: binary ready + real command hint + live connection from sceneIr().memories.
   await app.press("id:memory-scope-factory-1");
@@ -350,6 +350,6 @@ test("MemoryPanel full page wires real MCP three states and command hints per sc
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
 
   expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
-  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.4.0");
+  expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.6.2");
   expect(app.texts("id:memory-mcp-status").join("\n")).toContain("mstar-factory-mind MCP：");
 });
