@@ -2,7 +2,7 @@
  * Stable, version-neutral port between the Hub and the embedded Mindcore runtime.
  *
  * This module has zero imports from `"mindcore"` or any Node built-in so swapping the
- * `mindcore-nshm@0.4.0` (crates.io stable) binding
+ * `mindcore-nshm@0.6.2` (crates.io stable) binding
  * for a future multi-process upstream release only requires changing
  * `apps/desktop/src/mindcore-bridge.ts`.
  */

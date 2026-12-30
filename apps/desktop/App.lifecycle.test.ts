@@ -116,8 +116,9 @@ test("the probe keeps a held scan live across a reopen and stops it once", async
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
 });
 
-// Production App.tsx fixture seam: headless has process.dataDir === null and no fs grant,
-// so preferences use the host key-value store and fixture ports come from Storage + native module mocks.
+// Production App.tsx fixture seam: headless `nsh test` opens with a per-app temp
+// `process.dataDir` in NSH 0.12.0, so fixtures require explicit opt-in via
+// `appInfo().development && host.params["mstarAppFixtureMode"] === true`.
 const PREFS_STORAGE_KEY = "/mstar-preference-store/preferences.json";
 const APP_FIXTURE_STORAGE_KEY = "mstar.appFixture";
 const APP_FIXTURE_UNSUB_KEY = "mstar.appFixture.sceneUnsubscribed";
@@ -185,6 +186,7 @@ function openFixtureApp(
 ): Promise<OpenedApp> {
   return open("./App.tsx", {
     ...DESKTOP,
+    host: { params: { mstarAppFixtureMode: true } },
     storage: {
       ...(prefsRaw !== null ? { [PREFS_STORAGE_KEY]: prefsRaw } : {}),
       [APP_FIXTURE_STORAGE_KEY]: JSON.stringify(fixture),
@@ -367,4 +369,19 @@ test("PetCue snapshot and scene events drive PetDock cue and cleanup unsubscribe
   expect(app.shows("id:pet-working-badge")).toBe(false);
   expect(app.shows("id:pet-worker")).toBe(true);
   expect(realAgentsHubOpens).toEqual([]);
+});
+
+test("Storage fixture keys are ignored without explicit development host opt-in", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    storage: {
+      [PREFS_STORAGE_KEY]: JSON.stringify({ selectedEngineId: "claude" }),
+      [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({ discovery: TWO_ENGINE_DISCOVERY }),
+    },
+    modules: hermeticModules(realAgentsHubOpens),
+  });
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  expect(app.shows("id:foreman-console")).toBe(false);
+  expect(realAgentsHubOpens.length).toBeGreaterThan(0);
 });

@@ -255,7 +255,7 @@ test("HubSettingsView validates empty rename, saves valid name, toggles Mindcore
     timeout: 10000,
   });
   expect(app.texts()).toContain("驱动与设置");
-  expect(app.texts().join("\n")).toContain("Mindcore 0.4.0");
+  expect(app.texts().join("\n")).toContain("Mindcore 0.6.2");
   expect(app.texts().join("\n")).toContain("引擎");
   expect(app.texts().join("\n")).toContain("模型");
   expect(app.shows("id:settings-engine-name")).toBe(true);

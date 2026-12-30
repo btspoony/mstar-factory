@@ -4,7 +4,7 @@ Morning Star Factory 是一个运行在 macOS 上的本地多智能体工作台�
 
 ## 当前能力
 
-- **macOS 原生桌面工作台**：基于 NSH（`nsh 0.11.1`）构建的原生应用，使用常规 Dock 激活策略（`LSMinimumSystemVersion` 为 `14.0`，非 `LSUIElement` 后台程序），带 Dock 图标与菜单栏入口，打包产物为单个 Mach-O 的 `.app`，不内嵌 Node、`dsh` 或 `hc` 二进制。
+- **macOS 原生桌面工作台**：基于 NSH（`nsh 0.12.0`）构建的原生应用，使用常规 Dock 激活策略（`LSMinimumSystemVersion` 为 `14.0`，非 `LSUIElement` 后台程序），带 Dock 图标与菜单栏入口，打包产物为单个 Mach-O 的 `.app`，不内嵌 Node、`dsh` 或 `hc` 二进制。
 - **曜石黑主题与纯图标导航**：`apps/desktop/nsh.json` 声明 `appearance: "dark"` 并指定主题文件 `theme.json`，`theme.json` 仅承载 `cssVars` 令牌，桌面运行时采用其中的 Obsidian Carbon（界面显示「曜石黑」）深色配色，颜色令牌与 `DESIGN.md`、`DESIGN.dark.md` 由 `design-contract` 校验一致；左侧 `56px` 纯图标导航栏提供「全局画布」「项目与仓库」「记忆与经验」「团队分工」「清单视图」五个主模块，底部固定桌宠开关与「偏好设置」。
 - **多机实时画布与就地抽屉**：全局画布按机器区域（本机 `zone-local`、其他机器 `zone-bg` 半透明区域）实时呈现产线节点与状态，并提供列表回退视图；点击节点或记忆入口在画布内滑出就地抽屉，保持当前画布上下文可见。
 - **首次引导探测驱动引擎**：首次启动直接进入两步引导（「选择驱动引擎」到「就绪」），通过 `agents-hub-nshm` 发现本机外部编码智能体（26 项官方产品注册表，未检测到安装时展示精选 6 项并支持展开全部 26 项），自动探测首个发现的引擎并在选中其他引擎时按需探测；仅当选中引擎状态为「已就绪」时启用「进入工厂」。
@@ -20,8 +20,8 @@ Morning Star Factory 是一个运行在 macOS 上的本地多智能体工作台�
 | macOS | 14 及以上（Apple Silicon 或 Intel） | `apps/desktop/nsh.json` 中 `LSMinimumSystemVersion` 为 `14.0`；日常构建与发布目标为 `macos-15` runner |
 | Node.js | `>=24.22.3` | 根 `package.json` 的 `engines.node`；CI 固定使用 `24.22.3` |
 | pnpm | 与 Node 24 兼容的版本 | CI 通过 `pnpm/action-setup@v4` 固定 `12.21.0` |
-| NSH | `nsh 0.11.1` | 本地 `nsh -V` 应报告 `0.11.1`；CI 通过 `.github/actions/install-nsh` 固定 `v0.11.1` |
-| Rust 工具链 | 支持 Edition 2024 的稳定版 Rust 与 Cargo | 三个本地原生 crate 使用 `edition = "2024"`，依赖 `nsh-core = "0.11.1"` |
+| NSH | `nsh 0.12.0` | 本地 `nsh -V` 应报告 `0.12.0`；CI 通过 `.github/actions/install-nsh` 固定 `v0.12.0` |
+| Rust 工具链 | 支持 Edition 2024 的稳定版 Rust 与 Cargo | 三个本地原生 crate 使用 `edition = "2024"`，依赖 `nsh-core = "0.12.0"` |
 | Git LFS | 需启用 LFS 拉取 | 应用图标 `apps/desktop/assets/app-icon.png` 受 Git LFS 跟踪，CI checkout 均开启 `lfs: true` |
 | `hc` 与 Herdr | 可选 | 用于 Herdr 会话观测、接管与模板桥接；缺失时相关调用返回 `HC_NOT_INSTALLED`、`HERDR_UNAVAILABLE` 等命名错误码 |
 | 外部驱动引擎 | 进入工作台前需至少一个就绪 | 由用户在系统内独立安装的编码智能体；引导会列出支持列表并探测本机安装情况 |
@@ -42,7 +42,7 @@ Morning Star Factory 是一个运行在 macOS 上的本地多智能体工作台�
 | `pnpm lint` | 对 `packages`、`apps`、`tests` 运行 `oxlint` |
 | `pnpm design:check` | 校验桌面 `theme.json`、壳层令牌与 `DESIGN.md`/`DESIGN.dark.md` 一致性，并运行 `design-system` UX 契约测试 |
 | `cd apps/desktop && nsh package --target macos --sign -` | 本地构建 ad-hoc 签名的 `apps/desktop/.nsh/out/Morning Star Factory.app` |
-| `pnpm exec vitest run tests/release` | 在本地运行发布清单签名、差分包与工作流门禁测试（需 `PATH` 中有 `nsh 0.11.1`） |
+| `pnpm exec vitest run tests/release` | 在本地运行发布清单签名、差分包与工作流门禁测试（需 `PATH` 中有 `nsh 0.12.0`） |
 | `pnpm exec tsc --noEmit -p tests/release` | 对 `tests/release` 执行 TypeScript 静态检查 |
 
 ## 仓库目录

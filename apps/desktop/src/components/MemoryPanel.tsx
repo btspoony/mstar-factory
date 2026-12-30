@@ -160,7 +160,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
         <View class="flex-row flex-wrap items-center gap-2">
           <Text testID="memory-version-status" class="text-(length:--text-label) text-ink-faint">
             {`${
-              props.detailMode === true ? "Mindcore 0.4.0" : "记忆底座 0.4.0"
+              props.detailMode === true ? "Mindcore 0.6.2" : "记忆底座 0.6.2"
             }${
               props.mindcoreLiveConnected === true
                 ? " · 实时已连接"

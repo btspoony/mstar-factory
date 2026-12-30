@@ -207,7 +207,7 @@ test("mind mode uses boss preference copy by default and expert Mindcore fields 
   await app.waitUntil(() => app.texts().join("\n").includes("mindcore-nshm"), { timeout: 10000 });
   const joined = app.texts().join("\n");
   expect(joined).toContain("Mindcore · factory:mstar-factory");
-  expect(joined).toContain("Mindcore 0.4.0 · rev 4 · 2 条 capture 待归并");
+  expect(joined).toContain("Mindcore 0.6.2 · rev 4 · 2 条 capture 待归并");
   expect(joined).toContain("零 Unix Socket · 零 daemon");
   expect(joined).toContain("recall");
   expect(joined).toContain("knowledge_write");
