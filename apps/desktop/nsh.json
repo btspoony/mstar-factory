@@ -21,7 +21,7 @@
       "path": "ext/mstar-store"
     },
     "agents-hub-nshm": {
-      "version": "0.5.4",
+      "version": "0.6.2",
       "features": [
         "all-drivers"
       ]
@@ -30,7 +30,7 @@
       "path": "ext/factory-exec"
     },
     "mindcore-nshm": {
-      "version": "0.4.0"
+      "version": "0.6.2"
     }
   },
   "updater": {

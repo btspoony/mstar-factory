@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "agents-hub"
-version = "0.5.4"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "605a857f30b8d8a05e99ed3dca4da33742716fd3401dfcfd9b6d6ff2ecbb6705"
+checksum = "109445b4768542934046009116275821e896285945c6e7850ed048ecc0e58de3"
 dependencies = [
  "async-trait",
  "claude-codes",
@@ -1749,9 +1749,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-base"
-version = "0.4.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9391cb5c1408d4ff7783933662aca416de70b468233ff94856b5de74ec4e1162"
+checksum = "11a8765d23fab37c5e0a06bfb358ff4173f3732cc106f120b3fd60f987e1010d"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1764,9 +1764,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-cli"
-version = "0.4.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b6f50f92d509f676544fe3368b99f3283d6544daca56ae35c99048c9032f96"
+checksum = "abe9bcf57a51f9acf710b23fede7a42da0039c46127adbf7ad1570f00e628704"
 dependencies = [
  "chrono",
  "clap",
@@ -1779,9 +1779,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-runtime"
-version = "0.4.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e20a7ae723de5549463dc487b32cd2e52360f6c116238e8636d18d9543ee449e"
+checksum = "f2b39c2561c34bdd4f2e60a86697820b3e61ec71dd91322e509ce46506412bf7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1805,9 +1805,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-spi"
-version = "0.4.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "203081dde53d5a84e36f042d2e6c1d81ac7e30165da9687464dab408f7bd34f0"
+checksum = "9cce7dd006ca4a72a4d0c6b07b00c4360c3131eeca87a12b4056eab973e11aaf"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1823,9 +1823,9 @@ dependencies = [
 
 [[package]]
 name = "mindcore-sqlite"
-version = "0.4.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9785947202c94fa3c626965cbecfccd9ec76fb3178c95fe5516e5b7e57e2edf9"
+checksum = "0f4a9910e986dd21b3a1592398e2137a5fcd3cd495252b0358a3841b78a74d59"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2292,9 +2292,9 @@ dependencies = [
 
 [[package]]
 name = "spoke-operations"
-version = "0.20.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3dc5fd5806277d1c53a5fcdded1538a4b3512626d9b0edd68fb41f489cad0c38"
+checksum = "63c936696c623137a2c2bd9ee7b719bc8fd9cb04ba0586611e27d12595ae36b4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2308,9 +2308,9 @@ dependencies = [
 
 [[package]]
 name = "spoke-schemas"
-version = "0.20.0"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "771d6b79417264aed6442f6f989358722a591156899488610d31bb9f2caec1f1"
+checksum = "f2c3ae988214f0e51cd2cb33d29a52bb6983cf64b464f3e12d2a945fb09dfb66"
 dependencies = [
  "chrono",
  "regress",

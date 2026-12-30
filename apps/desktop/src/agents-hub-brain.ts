@@ -143,7 +143,7 @@ function refusal(error: unknown, mode: RefusalMode): ExternalBrainResult<never> 
   };
 }
 
-function mapFrame(frame: FrameView): ExternalBrainFrame {
+function mapFrame(frame: FrameView): ExternalBrainFrame | null {
   switch (frame.kind) {
     case "text":
       return { kind: "text", text: frame.delta };
@@ -165,6 +165,8 @@ function mapFrame(frame: FrameView): ExternalBrainFrame {
       return { kind: "status", status: frame.message };
     case "plan":
       return { kind: "status", status: "plan", detail: frame.text };
+    case "usage":
+      return null;
   }
 }
 
@@ -253,17 +255,26 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
       signal?.addEventListener("abort", onAbort, { once: true });
       const native = (async (): Promise<ExternalBrainResult<void>> => {
         try {
+          let latestUsage: UsageView | null = null;
           const outcome = await session.turn({ prompt }, (frame) => {
-            if (!aborted) onFrame(mapFrame(frame));
+            if (aborted) return;
+            if (frame.kind === "usage") {
+              latestUsage = frame.usage;
+              return;
+            }
+            const mapped = mapFrame(frame);
+            if (mapped !== null) onFrame(mapped);
           });
           if (aborted) return cancelled;
-          const trailing: ExternalBrainFrame = outcome.usage
-            ? {
-                kind: "status",
-                status: outcome.stop.reason,
-                usage: mapUsage(outcome.usage),
-              }
-            : { kind: "status", status: outcome.stop.reason };
+          const finalUsage = outcome.usage ?? latestUsage;
+          const trailing: ExternalBrainFrame =
+            finalUsage !== null
+              ? {
+                  kind: "status",
+                  status: outcome.stop.reason,
+                  usage: mapUsage(finalUsage),
+                }
+              : { kind: "status", status: outcome.stop.reason };
           onFrame(trailing);
           return { ok: true, value: undefined };
         } catch (error) {

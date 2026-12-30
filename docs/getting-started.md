@@ -11,11 +11,11 @@
 | macOS | 14 及以上（`LSMinimumSystemVersion` 为 `14.0`） | `sw_vers` |
 | Node.js | `>=24.22.3`（CI 固定 `24.22.3`） | `node -v` |
 | pnpm | CI 使用 `12.21.0` | `pnpm -v` |
-| NSH CLI | `nsh 0.11.1` | `nsh -V` 输出 `0.11.1` |
-| Rust 与 Cargo | 支持 Edition 2024 的稳定版工具链（本地 crate 依赖 `nsh-core = "0.11.1"`） | `rustc --version`、`cargo --version` |
+| NSH CLI | `nsh 0.12.0` | `nsh -V` 输出 `0.12.0` |
+| Rust 与 Cargo | 支持 Edition 2024 的稳定版工具链（本地 crate 依赖 `nsh-core = "0.12.0"`） | `rustc --version`、`cargo --version` |
 | Git 与 Git LFS | 克隆后拉取真实 PNG 图标，避免只得到 LFS 指针 | `git lfs version`、`file apps/desktop/assets/app-icon.png` |
 
-NSH CLI 可通过官方安装脚本安装（`curl -fsSL https://nsh.dev/install.sh | sh`），或参考仓库的 `.github/actions/install-nsh/action.yml` 从 `longbridge/nsh` 的 `v0.11.1` Release 下载预编译包并核对 `.sha256` 后安装到 `~/.nsh/bin`。克隆仓库后先运行 `git lfs pull` 确保 `apps/desktop/assets/app-icon.png` 为完整图片。
+NSH CLI 可通过官方安装脚本安装（`curl -fsSL https://nsh.dev/install.sh | sh`），或参考仓库的 `.github/actions/install-nsh/action.yml` 从 `longbridge/nsh` 的 `v0.12.0` Release 下载预编译包并核对 `.sha256` 后安装到 `~/.nsh/bin`。克隆仓库后先运行 `git lfs pull` 确保 `apps/desktop/assets/app-icon.png` 为完整图片。
 
 两类运行时外部依赖按需准备：
 
