@@ -90,7 +90,7 @@ test(
   TARGET_TIMEOUT_MS,
 );
 
-test("the real 0.5.4 agents-hub surface exposes contract/profile fields, recovery and trust enums, 0.5.3/0.5.4 additive surfaces, and static refusal helpers", async () => {
+test("the real 0.6.2 agents-hub surface exposes contract/profile fields, recovery and trust enums, FrameView.usage variant, additive surfaces, and static refusal helpers", async () => {
   const contract: ContractView = {
     profile: "agentic",
     approvalTimeoutMs: 5_000,
@@ -187,10 +187,20 @@ test("the real 0.5.4 agents-hub surface exposes contract/profile fields, recover
   expect(AgentsHub.refusalRetryable(new Error("x"))).toBe(false);
   expect(AgentsHub.refusalRecoveryClass(new Error("x"))).toBe("permanent");
 
+  const usageFrame: FrameView = {
+    kind: "usage",
+    seq: 1,
+    usage: { inputTokens: 12, outputTokens: 8 },
+  };
+  expect(usageFrame.kind).toBe("usage");
+  expect(usageFrame.seq).toBe(1);
+  expect(usageFrame.usage.inputTokens).toBe(12);
+  expect(usageFrame.usage.outputTokens).toBe(8);
+
   const hub = await AgentsHub.open({ cwd: resolve(".") });
   try {
     expect(typeof hub.findRuntime).toBe("function");
-    expect(await hub.findRuntime("agents-hub-054-absent")).toBe(null);
+    expect(await hub.findRuntime("agents-hub-062-absent")).toBe(null);
   } finally {
     await hub.close();
   }

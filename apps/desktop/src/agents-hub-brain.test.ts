@@ -1030,6 +1030,90 @@ test("turn maps all eight UsageView fields with honest nulls", async () => {
   ]);
 });
 
+test("mid-turn usage frames emit no extra status frame and preserve outcome.usage once", async () => {
+  const frames: FrameView[] = [
+    { kind: "text", seq: 1, delta: "start" },
+    { kind: "usage", seq: 2, usage: { inputTokens: 100, outputTokens: 20 } },
+    { kind: "thought", seq: 3, delta: "thinking" },
+    { kind: "usage", seq: 4, usage: { inputTokens: 150, outputTokens: 40, costUsd: 0.05 } },
+    { kind: "text", seq: 5, delta: "done" },
+  ];
+  const { seen, result } = await runTurn({
+    frames,
+    outcome: {
+      stop: { reason: "end_turn" },
+      usage: { inputTokens: 200, outputTokens: 60, costUsd: 0.1 },
+    },
+  });
+  expect(result).toEqual({ ok: true, value: undefined });
+  expect(seen).toEqual([
+    { kind: "text", text: "start" },
+    { kind: "thought", text: "thinking" },
+    { kind: "text", text: "done" },
+    {
+      kind: "status",
+      status: "end_turn",
+      usage: {
+        inputTokens: 200,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: 60,
+        reasoningTokens: null,
+        costUsd: 0.1,
+        contextWindowUsed: null,
+        contextWindowSize: null,
+      },
+    },
+  ]);
+  expect(seen.filter((frame) => frame.kind === "status")).toHaveLength(1);
+});
+
+test("mid-turn usage frames attach the latest snapshot to the trailing status when outcome.usage is absent or null", async () => {
+  const frames: FrameView[] = [
+    { kind: "text", seq: 1, delta: "hi" },
+    { kind: "usage", seq: 2, usage: { inputTokens: 10, outputTokens: 5 } },
+    {
+      kind: "usage",
+      seq: 3,
+      usage: {
+        inputTokens: 42,
+        outputTokens: 18,
+        cacheReadTokens: 7,
+        reasoningTokens: 3,
+        contextWindowUsed: 60,
+        contextWindowSize: 1000,
+      },
+    },
+  ];
+  const expected = [
+    { kind: "text", text: "hi" },
+    {
+      kind: "status",
+      status: "end_turn",
+      usage: {
+        inputTokens: 42,
+        cacheReadTokens: 7,
+        cacheWriteTokens: null,
+        outputTokens: 18,
+        reasoningTokens: 3,
+        costUsd: null,
+        contextWindowUsed: 60,
+        contextWindowSize: 1000,
+      },
+    },
+  ];
+
+  for (const outcome of [
+    { stop: { reason: "end_turn" as const } },
+    { stop: { reason: "end_turn" as const }, usage: null },
+  ]) {
+    const { seen, result } = await runTurn({ frames, outcome });
+    expect(result).toEqual({ ok: true, value: undefined });
+    expect(seen).toEqual(expected);
+    expect(seen.filter((frame) => frame.kind === "status")).toHaveLength(1);
+  }
+});
+
 test("resumeToken exposes the native token or null", async () => {
   for (const token of ["resume-token-1", null]) {
     const created = fakeSession({ resumeToken: token });
