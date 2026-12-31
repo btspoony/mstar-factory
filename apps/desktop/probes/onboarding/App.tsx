@@ -1,4 +1,4 @@
-import { effect, mount, signal, Text, View } from "nsh";
+import { effect, mount, signal, Text, View, untracked } from "nsh";
 import { Application, Window, type WindowRef } from "nsh/desktop";
 import { Button } from "nsh/base";
 import {
@@ -21,7 +21,7 @@ import { appUpdater } from "../../src/updater";
 // Never imported by production App.tsx: it drives the real OnboardingView,
 // ReadinessHull, engine selection and driving-engine journey with a fake client, no
 // timers pretending to be production progress, no shell, no credentials and no
-// real installation. The control strip below the framed 720 x 560 product view
+// real installation. The control strip below the framed 800 x 560 product view
 // is probe-only and must never ship.
 
 const CLAUDE: AgentsHubRuntimeView = { handle: `rt_${"1".repeat(32)}`, entry: "claude" };
@@ -35,6 +35,7 @@ type ProbeScenario =
   | "auth-unavailable"
   | "untrusted-and-probe-failed"
   | "none-installed"
+  | "write-failure"
   | "command";
 
 const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }[] = [
@@ -43,6 +44,7 @@ const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }
   { id: "auth-unavailable", label: "需登录" },
   { id: "untrusted-and-probe-failed", label: "信任与探测失败" },
   { id: "none-installed", label: "未安装任何引擎" },
+  { id: "write-failure", label: "写盘失败" },
   { id: "command", label: "探针命令指引" },
 ];
 
@@ -131,7 +133,7 @@ function createFixture(initial: ProbeScenario = "none-installed") {
           ],
         };
       }
-      if (scenario === "single-ready") {
+      if (scenario === "single-ready" || scenario === "write-failure") {
         return {
           runtimes: [CLAUDE],
           notInstalled: [],
@@ -189,8 +191,22 @@ function createFixture(initial: ProbeScenario = "none-installed") {
 }
 
 const fixture = createFixture();
+let failNextWrite = false;
 const engines = createEngineFlow({
-  engines: [createAgentsHubEngine({ client: fixture.client }), probeGuideEngine],
+  engines: [
+    createAgentsHubEngine({
+      client: fixture.client,
+      // Deterministic failed-save stay-on-page scenario for visual capture and retry tests.
+      onSetupComplete: () => {
+        if (failNextWrite) {
+          failNextWrite = false;
+          return false;
+        }
+        return true;
+      },
+    }),
+    probeGuideEngine,
+  ],
 });
 const journey = signal(engines.state());
 const scenario = signal<ProbeScenario>("none-installed");
@@ -210,8 +226,8 @@ effect(() => {
     consoleWindow?.show();
     consoleWindow?.focus();
   });
-  const unsubscribe = engines.subscribe(() => journey.set(engines.state()));
-  journey.set(engines.state());
+  const unsubscribe = engines.subscribe(() => untracked(() => journey.set(engines.state())));
+  untracked(() => journey.set(engines.state()));
   engines.start();
   return unsubscribe;
 });
@@ -225,6 +241,7 @@ function chooseScenario(next: ProbeScenario) {
     journey.set(engines.state());
     return;
   }
+  if (next === "write-failure") failNextWrite = true;
   fixture.select(next);
   if (engines.state().engine.id !== "agents-hub") engines.select("agents-hub");
   engines.reset();
@@ -232,9 +249,9 @@ function chooseScenario(next: ProbeScenario) {
 }
 
 mount(() => (
-  <Window
-    id="console"
-    defaultSize={{ width: 720, height: 700 }}
+    <Window
+      id="console"
+      defaultSize={{ width: 800, height: 700 }}
     activate={false}
     closeOnPress={false}
     ref={(node) => {
@@ -247,7 +264,7 @@ mount(() => (
     }}
   >
     <View class="flex-1 flex-col bg-[#0c131f]">
-      <View testID="probe-surface" class="h-[560px]">
+      <View testID="probe-surface" class="h-[560px] w-full">
         {journey().finished ? (
           <ReadinessHull
             login={login}

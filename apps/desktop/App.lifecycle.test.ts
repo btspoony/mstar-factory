@@ -29,6 +29,8 @@ test("after completion closing hides the Hub, and reopen restores it warmly", as
   await app.press("id:probe-single-ready");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
@@ -128,6 +130,8 @@ interface AppFixtureInput {
   readonly probeErrors?: readonly string[];
   readonly failAfterFirstProbe?: readonly string[];
   readonly probeDelayMs?: number;
+  readonly failPreferenceWrites?: number;
+  readonly selectModel?: { readonly provider?: string; readonly modelId: string };
   readonly scene?: {
     readonly snapshot: FactorySceneIR;
     readonly events: readonly { readonly delayMs: number; readonly event: SceneEventIR }[];
@@ -146,6 +150,14 @@ const TWO_ENGINE_DISCOVERY: AgentsHubDiscoveryView = {
     { entry: "claude", supportedProfiles: ["agentic"] },
     { entry: "codex", supportedProfiles: ["agentic"] },
   ],
+};
+
+const SINGLE_ENGINE_DISCOVERY: AgentsHubDiscoveryView = {
+  runtimes: [{ handle: "rt-claude", entry: "claude" }],
+  notInstalled: [],
+  untrusted: [],
+  probeFailed: [],
+  adaptations: [{ entry: "claude", supportedProfiles: ["agentic"] }],
 };
 
 type OpenedApp = App;
@@ -251,6 +263,184 @@ test("missing, corrupt JSON and corrupt-shape preferences open production onboar
     expect(app.shows("id:foreman-console")).toBe(false);
     expect(realAgentsHubOpens).toEqual([]);
   }
+});
+
+test("a failed preference write keeps onboarding with a Chinese error and retries into the console", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    null,
+    { discovery: SINGLE_ENGINE_DISCOVERY, failPreferenceWrites: 1 },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  await app.press("id:engine-row-claude");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.accessibility("id:onboarding-primary")?.label === "重试保存", { timeout: 15000 });
+  expect(app.shows("id:onboarding")).toBe(true);
+  expect(app.shows("id:foreman-console")).toBe(false);
+  expect(app.shows("id:guide-action")).toBe(false);
+  expect(app.shows("id:onboarding-persistence-error")).toBe(true);
+  expect(app.texts("id:onboarding-persistence-error").join("\n")).toContain(
+    "× 无法保存偏好设置：请检查磁盘空间与写入权限后重试。",
+  );
+  expect(app.texts("id:onboarding-selected")).toEqual(["Claude Code"]);
+  expect(app.texts("id:onboarding-selected-protocol")).toEqual(["原生 SDK"]);
+  expect(app.texts("id:onboarding-detail-hint").join("\n")).toContain("已保留本次选择");
+  expect(app.shows("id:onboarding-guide")).toBe(false);
+  expect(app.shows("id:guide-step-0")).toBe(false);
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ label: "重试保存", disabled: false });
+  expect(app.storage()[PREFS_STORAGE_KEY]).toBeUndefined();
+
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+  });
+});
+
+test("onSelectModel awaits savePreferences, persists the model with syncHcLabels and the selected engine", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({
+      selectedEngineId: "claude",
+      syncHcLabels: false,
+      model: { provider: "openai", modelId: "gpt-old-model" },
+    }),
+    {
+      discovery: SINGLE_ENGINE_DISCOVERY,
+      selectModel: { provider: "openai", modelId: "gpt-5.2-mini" },
+    },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
+  await app.waitUntil(
+    () => app.storage()[PREFS_STORAGE_KEY]?.includes("gpt-5.2-mini") === true,
+    { timeout: 15000 },
+  );
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+    model: { provider: "openai", modelId: "gpt-5.2-mini" },
+  });
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:settings-model-card"), { timeout: 15000 });
+  expect(app.texts("id:settings-model-card").join("\n")).toContain("Claude Code · gpt-5.2-mini");
+  expect(app.shows("id:preference-error")).toBe(false);
+});
+
+test("a failed onSelectModel write keeps the console and old model with a Chinese error and retries", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({
+      selectedEngineId: "claude",
+      syncHcLabels: false,
+      model: { provider: "openai", modelId: "gpt-old-model" },
+    }),
+    {
+      discovery: SINGLE_ENGINE_DISCOVERY,
+      failPreferenceWrites: 1,
+      selectModel: { provider: "openai", modelId: "gpt-5.2-mini" },
+    },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:preference-error"), { timeout: 15000 });
+  expect(app.texts("id:preference-error").join("")).toContain("无法保存模型设置");
+  expect(app.shows("id:foreman-console")).toBe(true);
+  expect(app.shows("id:onboarding")).toBe(false);
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+    model: { provider: "openai", modelId: "gpt-old-model" },
+  });
+
+  await app.press("id:preference-retry");
+  await app.waitUntil(
+    () => app.storage()[PREFS_STORAGE_KEY]?.includes("gpt-5.2-mini") === true,
+    { timeout: 15000 },
+  );
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+    model: { provider: "openai", modelId: "gpt-5.2-mini" },
+  });
+  await app.waitUntil(() => !app.shows("id:preference-error"), { timeout: 15000 });
+});
+
+test("empty-engine preferences with syncHcLabels start onboarding and keep syncHcLabels after setup", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({ selectedEngineId: "", syncHcLabels: false }),
+    { discovery: SINGLE_ENGINE_DISCOVERY },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  await app.press("id:engine-row-claude");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.shows("id:foreman-console")).toBe(false);
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+  });
+});
+
+test("applying an engine from the switcher preserves syncHcLabels and drops the stored model", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({
+      selectedEngineId: "claude",
+      syncHcLabels: false,
+      model: { provider: "openai", modelId: "gpt-old-model" },
+    }),
+    { discovery: TWO_ENGINE_DISCOVERY },
+    realAgentsHubOpens,
+  );
+  await applyEngineThroughSwitcher(app, "codex");
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "codex",
+    syncHcLabels: false,
+  });
+});
+
+test("a failed switcher write keeps the switcher open with a Chinese error and retries", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({ selectedEngineId: "claude", syncHcLabels: false }),
+    { discovery: TWO_ENGINE_DISCOVERY, failPreferenceWrites: 1 },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => !app.shows("id:hub-connecting") && app.shows("id:foreman-console"), {
+    timeout: 15000,
+  });
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 15000 });
+  await app.press("id:settings-change-engine");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-codex"), { timeout: 15000 });
+  await app.press("id:engine-switcher-row-codex");
+  await app.waitUntil(() => app.enabled("id:engine-switcher-apply"), { timeout: 15000 });
+  await app.press("id:engine-switcher-apply");
+  await app.waitUntil(() => app.shows("id:preference-error"), { timeout: 15000 });
+  expect(app.shows("id:engine-switcher")).toBe(true);
+  expect(app.texts("id:preference-error").join("")).toContain("无法保存驱动引擎设置");
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+  });
+
+  await app.press("id:preference-retry");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 15000 });
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "codex",
+    syncHcLabels: false,
+  });
 });
 
 test("applying an engine from the switcher clears the old alert immediately and drops the stored model", async () => {

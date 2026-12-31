@@ -1,18 +1,27 @@
 import {
+  Canvas,
   Clipboard,
+  Path2D,
   Scroll,
   Text,
   View,
   announce,
   effect,
   signal,
+  token,
+  untracked,
 } from "nsh";
 import { Button } from "nsh/base";
+import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
+import { agentByEntry } from "../agents-hub-catalog";
+import { PERSISTENCE_ERROR, PERSISTENCE_GUIDE_TITLE } from "../agents-hub-engine";
 import type {
   EngineChoiceState,
   EngineFlow,
   EngineViewModel,
+  FactoryCatalogItem,
+  FactoryEngineChoice,
   FactoryGuide,
   FactoryGuideStep,
   OnboardingStage,
@@ -28,8 +37,13 @@ import {
 } from "../guide-copy";
 
 /** Onboarding surface classes built from the shared Obsidian Carbon tokens. */
-const ONBOARDING_PANEL = "bg-surface";
+const ONBOARDING_PANEL = "bg-chrome-bg";
+const ONBOARDING_LIST = "bg-surface";
 const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-focus";
+// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
+const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
+// Matches the card box so the odd trailing cell shares the two-column width exactly.
+const ONBOARDING_GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
 
 const STAGES: readonly { readonly index: 0 | 1; readonly label: string }[] = [
   { index: 0, label: "选择驱动引擎" },
@@ -37,14 +51,23 @@ const STAGES: readonly { readonly index: 0 | 1; readonly label: string }[] = [
 ];
 
 const ENGINE_PILL: Readonly<
-  Record<EngineChoiceState, { readonly glyph: string; readonly box: string; readonly text: string }>
+  Record<EngineChoiceState, { readonly glyph: string; readonly tone: string }>
 > = {
-  ready: { glyph: "✓", box: "border-positive bg-bubble", text: "text-positive" },
-  pending: { glyph: "○", box: "border-edge-strong bg-surface-raised", text: "text-ink-dim" },
-  checking: { glyph: "⋯", box: "border-accent bg-bubble", text: "text-accent" },
-  auth_unavailable: { glyph: "!", box: "border-warn bg-bubble", text: "text-warn" },
-  untrusted: { glyph: "■", box: "border-danger bg-bubble", text: "text-danger" },
-  probe_failed: { glyph: "×", box: "border-danger bg-bubble", text: "text-danger" },
+  ready: { glyph: "✓", tone: "text-positive" },
+  pending: { glyph: "○", tone: "text-ink-dim" },
+  checking: { glyph: "⋯", tone: "text-accent" },
+  auth_unavailable: { glyph: "!", tone: "text-warn" },
+  untrusted: { glyph: "■", tone: "text-danger" },
+  probe_failed: { glyph: "×", tone: "text-danger" },
+};
+
+const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
+  ready: "保存成功后，下次启动将直接进入工作台。",
+  pending: "已排队，将在当前检查完成后开始。",
+  checking: "正在检查本机连接和授权状态……",
+  auth_unavailable: "在终端完成登录后重新检查。",
+  untrusted: "在终端核对入口来源和文件权限后重新检查。",
+  probe_failed: "暂时无法确认运行状态，请检查后可重新检查。",
 };
 
 const COPY_ALERT: Readonly<Partial<Record<GuideCopyResult, string>>> = {
@@ -56,21 +79,200 @@ function stepOf(stage: OnboardingStage): 0 | 1 {
   return stage === 0 ? 0 : 1;
 }
 
-interface OnboardingViewProps {
-  readonly flow: EngineFlow;
-  /** The intrinsic height of the journey (body plus the fixed action bar). */
-  readonly onMeasureContent?: (height: number) => void;
+function transportLabelOf(entry: string): string {
+  return agentByEntry(entry)?.transportLabel ?? "";
 }
 
-/** The guided first-run surface: a two-step selection flow that lists every discovered
- * driving engine with its own state, keeps recovery inline, and shows curated engines
- * with the expandable full supported list when nothing is installed. */
+interface EngineIconShape {
+  readonly d: string;
+  readonly fill?: boolean;
+  readonly stroke?: number;
+  readonly rule?: "evenodd";
+  readonly opacity?: number;
+  readonly rotate?: number;
+}
+
+// Monochrome engine marks ported from onboarding-p1.html `marks` on a 32x32 grid.
+const ENGINE_ICON_MARKS: Readonly<Record<string, { readonly viewBox: number; readonly shapes: readonly EngineIconShape[] }>> = {
+  claude: {
+    viewBox: 32,
+    shapes: Array.from({ length: 12 }, (_, n) => ({
+      d: "M14.4 16 13 2.2 16.4 1l.8 15Z",
+      rotate: n * 30,
+    })),
+  },
+  codex: {
+    viewBox: 32,
+    shapes: [{
+      d: "M9 26a7.1 7.1 0 0 1-4-13 10.5 10.5 0 0 1 20.1-1 7.3 7.3 0 0 1-2.4 14H9Zm1-14 4.5 4.5L10 21m7-1h5",
+      stroke: 2.5,
+    }],
+  },
+  dsh: {
+    viewBox: 32,
+    shapes: [{
+      d: "M2 11C7 7 12 8 17 13l5 4c2-2 1-6-2.5-9 4-1 5 1 6 2 1.5-3 4-3 6-2-1 3-2.3 5-4.6 5.5.2 7.3-5.3 13-13.6 12C7 25 3.6 19 2 15.6 6 17 8.5 18 11 17 8 13 6 11.7 2 11Zm9 1a1.4 1.4 0 1 0 .01 0M10 19q6 6 11 1c-6 1-7-2-11-1Z",
+      rule: "evenodd",
+    }],
+  },
+  opencode: {
+    viewBox: 32,
+    shapes: [
+      { d: "M4 2h24v28H4zm6 6v16h12V8z", rule: "evenodd" },
+      { d: "M10 18h12v6H10z", opacity: 0.45 },
+    ],
+  },
+  kimi: {
+    viewBox: 32,
+    shapes: [
+      { d: "M4 3h5v13L21 4h6L15 16l13 13h-7L9 17v12H4z" },
+      { d: "M30 5.5a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0Z" },
+    ],
+  },
+  pi: {
+    viewBox: 32,
+    shapes: [{ d: "M3 5h26v5h-3v17h-5V10H11v14H6V10H3zM3 24h5v4H3z" }],
+  },
+  "cursor-agent": {
+    viewBox: 32,
+    shapes: [
+      { d: "m16 1 13 7.5v15L16 31 3 23.5v-15z", stroke: 1.6 },
+      { d: "M3 8.5 16 1l13 7.5L16 31V16zM16 16 3 23.5v-15z" },
+    ],
+  },
+  qwen: {
+    viewBox: 32,
+    shapes: [
+      { d: "m16 2 5 8h8l-5 8 4 7h-8l-4 6-5-7H3l4-7-4-7h8z", stroke: 2.4 },
+      { d: "m11 10 10 1-5 9z", stroke: 2.4 },
+    ],
+  },
+  gemini: {
+    viewBox: 32,
+    shapes: [{ d: "M16 0Q17 15 32 16 17 17 16 32 15 17 0 16 15 15 16 0" }],
+  },
+};
+
+const ENGINE_ICON_FALLBACK = {
+  viewBox: 24,
+  shapes: [{ d: "m4 6 6 6-6 6M12 18h8", stroke: 1.6 }],
+} as const;
+
+const PATH_CACHE = new Map<string, Path2D>();
+
+function cachedPath(d: string): Path2D {
+  let path = PATH_CACHE.get(d);
+  if (path === undefined) {
+    path = new Path2D(d);
+    PATH_CACHE.set(d, path);
+  }
+  return path;
+}
+
+/** Monochrome token-only engine icon ported from onboarding-p1.html `marks`. */
+export function EngineBadgeMark(props: {
+  readonly entry: string;
+  readonly size?: number;
+  readonly tone?: "accent" | "ink-dim";
+}) {
+  const size = props.size ?? 20;
+  const mark = ENGINE_ICON_MARKS[props.entry] ?? ENGINE_ICON_FALLBACK;
+  return (
+    <Canvas
+      testID={`engine-mark-${props.entry}`}
+      accessibilityElementsHidden
+      style={{ width: size, height: size, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        const color = token(props.tone ?? "ink-dim");
+        cx.save();
+        cx.scale(box.width / mark.viewBox, box.height / mark.viewBox);
+        cx.fillStyle = color;
+        cx.strokeStyle = color;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        for (const shape of mark.shapes) {
+          const rotated = shape.rotate !== undefined;
+          if (rotated) {
+            cx.save();
+            cx.translate(16, 16);
+            cx.rotate((shape.rotate! * Math.PI) / 180);
+            cx.translate(-16, -16);
+          }
+          if (shape.opacity !== undefined) cx.globalAlpha = shape.opacity;
+          const path = cachedPath(shape.d);
+          if (shape.stroke !== undefined) {
+            cx.lineWidth = shape.stroke;
+            cx.stroke(path);
+          }
+          if (shape.fill === true || shape.stroke === undefined) cx.fill(path, shape.rule ?? "nonzero");
+          if (shape.opacity !== undefined) cx.globalAlpha = 1;
+          if (rotated) cx.restore();
+        }
+        cx.restore();
+      }}
+    />
+  );
+}
+
+const MINI_ICON_PATHS = {
+  scan: "M20 10a8.2 8.2 0 0 0-14-4L3 9m0-5v5h5m-4 5a8.2 8.2 0 0 0 14 4l3-3m0 5v-5h-5",
+  catalog: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  next: "m9 6 6 6-6 6",
+  copy: "M8 8h12v13H8zM15 5V3H3v12h2",
+  scope: "M9 15l6-6M8 10l-3 3a4.24 4.24 0 1 0 6 6l3-3M10 8l3-3a4.24 4.24 0 1 1 6 6l-3 3",
+  laptop: "M4 16V5h16v11M2 18h20l-1 2H3z",
+} as const;
+
+export type MiniIconName = keyof typeof MINI_ICON_PATHS;
+
+/** 12x12 token-only line icon ported from onboarding-p1.html `paths`. */
+export function MiniIcon(props: {
+  readonly name: MiniIconName;
+  readonly tone?: "ink" | "ink-dim";
+  readonly rotate?: number;
+}) {
+  const path = cachedPath(MINI_ICON_PATHS[props.name]);
+  return (
+    <Canvas
+      accessibilityElementsHidden
+      style={{ width: 12, height: 12, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        cx.save();
+        cx.scale(box.width / 24, box.height / 24);
+        if (props.rotate !== undefined) {
+          cx.translate(12, 12);
+          cx.rotate((props.rotate * Math.PI) / 180);
+          cx.translate(-12, -12);
+        }
+        cx.strokeStyle = token(props.tone ?? "ink-dim");
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        cx.stroke(path);
+        cx.restore();
+      }}
+    />
+  );
+}
+
+/** Splits a list into rows of two so cards share an even two-column grid. */
+function pairRows<T>(items: readonly T[]): T[][] {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+  return rows;
+}
+
+interface OnboardingViewProps {
+  readonly flow: EngineFlow;
+}
+
+/** The guided first-run surface: an asymmetric split grid with brand, steps,
+ * detail and fixed action on the left, and grouped two-column engine cards with
+ * a collapsed 26-entry catalog on the right. */
 export function OnboardingView(props: OnboardingViewProps) {
   const vm = signal<EngineViewModel>(props.flow.state());
   const catalogOpen = signal(false);
   const copyFeedback = signal<{ attempt: number; key: string; result: GuideCopyResult } | null>(null);
-  const bodyHeight = signal(0);
-  const actionsHeight = signal(0);
 
   // The current check attempt: a new bounded check starts one, and a copy reply that
   // belongs to an older attempt is dropped instead of shown.
@@ -81,43 +283,39 @@ export function OnboardingView(props: OnboardingViewProps) {
   const choiceStates = new Map<string, EngineChoiceState>();
 
   const apply = (next: EngineViewModel) => {
-    const nextBusy = next.busy || (next.guide?.action?.busy ?? false);
-    if (nextBusy && !busy) {
-      attempt += 1;
-      copyFeedback.set(null);
-    }
-    busy = nextBusy;
-    const title = next.guide?.title ?? null;
-    if (title !== guideTitle) {
-      guideTitle = title;
-      copyFeedback.set(null);
-    }
-    if (next.stage !== lastStage) {
-      lastStage = next.stage;
-      const step = STAGES[stepOf(next.stage)];
-      announce(`${step.label}：${next.title}`);
-    }
-    for (const choice of next.choices) {
-      const previous = choiceStates.get(choice.id);
-      choiceStates.set(choice.id, choice.state);
-      if (previous !== undefined && previous !== choice.state) {
-        announce(`${choice.label}：${choice.status}`);
+    // Flow notifications can arrive outside effect tracking; writes here must stay untracked.
+    untracked(() => {
+      const nextBusy = next.busy || (next.guide?.action?.busy ?? false);
+      if (nextBusy && !busy) {
+        attempt += 1;
+        copyFeedback.set(null);
       }
-    }
-    if (next.primaryAction === null && next.secondaryAction === null) actionsHeight.set(0);
-    vm.set(next);
+      busy = nextBusy;
+      const title = next.guide?.title ?? null;
+      if (title !== guideTitle) {
+        guideTitle = title;
+        copyFeedback.set(null);
+      }
+      if (next.stage !== lastStage) {
+        lastStage = next.stage;
+        const step = STAGES[stepOf(next.stage)];
+        announce(`${step.label}：${next.title}`);
+      }
+      for (const choice of next.choices) {
+        const previous = choiceStates.get(choice.id);
+        choiceStates.set(choice.id, choice.state);
+        if (previous !== undefined && previous !== choice.state) {
+          announce(`${choice.label}：${choice.status}`);
+        }
+      }
+      vm.set(next);
+    });
   };
 
   effect(() => {
     const flow = props.flow;
     apply(flow.state());
     return flow.subscribe(() => apply(flow.state()));
-  });
-
-  // The window follows the whole journey: the measured body plus the fixed action bar.
-  effect(() => {
-    const height = bodyHeight() + actionsHeight();
-    if (height > 0) props.onMeasureContent?.(height);
   });
 
   const current = () => vm();
@@ -140,29 +338,54 @@ export function OnboardingView(props: OnboardingViewProps) {
         guide !== null && guide.steps.some((item, position) => position === index && item.command === command);
       // The feedback belongs to the attempt that showed this exact command; anything else is late.
       if (shown) {
-        copyFeedback.set({ attempt: at, key, result });
+        untracked(() => copyFeedback.set({ attempt: at, key, result }));
         if (result === "copied") announce(COPIED_LABEL);
       }
     });
   };
 
+  const rescanButton = () => {
+    const action = current().secondaryAction;
+    if (action === null || action.label !== "重新扫描") return null;
+    return (
+      <Button
+        testID="onboarding-rescan"
+        accessibilityLabel={action.label}
+        onPress={action.run}
+        class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) px-2 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
+      >
+        <MiniIcon name="scan" />
+        <Text class="text-(length:--text-label) text-ink-dim">{action.label}</Text>
+      </Button>
+    );
+  };
+
   const guideBody = (guide: FactoryGuide) => (
-    <View
-      testID="onboarding-guide"
-      class="gap-1.5 rounded-[14px] border border-edge bg-surface-raised px-3.5 py-2.5"
-    >
-      <Text class="text-[14px] font-semibold text-ink">{guide.title}</Text>
+    <View testID="onboarding-guide" class="gap-1">
+      {guide.title === current().title && !current().empty ? null : (
+        <View class="flex-row items-center gap-1.5">
+          {current().empty ? <MiniIcon name="laptop" /> : null}
+          <Text
+            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+            class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
+          >
+            {guide.title}
+          </Text>
+        </View>
+      )}
       {guide.steps.map((step, index) => {
         const feedback = step.command === undefined ? null : feedbackOf(index, step.command);
         const alert = feedback === null ? undefined : COPY_ALERT[feedback];
         return (
           <View class="gap-1" testID={`guide-step-${index}`}>
-            <Text class="text-[13px] leading-[1.5] text-ink-dim">{`${index + 1}. ${step.detail}`}</Text>
+            <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+              {`${index + 1}. ${step.detail}`}
+            </Text>
             {step.command === undefined ? null : (
               <View class="gap-1">
-                <View class="flex-row items-center gap-2 rounded-[10px] border border-edge bg-code-bg px-3 py-1.5">
+                <View class="flex-row items-center gap-2 rounded-(--radius-sm) border border-edge bg-code-bg pl-2.5 pr-1 py-1">
                   <View selectable class="flex-1">
-                    <Text testID={`guide-command-${index}`} class="font-mono text-[13px] text-ink">
+                    <Text testID={`guide-command-${index}`} class="font-mono text-(length:--text-label) text-ink">
                       {step.command}
                     </Text>
                   </View>
@@ -171,9 +394,12 @@ export function OnboardingView(props: OnboardingViewProps) {
                     hitSlop={5}
                     accessibilityLabel={COPY_COMMAND_ACCESSIBLE_LABEL}
                     onPress={() => copy(step, index)}
-                    class={`min-h-[34px] items-center justify-center rounded-[10px] px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+                    class={`min-h-8 flex-row items-center justify-center gap-1 rounded-(--radius-sm) px-2.5 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
                   >
-                    <Text class={`text-[13px] ${feedback === "copied" ? "text-positive" : "text-ink"}`}>
+                    <MiniIcon name="copy" tone={feedback === "copied" ? "ink" : "ink-dim"} />
+                    <Text
+                      class={`text-(length:--text-label) ${feedback === "copied" ? "text-positive" : "text-ink"}`}
+                    >
                       {feedback === "copied" ? COPIED_LABEL : COPY_COMMAND_LABEL}
                     </Text>
                   </Button>
@@ -182,7 +408,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                   <Text
                     testID={`guide-copy-feedback-${index}`}
                     accessibilityLiveRegion="polite"
-                    class={`text-[13px] ${feedback === "failed" ? "text-danger" : "text-warn"}`}
+                    class={`text-(length:--text-label) ${feedback === "failed" ? "text-danger" : "text-warn"}`}
                   >
                     {alert}
                   </Text>
@@ -200,14 +426,19 @@ export function OnboardingView(props: OnboardingViewProps) {
             disabled={guide.action.busy}
             busy={guide.action.busy}
             onPress={guide.action.run}
-            class={`min-h-[44px] self-start items-center justify-center rounded-[12px] bg-accent px-4 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+            class={`min-h-9 self-start flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
           >
-            <Text class="text-[14px] font-semibold text-primary-ink">
+            <MiniIcon name="scan" tone="ink" />
+            <Text class="text-(length:--text-label) font-semibold text-ink">
               {guide.action.busy ? "正在处理……" : guide.action.label}
             </Text>
           </Button>
           {guide.action.failure === null ? null : (
-            <Text testID="guide-action-failure" class="text-[13px] text-danger">
+            <Text
+              testID="guide-action-failure"
+              accessibilityLiveRegion="polite"
+              class="text-(length:--text-label) leading-[1.5] text-danger"
+            >
               {guide.action.failure}
             </Text>
           )}
@@ -216,187 +447,443 @@ export function OnboardingView(props: OnboardingViewProps) {
     </View>
   );
 
-  return (
-    <View testID="onboarding" class={`h-full flex-col font-sans ${ONBOARDING_PANEL}`}>
-      <Scroll testID="onboarding-scroll" class="flex-1" contentClass="gap-1.5">
-        <View class="gap-1.5" onLayout={(event) => bodyHeight.set(event.bounds.size.height)}>
-          <FactoryScene stage={current().stage} lit={current().litFactory} />
-          <View class="gap-1.5 px-[28px] pb-[4px]">
-            <View class="flex-row items-center gap-5" accessibilityLabel="设置步骤" testID="onboarding-stages">
-              {STAGES.map((item, position) => {
-                const active = stepOf(current().stage) === item.index;
-                const done = stepOf(current().stage) > item.index;
-                return (
-                  <View class="flex-row items-center gap-2">
-                    {position > 0 ? <View class="h-px w-[30px] bg-edge" /> : null}
-                    <View
-                      testID={`onboarding-step-${item.index}`}
-                      accessibilityLabel={`第 ${item.index + 1} 步 ${item.label}`}
-                      accessibilityState={{ selected: active, current: active ? "step" : false }}
-                      class={`h-[21px] w-[21px] items-center justify-center rounded-full ${active || done ? "bg-accent" : "border border-edge-strong"}`}
-                    >
-                      <Text class={`text-[12px] font-semibold ${active || done ? "text-primary-ink" : "text-ink-dim"}`}>
-                        {done ? "✓" : String(item.index + 1)}
-                      </Text>
-                    </View>
-                    <Text
-                      class={`text-[13px] ${active ? "font-semibold text-ink" : done ? "text-ink-dim" : "text-ink-faint"}`}
-                    >
-                      {item.label}
-                    </Text>
-                  </View>
-                );
-              })}
-            </View>
-            <Text testID="onboarding-title" class="text-[26px] font-semibold leading-[1.3] text-ink">
-              {current().title}
+  const engineCard = (choice: FactoryEngineChoice) => {
+    const pill = ENGINE_PILL[choice.state];
+    const protocol = transportLabelOf(choice.id);
+    return (
+      <Button
+        testID={`engine-row-${choice.id}`}
+        role="option"
+        selected={choice.selected}
+        accessibilityLabel={`${choice.label}：${choice.status}`}
+        accessibilityState={{ selected: choice.selected }}
+        onPress={choice.select}
+        style={GRID_CELL}
+        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${ONBOARDING_FOCUS} ${
+          choice.selected ? "border-accent bg-bubble" : "border-edge-strong bg-surface-raised"
+        }`}
+      >
+        <View class="min-w-0 flex-row items-center gap-1.5">
+          <EngineBadgeMark entry={choice.id} size={20} tone={choice.selected ? "accent" : "ink-dim"} />
+          <Text
+            style={{ fontSize: 14, letterSpacing: -0.2 }}
+            class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
+          >
+            {choice.label}
+          </Text>
+        </View>
+        <View class="min-w-0 flex-row items-center gap-1">
+          {protocol.length > 0 ? (
+            <Text
+              style={{ fontSize: 11 }}
+              class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
+            >
+              {protocol}
             </Text>
-            {current().busy ? (
-              <View
-                testID="scanning-row"
-                class="min-h-[48px] flex-row items-center gap-3 rounded-[12px] border border-edge bg-code-bg px-3.5 py-2.5"
-              >
-                <View class="h-[23px] w-[23px] items-center justify-center rounded-full bg-bubble">
-                  <Text class="text-[14px] font-semibold text-ink-dim">⋯</Text>
-                </View>
-                <Text class="text-[15px] text-ink-dim">正在读取本机已安装的驱动引擎……</Text>
-              </View>
-            ) : null}
-            {!current().busy && current().choices.length > 0 ? (
-              <View
-                testID="engine-list"
-                role="listbox"
-                accessibilityLabel="本机已发现的驱动引擎"
-                class="gap-2"
-              >
-                {current().choices.map((choice) => {
-                  const pill = ENGINE_PILL[choice.state];
-                  return (
-                    <Button
-                      testID={`engine-row-${choice.id}`}
-                      role="option"
-                      selected={choice.selected}
-                      accessibilityLabel={`${choice.label}：${choice.status}`}
-                      accessibilityState={{ selected: choice.selected }}
-                      onPress={choice.select}
-                      class={`min-h-[48px] w-full flex-row items-center gap-3 rounded-[12px] border px-3.5 py-2 ${
-                        choice.selected
-                          ? "border-accent bg-bubble"
-                          : "border-edge bg-code-bg"
-                      } ${ONBOARDING_FOCUS}`}
-                    >
-                      <View
-                        class={`h-[16px] w-[16px] items-center justify-center rounded-full border ${
-                          choice.selected ? "border-accent bg-accent" : "border-edge-strong"
-                        }`}
-                      >
-                        {choice.selected ? <View class="h-[8px] w-[8px] rounded-full bg-primary-ink" /> : null}
-                      </View>
-                      <Text class="flex-1 text-[16px] font-semibold text-ink">{choice.label}</Text>
-                      <View
-                        testID={`engine-status-${choice.id}`}
-                        class={`flex-row items-center gap-1 rounded-full border px-2 py-0.5 ${pill.box}`}
-                      >
-                        <Text class={`text-[12px] font-semibold ${pill.text}`}>{pill.glyph}</Text>
-                        <Text class={`text-[12px] font-semibold ${pill.text}`}>{choice.status}</Text>
-                      </View>
-                    </Button>
-                  );
-                })}
-              </View>
-            ) : null}
-            {!current().busy && current().empty ? (
-              <View testID="curated-list" class="flex-row flex-wrap gap-2">
-                {current().curated.map((item) => (
-                  <View
-                    testID={`curated-${item.id}`}
-                    class="w-[320px] gap-1 rounded-[12px] border border-edge bg-code-bg px-3 py-2"
-                  >
-                    <Text class="text-[15px] font-semibold text-ink">{item.label}</Text>
-                    <Text class="text-[12.5px] leading-[1.45] text-ink-dim">{item.guidance}</Text>
-                  </View>
-                ))}
-              </View>
-            ) : null}
-            {!current().busy ? (
-              <View class="gap-1.5">
-                <Button
-                  testID="catalog-toggle"
-                  expanded={catalogOpen()}
-                  accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
-                  onPress={() => catalogOpen.set(!catalogOpen())}
-                  class={`min-h-[36px] self-start flex-row items-center gap-1 rounded-[10px] px-2 py-1 ${ONBOARDING_FOCUS}`}
+          ) : null}
+          {protocol.length > 0 ? <View class="h-[11px] w-px shrink-0 bg-edge-strong" /> : null}
+          <View testID={`engine-status-${choice.id}`} class="shrink-0 flex-row items-center gap-1">
+            <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{pill.glyph}</Text>
+            <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{choice.status}</Text>
+          </View>
+        </View>
+      </Button>
+    );
+  };
+
+  const curatedCard = (item: FactoryCatalogItem) => (
+    <View
+      testID={`curated-${item.id}`}
+      style={GRID_CELL}
+      class="min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2 py-2"
+    >
+      <View class="min-w-0 flex-row items-center gap-1.5">
+        <EngineBadgeMark entry={item.id} size={20} />
+        <Text
+          style={{ fontSize: 14, letterSpacing: -0.2 }}
+          class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
+        >
+          {item.label}
+        </Text>
+      </View>
+      <View class="min-w-0 flex-row items-center gap-1">
+        <Text
+          style={{ fontSize: 11 }}
+          class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
+        >
+          {item.transportLabel}
+        </Text>
+        <View class="h-[11px] w-px shrink-0 bg-edge-strong" />
+        <Text class="shrink-0 text-(length:--text-label) text-ink-dim">○ 未安装</Text>
+      </View>
+    </View>
+  );
+
+  const choiceGroup = (
+    title: string,
+    testID: string,
+    items: readonly FactoryEngineChoice[],
+    withRescan: boolean,
+    withCatalogToggle: boolean,
+  ) => {
+    const rows = pairRows(items);
+    return (
+      <View testID={testID} class="gap-2">
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-1.5">
+            <Text class="text-(length:--text-heading) font-semibold text-ink">{title}</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">{String(items.length)}</Text>
+          </View>
+          {withRescan ? rescanButton() : null}
+        </View>
+        <View role="listbox" accessibilityLabel={`${title}的驱动引擎`} class="gap-2">
+          {rows.map((row, index) => (
+            <View class="flex-row gap-2">
+              {row.map((choice) => engineCard(choice))}
+              {row.length === 1 ? (
+                index === rows.length - 1 && withCatalogToggle
+                  ? catalogToggle(true)
+                  : <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} />
+              ) : null}
+            </View>
+          ))}
+        </View>
+      </View>
+    );
+  };
+
+  const catalogToggle = (inCard = false) => (
+    <Button
+      testID="catalog-toggle"
+      expanded={catalogOpen()}
+      accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
+      onPress={() => catalogOpen.set(!catalogOpen())}
+      style={inCard ? GRID_CELL : undefined}
+      class={`${
+        inCard ? "min-h-[64px] min-w-0 gap-1.5 px-2" : "min-h-10 w-full gap-2 px-3"
+      } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
+    >
+      <MiniIcon name="catalog" />
+      <Text class="text-(length:--text-label) font-semibold text-ink-dim">查看全部 26 个支持列表</Text>
+      <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
+    </Button>
+  );
+
+  const selectedChoice = () => current().choices.find((choice) => choice.selected) ?? null;
+  const persistenceFailure = () => current().guide?.title === PERSISTENCE_GUIDE_TITLE;
+
+  const selectedSummary = (hint: string) => {
+    const choice = selectedChoice();
+    if (choice === null) return null;
+    const protocol = transportLabelOf(choice.id);
+    return (
+      <View testID="onboarding-detail" class="gap-1">
+        <View class="min-w-0 flex-row items-center gap-2">
+          <EngineBadgeMark entry={choice.id} size={20} tone="accent" />
+          <Text
+            testID="onboarding-selected"
+            class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
+          >
+            {choice.label}
+          </Text>
+          {protocol.length > 0 ? (
+            <Text
+              testID="onboarding-selected-protocol"
+              style={{ numberOfLines: 1 }}
+              class="shrink-0 text-(length:--text-label) text-ink-dim"
+            >
+              {protocol}
+            </Text>
+          ) : null}
+        </View>
+        <Text testID="onboarding-detail-hint" class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+          {hint}
+        </Text>
+      </View>
+    );
+  };
+
+  const idleGuidance = () => {
+    const found = current().choices.length;
+    return (
+      <View testID="onboarding-idle" class="gap-1">
+        <View class="flex-row items-center gap-1.5">
+          <MiniIcon name="laptop" />
+          <Text
+            testID="onboarding-idle-title"
+            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+            class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
+          >
+            {`本机已发现 ${found} 个驱动引擎`}
+          </Text>
+        </View>
+        <Text testID="onboarding-idle-hint" class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+          选择一项查看检查结果，就绪后即可进入工厂。
+        </Text>
+      </View>
+    );
+  };
+
+  const usableChoices = () =>
+    current().choices.filter(
+      (choice) => choice.state === "ready" || choice.state === "pending" || choice.state === "checking",
+    );
+  const blockedChoices = () =>
+    current().choices.filter(
+      (choice) =>
+        choice.state === "auth_unavailable" || choice.state === "untrusted" || choice.state === "probe_failed",
+    );
+  const choicesView = () => {
+    const usable = usableChoices();
+    const blocked = blockedChoices();
+    const toggleInUsable = blocked.length === 0 && usable.length % 2 === 1;
+    const toggleInBlocked = blocked.length % 2 === 1;
+    const toggleInline = current().choices.length > 0 && (toggleInUsable || toggleInBlocked);
+    return (
+      <View role="group" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
+        {usable.length > 0
+          ? choiceGroup("已安装可用", "group-usable", usable, true, toggleInUsable)
+          : null}
+        {blocked.length > 0
+          ? choiceGroup("需要处理", "group-attention", blocked, usable.length === 0, toggleInBlocked)
+          : null}
+        {toggleInline || current().catalog.length === 0 ? null : catalogToggle(false)}
+      </View>
+    );
+  };
+
+  return (
+    <View testID="onboarding" class={`h-full w-full flex-row font-sans ${ONBOARDING_PANEL}`}>
+      <View
+        testID="onboarding-left"
+        class="w-[392px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
+      >
+        <View class="shrink-0 flex-row items-center gap-2.5 px-4 pt-3 pb-1">
+          <BrandMark size={28} testID="onboarding-brand-mark" />
+          <Text
+            testID="onboarding-title"
+            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+            class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
+          >
+            {current().title}
+          </Text>
+        </View>
+        <View class="shrink-0 items-center px-4 pt-2 pb-1">
+          <FactoryScene stage={current().stage} lit={current().litFactory} />
+        </View>
+        <View
+          testID="onboarding-stages"
+          accessibilityLabel="设置步骤"
+          class="shrink-0 flex-row items-center justify-center gap-2 px-4 pb-2"
+        >
+          {STAGES.map((item, position) => {
+            const active = stepOf(current().stage) === item.index;
+            const done = stepOf(current().stage) > item.index;
+            return (
+              <View class="flex-row items-center gap-2">
+                {position > 0 ? <View class="h-px w-[24px] bg-edge-strong" /> : null}
+                <View
+                  testID={`onboarding-step-${item.index}`}
+                  accessibilityLabel={`第 ${item.index + 1} 步 ${item.label}`}
+                  accessibilityState={{ selected: active, current: active ? "step" : false }}
+                  class={`h-[20px] w-[20px] items-center justify-center rounded-(--radius-full) ${
+                    active || done ? "bg-accent" : "border border-edge-strong"
+                  }`}
                 >
-                  <Text class="text-[13px] font-semibold text-ink-dim">查看全部 26 个支持列表</Text>
-                  <Text class="text-[12px] text-ink-dim">{catalogOpen() ? "▴" : "▾"}</Text>
-                </Button>
-                {catalogOpen() ? (
+                  <Text
+                    class={`text-(length:--text-label) font-semibold ${
+                      active || done ? "text-primary-ink" : "text-ink-dim"
+                    }`}
+                  >
+                    {done ? "✓" : String(item.index + 1)}
+                  </Text>
+                </View>
+                <Text
+                  class={`text-(length:--text-label) ${
+                    active ? "font-semibold text-ink" : done ? "text-ink-dim" : "text-ink-faint"
+                  }`}
+                >
+                  {item.label}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+        <Scroll testID="onboarding-scroll" class="min-h-0 flex-1" contentClass="gap-2 px-4 pt-1 pb-3">
+          {current().busy ? (
+            <View
+              testID="scanning-row"
+              class="min-h-10 flex-row items-center gap-2 rounded-(--radius-sm) border border-edge bg-code-bg px-3 py-2"
+            >
+              <Text class="text-(length:--text-label) text-ink-dim">正在读取本机已安装的驱动引擎……</Text>
+            </View>
+          ) : null}
+          {current().guide !== null ? (
+            persistenceFailure() ? (
+              <View testID="onboarding-persistence-failure" class="gap-2">
+                {selectedSummary("已保留本次选择。保存成功后才能进入工厂。")}
+              </View>
+            ) : (
+              guideBody(current().guide!)
+            )
+          ) : selectedChoice() !== null ? (
+            selectedSummary(STATE_HINT[selectedChoice()!.state])
+          ) : current().choices.length > 0 ? (
+            idleGuidance()
+          ) : null}
+        </Scroll>
+        {current().primaryAction || current().secondaryAction ? (
+          <View
+            testID="onboarding-actions"
+            class="shrink-0 flex-col gap-1.5 px-4 pt-2 pb-3"
+          >
+            {persistenceFailure() ? null : (
+              <View class="min-w-0 flex-row items-center justify-between gap-2">
+                <View class="min-w-0 flex-1 flex-row items-center justify-center gap-1.5">
+                  <MiniIcon name="scope" />
+                  <Text
+                    testID="onboarding-persistence-hint"
+                    style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                    class="min-w-0 text-(length:--text-label) text-ink-dim"
+                  >
+                    可随时在设置中更换
+                  </Text>
+                </View>
+                {current().secondaryAction?.label === "停止检查" ? (
+                  <Button
+                    testID="onboarding-stop"
+                    accessibilityLabel={current().secondaryAction!.label}
+                    onPress={current().secondaryAction!.run}
+                    class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+                  >
+                    <Text class="text-(length:--text-label) text-ink-dim">{current().secondaryAction!.label}</Text>
+                  </Button>
+                ) : null}
+              </View>
+            )}
+            {persistenceFailure() ? (
+              <Text
+                testID="onboarding-persistence-error"
+                role="alert"
+                accessibilityLiveRegion="polite"
+                class="text-(length:--text-label) leading-[1.5] text-danger"
+              >
+                {`× ${PERSISTENCE_ERROR}`}
+              </Text>
+            ) : null}
+            {current().primaryAction ? (
+              <Button
+                testID="onboarding-primary"
+                accessibilityLabel={current().primaryAction!.label}
+                disabled={current().primaryAction!.enabled === false}
+                onPress={current().primaryAction!.run}
+                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) px-4 py-1.5 ${ONBOARDING_FOCUS} ${
+                  current().primaryAction!.enabled === false
+                    ? "border border-edge-strong bg-surface-hover"
+                    : "bg-accent"
+                }`}
+              >
+                <Text
+                  class={`text-(length:--text-label) font-semibold ${
+                    current().primaryAction!.enabled === false ? "text-ink-dim" : "text-primary-ink"
+                  }`}
+                >
+                  {current().primaryAction!.label}
+                </Text>
+              </Button>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+      <View testID="onboarding-list" class={`min-h-0 min-w-0 flex-1 flex-col ${ONBOARDING_LIST}`}>
+        {current().busy ? (
+          <View class="flex-1 items-center justify-center gap-2 px-4">
+            <Text class="text-(length:--text-heading) font-semibold text-accent">⋯</Text>
+            <Text class="text-(length:--text-copy) text-ink-dim">正在扫描本机驱动引擎……</Text>
+          </View>
+        ) : (
+          <>
+            <Scroll testID="onboarding-list-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 pt-3 pb-2">
+              {catalogOpen() ? (
+                <View class="gap-2">
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-(length:--text-heading) font-semibold text-ink">全部 26 个驱动引擎</Text>
+                    {rescanButton()}
+                  </View>
+                  {catalogToggle(false)}
                   <View
                     testID="catalog-list"
                     role="list"
                     accessibilityLabel="全部 26 个支持的驱动引擎"
-                    class="gap-1 rounded-[12px] border border-edge bg-code-bg p-2"
+                    class="gap-2"
                   >
                     {current().catalog.map((item) => (
                       <View
                         testID={`catalog-item-${item.id}`}
                         accessibilityLabel={`${item.label}，${item.transportLabel}`}
-                        class="flex-row items-start gap-2 rounded-[8px] px-2 py-1"
+                        class="flex-row items-start gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-2"
                       >
-                        <View class="flex-1 gap-0.5">
-                          <Text class="text-[13.5px] font-semibold text-ink">{item.label}</Text>
-                          <Text class="text-[12px] leading-[1.4] text-ink-dim">{item.guidance}</Text>
+                        <EngineBadgeMark entry={item.id} size={20} />
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <Text
+                            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                            class="text-(length:--text-copy) font-semibold text-ink"
+                          >
+                            {item.label}
+                          </Text>
+                          <Text class="text-(length:--text-label) leading-[1.4] text-ink-dim">
+                            {item.guidance}
+                          </Text>
                         </View>
-                        <View class="rounded-full border border-edge-strong bg-bubble px-2 py-0.5">
-                          <Text class="text-[11.5px] font-semibold text-ink-dim">{item.transportLabel}</Text>
+                        <View class="shrink-0 rounded-(--radius-full) border border-edge-strong bg-bubble px-2 py-0.5">
+                          <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                            {item.transportLabel}
+                          </Text>
                         </View>
                       </View>
                     ))}
                   </View>
-                ) : null}
-              </View>
-            ) : null}
-            {current().guide !== null ? guideBody(current().guide!) : null}
-          </View>
-        </View>
-      </Scroll>
-      {current().primaryAction || current().secondaryAction ? (
-        <View
-          testID="onboarding-actions"
-          class="shrink-0 flex-row items-center justify-between gap-3 px-[30px] pt-1 pb-2"
-          onLayout={(event) => actionsHeight.set(event.bounds.size.height)}
-        >
-          {(() => {
-            const action = current().secondaryAction;
-            return action ? (
-              <Button
-                testID={action.label === "停止检查" ? "onboarding-stop" : "onboarding-rescan"}
-                accessibilityLabel={action.label}
-                onPress={action.run}
-                class={`min-h-[44px] items-center justify-center rounded-[12px] border border-edge-strong px-4 py-2 ${ONBOARDING_FOCUS}`}
-              >
-                <Text class="text-[15px] text-ink">{action.label}</Text>
-              </Button>
-            ) : (
-              <View class="flex-1" />
-            );
-          })()}
-          {(() => {
-            const action = current().primaryAction;
-            return action ? (
-              <Button
-                testID="onboarding-primary"
-                accessibilityLabel={action.label}
-                disabled={action.enabled === false}
-                onPress={action.run}
-                class={`min-h-[50px] min-w-[160px] items-center justify-center rounded-[12px] bg-accent px-6 py-2 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
-              >
-                <Text class="text-[16px] font-semibold text-primary-ink">{action.label}</Text>
-              </Button>
-            ) : null;
-          })()}
-        </View>
-      ) : null}
+                </View>
+              ) : current().choices.length > 0 ? (
+                choicesView()
+              ) : current().empty ? (
+                <View class="gap-2">
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="text-(length:--text-heading) font-semibold text-ink">精选驱动引擎</Text>
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        {String(current().curated.length)}
+                      </Text>
+                    </View>
+                    {rescanButton()}
+                  </View>
+                  <View
+                    testID="curated-list"
+                    role="list"
+                    accessibilityLabel="精选驱动引擎"
+                    class="gap-2"
+                  >
+                    {pairRows(current().curated).map((row) => (
+                      <View class="flex-row gap-2">
+                        {row.map((item) => curatedCard(item))}
+                        {row.length === 1 ? <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
+                      </View>
+                    ))}
+                  </View>
+                  {current().catalog.length > 0 ? catalogToggle(false) : null}
+                </View>
+              ) : (
+                <View class="gap-3">
+                  <View testID="onboarding-list-idle" class="flex-row items-center justify-end">
+                    {rescanButton()}
+                  </View>
+                  {current().catalog.length > 0 ? catalogToggle(false) : null}
+                </View>
+              )}
+            </Scroll>
+          </>
+        )}
+      </View>
     </View>
   );
 }

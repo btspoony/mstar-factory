@@ -10,10 +10,10 @@ import type { StoredPreferences } from "./preferences";
 
 type StartupView = "loading" | "onboarding" | "console";
 
-/** Onboarding belongs only to a true first launch without stored preferences. */
+/** Onboarding belongs only to a true first launch without a usable engine preference. */
 export function startupView(saved: StoredPreferences | null | undefined): StartupView {
   if (saved === undefined) return "loading";
-  if (saved === null) return "onboarding";
+  if (saved === null || saved.selectedEngineId.trim().length === 0) return "onboarding";
   return "console";
 }
 

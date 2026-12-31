@@ -1,4 +1,4 @@
-import { signal, type Accessor } from "nsh";
+import { signal, untracked, type Accessor } from "nsh";
 import { GlobalShortcut } from "nsh/desktop";
 
 /** What the system made of a global shortcut. `unavailable` is provisional
@@ -39,7 +39,7 @@ export function createShortcutRegistration() {
         settleMs = REGISTER_SETTLE_MS,
         schedule: settle = schedule,
       } = options;
-      state.set("pending");
+      untracked(() => state.set("pending"));
       const cancel = settle(() => state.set("unavailable"), settleMs);
       register(keystroke, onPress)
         .then((taken) => {

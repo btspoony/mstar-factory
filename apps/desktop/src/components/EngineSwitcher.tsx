@@ -3,18 +3,21 @@ import { Button } from "nsh/base";
 import { AgentsHub } from "agents-hub";
 import {
   createAgentsHubClient,
+  enginePriority,
   type AgentsHubDiscoveryView,
   type AgentsHubEngineClient,
   type AgentsHubRuntimeView,
 } from "../agents-hub-engine";
-import { agentName } from "../agents-hub-catalog";
+import { AGENT_CATALOG, agentByEntry, agentName } from "../agents-hub-catalog";
 import type { EngineChoiceState } from "../engine-flow";
+import { FactoryScene } from "./FactoryScene";
+import { EngineBadgeMark, MiniIcon } from "./OnboardingView";
 
 interface EngineSwitcherProps {
   readonly open: boolean;
   readonly currentEngineId: string | null;
   readonly onCancel: () => void;
-  readonly onApply: (entry: string) => void;
+  readonly onApply: (entry: string) => void | boolean | Promise<void | boolean>;
   readonly client?: AgentsHubEngineClient;
 }
 
@@ -33,7 +36,39 @@ const STATE_TEXT: Readonly<Record<EngineChoiceState, string>> = {
   probe_failed: "探测失败",
 };
 
+const STATE_GLYPH: Readonly<Record<EngineChoiceState, string>> = {
+  ready: "✓",
+  pending: "○",
+  checking: "⋯",
+  auth_unavailable: "!",
+  untrusted: "■",
+  probe_failed: "×",
+};
+
+const STATE_TONE: Readonly<Record<EngineChoiceState, string>> = {
+  ready: "text-positive",
+  pending: "text-ink-dim",
+  checking: "text-accent",
+  auth_unavailable: "text-warn",
+  untrusted: "text-danger",
+  probe_failed: "text-danger",
+};
+
+const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
+  ready: "确认应用后，将使用这个驱动引擎。",
+  pending: "已排队，将在当前检查完成后开始。",
+  checking: "正在检查本机连接和授权状态……",
+  auth_unavailable: "在终端运行命令，登录后重新检查。",
+  untrusted: "在终端查看入口位置，核对来源和文件权限后重新检查。",
+  probe_failed: "暂时无法确认运行状态。请先在终端检查可执行文件的位置。",
+};
+
+const MAX_PARALLEL_PROBES = 2;
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
+// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
+const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
+// Matches the card box so the odd trailing cell shares the two-column width exactly.
+const GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
 
 function rowsFromDiscovery(discovery: AgentsHubDiscoveryView): SwitcherRow[] {
   const agentic = new Set(
@@ -58,6 +93,12 @@ function rowsFromDiscovery(discovery: AgentsHubDiscoveryView): SwitcherRow[] {
     seen.add(entry);
     rows.push({ entry, runtime: null, state: "probe_failed" });
   }
+  return rows.sort((a, b) => enginePriority(a.entry) - enginePriority(b.entry));
+}
+
+function pairRows<T>(items: readonly T[]): T[][] {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
   return rows;
 }
 
@@ -71,38 +112,58 @@ function failureState(error: unknown): EngineChoiceState {
   return "probe_failed";
 }
 
-/** In-settings engine selector: scan, probe on select, apply when ready, or back preserving prefs. */
+/** In-settings engine selector: split-grid bounded parallel probes by curated priority,
+ * apply only when the selected engine is ready, or back preserving prefs. */
 export function EngineSwitcher(props: EngineSwitcherProps) {
   const phase = signal<"scanning" | "ready" | "empty" | "error">("scanning");
   const rows = signal<readonly SwitcherRow[]>([]);
   const selectedEntry = signal<string | null>(null);
+  const applying = signal(false);
+  const catalogOpen = signal(false);
   let generation = 0;
   let activeClient: AgentsHubEngineClient | null = null;
+  let activeProbes = 0;
+  let queue: string[] = [];
 
   const patchRow = (entry: string, state: EngineChoiceState): void => {
     rows.set(rows().map((row) => (row.entry === entry ? { ...row, state } : row)));
   };
 
-  const probeRuntime = async (
-    client: AgentsHubEngineClient,
-    gen: number,
-    runtime: AgentsHubRuntimeView,
-  ): Promise<void> => {
-    patchRow(runtime.entry, "checking");
-    let next: EngineChoiceState = "ready";
-    try {
-      await client.probeFor(runtime, "agentic");
-    } catch (error) {
-      next = failureState(error);
-    }
+  const pumpProbes = (client: AgentsHubEngineClient, gen: number): void => {
     if (gen !== generation) return;
-    patchRow(runtime.entry, next);
+    while (activeProbes < MAX_PARALLEL_PROBES && queue.length > 0) {
+      const entry = queue.shift()!;
+      const row = rows().find((item) => item.entry === entry);
+      if (row === undefined || row.runtime === null || row.state !== "pending") continue;
+      activeProbes += 1;
+      patchRow(entry, "checking");
+      const runtime = row.runtime;
+      void (async () => {
+        let next: EngineChoiceState = "ready";
+        try {
+          await client.probeFor(runtime, "agentic");
+        } catch (error) {
+          next = failureState(error);
+        }
+        activeProbes -= 1;
+        if (gen !== generation) {
+          if (activeClient !== null) pumpProbes(activeClient, generation);
+          return;
+        }
+        patchRow(entry, next);
+        pumpProbes(client, gen);
+      })();
+    }
   };
 
-  const scan = async (client: AgentsHubEngineClient, gen: number): Promise<void> => {
+  const scan = async (client: AgentsHubEngineClient): Promise<void> => {
+    const gen = ++generation;
     phase.set("scanning");
     rows.set([]);
     selectedEntry.set(null);
+    applying.set(false);
+    catalogOpen.set(false);
+    queue = [];
     let discovery: AgentsHubDiscoveryView | null = null;
     try {
       discovery = await client.discover();
@@ -121,13 +182,10 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     }
     rows.set(next);
     phase.set("ready");
-    const preferred =
-      props.currentEngineId !== null && next.some((row) => row.entry === props.currentEngineId)
-        ? props.currentEngineId
-        : next[0].entry;
-    selectedEntry.set(preferred);
-    const target = next.find((row) => row.entry === preferred);
-    if (target?.runtime != null) void probeRuntime(client, gen, target.runtime);
+    selectedEntry.set(null);
+    const probeable = next.filter((row) => row.runtime !== null && row.state === "pending");
+    queue = probeable.map((row) => row.entry);
+    pumpProbes(client, gen);
   };
 
   effect(() => {
@@ -136,11 +194,12 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     const client = props.client ?? createAgentsHubClient();
     activeClient = client;
     queueMicrotask(() => {
-      if (gen === generation) void scan(client, gen);
+      if (gen === generation) void scan(client);
     });
     return () => {
       generation += 1;
       activeClient = null;
+      queue = [];
       void client.close?.();
     };
   });
@@ -152,114 +211,364 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
 
   const selectRow = (row: SwitcherRow): void => {
     selectedEntry.set(row.entry);
-    if (row.runtime !== null && activeClient !== null) {
-      void probeRuntime(activeClient, generation, row.runtime);
-    }
+    if (row.runtime === null || activeClient === null || row.state === "checking") return;
+    if (row.state !== "pending") patchRow(row.entry, "pending");
+    queue = [row.entry, ...queue.filter((entry) => entry !== row.entry)];
+    pumpProbes(activeClient, generation);
   };
 
   const selectedRow = (): SwitcherRow | null =>
     rows().find((row) => row.entry === selectedEntry()) ?? null;
 
+  const applySelected = (): void => {
+    const row = selectedRow();
+    if (row === null || row.state !== "ready" || applying()) return;
+    let result: void | boolean | Promise<void | boolean>;
+    try {
+      result = props.onApply(row.entry);
+    } catch {
+      return;
+    }
+    if (typeof result === "object" && result !== null && "then" in result) {
+      applying.set(true);
+      void Promise.resolve(result).then(
+        () => applying.set(false),
+        () => applying.set(false),
+      );
+    }
+  };
+
+  const rescanButton = () => (
+    <Button
+      testID="engine-switcher-rescan"
+      accessibilityLabel="重新扫描驱动引擎"
+      onPress={() => {
+        if (activeClient !== null) void scan(activeClient);
+      }}
+      class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) px-2 py-1 hover:bg-surface-hover ${focusRing}`}
+    >
+      <MiniIcon name="scan" />
+      <Text class="text-(length:--text-label) text-ink-dim">重新扫描</Text>
+    </Button>
+  );
+
+  const card = (row: SwitcherRow) => {
+    const selected = selectedEntry() === row.entry;
+    const status = STATE_TEXT[row.state];
+    const tone = STATE_TONE[row.state];
+    const protocol = agentByEntry(row.entry)?.transportLabel ?? "";
+    return (
+      <Button
+        testID={`engine-switcher-row-${row.entry}`}
+        role="option"
+        selected={selected}
+        accessibilityLabel={`${agentName(row.entry)}：${status}`}
+        accessibilityState={{ selected }}
+        disabled={applying()}
+        onPress={() => selectRow(row)}
+        style={GRID_CELL}
+        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${focusRing} ${
+          selected ? "border-accent bg-bubble" : "border-edge-strong bg-surface-raised"
+        }`}
+      >
+        <View class="min-w-0 flex-row items-center gap-1.5">
+          <EngineBadgeMark entry={row.entry} size={20} tone={selected ? "accent" : "ink-dim"} />
+          <Text
+            style={{ fontSize: 14, letterSpacing: -0.2 }}
+            class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${selected ? "text-accent" : "text-ink"}`}
+          >
+            {agentName(row.entry)}
+          </Text>
+        </View>
+        <View class="min-w-0 flex-row items-center gap-1">
+          {protocol.length > 0 ? (
+            <Text
+              style={{ fontSize: 11 }}
+              class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
+            >
+              {protocol}
+            </Text>
+          ) : null}
+          {protocol.length > 0 ? <View class="h-[11px] w-px shrink-0 bg-edge-strong" /> : null}
+          <View testID={`engine-switcher-state-${row.entry}`} class="shrink-0 flex-row items-center gap-1">
+            <Text class={`text-(length:--text-label) font-semibold ${tone}`}>
+              {STATE_GLYPH[row.state]}
+            </Text>
+            <Text class={`text-(length:--text-label) font-semibold ${tone}`}>{status}</Text>
+          </View>
+        </View>
+      </Button>
+    );
+  };
+
+  const group = (title: string, items: readonly SwitcherRow[], withRescan: boolean, withCatalogToggle: boolean) => {
+    const pairs = pairRows(items);
+    return (
+      <View class="gap-2">
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-1.5">
+            <Text class="text-(length:--text-heading) font-semibold text-ink">{title}</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">{String(items.length)}</Text>
+          </View>
+          {withRescan ? rescanButton() : null}
+        </View>
+        <View role="listbox" accessibilityLabel={`${title}的驱动引擎`} class="gap-2">
+          {pairs.map((pair, index) => (
+            <View class="flex-row gap-2">
+              {pair.map((row) => card(row))}
+              {pair.length === 1 ? (
+                index === pairs.length - 1 && withCatalogToggle
+                  ? catalogToggle(true)
+                  : <View class={GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} />
+              ) : null}
+            </View>
+          ))}
+        </View>
+      </View>
+    );
+  };
+
+  const catalogToggle = (inCard = false) => (
+    <Button
+      testID="engine-switcher-catalog-toggle"
+      expanded={catalogOpen()}
+      accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
+      onPress={() => catalogOpen.set(!catalogOpen())}
+      style={inCard ? GRID_CELL : undefined}
+      class={`${
+        inCard ? "min-h-[64px] min-w-0 gap-1.5 px-2" : "min-h-10 w-full gap-2 px-3"
+      } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${focusRing}`}
+    >
+      <MiniIcon name="catalog" />
+      <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+        {catalogOpen() ? "收起列表" : "查看全部 26 个支持列表"}
+      </Text>
+      <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
+    </Button>
+  );
+
+  const catalogList = () => (
+    <View
+      testID="engine-switcher-catalog-list"
+      role="list"
+      accessibilityLabel="全部 26 个支持的驱动引擎"
+      class="gap-2"
+    >
+      {AGENT_CATALOG.map((item) => (
+        <View
+          testID={`engine-switcher-catalog-item-${item.entry}`}
+          accessibilityLabel={`${item.name}，${item.transportLabel}`}
+          class="flex-row items-start gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-2"
+        >
+          <EngineBadgeMark entry={item.entry} size={20} />
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text
+              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+              class="text-(length:--text-copy) font-semibold text-ink"
+            >
+              {item.name}
+            </Text>
+            <Text class="text-(length:--text-label) leading-[1.4] text-ink-dim">{item.guidance}</Text>
+          </View>
+          <View class="shrink-0 rounded-(--radius-full) border border-edge-strong bg-bubble px-2 py-0.5">
+            <Text class="text-(length:--text-label) font-semibold text-ink-dim">{item.transportLabel}</Text>
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+
+  const selectedDetail = (row: SwitcherRow) => {
+    const protocol = agentByEntry(row.entry)?.transportLabel ?? "";
+    return (
+      <View testID="engine-switcher-detail" class="gap-1.5">
+        <View class="min-w-0 flex-row items-center gap-2">
+          <EngineBadgeMark entry={row.entry} size={20} tone="accent" />
+          <Text
+            class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
+          >
+            {agentName(row.entry)}
+          </Text>
+          {protocol.length > 0 ? (
+            <Text style={{ numberOfLines: 1 }} class="shrink-0 text-(length:--text-label) text-ink-dim">
+              {protocol}
+            </Text>
+          ) : null}
+        </View>
+        <View class="flex-row items-center gap-1">
+          <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
+            {STATE_GLYPH[row.state]}
+          </Text>
+          <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
+            {STATE_TEXT[row.state]}
+          </Text>
+        </View>
+        <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">{STATE_HINT[row.state]}</Text>
+      </View>
+    );
+  };
+
+  const applyDisabled = (): boolean => applying() || selectedRow()?.state !== "ready";
+  const usableRows = () =>
+    rows().filter((row) => row.state === "ready" || row.state === "pending" || row.state === "checking");
+  const blockedRows = () =>
+    rows().filter((row) => row.state === "auth_unavailable" || row.state === "untrusted" || row.state === "probe_failed");
+  const currentName = () =>
+    props.currentEngineId === null ? "未设置" : agentName(props.currentEngineId);
+  const choicesView = () => {
+    const usable = usableRows();
+    const blocked = blockedRows();
+    const toggleInUsable = blocked.length === 0 && usable.length % 2 === 1;
+    const toggleInBlocked = blocked.length % 2 === 1;
+    const toggleInline = rows().length > 0 && (toggleInUsable || toggleInBlocked);
+    return (
+      <View class="gap-3">
+        <View role="group" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
+          {usable.length > 0 ? group("已安装可用", usable, true, toggleInUsable) : null}
+          {blocked.length > 0 ? group("需要处理", blocked, usable.length === 0, toggleInBlocked) : null}
+        </View>
+        {toggleInline ? null : catalogToggle(false)}
+      </View>
+    );
+  };
+
   return (
     <>
       {props.open ? (
-    <View
-      testID="engine-switcher"
-      role="dialog"
-      accessibilityLabel="更换驱动引擎"
-      class="absolute left-0 right-0 top-0 bottom-0 flex-col bg-surface-raised"
-    >
-      <View class="flex-row items-center gap-2 border-b border-edge px-4 py-3">
-        <Button
-          testID="engine-switcher-back"
-          accessibilityLabel="返回设置"
-          onPress={props.onCancel}
-          class={`min-h-9 items-center justify-center rounded-(--radius-sm) border border-edge px-3 py-1 ${focusRing}`}
+        <View
+          testID="engine-switcher"
+          role="dialog"
+          accessibilityLabel="更换驱动引擎"
+          class="absolute left-0 right-0 top-0 bottom-0 flex-row bg-surface"
         >
-          <Text class="text-(length:--text-label) text-ink-dim">‹ 返回</Text>
-        </Button>
-        <View class="min-w-0 flex-1">
-          <Text class="text-(length:--text-heading) font-semibold text-ink">更换驱动引擎</Text>
-        </View>
-        <Button
-          testID="engine-switcher-rescan"
-          accessibilityLabel="重新扫描驱动引擎"
-          onPress={() => {
-            if (activeClient !== null) void scan(activeClient, generation);
-          }}
-          class={`min-h-9 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-1 ${focusRing}`}
-        >
-          <Text class="text-(length:--text-label) text-ink">重新扫描</Text>
-        </Button>
-      </View>
-
-      {phase() === "scanning" ? (
-        <Text testID="engine-switcher-scanning" class="px-4 py-4 text-(length:--text-copy) text-ink-dim">
-          正在扫描本机驱动引擎……
-        </Text>
-      ) : phase() === "error" ? (
-        <View class="gap-2 px-4 py-4">
-          <Text testID="engine-switcher-error" class="text-(length:--text-copy) text-ink-dim">
-            暂时无法扫描本机驱动引擎，请点击重新扫描再试。
-          </Text>
-        </View>
-      ) : phase() === "empty" ? (
-        <View class="gap-2 px-4 py-4">
-          <Text testID="engine-switcher-empty" class="text-(length:--text-copy) text-ink-dim">
-            未找到可用的驱动引擎，请点击重新扫描再试。
-          </Text>
-        </View>
-      ) : (
-        <Scroll testID="engine-switcher-scroll" class="flex-1" contentClass="gap-2 p-4">
-          <View role="radiogroup" class="gap-2">
-            {rows().map((row) => {
-              const selected = selectedEntry() === row.entry;
-              const status = STATE_TEXT[row.state];
-              return (
-                <Button
-                  testID={`engine-switcher-row-${row.entry}`}
-                  role="option"
-                  accessibilityLabel={`${agentName(row.entry)}：${status}`}
-                  accessibilityState={{ selected }}
-                  onPress={() => selectRow(row)}
-                  class={`min-h-11 w-full flex-row items-center justify-between gap-2 rounded-(--radius-md) border px-3 py-2 ${focusRing} ${
-                    selected ? "border-accent bg-bubble" : "border-edge bg-surface"
+          <View
+            testID="engine-switcher-left"
+            class="w-[392px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
+          >
+            <View class="shrink-0 items-center px-4 pt-3 pb-1">
+              <FactoryScene stage={2} lit />
+            </View>
+            <View class="shrink-0 flex-row items-center justify-center gap-3 border-b border-edge px-4 pt-2 pb-2">
+              <Button
+                testID="engine-switcher-back"
+                accessibilityLabel="返回设置"
+                onPress={props.onCancel}
+                class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge px-3 py-1 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) text-ink-dim">‹ 返回</Text>
+              </Button>
+              <Text
+                style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                class="min-w-0 text-(length:--text-heading) font-semibold text-ink"
+              >
+                更换驱动引擎
+              </Text>
+            </View>
+            <Scroll
+              testID="engine-switcher-detail-scroll"
+              class="min-h-0 flex-1"
+              contentClass="gap-2 px-4 pt-3 pb-2"
+            >
+              {selectedRow() === null ? (
+                <View testID="engine-switcher-idle" class="gap-1">
+                  <View class="flex-row items-center gap-1.5">
+                    <MiniIcon name="laptop" />
+                    <Text
+                      style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                      class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
+                    >
+                      {`正在使用 ${currentName()}`}
+                    </Text>
+                  </View>
+                  <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+                    选择已就绪的驱动引擎，确认后生效。
+                  </Text>
+                </View>
+              ) : (
+                selectedDetail(selectedRow()!)
+              )}
+            </Scroll>
+            <View class="shrink-0 gap-1.5 border-t border-edge px-4 pt-2 pb-3">
+              <View class="min-w-0 flex-row items-center justify-center gap-1.5">
+                <MiniIcon name="laptop" />
+                <Text
+                  style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                  class="min-w-0 text-(length:--text-label) text-ink-dim"
+                >
+                  {`当前使用 ${currentName()}`}
+                </Text>
+              </View>
+              <Button
+                testID="engine-switcher-apply"
+                accessibilityLabel="确认应用驱动引擎"
+                disabled={applyDisabled()}
+                onPress={applySelected}
+                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) px-4 py-2 ${focusRing} ${
+                  applyDisabled()
+                    ? "border border-edge-strong bg-surface-hover"
+                    : "bg-accent"
+                }`}
+              >
+                <Text
+                  class={`text-(length:--text-label) font-semibold ${
+                    applyDisabled() ? "text-ink-dim" : "text-primary-ink"
                   }`}
                 >
-                  <Text class="text-(length:--text-copy) font-semibold text-ink">
-                    {agentName(row.entry)}
-                  </Text>
-                  <Text
-                    testID={`engine-switcher-state-${row.entry}`}
-                    class={`text-(length:--text-label) ${row.state === "ready" ? "text-positive" : row.state === "pending" || row.state === "checking" ? "text-ink-dim" : "text-warn"}`}
-                  >
-                    {status}
-                  </Text>
-                </Button>
-              );
-            })}
+                  {applying() ? "正在保存……" : "确认应用"}
+                </Text>
+              </Button>
+            </View>
           </View>
-        </Scroll>
-      )}
-
-      <View class="flex-row items-center justify-between gap-3 border-t border-edge px-4 py-3">
-        <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim">
-          {`当前：${props.currentEngineId === null ? "未设置" : agentName(props.currentEngineId)}`}
-        </Text>
-        <Button
-          testID="engine-switcher-apply"
-          accessibilityLabel="确认应用驱动引擎"
-          disabled={selectedRow()?.state !== "ready"}
-          onPress={() => {
-            const row = selectedRow();
-            if (row !== null && row.state === "ready") props.onApply(row.entry);
-          }}
-          class={`min-h-10 items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-2 disabled:opacity-40 ${focusRing}`}
-        >
-          <Text class="text-(length:--text-label) font-semibold text-primary-ink">确认应用</Text>
-        </Button>
-      </View>
-    </View>
+          <View testID="engine-switcher-list" class="min-h-0 min-w-0 flex-1 flex-col bg-surface">
+            {phase() === "scanning" ? (
+              <View class="min-h-0 flex-1 flex-col">
+                <View class="shrink-0 flex-row items-center justify-end px-4 pt-3">{rescanButton()}</View>
+                <View class="flex-1 items-center justify-center gap-2 px-4">
+                  <Text class="text-(length:--text-heading) font-semibold text-accent">⋯</Text>
+                  <Text testID="engine-switcher-scanning" class="text-(length:--text-copy) text-ink-dim">
+                    正在扫描本机驱动引擎……
+                  </Text>
+                </View>
+              </View>
+            ) : phase() === "error" ? (
+              <View class="min-h-0 flex-1 flex-col">
+                <View class="shrink-0 flex-row items-center justify-end px-4 pt-3">{rescanButton()}</View>
+                <View class="gap-2 px-4 py-4">
+                  <Text testID="engine-switcher-error" class="text-(length:--text-copy) text-ink-dim">
+                    暂时无法扫描本机驱动引擎，请点击重新扫描再试。
+                  </Text>
+                </View>
+              </View>
+            ) : phase() === "empty" ? (
+              <View class="min-h-0 flex-1 flex-col">
+                <View class="shrink-0 flex-row items-center justify-end px-4 pt-3">{rescanButton()}</View>
+                <View class="gap-2 px-4 py-4">
+                  <View class="flex-row items-center gap-1.5">
+                    <MiniIcon name="laptop" />
+                    <Text testID="engine-switcher-empty" class="min-w-0 flex-1 text-(length:--text-copy) text-ink-dim">
+                      未找到可用的驱动引擎，请点击重新扫描再试。
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            ) : (
+              <Scroll testID="engine-switcher-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 pt-3 pb-3">
+                {catalogOpen() ? (
+                  <View class="gap-2">
+                    <View class="flex-row items-center justify-between gap-2">
+                      <Text class="text-(length:--text-heading) font-semibold text-ink">全部 26 个驱动引擎</Text>
+                      {rescanButton()}
+                    </View>
+                    {catalogToggle(false)}
+                    {catalogList()}
+                  </View>
+                ) : (
+                  choicesView()
+                )}
+              </Scroll>
+            )}
+          </View>
+        </View>
       ) : null}
     </>
   );

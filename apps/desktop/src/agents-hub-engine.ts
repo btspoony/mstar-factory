@@ -35,11 +35,13 @@ export interface AgentsHubEngineClient {
 
 interface AgentsHubEngineOptions {
   readonly client?: AgentsHubEngineClient;
-  readonly onSetupComplete?: (entry: string) => void;
+  readonly onSetupComplete?: (entry: string) => void | boolean | Promise<void | boolean>;
   readonly retryDelayMs?: number;
 }
 
 export const AGENTS_HUB_ENGINE_DESCRIPTOR: FactoryEngineDescriptor = { id: "agents-hub", label: "驱动引擎", optionLabel: "驱动引擎" };
+export const PERSISTENCE_ERROR = "无法保存偏好设置：请检查磁盘空间与写入权限后重试。";
+export const PERSISTENCE_GUIDE_TITLE = "无法保存偏好设置";
 
 type Phase = "idle" | "checking" | "ready" | "empty" | "stopped" | "auth-unavailable" | "probe-failed";
 type EngineState = EngineChoiceState;
@@ -71,6 +73,20 @@ const toCatalogItem = (e: (typeof AGENT_CATALOG)[number]): FactoryCatalogItem =>
 });
 const CATALOG = AGENT_CATALOG.map(toCatalogItem);
 const CURATED = POPULAR_AGENTS.map(toCatalogItem);
+const CURATED_PRIORITY = new Map<string, number>(POPULAR_AGENTS.map((item, index) => [item.entry, index]));
+const CATALOG_PRIORITY = new Map<string, number>(
+  AGENT_CATALOG.map((item, index) => [item.entry, POPULAR_AGENTS.length + index]),
+);
+const MAX_PARALLEL_PROBES = 2;
+
+/** Curated engines rank first, then the remaining catalog entries. */
+export function enginePriority(entry: string): number {
+  return (
+    CURATED_PRIORITY.get(entry) ??
+    CATALOG_PRIORITY.get(entry) ??
+    POPULAR_AGENTS.length + AGENT_CATALOG.length
+  );
+}
 
 const TRUST_REASON_GUIDANCE: Readonly<Record<TrustFailureReason, string>> = {
   unreadable: "无法读取该引擎的入口文件，请确认文件存在且当前用户可读。",
@@ -92,7 +108,7 @@ const TRUST_REASON_GUIDANCE: Readonly<Record<TrustFailureReason, string>> = {
 };
 
 const PHASE_GUIDE_STEPS: Partial<Record<Phase, readonly string[]>> = {
-  empty: ["安装并登录下方任一驱动引擎后点击“重新扫描”，无需在本应用填写 API Key。", "也可以展开“查看全部 26 个支持列表”，查看全部已支持的驱动引擎。"],
+  empty: ["安装并登录右侧任一驱动引擎后点击“重新扫描”，无需在本应用填写 API Key。", "也可以展开“查看全部 26 个支持列表”，查看全部已支持的驱动引擎。"],
   "auth-unavailable": ["本机宿主认证暂不可用，无法读取已安装的驱动引擎。", "请确认本机账号状态后点击“重新扫描”。"],
   "probe-failed": ["无法读取本机已安装的驱动引擎列表。", "请稍后点击“重新扫描”重试。"],
 };
@@ -101,6 +117,15 @@ const RECOVERY_COPY: Partial<Record<EngineState, readonly [title: string, step1:
   auth_unavailable: ["尚未完成登录授权", "{n} 需要先在本机完成自身登录。请在终端按 {n} 官方说明完成登录，无需在本应用填写 API Key。", "登录完成后"],
   untrusted: ["未通过本机信任检查", "{n} 的可执行入口或配置文件未通过本机信任检查。请确认它来自可信来源，并检查相关文件权限。", "修正后"],
   probe_failed: ["探测失败", "无法确认 {n} 的运行能力。请确认 {n} 可在终端正常运行。", "确认后"],
+};
+
+/** Real login or presence-check commands mirrored from onboarding-p1.html `commands`. */
+const RECOVERY_COMMANDS: Readonly<Record<string, string>> = {
+  claude: "claude",
+  codex: "codex login",
+  "cursor-agent": "cursor-agent login",
+  qwen: "command -v qwen",
+  gemini: "command -v gemini",
 };
 
 function fromSummaries(rows: readonly RuntimeSummaryView[]): AgentsHubDiscoveryView {
@@ -189,7 +214,8 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
     seen.add(entry);
     engines.push({ entry, runtime, catalogTier: tiers.get(entry) ?? "unavailable", state, ...(trustReason !== undefined ? { trustReason } : {}) });
   };
-  for (const runtime of discovery.runtimes) if (tiers.has(runtime.entry)) push(runtime.entry, runtime, "pending");
+  const runtimes = [...discovery.runtimes].sort((a, b) => enginePriority(a.entry) - enginePriority(b.entry));
+  for (const runtime of runtimes) if (tiers.has(runtime.entry)) push(runtime.entry, runtime, "pending");
   for (const entry of discovery.untrusted) push(entry, null, "untrusted", trustReasons.get(entry));
   for (const entry of discovery.probeFailed) push(entry, null, "probe_failed");
   return engines;
@@ -199,9 +225,10 @@ function recoveryGuide(entry: string, state: EngineState, retry: () => void, tru
   const copy = RECOVERY_COPY[state];
   if (!copy) return null;
   const name = agentName(entry);
+  const command = RECOVERY_COMMANDS[entry];
   const steps: FactoryGuide["steps"][number][] = [
-    { detail: copy[1].replaceAll("{n}", name) },
-    { detail: `${copy[2]}点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
+    { detail: copy[1].replaceAll("{n}", name), ...(command !== undefined ? { command } : {}) },
+    { detail: `${copy[2]}点击“重新检查 ${name}”，或直接改选右侧其他驱动引擎。` },
   ];
   if (state === "untrusted" && trustReason !== undefined) steps.push({ detail: TRUST_REASON_GUIDANCE[trustReason] });
   return { title: `${name} ${copy[0]}`, steps, action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null } };
@@ -221,20 +248,36 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       let disposed = false;
       let operation = 0;
       let latestCheck = 0;
-      let probeInFlight = false;
+      let probesInFlight = 0;
+      let queue: string[] = [];
+      let clientClosed = false;
       let engines: DiscoveredEngine[] = [];
       let selectedEntry: string | null = null;
+      let entering = false;
+      let persistenceError: string | null = null;
       const listeners = new Set<() => void>();
 
       const notify = () => { if (!disposed) for (const listener of listeners) listener(); };
-      const isChecking = (): boolean => phase === "checking";
-      const closeClient = async () => { try { await client.close?.(); } catch { /* Next check opens cleanly. */ } };
 
-      const maybeProbeSelected = (): boolean => {
-        if (disposed || probeInFlight || phase !== "ready" || selectedEntry === null) return false;
-        const engine = engines.find((item) => item.entry === selectedEntry);
-        if (!engine || engine.state !== "pending" || !engine.runtime) return false;
-        probeInFlight = true;
+      async function closeWhenIdle(): Promise<void> {
+        if (clientClosed || probesInFlight > 0 || queue.length > 0) return;
+        clientClosed = true;
+        try { await client.close?.(); } catch { /* Next check opens cleanly. */ }
+      }
+
+      function probeQueue(): DiscoveredEngine[] {
+        const pending = engines
+          .filter((item) => item.runtime !== null && item.state === "pending")
+          .sort((a, b) => enginePriority(a.entry) - enginePriority(b.entry));
+        const index = selectedEntry === null ? -1 : pending.findIndex((item) => item.entry === selectedEntry);
+        if (index > 0) pending.unshift(...pending.splice(index, 1));
+        return pending;
+      }
+
+      function startProbe(engine: DiscoveredEngine): void {
+        if (disposed || phase !== "ready" || probesInFlight >= MAX_PARALLEL_PROBES) return;
+        if (engine.state !== "pending" || !engine.runtime) return;
+        probesInFlight += 1;
         engine.state = "checking";
         const seq = operation;
         const { entry, runtime } = engine;
@@ -256,19 +299,34 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               if (disposed || seq !== operation) break;
             }
           }
-          probeInFlight = false;
+          probesInFlight -= 1;
           if (disposed) return;
           if (seq !== operation) {
-            if (!maybeProbeSelected() && !isChecking()) await closeClient();
+            if (phase === "ready") pumpProbes();
+            else if (phase !== "checking" && probesInFlight === 0 && queue.length === 0) void closeWhenIdle();
             return;
           }
           const target = engines.find((item) => item.entry === entry);
           if (target) { target.state = next; target.trustReason = next === "untrusted" ? nextTrustReason : undefined; }
           notify();
-          if (!maybeProbeSelected()) await closeClient();
+          pumpProbes();
         })();
-        return true;
-      };
+      }
+
+      function pumpProbes(): void {
+        if (disposed) return;
+        if (phase !== "ready") {
+          if (probesInFlight === 0) void closeWhenIdle();
+          return;
+        }
+        while (probesInFlight < MAX_PARALLEL_PROBES && queue.length > 0) {
+          const entry = queue.shift()!;
+          const engine = engines.find((item) => item.entry === entry);
+          if (!engine || engine.state !== "pending" || !engine.runtime) continue;
+          startProbe(engine);
+        }
+        if (probesInFlight === 0 && queue.length === 0) void closeWhenIdle();
+      }
 
       const runScan = (preserveEntry: string | null): void => {
         if (disposed) return;
@@ -278,26 +336,30 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         phase = "checking";
         engines = [];
         selectedEntry = null;
+        persistenceError = null;
+        queue = [];
+        clientClosed = false;
         notify();
         void (async () => {
           let discovery: AgentsHubDiscoveryView | null = null;
           let error: unknown = null;
           try { discovery = await client.discover(); } catch (caught) { error = caught; }
           if (disposed) return;
-          if (seq !== operation) { if (seq === latestCheck && !probeInFlight) await closeClient(); return; }
+          if (seq !== operation) { if (seq === latestCheck && probesInFlight === 0) await closeWhenIdle(); return; }
           if (discovery === null) {
             phase = AgentsHub.parseRefusal(error)?.code === "HOST_AUTH_UNAVAILABLE" ? "auth-unavailable" : "probe-failed";
             notify();
-            await closeClient();
+            await closeWhenIdle();
             return;
           }
           const next = discoveredEngines(discovery);
           engines = next;
-          if (next.length === 0) { phase = "empty"; notify(); await closeClient(); return; }
-          selectedEntry = preserveEntry !== null && next.some((item) => item.entry === preserveEntry) ? preserveEntry : next[0].entry;
+          if (next.length === 0) { phase = "empty"; notify(); await closeWhenIdle(); return; }
+          selectedEntry = preserveEntry !== null && next.some((item) => item.entry === preserveEntry) ? preserveEntry : null;
           phase = "ready";
+          queue = probeQueue().map((item) => item.entry);
           notify();
-          if (!probeInFlight && !maybeProbeSelected()) await closeClient();
+          pumpProbes();
         })();
       };
 
@@ -305,19 +367,55 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         if (disposed || finished || phase !== "ready") return;
         const target = engines.find((item) => item.entry === entry);
         if (!target) return;
-        if (selectedEntry !== entry) { selectedEntry = entry; notify(); }
-        if (target.state === "pending") maybeProbeSelected();
+        if (selectedEntry !== entry) { selectedEntry = entry; persistenceError = null; }
+        if (target.state === "pending") {
+          queue = [entry, ...queue.filter((key) => key !== entry)];
+          pumpProbes();
+        }
+        notify();
       };
 
       const stop = () => {
         if (disposed || phase !== "checking") return;
-        operation += 1; phase = "stopped"; engines = []; selectedEntry = null; notify();
+        operation += 1; phase = "stopped"; engines = []; selectedEntry = null; queue = []; notify();
       };
       const enterFactory = () => {
-        if (disposed || finished || phase !== "ready") return;
+        if (disposed || finished || entering || phase !== "ready") return;
         const selected = engines.find((item) => item.entry === selectedEntry);
         if (!selected || selected.state !== "ready") return;
-        options.onSetupComplete?.(selected.entry); finished = true; notify();
+        const fail = () => {
+          entering = false;
+          finished = false;
+          persistenceError = PERSISTENCE_ERROR;
+          notify();
+        };
+        persistenceError = null;
+        let result: void | boolean | Promise<void | boolean>;
+        try {
+          result = options.onSetupComplete?.(selected.entry);
+        } catch {
+          fail();
+          return;
+        }
+        if (result === false) { fail(); return; }
+        const pending = typeof result === "object" && result !== null && "then" in result ? result : null;
+        if (pending === null) {
+          finished = true;
+          notify();
+          return;
+        }
+        entering = true;
+        notify();
+        void Promise.resolve(pending).then(
+          (ok) => {
+            if (disposed) return;
+            if (ok === false) { fail(); return; }
+            entering = false;
+            finished = true;
+            notify();
+          },
+          () => { if (!disposed) fail(); },
+        );
       };
       const rescan = () => { if (!disposed && !finished) runScan(null); };
       const recheckSelected = () => { if (!disposed && !finished) runScan(selectedEntry); };
@@ -331,11 +429,21 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           selected: item.entry === selectedEntry, select: () => selectEngine(item.entry),
         }));
         const phaseSteps = PHASE_GUIDE_STEPS[phase];
+        const persistenceGuide: FactoryGuide | null =
+          persistenceError !== null && phase === "ready" && selected?.state === "ready"
+            ? { title: PERSISTENCE_GUIDE_TITLE, steps: [] }
+            : null;
         const guide = busy || finished ? null
-          : phaseSteps ? { title: PHASE_TITLE[phase], steps: phaseSteps.map((detail) => ({ detail })) }
-          : phase === "ready" && selected && needsAttentionState(selected.state)
-            ? recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason) : null;
-        const primaryAction: FactoryAction | null = finished ? null : { label: "进入工厂", run: enterFactory, enabled: ready };
+          : persistenceGuide
+            ?? (phaseSteps ? { title: PHASE_TITLE[phase], steps: phaseSteps.map((detail) => ({ detail })) }
+            : phase === "ready" && selected && needsAttentionState(selected.state)
+              ? recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason) : null);
+        const primaryAction: FactoryAction | null = finished ? null
+          : {
+              label: persistenceError !== null && phase === "ready" && ready ? "重试保存" : "进入工厂 →",
+              run: enterFactory,
+              enabled: ready && !entering,
+            };
         const secondaryAction: FactoryAction | null = finished ? null
           : phase === "checking" ? { label: "停止检查", run: stop } : { label: "重新扫描", run: rescan };
         return {
@@ -355,7 +463,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         state: derive,
         start() { if (disposed || started) return; started = true; runScan(null); },
         setFocused(focused) {
-          if (disposed || !focused || finished || phase === "checking" || probeInFlight) return;
+          if (disposed || !focused || finished || phase === "checking" || probesInFlight > 0) return;
           if (PHASE_GUIDE_STEPS[phase]) { runScan(selectedEntry); return; }
           if (phase === "ready") {
             const selected = engines.find((item) => item.entry === selectedEntry);
@@ -365,7 +473,8 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         reopenSnapshot() { const view = derive(); notify(); return view; },
         reset() {
           if (disposed) return derive();
-          operation += 1; finished = false; phase = "stopped"; engines = []; selectedEntry = null; started = false;
+          operation += 1; finished = false; entering = false; persistenceError = null;
+          phase = "stopped"; engines = []; selectedEntry = null; queue = []; started = false;
           const view = derive(); notify(); return view;
         },
         subscribe(listener) {
@@ -375,7 +484,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         },
         dispose() {
           if (disposed) return;
-          disposed = true; operation += 1; listeners.clear();
+          disposed = true; operation += 1; queue = []; clientClosed = true; listeners.clear();
           try { void client.close?.().catch(() => {}); } catch { /* Already gone. */ }
         },
       };

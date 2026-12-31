@@ -1,4 +1,4 @@
-import { signal } from "nsh";
+import { signal, untracked } from "nsh";
 
 export type LoginState = "pending" | "applying" | "on" | "off" | "unavailable";
 
@@ -18,7 +18,7 @@ export function createLoginControl(system: {
     }
     refreshRequested = false;
     const current = ++generation;
-    state.set("pending");
+    untracked(() => state.set("pending"));
     try {
       const enabled = await system.launchAtLogin();
       if (current === generation) state.set(enabled ? "on" : "off");
