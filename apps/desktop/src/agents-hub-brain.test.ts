@@ -8,6 +8,7 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelSelectionView,
   ModelView,
   ProbeView,
   ProviderView,
@@ -156,12 +157,15 @@ interface FakeSessionOptions {
   readonly currentError?: unknown;
   readonly resumeToken?: string | null;
   readonly steerError?: unknown;
+  readonly setModelError?: unknown;
+  readonly omitSetModel?: boolean;
 }
 
 interface FakeSession {
   readonly session: AgentsHubBrainSession;
   readonly turnRequests: TurnRequestView[];
   readonly steerPrompts: readonly string[];
+  readonly setModelCalls: readonly ModelSelectionView[];
   readonly cancelCount: () => number;
   readonly closeCount: () => number;
 }
@@ -169,6 +173,7 @@ interface FakeSession {
 function fakeSession(options: FakeSessionOptions = {}): FakeSession {
   const turnRequests: TurnRequestView[] = [];
   const steerPrompts: string[] = [];
+  const setModelCalls: ModelSelectionView[] = [];
   let cancelCount = 0;
   let closeCount = 0;
   let releaseTurn: ((outcome: TurnOutcomeView) => void) | null = null;
@@ -211,11 +216,20 @@ function fakeSession(options: FakeSessionOptions = {}): FakeSession {
       steerPrompts.push(prompt);
       if (options.steerError !== undefined) throw options.steerError;
     },
+    ...(options.omitSetModel
+      ? {}
+      : {
+          async setModel(selection: ModelSelectionView) {
+            setModelCalls.push(selection);
+            if (options.setModelError !== undefined) throw options.setModelError;
+          },
+        }),
   };
   return {
     session,
     turnRequests,
     steerPrompts,
+    setModelCalls,
     cancelCount: () => cancelCount,
     closeCount: () => closeCount,
   };
@@ -1722,4 +1736,44 @@ test("openSession keeps explicit model with reasoningBudget in model.reasoningEf
     model: { modelId: "claude-x", provider: "anthropic", reasoningEffort: "low" },
   });
   expect("reasoningEffort" in (fake.calls.openSession[0]?.contract ?? {})).toBe(false);
+});
+
+test("setModel forwards model selection, maps errors via probe refusal, and reports UNSUPPORTED when absent", async () => {
+  const created = fakeSession();
+  const { session } = await opened({ openSession: async () => created.session });
+  expect(typeof session.setModel).toBe("function");
+
+  expect(
+    await session.setModel!({
+      provider: "anthropic",
+      modelId: "claude-next",
+      reasoningEffort: "high",
+    }),
+  ).toEqual({ ok: true, value: undefined });
+  expect(await session.setModel!({ modelId: "claude-bare", provider: "", reasoningEffort: null })).toEqual({
+    ok: true,
+    value: undefined,
+  });
+  expect(created.setModelCalls).toEqual([
+    { modelId: "claude-next", provider: "anthropic", reasoningEffort: "high" },
+    { modelId: "claude-bare" },
+  ]);
+
+  const failingModel = fakeSession({
+    setModelError: { code: "MODEL_NOT_FOUND", message: "/private/path pid 9999" },
+  });
+  const failingOpen = await opened({ openSession: async () => failingModel.session });
+  expectRefusal(await failingOpen.session.setModel!({ modelId: "ghost" }), "MODEL_NOT_FOUND");
+
+  const failingGeneric = fakeSession({ setModelError: new Error("/private/path pid 9999") });
+  const genericOpen = await opened({ openSession: async () => failingGeneric.session });
+  expectRefusal(await genericOpen.session.setModel!({ modelId: "ghost" }), "PROBE_FAILED");
+
+  const unsupported = fakeSession({ omitSetModel: true });
+  const unsupportedOpen = await opened({ openSession: async () => unsupported.session });
+  expect(await unsupportedOpen.session.setModel!({ modelId: "claude-x" })).toEqual({
+    ok: false,
+    code: "UNSUPPORTED",
+    message: "The external harness operation is unsupported.",
+  });
 });

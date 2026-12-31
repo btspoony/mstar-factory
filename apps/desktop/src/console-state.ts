@@ -45,6 +45,24 @@ export function workerProfileForEngine(engineId: string | null | undefined): Wor
   return ENGINE_WORKER_PROFILES[engineId] ?? null;
 }
 
+const SUPPORTED_DIRECT_ENGINE_LIST = "codex、claude、opencode、dsh、pi、omp";
+
+/** Reports whether an engine id can dispatch directly or needs a team-template fallback. */
+export function engineDispatchCapability(engineId: string | null | undefined): {
+  readonly supported: boolean;
+  readonly notice: string | null;
+} {
+  if (workerProfileForEngine(engineId) !== null) {
+    return { supported: true, notice: null };
+  }
+  const label =
+    typeof engineId === "string" && engineId.trim().length > 0 ? `「${engineId.trim()}」` : "当前引擎";
+  return {
+    supported: false,
+    notice: `${label}暂不支持直接派活；可在「团队分工」配置驱动引擎或 Herdr .md 模板，或切换为支持的引擎（${SUPPORTED_DIRECT_ENGINE_LIST}）。`,
+  };
+}
+
 /** Local `HH:MM` clock text for timestamps recorded by the console. */
 export function formatClockTime(ms: number): string {
   const date = new Date(ms);
@@ -173,6 +191,8 @@ interface PetActivityHub {
     | { readonly ok: true; readonly value: { readonly workers: readonly WorkerSnapshot[] } }
     | { readonly ok: false }
   >;
+  pendingDecisionCounts?(): { readonly outboxL2: number; readonly mstarView: number };
+  subscribeSceneEvents?(listener: (event: unknown) => void): () => void;
 }
 
 const PET_REFRESH_MS = 1500;
@@ -195,8 +215,9 @@ export function watchPetActivity(
 
   const publish = (): void => {
     const openAlarms = hub.listAlarms().filter((alarm) => alarm.acknowledgedAt === null).length;
+    const pending = hub.pendingDecisionCounts?.() ?? { outboxL2: 0, mstarView: 0 };
     const next: PetActivity = {
-      ...petActivityFor(openAlarms, hub.turnActive(), activeWorkers),
+      ...petActivityFor(openAlarms + pending.outboxL2 + pending.mstarView, hub.turnActive(), activeWorkers),
       activeWorkers,
     };
     if (
@@ -246,6 +267,7 @@ export function watchPetActivity(
     }
     if (event.type === "foreman.frame" || event.type === "foreman.episode") publish();
   });
+  const offScene = hub.subscribeSceneEvents?.(() => publish()) ?? null;
   const timer = setInterval(() => {
     if (activeWorkers > 0) void refresh();
     else if (Date.now() - lastRefreshAt >= PET_IDLE_REFRESH_MS) void refresh();
@@ -253,6 +275,7 @@ export function watchPetActivity(
   return () => {
     stopped = true;
     off();
+    offScene?.();
     clearInterval(timer);
   };
 }

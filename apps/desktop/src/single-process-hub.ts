@@ -283,6 +283,7 @@ interface IntentDispatchContext extends IntentContext {
   readonly workerProfile: WorkerProfile;
   readonly workerName?: string;
   readonly parentAddress?: string;
+  readonly templateName?: string;
   readonly worktreeRequest?: IntentWorktreeRequest;
 }
 
@@ -299,7 +300,7 @@ type IntentDispatchOutcome =
       readonly dispatched: false;
       readonly action: IntentAction;
     }
-  | { readonly ok: false; readonly code: string; readonly intentId?: string };
+  | { readonly ok: false; readonly code: string; readonly intentId?: string; readonly message?: string };
 
 type WorkerHeadVerification =
   | { readonly ok: true }
@@ -333,6 +334,12 @@ interface SingleProcessHubOptions {
   readonly intentCellId?: string;
   /** Working directory for the hub-level chief session; defaults to `appDataPaths(process.dataDir)?.hubState`. */
   readonly chiefCwd?: string;
+  /** Initial model preference for the hub-level chief session. */
+  readonly chiefModel?: ExternalBrainModelPreference | null;
+  /** Dynamic model preference resolver for the hub-level chief session. */
+  readonly resolveChiefModel?: () => ExternalBrainModelPreference | null | undefined;
+  /** Debounce window for external terminal scene refresh events; defaults to 250 ms. */
+  readonly externalSceneRefreshDebounceMs?: number;
   /** Resolves a chief dispatch intent to a target factory; falls back to matching `cell_id` by id or name. */
   readonly resolveChiefDispatchTarget?: (intent: ForemanIntent) => FactoryId | null;
   readonly hubMind?: MindcoreHandlePort | null;
@@ -468,6 +475,8 @@ export interface SingleProcessHub {
   readChiefConversation?(): Promise<ConversationSnapshot | null>;
   cancelChiefTurn?(): Promise<void>;
   setChiefSelectedFactory?(factoryId: FactoryId | null): void;
+  setChiefModel?(model: ExternalBrainModelPreference | null): Promise<boolean>;
+  pendingDecisionCounts?(): { readonly outboxL2: number; readonly mstarView: number };
   reviewChiefCandidate?(
     candidateId: string,
     action: "promote" | "drop",
@@ -2071,6 +2080,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           resolveFactoryForAddress:
             options.hcEvents?.resolveFactoryForAddress ?? ((address) => factoryForAddress(address)),
         });
+  const externalSceneRefreshDebounceMs = Math.max(
+    0,
+    options.externalSceneRefreshDebounceMs ?? 250,
+  );
+  let externalSceneRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingExternalSceneEvent: {
+    readonly kind: "actor_started" | "actor_blocked" | "actor_progressed";
+    readonly actorId: string;
+  } | null = null;
   const externalHcEvents: HcEventConsumer | null =
     eventCoreEnabled && options.externalExchangeCapture !== false
       ? createHcEventConsumer({
@@ -2078,8 +2096,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           unfiltered: true,
           now,
           onEvent: (event) => {
-            if (!isTerminalActivityEvent(event)) return;
             const address = terminalActivityAddress(event);
+            if (address !== null) {
+              const sceneKind = classifyExternalSceneEvent(event);
+              if (sceneKind !== null) scheduleExternalSceneRefresh(sceneKind, address);
+            }
+            if (!isTerminalActivityEvent(event)) return;
             if (address === null) return;
             void captureExternalExchanges(address).catch((cause) => {
               report(`external exchange capture failed for ${address}`, cause);
@@ -2104,6 +2126,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let disposePromise: Promise<void> | null = null;
   let chiefSession: ExternalBrainSession | null = null;
   let chiefSessionOpening: Promise<ExternalBrainSession | null> | null = null;
+  let desiredChiefModel: ExternalBrainModelPreference | null | undefined = undefined;
+  let activeChiefModelKey: string | null = null;
   let latestRefusal: SceneRefusalNoticeIR | null = null;
   const recordRefusal = (refusal: {
     readonly code: ExternalBrainRefusalCode;
@@ -3084,6 +3108,85 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  function classifyExternalSceneEvent(
+    event: Readonly<Record<string, unknown>>,
+  ): "actor_started" | "actor_blocked" | "actor_progressed" | null {
+    let candidate: Readonly<Record<string, unknown>> = event;
+    const method = typeof event.method === "string" ? event.method.trim().toLowerCase() : "";
+    if (method === "snapshot" || method === "heartbeat") return null;
+    if (
+      method === "event" &&
+      typeof event.params === "object" &&
+      event.params !== null &&
+      !Array.isArray(event.params)
+    ) {
+      candidate = event.params as Readonly<Record<string, unknown>>;
+    }
+    let rawType = "";
+    for (const key of ["type", "event", "eventType", "kind"] as const) {
+      const value = candidate[key];
+      if (typeof value === "string" && value.trim().length > 0) {
+        rawType = value.trim().toLowerCase();
+        break;
+      }
+    }
+    if (rawType.length === 0 || rawType === "snapshot" || rawType === "heartbeat") return null;
+    const statusText =
+      typeof candidate.status === "string"
+        ? candidate.status.trim().toLowerCase()
+        : typeof candidate.state === "string"
+          ? candidate.state.trim().toLowerCase()
+          : "";
+    if (
+      /start|create|spawn|open|restart|launch/.test(rawType) ||
+      statusText === "started" ||
+      statusText === "starting"
+    ) {
+      return "actor_started";
+    }
+    if (
+      /block|fail|error|attention|wait/.test(rawType) ||
+      statusText === "blocked" ||
+      statusText === "failed" ||
+      statusText === "waiting" ||
+      statusText === "error"
+    ) {
+      return "actor_blocked";
+    }
+    if (/exit|finish|close|status|turn|remove|title|label|activity|stop|kill/.test(rawType)) {
+      return "actor_progressed";
+    }
+    return null;
+  }
+
+  function scheduleExternalSceneRefresh(
+    kind: "actor_started" | "actor_blocked" | "actor_progressed",
+    actorId: string,
+  ): void {
+    if (disposed) return;
+    if (
+      pendingExternalSceneEvent === null ||
+      kind === "actor_blocked" ||
+      (kind === "actor_started" && pendingExternalSceneEvent.kind === "actor_progressed")
+    ) {
+      pendingExternalSceneEvent = { kind, actorId };
+    }
+    if (externalSceneRefreshTimer !== null) {
+      clearTimeout(externalSceneRefreshTimer);
+    }
+    externalSceneRefreshTimer = setTimeout(() => {
+      externalSceneRefreshTimer = null;
+      const pending = pendingExternalSceneEvent;
+      pendingExternalSceneEvent = null;
+      if (disposed || pending === null) return;
+      emitSceneEvent({
+        kind: pending.kind,
+        occurredAtMs: now(),
+        actorId: pending.actorId,
+      });
+    }, externalSceneRefreshDebounceMs);
+  }
+
   function terminalActivityAddress(event: Readonly<Record<string, unknown>>): string | null {
     let candidate: Readonly<Record<string, unknown>> = event;
     const method = typeof event.method === "string" ? event.method.trim().toLowerCase() : "";
@@ -3713,6 +3816,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     if (persisted.length === 0) return;
     const liveByDispatch = new Map<string, string>();
     const liveByFactory = new Map<string, string>();
+    const liveRepoByDispatch = new Map<string, string>();
     const listAll = factoryExec.listAllHcTerminals;
     if (typeof listAll === "function") {
       try {
@@ -3732,7 +3836,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               }
             }
             const dispatchId = nonEmptyText(labels.dispatch_id);
-            if (dispatchId !== undefined) liveByDispatch.set(dispatchId, terminal.address);
+            if (dispatchId !== undefined) {
+              liveByDispatch.set(dispatchId, terminal.address);
+              const repoHint = nonEmptyText(labels.repo_handle) ?? nonEmptyText(labels.repoHandle);
+              if (repoHint !== undefined) liveRepoByDispatch.set(dispatchId, repoHint);
+            }
             const factoryLabel = nonEmptyText(labels.factory_id);
             if (
               dispatchId === undefined &&
@@ -3752,51 +3860,69 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (disposed) return;
       const matchedAddress = liveByDispatch.get(row.dispatchId) ?? liveByFactory.get(row.factoryId);
       const workerAddress = matchedAddress ?? row.workerAddress ?? undefined;
-      let repoHandle: string | undefined;
+      const candidateHandles: string[] = [];
+      const addCandidate = (value: string | undefined): void => {
+        if (value !== undefined && !candidateHandles.includes(value)) {
+          candidateHandles.push(value);
+        }
+      };
+      addCandidate(liveRepoByDispatch.get(row.dispatchId));
       try {
-        repoHandle = listRepoMounts(handle, row.factoryId)[0]?.repoHandle;
+        for (const mount of listRepoMounts(handle, row.factoryId)) {
+          addCandidate(mount.repoHandle);
+        }
       } catch (cause) {
         report("tracked dispatch recovery repo lookup failed", cause);
       }
-      if (repoHandle === undefined) {
-        for (const [candidate, bound] of repoFactories) {
-          if (bound === row.factoryId) {
-            repoHandle = candidate;
-            break;
-          }
-        }
+      for (const [candidate, bound] of repoFactories) {
+        if (bound === row.factoryId) addCandidate(candidate);
       }
-      if (repoHandle === undefined) {
+      if (candidateHandles.length === 0) {
         report(`tracked dispatch recovery skipped for ${row.dispatchId}: no mounted repo`, row.factoryId);
         continue;
       }
       const parsedDispatch = parseDispatchId(row.dispatchId);
       const cellId = parsedDispatch.kind === "legacy" ? "main" : parsedDispatch.cellId;
-      try {
-        const opened = await factoryExec.openWorktree({
-          repoHandle,
-          factoryId: row.factoryId,
-          cellId,
-        });
-        if (!opened.ok) {
-          report(`tracked dispatch recovery openWorktree refused for ${row.dispatchId}`, opened.code);
-          continue;
+      let openedWorktree: WorktreeInfo | null = null;
+      let lastRefusalCode: FactoryExecCode | null = null;
+      for (const repoHandle of candidateHandles) {
+        try {
+          const opened = await factoryExec.openWorktree({
+            repoHandle,
+            factoryId: row.factoryId,
+            cellId,
+          });
+          if (opened.ok) {
+            openedWorktree = opened.value;
+            break;
+          }
+          lastRefusalCode = opened.code;
+        } catch (cause) {
+          report(`tracked dispatch recovery openWorktree failed for ${row.dispatchId}`, cause);
         }
+      }
+      if (openedWorktree === null) {
+        if (lastRefusalCode !== null) {
+          report(`tracked dispatch recovery openWorktree refused for ${row.dispatchId}`, lastRefusalCode);
+        }
+        continue;
+      }
+      try {
         upsertTrackedDispatch(handle, {
           dispatchId: row.dispatchId,
           factoryId: row.factoryId,
-          worktreeHandle: opened.value.worktreeHandle,
+          worktreeHandle: openedWorktree.worktreeHandle,
           workerAddress: workerAddress ?? null,
           now: row.createdAt,
         });
         trackedDispatches.set(row.dispatchId, {
           factoryId: row.factoryId,
           dispatchId: row.dispatchId,
-          worktreeHandle: opened.value.worktreeHandle,
+          worktreeHandle: openedWorktree.worktreeHandle,
           ...(workerAddress !== undefined ? { workerAddress } : {}),
         });
       } catch (cause) {
-        report(`tracked dispatch recovery openWorktree failed for ${row.dispatchId}`, cause);
+        report(`tracked dispatch recovery persist failed for ${row.dispatchId}`, cause);
       }
     }
   };
@@ -4086,6 +4212,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           report("hc events stop failed", cause);
         }
       }
+      if (externalSceneRefreshTimer !== null) {
+        clearTimeout(externalSceneRefreshTimer);
+        externalSceneRefreshTimer = null;
+      }
+      pendingExternalSceneEvent = null;
       if (externalHcEvents !== null) {
         try {
           await externalHcEvents.stop();
@@ -4178,6 +4309,61 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     return disposePromise;
   };
 
+  const SUPPORTED_DIRECT_ENGINES_TEXT = "codex、claude、opencode、dsh、pi、omp";
+  const UNSUPPORTED_WORKER_PROFILE_MESSAGE =
+    `当前引擎不支持直接派活。支持直派的引擎：${SUPPORTED_DIRECT_ENGINES_TEXT}；也可在「团队分工」配置驱动引擎或 Herdr .md 模板后再试。`;
+
+  const loadStoredTemplates = async (): Promise<readonly WorkTemplate[]> =>
+    (options.readWorkTemplates
+      ? await options.readWorkTemplates()
+      : await readWorkTemplatesFile(
+          options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
+        )) ?? [];
+
+  const resolveTemplateDispatchFallback = async (): Promise<{
+    readonly workerProfile: WorkerProfile;
+    readonly templateName?: string;
+  } | null> => {
+    let templates: readonly WorkTemplate[];
+    try {
+      templates = await loadStoredTemplates();
+    } catch {
+      return null;
+    }
+    for (const item of templates) {
+      const explicitTemplateName = nonEmptyText(item.templateName);
+      if (explicitTemplateName !== undefined) {
+        const candidate = item.roleEngines.foreman ?? item.defaultEngine;
+        return {
+          workerProfile: isWorkerProfile(candidate) ? candidate : "omp",
+          templateName: explicitTemplateName,
+        };
+      }
+      const foremanEngine = item.roleEngines.foreman;
+      if (isWorkerProfile(foremanEngine)) {
+        return { workerProfile: foremanEngine };
+      }
+    }
+    return null;
+  };
+
+  const matchRepoFromTask = (
+    candidates: readonly AttachedRepo[],
+    task: string,
+  ): AttachedRepo | null => {
+    const haystack = task.toLowerCase();
+    if (haystack.trim().length === 0) return null;
+    const matches = candidates.filter((repo) => {
+      const display = repo.displayName.trim().toLowerCase();
+      const handle = repo.repoHandle.trim().toLowerCase();
+      return (
+        (display.length > 0 && haystack.includes(display)) ||
+        (handle.length > 0 && haystack.includes(handle))
+      );
+    });
+    return matches.length === 1 ? (matches[0] ?? null) : null;
+  };
+
   const dispatchIntent = async (
     factoryIdValue: FactoryId,
     context: IntentDispatchContext,
@@ -4189,6 +4375,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     ensureIntentTables(handle);
     const localContext: IntentContext = { ...context, factoryId: factoryIdValue };
     let dispatchFailure: FactoryExecCode | null = null;
+    let dispatchFailureMessage: string | undefined;
     const fail = (code: FactoryExecCode): IntentReceipt => {
       dispatchFailure = code;
       return { ok: false, code };
@@ -4228,7 +4415,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       };
       try {
-        if (!isWorkerProfile(context.workerProfile)) return fail("WORKER_PROFILE_UNSUPPORTED");
+        if (!isWorkerProfile(context.workerProfile)) {
+          dispatchFailureMessage = UNSUPPORTED_WORKER_PROFILE_MESSAGE;
+          return fail("WORKER_PROFILE_UNSUPPORTED");
+        }
         const requested = context.worktreeRequest;
         let repoHandle = context.repoHandle ?? requested?.repoHandle;
         if (repoHandle === undefined) {
@@ -4236,8 +4426,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           const boundCandidates = mounted.filter(
             (repo) => repoFactories.get(repo.repoHandle) === ctx.factoryId,
           );
-          if (boundCandidates.length > 1) return fail("INVALID_INPUT");
-          if (boundCandidates.length === 1) {
+          if (boundCandidates.length > 1) {
+            const matched = matchRepoFromTask(boundCandidates, intent.task);
+            if (matched !== null) {
+              repoHandle = matched.repoHandle;
+            } else {
+              const names = boundCandidates
+                .map((repo) => repo.displayName || repo.repoHandle)
+                .join("、");
+              dispatchFailureMessage = `当前工厂挂载了多个仓库（${names}），请在指令中明确指定目标仓库后再派活。`;
+              return fail("INVALID_INPUT");
+            }
+          } else if (boundCandidates.length === 1) {
             repoHandle = boundCandidates[0]!.repoHandle;
           } else {
             const unboundCandidates = mounted.filter((repo) => {
@@ -4246,8 +4446,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             });
             if (unboundCandidates.length === 0) return fail("REPO_NOT_ATTACHED");
             // Guessing among several unbound repositories could target the wrong one.
-            if (unboundCandidates.length > 1) return fail("INVALID_INPUT");
-            repoHandle = unboundCandidates[0]!.repoHandle;
+            if (unboundCandidates.length > 1) {
+              const matched = matchRepoFromTask(unboundCandidates, intent.task);
+              if (matched !== null) {
+                repoHandle = matched.repoHandle;
+              } else {
+                const names = unboundCandidates
+                  .map((repo) => repo.displayName || repo.repoHandle)
+                  .join("、");
+                dispatchFailureMessage = `当前有多个未绑定仓库（${names}），请在指令中明确指定目标仓库后再派活。`;
+                return fail("INVALID_INPUT");
+              }
+            } else {
+              repoHandle = unboundCandidates[0]!.repoHandle;
+            }
           }
         }
         const baseRef = context.baseRef ?? requested?.baseRef;
@@ -4274,16 +4486,27 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           now: now(),
         });
         const worktreeHandle = created.worktreeHandle;
-        const storedTemplates =
-          (options.readWorkTemplates
-            ? await options.readWorkTemplates()
-            : await readWorkTemplatesFile(
-                options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
-              )) ?? [];
-        const templates: readonly WorkTemplate[] =
-          storedTemplates.length > 0 ? storedTemplates : [DEFAULT_WORK_TEMPLATE];
-        const template =
-          templates.find((item) => item.templateName === undefined) ?? templates[0] ?? DEFAULT_WORK_TEMPLATE;
+        const storedTemplates = await loadStoredTemplates();
+        const hasStoredTemplates = storedTemplates.length > 0;
+        const defaultTemplateForProfile: WorkTemplate = {
+          ...DEFAULT_WORK_TEMPLATE,
+          defaultEngine: context.workerProfile,
+          roleEngines: {
+            ...DEFAULT_WORK_TEMPLATE.roleEngines,
+            foreman: context.workerProfile,
+          },
+        };
+        const requestedTemplateName = nonEmptyText(context.templateName);
+        const template: WorkTemplate = hasStoredTemplates
+          ? requestedTemplateName !== undefined
+            ? (storedTemplates.find(
+                (item) =>
+                  item.templateName === requestedTemplateName ||
+                  item.name === requestedTemplateName ||
+                  item.id === requestedTemplateName,
+              ) ?? storedTemplates[0] ?? defaultTemplateForProfile)
+            : (storedTemplates[0] ?? defaultTemplateForProfile)
+          : defaultTemplateForProfile;
 
         let binding: {
           readonly authorityRoot: string;
@@ -4341,6 +4564,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             {
               ...(context.workerName !== undefined ? { name: context.workerName } : {}),
               ...(context.parentAddress !== undefined ? { parentAddress: context.parentAddress } : {}),
+              ...(hasStoredTemplates ? {} : { engine: context.workerProfile }),
               principalId: binding.principalId,
               orderId: ctx.orderId,
               cellId: ctx.cellId,
@@ -4450,6 +4674,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         ok: false,
         code: result.code,
         ...(result.intentId !== undefined ? { intentId: result.intentId } : {}),
+        ...(dispatchFailureMessage !== undefined ? { message: dispatchFailureMessage } : {}),
       };
     }
     if (result.intent.action !== "dispatch") {
@@ -4491,10 +4716,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         applyIntentReceipt(handle, intentId, { ok: true, now: now() });
         return;
       }
-      const context = options.intentContext?.(factoryIdValue, ids) ?? null;
-      if (context === null) {
-        onAlarm("WORKER_PROFILE_UNSUPPORTED", factoryIdValue);
-        return;
+      let context = options.intentContext?.(factoryIdValue, ids) ?? null;
+      if (context === null || !isWorkerProfile(context.workerProfile)) {
+        const fallback = await resolveTemplateDispatchFallback();
+        if (fallback === null) {
+          onAlarm("WORKER_PROFILE_UNSUPPORTED", factoryIdValue);
+          return;
+        }
+        context = {
+          ...(context ?? ids),
+          workerProfile: fallback.workerProfile,
+          ...(fallback.templateName !== undefined ? { templateName: fallback.templateName } : {}),
+        };
       }
       await dispatchIntent(factoryIdValue, context, reply);
     } catch (cause) {
@@ -4503,14 +4736,56 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  const modelPreferenceKey = (model: ExternalBrainModelPreference | null | undefined): string => {
+    if (model == null) return "";
+    return `${model.provider ?? ""}\u0000${model.modelId}\u0000${model.reasoningEffort ?? ""}`;
+  };
+
+  const resolveDesiredChiefModel = (): ExternalBrainModelPreference | null => {
+    if (desiredChiefModel !== undefined) return desiredChiefModel;
+    const resolved = options.resolveChiefModel?.();
+    if (resolved !== undefined) return resolved;
+    if (options.chiefModel !== undefined) return options.chiefModel;
+    return options.sessionRequest?.("hub" as FactoryId)?.model ?? null;
+  };
+
   const ensureChiefSession = (): Promise<ExternalBrainSession | null> => {
-    if (chiefSession !== null) return Promise.resolve(chiefSession);
+    const requestedModel = resolveDesiredChiefModel();
+    const requestedKey = modelPreferenceKey(requestedModel);
+    if (chiefSession !== null) {
+      if (activeChiefModelKey === null || activeChiefModelKey === requestedKey || chiefTurn !== null) {
+        return Promise.resolve(chiefSession);
+      }
+    }
     if (chiefSessionOpening !== null) return chiefSessionOpening;
     const brainPort = port;
     if (brainPort === null) return Promise.resolve(null);
     const cwd = options.chiefCwd ?? appDataPaths(process.dataDir)?.hubState ?? null;
+    const existing = chiefSession;
     const opening = (async (): Promise<ExternalBrainSession | null> => {
-      const opened = await brainPort.openSession({ target, ...(cwd !== null ? { cwd } : {}) });
+      if (existing !== null) {
+        if (requestedModel !== null && typeof existing.setModel === "function") {
+          const switched = await existing.setModel(requestedModel).catch(() => null);
+          if (switched !== null && switched.ok) {
+            activeChiefModelKey = requestedKey;
+            return existing;
+          }
+        }
+        if (chiefSession === existing) {
+          chiefSession = null;
+          activeChiefModelKey = null;
+        }
+        try {
+          await existing.close();
+        } catch (cause) {
+          report("chief session close failed", cause);
+        }
+      }
+      const opened = await brainPort.openSession({
+        target,
+        ...(cwd !== null ? { cwd } : {}),
+        ...(requestedModel !== null ? { model: requestedModel } : {}),
+      });
       if (!opened.ok) {
         report("hub chief session open failed", opened.code);
         return null;
@@ -4524,6 +4799,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         return null;
       }
       chiefSession = opened.value;
+      activeChiefModelKey = requestedKey;
       return opened.value;
     })();
     chiefSessionOpening = opening;
@@ -4532,6 +4808,78 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     };
     void opening.then(clearOpening, clearOpening);
     return opening;
+  };
+
+  const setChiefModel = async (model: ExternalBrainModelPreference | null): Promise<boolean> => {
+    desiredChiefModel = model;
+    const nextKey = modelPreferenceKey(model);
+    const current = chiefSession;
+    if (current === null) {
+      activeChiefModelKey = null;
+      return true;
+    }
+    if (activeChiefModelKey === nextKey) return true;
+    if (chiefInFlight || chiefTurn !== null) {
+      // Defer switching until the active chief turn settles.
+      return true;
+    }
+    if (model !== null && typeof current.setModel === "function") {
+      try {
+        const switched = await current.setModel(model);
+        if (switched.ok) {
+          activeChiefModelKey = nextKey;
+          return true;
+        }
+      } catch (cause) {
+        report("chief session setModel failed", cause);
+      }
+    }
+    if (chiefSession === current) {
+      chiefSession = null;
+      activeChiefModelKey = null;
+    }
+    try {
+      await current.close();
+    } catch (cause) {
+      report("chief session close failed", cause);
+    }
+    return true;
+  };
+
+  const pendingDecisionCounts = (): { readonly outboxL2: number; readonly mstarView: number } => {
+    const outboxIds = new Set<string>();
+    let outboxL2 = 0;
+    const handle = db;
+    if (handle !== null) {
+      try {
+        for (const card of listUnacknowledgedOutboxCards(handle, 200)) {
+          outboxIds.add(card.cardId);
+          outboxL2 += 1;
+        }
+      } catch {
+        // Degrade gracefully if the store is unavailable.
+      }
+    }
+    let mstarView = 0;
+    const pendingViewKeys = new Set<string>();
+    try {
+      for (const { bridge, factoryId: bridgeFactoryId } of activeViewBridges()) {
+        try {
+          for (const item of readMstarPendingDecisions(bridge.lastSnapshot())) {
+            const viewKey = `${bridgeFactoryId ?? ""}::${item.id}`;
+            if (pendingViewKeys.has(viewKey)) continue;
+            pendingViewKeys.add(viewKey);
+            if (outboxIds.has(item.id)) continue;
+            mstarView += 1;
+          }
+        } catch {
+          // Keep counting decisions from remaining bridges.
+        }
+      }
+    } catch {
+      // Degrade gracefully if bridges are unavailable.
+    }
+    return { outboxL2, mstarView };
   };
 
   const runChiefTurn = async (
@@ -4654,12 +5002,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
         }
-        const context =
-          options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory)) ?? null;
-        if (context === null) {
-          appendForeman(replyText);
-          onAlarm("CHIEF_DISPATCH_UNRESOLVED", resolvedFactory);
-          return;
+        const ids = nextIntentContext(resolvedFactory);
+        let context = options.intentContext?.(resolvedFactory, ids) ?? null;
+        if (context === null || !isWorkerProfile(context.workerProfile)) {
+          const fallback = await resolveTemplateDispatchFallback();
+          if (fallback === null) {
+            appendForeman(UNSUPPORTED_WORKER_PROFILE_MESSAGE);
+            onAlarm("WORKER_PROFILE_UNSUPPORTED", resolvedFactory);
+            return;
+          }
+          context = {
+            ...(context ?? ids),
+            workerProfile: fallback.workerProfile,
+            ...(fallback.templateName !== undefined ? { templateName: fallback.templateName } : {}),
+          };
         }
         // The chief's cell_id names the factory; the worktree cell stays a single segment.
         const dispatchReply = [
@@ -4674,7 +5030,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         ].join("\n");
         const dispatched = await dispatchIntent(resolvedFactory, context, dispatchReply);
         appendForeman(
-          dispatched.ok ? replyText : `派活失败（${dispatched.code}），任务未送达。`,
+          dispatched.ok
+            ? replyText
+            : (dispatched.message ?? `派活失败（${dispatched.code}），任务未送达。`),
         );
       } catch (cause) {
         appendForeman(replyText);
@@ -5636,13 +5994,30 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     const ids = nextIntentContext(input.factoryId);
     const base = options.intentContext?.(input.factoryId, ids) ?? null;
-    if (options.intentContext !== undefined && base === null) {
-      onAlarm("WORKER_PROFILE_UNSUPPORTED", input.factoryId);
-      return { ok: false, code: "WORKER_PROFILE_UNSUPPORTED" };
+    let resolvedProfile: WorkerProfile;
+    let resolvedTemplateName: string | undefined;
+    if (base !== null && isWorkerProfile(base.workerProfile)) {
+      resolvedProfile = base.workerProfile;
+      resolvedTemplateName = base.templateName;
+    } else if (options.intentContext === undefined) {
+      resolvedProfile = "omp";
+    } else {
+      const fallback = await resolveTemplateDispatchFallback();
+      if (fallback === null) {
+        onAlarm("WORKER_PROFILE_UNSUPPORTED", input.factoryId);
+        return {
+          ok: false,
+          code: "WORKER_PROFILE_UNSUPPORTED",
+          message: UNSUPPORTED_WORKER_PROFILE_MESSAGE,
+        };
+      }
+      resolvedProfile = fallback.workerProfile;
+      resolvedTemplateName = fallback.templateName;
     }
     const context: IntentDispatchContext = {
       ...(base ?? ids),
-      workerProfile: base?.workerProfile ?? "omp",
+      workerProfile: resolvedProfile,
+      ...(resolvedTemplateName !== undefined ? { templateName: resolvedTemplateName } : {}),
       ...(input.repoHandle !== undefined ? { repoHandle: input.repoHandle } : {}),
       ...(input.name !== undefined ? { workerName: input.name } : {}),
       ...(input.parentAddress !== undefined ? { parentAddress: input.parentAddress } : {}),
@@ -6777,6 +7152,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     resolveMstarDeeplink,
     getHcLabelSyncEnabled: () => hcLabelSyncEnabled,
     setHcLabelSyncEnabled,
+    setChiefModel,
+    pendingDecisionCounts,
   };
 
   sendChiefReport = (text) => admitChiefTurn(text, "event");

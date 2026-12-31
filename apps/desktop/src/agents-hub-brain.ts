@@ -43,7 +43,8 @@ import { utf8ByteLength } from "../../../packages/hub/src/mindcore-port.ts";
 export type AgentsHubBrainSession = Pick<
   Session,
   "turn" | "cancel" | "close" | "advertisedModels" | "currentModel" | "resumeToken" | "steer"
->;
+> &
+  Partial<Pick<Session, "setModel">>;
 
 /** The hub surface this adapter needs from an `agents-hub` boundary. */
 export type AgentsHubBrainHub = Pick<AgentsHub, "discover" | "probeFor" | "listModels"> & {
@@ -320,6 +321,21 @@ function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
         return { ok: true, value: { sent: true } };
       } catch (error) {
         return refusal(error, "turn");
+      }
+    },
+    async setModel(model) {
+      if (typeof session.setModel !== "function") {
+        return { ok: false, code: "UNSUPPORTED", message: MESSAGES.UNSUPPORTED };
+      }
+      try {
+        await session.setModel({
+          modelId: model.modelId,
+          ...(model.provider ? { provider: model.provider } : {}),
+          ...(model.reasoningEffort != null ? { reasoningEffort: model.reasoningEffort } : {}),
+        });
+        return { ok: true, value: undefined };
+      } catch (error) {
+        return refusal(error, "probe");
       }
     },
   };

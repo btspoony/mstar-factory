@@ -9,6 +9,7 @@ import type {
   ExternalBrainFrame,
   ExternalBrainModel,
   ExternalBrainModelCatalog,
+  ExternalBrainModelPreference,
   ExternalBrainOpenRequest,
   ExternalBrainPort,
   ExternalBrainRefusalCode,
@@ -2071,7 +2072,7 @@ test("dispatchIntent uses a context worktree request and worker name when provid
   });
   const sessionRequest = fake.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
   expect(sessionRequest.repoHandle).toBe("repo_ctx");
-  expect(sessionRequest.workerProfile).toBe("omp");
+  expect(sessionRequest.workerProfile).toBe("codex");
   expect(sessionRequest.name).toBe("worker-one");
   expect(sessionRequest.labels.attempt_no).toBe("2");
   await hub.dispose();
@@ -2472,11 +2473,13 @@ test("an unsupported worker profile refuses WORKER_PROFILE_UNSUPPORTED before an
     dispatchText("c1", "Wrong driver"),
   );
 
-  expect(outcome).toEqual({
+  expect(outcome).toMatchObject({
     ok: false,
     code: "WORKER_PROFILE_UNSUPPORTED",
     intentId: "o1/c1/1:dispatch",
   });
+  expect(outcome.ok ? "" : outcome.message).toContain("codex");
+  expect(outcome.ok ? "" : outcome.message).toContain("omp");
   expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo"]);
   expect(hub.listAlarms().map((alarm) => alarm.reason)).toEqual(["WORKER_PROFILE_UNSUPPORTED"]);
   await hub.dispose();
@@ -2727,7 +2730,9 @@ test("dispatch without repoHandle refuses INVALID_INPUT when several repositorie
     { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
     dispatchText("c1", "Ambiguous repo"),
   );
-  expect(outcome).toEqual({ ok: false, code: "INVALID_INPUT", intentId: "o1/c1/1:dispatch" });
+  expect(outcome).toMatchObject({ ok: false, code: "INVALID_INPUT", intentId: "o1/c1/1:dispatch" });
+  expect(outcome.ok ? "" : outcome.message).toContain("fixture-repo");
+  expect(outcome.ok ? "" : outcome.message).toContain("other-repo");
   expect(fake.calls.map((call) => call.method)).toEqual(["attachRepo", "attachRepo"]);
   await hub.dispose();
 });
@@ -4327,7 +4332,10 @@ test("dispatchIntent prefers the single factory-bound repo over unbound mounts a
     { factoryId: OTHER_FACTORY, orderId: "o2", cellId: "c2", attemptNo: 1, dispatchId: "o2/c2/1", workerProfile: "omp" },
     dispatchText("c2", "Three unbound repos"),
   );
-  expect(unbound).toEqual({ ok: false, code: "INVALID_INPUT", intentId: "o2/c2/1:dispatch" });
+  expect(unbound).toMatchObject({ ok: false, code: "INVALID_INPUT", intentId: "o2/c2/1:dispatch" });
+  expect(unbound.ok ? "" : unbound.message).toContain("repo-b");
+  expect(unbound.ok ? "" : unbound.message).toContain("repo-c");
+  expect(unbound.ok ? "" : unbound.message).toContain("repo-d");
   expect(fake.calls.filter((call) => call.method === "createWorktree")).toHaveLength(1);
   await hub.dispose();
 });
@@ -10926,6 +10934,498 @@ test("takingOverKeys persist across hub restart and suppress auto-send and label
     expect((await hub3.sendToAlias?.({ alias: "alpha", text: "after-release" }))?.ok).toBe(true);
     expect(sendCalls).toBe(1);
     await hub3.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("dispatchIntent forwards non-omp workerProfile into both runSession and composed task when no stored templates exist", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const hub = await repoHub(db, {
+    factoryExec: fake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+    readinessWait: async () => {},
+  });
+
+  const outcome = await hub.dispatchIntent(
+    FACTORY,
+    { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "claude" },
+    dispatchText("c1", "Use claude foreman"),
+  );
+  expect(outcome).toMatchObject({ ok: true, dispatched: true });
+  const runSpec = fake.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
+  expect(runSpec.workerProfile).toBe("claude");
+  const sent = fake.calls.find((call) => call.method === "sendToWorker")?.args[0] as { readonly text: string };
+  expect(sent.text).toContain("foreman（工头 / session_role=orche）: claude");
+  await hub.dispose();
+});
+
+test("dispatchIntent preserves Herdr .md template at index 0 and honors explicit context.templateName", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec({
+    runSession: async (request) => ({
+      ok: true,
+      value: {
+        ...runSessionOk(request),
+        mode: request.templateName ? "template" : "interactive",
+        isTemplateRun: request.templateName !== undefined,
+        firstMessageSent: true,
+      },
+    }),
+  });
+  const herdrFirst = {
+    id: "herdr-1",
+    name: "Herdr Foreman",
+    templateName: "mstar-foreman.md",
+    defaultEngine: "codex",
+    roleEngines: { foreman: "codex" },
+    leafRoleMode: "inherit-plugin",
+  } as const;
+  const plainSecond = {
+    id: "plain-2",
+    name: "Plain Team",
+    defaultEngine: "claude",
+    roleEngines: { foreman: "claude" },
+    leafRoleMode: "inherit-plugin",
+  } as const;
+  const hub = await repoHub(db, {
+    factoryExec: fake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [herdrFirst, plainSecond],
+    readinessWait: async () => {},
+  });
+
+  // Without context.templateName, templates[0] (the Herdr .md template) is NOT filtered out.
+  expect(
+    await hub.dispatchIntent(
+      FACTORY,
+      { factoryId: FACTORY, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "omp" },
+      dispatchText("c1", "Run herdr template"),
+    ),
+  ).toMatchObject({ ok: true, dispatched: true });
+  const firstSpec = fake.calls.filter((call) => call.method === "runSession")[0]?.args[0] as RunSessionRequest;
+  expect(firstSpec.templateName).toBe("mstar-foreman.md");
+
+  // With explicit context.templateName matching id, the plain template is chosen.
+  expect(
+    await hub.dispatchIntent(
+      FACTORY,
+      {
+        factoryId: FACTORY,
+        orderId: "o2",
+        cellId: "c2",
+        attemptNo: 1,
+        dispatchId: "o2/c2/1",
+        workerProfile: "omp",
+        templateName: "plain-2",
+      },
+      dispatchText("c2", "Run plain template"),
+    ),
+  ).toMatchObject({ ok: true, dispatched: true });
+  const secondSpec = fake.calls.filter((call) => call.method === "runSession")[1]?.args[0] as RunSessionRequest;
+  expect(secondSpec.templateName).toBeUndefined();
+  expect(secondSpec.workerProfile).toBe("claude");
+  await hub.dispose();
+});
+
+test("dispatchIntent matches a unique bound repo from intent.task and reports honest Chinese ambiguity otherwise", async () => {
+  const { db } = memoryDb();
+  let mountSeq = 0;
+  const fake = fakeFactoryExec({
+    attachRepo: async (path) => {
+      mountSeq += 1;
+      const displayName = path.split("/").filter(Boolean).pop() ?? `repo-${mountSeq}`;
+      return {
+        ok: true,
+        value: {
+          repoHandle: `repo_${displayName}`,
+          displayName,
+          defaultBranch: "main",
+          ignoresMstar: true,
+          headCommit: `head-${mountSeq}`,
+        },
+      };
+    },
+  });
+  const hub = await mountedHubOn(db, {
+    factoryExec: fake.port,
+    dataDir: DATA_DIR,
+    readWorkTemplates: async () => [],
+    readinessWait: async () => {},
+  });
+  const factory = await hub.createFactory("MultiRepo");
+  expect(factory).not.toBeNull();
+  await hub.attachRepo("/fixture/alpha-web", factory!.id);
+  await hub.attachRepo("/fixture/beta-api", factory!.id);
+
+  // Unique match by displayName succeeds without explicit repoHandle.
+  const matched = await hub.dispatchIntent(
+    factory!.id,
+    { factoryId: factory!.id, orderId: "o1", cellId: "c1", attemptNo: 1, dispatchId: "o1/c1/1", workerProfile: "codex" },
+    dispatchText("c1", "请修复 alpha-web 登录按钮"),
+  );
+  expect(matched).toMatchObject({ ok: true, dispatched: true });
+  const createCall = fake.calls.find((call) => call.method === "createWorktree")?.args[0] as {
+    readonly repoHandle: string;
+  };
+  expect(createCall.repoHandle).toBe("repo_alpha-web");
+
+  // Ambiguous task naming no repo fails with honest Chinese guidance listing mounted repo names.
+  const ambiguous = await hub.dispatchIntent(
+    factory!.id,
+    { factoryId: factory!.id, orderId: "o2", cellId: "c2", attemptNo: 1, dispatchId: "o2/c2/1", workerProfile: "codex" },
+    dispatchText("c2", "修复一个问题"),
+  );
+  expect(ambiguous.ok).toBe(false);
+  if (!ambiguous.ok) {
+    expect(ambiguous.code).toBe("INVALID_INPUT");
+    expect(ambiguous.message).toContain("alpha-web");
+    expect(ambiguous.message).toContain("beta-api");
+  }
+  await hub.dispose();
+});
+
+test("recoverTrackedDispatches tries subsequent mounted repos when the first openWorktree refuses", async () => {
+  const { db } = memoryDb();
+  try {
+    const fId = "factory-multi" as FactoryId;
+    const nowMs = Date.now();
+    ensureRepoMountSchema(db);
+    upsertRepoMount(db, { repoHandle: "repo_first", path: "/fixture/first", factoryId: fId, now: nowMs });
+    upsertRepoMount(db, { repoHandle: "repo_second", path: "/fixture/second", factoryId: fId, now: nowMs });
+    ensureHubEventSchema(db);
+    upsertTrackedDispatch(db, {
+      dispatchId: `${fId}/o1/c1/1`,
+      factoryId: fId,
+      worktreeHandle: "wt_old",
+      workerAddress: "t9",
+      now: nowMs,
+    });
+    const triedRepos: string[] = [];
+    const fake = fakeFactoryExec({
+      rehydrateRepos: async (entries) => ({
+        ok: true,
+        value: {
+          results: entries.map((entry) => ({
+            repoHandle: entry.repoHandle,
+            status: "active" as const,
+            displayName: entry.repoHandle,
+            defaultBranch: "main",
+            ignoresMstar: true,
+            headCommit: "abc",
+          })),
+        },
+      }),
+      openWorktree: async (req) => {
+        triedRepos.push(req.repoHandle);
+        if (req.repoHandle === "repo_first") return { ok: false, code: "WORKTREE_NOT_OWNED" };
+        return {
+          ok: true,
+          value: {
+            worktreeHandle: "wt_recovered",
+            repoHandle: req.repoHandle,
+            factoryId: req.factoryId,
+            cellId: req.cellId,
+            branch: "factory/recovered",
+            path: "/fixture/second/.mstar/wt",
+            baseHead: "abc",
+            identity: { dev: 1, ino: 2, birthtimeMs: 0 },
+          },
+        };
+      },
+    });
+    const hub = await mountedHubOn(db, { factoryExec: fake.port, dataDir: DATA_DIR });
+    await hub.whenReady();
+    expect(triedRepos).toEqual(["repo_first", "repo_second"]);
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("non-whitelist engine falls back to WorkTemplate foreman/Herdr template or reports honest WORKER_PROFILE_UNSUPPORTED", async () => {
+  // Case 1: chief dispatch with intentContext returning null and NO templates reports WORKER_PROFILE_UNSUPPORTED + Chinese message.
+  {
+    const { db } = memoryDb();
+    const fake = fakeFactoryExec();
+    const brain = fakeBrain({ reply: dispatchText("Alpha", "Try unsupported") });
+    const hub = await repoHub(db, {
+      brain: brain.port,
+      factoryExec: fake.port,
+      intentContext: () => null,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [],
+      chiefCwd: "/fixture/chief",
+    });
+    const alpha = await hub.createFactory("Alpha");
+    expect(alpha).not.toBeNull();
+    expect((await hub.sendChiefMessage("派给 Alpha")).status).toBe("admitted");
+    await waitFor(() => hub.listAlarms().length === 1);
+    expect(hub.listAlarms()).toMatchObject([{ factoryId: alpha!.id, reason: "WORKER_PROFILE_UNSUPPORTED" }]);
+    const snapshot = await chiefConversationWith(hub, 2);
+    const reply = snapshot?.entries[1]?.text ?? "";
+    expect(reply).toContain("codex");
+    expect(reply).toContain("omp");
+    expect(reply).not.toContain("CHIEF_DISPATCH_UNRESOLVED");
+
+    const launched = await hub.launchFactoryOrche({ factoryId: alpha!.id, task: "Direct launch" });
+    expect(launched.ok).toBe(false);
+    if (!launched.ok) {
+      expect(launched.code).toBe("WORKER_PROFILE_UNSUPPORTED");
+      expect(launched.message).toContain("codex");
+    }
+    await hub.dispose();
+  }
+
+  // Case 2: chief dispatch + launchFactoryOrche fall back to a saved WorkTemplate with a valid foreman engine.
+  {
+    const { db } = memoryDb();
+    const fake = fakeFactoryExec();
+    const brain = fakeBrain({ reply: dispatchText("Alpha", "Fallback via template") });
+    const hub = await repoHub(db, {
+      brain: brain.port,
+      factoryExec: fake.port,
+      intentContext: () => null,
+      dataDir: DATA_DIR,
+      readWorkTemplates: async () => [
+        {
+          id: "fallback-team",
+          name: "Fallback Team",
+          defaultEngine: "codex",
+          roleEngines: { foreman: "codex" },
+          leafRoleMode: "inherit-plugin",
+        },
+      ],
+      readinessWait: async () => {},
+      chiefCwd: "/fixture/chief",
+    });
+    const alpha = await hub.createFactory("Alpha");
+    expect((await hub.sendChiefMessage("用模板兜底派活")).status).toBe("admitted");
+    await waitFor(() => fake.calls.filter((call) => call.method === "runSession").length === 1);
+    const spec = fake.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
+    expect(spec.workerProfile).toBe("codex");
+
+    const launched = await hub.launchFactoryOrche({ factoryId: alpha!.id, task: "Launch fallback" });
+    expect(launched).toMatchObject({ ok: true, dispatched: true });
+    await hub.dispose();
+  }
+});
+
+test("ensureChiefSession forwards model and setChiefModel switches in place, falls back to reopen, and defers while busy", async () => {
+  const openRequests: ExternalBrainOpenRequest[] = [];
+  const setModelCalls: ExternalBrainModelPreference[] = [];
+  let closeCount = 0;
+  let sessionIndex = 0;
+  let nextSetModelResult: ExternalBrainResult<void> = { ok: true, value: undefined };
+  let releaseTurn: (() => void) | null = null;
+  let holdNextTurn = false;
+
+  const port: ExternalBrainPort = {
+    async discover() {
+      return { ok: true, value: [] };
+    },
+    async probe() {
+      return { ok: true, value: undefined };
+    },
+    async openSession(request) {
+      openRequests.push(request);
+      sessionIndex += 1;
+      const idx = sessionIndex;
+      const omitSetModel = idx === 3;
+      const session: ExternalBrainSession = {
+        async turn(_prompt, onFrame) {
+          if (holdNextTurn) {
+            holdNextTurn = false;
+            await new Promise<void>((resolve) => {
+              releaseTurn = resolve;
+            });
+          }
+          onFrame({ kind: "text", text: `reply-${idx}` });
+          return { ok: true, value: undefined };
+        },
+        cancel() {},
+        async close() {
+          closeCount += 1;
+          return { pgid: null, treeState: "gone" };
+        },
+        ...(omitSetModel
+          ? {}
+          : {
+              async setModel(model: ExternalBrainModelPreference) {
+                setModelCalls.push(model);
+                return nextSetModelResult;
+              },
+            }),
+      };
+      return { ok: true, value: session };
+    },
+  };
+
+  const { db } = memoryDb();
+  let currentModel: ExternalBrainModelPreference | null = { provider: "anthropic", modelId: "claude-a" };
+  const hub = await mountedHubOn(db, {
+    brain: port,
+    chiefCwd: "/fixture/chief",
+    resolveChiefModel: () => currentModel,
+  });
+
+  // First turn opens with initial model from resolveChiefModel.
+  expect((await hub.sendChiefMessage("first")).status).toBe("admitted");
+  await chiefConversationWith(hub, 2);
+  expect(openRequests).toHaveLength(1);
+  expect(openRequests[0]?.model).toEqual({ provider: "anthropic", modelId: "claude-a" });
+
+  // Idle switch via supported setModel updates in place without closing or reopening.
+  currentModel = { provider: "anthropic", modelId: "claude-b" };
+  expect(await hub.setChiefModel(currentModel)).toBe(true);
+  expect(setModelCalls).toEqual([{ provider: "anthropic", modelId: "claude-b" }]);
+  expect(closeCount).toBe(0);
+  expect(openRequests).toHaveLength(1);
+
+  // Failed setModel closes and forces reopen on next turn.
+  nextSetModelResult = { ok: false, code: "UNSUPPORTED", message: "unsupported" };
+  currentModel = { provider: "openai", modelId: "gpt-5" };
+  expect(await hub.setChiefModel(currentModel)).toBe(true);
+  expect(closeCount).toBe(1);
+  expect((await hub.sendChiefMessage("second")).status).toBe("admitted");
+  await chiefConversationWith(hub, 4);
+  expect(openRequests).toHaveLength(2);
+  expect(openRequests[1]?.model).toEqual({ provider: "openai", modelId: "gpt-5" });
+
+  // Busy turn defers switching until idle.
+  holdNextTurn = true;
+  expect((await hub.sendChiefMessage("third-busy")).status).toBe("admitted");
+  await waitFor(() => releaseTurn !== null);
+  currentModel = { provider: "anthropic", modelId: "claude-c" };
+  expect(await hub.setChiefModel(currentModel)).toBe(true);
+  expect(closeCount).toBe(1);
+  releaseTurn!();
+  await chiefConversationWith(hub, 6);
+
+  // Next idle turn opens/switches with the deferred model.
+  nextSetModelResult = { ok: true, value: undefined };
+  expect((await hub.sendChiefMessage("fourth-after-defer")).status).toBe("admitted");
+  await chiefConversationWith(hub, 8);
+  expect(setModelCalls[setModelCalls.length - 1]).toEqual({ provider: "anthropic", modelId: "claude-c" });
+
+  // setChiefModel(null) closes the session and clears the model on reopen.
+  currentModel = null;
+  expect(await hub.setChiefModel(null)).toBe(true);
+  expect(closeCount).toBe(2);
+  expect((await hub.sendChiefMessage("fifth-default")).status).toBe("admitted");
+  await chiefConversationWith(hub, 10);
+  expect(openRequests[2]?.model).toBeUndefined();
+
+  await hub.dispose();
+});
+
+test("externalHcEvents emits debounced SceneEventIR for external lifecycle events and clears timer on dispose", async () => {
+  const { db } = memoryDb();
+  const fake = fakeFactoryExec();
+  const hub = await mountedHubOn(db, {
+    factoryExec: fake.port,
+    eventCore: true,
+    externalExchangeCapture: true,
+    externalSceneRefreshDebounceMs: 30,
+  });
+  expect(hub.externalHcEvents).not.toBeNull();
+
+  const sceneEvents: SceneEventIR[] = [];
+  hub.subscribeSceneEvents((event) => sceneEvents.push(event));
+
+  // Coalesce burst events; higher-signal actor_blocked wins within the debounce window.
+  await hub.externalHcEvents!.processEvents([
+    { type: "title", address: "ext-1", title: "spin" },
+    { type: "start", address: "ext-1" },
+    { type: "status", address: "ext-1", status: "blocked" },
+  ]);
+  await waitUntil(() => sceneEvents.length === 1);
+  expect(sceneEvents[0]).toMatchObject({ kind: "actor_blocked", actorId: "ext-1" });
+
+  // Verify create emits actor_started.
+  await hub.externalHcEvents!.processEvents([{ type: "create", address: "ext-2" }]);
+  await waitUntil(() => sceneEvents.length === 2);
+  expect(sceneEvents[1]).toMatchObject({ kind: "actor_started", actorId: "ext-2" });
+
+  // Verify dispose clears pending debounce timer so no post-dispose event fires.
+  await hub.externalHcEvents!.processEvents([{ type: "activity", address: "ext-3" }]);
+  await hub.dispose();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(sceneEvents).toHaveLength(2);
+});
+
+test("pendingDecisionCounts counts unacknowledged outboxL2 cards and deduplicates mstar_view decisions", async () => {
+  const { db } = memoryDb();
+  try {
+    const nowMs = Date.now();
+    const fake = fakeFactoryExec({
+      mstarStatusSnapshot: async () => ({
+        ok: true,
+        value: {
+          supported: true,
+          fallbackRequired: false,
+          data: {
+            version: 1,
+            data: {
+              runs: [],
+              review: {
+                bundles: [{ bundleId: "notes:2026-12-31/demo", pendingCount: 2, primaryFile: "00-overview.md" }],
+                pendingDecisions: [
+                  { id: "shared-id", bundleId: "notes:2026-12-31/demo", decisionKey: "k-shared", targetRevision: "r1", title: "Dup with outbox", options: [{ id: "ok", label: "OK" }] },
+                  { id: "view-only-1", bundleId: "notes:2026-12-31/demo", decisionKey: "k-view-1", targetRevision: "r1", title: "View 1", options: [{ id: "ok", label: "OK" }] },
+                ],
+              },
+            },
+          },
+        },
+      }),
+    });
+    const hub = await mountedHubOn(db, {
+      factoryExec: fake.port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const alpha = await hub.createFactory("Alpha");
+    expect(alpha).not.toBeNull();
+    const fId = alpha!.id;
+    await hub.attachRepo("/fixture/repo", fId);
+
+    ensureHubEventSchema(db);
+    appendOutboxCard(db, {
+      cardId: "shared-id",
+      tier: "L2",
+      factoryId: fId,
+      conclusion: "Shared Card",
+      body: "Body",
+      options: [],
+      now: nowMs,
+    });
+    appendOutboxCard(db, {
+      cardId: "outbox-only",
+      tier: "L2",
+      factoryId: fId,
+      conclusion: "Outbox Only",
+      body: "Body",
+      options: [],
+      now: nowMs + 1,
+    });
+    appendOutboxCard(db, {
+      cardId: "acked-card",
+      tier: "L2",
+      factoryId: fId,
+      conclusion: "Acked",
+      body: "Body",
+      options: [],
+      now: nowMs + 2,
+    });
+    acknowledgeOutboxCard(db, "acked-card", nowMs + 3);
+
+    await hub.refreshProjectHarnessState?.(fId);
+    expect(hub.pendingDecisionCounts()).toEqual({ outboxL2: 2, mstarView: 1 });
+    await hub.dispose();
   } finally {
     db.close();
   }

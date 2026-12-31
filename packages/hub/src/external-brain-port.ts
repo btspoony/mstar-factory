@@ -173,6 +173,8 @@ export interface ExternalBrainSession {
   currentModel?(): Promise<ExternalBrainResult<ExternalBrainModel | null>>;
   /** Delivers a mid-turn steering prompt to the active turn. */
   steer?(prompt: string): Promise<ExternalBrainResult<{ readonly sent: boolean }>>;
+  /** Switches the model of an open session in place when supported by the runtime. */
+  setModel?(model: ExternalBrainModelPreference): Promise<ExternalBrainResult<void>>;
   /** The native resume token when the driver exposes one; `null` when absent. */
   resumeToken?(): string | null;
 }
@@ -185,4 +187,10 @@ export interface ExternalBrainPort {
   reclaim?(pgid: number): Promise<ExternalBrainResult<ExternalBrainReclaimProof>>;
   /** Lists the models a runtime reports without sending a prompt. */
   listModels?(target: ExternalBrainTarget): Promise<ExternalBrainResult<ExternalBrainModelCatalog>>;
+  /** Opens a session, runs one turn, and closes the session before returning. */
+  runOnce?(
+    request: ExternalBrainOpenRequest & { readonly prompt: string; readonly timeoutMs?: number },
+    onFrame?: (frame: ExternalBrainFrame) => void,
+    signal?: AbortSignal,
+  ): Promise<ExternalBrainResult<void>>;
 }
