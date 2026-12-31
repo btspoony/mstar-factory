@@ -45,6 +45,13 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.accessibility("id:engine-switcher-row-kimi")?.label).toBe("Kimi Code：未通过信任");
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
   await app.waitUntil(() => probeList(app.texts()).includes("dsh"), { timeout: 10000 });
+  // Opening the switcher never preselects the current or first engine.
+  expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: false });
+  expect(app.enabled("id:engine-switcher-apply")).toBe(false);
+  expect(app.shows("id:engine-switcher-detail")).toBe(false);
+  expect(app.texts()).toContain("正在使用 Claude Code");
+  expect(app.texts()).toContain("选择已就绪的驱动引擎，确认后生效。");
   expect(maxProbes(app.texts())).toBeGreaterThan(0);
   expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
   expect(app.texts()).toContain("已安装可用");
@@ -73,6 +80,11 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(kimi!.x).toBeGreaterThan(codex!.x);
   expect(Math.abs(kimi!.width - codex!.width)).toBeLessThan(1);
   expect(app.shows("id:engine-switcher-catalog-toggle")).toBe(true);
+  // D3: even groups keep the catalog toggle below them at full width.
+  const toggle = app.layout("id:engine-switcher-catalog-toggle");
+  expect(toggle).not.toBeNull();
+  expect(toggle!.y).toBeGreaterThan(kimi!.y);
+  expect(toggle!.width).toBeGreaterThan(kimi!.width * 2);
   expectCleanCopy(app.texts());
 });
 
@@ -81,6 +93,7 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
   await app.press("id:engine-switcher-row-codex");
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
+  expect(app.shows("id:engine-switcher-detail")).toBe(true);
   expect(probeList(app.texts())).toContain("codex");
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   await expect(app.press("id:engine-switcher-apply")).rejects.toMatchObject({
@@ -98,9 +111,10 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
   expectCleanCopy(app.texts());
 });
 
-test("clicking the already-selected row re-runs runtime probe", async () => {
+test("clicking a ready row selects it and re-runs its runtime probe", async () => {
   const app = await ready();
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
+  expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: false });
   const countClaudeProbes = () => probeList(app.texts()).filter((entry) => entry === "claude").length;
   await app.waitUntil(() => countClaudeProbes() >= 1, { timeout: 10000 });
   const before = countClaudeProbes();

@@ -160,6 +160,28 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
   await app.press("id:probe-multi-mixed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪" &&
+      app.accessibility("id:engine-row-codex")?.label === "Codex：需登录",
+    { timeout: 15000 },
+  );
+  // P3: discovery alone never preselects an engine; the idle guidance explains the choice.
+  expect(app.texts()).toContain("本机已发现 4 个驱动引擎");
+  expect(app.texts()).toContain("选择一项查看检查结果，就绪后即可进入工厂。");
+  expect(app.accessibility("id:onboarding-step-0")).toMatchObject({ selected: true });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ role: "option", selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  // D3: the odd trailing card shares its row with the half-width catalog toggle.
+  const codexCard = app.layout("id:engine-row-codex");
+  const catalogToggle = app.layout("id:catalog-toggle");
+  expect(codexCard).not.toBeNull();
+  expect(catalogToggle).not.toBeNull();
+  expect(catalogToggle!.y).toBe(codexCard!.y);
+  expect(catalogToggle!.x).toBeGreaterThan(codexCard!.x);
+  expect(Math.abs(catalogToggle!.width - codexCard!.width)).toBeLessThan(1);
+
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   expect(app.accessibility("id:onboarding-step-0")).toMatchObject({ selected: false });
   expect(app.accessibility("id:onboarding-step-1")).toMatchObject({ selected: true });
@@ -214,7 +236,12 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
 
   await app.press("id:settings-change-engine");
   await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
-  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  await app.waitUntil(
+    () => app.accessibility("id:engine-row-dsh")?.label === "DeepSeek Harness：已就绪",
+    { timeout: 15000 },
+  );
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
   expect(app.shows("id:hub-settings")).toBe(false);
 });
 
@@ -225,6 +252,12 @@ test("Variant A probe renders untrusted, probe-failed and auth-unavailable recov
   await app.press("id:probe-untrusted-and-probe-failed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-kimi")?.label === "Kimi Code：未通过信任", {
+    timeout: 15000,
+  });
+  expect(app.accessibility("id:engine-row-kimi")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  await app.press("id:engine-row-kimi");
   await app.waitUntil(() => app.texts().join("\n").includes("Kimi Code 未通过本机信任检查"), {
     timeout: 15000,
   });
@@ -250,6 +283,10 @@ test("Variant A probe renders untrusted, probe-failed and auth-unavailable recov
   await app.press("id:probe-auth-unavailable");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-codex")?.label === "Codex：需登录", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-codex")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  await app.press("id:engine-row-codex");
   await app.waitUntil(() => app.texts().includes("Codex 尚未完成登录授权"), { timeout: 15000 });
   expect(app.accessibility("id:engine-row-codex")).toMatchObject({
     selected: true,
@@ -265,12 +302,17 @@ test("a probe write failure stays on onboarding with a Chinese error and retries
   await app.press("id:probe-write-failure");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.accessibility("id:onboarding-primary")?.label === "重试保存", { timeout: 15000 });
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:hub-settings")).toBe(false);
   expect(app.shows("id:guide-action")).toBe(false);
+  expect(app.shows("id:onboarding-guide")).toBe(false);
+  expect(app.shows("id:guide-step-0")).toBe(false);
+  expect(app.shows("id:guide-step-1")).toBe(false);
   expect(app.shows("id:onboarding-persistence-error")).toBe(true);
   expect(app.texts("id:onboarding-persistence-error").join("\n")).toContain(
     "× 无法保存偏好设置：请检查磁盘空间与写入权限后重试。",
@@ -282,9 +324,12 @@ test("a probe write failure stays on onboarding with a Chinese error and retries
   expect(app.shows("id:onboarding-persistence-hint")).toBe(false);
   const left = app.layout("id:onboarding-left");
   const primary = app.layout("id:onboarding-primary");
+  const error = app.layout("id:onboarding-persistence-error");
   expect(left).not.toBeNull();
   expect(primary).not.toBeNull();
+  expect(error).not.toBeNull();
   expect(primary!.width).toBeGreaterThanOrEqual(left!.width - 40);
+  expect(error!.y + error!.height <= primary!.y).toBe(true);
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 });
@@ -313,8 +358,11 @@ test("verified setup completion expands the real console window from 800x560 to 
       [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({ discovery: SINGLE_ENGINE_DISCOVERY }),
     },
   });
-  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:onboarding-primary")?.disabled === true, { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
   expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 800, height: 560 });
+  await app.press("id:engine-row-claude");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.window("console").state()?.contentBounds.size.width === 1360, {
     timeout: 15000,
@@ -328,6 +376,10 @@ test("a single ready engine enters the Hub, and Settings shows its official name
   await app.press("id:probe-single-ready");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   expect(app.accessibility("id:engine-row-claude")).toMatchObject({
     selected: true,
@@ -480,17 +532,27 @@ test("the real App starts a bounded engine scan on its own and offers one stop a
 test("all five probe scenarios keep the primary action inside the 720 x 560 surface", async () => {
   const app = await open("./probes/onboarding/App.tsx", { platform: "macos", width: 720, height: 700 });
   await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
-  const scenarios = [
-    { id: "multi-mixed", ready: "驱动引擎已就绪" },
-    { id: "single-ready", ready: "驱动引擎已就绪" },
-    { id: "auth-unavailable", ready: "Codex 尚未完成登录授权" },
-    { id: "untrusted-and-probe-failed", ready: "Kimi Code 未通过本机信任检查" },
+  const scenarios: readonly { id: string; row?: string; rowLabel?: string; ready: string }[] = [
+    { id: "multi-mixed", row: "id:engine-row-claude", rowLabel: "Claude Code：已就绪", ready: "驱动引擎已就绪" },
+    { id: "single-ready", row: "id:engine-row-claude", rowLabel: "Claude Code：已就绪", ready: "驱动引擎已就绪" },
+    { id: "auth-unavailable", row: "id:engine-row-codex", rowLabel: "Codex：需登录", ready: "Codex 尚未完成登录授权" },
+    {
+      id: "untrusted-and-probe-failed",
+      row: "id:engine-row-kimi",
+      rowLabel: "Kimi Code：未通过信任",
+      ready: "Kimi Code 未通过本机信任检查",
+    },
     { id: "none-installed", ready: "未找到可用的驱动引擎" },
-  ] as const;
+  ];
   for (const scenario of scenarios) {
     await app.press(`id:probe-${scenario.id}`);
     await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
     await app.press("id:onboarding-rescan");
+    if (scenario.row !== undefined && scenario.rowLabel !== undefined) {
+      const row = scenario.row;
+      await app.waitUntil(() => app.accessibility(row)?.label === scenario.rowLabel, { timeout: 15000 });
+      await app.press(row);
+    }
     await app.waitUntil(() => app.texts().join("\n").includes(scenario.ready), { timeout: 15000 });
     const surface = app.layout("id:probe-surface");
     const action = app.layout("id:onboarding-primary");

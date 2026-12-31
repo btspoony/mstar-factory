@@ -18,13 +18,18 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   await app.press("id:probe-multi-mixed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
-  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.waitUntil(
     () =>
       app.accessibility("id:engine-row-dsh")?.label === "DeepSeek Harness：已就绪" &&
       app.accessibility("id:engine-row-codex")?.label === "Codex：需登录",
     { timeout: 15000 },
   );
+  // P3: no engine is preselected after discovery; the idle detail invites an explicit click.
+  expect(app.texts()).toContain("本机已发现 4 个驱动引擎");
+  expect(app.texts()).toContain("选择一项查看检查结果，就绪后即可进入工厂。");
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:engine-row-dsh")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
   expect(app.texts()).toContain("已安装可用");
   expect(app.texts()).toContain("需要处理");
   expect(app.shows("id:group-usable")).toBe(true);
@@ -45,6 +50,16 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(codex).not.toBeNull();
   expect(Math.abs(codex!.width - claude!.width)).toBeLessThan(1);
   expect(codex!.x).toBe(claude!.x);
+  const toggle = app.layout("id:catalog-toggle");
+  expect(toggle).not.toBeNull();
+  expect(toggle!.y).toBe(codex!.y);
+  expect(toggle!.x).toBeGreaterThan(codex!.x);
+  expect(Math.abs(toggle!.width - codex!.width)).toBeLessThan(1);
+
+  await app.press("id:engine-row-dsh");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-dsh")).toMatchObject({ selected: true });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
 });
 
@@ -54,6 +69,10 @@ test("recovery state keeps the command box, retry and rescan visible inside the 
   await app.press("id:probe-auth-unavailable");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-codex")?.label === "Codex：需登录", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-codex")).toMatchObject({ selected: false });
+  expect(app.shows("id:onboarding-guide")).toBe(false);
+  await app.press("id:engine-row-codex");
   await app.waitUntil(() => app.texts().includes("Codex 尚未完成登录授权"), { timeout: 15000 });
   expect(app.texts()).toContain("codex login");
   expect(app.shows("id:guide-copy-0")).toBe(true);

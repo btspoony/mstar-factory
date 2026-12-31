@@ -354,7 +354,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           const next = discoveredEngines(discovery);
           engines = next;
           if (next.length === 0) { phase = "empty"; notify(); await closeWhenIdle(); return; }
-          selectedEntry = preserveEntry !== null && next.some((item) => item.entry === preserveEntry) ? preserveEntry : next[0].entry;
+          selectedEntry = preserveEntry !== null && next.some((item) => item.entry === preserveEntry) ? preserveEntry : null;
           phase = "ready";
           queue = probeQueue().map((item) => item.entry);
           notify();
@@ -430,13 +430,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         const phaseSteps = PHASE_GUIDE_STEPS[phase];
         const persistenceGuide: FactoryGuide | null =
           persistenceError !== null && phase === "ready" && selected?.state === "ready"
-            ? {
-                title: "无法保存偏好设置",
-                steps: [
-                  { detail: "驱动引擎已就绪，但偏好设置未能写入本机。" },
-                  { detail: "请确认磁盘空间与写入权限后点击“重试保存”。" },
-                ],
-              }
+            ? { title: "无法保存偏好设置", steps: [] }
             : null;
         const guide = busy || finished ? null
           : persistenceGuide

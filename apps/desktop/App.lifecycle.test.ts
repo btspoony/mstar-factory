@@ -29,6 +29,8 @@ test("after completion closing hides the Hub, and reopen restores it warmly", as
   await app.press("id:probe-single-ready");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
   await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
@@ -271,6 +273,10 @@ test("a failed preference write keeps onboarding with a Chinese error and retrie
     realAgentsHubOpens,
   );
   await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.accessibility("id:onboarding-primary")?.label === "重试保存", { timeout: 15000 });
@@ -284,6 +290,8 @@ test("a failed preference write keeps onboarding with a Chinese error and retrie
   expect(app.texts("id:onboarding-selected")).toEqual(["Claude Code"]);
   expect(app.texts("id:onboarding-selected-protocol")).toEqual(["原生 SDK"]);
   expect(app.texts("id:onboarding-detail-hint").join("\n")).toContain("已保留本次选择");
+  expect(app.shows("id:onboarding-guide")).toBe(false);
+  expect(app.shows("id:guide-step-0")).toBe(false);
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ label: "重试保存", disabled: false });
   expect(app.storage()[PREFS_STORAGE_KEY]).toBeUndefined();
 
@@ -371,6 +379,9 @@ test("empty-engine preferences with syncHcLabels start onboarding and keep syncH
     realAgentsHubOpens,
   );
   await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:engine-row-claude")?.label === "Claude Code：已就绪", { timeout: 15000 });
+  expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
+  await app.press("id:engine-row-claude");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   expect(app.shows("id:foreman-console")).toBe(false);
   await app.press("id:onboarding-primary");

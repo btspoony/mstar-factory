@@ -182,14 +182,9 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     }
     rows.set(next);
     phase.set("ready");
-    const preferred =
-      props.currentEngineId !== null && next.some((row) => row.entry === props.currentEngineId)
-        ? props.currentEngineId
-        : next[0].entry;
-    selectedEntry.set(preferred);
+    selectedEntry.set(null);
     const probeable = next.filter((row) => row.runtime !== null && row.state === "pending");
-    const first = probeable.find((row) => row.entry === preferred);
-    queue = (first ? [first, ...probeable.filter((row) => row !== first)] : probeable).map((row) => row.entry);
+    queue = probeable.map((row) => row.entry);
     pumpProbes(client, gen);
   };
 
@@ -306,33 +301,43 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     );
   };
 
-  const group = (title: string, items: readonly SwitcherRow[], withRescan: boolean) => (
-    <View class="gap-2">
-      <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-row items-center gap-1.5">
-          <Text class="text-(length:--text-heading) font-semibold text-ink">{title}</Text>
-          <Text class="text-(length:--text-label) text-ink-dim">{String(items.length)}</Text>
-        </View>
-        {withRescan ? rescanButton() : null}
-      </View>
-      <View role="listbox" accessibilityLabel={`${title}的驱动引擎`} class="gap-2">
-        {pairRows(items).map((pair) => (
-          <View class="flex-row gap-2">
-            {pair.map((row) => card(row))}
-            {pair.length === 1 ? <View class={GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
+  const group = (title: string, items: readonly SwitcherRow[], withRescan: boolean, withCatalogToggle: boolean) => {
+    const pairs = pairRows(items);
+    return (
+      <View class="gap-2">
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="flex-row items-center gap-1.5">
+            <Text class="text-(length:--text-heading) font-semibold text-ink">{title}</Text>
+            <Text class="text-(length:--text-label) text-ink-dim">{String(items.length)}</Text>
           </View>
-        ))}
+          {withRescan ? rescanButton() : null}
+        </View>
+        <View role="listbox" accessibilityLabel={`${title}的驱动引擎`} class="gap-2">
+          {pairs.map((pair, index) => (
+            <View class="flex-row gap-2">
+              {pair.map((row) => card(row))}
+              {pair.length === 1 ? (
+                index === pairs.length - 1 && withCatalogToggle
+                  ? catalogToggle(true)
+                  : <View class={GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} />
+              ) : null}
+            </View>
+          ))}
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
 
-  const catalogToggle = () => (
+  const catalogToggle = (inCard = false) => (
     <Button
       testID="engine-switcher-catalog-toggle"
       expanded={catalogOpen()}
       accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
       onPress={() => catalogOpen.set(!catalogOpen())}
-      class={`min-h-10 w-full flex-row items-center justify-center gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 hover:bg-surface-hover ${focusRing}`}
+      style={inCard ? GRID_CELL : undefined}
+      class={`${
+        inCard ? "min-h-[64px] min-w-0 gap-1.5 px-2" : "min-h-10 w-full gap-2 px-3"
+      } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${focusRing}`}
     >
       <MiniIcon name="catalog" />
       <Text class="text-(length:--text-label) font-semibold text-ink-dim">
@@ -376,10 +381,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
   const selectedDetail = (row: SwitcherRow) => {
     const protocol = agentByEntry(row.entry)?.transportLabel ?? "";
     return (
-      <View
-        testID="engine-switcher-detail"
-        class="gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-2"
-      >
+      <View testID="engine-switcher-detail" class="gap-1.5">
         <View class="min-w-0 flex-row items-center gap-2">
           <EngineBadgeMark entry={row.entry} size={20} tone="accent" />
           <Text
@@ -413,6 +415,22 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     rows().filter((row) => row.state === "auth_unavailable" || row.state === "untrusted" || row.state === "probe_failed");
   const currentName = () =>
     props.currentEngineId === null ? "未设置" : agentName(props.currentEngineId);
+  const choicesView = () => {
+    const usable = usableRows();
+    const blocked = blockedRows();
+    const toggleInUsable = blocked.length === 0 && usable.length % 2 === 1;
+    const toggleInBlocked = blocked.length % 2 === 1;
+    const toggleInline = rows().length > 0 && (toggleInUsable || toggleInBlocked);
+    return (
+      <View class="gap-3">
+        <View role="listbox" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
+          {usable.length > 0 ? group("已安装可用", usable, true, toggleInUsable) : null}
+          {blocked.length > 0 ? group("需要处理", blocked, usable.length === 0, toggleInBlocked) : null}
+        </View>
+        {toggleInline ? null : catalogToggle(false)}
+      </View>
+    );
+  };
 
   return (
     <>
@@ -430,7 +448,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
             <View class="shrink-0 items-center px-4 pt-3 pb-1">
               <FactoryScene stage={2} lit />
             </View>
-            <View class="shrink-0 flex-row items-center gap-2 border-b border-edge px-4 pt-2 pb-2">
+            <View class="shrink-0 flex-row items-center justify-center gap-3 border-b border-edge px-4 pt-2 pb-2">
               <Button
                 testID="engine-switcher-back"
                 accessibilityLabel="返回设置"
@@ -441,7 +459,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               </Button>
               <Text
                 style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-                class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
+                class="min-w-0 text-(length:--text-heading) font-semibold text-ink"
               >
                 更换驱动引擎
               </Text>
@@ -451,22 +469,28 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               class="min-h-0 flex-1"
               contentClass="gap-2 px-4 pt-3 pb-2"
             >
-              <View class="gap-1">
-                <Text
-                  style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-                  class="text-(length:--text-copy) font-semibold text-ink"
-                >
-                  {`正在使用 ${currentName()}`}
-                </Text>
-                <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">
-                  选择已就绪的驱动引擎，确认后生效。
-                </Text>
-              </View>
-              {selectedRow() !== null ? selectedDetail(selectedRow()!) : null}
+              {selectedRow() === null ? (
+                <View testID="engine-switcher-idle" class="gap-1">
+                  <View class="flex-row items-center gap-1.5">
+                    <MiniIcon name="laptop" />
+                    <Text
+                      style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                      class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
+                    >
+                      {`正在使用 ${currentName()}`}
+                    </Text>
+                  </View>
+                  <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+                    选择已就绪的驱动引擎，确认后生效。
+                  </Text>
+                </View>
+              ) : (
+                selectedDetail(selectedRow()!)
+              )}
             </Scroll>
             <View class="shrink-0 gap-1.5 border-t border-edge px-4 pt-2 pb-3">
               <View class="min-w-0 flex-row items-center justify-center gap-1.5">
-                <MiniIcon name="lock" />
+                <MiniIcon name="laptop" />
                 <Text
                   style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
                   class="min-w-0 text-(length:--text-label) text-ink-dim"
@@ -519,9 +543,12 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               <View class="min-h-0 flex-1 flex-col">
                 <View class="shrink-0 flex-row items-center justify-end px-4 pt-3">{rescanButton()}</View>
                 <View class="gap-2 px-4 py-4">
-                  <Text testID="engine-switcher-empty" class="text-(length:--text-copy) text-ink-dim">
-                    未找到可用的驱动引擎，请点击重新扫描再试。
-                  </Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <MiniIcon name="laptop" />
+                    <Text testID="engine-switcher-empty" class="min-w-0 flex-1 text-(length:--text-copy) text-ink-dim">
+                      未找到可用的驱动引擎，请点击重新扫描再试。
+                    </Text>
+                  </View>
                 </View>
               </View>
             ) : (
@@ -532,18 +559,11 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                       <Text class="text-(length:--text-heading) font-semibold text-ink">全部 26 个驱动引擎</Text>
                       {rescanButton()}
                     </View>
+                    {catalogToggle(false)}
                     {catalogList()}
                   </View>
                 ) : (
-                  <View class="gap-3">
-                    <View role="listbox" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
-                      {usableRows().length > 0 ? group("已安装可用", usableRows(), true) : null}
-                      {blockedRows().length > 0
-                        ? group("需要处理", blockedRows(), usableRows().length === 0)
-                        : null}
-                    </View>
-                    {catalogToggle()}
-                  </View>
+                  choicesView()
                 )}
               </Scroll>
             )}
