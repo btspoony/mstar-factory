@@ -38,6 +38,7 @@ import {
   readPreferences,
   savePreferences,
   type PreferencesIo,
+  type StoredModelPreference,
   type StoredPreferences,
 } from "./src/preferences";
 import { createShortcutRegistration, registerShortcut } from "./src/shortcut";
@@ -91,6 +92,27 @@ function withPreservedSync(
 }
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
 
+function applyModelSelection(pref: StoredModelPreference | null): void {
+  const engine = appliedEngineId() ?? prefs()?.selectedEngineId ?? "";
+  const next = withPreservedSync(prefs(), {
+    selectedEngineId: engine,
+    ...(pref ? { model: pref } : {}),
+  });
+  const run = async () => {
+    preferenceError.set(null);
+    if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) {
+      preferenceError.set({
+        message: "无法保存模型设置：请检查磁盘空间与写入权限后重试。",
+        retry: () => void run(),
+      });
+      return;
+    }
+    prefs.set(next);
+    void liveHub()?.setChiefModel?.(pref ?? null);
+  };
+  void run();
+}
+
 // Test fixtures run only in development builds that explicitly opt in via
 // `host.params.mstarAppFixtureMode === true` (headless `nsh test` opens with a
 // per-app temp `process.dataDir` in NSH 0.12.0). Release builds have
@@ -133,6 +155,8 @@ interface AppTestFixture {
   readonly probeDelayMs?: number;
   readonly discoverDelayMs?: number;
   readonly failPreferenceWrites?: number;
+  /** Deterministic fixture seam invoking the production onSelectModel handler once at startup. */
+  readonly selectModel?: StoredModelPreference;
   readonly scene?: {
     readonly snapshot: FactorySceneIR;
     readonly events: readonly { readonly delayMs: number; readonly event: SceneEventIR }[];
@@ -373,6 +397,7 @@ function Shell() {
         if (saved !== null && startupView(saved) === "console") {
           appliedEngineId.set(saved.selectedEngineId || null);
           windowPolicy.setPhase("console", false);
+          if (appFixture?.selectModel !== undefined) applyModelSelection(appFixture.selectModel);
           return;
         }
         windowPolicy.setPhase("onboarding", false);
@@ -572,26 +597,7 @@ mount(() => {
             engineName={engineLabel()}
             catalogTier={appliedCatalogTier()}
             modelSelection={prefs()?.model ?? null}
-            onSelectModel={(pref) => {
-              const engine = appliedEngineId() ?? prefs()?.selectedEngineId ?? "";
-              const next = withPreservedSync(prefs(), {
-                selectedEngineId: engine,
-                ...(pref ? { model: pref } : {}),
-              });
-              const run = async () => {
-                preferenceError.set(null);
-                if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) {
-                  preferenceError.set({
-                    message: "无法保存模型设置：请检查磁盘空间与写入权限后重试。",
-                    retry: () => void run(),
-                  });
-                  return;
-                }
-                prefs.set(next);
-                void liveHub()?.setChiefModel?.(pref ?? null);
-              };
-              void run();
-            }}
+            onSelectModel={applyModelSelection}
             modelSummary={describeModelPreference(prefs()?.model, engineLabel())}
             engineAlert={engineAlert()}
             engineDispatchNotice={engineDispatchCapability(appliedEngineId()).notice}

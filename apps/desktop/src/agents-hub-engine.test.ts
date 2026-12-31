@@ -186,7 +186,7 @@ test("start lists every discovered engine with official names and probes curated
   journey.start();
   journey.start();
   expect(journey.state()).toMatchObject({ title: "正在扫描本机驱动引擎", busy: true });
-  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
+  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂 →", enabled: false });
   expect(journey.state().secondaryAction?.label).toBe("停止检查");
 
   await settle();
@@ -213,7 +213,7 @@ test("start lists every discovered engine with official names and probes curated
     ["Claude Code", "ready", "已就绪", true],
     ["Codex", "ready", "已就绪", false],
   ]);
-  expect(ready.primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
+  expect(ready.primaryAction).toMatchObject({ label: "进入工厂 →", enabled: true });
   expect(ready.secondaryAction?.label).toBe("重新扫描");
   expect(ready.guide).toBeNull();
 
@@ -270,7 +270,7 @@ test("probes by curated priority with at most two in flight and keeps entering d
     ["dsh", "pending", false],
     ["opencode", "pending", false],
   ]);
-  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
+  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂 →", enabled: false });
   expect(journey.state().finished).toBe(false);
 
   gates.get("codex")!.open();
@@ -282,7 +282,7 @@ test("probes by curated priority with at most two in flight and keeps entering d
   await settle();
   expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "dsh", "opencode"]);
   expect(fake.calls.maxConcurrentProbes()).toBe(2);
-  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
+  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂 →", enabled: true });
 
   gates.get("dsh")!.open();
   gates.get("opencode")!.open();
@@ -366,7 +366,7 @@ test("auth recovery names the exact engine while other discovered engines stay c
   const blocked = journey.state();
   expect(blocked.title).toBe("选择驱动引擎");
   expect(blocked.selectedEngine).toBe("Claude Code");
-  expect(blocked.primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
+  expect(blocked.primaryAction).toMatchObject({ label: "进入工厂 →", enabled: false });
   expect(blocked.choices.map((choice) => [choice.label, choice.state, choice.status])).toEqual([
     ["Claude Code", "auth_unavailable", "需登录"],
     ["Codex", "ready", "已就绪"],
@@ -379,7 +379,7 @@ test("auth recovery names the exact engine while other discovered engines stay c
   choose(journey, "codex");
   await settle();
   expect(journey.state()).toMatchObject({ title: "驱动引擎已就绪", selectedEngine: "Codex" });
-  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
+  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂 →", enabled: true });
   expect(journey.state().guide).toBeNull();
   expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
 });
@@ -617,7 +617,7 @@ test("0-installed shows the curated six, the full 26 list and gates entering the
     "Cursor Agent",
   ]);
   expect(empty.catalog).toHaveLength(26);
-  expect(empty.primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
+  expect(empty.primaryAction).toMatchObject({ label: "进入工厂 →", enabled: false });
   expect(empty.secondaryAction?.label).toBe("重新扫描");
   expect(empty.guide?.title).toBe("未找到可用的驱动引擎");
   const guidance = empty.guide?.steps.map((step) => step.detail).join("\n") ?? "";
@@ -716,7 +716,7 @@ test("a discovery failure renders honest top-level recovery without inventing an
   expect(authJourney.state().title).toBe("宿主认证不可用");
   expect(authJourney.state().needsAttention).toBe(true);
   expect(authJourney.state().choices).toEqual([]);
-  expect(authJourney.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
+  expect(authJourney.state().primaryAction).toMatchObject({ label: "进入工厂 →", enabled: false });
   expect(authJourney.state().guide?.title).toBe("宿主认证不可用");
 
   const { journey: brokenJourney } = await readyJourney({

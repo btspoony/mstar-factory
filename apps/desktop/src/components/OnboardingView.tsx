@@ -1,11 +1,14 @@
 import {
+  Canvas,
   Clipboard,
+  Path2D,
   Scroll,
   Text,
   View,
   announce,
   effect,
   signal,
+  token,
   untracked,
 } from "nsh";
 import { Button } from "nsh/base";
@@ -80,22 +83,134 @@ function transportLabelOf(entry: string): string {
   return agentByEntry(entry)?.transportLabel ?? "";
 }
 
-/** Monochrome token-only engine badge mark: the catalog initial inside a framed tile. */
-export function EngineBadgeMark(props: { readonly entry: string; readonly size?: number }) {
+interface EngineIconShape {
+  readonly d: string;
+  readonly fill?: boolean;
+  readonly stroke?: number;
+  readonly rule?: "evenodd";
+  readonly opacity?: number;
+  readonly rotate?: number;
+}
+
+// Monochrome engine marks ported from onboarding-p1.html `marks` on a 32x32 grid.
+const ENGINE_ICON_MARKS: Readonly<Record<string, { readonly viewBox: number; readonly shapes: readonly EngineIconShape[] }>> = {
+  claude: {
+    viewBox: 32,
+    shapes: Array.from({ length: 12 }, (_, n) => ({
+      d: "M14.4 16 13 2.2 16.4 1l.8 15Z",
+      rotate: n * 30,
+    })),
+  },
+  codex: {
+    viewBox: 32,
+    shapes: [{
+      d: "M9 26a7.1 7.1 0 0 1-4-13 10.5 10.5 0 0 1 20.1-1 7.3 7.3 0 0 1-2.4 14H9Zm1-14 4.5 4.5L10 21m7-1h5",
+      stroke: 2.5,
+    }],
+  },
+  dsh: {
+    viewBox: 32,
+    shapes: [{
+      d: "M2 11C7 7 12 8 17 13l5 4c2-2 1-6-2.5-9 4-1 5 1 6 2 1.5-3 4-3 6-2-1 3-2.3 5-4.6 5.5.2 7.3-5.3 13-13.6 12C7 25 3.6 19 2 15.6 6 17 8.5 18 11 17 8 13 6 11.7 2 11Zm9 1a1.4 1.4 0 1 0 .01 0M10 19q6 6 11 1c-6 1-7-2-11-1Z",
+      rule: "evenodd",
+    }],
+  },
+  opencode: {
+    viewBox: 32,
+    shapes: [
+      { d: "M4 2h24v28H4zm6 6v16h12V8z", rule: "evenodd" },
+      { d: "M10 18h12v6H10z", opacity: 0.45 },
+    ],
+  },
+  kimi: {
+    viewBox: 32,
+    shapes: [
+      { d: "M4 3h5v13L21 4h6L15 16l13 13h-7L9 17v12H4z" },
+      { d: "M30 5.5a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0Z" },
+    ],
+  },
+  pi: {
+    viewBox: 32,
+    shapes: [{ d: "M3 5h26v5h-3v17h-5V10H11v14H6V10H3zM3 24h5v4H3z" }],
+  },
+  "cursor-agent": {
+    viewBox: 32,
+    shapes: [
+      { d: "m16 1 13 7.5v15L16 31 3 23.5v-15z", stroke: 1.6 },
+      { d: "M3 8.5 16 1l13 7.5L16 31V16zM16 16 3 23.5v-15z" },
+    ],
+  },
+  qwen: {
+    viewBox: 32,
+    shapes: [
+      { d: "m16 2 5 8h8l-5 8 4 7h-8l-4 6-5-7H3l4-7-4-7h8z", stroke: 2.4 },
+      { d: "m11 10 10 1-5 9z", stroke: 2.4 },
+    ],
+  },
+  gemini: {
+    viewBox: 32,
+    shapes: [{ d: "M16 0Q17 15 32 16 17 17 16 32 15 17 0 16 15 15 16 0" }],
+  },
+};
+
+const ENGINE_ICON_FALLBACK = {
+  viewBox: 24,
+  shapes: [{ d: "m4 6 6 6-6 6M12 18h8", stroke: 1.6 }],
+} as const;
+
+const PATH_CACHE = new Map<string, Path2D>();
+
+function cachedPath(d: string): Path2D {
+  let path = PATH_CACHE.get(d);
+  if (path === undefined) {
+    path = new Path2D(d);
+    PATH_CACHE.set(d, path);
+  }
+  return path;
+}
+
+/** Monochrome token-only engine icon ported from onboarding-p1.html `marks`. */
+export function EngineBadgeMark(props: {
+  readonly entry: string;
+  readonly size?: number;
+  readonly tone?: "accent" | "ink-dim";
+}) {
   const size = props.size ?? 20;
-  const label = agentByEntry(props.entry)?.name ?? props.entry;
-  const initial = label.trim().slice(0, 1).toUpperCase() || "?";
+  const mark = ENGINE_ICON_MARKS[props.entry] ?? ENGINE_ICON_FALLBACK;
   return (
-    <View
+    <Canvas
       testID={`engine-mark-${props.entry}`}
       accessibilityElementsHidden
-      class="shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-bubble"
-      style={{ width: size, height: size }}
-    >
-      <Text style={{ numberOfLines: 1 }} class="font-mono text-(length:--text-label) font-semibold text-ink">
-        {initial}
-      </Text>
-    </View>
+      style={{ width: size, height: size, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        const color = token(props.tone ?? "ink-dim");
+        cx.save();
+        cx.scale(box.width / mark.viewBox, box.height / mark.viewBox);
+        cx.fillStyle = color;
+        cx.strokeStyle = color;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        for (const shape of mark.shapes) {
+          const rotated = shape.rotate !== undefined;
+          if (rotated) {
+            cx.save();
+            cx.translate(16, 16);
+            cx.rotate((shape.rotate! * Math.PI) / 180);
+            cx.translate(-16, -16);
+          }
+          if (shape.opacity !== undefined) cx.globalAlpha = shape.opacity;
+          const path = cachedPath(shape.d);
+          if (shape.stroke !== undefined) {
+            cx.lineWidth = shape.stroke;
+            cx.stroke(path);
+          }
+          if (shape.fill === true || shape.stroke === undefined) cx.fill(path, shape.rule ?? "nonzero");
+          if (shape.opacity !== undefined) cx.globalAlpha = 1;
+          if (rotated) cx.restore();
+        }
+        cx.restore();
+      }}
+    />
   );
 }
 
@@ -202,14 +317,28 @@ export function OnboardingView(props: OnboardingViewProps) {
     );
   };
 
-  const guideBody = (guide: FactoryGuide) => (
-    <View testID="onboarding-guide" class={`gap-1 ${ONBOARDING_CARD} px-3 py-2`}>
+  const guideBody = (guide: FactoryGuide) => {
+    const persistence = guide.title === "无法保存偏好设置";
+    return (
+    <View
+      testID="onboarding-guide"
+      class={`gap-1 ${
+        persistence
+          ? "rounded-(--radius-sm) border border-danger bg-surface"
+          : ONBOARDING_CARD
+      } px-3 py-2`}
+    >
       {guide.title === current().title ? null : (
         <Text
-          style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-          class="text-(length:--text-copy) font-semibold text-ink"
+          testID={persistence ? "onboarding-persistence-error" : undefined}
+          accessibilityLiveRegion={persistence ? "polite" : undefined}
+          role={persistence ? "alert" : undefined}
+          style={persistence ? undefined : { numberOfLines: 1, textOverflow: "ellipsis" }}
+          class={`text-(length:--text-copy) ${
+            persistence ? "font-medium leading-[1.5] text-danger" : "font-semibold text-ink"
+          }`}
         >
-          {guide.title}
+          {persistence ? `× ${guide.title}：请检查磁盘空间与写入权限后重试。` : guide.title}
         </Text>
       )}
       {guide.steps.map((step, index) => {
@@ -264,9 +393,9 @@ export function OnboardingView(props: OnboardingViewProps) {
             disabled={guide.action.busy}
             busy={guide.action.busy}
             onPress={guide.action.run}
-            class={`min-h-9 self-start items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+            class={`min-h-9 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
           >
-            <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+            <Text class="text-(length:--text-label) font-semibold text-ink">
               {guide.action.busy ? "正在处理……" : guide.action.label}
             </Text>
           </Button>
@@ -282,7 +411,8 @@ export function OnboardingView(props: OnboardingViewProps) {
         </View>
       )}
     </View>
-  );
+    );
+  };
 
   const engineCard = (choice: FactoryEngineChoice) => {
     const pill = ENGINE_PILL[choice.state];
@@ -301,7 +431,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         }`}
       >
         <View class="min-w-0 flex-row items-center gap-1.5">
-          <EngineBadgeMark entry={choice.id} size={20} />
+          <EngineBadgeMark entry={choice.id} size={20} tone={choice.selected ? "accent" : "ink-dim"} />
           <Text
             style={{ fontSize: 14, letterSpacing: -0.2 }}
             class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
@@ -395,6 +525,38 @@ export function OnboardingView(props: OnboardingViewProps) {
   );
 
   const selectedChoice = () => current().choices.find((choice) => choice.selected) ?? null;
+  const persistenceFailure = () => current().guide?.title === "无法保存偏好设置";
+
+  const selectedSummary = (hint: string) => {
+    const choice = selectedChoice();
+    if (choice === null) return null;
+    const protocol = transportLabelOf(choice.id);
+    return (
+      <View testID="onboarding-detail" class="gap-1">
+        <View class="min-w-0 flex-row items-center gap-2">
+          <EngineBadgeMark entry={choice.id} size={20} tone="accent" />
+          <Text
+            testID="onboarding-selected"
+            class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
+          >
+            {choice.label}
+          </Text>
+          {protocol.length > 0 ? (
+            <Text
+              testID="onboarding-selected-protocol"
+              style={{ numberOfLines: 1 }}
+              class="shrink-0 text-(length:--text-label) text-ink-dim"
+            >
+              {protocol}
+            </Text>
+          ) : null}
+        </View>
+        <Text testID="onboarding-detail-hint" class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+          {hint}
+        </Text>
+      </View>
+    );
+  };
 
   const usableChoices = () =>
     current().choices.filter(
@@ -473,61 +635,51 @@ export function OnboardingView(props: OnboardingViewProps) {
             </View>
           ) : null}
           {current().guide !== null ? (
-            guideBody(current().guide!)
-          ) : selectedChoice() !== null ? (
-            <View testID="onboarding-detail" class="gap-1">
-              <View class="min-w-0 flex-row items-center gap-2">
-                <EngineBadgeMark entry={selectedChoice()!.id} size={20} />
-                <Text
-                  testID="onboarding-selected"
-                  class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
-                >
-                  {selectedChoice()!.label}
-                </Text>
-                {transportLabelOf(selectedChoice()!.id).length > 0 ? (
-                  <Text
-                    style={{ numberOfLines: 1 }}
-                    class="shrink-0 text-(length:--text-label) text-ink-dim"
-                  >
-                    {transportLabelOf(selectedChoice()!.id)}
-                  </Text>
-                ) : null}
+            persistenceFailure() ? (
+              <View testID="onboarding-persistence-failure" class="gap-2">
+                {selectedSummary("已保留本次选择。保存成功后才能进入工厂。")}
+                {guideBody(current().guide!)}
               </View>
-              <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">
-                {STATE_HINT[selectedChoice()!.state]}
-              </Text>
-            </View>
+            ) : (
+              guideBody(current().guide!)
+            )
+          ) : selectedChoice() !== null ? (
+            selectedSummary(STATE_HINT[selectedChoice()!.state])
           ) : null}
         </Scroll>
         {current().primaryAction || current().secondaryAction ? (
           <View
             testID="onboarding-actions"
-            class="shrink-0 flex-row items-center justify-between gap-2 px-4 pt-2 pb-3"
+            class="shrink-0 flex-col gap-1.5 px-4 pt-2 pb-3"
           >
-            <Text
-              testID="onboarding-persistence-hint"
-              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-              class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
-            >
-              可随时在设置中更换
-            </Text>
-            {current().secondaryAction?.label === "停止检查" ? (
-              <Button
-                testID="onboarding-stop"
-                accessibilityLabel={current().secondaryAction!.label}
-                onPress={current().secondaryAction!.run}
-                class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+            <View class="min-w-0 flex-row items-center justify-between gap-2">
+              <Text
+                testID="onboarding-persistence-hint"
+                style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
               >
-                <Text class="text-(length:--text-label) text-ink-dim">{current().secondaryAction!.label}</Text>
-              </Button>
-            ) : null}
+                {persistenceFailure()
+                  ? "保存成功后，下次启动将直接进入工作台。"
+                  : "可随时在设置中更换"}
+              </Text>
+              {current().secondaryAction?.label === "停止检查" ? (
+                <Button
+                  testID="onboarding-stop"
+                  accessibilityLabel={current().secondaryAction!.label}
+                  onPress={current().secondaryAction!.run}
+                  class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+                >
+                  <Text class="text-(length:--text-label) text-ink-dim">{current().secondaryAction!.label}</Text>
+                </Button>
+              ) : null}
+            </View>
             {current().primaryAction ? (
               <Button
                 testID="onboarding-primary"
                 accessibilityLabel={current().primaryAction!.label}
                 disabled={current().primaryAction!.enabled === false}
                 onPress={current().primaryAction!.run}
-                class={`min-h-10 shrink-0 min-w-[120px] items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-1.5 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-1.5 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   {current().primaryAction!.label}

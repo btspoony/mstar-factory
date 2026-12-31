@@ -271,8 +271,22 @@ test("a probe write failure stays on onboarding with a Chinese error and retries
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:hub-settings")).toBe(false);
   expect(app.shows("id:guide-action")).toBe(false);
-  expect(app.texts().join("\n")).toContain("无法保存偏好设置");
+  expect(app.shows("id:onboarding-persistence-error")).toBe(true);
+  expect(app.texts("id:onboarding-persistence-error").join("\n")).toContain(
+    "× 无法保存偏好设置：请检查磁盘空间与写入权限后重试。",
+  );
+  expect(app.texts("id:onboarding-selected")).toEqual(["Claude Code"]);
+  expect(app.texts("id:onboarding-selected-protocol")).toEqual(["原生 SDK"]);
+  expect(app.texts("id:onboarding-detail-hint").join("\n")).toContain("已保留本次选择");
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ label: "重试保存", disabled: false });
+  const left = app.layout("id:onboarding-left");
+  const hint = app.layout("id:onboarding-persistence-hint");
+  const primary = app.layout("id:onboarding-primary");
+  expect(left).not.toBeNull();
+  expect(hint).not.toBeNull();
+  expect(primary).not.toBeNull();
+  expect(primary!.width).toBeGreaterThanOrEqual(left!.width - 40);
+  expect(hint!.y).toBeLessThan(primary!.y);
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 });

@@ -276,7 +276,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         }`}
       >
         <View class="min-w-0 flex-row items-center gap-1.5">
-          <EngineBadgeMark entry={row.entry} size={20} />
+          <EngineBadgeMark entry={row.entry} size={20} tone={selected ? "accent" : "ink-dim"} />
           <Text
             style={{ fontSize: 14, letterSpacing: -0.2 }}
             class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${selected ? "text-accent" : "text-ink"}`}
@@ -379,7 +379,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         class="gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-2"
       >
         <View class="min-w-0 flex-row items-center gap-2">
-          <EngineBadgeMark entry={row.entry} size={20} />
+          <EngineBadgeMark entry={row.entry} size={20} tone="accent" />
           <Text
             class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
           >

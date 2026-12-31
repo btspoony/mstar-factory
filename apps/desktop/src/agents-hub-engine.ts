@@ -445,7 +445,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               ? recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason) : null);
         const primaryAction: FactoryAction | null = finished ? null
           : {
-              label: persistenceError !== null && phase === "ready" && ready ? "重试保存" : "进入工厂",
+              label: persistenceError !== null && phase === "ready" && ready ? "重试保存" : "进入工厂 →",
               run: enterFactory,
               enabled: ready && !entering,
             };
