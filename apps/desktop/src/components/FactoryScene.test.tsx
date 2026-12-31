@@ -15,4 +15,7 @@ test("FactoryScene renders 360x142 at 1x inside its rounded dark frame", async (
   // 360x142 artwork plus 3px frame padding and 1px border on each side.
   expect(frame!.width).toBe(368);
   expect(frame!.height).toBe(150);
+  // The canvas sits at the frame's 1px border + 3px padding with no stretch offset.
+  expect(scene!.x).toBe(frame!.x + 4);
+  expect(scene!.y).toBe(frame!.y + 4);
 });

@@ -40,7 +40,8 @@ interface AgentsHubEngineOptions {
 }
 
 export const AGENTS_HUB_ENGINE_DESCRIPTOR: FactoryEngineDescriptor = { id: "agents-hub", label: "驱动引擎", optionLabel: "驱动引擎" };
-const PERSISTENCE_ERROR = "无法保存偏好设置：请检查磁盘空间与写入权限后重试。";
+export const PERSISTENCE_ERROR = "无法保存偏好设置：请检查磁盘空间与写入权限后重试。";
+export const PERSISTENCE_GUIDE_TITLE = "无法保存偏好设置";
 
 type Phase = "idle" | "checking" | "ready" | "empty" | "stopped" | "auth-unavailable" | "probe-failed";
 type EngineState = EngineChoiceState;
@@ -430,7 +431,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         const phaseSteps = PHASE_GUIDE_STEPS[phase];
         const persistenceGuide: FactoryGuide | null =
           persistenceError !== null && phase === "ready" && selected?.state === "ready"
-            ? { title: "无法保存偏好设置", steps: [] }
+            ? { title: PERSISTENCE_GUIDE_TITLE, steps: [] }
             : null;
         const guide = busy || finished ? null
           : persistenceGuide

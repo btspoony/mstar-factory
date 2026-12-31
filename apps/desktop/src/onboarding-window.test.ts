@@ -94,7 +94,7 @@ function fakeWindow(content: Size, area: Bounds = AREA, chrome = CHROME, shown =
   };
 }
 
-function adapter(motionReduced = false) {
+function adapter(motionReduced = false, showRetryDelayMs = 16) {
   let quit = 0;
   let hide = 0;
   return {
@@ -106,6 +106,7 @@ function adapter(motionReduced = false) {
         hide += 1;
       },
       motionReduced: () => motionReduced,
+      showRetryDelayMs,
     }),
     quits: () => quit,
     hides: () => hide,
@@ -264,18 +265,32 @@ test("a phase requested before the window shows applies on the opening report", 
 
 test("a window shown without an opening bounds report still takes the phase frame", async () => {
   const fake = fakeWindow({ width: 1360, height: 860 }, AREA, CHROME, false);
-  const { window } = adapter();
+  const { window } = adapter(false, 0);
   window.attach(fake.ref);
   window.setPhase("onboarding", false);
   expect(fake.calls).toHaveLength(0);
 
   fake.show();
   // The adapter polls with a real platform timer when no opening report arrives.
-  await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  const deadline = Date.now() + 1000;
+  while (fake.calls.length === 0 && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+  }
   expect(fake.calls).toEqual([
     { origin: { x: 320, y: 156 }, size: { width: 800, height: 588 }, animated: false },
   ]);
   window.dispose();
+});
+
+test("dispose clears a pending show-state poll", async () => {
+  const fake = fakeWindow({ width: 1360, height: 860 }, AREA, CHROME, false);
+  const { window } = adapter(false, 0);
+  window.attach(fake.ref);
+  window.setPhase("onboarding", false);
+  window.dispose();
+  fake.show();
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+  expect(fake.calls).toHaveLength(0);
 });
 
 test("superseded target receipts keep auto-fit through the expansion", () => {

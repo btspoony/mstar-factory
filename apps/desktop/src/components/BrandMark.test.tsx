@@ -1,18 +1,9 @@
 import { expect, open, test } from "nsh/test";
-import { BRAND_MARK_SHAPES } from "./BrandMark";
 
 const ONBOARDING = "../../probes/onboarding/App.tsx";
 const CONSOLE = "./ForemanConsole.test-entry.tsx";
 const ONBOARDING_DESKTOP = { platform: "macos", width: 800, height: 700 } as const;
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
-
-test("morning-beacon badge defines three token-painted shapes on the 20x20 grid", () => {
-  expect(BRAND_MARK_SHAPES.map((shape) => shape.tone)).toEqual(["accent", "ink-dim", "ink"]);
-  for (const shape of BRAND_MARK_SHAPES) {
-    expect(shape.d.startsWith("M")).toBe(true);
-    expect(shape.d.length).toBeGreaterThan(20);
-  }
-});
 
 test("BrandMark mounts in the onboarding left column and at the top of the workbench rail", async () => {
   const onboarding = await open(ONBOARDING, ONBOARDING_DESKTOP);

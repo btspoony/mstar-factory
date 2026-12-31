@@ -141,6 +141,8 @@ interface OnboardingWindowOptions {
   hide: () => void;
   /** Whether the system asks for less motion (reactive). */
   motionReduced?: () => boolean;
+  /** Delay between show-state polls when the host gives no opening report (ms). */
+  showRetryDelayMs?: number;
 }
 
 interface OnboardingWindow {
@@ -160,7 +162,7 @@ interface OnboardingWindow {
 
 /** The window adapter of the onboarding console. */
 export function createOnboardingWindow(options: OnboardingWindowOptions): OnboardingWindow {
-  const { quit = () => Application.quit(), hide, motionReduced = reduceMotion } = options;
+  const { quit = () => Application.quit(), hide, motionReduced = reduceMotion, showRetryDelayMs = 16 } = options;
   let win: WindowRef | null = null;
   let offs: (() => void)[] = [];
   // Null until the app knows whether saved preferences enter the console or onboarding.
@@ -192,7 +194,7 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
         showRetry = setTimeout(() => {
           showRetry = null;
           fit(animate);
-        }, 16);
+        }, showRetryDelayMs);
       }
       return;
     }

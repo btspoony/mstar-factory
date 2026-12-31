@@ -15,6 +15,7 @@ import { Button } from "nsh/base";
 import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
 import { agentByEntry } from "../agents-hub-catalog";
+import { PERSISTENCE_ERROR, PERSISTENCE_GUIDE_TITLE } from "../agents-hub-engine";
 import type {
   EngineChoiceState,
   EngineFlow,
@@ -282,6 +283,7 @@ export function OnboardingView(props: OnboardingViewProps) {
   const choiceStates = new Map<string, EngineChoiceState>();
 
   const apply = (next: EngineViewModel) => {
+    // Flow notifications can arrive outside effect tracking; writes here must stay untracked.
     untracked(() => {
       const nextBusy = next.busy || (next.guide?.action?.busy ?? false);
       if (nextBusy && !busy) {
@@ -568,7 +570,7 @@ export function OnboardingView(props: OnboardingViewProps) {
   );
 
   const selectedChoice = () => current().choices.find((choice) => choice.selected) ?? null;
-  const persistenceFailure = () => current().guide?.title === "无法保存偏好设置";
+  const persistenceFailure = () => current().guide?.title === PERSISTENCE_GUIDE_TITLE;
 
   const selectedSummary = (hint: string) => {
     const choice = selectedChoice();
@@ -638,7 +640,7 @@ export function OnboardingView(props: OnboardingViewProps) {
     const toggleInBlocked = blocked.length % 2 === 1;
     const toggleInline = current().choices.length > 0 && (toggleInUsable || toggleInBlocked);
     return (
-      <View role="listbox" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
+      <View role="group" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
         {usable.length > 0
           ? choiceGroup("已安装可用", "group-usable", usable, true, toggleInUsable)
           : null}
@@ -766,7 +768,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                 accessibilityLiveRegion="polite"
                 class="text-(length:--text-label) leading-[1.5] text-danger"
               >
-                × 无法保存偏好设置：请检查磁盘空间与写入权限后重试。
+                {`× ${PERSISTENCE_ERROR}`}
               </Text>
             ) : null}
             {current().primaryAction ? (

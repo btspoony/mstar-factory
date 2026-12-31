@@ -423,7 +423,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     const toggleInline = rows().length > 0 && (toggleInUsable || toggleInBlocked);
     return (
       <View class="gap-3">
-        <View role="listbox" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
+        <View role="group" accessibilityLabel="本机已发现的驱动引擎" class="gap-3">
           {usable.length > 0 ? group("已安装可用", usable, true, toggleInUsable) : null}
           {blocked.length > 0 ? group("需要处理", blocked, usable.length === 0, toggleInBlocked) : null}
         </View>
