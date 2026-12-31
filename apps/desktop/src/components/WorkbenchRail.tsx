@@ -1,5 +1,6 @@
 import { Canvas, Path2D, Text, View, token } from "nsh";
 import { Button, Tooltip } from "nsh/base";
+import { BrandMark } from "./BrandMark";
 import type { ConsoleViewId } from "../console-state-ports";
 
 export type WorkbenchRailModuleId = "canvas" | "repos" | "memory" | "team" | "list";
@@ -205,6 +206,9 @@ export function WorkbenchRail(props: WorkbenchRailProps) {
       accessibilityLabel="工作台导航"
       class="w-[56px] shrink-0 flex-col items-center gap-1 border-r border-edge bg-chrome-bg py-2"
     >
+      <View class="mb-2">
+        <BrandMark size={32} testID="rail-brand-mark" />
+      </View>
       {WORKBENCH_RAIL_MODULES.map((item) => (
         <RailButton
           item={item}

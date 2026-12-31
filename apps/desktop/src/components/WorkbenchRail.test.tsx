@@ -55,6 +55,12 @@ test("56px pure-icon rail renders ordered groups, active bar, labels, and hover 
   expect(rail!.x).toBe(0);
   expect(rail!.width).toBe(56);
   expect(rail!.height).toBeGreaterThan(700);
+  const brand = app.layout("id:rail-brand-mark");
+  expect(brand).not.toBeNull();
+  expect(brand!.width).toBe(32);
+  expect(brand!.height).toBe(32);
+  expect(brand!.y).toBeLessThan(app.layout("id:rail-item-canvas")!.y);
+  expect(app.accessibility("id:rail-brand-mark")).toMatchObject({ label: "Morning Star Factory" });
 
   const primaryIds = ["canvas", "repos", "memory", "team", "list"] as const;
   let prevY = -1;

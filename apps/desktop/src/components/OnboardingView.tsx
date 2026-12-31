@@ -9,6 +9,7 @@ import {
   untracked,
 } from "nsh";
 import { Button } from "nsh/base";
+import { BrandMark } from "./BrandMark";
 import { FactoryScene } from "./FactoryScene";
 import type {
   EngineChoiceState,
@@ -336,6 +337,9 @@ export function OnboardingView(props: OnboardingViewProps) {
         testID="onboarding-left"
         class="w-[400px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
       >
+        <View class="shrink-0 items-start px-5 pt-4">
+          <BrandMark size={36} testID="onboarding-brand-mark" />
+        </View>
         <View class="shrink-0 items-center px-5 pt-4 pb-1">
           <FactoryScene stage={current().stage} lit={current().litFactory} />
         </View>

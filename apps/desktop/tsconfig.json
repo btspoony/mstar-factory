@@ -78,6 +78,8 @@
     "src/console-state-v3.test.ts",
     "src/model-catalog.ts",
     "src/model-catalog.test.ts",
+    "src/components/BrandMark.tsx",
+    "src/components/BrandMark.test.tsx",
     "src/components/WorkbenchRail.tsx",
     "src/components/WorkbenchRail.test.tsx",
     "src/components/MemoryPanel.tsx",
