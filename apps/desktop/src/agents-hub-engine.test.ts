@@ -297,6 +297,52 @@ test("probes by curated priority with at most two in flight and keeps entering d
   expect(journey.state().finished).toBe(false);
 });
 
+test("rescanning while two probes are in flight never exceeds two real probes", async () => {
+  const gates = new Map<string, { readonly promise: Promise<void>; open(): void }>();
+  for (const entry of ["claude", "codex", "dsh", "opencode"]) gates.set(entry, holdGate());
+  const ordered = ["opencode", "dsh", "codex", "claude"].map((entry, index) => ({
+    handle: `rt_${String(index + 1).repeat(32)}`,
+    entry,
+  }));
+  const fake = fakeClient({
+    discover: async () =>
+      discovery({
+        runtimes: ordered,
+        adaptations: ordered.map((runtime) => adaptation(runtime.entry)),
+      }),
+    probeFor: async (runtime) => {
+      await gates.get(runtime.entry)!.promise;
+      return {};
+    },
+  });
+  const journey = createAgentsHubEngine({ client: fake.client }).create();
+  journey.start();
+  await settle();
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
+
+  journey.state().secondaryAction?.run();
+  await settle();
+  expect(fake.calls.maxConcurrentProbes()).toBeLessThanOrEqual(2);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
+
+  gates.get("codex")!.open();
+  await settle();
+  expect(fake.calls.maxConcurrentProbes()).toBeLessThanOrEqual(2);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "claude"]);
+
+  gates.get("claude")!.open();
+  gates.get("dsh")!.open();
+  gates.get("opencode")!.open();
+  await settle();
+  expect(fake.calls.maxConcurrentProbes()).toBeLessThanOrEqual(2);
+  expect(journey.state().choices.map((choice) => [choice.id, choice.state])).toEqual([
+    ["claude", "ready"],
+    ["codex", "ready"],
+    ["dsh", "ready"],
+    ["opencode", "ready"],
+  ]);
+});
+
 test("switching to a ready engine keeps its state without re-probing", async () => {
   const { fake, journey } = await readyJourney({ discover: async () => twoDiscovery() });
   choose(journey, "codex");

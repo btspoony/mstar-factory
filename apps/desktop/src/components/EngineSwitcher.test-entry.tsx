@@ -7,7 +7,7 @@ import type {
 } from "../agents-hub-engine";
 import { EngineSwitcher } from "./EngineSwitcher";
 
-type Scenario = "normal" | "empty" | "error";
+type Scenario = "normal" | "empty" | "error" | "held";
 
 const scenario = signal<Scenario>("normal");
 const open = signal(true);
@@ -19,6 +19,23 @@ const probed = signal("none");
 const probeCalls = signal<readonly string[]>([]);
 const maxProbes = signal(0);
 let activeProbes = 0;
+let holdActive = false;
+let gatePromise: Promise<void> = Promise.resolve();
+let releaseGate: (() => void) | null = null;
+
+function holdProbe(): Promise<void> {
+  if (!holdActive) return Promise.resolve();
+  if (releaseGate === null) {
+    gatePromise = new Promise<void>((resolve) => {
+      releaseGate = () => {
+        holdActive = false;
+        releaseGate = null;
+        resolve();
+      };
+    });
+  }
+  return gatePromise;
+}
 
 const RUNTIMES = (["claude", "codex", "dsh", "gemini"] as const).map((entry, index) => ({
   handle: `rt_${String(index + 1).repeat(32)}`,
@@ -56,7 +73,8 @@ const fakeClient: AgentsHubEngineClient = {
     if (activeProbes > maxProbes()) maxProbes.set(activeProbes);
     probed.set(runtime.entry);
     probeCalls.set([...probeCalls(), runtime.entry]);
-    await Promise.resolve();
+    if (scenario() === "held") await holdProbe();
+    else await Promise.resolve();
     try {
       if (runtime.entry === "codex") {
         throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
@@ -75,6 +93,7 @@ const FIXTURES: readonly (readonly [Scenario, string])[] = [
   ["normal", "normal"],
   ["empty", "empty"],
   ["error", "error"],
+  ["held", "held"],
 ];
 
 mount(() => (
@@ -82,10 +101,13 @@ mount(() => (
     <View class="h-full flex-col bg-surface font-sans">
       <View class="flex-row items-center gap-2 border-b border-edge px-2 py-1">
         {FIXTURES.map(([value, label]) => (
-          <Button testID={`fixture-${label}`} onPress={() => { scenario.set(value); open.set(false); }} class="px-2 py-1">
+          <Button testID={`fixture-${label}`} onPress={() => { scenario.set(value); holdActive = value === "held"; open.set(false); }} class="px-2 py-1">
             <Text class="text-(length:--text-label) text-ink">{label}</Text>
           </Button>
         ))}
+        <Button testID="fixture-release" onPress={() => { releaseGate?.(); }} class="px-2 py-1">
+          <Text class="text-(length:--text-label) text-accent">release</Text>
+        </Button>
         <Button testID="fixture-reopen" onPress={() => open.set(true)} class="px-2 py-1">
           <Text class="text-(length:--text-label) text-accent">reopen</Text>
         </Button>

@@ -105,6 +105,33 @@ test("back cancels without applying, preserves selection and closes the client; 
   expectCleanCopy(app.texts());
 });
 
+test("rescanning while two probes are in flight never exceeds two real probes", async () => {
+  const app = await ready();
+  await app.waitUntil(
+    () => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪",
+    { timeout: 10000 },
+  );
+  const before = probeList(app.texts()).length;
+  await app.press("id:fixture-held");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
+  await app.press("id:fixture-reopen");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 10000 });
+  await app.waitUntil(() => probeList(app.texts()).length >= before + 2, { timeout: 10000 });
+  await app.press("id:engine-switcher-rescan");
+  await app.waitUntil(() => stateText(app.texts()).includes("discovers:3"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 10000 });
+  await app.wait(50);
+  expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
+  expect(probeList(app.texts())).toEqual(["claude", "codex", "dsh", "claude", "codex"]);
+
+  await app.press("id:fixture-release");
+  await app.waitUntil(
+    () => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪",
+    { timeout: 10000 },
+  );
+  expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
+});
+
 test("empty and error states stay calm and rescan recovers", async () => {
   const app = await ready();
   await app.press("id:fixture-empty");

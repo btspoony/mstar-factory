@@ -130,6 +130,7 @@ interface AppTestFixture {
   readonly probeErrors?: readonly string[];
   readonly failAfterFirstProbe?: readonly string[];
   readonly probeDelayMs?: number;
+  readonly discoverDelayMs?: number;
   readonly failPreferenceWrites?: number;
   readonly scene?: {
     readonly snapshot: FactorySceneIR;
@@ -157,8 +158,20 @@ async function loadAppFixture(): Promise<AppTestFixture | null> {
 
 function fixtureEngineClient(fixture: AppTestFixture): AgentsHubEngineClient {
   const probeCounts = new Map<string, number>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const delay = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        resolve();
+      }, ms);
+      timers.add(timer);
+    });
   return {
     async discover() {
+      if (fixture.discoverDelayMs !== undefined && fixture.discoverDelayMs > 0) {
+        await delay(fixture.discoverDelayMs);
+      }
       return (
         fixture.discovery ?? {
           runtimes: [],
@@ -183,7 +196,10 @@ function fixtureEngineClient(fixture: AppTestFixture): AgentsHubEngineClient {
       }
       return { entry: runtime.entry, profile: "agentic" };
     },
-    async close() {},
+    async close() {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    },
   };
 }
 
@@ -618,16 +634,16 @@ mount(() => (
           <View
             testID="preference-error"
             accessibilityLiveRegion="polite"
-            class="absolute left-3 right-3 bottom-3 flex-row items-center justify-between gap-3 rounded-[12px] border border-danger bg-surface-raised px-4 py-3"
+            class="absolute left-3 right-3 bottom-3 flex-row items-center justify-between gap-3 rounded-(--radius-sm) border border-danger bg-surface-raised px-4 py-3"
           >
-            <Text class="flex-1 text-[13px] text-danger">{preferenceError()!.message}</Text>
+            <Text class="flex-1 text-(length:--text-label) text-danger">{preferenceError()!.message}</Text>
             <Button
               testID="preference-retry"
               accessibilityLabel="重试保存偏好设置"
               onPress={preferenceError()!.retry}
-              class="min-h-[36px] items-center justify-center rounded-[10px] bg-accent px-4 py-1"
+              class="min-h-9 items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-1"
             >
-              <Text class="text-[13px] font-semibold text-primary-ink">重试</Text>
+              <Text class="text-(length:--text-label) font-semibold text-primary-ink">重试</Text>
             </Button>
           </View>
         ) : null}

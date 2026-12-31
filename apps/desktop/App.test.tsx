@@ -383,14 +383,17 @@ test("mounts one production pet overlay that never takes focus", async () => {
 });
 
 test("the real App starts a bounded engine scan on its own and offers one stop action", async () => {
-  const app = await open("./App.tsx", DESKTOP);
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    host: { params: { mstarAppFixtureMode: true } },
+    storage: { "mstar.appFixture": JSON.stringify({ discoverDelayMs: 5000 }) },
+  });
   await app.waitUntil(() => started(app), { timeout: 15000 });
+  expect(app.texts()).toContain("正在扫描本机驱动引擎");
+  expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
   expectCleanCopy(app.texts());
-  if (app.texts().includes("正在扫描本机驱动引擎")) {
-    expect(app.texts().filter((text) => text === "停止检查")).toHaveLength(1);
-    await app.press("id:onboarding-stop");
-    await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
-  }
+  await app.press("id:onboarding-stop");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 15000 });
 });
 
 test("all five probe scenarios keep the primary action inside the 720 x 560 surface", async () => {

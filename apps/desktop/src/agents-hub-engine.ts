@@ -288,9 +288,13 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               if (disposed || seq !== operation) break;
             }
           }
-          if (seq !== operation) return;
           probesInFlight -= 1;
           if (disposed) return;
+          if (seq !== operation) {
+            if (phase === "ready") pumpProbes();
+            else if (phase !== "checking" && probesInFlight === 0 && queue.length === 0) void closeWhenIdle();
+            return;
+          }
           const target = engines.find((item) => item.entry === entry);
           if (target) { target.state = next; target.trustReason = next === "untrusted" ? nextTrustReason : undefined; }
           notify();
@@ -322,7 +326,6 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         engines = [];
         selectedEntry = null;
         persistenceError = null;
-        probesInFlight = 0;
         queue = [];
         clientClosed = false;
         notify();
@@ -363,7 +366,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
 
       const stop = () => {
         if (disposed || phase !== "checking") return;
-        operation += 1; phase = "stopped"; engines = []; selectedEntry = null; queue = []; probesInFlight = 0; notify();
+        operation += 1; phase = "stopped"; engines = []; selectedEntry = null; queue = []; notify();
       };
       const enterFactory = () => {
         if (disposed || finished || entering || phase !== "ready") return;
@@ -468,7 +471,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         reset() {
           if (disposed) return derive();
           operation += 1; finished = false; entering = false; persistenceError = null;
-          phase = "stopped"; engines = []; selectedEntry = null; queue = []; probesInFlight = 0; started = false;
+          phase = "stopped"; engines = []; selectedEntry = null; queue = []; started = false;
           const view = derive(); notify(); return view;
         },
         subscribe(listener) {
@@ -478,7 +481,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         },
         dispose() {
           if (disposed) return;
-          disposed = true; operation += 1; queue = []; probesInFlight = 0; clientClosed = true; listeners.clear();
+          disposed = true; operation += 1; queue = []; clientClosed = true; listeners.clear();
           try { void client.close?.().catch(() => {}); } catch { /* Already gone. */ }
         },
       };

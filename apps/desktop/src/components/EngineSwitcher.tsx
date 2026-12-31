@@ -114,6 +114,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
   };
 
   const pumpProbes = (client: AgentsHubEngineClient, gen: number): void => {
+    if (gen !== generation) return;
     while (activeProbes < MAX_PARALLEL_PROBES && queue.length > 0) {
       const entry = queue.shift()!;
       const row = rows().find((item) => item.entry === entry);
@@ -128,20 +129,23 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         } catch (error) {
           next = failureState(error);
         }
-        if (gen !== generation) return;
         activeProbes -= 1;
+        if (gen !== generation) {
+          if (activeClient !== null) pumpProbes(activeClient, generation);
+          return;
+        }
         patchRow(entry, next);
         pumpProbes(client, gen);
       })();
     }
   };
 
-  const scan = async (client: AgentsHubEngineClient, gen: number): Promise<void> => {
+  const scan = async (client: AgentsHubEngineClient): Promise<void> => {
+    const gen = ++generation;
     phase.set("scanning");
     rows.set([]);
     selectedEntry.set(null);
     applying.set(false);
-    activeProbes = 0;
     queue = [];
     let discovery: AgentsHubDiscoveryView | null = null;
     try {
@@ -178,7 +182,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
     const client = props.client ?? createAgentsHubClient();
     activeClient = client;
     queueMicrotask(() => {
-      if (gen === generation) void scan(client, gen);
+      if (gen === generation) void scan(client);
     });
     return () => {
       generation += 1;
@@ -310,7 +314,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               testID="engine-switcher-rescan"
               accessibilityLabel="重新扫描驱动引擎"
               onPress={() => {
-                if (activeClient !== null) void scan(activeClient, generation);
+                if (activeClient !== null) void scan(activeClient);
               }}
               class={`min-h-9 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-1 ${focusRing}`}
             >
