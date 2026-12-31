@@ -279,14 +279,12 @@ test("a probe write failure stays on onboarding with a Chinese error and retries
   expect(app.texts("id:onboarding-selected-protocol")).toEqual(["原生 SDK"]);
   expect(app.texts("id:onboarding-detail-hint").join("\n")).toContain("已保留本次选择");
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ label: "重试保存", disabled: false });
+  expect(app.shows("id:onboarding-persistence-hint")).toBe(false);
   const left = app.layout("id:onboarding-left");
-  const hint = app.layout("id:onboarding-persistence-hint");
   const primary = app.layout("id:onboarding-primary");
   expect(left).not.toBeNull();
-  expect(hint).not.toBeNull();
   expect(primary).not.toBeNull();
   expect(primary!.width).toBeGreaterThanOrEqual(left!.width - 40);
-  expect(hint!.y).toBeLessThan(primary!.y);
   await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 });

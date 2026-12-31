@@ -38,7 +38,6 @@ import {
 /** Onboarding surface classes built from the shared Obsidian Carbon tokens. */
 const ONBOARDING_PANEL = "bg-chrome-bg";
 const ONBOARDING_LIST = "bg-surface";
-const ONBOARDING_CARD = "rounded-(--radius-sm) border border-edge-strong bg-surface-raised";
 const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-focus";
 // Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
 const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
@@ -214,6 +213,46 @@ export function EngineBadgeMark(props: {
   );
 }
 
+const MINI_ICON_PATHS = {
+  lock: "M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3",
+  scan: "M20 10a8.2 8.2 0 0 0-14-4L3 9m0-5v5h5m-4 5a8.2 8.2 0 0 0 14 4l3-3m0 5v-5h-5",
+  catalog: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  next: "m9 6 6 6-6 6",
+  copy: "M8 8h12v13H8zM15 5V3H3v12h2",
+} as const;
+
+export type MiniIconName = keyof typeof MINI_ICON_PATHS;
+
+/** 12x12 token-only line icon ported from onboarding-p1.html `paths`. */
+export function MiniIcon(props: {
+  readonly name: MiniIconName;
+  readonly tone?: "ink" | "ink-dim";
+  readonly rotate?: number;
+}) {
+  const path = cachedPath(MINI_ICON_PATHS[props.name]);
+  return (
+    <Canvas
+      accessibilityElementsHidden
+      style={{ width: 12, height: 12, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        cx.save();
+        cx.scale(box.width / 24, box.height / 24);
+        if (props.rotate !== undefined) {
+          cx.translate(12, 12);
+          cx.rotate((props.rotate * Math.PI) / 180);
+          cx.translate(-12, -12);
+        }
+        cx.strokeStyle = token(props.tone ?? "ink-dim");
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        cx.stroke(path);
+        cx.restore();
+      }}
+    />
+  );
+}
+
 /** Splits a list into rows of two so cards share an even two-column grid. */
 function pairRows<T>(items: readonly T[]): T[][] {
   const rows: T[][] = [];
@@ -310,8 +349,9 @@ export function OnboardingView(props: OnboardingViewProps) {
         testID="onboarding-rescan"
         accessibilityLabel={action.label}
         onPress={action.run}
-        class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+        class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) px-2 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
       >
+        <MiniIcon name="scan" />
         <Text class="text-(length:--text-label) text-ink-dim">{action.label}</Text>
       </Button>
     );
@@ -322,11 +362,11 @@ export function OnboardingView(props: OnboardingViewProps) {
     return (
     <View
       testID="onboarding-guide"
-      class={`gap-1 ${
+      class={
         persistence
-          ? "rounded-(--radius-sm) border border-danger bg-surface"
-          : ONBOARDING_CARD
-      } px-3 py-2`}
+          ? "gap-1 rounded-(--radius-sm) border border-danger bg-surface px-3 py-2"
+          : "gap-1"
+      }
     >
       {guide.title === current().title ? null : (
         <Text
@@ -362,8 +402,9 @@ export function OnboardingView(props: OnboardingViewProps) {
                     hitSlop={5}
                     accessibilityLabel={COPY_COMMAND_ACCESSIBLE_LABEL}
                     onPress={() => copy(step, index)}
-                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) px-2.5 py-1 ${ONBOARDING_FOCUS}`}
+                    class={`min-h-8 flex-row items-center justify-center gap-1 rounded-(--radius-sm) px-2.5 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
                   >
+                    <MiniIcon name="copy" tone={feedback === "copied" ? "ink" : "ink-dim"} />
                     <Text
                       class={`text-(length:--text-label) ${feedback === "copied" ? "text-positive" : "text-ink"}`}
                     >
@@ -393,8 +434,9 @@ export function OnboardingView(props: OnboardingViewProps) {
             disabled={guide.action.busy}
             busy={guide.action.busy}
             onPress={guide.action.run}
-            class={`min-h-9 self-start items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+            class={`min-h-9 self-start flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
           >
+            <MiniIcon name="scan" tone="ink" />
             <Text class="text-(length:--text-label) font-semibold text-ink">
               {guide.action.busy ? "正在处理……" : guide.action.label}
             </Text>
@@ -517,10 +559,11 @@ export function OnboardingView(props: OnboardingViewProps) {
       expanded={catalogOpen()}
       accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
       onPress={() => catalogOpen.set(!catalogOpen())}
-      class={`min-h-10 w-full flex-row items-center justify-center gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 ${ONBOARDING_FOCUS}`}
+      class={`min-h-10 w-full flex-row items-center justify-center gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
     >
+      <MiniIcon name="catalog" />
       <Text class="text-(length:--text-label) font-semibold text-ink-dim">查看全部 26 个支持列表</Text>
-      <Text class="text-(length:--text-label) text-ink-dim">{catalogOpen() ? "▴" : "▾"}</Text>
+      <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
     </Button>
   );
 
@@ -653,15 +696,18 @@ export function OnboardingView(props: OnboardingViewProps) {
             class="shrink-0 flex-col gap-1.5 px-4 pt-2 pb-3"
           >
             <View class="min-w-0 flex-row items-center justify-between gap-2">
-              <Text
-                testID="onboarding-persistence-hint"
-                style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-                class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
-              >
-                {persistenceFailure()
-                  ? "保存成功后，下次启动将直接进入工作台。"
-                  : "可随时在设置中更换"}
-              </Text>
+              {persistenceFailure() ? null : (
+                <View class="min-w-0 flex-1 flex-row items-center justify-center gap-1.5">
+                  <MiniIcon name="lock" />
+                  <Text
+                    testID="onboarding-persistence-hint"
+                    style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                    class="min-w-0 text-(length:--text-label) text-ink-dim"
+                  >
+                    可随时在设置中更换
+                  </Text>
+                </View>
+              )}
               {current().secondaryAction?.label === "停止检查" ? (
                 <Button
                   testID="onboarding-stop"
@@ -679,9 +725,17 @@ export function OnboardingView(props: OnboardingViewProps) {
                 accessibilityLabel={current().primaryAction!.label}
                 disabled={current().primaryAction!.enabled === false}
                 onPress={current().primaryAction!.run}
-                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-1.5 disabled:opacity-40 ${ONBOARDING_FOCUS}`}
+                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) px-4 py-1.5 ${ONBOARDING_FOCUS} ${
+                  current().primaryAction!.enabled === false
+                    ? "border border-edge-strong bg-surface-hover"
+                    : "bg-accent"
+                }`}
               >
-                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                <Text
+                  class={`text-(length:--text-label) font-semibold ${
+                    current().primaryAction!.enabled === false ? "text-ink-dim" : "text-primary-ink"
+                  }`}
+                >
                   {current().primaryAction!.label}
                 </Text>
               </Button>

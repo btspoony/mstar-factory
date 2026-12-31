@@ -11,7 +11,7 @@ import {
 import { AGENT_CATALOG, agentByEntry, agentName } from "../agents-hub-catalog";
 import type { EngineChoiceState } from "../engine-flow";
 import { FactoryScene } from "./FactoryScene";
-import { EngineBadgeMark } from "./OnboardingView";
+import { EngineBadgeMark, MiniIcon } from "./OnboardingView";
 
 interface EngineSwitcherProps {
   readonly open: boolean;
@@ -250,8 +250,9 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
       onPress={() => {
         if (activeClient !== null) void scan(activeClient);
       }}
-      class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${focusRing}`}
+      class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) px-2 py-1 hover:bg-surface-hover ${focusRing}`}
     >
+      <MiniIcon name="scan" />
       <Text class="text-(length:--text-label) text-ink-dim">重新扫描</Text>
     </Button>
   );
@@ -331,12 +332,13 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
       expanded={catalogOpen()}
       accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
       onPress={() => catalogOpen.set(!catalogOpen())}
-      class={`min-h-10 w-full flex-row items-center justify-center gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 ${focusRing}`}
+      class={`min-h-10 w-full flex-row items-center justify-center gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 hover:bg-surface-hover ${focusRing}`}
     >
+      <MiniIcon name="catalog" />
       <Text class="text-(length:--text-label) font-semibold text-ink-dim">
         {catalogOpen() ? "收起列表" : "查看全部 26 个支持列表"}
       </Text>
-      <Text class="text-(length:--text-label) text-ink-dim">{catalogOpen() ? "▴" : "▾"}</Text>
+      <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
     </Button>
   );
 
@@ -463,20 +465,31 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               {selectedRow() !== null ? selectedDetail(selectedRow()!) : null}
             </Scroll>
             <View class="shrink-0 gap-1.5 border-t border-edge px-4 pt-2 pb-3">
-              <Text
-                style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-                class="text-(length:--text-label) text-ink-dim"
-              >
-                {`当前使用 ${currentName()}`}
-              </Text>
+              <View class="min-w-0 flex-row items-center justify-center gap-1.5">
+                <MiniIcon name="lock" />
+                <Text
+                  style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                  class="min-w-0 text-(length:--text-label) text-ink-dim"
+                >
+                  {`当前使用 ${currentName()}`}
+                </Text>
+              </View>
               <Button
                 testID="engine-switcher-apply"
                 accessibilityLabel="确认应用驱动引擎"
                 disabled={applyDisabled()}
                 onPress={applySelected}
-                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-2 disabled:opacity-40 ${focusRing}`}
+                class={`min-h-10 w-full items-center justify-center rounded-(--radius-sm) px-4 py-2 ${focusRing} ${
+                  applyDisabled()
+                    ? "border border-edge-strong bg-surface-hover"
+                    : "bg-accent"
+                }`}
               >
-                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                <Text
+                  class={`text-(length:--text-label) font-semibold ${
+                    applyDisabled() ? "text-ink-dim" : "text-primary-ink"
+                  }`}
+                >
                   {applying() ? "正在保存……" : "确认应用"}
                 </Text>
               </Button>
