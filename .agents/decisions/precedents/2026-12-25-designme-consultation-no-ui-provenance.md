@@ -8,7 +8,7 @@ subsystems:
   - desktop-shell
 reconsider_trigger: "Legal notice requirements change, adapted DesignMe source is completely removed, or Owner approves an explicit UI attribution surface."
 source_type: owner-decision
-sync_commit: "5ad4eb8a26cae209d5b3898dc58e8eefe8307010"
+sync_commit: "7424a7a5fc39d0689bde02c43ce8bda07eb9c7d8"
 covered_paths:
   - "design-system/THIRD-PARTY-NOTICES.md"
 ---
