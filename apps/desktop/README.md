@@ -22,7 +22,7 @@
 
 ## 五个原生扩展
 
-[nsh.json](nsh.json) 的 `dependencies` 声明 5 个原生扩展模块：3 个为仓库内本地 crate（`path` 依赖），2 个来自 crates.io（`version` 依赖，另启用 `agents-hub-nshm` 的 `all-drivers` feature）。`mindcore-nshm` 与 `agents-hub-nshm` 的精确版本、锁文件校验和与 TS 模块名以 [nsh.json](nsh.json) 和 [nsh.lock](nsh.lock) 为准，本文不固定具体小版本号。5 个模块最终静态链接进同一个桌面可执行文件。
+[nsh.json](nsh.json) 的 `dependencies` 声明 5 个原生扩展模块：3 个为仓库内本地 crate（`path` 依赖），2 个来自 crates.io（`version` 依赖，另启用 `agents-hub-nshm` 的 `all-drivers` feature）。`mindcore-nshm` 与 `agents-hub-nshm` 的精确版本、锁文件校验和与 TS 模块名以 [nsh.json](nsh.json) 和 [nsh.lock](nsh.lock) 为准，本文不固定具体小版本号。这 5 个模块最终静态链接进主可执行文件 `MorningStarFactory`。此外，`ext/mstar-factory-mind` 为第 4 个本地 Rust crate，作为独立伴生 stdio MCP 二进制随包拷贝至 `Contents/MacOS/mstar-factory-mind`（严格 2-Mach-O 白名单）。
 
 | `nsh.json` 键名 | 来源 | TS 侧引用与封装位置 | 职责与边界 |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@
 
 ## 命令
 
-以下命令除特别注明运行目录外，均在 `apps/desktop` 目录下执行。运行环境要求 macOS 14 及以上、Node.js `>=24.22.3`（见根 [package.json](../../package.json)）、pnpm、`nsh 0.11.0` 与 Rust 工具链；安装 NSH 后可先运行 `nsh -V` 核对版本。[package.json](package.json) 定义的脚本如下表所示。
+以下命令除特别注明运行目录外，均在 `apps/desktop` 目录下执行。运行环境要求 macOS 14 及以上、Node.js `>=24.22.3`（见根 [package.json](../../package.json)）、pnpm、`nsh 0.12.0` 与 Rust 工具链；安装 NSH 后可先运行 `nsh -V` 核对版本。[package.json](package.json) 定义的脚本如下表所示。
 
 | 命令 | 实际执行与作用 |
 | --- | --- |
@@ -49,7 +49,7 @@
 
 `tests/e2e/signed-updater.e2e.ts` 断言打包后的文件集合精确匹配预期清单、应用内更新配置与 `nsh.json` 一致、公钥与 `keys/update.pub` 内容一致、TSX 权限未扩张、版本号与 `release-lock.json` 一致，并验证以临时密钥生成的更新清单键名为 `macos-<arch>`（NSH 将 `arm64` 映射为 `aarch64`）。
 
-`.github/workflows/macos.yml` 的 `package` 任务还会断言本地 ad-hoc 包的边界：`Contents/Info.plist` 的 `LSMinimumSystemVersion` 为 `14.0`、`LSUIElement` 缺省或为 `false`、`CFBundleIdentifier` 为 `dev.42ch.mstar-factory`、`CFBundleIconFile` 为 `AppIcon`（`AppIcon.icns` 为有效图标容器）；整个 `.app` 内恰好只有 1 个 Mach-O 文件；`Contents/Resources/nsh/bundle.nshc` 含随包分发的 MIT 许可声明；`capabilities.json` 保持 `application: true`、`windows.kinds` 为 `["normal", "overlay"]`、`windows.overlay` 为 `true`、`fs` 读写均为 `["${dataDir}"]`，且 `process` 与 `network` 为空授权。
+`.github/workflows/macos.yml` 的 `package` 任务还会断言本地 ad-hoc 包的边界：`Contents/Info.plist` 的 `LSMinimumSystemVersion` 为 `14.0`、`LSUIElement` 缺省或为 `false`、`CFBundleIdentifier` 为 `dev.42ch.mstar-factory`、`CFBundleIconFile` 为 `AppIcon`（`AppIcon.icns` 为有效图标容器）；整个 `.app` 的 Mach-O 严格匹配 2 项白名单 `{Contents/MacOS/MorningStarFactory, Contents/MacOS/mstar-factory-mind}`（不内嵌 Node、`dsh` 或 `hc` 二进制）；`Contents/Resources/nsh/bundle.nshc` 含随包分发的 MIT 许可声明；`capabilities.json` 保持 `application: true`、`windows.kinds` 为 `["normal", "overlay"]`、`windows.overlay` 为 `true`、`fs` 读写均为 `["${dataDir}"]`，且 `process` 与 `network` 为空授权。
 
 ## 签名更新
 

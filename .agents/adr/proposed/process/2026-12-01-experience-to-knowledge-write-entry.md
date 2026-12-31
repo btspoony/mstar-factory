@@ -1,8 +1,8 @@
 # ADR: Debugging experience reaches Knowledge documents only through the public write entry, after the owner confirms
 
-Status: proposed — the factory's write path is fixed now and built when the nshm exports the document write entry; the writer it defers to is decided by `implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, whose export list includes the validated Knowledge document write path.
+Status: proposed — retained as a v0.9 W1 core input; the factory's write path is fixed now and built when the nshm exports the document write entry decided by `implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`.
 Date: 2026-12-01
-Depends on: implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md (who performs the write), proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
+Depends on: implemented/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md (who performs the write), implemented/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
 
 ## Problem
 

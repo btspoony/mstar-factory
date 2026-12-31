@@ -21,8 +21,8 @@ colors:
   focus: "#ffcb91"
   positive: "#90e1c5"
   primary-ink: "#0c1829"
-  zone-bg: "rgba(16,17,22,0.88)"
-  zone-local: "rgba(20,22,28,0.94)"
+  zone-bg: "#101116e0"
+  zone-local: "#14161cf0"
 
 typography:
   copy-15:
@@ -64,6 +64,61 @@ rounded:
   md: 16px
   lg: 22px
   full: 9999px
+
+components:
+  button-primary:
+    backgroundColor: "{colors.accent}"
+    textColor: "{colors.primary-ink}"
+    typography: "{typography.button-12}"
+    rounded: "{rounded.sm}"
+    height: "36px"
+  button-secondary:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.ink}"
+    borderColor: "{colors.edge-strong}"
+    typography: "{typography.button-12}"
+    rounded: "{rounded.sm}"
+    height: "36px"
+  card:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.ink}"
+    borderColor: "{colors.edge}"
+    typography: "{typography.copy-15}"
+    rounded: "{rounded.md}"
+    padding: "16px"
+  badge-selected:
+    backgroundColor: "{colors.bubble}"
+    textColor: "{colors.accent}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  badge-warn:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.warn}"
+    borderColor: "{colors.warn}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  badge-danger:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.danger}"
+    borderColor: "{colors.danger}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  badge-positive:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.positive}"
+    borderColor: "{colors.positive}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  code-block:
+    backgroundColor: "{colors.code-bg}"
+    textColor: "{colors.ink}"
+    typography: "{typography.copy-15}"
+    rounded: "{rounded.sm}"
+    padding: "12px"
 
 # LEVEL2_PLACEHOLDER: mirror the component scales when DESIGN.md reaches Level 2. See references/completeness-checklist.md § Level 2.
 ---
@@ -110,8 +165,8 @@ Token values are defined in the frontmatter `colors:` map. The design roles map 
 | focus ring | `#ffcb91` | `focus` |
 | positive | `#90e1c5` | `positive` |
 | text on accent fill | `#0c1829` | `primary-ink` |
-| machine zone surface | `rgba(16,17,22,0.88)` | `zone-bg` |
-| local machine zone surface | `rgba(20,22,28,0.94)` | `zone-local` |
+| machine zone surface | `#101116e0` | `zone-bg` |
+| local machine zone surface | `#14161cf0` | `zone-local` |
 
 Obsidian Carbon (`OD-D`) replaces the previous blue-grey surfaces with neutral carbon tones:
 `canvas-bg` is the near-black canvas backdrop, `chrome-bg` the window chrome, `surface` the dock,
@@ -177,18 +232,15 @@ and secondary actions revealed with their context. Soft interaction states are i
 theme: border, focus ring, selected surface and disabled text stay readable and never carry meaning by
 color alone.
 
-Guided setup boundaries match `DESIGN.md`: inline `工厂引擎 DSH ▾` selection (only real shipped options,
-`更换引擎` plus active engine label on the account step), automatic adapter-owned ordered checks showing
-`✓` (with version only when helpful and no redundant `已通过` echo) plus accessible non-color status,
-one compact inline expander at the blocker (no separate `收起指引` row) with one-line action steps
-(distinct for missing tools with clear global install scope, incompatible versions with real risk,
-absent-only explicit `创建 Foreman 配置` vs. preserved existing/unsafe entries, timeout/uncertain
-recovery, and separate user-initiated account verification with dedicated `HOME` + `DSH_HOME` +
-`workspace` `dsh web` guidance rather than bare `dsh web` or personal paths), click-only exact command
-copy (`复制 → 已复制` in place once, concise failure once, zero clipboard reads), application-lifecycle
-single return recheck on visible install guidance, no developer diagnostics or retired console
-footer/drawer, post-setup Hub Settings only, and stage-aware close behavior (exit with the Pet before
-completion; hide the Hub after completion).
+Guided setup boundaries match `DESIGN.md`: two-step driving-engine onboarding (`1 选择驱动引擎` →
+`2 就绪`) powered by `agents-hub-nshm`, rendering each discovered engine with distinct non-color state
+marks (`✓`, `○`, `⋯`, `!`, `■`, `×`) plus accessible status text, curated engines with an expandable
+full supported list when nothing is installed, zero credential custody in the desktop shell, one
+compact inline recovery expander on any blocker with click-only exact command copy (`复制 → 已复制`
+in place once, concise failure once, zero clipboard reads), timeout/uncertain probes never presented as
+installation claims, no developer diagnostics or retired console footer/drawer, post-setup Hub Settings
+only (housing app updates, fixed Factory Soft dark declaration and the scrollable DesignMe MIT notice),
+and stage-aware close behavior (exit with the Pet before completion; hide the Hub after completion).
 
 ## Voice & Content
 

@@ -102,9 +102,14 @@ test("the real contract passes with the pinned source and exact coverage counts"
   assert.equal(contract.disclosure.credentialsAllowed, false);
 
   const bySlug = Object.fromEntries(contract.components.map((entry) => [entry.slug, entry]));
-  assert.equal(bySlug["status-pill"].factoryComponent, "SoftStatusPill");
+  assert.equal(bySlug["status-pill"].factoryComponent, "ListFallbackView");
   assert.equal(bySlug["status-pill"].disposition, "adopted");
+  assert.equal(bySlug["step-loader"].factoryComponent, "OnboardingView");
   assert.equal(bySlug["step-loader"].disposition, "candidate");
+  assert.equal(bySlug["approval-queue"].factoryComponent, "ForemanConsole");
+  assert.equal(bySlug["decision-prompt"].factoryComponent, "L2DecisionCard");
+  assert.equal(bySlug["composer"].factoryComponent, "HubAssistantPanel");
+  assert.equal(bySlug["reasoning-trail"].factoryComponent, "NodeInspectorDrawer");
   for (const slug of ["approval-queue", "decision-prompt", "composer", "reasoning-trail"]) {
     assert.equal(bySlug[slug].disposition, "adopted", `${slug} is adopted`);
   }
@@ -237,11 +242,11 @@ test("raw reasoning, credentials and summary suppression fail disclosure", () =>
 
 test("unknown, duplicate or misfiled components fail", () => {
   expectFailures([
-    [(c) => { c.components.push({ slug: "action-cards", factoryComponent: "SoftActivity", disposition: "reference" }); }, /unknown component slug "action-cards"/],
+    [(c) => { c.components.push({ slug: "action-cards", factoryComponent: "NodeInspectorDrawer", disposition: "reference" }); }, /unknown component slug "action-cards"/],
     [(c) => { c.components.push(structuredClone(c.components[0])); }, /duplicate slug "status-pill"/],
     [(c) => { c.components[0].disposition = "copied"; }, /status-pill must be adopted/],
     [(c) => { c.components = c.components.filter((entry) => entry.slug !== "composer"); }, /missing component "composer"/],
     [(c) => { c.components.find((entry) => entry.slug === "step-loader").disposition = "adopted"; }, /step-loader must be candidate/],
-    [(c) => { c.components[0].factoryComponent = "SoftComposer"; }, /status-pill must map to SoftStatusPill/],
+    [(c) => { c.components[0].factoryComponent = "HubAssistantPanel"; }, /status-pill must map to ListFallbackView/],
   ]);
 });

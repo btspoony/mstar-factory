@@ -21,12 +21,12 @@ export const EXPECTED_STATE_RULES = [
 ];
 export const EXPECTED_STATE_IDS = EXPECTED_STATE_RULES.map(([id]) => id);
 export const EXPECTED_COMPONENTS = [
-  ["status-pill", "SoftStatusPill", "adopted"],
+  ["status-pill", "ListFallbackView", "adopted"],
   ["step-loader", "OnboardingView", "candidate"],
-  ["approval-queue", "SoftAttentionQueue", "adopted"],
-  ["decision-prompt", "SoftDecisionPrompt", "adopted"],
-  ["composer", "SoftComposer", "adopted"],
-  ["reasoning-trail", "SoftActivity", "adopted"],
+  ["approval-queue", "ForemanConsole", "adopted"],
+  ["decision-prompt", "L2DecisionCard", "adopted"],
+  ["composer", "HubAssistantPanel", "adopted"],
+  ["reasoning-trail", "NodeInspectorDrawer", "adopted"],
 ];
 export const EXPECTED_PERMISSION_FIELDS = [
   "action",

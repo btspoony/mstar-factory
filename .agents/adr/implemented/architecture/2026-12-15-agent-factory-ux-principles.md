@@ -4,7 +4,7 @@ Status: implemented — the motion and UX research of 2026-12-15 is converted in
 Date: 2026-12-15
 Scope: Interaction and motion principles for every desktop surface that shows work, waiting, blocking, a terminal outcome, progress or a human decision. The record fixes the semantics later surfaces must keep; it does not authorize a new window, runtime, permission model, meter or grant UI.
 Depends on: [Factory Soft design language](2026-12-13-factory-soft-design-language.md) for the pinned source, the adapted patterns and the licence boundary.
-Related: [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) holds Workspace, Canvas, Charts and playful rendering as future directions with their own data gates.
+Related: [Factory work surfaces](../feature/2026-12-13-factory-work-surfaces.md) holds delivered Canvas/timeline/OpenUI surfaces and the gates for deferred Charts and playful directions.
 Research input: the dated motion and UX study under the harness research directory (`.mstar/projects/_default/ux-research/2026-12-15-motion-ux-agent-software-factory.md`, untracked by design). This record keeps its conclusions, not its evidence trail; the study is not a linkable source.
 
 ## Problem
@@ -38,7 +38,7 @@ The pinned DesignMe snapshot (and the public design libraries the study reviewed
 
 ### What this record does not change
 
-Factory Soft stays the only shipped family, dark, with system type and the retained pixel scene. DesignMe remains a pinned source of interaction, shape and state decisions at commit `4af23ba`, never a runtime or an asset source. No animation library, web view, canvas or 3D renderer is introduced into the native shell. Permission Gate, Plan Review, Run Drawer, Trace View, Parallel Agents and similar upstream patterns stay references until the authority or data contract each needs exists; [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md) holds the gates for the larger surfaces.
+Factory Soft stays the only shipped family, dark, with system type and the retained pixel scene. DesignMe remains a pinned source of interaction, shape and state decisions at commit `4af23ba`, never a runtime or an asset source. No animation library, web view, canvas or 3D renderer is introduced into the native shell. Permission Gate, Plan Review, Run Drawer, Trace View, Parallel Agents and similar upstream patterns stay references until the authority or data contract each needs exists; [Factory work surfaces](../feature/2026-12-13-factory-work-surfaces.md) holds the gates for the larger surfaces.
 
 ### Enforced versus reviewed
 

@@ -4,6 +4,8 @@ Status: rejected — Superseded by proposed/architecture/2026-12-24-agents-hub-e
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 The PRD requires "wake on demand, persist, sleep, zero token burn" for two structurally different workloads: unattended single-turn event wakes (cell transitions, gate evidence, patrols) and human-in-the-loop multi-turn conversations (hotline, prototype review, insert orders, retrospective). The previous framing treated `dsh --profile headless` and `dsh --profile sdk` as mutually exclusive lifecycles; the PRD names neither.

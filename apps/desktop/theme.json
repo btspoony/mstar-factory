@@ -29,8 +29,8 @@
       "focus": "#a04c0a",
       "positive": "#09664b",
       "primary-ink": "#ffffff",
-      "zone-bg": "rgba(244,246,250,0.88)",
-      "zone-local": "rgba(255,255,255,0.94)"
+      "zone-bg": "#f4f6fae0",
+      "zone-local": "#fffffff0"
     },
     "dark": {
       "canvas-bg": "#090a0d",
@@ -51,8 +51,8 @@
       "focus": "#ffcb91",
       "positive": "#90e1c5",
       "primary-ink": "#0c1829",
-      "zone-bg": "rgba(16,17,22,0.88)",
-      "zone-local": "rgba(20,22,28,0.94)"
+      "zone-bg": "#101116e0",
+      "zone-local": "#14161cf0"
     }
   }
 }
