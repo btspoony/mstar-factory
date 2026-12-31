@@ -75,9 +75,7 @@ import {
   parseDispatchId,
   parseMstarIntent,
   planIntentRepair,
-  readBaseHead,
   reconcileIntentViews,
-  recordBaseHead,
   recordIntent,
   runIntentOutbox,
   type ForemanIntent,
@@ -283,6 +281,7 @@ interface IntentDispatchContext extends IntentContext {
   readonly workerProfile: WorkerProfile;
   readonly workerName?: string;
   readonly parentAddress?: string;
+  readonly templateName?: string;
   readonly worktreeRequest?: IntentWorktreeRequest;
 }
 
@@ -299,7 +298,7 @@ type IntentDispatchOutcome =
       readonly dispatched: false;
       readonly action: IntentAction;
     }
-  | { readonly ok: false; readonly code: string; readonly intentId?: string };
+  | { readonly ok: false; readonly code: string; readonly intentId?: string; readonly message?: string };
 
 type WorkerHeadVerification =
   | { readonly ok: true }
@@ -333,6 +332,12 @@ interface SingleProcessHubOptions {
   readonly intentCellId?: string;
   /** Working directory for the hub-level chief session; defaults to `appDataPaths(process.dataDir)?.hubState`. */
   readonly chiefCwd?: string;
+  /** Initial model preference for the hub-level chief session. */
+  readonly chiefModel?: ExternalBrainModelPreference | null;
+  /** Dynamic model preference resolver for the hub-level chief session. */
+  readonly resolveChiefModel?: () => ExternalBrainModelPreference | null | undefined;
+  /** Debounce window for external terminal scene refresh events; defaults to 250 ms. */
+  readonly externalSceneRefreshDebounceMs?: number;
   /** Resolves a chief dispatch intent to a target factory; falls back to matching `cell_id` by id or name. */
   readonly resolveChiefDispatchTarget?: (intent: ForemanIntent) => FactoryId | null;
   readonly hubMind?: MindcoreHandlePort | null;
@@ -468,6 +473,8 @@ export interface SingleProcessHub {
   readChiefConversation?(): Promise<ConversationSnapshot | null>;
   cancelChiefTurn?(): Promise<void>;
   setChiefSelectedFactory?(factoryId: FactoryId | null): void;
+  setChiefModel?(model: ExternalBrainModelPreference | null): Promise<boolean>;
+  pendingDecisionCounts?(): { readonly outboxL2: number; readonly mstarView: number };
   reviewChiefCandidate?(
     candidateId: string,
     action: "promote" | "drop",
@@ -571,6 +578,11 @@ export interface SingleProcessHub {
     parentAddress?: string;
   }): Promise<IntentDispatchOutcome>;
   refreshProjectHarnessState?(factoryId?: FactoryId): Promise<void>;
+  getMstarViewBridge?(factoryId: string, repoHandle?: string): MstarViewBridge | null;
+  resolveMstarDeeplink?(
+    factoryId: string,
+    bundleId?: string,
+  ): { readonly deeplinkPath: string; readonly file?: string; readonly repoHandle?: string } | null;
   getHcLabelSyncEnabled?(): boolean;
   setHcLabelSyncEnabled?(enabled: boolean): Promise<boolean>;
 }
@@ -989,6 +1001,40 @@ CREATE INDEX IF NOT EXISTS hub_mind_candidates_pending ON hub_mind_candidates(mi
 `);
 }
 
+function ensureTakeoverSchema(db: LeaseDb): void {
+  db.connection.exec(`
+CREATE TABLE IF NOT EXISTS hub_takeover_keys (
+  takeover_key TEXT PRIMARY KEY,
+  updated_at   INTEGER NOT NULL
+);
+`);
+}
+
+function loadTakeoverKeys(db: LeaseDb): string[] {
+  const rows = db.connection
+    .prepare("SELECT takeover_key FROM hub_takeover_keys")
+    .all() as unknown as { readonly takeover_key: string }[];
+  return rows
+    .map((row) => row.takeover_key)
+    .filter((key) => typeof key === "string" && key.length > 0);
+}
+
+function upsertTakeoverKeys(db: LeaseDb, keys: Iterable<string>, updatedAt: number): void {
+  const stmt = db.connection.prepare(
+    "INSERT OR REPLACE INTO hub_takeover_keys (takeover_key, updated_at) VALUES (?, ?)",
+  );
+  for (const key of keys) {
+    if (key.length > 0) stmt.run(key, updatedAt);
+  }
+}
+
+function deleteTakeoverKeys(db: LeaseDb, keys: Iterable<string>): void {
+  const stmt = db.connection.prepare("DELETE FROM hub_takeover_keys WHERE takeover_key = ?");
+  for (const key of keys) {
+    if (key.length > 0) stmt.run(key);
+  }
+}
+
 function insertHubMindCandidate(
   db: LeaseDb,
   input: {
@@ -1345,6 +1391,7 @@ const TERMINAL_WORKFLOW_STATUSES: Record<string, true> = {
   complete: true,
   closed: true,
   archived: true,
+  stopped: true,
   done: true,
   cancelled: true,
   canceled: true,
@@ -1536,7 +1583,39 @@ interface MstarPendingDecisionInfo {
   readonly bundleId?: string;
   readonly key?: string;
   readonly revision?: string | number;
+  readonly kind?: string;
+  readonly supersedesDecisionId?: string;
+  readonly deeplinkPath?: string;
+  readonly primaryFile?: string;
   readonly options: readonly { readonly id: string; readonly label: string }[];
+}
+
+function deriveMstarDeeplinkPath(bundleId: string | undefined): string | undefined {
+  if (bundleId === undefined) return undefined;
+  for (const root of ["notes", "iterations", "evidence"] as const) {
+    const prefix = `${root}:`;
+    if (!bundleId.startsWith(prefix)) continue;
+    const relPath = bundleId.slice(prefix.length).replace(/^\/+/, "");
+    if (
+      relPath.length === 0 ||
+      relPath.includes("..") ||
+      relPath.includes("\\") ||
+      relPath.includes("?") ||
+      relPath.includes("#")
+    ) {
+      return undefined;
+    }
+    return `/p/${root}/${relPath}`;
+  }
+  return undefined;
+}
+
+function reviewPendingList(review: Record<string, unknown> | null): readonly unknown[] {
+  if (review === null) return [];
+  if (Array.isArray(review.pendingDecisions)) return review.pendingDecisions;
+  if (Array.isArray(review.pending)) return review.pending;
+  if (Array.isArray(review.decisions)) return review.decisions;
+  return [];
 }
 
 function readMstarPendingDecisions(
@@ -1544,23 +1623,58 @@ function readMstarPendingDecisions(
 ): readonly MstarPendingDecisionInfo[] {
   if (snapshot === null) return [];
   const review = asRecord(snapshot.review);
-  if (review === null || !Array.isArray(review.pendingDecisions)) return [];
+  const pendingItems = reviewPendingList(review);
+  if (pendingItems.length === 0) return [];
+  const bundlesById = new Map<string, Record<string, unknown>>();
+  if (review !== null && Array.isArray(review.bundles)) {
+    for (const rawBundle of review.bundles) {
+      const b = asRecord(rawBundle);
+      if (b === null) continue;
+      const bid = typeof b.bundleId === "string" ? nonEmptyText(b.bundleId) : undefined;
+      if (bid !== undefined) bundlesById.set(bid, b);
+    }
+  }
   const out: MstarPendingDecisionInfo[] = [];
-  for (const item of review.pendingDecisions) {
+  for (const item of pendingItems) {
     const rec = asRecord(item);
     if (rec === null) continue;
     const bundleId = typeof rec.bundleId === "string" ? nonEmptyText(rec.bundleId) : undefined;
-    const key = typeof rec.decisionKey === "string" ? nonEmptyText(rec.decisionKey) : undefined;
+    const bundleRec = bundleId !== undefined ? bundlesById.get(bundleId) : undefined;
+    const key =
+      typeof rec.decisionKey === "string"
+        ? nonEmptyText(rec.decisionKey)
+        : typeof rec.key === "string"
+          ? nonEmptyText(rec.key)
+          : undefined;
     const idRaw = typeof rec.id === "string" ? nonEmptyText(rec.id) : undefined;
     const id = idRaw ?? (bundleId !== undefined && key !== undefined ? `${bundleId}::${key}` : undefined);
     if (id === undefined) continue;
-    const revisionRaw = rec.targetRevision;
+    const revisionRaw = rec.targetRevision ?? rec.revision;
     const revision =
       typeof revisionRaw === "string" && revisionRaw.trim() !== ""
         ? revisionRaw.trim()
         : typeof revisionRaw === "number" && Number.isFinite(revisionRaw)
           ? revisionRaw
           : undefined;
+    const kind = typeof rec.kind === "string" ? nonEmptyText(rec.kind) : undefined;
+    const supersedesDecisionId = readPayloadString(rec, [
+      "supersedesDecisionId",
+      "supersedes_decision_id",
+      "supersedes",
+      "activeDecisionId",
+      "latestDecisionId",
+    ]);
+    const deeplinkPath =
+      (typeof rec.deeplinkPath === "string" ? nonEmptyText(rec.deeplinkPath) : undefined) ??
+      (bundleRec !== undefined && typeof bundleRec.deeplinkPath === "string"
+        ? nonEmptyText(bundleRec.deeplinkPath)
+        : undefined) ??
+      deriveMstarDeeplinkPath(bundleId);
+    const primaryFile =
+      (typeof rec.primaryFile === "string" ? nonEmptyText(rec.primaryFile) : undefined) ??
+      (bundleRec !== undefined && typeof bundleRec.primaryFile === "string"
+        ? nonEmptyText(bundleRec.primaryFile)
+        : undefined);
     const options: { id: string; label: string }[] = [];
     if (Array.isArray(rec.options)) {
       for (const opt of rec.options) {
@@ -1581,21 +1695,60 @@ function readMstarPendingDecisions(
       ...(bundleId !== undefined ? { bundleId } : {}),
       ...(key !== undefined ? { key } : {}),
       ...(revision !== undefined ? { revision } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(supersedesDecisionId !== undefined ? { supersedesDecisionId } : {}),
+      ...(deeplinkPath !== undefined ? { deeplinkPath } : {}),
+      ...(primaryFile !== undefined ? { primaryFile } : {}),
       options,
     });
   }
   return out;
 }
 
+function buildMstarDecideParams(input: {
+  readonly bundle: string;
+  readonly key: string;
+  readonly revision: string | number;
+  readonly optionId: string;
+  readonly kind?: string;
+  readonly note?: string;
+  readonly supersedesDecisionId?: string;
+}) {
+  const isLock =
+    input.kind === "lock" ||
+    input.optionId === "lock-direction" ||
+    input.optionId === "request-revision";
+  const isChoice = input.kind === "choice";
+  const action = isLock ? input.optionId : isChoice ? "select" : input.optionId;
+  return {
+    bundle: input.bundle,
+    key: input.key,
+    revision: input.revision,
+    action,
+    ...(!isLock ? { option: input.optionId } : {}),
+    ...(input.note !== undefined ? { note: redact(input.note) } : {}),
+    ...(input.supersedesDecisionId !== undefined
+      ? { supersedes: input.supersedesDecisionId }
+      : {}),
+    humanConfirmed: true,
+    source: "owner_click" as const,
+  };
+}
+
 function countActiveWorkflows(execution: unknown): number {
   const rec = asRecord(execution);
   if (rec === null || rec.available === false) return 0;
-  const workflows = rec.workflows;
-  if (!Array.isArray(workflows)) return 0;
+  const entries = Array.isArray(rec.runs)
+    ? rec.runs
+    : Array.isArray(rec.workflows)
+      ? rec.workflows
+      : null;
+  if (entries === null) return 0;
   let active = 0;
-  for (const item of workflows) {
+  for (const item of entries) {
     const wf = asRecord(item);
     if (wf === null) continue;
+    if (wf.archived !== undefined && wf.archived !== null) continue;
     const status = typeof wf.status === "string" ? wf.status.toLowerCase() : "";
     if (TERMINAL_WORKFLOW_STATUSES[status] !== true) active += 1;
   }
@@ -1615,9 +1768,7 @@ function countPendingBundles(review: unknown): number {
 }
 
 function countPendingDecisions(review: unknown): number {
-  const rec = asRecord(review);
-  if (rec === null || !Array.isArray(rec.pendingDecisions)) return 0;
-  return rec.pendingDecisions.length;
+  return reviewPendingList(asRecord(review)).length;
 }
 
 const ACTOR_TAIL_DEFAULT_LINES = 40;
@@ -1927,6 +2078,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           resolveFactoryForAddress:
             options.hcEvents?.resolveFactoryForAddress ?? ((address) => factoryForAddress(address)),
         });
+  const externalSceneRefreshDebounceMs = Math.max(
+    0,
+    options.externalSceneRefreshDebounceMs ?? 250,
+  );
+  let externalSceneRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingExternalSceneEvent: {
+    readonly kind: "actor_started" | "actor_blocked" | "actor_progressed";
+    readonly actorId: string;
+  } | null = null;
   const externalHcEvents: HcEventConsumer | null =
     eventCoreEnabled && options.externalExchangeCapture !== false
       ? createHcEventConsumer({
@@ -1934,8 +2094,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           unfiltered: true,
           now,
           onEvent: (event) => {
-            if (!isTerminalActivityEvent(event)) return;
             const address = terminalActivityAddress(event);
+            if (address !== null) {
+              const sceneKind = classifyExternalSceneEvent(event);
+              if (sceneKind !== null) scheduleExternalSceneRefresh(sceneKind, address);
+            }
+            if (!isTerminalActivityEvent(event)) return;
             if (address === null) return;
             void captureExternalExchanges(address).catch((cause) => {
               report(`external exchange capture failed for ${address}`, cause);
@@ -1960,6 +2124,8 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let disposePromise: Promise<void> | null = null;
   let chiefSession: ExternalBrainSession | null = null;
   let chiefSessionOpening: Promise<ExternalBrainSession | null> | null = null;
+  let desiredChiefModel: ExternalBrainModelPreference | null | undefined = undefined;
+  let activeChiefModelKey: string | null = null;
   let latestRefusal: SceneRefusalNoticeIR | null = null;
   const recordRefusal = (refusal: {
     readonly code: ExternalBrainRefusalCode;
@@ -1980,50 +2146,99 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
   let chiefSelectedFactoryId: FactoryId | null = null;
   let chiefAbort: AbortController | null = null;
   let mstarViewBridge: MstarViewBridge | null = null;
-  const mstarViewBridgesByFactory = new Map<string, MstarViewBridge>();
+  interface FactoryRepoBridgeEntry {
+    readonly factoryId: string;
+    readonly repoHandle?: string;
+    readonly bridge: MstarViewBridge;
+  }
+  const mstarViewBridges = new Map<string, FactoryRepoBridgeEntry>();
+  const harnessSnapshotsByFactory = new Map<string, Map<string, MstarStatusSnapshot>>();
   const recordedViewDecisions = new Map<string, unknown>();
-  const recordedViewMeta = new Map<
-    string,
-    { readonly bundle: string; readonly key: string; readonly revision: string }
-  >();
-  const resolveFactoryRepoHandle = (factoryIdValue: string): string | undefined => {
+  const bridgeKeyFor = (factoryIdValue: string, repoHandle?: string): string =>
+    repoHandle !== undefined && repoHandle.trim() !== ""
+      ? `${factoryIdValue}::${repoHandle}`
+      : `${factoryIdValue}::__default__`;
+  const boundRepoHandlesForFactory = (factoryIdValue: string): readonly string[] => {
     if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
-      return options.mstarView.repoHandle;
+      return [options.mstarView.repoHandle];
     }
-    const bound = [...mountedRepos.values()]
+    return [...mountedRepos.values()]
       .filter((repo) => repoFactories.get(repo.repoHandle) === factoryIdValue)
       .map((repo) => repo.repoHandle)
       .sort();
-    return bound.length === 1 ? bound[0] : undefined;
   };
-  const factoryRepoAmbiguous = (factoryIdValue: string): boolean => {
-    if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
-      return false;
+  const resolveFactoryRepoHandle = (factoryIdValue: string): string | undefined => {
+    const bound = boundRepoHandlesForFactory(factoryIdValue);
+    return bound.length > 0 ? bound[0] : undefined;
+  };
+  const applyHarnessSnapshot = (
+    factoryIdValue: string,
+    snapshot: MstarStatusSnapshot,
+    repoKey?: string,
+  ): void => {
+    const key = repoKey !== undefined && repoKey.trim() !== "" ? repoKey : "__default__";
+    let perRepo = harnessSnapshotsByFactory.get(factoryIdValue);
+    if (perRepo === undefined) {
+      perRepo = new Map<string, MstarStatusSnapshot>();
+      harnessSnapshotsByFactory.set(factoryIdValue, perRepo);
     }
-    const bound = [...mountedRepos.values()].filter(
-      (repo) => repoFactories.get(repo.repoHandle) === factoryIdValue,
-    );
-    return bound.length > 1;
+    perRepo.set(key, snapshot);
+    let activeWorkflows = 0;
+    let pendingBundleCount = 0;
+    let pendingDecisionCount = 0;
+    let updatedAtMs = snapshot.refreshedAt;
+    let allSnapshot = true;
+    for (const entry of perRepo.values()) {
+      activeWorkflows += countActiveWorkflows(entry.execution);
+      pendingBundleCount += countPendingBundles(entry.review);
+      pendingDecisionCount += countPendingDecisions(entry.review);
+      if (entry.refreshedAt > updatedAtMs) updatedAtMs = entry.refreshedAt;
+      if (entry.source !== "snapshot") allSnapshot = false;
+    }
+    const prev = harnessSummaryByFactory.get(factoryIdValue);
+    const next: SceneHarnessSummaryIR = {
+      activeWorkflows,
+      pendingBundleCount,
+      pendingDecisionCount,
+      updatedAtMs,
+      source: allSnapshot ? "snapshot" : "fallback",
+    };
+    harnessSummaryByFactory.set(factoryIdValue, next);
+    const prevPending = prev?.pendingDecisionCount ?? 0;
+    if (pendingDecisionCount > prevPending) {
+      emitSceneEvent({
+        kind: "decision_requested",
+        occurredAtMs: updatedAtMs,
+        factoryId: factoryIdValue,
+        count: pendingDecisionCount - prevPending,
+        label: "harness decision pending",
+      });
+    }
+    const changed =
+      prev === undefined
+        ? activeWorkflows > 0 || pendingBundleCount > 0 || pendingDecisionCount > 0
+        : prev.activeWorkflows !== next.activeWorkflows ||
+          prev.pendingBundleCount !== next.pendingBundleCount ||
+          prev.pendingDecisionCount !== next.pendingDecisionCount ||
+          prev.source !== next.source;
+    if (changed) {
+      emitSceneEvent({
+        kind: "actor_progressed",
+        occurredAtMs: updatedAtMs,
+        factoryId: factoryIdValue,
+        count: 1,
+        label: "harness summary updated",
+      });
+    }
   };
-  const applyHarnessSnapshot = (factoryIdValue: string, snapshot: MstarStatusSnapshot): void => {
-    if (snapshot.source !== "snapshot") return;
-    harnessSummaryByFactory.set(factoryIdValue, {
-      activeWorkflows: countActiveWorkflows(snapshot.execution),
-      pendingBundleCount: countPendingBundles(snapshot.review),
-      pendingDecisionCount: countPendingDecisions(snapshot.review),
-      updatedAtMs: snapshot.refreshedAt,
-      source: "snapshot",
-    });
-  };
-  const ensureFactoryMstarViewBridge = (factoryIdValue: string): MstarViewBridge | null => {
+  const ensureFactoryMstarViewBridgeForRepo = (
+    factoryIdValue: string,
+    repoHandle?: string,
+  ): FactoryRepoBridgeEntry | null => {
     if (options.mstarView == null) return null;
-    const existing = mstarViewBridgesByFactory.get(factoryIdValue);
+    const key = bridgeKeyFor(factoryIdValue, repoHandle);
+    const existing = mstarViewBridges.get(key);
     if (existing !== undefined) return existing;
-    if (factoryRepoAmbiguous(factoryIdValue)) {
-      report(`mstar view bridge ambiguous for ${factoryIdValue}: multiple bound repos`, "AMBIGUOUS_REPO");
-      return null;
-    }
-    const repoHandle = resolveFactoryRepoHandle(factoryIdValue);
     const isDefaultScope = factoryIdValue === "hub" || factoryIdValue === "global";
     if (repoHandle === undefined && !isDefaultScope) return null;
     const created = createMstarViewBridge({
@@ -2031,35 +2246,144 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       factoryExec,
       now,
       ...(repoHandle !== undefined ? { repoHandle } : {}),
-      resolveRepoHandle: options.mstarView.resolveRepoHandle ?? (() => factoryIdValue === undefined ? undefined : resolveFactoryRepoHandle(factoryIdValue)),
+      resolveRepoHandle:
+        options.mstarView.resolveRepoHandle ??
+        (() => repoHandle ?? resolveFactoryRepoHandle(factoryIdValue)),
       recordedDecisions: recordedViewDecisions,
       onSnapshot: (snapshot) => {
-        applyHarnessSnapshot(factoryIdValue, snapshot);
+        applyHarnessSnapshot(factoryIdValue, snapshot, repoHandle);
         options.mstarView?.onSnapshot?.(snapshot);
       },
     });
-    mstarViewBridgesByFactory.set(factoryIdValue, created);
-    return created;
+    const entry: FactoryRepoBridgeEntry = {
+      factoryId: factoryIdValue,
+      ...(repoHandle !== undefined ? { repoHandle } : {}),
+      bridge: created,
+    };
+    mstarViewBridges.set(key, entry);
+    return entry;
   };
-  /** Exact-factory bridge for decisions; never falls back to another factory's or global bridge. */
-  const activeMstarViewBridge = (factoryIdValue?: string): MstarViewBridge | null => {
+  const ensureFactoryMstarViewBridges = (factoryIdValue: string): readonly FactoryRepoBridgeEntry[] => {
+    if (options.mstarView == null) return [];
+    const handles = boundRepoHandlesForFactory(factoryIdValue);
+    if (handles.length === 0) {
+      const def = ensureFactoryMstarViewBridgeForRepo(factoryIdValue, undefined);
+      return def !== null ? [def] : [];
+    }
+    const entries: FactoryRepoBridgeEntry[] = [];
+    for (const repoHandle of handles) {
+      const entry = ensureFactoryMstarViewBridgeForRepo(factoryIdValue, repoHandle);
+      if (entry !== null) entries.push(entry);
+    }
+    return entries;
+  };
+  const ensureFactoryMstarViewBridge = (
+    factoryIdValue: string,
+    repoHandle?: string,
+  ): MstarViewBridge | null => {
+    if (options.mstarView == null) return null;
+    if (repoHandle !== undefined && repoHandle.trim() !== "") {
+      return ensureFactoryMstarViewBridgeForRepo(factoryIdValue, repoHandle)?.bridge ?? null;
+    }
+    return ensureFactoryMstarViewBridges(factoryIdValue)[0]?.bridge ?? null;
+  };
+  /** Exact-factory (and optional repo) bridge for decisions; never guesses across factories. */
+  const activeMstarViewBridge = (
+    factoryIdValue?: string,
+    repoHandle?: string,
+  ): MstarViewBridge | null => {
     if (options.mstarView == null) return null;
     if (factoryIdValue !== undefined) {
-      return ensureFactoryMstarViewBridge(factoryIdValue);
+      return ensureFactoryMstarViewBridge(factoryIdValue, repoHandle);
     }
     if (mstarViewBridge !== null) return mstarViewBridge;
-    for (const bridge of mstarViewBridgesByFactory.values()) {
-      if (bridge.lastSnapshot() !== null) return bridge;
+    for (const entry of mstarViewBridges.values()) {
+      if (entry.bridge.lastSnapshot() !== null) return entry.bridge;
     }
     return ensureMstarViewBridge() ?? ensureFactoryMstarViewBridge("hub");
   };
-  const activeViewBridges = (): readonly { readonly bridge: MstarViewBridge; readonly factoryId?: string }[] => {
-    const entries: { bridge: MstarViewBridge; factoryId?: string }[] = [];
+  const activeViewBridges = (): readonly {
+    readonly bridge: MstarViewBridge;
+    readonly factoryId?: string;
+    readonly repoHandle?: string;
+  }[] => {
+    const entries: { bridge: MstarViewBridge; factoryId?: string; repoHandle?: string }[] = [];
     if (mstarViewBridge !== null) entries.push({ bridge: mstarViewBridge });
-    for (const [factoryIdValue, bridge] of mstarViewBridgesByFactory) {
-      entries.push({ bridge, factoryId: factoryIdValue });
+    for (const entry of mstarViewBridges.values()) {
+      entries.push({
+        bridge: entry.bridge,
+        factoryId: entry.factoryId,
+        ...(entry.repoHandle !== undefined ? { repoHandle: entry.repoHandle } : {}),
+      });
     }
     return entries;
+  };
+  const resolveMstarDeeplink = (
+    factoryIdValue: string,
+    bundleId?: string,
+  ): { readonly deeplinkPath: string; readonly file?: string; readonly repoHandle?: string } | null => {
+    const candidates = [...mstarViewBridges.values()].filter(
+      (entry) => entry.factoryId === factoryIdValue,
+    );
+    const list: readonly { readonly bridge: MstarViewBridge; readonly repoHandle?: string }[] =
+      candidates.length > 0
+        ? candidates
+        : mstarViewBridge !== null
+          ? [{ bridge: mstarViewBridge }]
+          : [];
+    for (const entry of list) {
+      const review = asRecord(entry.bridge.lastSnapshot()?.review);
+      const bundles = review !== null && Array.isArray(review.bundles) ? review.bundles : [];
+      let matched: Record<string, unknown> | undefined;
+      if (bundleId !== undefined) {
+        for (const raw of bundles) {
+          const b = asRecord(raw);
+          if (b !== null && b.bundleId === bundleId) {
+            matched = b;
+            break;
+          }
+        }
+      } else {
+        for (const raw of bundles) {
+          const b = asRecord(raw);
+          if (b !== null && typeof b.pendingCount === "number" && b.pendingCount > 0) {
+            matched = b;
+            break;
+          }
+        }
+        if (matched === undefined && bundles.length > 0) {
+          matched = asRecord(bundles[0]) ?? undefined;
+        }
+      }
+      if (matched !== undefined) {
+        const matchedBundleId =
+          typeof matched.bundleId === "string" ? nonEmptyText(matched.bundleId) : bundleId;
+        const deeplinkPath =
+          (typeof matched.deeplinkPath === "string"
+            ? nonEmptyText(matched.deeplinkPath)
+            : undefined) ?? deriveMstarDeeplinkPath(matchedBundleId);
+        if (deeplinkPath !== undefined) {
+          const file =
+            typeof matched.primaryFile === "string"
+              ? nonEmptyText(matched.primaryFile)
+              : undefined;
+          return {
+            deeplinkPath,
+            ...(file !== undefined ? { file } : {}),
+            ...(entry.repoHandle !== undefined ? { repoHandle: entry.repoHandle } : {}),
+          };
+        }
+      }
+    }
+    const derived = deriveMstarDeeplinkPath(bundleId);
+    if (derived !== undefined) {
+      const repoHandle = candidates.length === 1 ? candidates[0]!.repoHandle : undefined;
+      return {
+        deeplinkPath: derived,
+        ...(repoHandle !== undefined ? { repoHandle } : {}),
+      };
+    }
+    return null;
   };
   const resolveMstarViewRepoHandle = (): string | undefined => {
     if (options.mstarView?.repoHandle !== undefined && options.mstarView.repoHandle.trim() !== "") {
@@ -2782,6 +3106,85 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  function classifyExternalSceneEvent(
+    event: Readonly<Record<string, unknown>>,
+  ): "actor_started" | "actor_blocked" | "actor_progressed" | null {
+    let candidate: Readonly<Record<string, unknown>> = event;
+    const method = typeof event.method === "string" ? event.method.trim().toLowerCase() : "";
+    if (method === "snapshot" || method === "heartbeat") return null;
+    if (
+      method === "event" &&
+      typeof event.params === "object" &&
+      event.params !== null &&
+      !Array.isArray(event.params)
+    ) {
+      candidate = event.params as Readonly<Record<string, unknown>>;
+    }
+    let rawType = "";
+    for (const key of ["type", "event", "eventType", "kind"] as const) {
+      const value = candidate[key];
+      if (typeof value === "string" && value.trim().length > 0) {
+        rawType = value.trim().toLowerCase();
+        break;
+      }
+    }
+    if (rawType.length === 0 || rawType === "snapshot" || rawType === "heartbeat") return null;
+    const statusText =
+      typeof candidate.status === "string"
+        ? candidate.status.trim().toLowerCase()
+        : typeof candidate.state === "string"
+          ? candidate.state.trim().toLowerCase()
+          : "";
+    if (
+      /start|create|spawn|open|restart|launch/.test(rawType) ||
+      statusText === "started" ||
+      statusText === "starting"
+    ) {
+      return "actor_started";
+    }
+    if (
+      /block|fail|error|attention|wait/.test(rawType) ||
+      statusText === "blocked" ||
+      statusText === "failed" ||
+      statusText === "waiting" ||
+      statusText === "error"
+    ) {
+      return "actor_blocked";
+    }
+    if (/exit|finish|close|status|turn|remove|title|label|activity|stop|kill/.test(rawType)) {
+      return "actor_progressed";
+    }
+    return null;
+  }
+
+  function scheduleExternalSceneRefresh(
+    kind: "actor_started" | "actor_blocked" | "actor_progressed",
+    actorId: string,
+  ): void {
+    if (disposed) return;
+    if (
+      pendingExternalSceneEvent === null ||
+      kind === "actor_blocked" ||
+      (kind === "actor_started" && pendingExternalSceneEvent.kind === "actor_progressed")
+    ) {
+      pendingExternalSceneEvent = { kind, actorId };
+    }
+    if (externalSceneRefreshTimer !== null) {
+      clearTimeout(externalSceneRefreshTimer);
+    }
+    externalSceneRefreshTimer = setTimeout(() => {
+      externalSceneRefreshTimer = null;
+      const pending = pendingExternalSceneEvent;
+      pendingExternalSceneEvent = null;
+      if (disposed || pending === null) return;
+      emitSceneEvent({
+        kind: pending.kind,
+        occurredAtMs: now(),
+        actorId: pending.actorId,
+      });
+    }, externalSceneRefreshDebounceMs);
+  }
+
   function terminalActivityAddress(event: Readonly<Record<string, unknown>>): string | null {
     let candidate: Readonly<Record<string, unknown>> = event;
     const method = typeof event.method === "string" ? event.method.trim().toLowerCase() : "";
@@ -3227,13 +3630,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     if (disposed || watchPump !== null) return;
     watchPump = (async () => {
       try {
-        for (const { bridge, factoryId: bridgeFactoryId } of activeViewBridges()) {
+        for (const { bridge, factoryId: bridgeFactoryId, repoHandle: bridgeRepoHandle } of activeViewBridges()) {
           if (disposed) return;
           const drained = await bridge.drainWatch();
           if (drained.changedPaths.length === 0 && !drained.refreshed) continue;
           const snapshot = bridge.lastSnapshot();
           if (snapshot !== null && bridgeFactoryId !== undefined) {
-            applyHarnessSnapshot(bridgeFactoryId, snapshot);
+            applyHarnessSnapshot(bridgeFactoryId, snapshot, bridgeRepoHandle);
           }
         }
       } catch (cause) {
@@ -3411,6 +3814,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     if (persisted.length === 0) return;
     const liveByDispatch = new Map<string, string>();
     const liveByFactory = new Map<string, string>();
+    const liveRepoByDispatch = new Map<string, string>();
     const listAll = factoryExec.listAllHcTerminals;
     if (typeof listAll === "function") {
       try {
@@ -3430,7 +3834,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
               }
             }
             const dispatchId = nonEmptyText(labels.dispatch_id);
-            if (dispatchId !== undefined) liveByDispatch.set(dispatchId, terminal.address);
+            if (dispatchId !== undefined) {
+              liveByDispatch.set(dispatchId, terminal.address);
+              const repoHint = nonEmptyText(labels.repo_handle) ?? nonEmptyText(labels.repoHandle);
+              if (repoHint !== undefined) liveRepoByDispatch.set(dispatchId, repoHint);
+            }
             const factoryLabel = nonEmptyText(labels.factory_id);
             if (
               dispatchId === undefined &&
@@ -3450,51 +3858,69 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       if (disposed) return;
       const matchedAddress = liveByDispatch.get(row.dispatchId) ?? liveByFactory.get(row.factoryId);
       const workerAddress = matchedAddress ?? row.workerAddress ?? undefined;
-      let repoHandle: string | undefined;
+      const candidateHandles: string[] = [];
+      const addCandidate = (value: string | undefined): void => {
+        if (value !== undefined && !candidateHandles.includes(value)) {
+          candidateHandles.push(value);
+        }
+      };
+      addCandidate(liveRepoByDispatch.get(row.dispatchId));
       try {
-        repoHandle = listRepoMounts(handle, row.factoryId)[0]?.repoHandle;
+        for (const mount of listRepoMounts(handle, row.factoryId)) {
+          addCandidate(mount.repoHandle);
+        }
       } catch (cause) {
         report("tracked dispatch recovery repo lookup failed", cause);
       }
-      if (repoHandle === undefined) {
-        for (const [candidate, bound] of repoFactories) {
-          if (bound === row.factoryId) {
-            repoHandle = candidate;
-            break;
-          }
-        }
+      for (const [candidate, bound] of repoFactories) {
+        if (bound === row.factoryId) addCandidate(candidate);
       }
-      if (repoHandle === undefined) {
+      if (candidateHandles.length === 0) {
         report(`tracked dispatch recovery skipped for ${row.dispatchId}: no mounted repo`, row.factoryId);
         continue;
       }
       const parsedDispatch = parseDispatchId(row.dispatchId);
       const cellId = parsedDispatch.kind === "legacy" ? "main" : parsedDispatch.cellId;
-      try {
-        const opened = await factoryExec.openWorktree({
-          repoHandle,
-          factoryId: row.factoryId,
-          cellId,
-        });
-        if (!opened.ok) {
-          report(`tracked dispatch recovery openWorktree refused for ${row.dispatchId}`, opened.code);
-          continue;
+      let openedWorktree: WorktreeInfo | null = null;
+      let lastRefusalCode: FactoryExecCode | null = null;
+      for (const repoHandle of candidateHandles) {
+        try {
+          const opened = await factoryExec.openWorktree({
+            repoHandle,
+            factoryId: row.factoryId,
+            cellId,
+          });
+          if (opened.ok) {
+            openedWorktree = opened.value;
+            break;
+          }
+          lastRefusalCode = opened.code;
+        } catch (cause) {
+          report(`tracked dispatch recovery openWorktree failed for ${row.dispatchId}`, cause);
         }
+      }
+      if (openedWorktree === null) {
+        if (lastRefusalCode !== null) {
+          report(`tracked dispatch recovery openWorktree refused for ${row.dispatchId}`, lastRefusalCode);
+        }
+        continue;
+      }
+      try {
         upsertTrackedDispatch(handle, {
           dispatchId: row.dispatchId,
           factoryId: row.factoryId,
-          worktreeHandle: opened.value.worktreeHandle,
+          worktreeHandle: openedWorktree.worktreeHandle,
           workerAddress: workerAddress ?? null,
           now: row.createdAt,
         });
         trackedDispatches.set(row.dispatchId, {
           factoryId: row.factoryId,
           dispatchId: row.dispatchId,
-          worktreeHandle: opened.value.worktreeHandle,
+          worktreeHandle: openedWorktree.worktreeHandle,
           ...(workerAddress !== undefined ? { workerAddress } : {}),
         });
       } catch (cause) {
-        report(`tracked dispatch recovery openWorktree failed for ${row.dispatchId}`, cause);
+        report(`tracked dispatch recovery persist failed for ${row.dispatchId}`, cause);
       }
     }
   };
@@ -3552,6 +3978,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
       ensureHandoffHeaderSchema(opened);
       ensureCanvasSurfaceSchema(opened);
       ensureActorCollabSchema(opened);
+      ensureTakeoverSchema(opened);
+      for (const key of loadTakeoverKeys(opened)) {
+        takingOverKeys.add(key);
+      }
       hcLabelSyncEnabled = isHcLabelSyncEnabled(
         await readPreferences(resolveDataDir(), options.preferencesIo),
       );
@@ -3780,6 +4210,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           report("hc events stop failed", cause);
         }
       }
+      if (externalSceneRefreshTimer !== null) {
+        clearTimeout(externalSceneRefreshTimer);
+        externalSceneRefreshTimer = null;
+      }
+      pendingExternalSceneEvent = null;
       if (externalHcEvents !== null) {
         try {
           await externalHcEvents.stop();
@@ -3803,14 +4238,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
         mstarViewBridge = null;
       }
-      for (const [factoryIdValue, bridge] of [...mstarViewBridgesByFactory.entries()]) {
-        mstarViewBridgesByFactory.delete(factoryIdValue);
+      for (const [key, entry] of [...mstarViewBridges.entries()]) {
+        mstarViewBridges.delete(key);
         try {
-          await bridge.dispose();
+          await entry.bridge.dispose();
         } catch (cause) {
-          report(`mstar view bridge dispose failed for ${factoryIdValue}`, cause);
+          report(`mstar view bridge dispose failed for ${key}`, cause);
         }
       }
+      harnessSnapshotsByFactory.clear();
       try {
         await scheduler.drain();
       } catch (cause) {
@@ -3871,6 +4307,61 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     return disposePromise;
   };
 
+  const SUPPORTED_DIRECT_ENGINES_TEXT = "codex、claude、opencode、dsh、pi、omp";
+  const UNSUPPORTED_WORKER_PROFILE_MESSAGE =
+    `当前引擎不支持直接派活。支持直派的引擎：${SUPPORTED_DIRECT_ENGINES_TEXT}；也可在「团队分工」配置驱动引擎或 Herdr .md 模板后再试。`;
+
+  const loadStoredTemplates = async (): Promise<readonly WorkTemplate[]> =>
+    (options.readWorkTemplates
+      ? await options.readWorkTemplates()
+      : await readWorkTemplatesFile(
+          options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
+        )) ?? [];
+
+  const resolveTemplateDispatchFallback = async (): Promise<{
+    readonly workerProfile: WorkerProfile;
+    readonly templateName?: string;
+  } | null> => {
+    let templates: readonly WorkTemplate[];
+    try {
+      templates = await loadStoredTemplates();
+    } catch {
+      return null;
+    }
+    for (const item of templates) {
+      const explicitTemplateName = nonEmptyText(item.templateName);
+      if (explicitTemplateName !== undefined) {
+        const candidate = item.roleEngines.foreman ?? item.defaultEngine;
+        return {
+          workerProfile: isWorkerProfile(candidate) ? candidate : "omp",
+          templateName: explicitTemplateName,
+        };
+      }
+      const foremanEngine = item.roleEngines.foreman;
+      if (isWorkerProfile(foremanEngine)) {
+        return { workerProfile: foremanEngine };
+      }
+    }
+    return null;
+  };
+
+  const matchRepoFromTask = (
+    candidates: readonly AttachedRepo[],
+    task: string,
+  ): AttachedRepo | null => {
+    const haystack = task.toLowerCase();
+    if (haystack.trim().length === 0) return null;
+    const matches = candidates.filter((repo) => {
+      const display = repo.displayName.trim().toLowerCase();
+      const handle = repo.repoHandle.trim().toLowerCase();
+      return (
+        (display.length > 0 && haystack.includes(display)) ||
+        (handle.length > 0 && haystack.includes(handle))
+      );
+    });
+    return matches.length === 1 ? (matches[0] ?? null) : null;
+  };
+
   const dispatchIntent = async (
     factoryIdValue: FactoryId,
     context: IntentDispatchContext,
@@ -3882,6 +4373,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     ensureIntentTables(handle);
     const localContext: IntentContext = { ...context, factoryId: factoryIdValue };
     let dispatchFailure: FactoryExecCode | null = null;
+    let dispatchFailureMessage: string | undefined;
     const fail = (code: FactoryExecCode): IntentReceipt => {
       dispatchFailure = code;
       return { ok: false, code };
@@ -3921,7 +4413,10 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         }
       };
       try {
-        if (!isWorkerProfile(context.workerProfile)) return fail("WORKER_PROFILE_UNSUPPORTED");
+        if (!isWorkerProfile(context.workerProfile)) {
+          dispatchFailureMessage = UNSUPPORTED_WORKER_PROFILE_MESSAGE;
+          return fail("WORKER_PROFILE_UNSUPPORTED");
+        }
         const requested = context.worktreeRequest;
         let repoHandle = context.repoHandle ?? requested?.repoHandle;
         if (repoHandle === undefined) {
@@ -3929,8 +4424,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           const boundCandidates = mounted.filter(
             (repo) => repoFactories.get(repo.repoHandle) === ctx.factoryId,
           );
-          if (boundCandidates.length > 1) return fail("INVALID_INPUT");
-          if (boundCandidates.length === 1) {
+          if (boundCandidates.length > 1) {
+            const matched = matchRepoFromTask(boundCandidates, intent.task);
+            if (matched !== null) {
+              repoHandle = matched.repoHandle;
+            } else {
+              const names = boundCandidates
+                .map((repo) => repo.displayName || repo.repoHandle)
+                .join("、");
+              dispatchFailureMessage = `当前工厂挂载了多个仓库（${names}），请在指令中明确指定目标仓库后再派活。`;
+              return fail("INVALID_INPUT");
+            }
+          } else if (boundCandidates.length === 1) {
             repoHandle = boundCandidates[0]!.repoHandle;
           } else {
             const unboundCandidates = mounted.filter((repo) => {
@@ -3939,8 +4444,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             });
             if (unboundCandidates.length === 0) return fail("REPO_NOT_ATTACHED");
             // Guessing among several unbound repositories could target the wrong one.
-            if (unboundCandidates.length > 1) return fail("INVALID_INPUT");
-            repoHandle = unboundCandidates[0]!.repoHandle;
+            if (unboundCandidates.length > 1) {
+              const matched = matchRepoFromTask(unboundCandidates, intent.task);
+              if (matched !== null) {
+                repoHandle = matched.repoHandle;
+              } else {
+                const names = unboundCandidates
+                  .map((repo) => repo.displayName || repo.repoHandle)
+                  .join("、");
+                dispatchFailureMessage = `当前有多个未绑定仓库（${names}），请在指令中明确指定目标仓库后再派活。`;
+                return fail("INVALID_INPUT");
+              }
+            } else {
+              repoHandle = unboundCandidates[0]!.repoHandle;
+            }
           }
         }
         const baseRef = context.baseRef ?? requested?.baseRef;
@@ -3959,24 +4476,28 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           await cleanup();
           return fail(head.code);
         }
-        recordBaseHead(handle, {
-          factoryId: ctx.factoryId,
-          cellId: ctx.cellId,
-          dispatchId: ctx.dispatchId,
-          baseHead: head.value.head,
-          now: now(),
-        });
         const worktreeHandle = created.worktreeHandle;
-        const storedTemplates =
-          (options.readWorkTemplates
-            ? await options.readWorkTemplates()
-            : await readWorkTemplatesFile(
-                options.workTemplatesPath ?? appDataPaths(process.dataDir)?.workTemplates ?? "",
-              )) ?? [];
-        const templates: readonly WorkTemplate[] =
-          storedTemplates.length > 0 ? storedTemplates : [DEFAULT_WORK_TEMPLATE];
-        const template =
-          templates.find((item) => item.templateName === undefined) ?? templates[0] ?? DEFAULT_WORK_TEMPLATE;
+        const storedTemplates = await loadStoredTemplates();
+        const hasStoredTemplates = storedTemplates.length > 0;
+        const defaultTemplateForProfile: WorkTemplate = {
+          ...DEFAULT_WORK_TEMPLATE,
+          defaultEngine: context.workerProfile,
+          roleEngines: {
+            ...DEFAULT_WORK_TEMPLATE.roleEngines,
+            foreman: context.workerProfile,
+          },
+        };
+        const requestedTemplateName = nonEmptyText(context.templateName);
+        const template: WorkTemplate = hasStoredTemplates
+          ? requestedTemplateName !== undefined
+            ? (storedTemplates.find(
+                (item) =>
+                  item.templateName === requestedTemplateName ||
+                  item.name === requestedTemplateName ||
+                  item.id === requestedTemplateName,
+              ) ?? storedTemplates[0] ?? defaultTemplateForProfile)
+            : (storedTemplates[0] ?? defaultTemplateForProfile)
+          : defaultTemplateForProfile;
 
         let binding: {
           readonly authorityRoot: string;
@@ -4034,6 +4555,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             {
               ...(context.workerName !== undefined ? { name: context.workerName } : {}),
               ...(context.parentAddress !== undefined ? { parentAddress: context.parentAddress } : {}),
+              ...(hasStoredTemplates ? {} : { engine: context.workerProfile }),
               principalId: binding.principalId,
               orderId: ctx.orderId,
               cellId: ctx.cellId,
@@ -4143,6 +4665,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         ok: false,
         code: result.code,
         ...(result.intentId !== undefined ? { intentId: result.intentId } : {}),
+        ...(dispatchFailureMessage !== undefined ? { message: dispatchFailureMessage } : {}),
       };
     }
     if (result.intent.action !== "dispatch") {
@@ -4184,10 +4707,18 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         applyIntentReceipt(handle, intentId, { ok: true, now: now() });
         return;
       }
-      const context = options.intentContext?.(factoryIdValue, ids) ?? null;
-      if (context === null) {
-        onAlarm("WORKER_PROFILE_UNSUPPORTED", factoryIdValue);
-        return;
+      let context = options.intentContext?.(factoryIdValue, ids) ?? null;
+      if (context === null || !isWorkerProfile(context.workerProfile)) {
+        const fallback = await resolveTemplateDispatchFallback();
+        if (fallback === null) {
+          onAlarm("WORKER_PROFILE_UNSUPPORTED", factoryIdValue);
+          return;
+        }
+        context = {
+          ...(context ?? ids),
+          workerProfile: fallback.workerProfile,
+          ...(fallback.templateName !== undefined ? { templateName: fallback.templateName } : {}),
+        };
       }
       await dispatchIntent(factoryIdValue, context, reply);
     } catch (cause) {
@@ -4196,14 +4727,56 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
   };
 
+  const modelPreferenceKey = (model: ExternalBrainModelPreference | null | undefined): string => {
+    if (model == null) return "";
+    return `${model.provider ?? ""}\u0000${model.modelId}\u0000${model.reasoningEffort ?? ""}`;
+  };
+
+  const resolveDesiredChiefModel = (): ExternalBrainModelPreference | null => {
+    if (desiredChiefModel !== undefined) return desiredChiefModel;
+    const resolved = options.resolveChiefModel?.();
+    if (resolved !== undefined) return resolved;
+    if (options.chiefModel !== undefined) return options.chiefModel;
+    return options.sessionRequest?.("hub" as FactoryId)?.model ?? null;
+  };
+
   const ensureChiefSession = (): Promise<ExternalBrainSession | null> => {
-    if (chiefSession !== null) return Promise.resolve(chiefSession);
+    const requestedModel = resolveDesiredChiefModel();
+    const requestedKey = modelPreferenceKey(requestedModel);
+    if (chiefSession !== null) {
+      if (activeChiefModelKey === null || activeChiefModelKey === requestedKey || chiefTurn !== null) {
+        return Promise.resolve(chiefSession);
+      }
+    }
     if (chiefSessionOpening !== null) return chiefSessionOpening;
     const brainPort = port;
     if (brainPort === null) return Promise.resolve(null);
     const cwd = options.chiefCwd ?? appDataPaths(process.dataDir)?.hubState ?? null;
+    const existing = chiefSession;
     const opening = (async (): Promise<ExternalBrainSession | null> => {
-      const opened = await brainPort.openSession({ target, ...(cwd !== null ? { cwd } : {}) });
+      if (existing !== null) {
+        if (requestedModel !== null && typeof existing.setModel === "function") {
+          const switched = await existing.setModel(requestedModel).catch(() => null);
+          if (switched !== null && switched.ok) {
+            activeChiefModelKey = requestedKey;
+            return existing;
+          }
+        }
+        if (chiefSession === existing) {
+          chiefSession = null;
+          activeChiefModelKey = null;
+        }
+        try {
+          await existing.close();
+        } catch (cause) {
+          report("chief session close failed", cause);
+        }
+      }
+      const opened = await brainPort.openSession({
+        target,
+        ...(cwd !== null ? { cwd } : {}),
+        ...(requestedModel !== null ? { model: requestedModel } : {}),
+      });
       if (!opened.ok) {
         report("hub chief session open failed", opened.code);
         return null;
@@ -4217,6 +4790,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         return null;
       }
       chiefSession = opened.value;
+      activeChiefModelKey = requestedKey;
       return opened.value;
     })();
     chiefSessionOpening = opening;
@@ -4225,6 +4799,78 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     };
     void opening.then(clearOpening, clearOpening);
     return opening;
+  };
+
+  const setChiefModel = async (model: ExternalBrainModelPreference | null): Promise<boolean> => {
+    desiredChiefModel = model;
+    const nextKey = modelPreferenceKey(model);
+    const current = chiefSession;
+    if (current === null) {
+      activeChiefModelKey = null;
+      return true;
+    }
+    if (activeChiefModelKey === nextKey) return true;
+    if (chiefInFlight || chiefTurn !== null) {
+      // Defer switching until the active chief turn settles.
+      return true;
+    }
+    if (model !== null && typeof current.setModel === "function") {
+      try {
+        const switched = await current.setModel(model);
+        if (switched.ok) {
+          activeChiefModelKey = nextKey;
+          return true;
+        }
+      } catch (cause) {
+        report("chief session setModel failed", cause);
+      }
+    }
+    if (chiefSession === current) {
+      chiefSession = null;
+      activeChiefModelKey = null;
+    }
+    try {
+      await current.close();
+    } catch (cause) {
+      report("chief session close failed", cause);
+    }
+    return true;
+  };
+
+  const pendingDecisionCounts = (): { readonly outboxL2: number; readonly mstarView: number } => {
+    const outboxIds = new Set<string>();
+    let outboxL2 = 0;
+    const handle = db;
+    if (handle !== null) {
+      try {
+        for (const card of listUnacknowledgedOutboxCards(handle, 200)) {
+          outboxIds.add(card.cardId);
+          outboxL2 += 1;
+        }
+      } catch {
+        // Degrade gracefully if the store is unavailable.
+      }
+    }
+    let mstarView = 0;
+    const pendingViewKeys = new Set<string>();
+    try {
+      for (const { bridge, factoryId: bridgeFactoryId } of activeViewBridges()) {
+        try {
+          for (const item of readMstarPendingDecisions(bridge.lastSnapshot())) {
+            const viewKey = `${bridgeFactoryId ?? ""}::${item.id}`;
+            if (pendingViewKeys.has(viewKey)) continue;
+            pendingViewKeys.add(viewKey);
+            if (outboxIds.has(item.id)) continue;
+            mstarView += 1;
+          }
+        } catch {
+          // Keep counting decisions from remaining bridges.
+        }
+      }
+    } catch {
+      // Degrade gracefully if bridges are unavailable.
+    }
+    return { outboxL2, mstarView };
   };
 
   const runChiefTurn = async (
@@ -4347,12 +4993,20 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           onAlarm("CHIEF_DISPATCH_UNRESOLVED");
           return;
         }
-        const context =
-          options.intentContext?.(resolvedFactory, nextIntentContext(resolvedFactory)) ?? null;
-        if (context === null) {
-          appendForeman(replyText);
-          onAlarm("CHIEF_DISPATCH_UNRESOLVED", resolvedFactory);
-          return;
+        const ids = nextIntentContext(resolvedFactory);
+        let context = options.intentContext?.(resolvedFactory, ids) ?? null;
+        if (context === null || !isWorkerProfile(context.workerProfile)) {
+          const fallback = await resolveTemplateDispatchFallback();
+          if (fallback === null) {
+            appendForeman(UNSUPPORTED_WORKER_PROFILE_MESSAGE);
+            onAlarm("WORKER_PROFILE_UNSUPPORTED", resolvedFactory);
+            return;
+          }
+          context = {
+            ...(context ?? ids),
+            workerProfile: fallback.workerProfile,
+            ...(fallback.templateName !== undefined ? { templateName: fallback.templateName } : {}),
+          };
         }
         // The chief's cell_id names the factory; the worktree cell stays a single segment.
         const dispatchReply = [
@@ -4367,7 +5021,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         ].join("\n");
         const dispatched = await dispatchIntent(resolvedFactory, context, dispatchReply);
         appendForeman(
-          dispatched.ok ? replyText : `派活失败（${dispatched.code}），任务未送达。`,
+          dispatched.ok
+            ? replyText
+            : (dispatched.message ?? `派活失败（${dispatched.code}），任务未送达。`),
         );
       } catch (cause) {
         appendForeman(replyText);
@@ -4509,15 +5165,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
 
   const verifyWorkerHead = async (
     worktreeHandle: string,
-    dispatchId: string,
+    _dispatchId: string,
   ): Promise<WorkerHeadVerification> => {
     await ready;
-    const handle = db;
-    if (handle === null) return { ok: false, code: "IO_FAILED" };
     const head = await factoryExec.worktreeHead(worktreeHandle);
     if (!head.ok) return { ok: false, code: head.code };
-    const record = readBaseHead(handle, dispatchId);
-    if (record === null) return { ok: false, code: "IO_FAILED" };
     // mstar-harness orchestrator commits are expected; commit gating lives in the harness.
     return { ok: true };
   };
@@ -5263,16 +5915,22 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     for (const targetId of targetIds) {
       if (disposed) return;
-      const bridge = ensureFactoryMstarViewBridge(targetId);
-      if (bridge === null) continue;
-      try {
-        const refreshed = await bridge.refresh();
-        await bridge.attachWatch();
-        if (!refreshed.ok) continue;
-        applyHarnessSnapshot(targetId, refreshed.snapshot);
-        startWatchPump();
-      } catch (cause) {
-        report(`harness state refresh failed for ${targetId}`, cause);
+      const entries = ensureFactoryMstarViewBridges(targetId);
+      if (entries.length === 0) continue;
+      for (const entry of entries) {
+        if (disposed) return;
+        try {
+          const refreshed = await entry.bridge.refresh();
+          await entry.bridge.attachWatch();
+          if (!refreshed.ok) continue;
+          applyHarnessSnapshot(targetId, refreshed.snapshot, entry.repoHandle);
+          startWatchPump();
+        } catch (cause) {
+          report(
+            `harness state refresh failed for ${targetId}${entry.repoHandle !== undefined ? `:${entry.repoHandle}` : ""}`,
+            cause,
+          );
+        }
       }
     }
   }
@@ -5323,13 +5981,30 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     }
     const ids = nextIntentContext(input.factoryId);
     const base = options.intentContext?.(input.factoryId, ids) ?? null;
-    if (options.intentContext !== undefined && base === null) {
-      onAlarm("WORKER_PROFILE_UNSUPPORTED", input.factoryId);
-      return { ok: false, code: "WORKER_PROFILE_UNSUPPORTED" };
+    let resolvedProfile: WorkerProfile;
+    let resolvedTemplateName: string | undefined;
+    if (base !== null && isWorkerProfile(base.workerProfile)) {
+      resolvedProfile = base.workerProfile;
+      resolvedTemplateName = base.templateName;
+    } else if (options.intentContext === undefined) {
+      resolvedProfile = "omp";
+    } else {
+      const fallback = await resolveTemplateDispatchFallback();
+      if (fallback === null) {
+        onAlarm("WORKER_PROFILE_UNSUPPORTED", input.factoryId);
+        return {
+          ok: false,
+          code: "WORKER_PROFILE_UNSUPPORTED",
+          message: UNSUPPORTED_WORKER_PROFILE_MESSAGE,
+        };
+      }
+      resolvedProfile = fallback.workerProfile;
+      resolvedTemplateName = fallback.templateName;
     }
     const context: IntentDispatchContext = {
       ...(base ?? ids),
-      workerProfile: base?.workerProfile ?? "omp",
+      workerProfile: resolvedProfile,
+      ...(resolvedTemplateName !== undefined ? { templateName: resolvedTemplateName } : {}),
       ...(input.repoHandle !== undefined ? { repoHandle: input.repoHandle } : {}),
       ...(input.name !== undefined ? { workerName: input.name } : {}),
       ...(input.parentAddress !== undefined ? { parentAddress: input.parentAddress } : {}),
@@ -5353,6 +6028,12 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     readonly key?: string;
     readonly revision?: string | number;
     readonly factoryId?: string;
+    readonly repoHandle?: string;
+    readonly kind?: string;
+    readonly supersedesDecisionId?: string;
+    readonly viewRequired: boolean;
+    readonly viewSettled: boolean;
+    readonly deliveredToOrche: boolean;
     readonly title: string;
   }
   const decisionMetadata = new Map<string, DecisionMetadata>();
@@ -5393,6 +6074,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     let targetAlias: string | undefined;
     let targetActorId = nonEmptyText(input.targetActorId);
     let viewFailure: { readonly code: string; readonly message: string } | null = null;
+    let activeMeta: DecisionMetadata | undefined;
     const priorMeta = decisionMetadata.get(decisionId);
     try {
       if (input.source === "outbox") {
@@ -5403,96 +6085,143 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           if (priorMeta === undefined || priorMeta.source !== "outbox") {
             return fail("NOT_FOUND", "未找到待拍板决策（可能已处理），未记录拍板");
           }
-          // Retry after deferred acknowledgement: ledger already settled; only delivery is retried.
+          // Retry after deferred acknowledgement: ledger already settled; only incomplete steps retry.
           if (priorMeta.optionId !== optionId) {
             return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
           }
           acknowledged = true;
           title = priorMeta.title;
           targetActorId = targetActorId ?? priorMeta.targetActorId;
-          targetAlias = targetAlias ?? priorMeta.targetAlias;
+          targetAlias = priorMeta.targetAlias;
           optionLabel = optionId;
+          activeMeta = priorMeta;
         } else {
-        const chosen = card.options?.find((item) => item.id === optionId);
-        if (card.options !== null && card.options !== undefined && card.options.length > 0 && chosen === undefined) {
-          return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
-        }
-        title = card.conclusion;
-        optionLabel = chosen?.label;
-        const inbox = listInboxEvents(handle, { limit: 200 }).find((event) =>
-          inboxPayloadMatchesCard(
-            parseEventPayload(event.payloadJson),
-            card.cardId,
-            event.eventId,
-            event.dedupeKey,
-          ),
-        );
-        const payload = inbox === undefined ? null : parseEventPayload(inbox.payloadJson);
-        targetAlias = targetAliasFromPayload(payload);
-        if (targetActorId === undefined) {
-          targetActorId = readPayloadString(payload, [
-            "targetActorId",
-            "target_actor_id",
-            "actorId",
-            "actor_id",
+          const chosen = card.options?.find((item) => item.id === optionId);
+          if (card.options !== null && card.options !== undefined && card.options.length > 0 && chosen === undefined) {
+            return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+          }
+          title = card.conclusion;
+          optionLabel = chosen?.label;
+          const inbox = listInboxEvents(handle, { limit: 200 }).find((event) =>
+            inboxPayloadMatchesCard(
+              parseEventPayload(event.payloadJson),
+              card.cardId,
+              event.eventId,
+              event.dedupeKey,
+            ),
+          );
+          const payload = inbox === undefined ? null : parseEventPayload(inbox.payloadJson);
+          targetAlias = targetAliasFromPayload(payload);
+          if (targetActorId === undefined) {
+            targetActorId = readPayloadString(payload, [
+              "targetActorId",
+              "target_actor_id",
+              "actorId",
+              "actor_id",
+            ]);
+          }
+          const cardBundleId =
+            nonEmptyText(card.bundleId ?? undefined) ??
+            readPayloadString(payload, ["bundleId", "bundle_id"]);
+          const key =
+            readPayloadString(payload, ["decisionKey", "decision_key", "key"]) ?? card.cardId;
+          const revision = readPayloadRevision(payload) ?? "1";
+          const factoryIdValue = card.factoryId ?? undefined;
+          const repoHandleValue = readPayloadString(payload, ["repoHandle", "repo_handle"]);
+          const kindValue = readPayloadString(payload, ["kind", "decisionKind", "decision_kind"]);
+          const supersedesValue = readPayloadString(payload, [
+            "supersedesDecisionId",
+            "supersedes_decision_id",
+            "supersedes",
+            "activeDecisionId",
+            "latestDecisionId",
           ]);
+          acknowledged = acknowledgeOutboxCard(handle, card.cardId, now());
+          if (!acknowledged) {
+            return fail("ALREADY_ACKNOWLEDGED", "该决策已被处理，未重复落账");
+          }
+          const viewRequired = cardBundleId !== undefined && options.mstarView != null;
+          activeMeta = {
+            source: "outbox",
+            optionId,
+            ...(targetActorId !== undefined ? { targetActorId } : {}),
+            ...(targetAlias !== undefined ? { targetAlias } : {}),
+            ...(cardBundleId !== undefined ? { bundleId: cardBundleId } : {}),
+            key,
+            revision,
+            ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+            ...(repoHandleValue !== undefined ? { repoHandle: repoHandleValue } : {}),
+            ...(kindValue !== undefined ? { kind: kindValue } : {}),
+            ...(supersedesValue !== undefined ? { supersedesDecisionId: supersedesValue } : {}),
+            viewRequired,
+            viewSettled: !viewRequired,
+            deliveredToOrche: false,
+            title,
+          };
+          decisionMetadata.set(decisionId, activeMeta);
         }
-        const cardBundleId =
-          nonEmptyText(card.bundleId ?? undefined) ??
-          readPayloadString(payload, ["bundleId", "bundle_id"]);
-        const key =
-          readPayloadString(payload, ["decisionKey", "decision_key", "key"]) ?? card.cardId;
-        const revision = readPayloadRevision(payload) ?? "1";
-        const factoryIdValue = card.factoryId ?? undefined;
-        acknowledged = acknowledgeOutboxCard(handle, card.cardId, now());
-        if (!acknowledged) {
-          return fail("ALREADY_ACKNOWLEDGED", "该决策已被处理，未重复落账");
-        }
-        decisionMetadata.set(decisionId, {
-          source: "outbox",
-          optionId,
-          ...(targetActorId !== undefined ? { targetActorId } : {}),
-          ...(targetAlias !== undefined ? { targetAlias } : {}),
-          ...(cardBundleId !== undefined ? { bundleId: cardBundleId } : {}),
-          key,
-          revision,
-          ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
-          title,
-        });
-        if (cardBundleId !== undefined && options.mstarView != null) {
-          if (!isValidExactBundle(cardBundleId)) {
+
+        // I-000427: Write MStar View BEFORE notifying orchestrator; on failure never sendToAlias.
+        if (activeMeta.viewRequired && !activeMeta.viewSettled) {
+          const bundleIdValue = activeMeta.bundleId;
+          if (bundleIdValue === undefined || !isValidExactBundle(bundleIdValue)) {
             viewFailure = { code: "INVALID_BUNDLE", message: "bundleId 非精确标识，未回写 MStar View" };
           } else {
-            // Owner-confirmed L2 path: acknowledgeDecision is only invoked from the owner click flow.
-            targetAlias = targetAliasFromPayload(payload);
-            if (targetActorId === undefined) {
-              targetActorId = readPayloadString(payload, [
-                "targetActorId",
-                "target_actor_id",
-                "actorId",
-                "actor_id",
-              ]);
-            }
-            const bridge = activeMstarViewBridge(factoryIdValue ?? "hub");
-            if (bridge === null) {
-              viewFailure = { code: "MSTAR_VIEW_DECIDE_FAILED", message: "该工厂未绑定唯一仓库，无法回写 MStar View" };
+            let bridge: MstarViewBridge | null = null;
+            if (activeMeta.repoHandle !== undefined) {
+              bridge = activeMstarViewBridge(activeMeta.factoryId ?? "hub", activeMeta.repoHandle);
             } else {
-              const decided = await bridge.decide({
-                bundle: cardBundleId,
-                key,
-                revision,
-                action: optionId,
-                option: optionId,
-                ...(input.note !== undefined ? { note: redact(input.note) } : {}),
-                humanConfirmed: true,
-                source: "owner_click",
-              });
+              for (const entry of activeViewBridges()) {
+                if (activeMeta.factoryId !== undefined && entry.factoryId !== activeMeta.factoryId) continue;
+                const pending = readMstarPendingDecisions(entry.bridge.lastSnapshot());
+                if (pending.some((item) => item.bundleId === bundleIdValue && item.key === activeMeta!.key)) {
+                  bridge = entry.bridge;
+                  break;
+                }
+                if (bridge === null && pending.some((item) => item.bundleId === bundleIdValue)) {
+                  bridge = entry.bridge;
+                }
+              }
+              if (bridge === null) {
+                bridge = activeMstarViewBridge(activeMeta.factoryId ?? "hub");
+              }
+            }
+            if (bridge === null) {
+              viewFailure = {
+                code: "MSTAR_VIEW_DECIDE_FAILED",
+                message: "该工厂未绑定可用仓库，无法回写 MStar View",
+              };
+            } else {
+              const decided = await bridge.decide(
+                buildMstarDecideParams({
+                  bundle: bundleIdValue,
+                  key: activeMeta.key ?? decisionId,
+                  revision: activeMeta.revision ?? "1",
+                  optionId,
+                  ...(activeMeta.kind !== undefined ? { kind: activeMeta.kind } : {}),
+                  ...(input.note !== undefined ? { note: input.note } : {}),
+                  ...(activeMeta.supersedesDecisionId !== undefined
+                    ? { supersedesDecisionId: activeMeta.supersedesDecisionId }
+                    : {}),
+                }),
+              );
               if (!decided.ok) {
-                viewFailure = { code: decided.code === "IO_FAILED" ? "MSTAR_VIEW_DECIDE_FAILED" : decided.code, message: decided.message };
+                viewFailure = { code: decided.code, message: decided.message };
+              } else {
+                activeMeta = { ...activeMeta, viewSettled: true };
+                decisionMetadata.set(decisionId, activeMeta);
               }
             }
           }
-        }
+          if (viewFailure !== null) {
+            return {
+              ok: false,
+              acknowledged: true,
+              deliveredToOrche: activeMeta.deliveredToOrche,
+              deliveryCode: viewFailure.code,
+              message: `已落账；MStar View 回写失败（${viewFailure.code}）：${redact(viewFailure.message)}；未向工头发送回流消息`,
+            };
+          }
         }
       } else if (input.source === "alarm") {
         const alarm = listForemanAlarms(handle).find((item) => item.alarmId === decisionId);
@@ -5506,30 +6235,45 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           }
           // Retry: ledger already settled, keep acknowledged true for delivery retry.
           acknowledged = true;
+          activeMeta = priorMeta;
         } else {
           acknowledged = acknowledgeForemanAlarm(handle, decisionId, now());
           if (!acknowledged) {
             return fail("ALREADY_ACKNOWLEDGED", "该告警已确认，未重复落账");
           }
-          decisionMetadata.set(decisionId, { source: "alarm", optionId, title });
+          activeMeta = {
+            source: "alarm",
+            optionId,
+            viewRequired: false,
+            viewSettled: true,
+            deliveredToOrche: false,
+            title,
+          };
+          decisionMetadata.set(decisionId, activeMeta);
         }
       } else {
         if (options.mstarView == null) {
           return fail("MSTAR_VIEW_DECIDE_FAILED", "MStar View 桥接未启用，未记录拍板");
         }
-        // Prefer the factory bridge whose pending snapshot contains this decision.
-        let bridge: MstarViewBridge | null = null;
-        for (const { bridge: candidate } of activeViewBridges()) {
+        // Prefer the exact (factory, repo) bridge whose pending snapshot contains this decision.
+        let matchedEntry: {
+          readonly bridge: MstarViewBridge;
+          readonly factoryId?: string;
+          readonly repoHandle?: string;
+        } | null = null;
+        for (const entry of activeViewBridges()) {
           if (
-            readMstarPendingDecisions(candidate.lastSnapshot()).some(
-              (entry) => entry.id === decisionId,
+            readMstarPendingDecisions(entry.bridge.lastSnapshot()).some(
+              (entryItem) => entryItem.id === decisionId,
             )
           ) {
-            bridge = candidate;
+            matchedEntry = entry;
             break;
           }
         }
-        if (bridge === null) bridge = activeMstarViewBridge();
+        const bridge =
+          matchedEntry?.bridge ??
+          activeMstarViewBridge(priorMeta?.factoryId, priorMeta?.repoHandle);
         const snapshotItem =
           bridge === null
             ? undefined
@@ -5562,6 +6306,9 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
             return fail("INVALID_BUNDLE", "该决策缺少精确的 bundleId，未回写 MStar View");
           }
         } else {
+          if (meta!.optionId !== optionId && meta!.viewSettled) {
+            return fail("INVALID_OPTION", `选项 ${optionId} 不属于该决策，未记录拍板`);
+          }
           title = meta!.title;
           if (meta!.bundleId === undefined || !isValidExactBundle(meta!.bundleId)) {
             return fail("INVALID_BUNDLE", "该决策缺少精确的 bundleId，未回写 MStar View");
@@ -5570,34 +6317,62 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const bundleIdValue = item?.bundleId ?? meta!.bundleId!;
         const keyValue = item?.key ?? meta?.key ?? item?.id ?? decisionId;
         const revisionValue = item?.revision ?? meta?.revision ?? "1";
-        if (bridge === null) {
-          return fail("MSTAR_VIEW_DECIDE_FAILED", "MStar View 桥接不可用，未记录拍板");
-        }
-        const decided = await bridge.decide({
-          bundle: bundleIdValue,
-          key: keyValue,
-          revision: revisionValue,
-          action: optionId,
-          option: optionId,
-          ...(input.note !== undefined ? { note: redact(input.note) } : {}),
-          humanConfirmed: true,
-          source: "owner_click",
-        });
-        if (!decided.ok) {
-          return fail(
-            decided.code === "IO_FAILED" ? "MSTAR_VIEW_DECIDE_FAILED" : decided.code,
-            `MStar View 回写失败：${redact(decided.message)}`,
+        const kindValue = item?.kind ?? meta?.kind;
+        const supersedesValue = item?.supersedesDecisionId ?? meta?.supersedesDecisionId;
+        const factoryIdValue = matchedEntry?.factoryId ?? meta?.factoryId;
+        const repoHandleValue = matchedEntry?.repoHandle ?? meta?.repoHandle;
+
+        if (meta?.source === "mstar_view" && meta.viewSettled) {
+          activeMeta = meta;
+          acknowledged = true;
+        } else {
+          if (bridge === null) {
+            return fail("MSTAR_VIEW_DECIDE_FAILED", "MStar View 桥接不可用，未记录拍板");
+          }
+          const decided = await bridge.decide(
+            buildMstarDecideParams({
+              bundle: bundleIdValue,
+              key: keyValue,
+              revision: revisionValue,
+              optionId,
+              ...(kindValue !== undefined ? { kind: kindValue } : {}),
+              ...(input.note !== undefined ? { note: input.note } : {}),
+              ...(supersedesValue !== undefined ? { supersedesDecisionId: supersedesValue } : {}),
+            }),
           );
+          if (!decided.ok) {
+            return fail(
+              decided.code === "IO_FAILED" ? "MSTAR_VIEW_DECIDE_FAILED" : decided.code,
+              `MStar View 回写失败：${redact(decided.message)}`,
+            );
+          }
+          activeMeta = {
+            source: "mstar_view",
+            optionId,
+            bundleId: bundleIdValue,
+            key: keyValue,
+            revision: revisionValue,
+            ...(factoryIdValue !== undefined ? { factoryId: factoryIdValue } : {}),
+            ...(repoHandleValue !== undefined ? { repoHandle: repoHandleValue } : {}),
+            ...(kindValue !== undefined ? { kind: kindValue } : {}),
+            ...(supersedesValue !== undefined ? { supersedesDecisionId: supersedesValue } : {}),
+            viewRequired: true,
+            viewSettled: true,
+            deliveredToOrche: false,
+            title,
+          };
+          decisionMetadata.set(decisionId, activeMeta);
+          acknowledged = true;
         }
-        decisionMetadata.set(decisionId, {
-          source: "mstar_view",
-          optionId,
-          bundleId: bundleIdValue,
-          key: keyValue,
-          revision: revisionValue,
-          title,
-        });
-        acknowledged = true;
+      }
+
+      if (activeMeta?.deliveredToOrche === true) {
+        return {
+          ok: true,
+          acknowledged,
+          deliveredToOrche: true,
+          message: "已落账并送达工头",
+        };
       }
 
       const normalizedAlias = targetAlias !== undefined ? normalizeAlias(targetAlias) : "";
@@ -5631,21 +6406,15 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         const sent = await sendToAlias({ alias: identity.alias, text: sendText });
         if (sent.ok && sent.value.sent) {
           deliveredToOrche = true;
+          if (activeMeta !== undefined) {
+            activeMeta = { ...activeMeta, deliveredToOrche: true };
+            decisionMetadata.set(decisionId, activeMeta);
+          }
           deliveryMessage = `已落账并送达 @${redact(identity.alias)}`;
         } else {
           deliveryCode = sent.ok ? "IO_FAILED" : sent.code;
           deliveryMessage = `已落账；发送到 @${redact(identity.alias)} 暂缓（${deliveryCode}），可稍后重试`;
         }
-      }
-      if (viewFailure !== null) {
-        const detailMessage = `MStar View 回写失败（${viewFailure.code}）：${redact(viewFailure.message)}`;
-        return {
-          ok: false,
-          acknowledged,
-          deliveredToOrche,
-          deliveryCode: "MSTAR_VIEW_DECIDE_FAILED",
-          message: `${deliveryMessage}；${detailMessage}`,
-        };
       }
       return {
         ok: true,
@@ -5947,10 +6716,49 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     detachRepo: async (handle) => {
       const result = await factoryExec.detachRepo(handle);
       if (result.ok) {
+        const boundFactory = repoFactories.get(handle) ?? null;
         mountedRepos.delete(handle);
         repoFactories.delete(handle);
         const storeHandle = db;
         if (storeHandle !== null) deleteRepoMount(storeHandle, handle);
+        for (const [key, entry] of Array.from(mstarViewBridges.entries())) {
+          if (entry.repoHandle === handle) {
+            mstarViewBridges.delete(key);
+            void entry.bridge.dispose().catch((cause) => {
+              report(`mstar view bridge dispose failed for ${key}`, cause);
+            });
+          }
+        }
+        if (boundFactory !== null) {
+          const perRepo = harnessSnapshotsByFactory.get(boundFactory);
+          if (perRepo !== undefined) {
+            perRepo.delete(handle);
+            if (perRepo.size === 0) {
+              harnessSnapshotsByFactory.delete(boundFactory);
+              harnessSummaryByFactory.delete(boundFactory);
+            } else {
+              let activeWorkflows = 0;
+              let pendingBundleCount = 0;
+              let pendingDecisionCount = 0;
+              let updatedAtMs = 0;
+              let allSnapshot = true;
+              for (const entry of perRepo.values()) {
+                activeWorkflows += countActiveWorkflows(entry.execution);
+                pendingBundleCount += countPendingBundles(entry.review);
+                pendingDecisionCount += countPendingDecisions(entry.review);
+                if (entry.refreshedAt > updatedAtMs) updatedAtMs = entry.refreshedAt;
+                if (entry.source !== "snapshot") allSnapshot = false;
+              }
+              harnessSummaryByFactory.set(boundFactory, {
+                activeWorkflows,
+                pendingBundleCount,
+                pendingDecisionCount,
+                updatedAtMs,
+                source: allSnapshot ? "snapshot" : "fallback",
+              });
+            }
+          }
+        }
       }
       return result;
     },
@@ -6224,10 +7032,25 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     },
     setTakingOver: async (actorId, flag) => {
       const keys = await takingOverScopeFor(actorId);
+      const handle = db;
       if (flag) {
         for (const key of keys) takingOverKeys.add(key);
+        if (handle !== null) {
+          try {
+            upsertTakeoverKeys(handle, keys, now());
+          } catch (cause) {
+            report("takeover keys persist failed", cause);
+          }
+        }
       } else {
         for (const key of keys) takingOverKeys.delete(key);
+        if (handle !== null) {
+          try {
+            deleteTakeoverKeys(handle, keys);
+          } catch (cause) {
+            report("takeover keys delete failed", cause);
+          }
+        }
         deferredInboxIds.clear();
       }
       emitSceneEvent({
@@ -6276,6 +7099,14 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           for (const key of await takingOverScopeFor(candidate)) scope.add(key);
         }
         for (const key of scope) takingOverKeys.add(key);
+        const handle = db;
+        if (handle !== null) {
+          try {
+            upsertTakeoverKeys(handle, scope, now());
+          } catch (cause) {
+            report("takeover keys persist failed", cause);
+          }
+        }
         emitSceneEvent({
           kind: "takeover_changed",
           occurredAtMs: now(),
@@ -6303,8 +7134,13 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
     readActorTail,
     launchFactoryOrche,
     refreshProjectHarnessState,
+    getMstarViewBridge: (factoryIdValue, repoHandle) =>
+      activeMstarViewBridge(factoryIdValue, repoHandle),
+    resolveMstarDeeplink,
     getHcLabelSyncEnabled: () => hcLabelSyncEnabled,
     setHcLabelSyncEnabled,
+    setChiefModel,
+    pendingDecisionCounts,
   };
 
   sendChiefReport = (text) => admitChiefTurn(text, "event");

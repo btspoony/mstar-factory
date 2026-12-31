@@ -14,6 +14,7 @@ interface RepoMountPanelProps {
   readonly orchestratorCounts?: Readonly<Record<string, number>>;
   readonly onFactoryCreated?: () => void | Promise<void>;
   readonly onFallbackLaunchOrche?: (factoryId: string) => void;
+  readonly engineDispatchNotice?: string | null;
   readonly onClose: () => void;
 }
 
@@ -55,6 +56,21 @@ export function groupMountedReposByProject(input: {
   };
 }
 
+export function resolveLaunchRepoHandle(
+  repos: readonly AttachedRepo[],
+  selectedRepoHandle: string | null | undefined,
+): string | null {
+  if (repos.length === 0) return null;
+  if (
+    selectedRepoHandle !== null &&
+    selectedRepoHandle !== undefined &&
+    repos.some((repo) => repo.repoHandle === selectedRepoHandle)
+  ) {
+    return selectedRepoHandle;
+  }
+  return repos[0]?.repoHandle ?? null;
+}
+
 export function explicitLaunchFailure(result: unknown): string | null {
   if (result === null || typeof result !== "object") return null;
   const record = result as Record<string, unknown>;
@@ -64,12 +80,63 @@ export function explicitLaunchFailure(result: unknown): string | null {
     typeof record.message === "string" && /[\u4e00-\u9fff]/.test(record.message)
       ? record.message.trim()
       : null;
-  const detail = code !== null ? factoryRefusalText(code) : message;
+  const detail = message ?? (code !== null ? factoryRefusalText(code) : null);
   if (record.ok === false) return detail ?? "新开工头未完成，请稍后重试";
   if (record.status === "refused" || record.status === "failed" || record.status === "blocked") {
     return detail ?? "新开工头被拒绝或未完成";
   }
   return null;
+}
+
+export const ZERO_REPO_LAUNCH_COPY = "请先为该项目挂载至少一个代码仓库目录后再发起工头";
+
+export async function executeLaunchOrche(input: {
+  readonly hub: SingleProcessHub | null;
+  readonly factoryId: string;
+  readonly repoHandle: string | null | undefined;
+  readonly task: string;
+  readonly onFallbackLaunchOrche?: (factoryId: string) => void;
+}): Promise<{ readonly launched: boolean; readonly clearDraft: boolean; readonly notice: string }> {
+  const trimmedTask = input.task.trim();
+  if (trimmedTask === "") {
+    return { launched: false, clearDraft: false, notice: "请先填写开工任务内容" };
+  }
+  const trimmedRepoHandle = input.repoHandle?.trim() ?? "";
+  if (trimmedRepoHandle === "") {
+    return { launched: false, clearDraft: false, notice: ZERO_REPO_LAUNCH_COPY };
+  }
+  const hub = input.hub;
+  const launch = hub ? (hub as unknown as SceneHubV08Extensions).launchFactoryOrche : undefined;
+  try {
+    if (typeof launch !== "function") {
+      if (input.onFallbackLaunchOrche !== undefined) {
+        input.onFallbackLaunchOrche(input.factoryId);
+        return {
+          launched: false,
+          clearDraft: false,
+          notice: "一键开工头接口暂未接入，已转入小星派活入口并填入草稿，确认后发送",
+        };
+      }
+      return {
+        launched: false,
+        clearDraft: false,
+        notice: "一键新开工头暂不可用：当前连接未提供开工头接口",
+      };
+    }
+    const result = await launch.call(hub, {
+      factoryId: input.factoryId as FactoryId,
+      repoHandle: trimmedRepoHandle,
+      task: trimmedTask,
+    });
+    const failure = explicitLaunchFailure(result);
+    return {
+      launched: failure === null,
+      clearDraft: failure === null,
+      notice: failure ?? "已发起新开工头请求，工头上线进度请在画布确认",
+    };
+  } catch {
+    return { launched: false, clearDraft: false, notice: "新开工头请求失败，请稍后重试" };
+  }
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -261,31 +328,25 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       projectNotice.set("请先填写开工任务内容");
       return;
     }
-    const hub = props.hub;
-    const launch = hub ? (hub as unknown as SceneHubV08Extensions).launchFactoryOrche : undefined;
-    if (typeof launch !== "function") {
-      if (props.onFallbackLaunchOrche !== undefined) {
-        props.onFallbackLaunchOrche(factoryId);
-        projectNotice.set("一键开工头接口暂未接入，已转入小星派活入口并填入草稿，确认后发送");
-      } else {
-        projectNotice.set("一键新开工头暂不可用：当前连接未提供开工头接口");
-      }
+    const trimmedRepoHandle = repoHandle?.trim() ?? "";
+    if (trimmedRepoHandle === "") {
+      projectNotice.set(ZERO_REPO_LAUNCH_COPY);
       return;
     }
+    const hub = props.hub;
     launchingFactoryId.set(factoryId);
     projectNotice.set(null);
     try {
-      const result = await launch.call(hub, {
-        factoryId: factoryId as FactoryId,
-        ...(repoHandle !== undefined ? { repoHandle } : {}),
+      const outcome = await executeLaunchOrche({
+        hub,
+        factoryId,
+        repoHandle: trimmedRepoHandle,
         task: trimmedTask,
+        onFallbackLaunchOrche: props.onFallbackLaunchOrche,
       });
       if (props.hub !== hub) return;
-      const failure = explicitLaunchFailure(result);
-      projectNotice.set(failure ?? "已发起新开工头请求，工头上线进度请在画布确认");
-      if (failure === null) launchDraft.set(null);
-    } catch {
-      projectNotice.set("新开工头请求失败，请稍后重试");
+      projectNotice.set(outcome.notice);
+      if (outcome.clearDraft) launchDraft.set(null);
     } finally {
       launchingFactoryId.set(null);
     }
@@ -294,17 +355,30 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const renderLaunchDraft = (group: RepoProjectGroup) => {
     const draft = launchDraft();
     if (draft === null || draft.factoryId !== group.factoryId) return null;
+    const targetRepoHandle = () => resolveLaunchRepoHandle(group.repos, launchDraft()?.repoHandle);
+    const dispatchNotice = () => {
+      const raw = props.engineDispatchNotice;
+      return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
+    };
     return (
       <View
         testID={`repo-launch-draft-${group.factoryId}`}
         class="gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised p-3"
       >
         <Text class="text-(length:--text-label) font-semibold text-ink">确认新开工头任务与目录</Text>
+        {dispatchNotice() !== null ? (
+          <Text
+            testID={`repo-launch-engine-notice-${group.factoryId}`}
+            class="text-(length:--text-label) text-warn"
+          >
+            {dispatchNotice()}
+          </Text>
+        ) : null}
         {group.repos.length > 0 ? (
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Text class="text-(length:--text-label) text-ink-dim">目标目录</Text>
             {group.repos.map((repo) => {
-              const isTarget = () => launchDraft()?.repoHandle === repo.repoHandle;
+              const isTarget = () => targetRepoHandle() === repo.repoHandle;
               return (
                 <Button
                   testID={`repo-launch-dir-${group.factoryId}-${repo.repoHandle}`}
@@ -325,7 +399,9 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
             })}
           </View>
         ) : (
-          <Text class="text-(length:--text-label) text-ink-dim">未挂载目录，将按项目级工头发起</Text>
+          <Text testID={`repo-launch-empty-${group.factoryId}`} class="text-(length:--text-label) text-warn">
+            {ZERO_REPO_LAUNCH_COPY}
+          </Text>
         )}
         <Input
           testID={`repo-launch-task-${group.factoryId}`}
@@ -341,11 +417,17 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
         <View class="flex-row items-center gap-2">
           <Button
             testID={`repo-launch-confirm-${group.factoryId}`}
-            disabled={launchingFactoryId() !== null || draft.task.trim() === ""}
+            disabled={
+              launchingFactoryId() !== null ||
+              group.repos.length === 0 ||
+              targetRepoHandle() === null ||
+              draft.task.trim() === ""
+            }
             onPress={() => {
               const current = launchDraft();
               if (current === null) return;
-              void launchOrche(current.factoryId, current.repoHandle ?? undefined, current.task);
+              const selectedHandle = resolveLaunchRepoHandle(group.repos, current.repoHandle);
+              void launchOrche(current.factoryId, selectedHandle ?? undefined, current.task);
             }}
             class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
           >

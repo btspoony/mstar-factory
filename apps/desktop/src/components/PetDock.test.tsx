@@ -1,4 +1,8 @@
 import { expect, open, test } from "nsh/test";
+import { createBus } from "../../../../packages/hub/src/bus.ts";
+import type { ForemanAlarm } from "../../../../packages/hub/src/foreman-alarms.ts";
+import type { PetActivity } from "./PetDock";
+import { watchPetActivity } from "../console-state";
 
 // Mounts PetDock in the native-probe harness without mounting the Pet window
 // in the production shell before the native VoiceOver and hit-test gates pass.
@@ -174,4 +178,54 @@ test("PetDock syncs persona name from activity and prop while keeping 64 x 64", 
 
   await app.press("id:pet-prop-rename");
   await app.waitUntil(() => app.accessibility("id:pet-worker")?.label === "阿星桌宠，点击回到看板并查看待定事项", { timeout: 10000 });
+});
+
+test("watchPetActivity aggregates openAlarms + outboxL2 + mstarView to count 3 and clears to 0", () => {
+  const bus = createBus();
+  let alarms: ForemanAlarm[] = [
+    {
+      alarmId: "a1",
+      factoryId: "factory-1",
+      reason: "需要确认",
+      createdAt: "2026-12-31T00:00:00.000Z",
+      acknowledgedAt: null,
+    },
+  ];
+  let counts = { outboxL2: 1, mstarView: 1 };
+  const sceneListeners = new Set<(event: unknown) => void>();
+  const published: PetActivity[] = [];
+
+  const stop = watchPetActivity(
+    {
+      bus,
+      listAlarms: () => alarms,
+      turnActive: () => false,
+      listFactories: () => [],
+      pendingDecisionCounts: () => counts,
+      subscribeSceneEvents: (listener) => {
+        sceneListeners.add(listener);
+        return () => sceneListeners.delete(listener);
+      },
+    },
+    (next) => published.push(next),
+  );
+  try {
+    expect(published[published.length - 1]).toEqual({
+      mode: "needs-attention",
+      label: "待我处理 · 3",
+      count: 3,
+      activeWorkers: 0,
+    });
+    alarms = [];
+    counts = { outboxL2: 0, mstarView: 0 };
+    for (const listener of sceneListeners) listener({ kind: "harness_refreshed" });
+    expect(published[published.length - 1]).toEqual({
+      mode: "idle",
+      label: "待命",
+      count: 0,
+      activeWorkers: 0,
+    });
+  } finally {
+    stop();
+  }
 });

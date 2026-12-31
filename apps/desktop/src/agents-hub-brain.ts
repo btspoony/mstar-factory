@@ -1,68 +1,39 @@
 /**
- * The Node-free brain adapter over the linked `agents-hub` Native Shell module.
- * Host commands, paths, PIDs and credentials stay inside the module; this file
- * only translates opaque views into the `ExternalBrainPort` contract.
+ * Node-free brain adapter over `agents-hub` (0.6.2+). Host commands, paths, PIDs
+ * and credentials stay inside the module; only opaque views cross this boundary.
  */
 import { mkdir } from "fs/promises";
 import { AgentsHub } from "agents-hub";
 import type {
-  ContractView,
-  DiscoveryView,
-  FrameView,
-  ModelCatalogView,
-  ModelView,
-  ProviderView,
-  ReclaimProofView,
-  RefusalCode,
-  RuntimeView,
-  Session,
-  UsageView,
+  ContractView, DiscoveryView, FrameView, ModelCatalogView, ModelView, ProviderView,
+  ReclaimProofView, RefusalCode, RuntimeSummaryView, RuntimeView, Session, TurnOutcomeView, UsageView,
 } from "agents-hub";
 import type {
-  ExternalBrainFrame,
-  ExternalBrainModel,
-  ExternalBrainModelCatalog,
-  ExternalBrainOpenRequest,
-  ExternalBrainPort,
-  ExternalBrainProvider,
-  ExternalBrainReclaimProof,
-  ExternalBrainRefusalCode,
-  ExternalBrainResult,
-  ExternalBrainSession,
-  ExternalBrainTarget,
-  ExternalBrainUsage,
+  ExternalBrainFrame, ExternalBrainModel, ExternalBrainModelCatalog, ExternalBrainOpenRequest,
+  ExternalBrainPort, ExternalBrainProvider, ExternalBrainReclaimProof, ExternalBrainRefusalCode,
+  ExternalBrainResult, ExternalBrainSession, ExternalBrainTarget, ExternalBrainUsage,
 } from "../../../packages/hub/src/external-brain-port.ts";
-import {
-  truncateUtf8Bytes,
-  type HandoffCompactionRequest,
-  type HandoffCompactorFn,
-} from "../../../packages/hub/src/handoff-header.ts";
+import { truncateUtf8Bytes, type HandoffCompactionRequest, type HandoffCompactorFn } from "../../../packages/hub/src/handoff-header.ts";
 import { utf8ByteLength } from "../../../packages/hub/src/mindcore-port.ts";
 
-/** The session surface this adapter needs from an `agents-hub` session. */
 export type AgentsHubBrainSession = Pick<
-  Session,
-  "turn" | "cancel" | "close" | "advertisedModels" | "currentModel" | "resumeToken" | "steer"
->;
+  Session, "turn" | "cancel" | "close" | "advertisedModels" | "currentModel" | "resumeToken" | "steer"
+> & Partial<Pick<Session, "setModel">>;
 
-/** The hub surface this adapter needs from an `agents-hub` boundary. */
 export type AgentsHubBrainHub = Pick<AgentsHub, "discover" | "probeFor" | "listModels"> & {
+  discoverSummary?: (options?: { loginShell?: boolean }) => Promise<readonly RuntimeSummaryView[]>;
   findRuntime?: (entry: string) => Promise<RuntimeView | null>;
   openSession(runtime: RuntimeView, contract: ContractView): Promise<AgentsHubBrainSession>;
+  runOnce?: AgentsHub["runOnce"];
 };
 
-/** The filesystem call a session open needs to prepare its working directory. */
 interface AgentsHubBrainIo {
   mkdir(path: string, options: { readonly recursive: boolean }): Promise<void>;
 }
 
-const NSH_IO: AgentsHubBrainIo = {
-  mkdir: (path, options) => mkdir(path, options),
-};
-
+const NSH_IO: AgentsHubBrainIo = { mkdir: (path, options) => mkdir(path, options) };
 type RefusalMode = "probe" | "turn";
 
-/** Constant caller-facing messages; host paths and PIDs never cross this boundary. */
 const MESSAGES: Readonly<Record<ExternalBrainRefusalCode, string>> = {
   HOST_AUTH_UNAVAILABLE: "The external harness cannot authenticate on this host.",
   UNSUPPORTED: "The external harness operation is unsupported.",
@@ -72,91 +43,49 @@ const MESSAGES: Readonly<Record<ExternalBrainRefusalCode, string>> = {
   PROBE_FAILED: "The external harness probe failed.",
   PROVIDER_FAILED: "The external harness provider failed.",
   INVALID_REQUEST: "The external harness request is invalid.",
-  RATE_LIMITED: "The external harness is rate limited.",
+  RATE_LIMITED: "The external harness rate limited.",
   QUOTA_EXCEEDED: "The external harness quota is exceeded.",
   MODEL_NOT_FOUND: "The external harness model was not found.",
   CONTEXT_OVERFLOW: "The external harness context window overflowed.",
 };
 
-/** Whether a caller may retry a refusal with the same request. */
-const RETRYABLE: Readonly<Record<ExternalBrainRefusalCode, boolean>> = {
-  RATE_LIMITED: true,
-  TIMEOUT: true,
-  PROVIDER_FAILED: true,
-  QUOTA_EXCEEDED: false,
-  MODEL_NOT_FOUND: false,
-  CONTEXT_OVERFLOW: false,
-  HOST_AUTH_UNAVAILABLE: false,
-  UNSUPPORTED: false,
-  CANCELLED: false,
-  NOT_INSTALLED: false,
-  PROBE_FAILED: false,
-  INVALID_REQUEST: false,
+const DIRECT_REFUSALS: Partial<Record<RefusalCode, ExternalBrainRefusalCode>> = {
+  NOT_INSTALLED: "NOT_INSTALLED", HOST_AUTH_UNAVAILABLE: "HOST_AUTH_UNAVAILABLE",
+  TIMEOUT: "TIMEOUT", CANCELLED: "CANCELLED", UNSUPPORTED: "UNSUPPORTED",
+  CAPABILITY_UNPROVEN: "UNSUPPORTED", UNKNOWN_RUNTIME: "UNSUPPORTED",
+  UNTRUSTED_FILE: "UNSUPPORTED", INVALID_INPUT: "UNSUPPORTED",
+  RATE_LIMITED: "RATE_LIMITED", QUOTA_EXCEEDED: "QUOTA_EXCEEDED",
+  MODEL_NOT_FOUND: "MODEL_NOT_FOUND", CONTEXT_OVERFLOW: "CONTEXT_OVERFLOW",
 };
 
-/** Refusal codes with a direct meaning in the port vocabulary. */
-const DIRECT_REFUSALS: Partial<Record<RefusalCode, ExternalBrainRefusalCode>> = {
-  NOT_INSTALLED: "NOT_INSTALLED",
-  HOST_AUTH_UNAVAILABLE: "HOST_AUTH_UNAVAILABLE",
-  TIMEOUT: "TIMEOUT",
-  CANCELLED: "CANCELLED",
-  UNSUPPORTED: "UNSUPPORTED",
-  CAPABILITY_UNPROVEN: "UNSUPPORTED",
-  UNKNOWN_RUNTIME: "UNSUPPORTED",
-  UNTRUSTED_FILE: "UNSUPPORTED",
-  INVALID_INPUT: "UNSUPPORTED",
-  RATE_LIMITED: "RATE_LIMITED",
-  QUOTA_EXCEEDED: "QUOTA_EXCEEDED",
-  MODEL_NOT_FOUND: "MODEL_NOT_FOUND",
-  CONTEXT_OVERFLOW: "CONTEXT_OVERFLOW",
-};
+const CANCELLED: ExternalBrainResult<never> = { ok: false, code: "CANCELLED", message: MESSAGES.CANCELLED };
+const UNSUPPORTED: ExternalBrainResult<never> = { ok: false, code: "UNSUPPORTED", message: MESSAGES.UNSUPPORTED };
 
 function refusal(error: unknown, mode: RefusalMode): ExternalBrainResult<never> {
   const parsed = AgentsHub.parseRefusal(error);
-  const fallback: ExternalBrainRefusalCode =
-    mode === "turn" ? "PROVIDER_FAILED" : "PROBE_FAILED";
+  const fallback: ExternalBrainRefusalCode = mode === "turn" ? "PROVIDER_FAILED" : "PROBE_FAILED";
   const code = parsed ? (DIRECT_REFUSALS[parsed.code] ?? fallback) : fallback;
-  const promptDispatched =
-    parsed !== null && typeof parsed.promptDispatched === "boolean" ? parsed.promptDispatched : undefined;
-  const hasStaticHelpers =
-    typeof AgentsHub.refusalRetryable === "function" &&
-    typeof AgentsHub.refusalRecoveryClass === "function" &&
-    typeof AgentsHub.refusalTrustReason === "function";
-  if (parsed !== null && hasStaticHelpers) {
-    const trustReason = AgentsHub.refusalTrustReason(error);
-    return {
-      ok: false,
-      code,
-      message: MESSAGES[code],
-      ...(promptDispatched !== undefined ? { promptDispatched } : {}),
-      retryable: AgentsHub.refusalRetryable(error),
-      recoveryClass: AgentsHub.refusalRecoveryClass(error),
-      ...(trustReason !== null ? { trustReason } : {}),
-    };
-  }
+  if (parsed === null) return { ok: false, code, message: MESSAGES[code], retryable: mode === "turn" };
+  const trustReason = AgentsHub.refusalTrustReason(error);
   return {
-    ok: false,
-    code,
-    message: MESSAGES[code],
-    ...(promptDispatched !== undefined ? { promptDispatched } : {}),
-    retryable: RETRYABLE[code],
+    ok: false, code, message: MESSAGES[code],
+    ...(typeof parsed.promptDispatched === "boolean" ? { promptDispatched: parsed.promptDispatched } : {}),
+    retryable: AgentsHub.refusalRetryable(error),
+    recoveryClass: AgentsHub.refusalRecoveryClass(error),
+    ...(trustReason !== null ? { trustReason } : {}),
   };
 }
 
 function mapFrame(frame: FrameView): ExternalBrainFrame | null {
   switch (frame.kind) {
     case "text":
-      return { kind: "text", text: frame.delta };
     case "thought":
-      return { kind: "thought", text: frame.delta };
+      return { kind: frame.kind, text: frame.delta };
     case "tool_call":
       return { kind: "tool_call", callId: frame.id, name: frame.name, input: frame.input };
     case "tool_call_update":
       return {
-        kind: "tool_call_update",
-        callId: frame.id,
-        status: frame.status ?? "completed",
-        output: frame.output,
+        kind: "tool_call_update", callId: frame.id, status: frame.status ?? "completed", output: frame.output,
         ...(frame.isError != null ? { isError: frame.isError } : {}),
         ...(frame.exitCode != null ? { exitCode: frame.exitCode } : {}),
         ...(frame.diff != null ? { diff: frame.diff } : {}),
@@ -170,156 +99,96 @@ function mapFrame(frame: FrameView): ExternalBrainFrame | null {
   }
 }
 
-function mapModel(model: ModelView): ExternalBrainModel {
+const mapModel = (m: ModelView): ExternalBrainModel => ({
+  modelId: m.modelId, ...(m.displayName != null ? { displayName: m.displayName } : {}),
+  isDefault: m.isDefault, ...(m.contextWindow != null ? { contextWindow: m.contextWindow } : {}),
+  capabilities: [...m.capabilities], reasoningEfforts: [...m.reasoningEfforts],
+});
+
+const mapProvider = (p: ProviderView): ExternalBrainProvider => ({
+  id: p.id, kind: p.kind, ...(p.displayName != null ? { displayName: p.displayName } : {}),
+  isDefault: p.isDefault, models: p.models.map(mapModel),
+});
+
+const mapCatalog = (c: ModelCatalogView): ExternalBrainModelCatalog => ({
+  providers: c.providers.map(mapProvider),
+  ...(c.defaultProvider != null ? { defaultProvider: c.defaultProvider } : {}),
+  ...(c.defaultModel != null ? { defaultModel: c.defaultModel } : {}),
+  customizable: c.customizable, source: c.source,
+});
+
+const mapUsage = (u: UsageView): ExternalBrainUsage => ({
+  inputTokens: u.inputTokens ?? null, cacheReadTokens: u.cacheReadTokens ?? null,
+  cacheWriteTokens: u.cacheWriteTokens ?? null, outputTokens: u.outputTokens ?? null,
+  reasoningTokens: u.reasoningTokens ?? null, costUsd: u.costUsd ?? null,
+  contextWindowUsed: u.contextWindowUsed ?? null, contextWindowSize: u.contextWindowSize ?? null,
+});
+
+const mapProof = (proof: ReclaimProofView): ExternalBrainReclaimProof => ({
+  pgid: null,
+  treeState: proof.treeExit === "gone" || proof.treeExit === "zombies_only" ? "gone" : proof.treeExit === "alive" ? "alive" : "unverified",
+});
+
+function buildContract(request: ExternalBrainOpenRequest & { readonly timeoutMs?: number }): ContractView {
+  const effort = request.model?.reasoningEffort ?? request.reasoningBudget;
   return {
-    modelId: model.modelId,
-    ...(model.displayName != null ? { displayName: model.displayName } : {}),
-    isDefault: model.isDefault,
-    ...(model.contextWindow != null ? { contextWindow: model.contextWindow } : {}),
-    capabilities: [...model.capabilities],
-    reasoningEfforts: [...model.reasoningEfforts],
+    profile: "agentic",
+    ...(request.cwd ? { cwd: request.cwd } : {}),
+    ...(request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}),
+    ...(request.model
+      ? { model: { modelId: request.model.modelId, ...(request.model.provider ? { provider: request.model.provider } : {}), ...(effort != null ? { reasoningEffort: effort } : {}) } }
+      : request.reasoningBudget !== undefined ? { reasoningEffort: request.reasoningBudget } : {}),
   };
 }
 
-function mapProvider(provider: ProviderView): ExternalBrainProvider {
-  return {
-    id: provider.id,
-    kind: provider.kind,
-    ...(provider.displayName != null ? { displayName: provider.displayName } : {}),
-    isDefault: provider.isDefault,
-    models: provider.models.map(mapModel),
-  };
-}
-
-function mapCatalog(catalog: ModelCatalogView): ExternalBrainModelCatalog {
-  return {
-    providers: catalog.providers.map(mapProvider),
-    ...(catalog.defaultProvider != null ? { defaultProvider: catalog.defaultProvider } : {}),
-    ...(catalog.defaultModel != null ? { defaultModel: catalog.defaultModel } : {}),
-    customizable: catalog.customizable,
-    source: catalog.source,
-  };
-}
-
-function mapUsage(usage: UsageView): ExternalBrainUsage {
-  return {
-    inputTokens: usage.inputTokens ?? null,
-    cacheReadTokens: usage.cacheReadTokens ?? null,
-    cacheWriteTokens: usage.cacheWriteTokens ?? null,
-    outputTokens: usage.outputTokens ?? null,
-    reasoningTokens: usage.reasoningTokens ?? null,
-    costUsd: usage.costUsd ?? null,
-    contextWindowUsed: usage.contextWindowUsed ?? null,
-    contextWindowSize: usage.contextWindowSize ?? null,
-  };
-}
-
-function mapTreeExit(treeExit: string): ExternalBrainReclaimProof["treeState"] {
-  if (treeExit === "gone" || treeExit === "zombies_only") return "gone";
-  if (treeExit === "alive") return "alive";
-  return "unverified";
-}
-
-function mapProof(proof: ReclaimProofView): ExternalBrainReclaimProof {
-  // Process ids stay inside the module boundary.
-  return { pgid: null, treeState: mapTreeExit(proof.treeExit) };
+/** Runs a turn-like call while buffering mid-turn usage frames into the trailing status frame. */
+async function runWithFrames(
+  invoke: (onRaw: (frame: FrameView) => void) => Promise<TurnOutcomeView>,
+  onFrame: (frame: ExternalBrainFrame) => void,
+  signal?: AbortSignal,
+): Promise<ExternalBrainResult<void>> {
+  if (signal?.aborted) return CANCELLED;
+  try {
+    let latestUsage: UsageView | null = null;
+    const outcome = await invoke((frame) => {
+      if (signal?.aborted) return;
+      if (frame.kind === "usage") { latestUsage = frame.usage; return; }
+      const mapped = mapFrame(frame);
+      if (mapped !== null) onFrame(mapped);
+    });
+    if (signal?.aborted) return CANCELLED;
+    const finalUsage = outcome.usage ?? latestUsage;
+    onFrame(finalUsage !== null ? { kind: "status", status: outcome.stop.reason, usage: mapUsage(finalUsage) } : { kind: "status", status: outcome.stop.reason });
+    return { ok: true, value: undefined };
+  } catch (error) {
+    return signal?.aborted ? CANCELLED : refusal(error, "turn");
+  }
 }
 
 function adaptSession(session: AgentsHubBrainSession): ExternalBrainSession {
-  const cancel = (): void => {
-    void session.cancel().then(
-      () => undefined,
-      () => undefined,
-    );
-  };
-  const cancelled: ExternalBrainResult<void> = {
-    ok: false,
-    code: "CANCELLED",
-    message: MESSAGES.CANCELLED,
-  };
   return {
     pgid: null,
-    async turn(prompt, onFrame, signal) {
-      if (typeof prompt !== "string") {
-        return { ok: false, code: "INVALID_REQUEST", message: MESSAGES.INVALID_REQUEST };
-      }
-      if (signal?.aborted) return cancelled;
-      let aborted = false;
-      let settleAbort: (() => void) | null = null;
-      const onAbort = (): void => {
-        if (aborted) return;
-        aborted = true;
-        cancel();
-        settleAbort?.();
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      const native = (async (): Promise<ExternalBrainResult<void>> => {
-        try {
-          let latestUsage: UsageView | null = null;
-          const outcome = await session.turn({ prompt }, (frame) => {
-            if (aborted) return;
-            if (frame.kind === "usage") {
-              latestUsage = frame.usage;
-              return;
-            }
-            const mapped = mapFrame(frame);
-            if (mapped !== null) onFrame(mapped);
-          });
-          if (aborted) return cancelled;
-          const finalUsage = outcome.usage ?? latestUsage;
-          const trailing: ExternalBrainFrame =
-            finalUsage !== null
-              ? {
-                  kind: "status",
-                  status: outcome.stop.reason,
-                  usage: mapUsage(finalUsage),
-                }
-              : { kind: "status", status: outcome.stop.reason };
-          onFrame(trailing);
-          return { ok: true, value: undefined };
-        } catch (error) {
-          return aborted ? cancelled : refusal(error, "turn");
-        }
-      })();
-      try {
-        return await new Promise<ExternalBrainResult<void>>((resolve) => {
-          settleAbort = () => resolve(cancelled);
-          void native.then(resolve);
-        });
-      } finally {
-        signal?.removeEventListener("abort", onAbort);
-      }
-    },
-    cancel,
-    async close() {
-      try {
-        return mapProof(await session.close());
-      } catch {
-        return { pgid: null, treeState: "unverified" };
-      }
-    },
-    async advertisedModels() {
-      try {
-        return { ok: true, value: (await session.advertisedModels()).map(mapModel) };
-      } catch (error) {
-        return refusal(error, "probe");
-      }
-    },
-    async currentModel() {
-      try {
-        const model = await session.currentModel();
-        return { ok: true, value: model === null ? null : mapModel(model) };
-      } catch (error) {
-        return refusal(error, "probe");
-      }
-    },
+    turn: (prompt, onFrame, signal) =>
+      typeof prompt !== "string"
+        ? Promise.resolve({ ok: false, code: "INVALID_REQUEST", message: MESSAGES.INVALID_REQUEST })
+        : runWithFrames((cb) => session.turn({ prompt, ...(signal ? { signal } : {}) }, cb), onFrame, signal),
+    cancel: () => { void session.cancel().then(() => undefined, () => undefined); },
+    close: () => session.close().then(mapProof, () => ({ pgid: null, treeState: "unverified" as const })),
+    advertisedModels: () => session.advertisedModels().then((ms) => ({ ok: true as const, value: ms.map(mapModel) }), (e) => refusal(e, "probe")),
+    currentModel: () => session.currentModel().then((m) => ({ ok: true as const, value: m === null ? null : mapModel(m) }), (e) => refusal(e, "probe")),
     resumeToken: () => session.resumeToken() ?? null,
-    async steer(prompt) {
+    steer: (prompt) => session.steer(prompt).then(() => ({ ok: true as const, value: { sent: true } }), (e) => refusal(e, "turn")),
+    async setModel(model) {
+      if (typeof session.setModel !== "function") return UNSUPPORTED;
       try {
-        await session.steer(prompt);
-        return { ok: true, value: { sent: true } };
+        await session.setModel({
+          modelId: model.modelId,
+          ...(model.provider ? { provider: model.provider } : {}),
+          ...(model.reasoningEffort != null ? { reasoningEffort: model.reasoningEffort } : {}),
+        });
+        return { ok: true, value: undefined };
       } catch (error) {
-        return refusal(error, "turn");
+        return refusal(error, "probe");
       }
     },
   };
@@ -331,148 +200,99 @@ export function createAgentsHubBrainPort(hub: AgentsHubBrainHub, io: AgentsHubBr
   let targets: ExternalBrainTarget[] = [];
   let refreshing: Promise<void> | null = null;
 
-  const runtimeFor = (target: ExternalBrainTarget): RuntimeView | null =>
-    runtimes.get(target.id) ?? null;
-
-  const missing = (): ExternalBrainResult<never> => ({
-    ok: false,
-    code: "UNSUPPORTED",
-    message: MESSAGES.UNSUPPORTED,
-  });
-
   const refreshRuntimes = async (input?: { readonly loginShell?: boolean }): Promise<void> => {
     const hasLoginShell = input?.loginShell !== undefined;
     while (refreshing) {
-      if (!hasLoginShell) {
-        await refreshing;
-        return;
-      }
+      if (!hasLoginShell) { await refreshing; return; }
       await refreshing.catch(() => {});
     }
     const run = (async () => {
-      const view: DiscoveryView = hasLoginShell
-        ? await hub.discover({ loginShell: input.loginShell })
-        : await hub.discover();
-      const catalogTiers = new Map<string, ExternalBrainTarget["catalogTier"]>();
-      for (const row of view.adaptations) {
-        if (row.supportedProfiles.includes("agentic") && !catalogTiers.has(row.entry)) {
-          catalogTiers.set(row.entry, row.catalogTier);
-        }
-      }
       const nextTargets: ExternalBrainTarget[] = [];
       const nextRuntimes = new Map<string, RuntimeView>();
       const seen = new Set<string>();
-      for (const runtime of view.runtimes) {
-        if (!catalogTiers.has(runtime.entry) || seen.has(runtime.entry)) continue;
+      const record = (runtime: RuntimeView, catalogTier: ExternalBrainTarget["catalogTier"]): void => {
+        if (seen.has(runtime.entry)) return;
         seen.add(runtime.entry);
         nextRuntimes.set(runtime.entry, runtime);
-        nextTargets.push({
-          id: runtime.entry,
-          executable: runtime.entry,
-          catalogTier: catalogTiers.get(runtime.entry) ?? "unavailable",
-        });
+        nextTargets.push({ id: runtime.entry, executable: runtime.entry, catalogTier: catalogTier ?? "unavailable" });
+      };
+      if (typeof hub.discoverSummary === "function") {
+        const rows = await hub.discoverSummary(hasLoginShell ? { loginShell: input.loginShell } : undefined);
+        for (const row of rows) {
+          if (row.status === "verified" && row.runtime && row.adaptation.supportedProfiles.includes("agentic")) {
+            record(row.runtime, row.catalogTier);
+          }
+        }
+      } else {
+        const view: DiscoveryView = hasLoginShell ? await hub.discover({ loginShell: input.loginShell }) : await hub.discover();
+        const tiers = new Map<string, ExternalBrainTarget["catalogTier"]>();
+        for (const row of view.adaptations) {
+          if (row.supportedProfiles.includes("agentic") && !tiers.has(row.entry)) tiers.set(row.entry, row.catalogTier);
+        }
+        for (const runtime of view.runtimes) {
+          if (tiers.has(runtime.entry)) record(runtime, tiers.get(runtime.entry));
+        }
       }
       runtimes.clear();
       for (const [entry, runtime] of nextRuntimes) runtimes.set(entry, runtime);
       targets = nextTargets;
     })();
     refreshing = run;
-    try {
-      await run;
-    } finally {
-      if (refreshing === run) refreshing = null;
-    }
+    try { await run; } finally { if (refreshing === run) refreshing = null; }
   };
 
-  const runtimeOrRefresh = async (
-    target: ExternalBrainTarget,
-    mode: RefusalMode,
-  ): Promise<RuntimeView | ExternalBrainResult<never>> => {
-    let runtime = runtimeFor(target);
-    if (runtime) return runtime;
+  const runtimeOrRefresh = async (target: ExternalBrainTarget, mode: RefusalMode): Promise<RuntimeView | ExternalBrainResult<never>> => {
+    const cached = runtimes.get(target.id);
+    if (cached) return cached;
     if (typeof hub.findRuntime === "function") {
       try {
         const found = await hub.findRuntime(target.id);
-        if (found) {
-          runtimes.set(target.id, found);
-          return found;
-        }
-      } catch {
-        // A failed single-entry lookup falls back to full discovery.
-      }
+        if (found) { runtimes.set(target.id, found); return found; }
+      } catch { /* Fall back to full discovery. */ }
     }
-    try {
-      await refreshRuntimes();
-    } catch (error) {
-      return refusal(error, mode);
-    }
-    runtime = runtimeFor(target);
-    return runtime ?? missing();
+    try { await refreshRuntimes(); } catch (error) { return refusal(error, mode); }
+    return runtimes.get(target.id) ?? UNSUPPORTED;
   };
 
-  return {
-    async discover(input) {
-      try {
-        await refreshRuntimes(input);
-      } catch (error) {
-        return refusal(error, "probe");
-      }
-      return { ok: true, value: [...targets] };
-    },
+  const prepareRuntime = async (request: ExternalBrainOpenRequest): Promise<RuntimeView | ExternalBrainResult<never>> => {
+    const runtime = await runtimeOrRefresh(request.target, "turn");
+    if ("ok" in runtime) return runtime;
+    if (request.cwd) {
+      try { await io.mkdir(request.cwd, { recursive: true }); } catch (error) { return refusal(error, "turn"); }
+    }
+    return runtime;
+  };
 
+  const port: ExternalBrainPort = {
+    discover: (input) => refreshRuntimes(input).then(() => ({ ok: true as const, value: [...targets] }), (e) => refusal(e, "probe")),
     async probe(target) {
       const runtime = await runtimeOrRefresh(target, "probe");
-      if ("ok" in runtime) return runtime;
-      try {
-        await hub.probeFor(runtime, "agentic");
-        return { ok: true, value: undefined };
-      } catch (error) {
-        return refusal(error, "probe");
-      }
+      return "ok" in runtime ? runtime : hub.probeFor(runtime, "agentic").then(() => ({ ok: true as const, value: undefined }), (e) => refusal(e, "probe"));
     },
-
-    async openSession(request: ExternalBrainOpenRequest) {
-      const runtime = await runtimeOrRefresh(request.target, "turn");
+    async openSession(request) {
+      const runtime = await prepareRuntime(request);
       if ("ok" in runtime) return runtime;
-      let model: ContractView["model"];
-      let reasoningEffort: ContractView["reasoningEffort"];
-      if (request.model) {
-        const effort =
-          request.reasoningBudget !== undefined
-            ? (request.model.reasoningEffort ?? request.reasoningBudget)
-            : request.model.reasoningEffort;
-        model = {
-          modelId: request.model.modelId,
-          ...(request.model.provider ? { provider: request.model.provider } : {}),
-          ...(effort != null ? { reasoningEffort: effort } : {}),
-        };
-      } else if (request.reasoningBudget !== undefined) {
-        reasoningEffort = request.reasoningBudget;
-      }
-      const contract: ContractView = {
-        profile: "agentic",
-        ...(request.cwd ? { cwd: request.cwd } : {}),
-        ...(model !== undefined ? { model } : {}),
-        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      };
-      try {
-        if (request.cwd) await io.mkdir(request.cwd, { recursive: true });
-        return { ok: true, value: adaptSession(await hub.openSession(runtime, contract)) };
-      } catch (error) {
-        return refusal(error, "turn");
-      }
+      return hub.openSession(runtime, buildContract(request)).then((s) => ({ ok: true as const, value: adaptSession(s) }), (e) => refusal(e, "turn"));
     },
-
     async listModels(target) {
       const runtime = await runtimeOrRefresh(target, "probe");
-      if ("ok" in runtime) return runtime;
-      try {
-        return { ok: true, value: mapCatalog(await hub.listModels(runtime)) };
-      } catch (error) {
-        return refusal(error, "probe");
+      return "ok" in runtime ? runtime : hub.listModels(runtime).then((c) => ({ ok: true as const, value: mapCatalog(c) }), (e) => refusal(e, "probe"));
+    },
+    async runOnce(request, onFrame = () => {}, signal) {
+      if (signal?.aborted) return CANCELLED;
+      if (typeof hub.runOnce === "function") {
+        const runtime = await prepareRuntime(request);
+        if ("ok" in runtime) return runtime;
+        const contract = buildContract(request);
+        const turnReq = { prompt: request.prompt, ...(signal ? { signal } : {}) };
+        return runWithFrames(async (cb) => (await hub.runOnce!(runtime, contract, turnReq, cb)).outcome, onFrame, signal);
       }
+      const opened = await port.openSession(request);
+      if (!opened.ok) return opened;
+      try { return await opened.value.turn(request.prompt, onFrame, signal); } finally { await opened.value.close().catch(() => undefined); }
     },
   };
+  return port;
 }
 
 const DEFAULT_HANDOFF_COMPACT_TIMEOUT_MS = 30_000;
@@ -482,39 +302,25 @@ function handoffCompactionPrompt(request: HandoffCompactionRequest): string {
     `Summarize the previous handoff header and transcript into at most ${request.maxBytes} UTF-8 bytes.`,
     `Use a concise low-effort summary (reasoning budget: ${request.reasoningBudget}); output only the summary body.`,
     "You MUST preserve all constraints, decisions, file paths, TODOs, failures, and open questions.",
-    "",
-    "Previous handoff header:",
-    request.previousHeader ?? "(none)",
-    "",
-    "Transcript:",
-    request.transcript,
+    "", "Previous handoff header:", request.previousHeader ?? "(none)", "", "Transcript:", request.transcript,
   ].join("\n");
 }
 
-/** Deterministic fallback: cap the previous header so recent transcript keeps budget. */
-function fallbackHandoffHeader(
-  previousHeader: string | null | undefined,
-  transcript: string,
-  maxBytes: number,
-): string {
+function fallbackHandoffHeader(previousHeader: string | null | undefined, transcript: string, maxBytes: number): string {
   const limit = Math.floor(maxBytes);
   if (limit <= 0) return "";
-  if (previousHeader == null || previousHeader.length === 0) {
-    return truncateUtf8Bytes(transcript, limit);
-  }
-  const headerBudget = Math.max(0, Math.floor((limit - 1) / 2));
-  const header = truncateUtf8Bytes(previousHeader, headerBudget);
-  const separatorBytes = header.length > 0 ? 1 : 0;
-  const transcriptBudget = limit - utf8ByteLength(header) - separatorBytes;
+  if (!previousHeader) return truncateUtf8Bytes(transcript, limit);
+  const header = truncateUtf8Bytes(previousHeader, Math.max(0, Math.floor((limit - 1) / 2)));
+  const transcriptBudget = limit - utf8ByteLength(header) - (header.length > 0 ? 1 : 0);
   if (transcriptBudget <= 0) return truncateUtf8Bytes(transcript, limit);
   const body = truncateUtf8Bytes(transcript, transcriptBudget);
   return header.length > 0 ? `${header}\n${body}` : body;
 }
 
 /**
- * Builds the default `0.6E` handoff compactor over an `ExternalBrainPort`: one
- * low-effort background session per compaction, bounded by `timeoutMs`, with a
- * deterministic `truncateUtf8Bytes` fallback on any failure, empty reply, or timeout.
+ * Default `0.6E` handoff compactor over `ExternalBrainPort`: runs one low-effort
+ * turn via `brain.runOnce` (or `openSession`+`turn`+`close` fallback) with a
+ * deterministic `truncateUtf8Bytes` fallback on failure, empty reply, or timeout.
  */
 export function createDefaultHandoffCompactor(input: {
   readonly brain: ExternalBrainPort;
@@ -524,49 +330,48 @@ export function createDefaultHandoffCompactor(input: {
   const timeoutMs = input.timeoutMs ?? DEFAULT_HANDOFF_COMPACT_TIMEOUT_MS;
   return async (request: HandoffCompactionRequest): Promise<string> => {
     const fallback = fallbackHandoffHeader(request.previousHeader, request.transcript, request.maxBytes);
-    let session: ExternalBrainSession | null = null;
-    try {
-      const opened = await input.brain.openSession({ target: input.target, reasoningBudget: "low" });
-      if (!opened.ok) return fallback;
-      const active = opened.value;
-      session = active;
-      const controller = new AbortController();
-      let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<null>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          active.cancel();
-          resolve(null);
-        }, timeoutMs);
-      });
-      const chunks: string[] = [];
-      const turn = active
-        .turn(
-          handoffCompactionPrompt(request),
-          (frame) => {
-            if (frame.kind === "text") chunks.push(frame.text);
-          },
+    const prompt = handoffCompactionPrompt(request);
+    const chunks: string[] = [];
+    const onFrame = (frame: ExternalBrainFrame): void => { if (frame.kind === "text") chunks.push(frame.text); };
+    const controller = new AbortController();
+    const state: { active: ExternalBrainSession | null } = { active: null };
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        state.active?.cancel();
+        resolve(null);
+      }, timeoutMs);
+    });
+    const run = (async (): Promise<ExternalBrainResult<void> | null> => {
+      if (typeof input.brain.runOnce === "function") {
+        return await input.brain.runOnce(
+          { target: input.target, reasoningBudget: "low", prompt, timeoutMs },
+          onFrame,
           controller.signal,
-        )
-        .catch(() => null);
-      const result = await Promise.race([turn, timeout]);
-      clearTimeout(timer);
-      if (timedOut || result === null || !result.ok) return fallback;
+        );
+      }
+      const opened = await input.brain.openSession({ target: input.target, reasoningBudget: "low" });
+      if (!opened.ok) return null;
+      if (controller.signal.aborted) {
+        await opened.value.close().catch(() => undefined);
+        return null;
+      }
+      state.active = opened.value;
+      return await state.active.turn(prompt, onFrame, controller.signal);
+    })().catch(() => null);
+    try {
+      const result = await Promise.race([run, timeout]);
+      if (timedOut || controller.signal.aborted || result === null || !result.ok) return fallback;
       const trimmed = chunks.join("").trim();
-      if (trimmed.length === 0) return fallback;
-      return truncateUtf8Bytes(trimmed, request.maxBytes);
+      return trimmed.length > 0 ? truncateUtf8Bytes(trimmed, request.maxBytes) : fallback;
     } catch {
       return fallback;
     } finally {
-      if (session !== null) {
-        try {
-          await session.close();
-        } catch {
-          // Best-effort close; the fallback or summary is already decided.
-        }
-      }
+      if (timer !== undefined) clearTimeout(timer);
+      await state.active?.close().catch(() => undefined);
     }
   };
 }

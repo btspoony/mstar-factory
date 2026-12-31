@@ -140,29 +140,55 @@ export interface MstarViewBridge {
   refresh(): Promise<MstarViewBridgeResult<{ readonly ok: true; readonly snapshot: MstarStatusSnapshot }>>;
   decide(request: MstarViewDecideInput): Promise<MstarViewDecideResult>;
   lastSnapshot(): MstarStatusSnapshot | null;
-  serverInfo(): { readonly serverKey: string; readonly origin: string; readonly token: string } | null;
+  serverInfo(target?: {
+    readonly repoHandle?: string;
+    readonly harnessPath?: string;
+  }): { readonly serverKey: string; readonly origin: string; readonly token: string } | null;
   dispose(): Promise<void>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapCliEnvelopeData(value: unknown): unknown {
+  if (isRecord(value) && isRecord(value.data)) {
+    if (
+      value.bundles === undefined &&
+      value.decisions === undefined &&
+      value.pendingDecisions === undefined &&
+      value.pending === undefined
+    ) {
+      return value.data;
+    }
+  }
+  return value;
 }
 
 function normalizeSnapshotPayload(
   data: unknown,
   refreshedAt: number,
 ): MstarStatusSnapshot {
-  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
-    const rec = data as Record<string, unknown>;
-    // mstar 7.0.0-rc.2 wraps `status snapshot` output in the shared CLI envelope (`data.data`).
+  if (isRecord(data)) {
+    const rec = data;
+    // mstar 7.0.0 wraps `status snapshot` output in the shared CLI envelope (`data.data`).
     const payload =
+      rec.runs === undefined &&
       rec.execution === undefined &&
       rec.review === undefined &&
-      typeof rec.data === "object" &&
-      rec.data !== null &&
-      !Array.isArray(rec.data)
-        ? (rec.data as Record<string, unknown>)
+      isRecord(rec.data)
+        ? rec.data
         : rec;
+    const execution =
+      isRecord(payload.execution) && Array.isArray(payload.runs)
+        ? { ...payload.execution, runs: payload.runs }
+        : Array.isArray(payload.runs)
+          ? { runs: payload.runs }
+          : (payload.execution ?? payload.status ?? payload.list ?? null);
     return {
       source: "snapshot",
       refreshedAt,
-      execution: payload.execution ?? payload.status ?? payload.list ?? null,
+      execution,
       review: payload.review ?? payload.decisions ?? null,
       raw: data,
     };
@@ -197,10 +223,34 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     readonly token: string;
   }
 
-  let activeServer: ActiveMstarServer | null = null;
-  let startingPromise: Promise<
-    MstarViewBridgeResult<{ readonly ok: true; readonly server: ActiveMstarServer }>
-  > | null = null;
+  const resolveScopeTarget = (
+    target?: { readonly repoHandle?: string; readonly harnessPath?: string },
+  ): { readonly repoHandle?: string; readonly harnessPath?: string } => {
+    const base = resolveTargetArgs();
+    const overrideRepo =
+      target?.repoHandle !== undefined && target.repoHandle.trim() !== ""
+        ? target.repoHandle
+        : undefined;
+    const overrideHarness =
+      target?.harnessPath !== undefined && target.harnessPath.trim() !== ""
+        ? target.harnessPath
+        : undefined;
+    return {
+      ...base,
+      ...(overrideRepo !== undefined ? { repoHandle: overrideRepo } : {}),
+      ...(overrideHarness !== undefined ? { harnessPath: overrideHarness } : {}),
+    };
+  };
+
+  const scopeKeyFor = (
+    target: { readonly repoHandle?: string; readonly harnessPath?: string },
+  ): string => JSON.stringify([target.harnessPath ?? null, target.repoHandle ?? null]);
+
+  const activeServers = new Map<string, ActiveMstarServer>();
+  const startingPromises = new Map<
+    string,
+    Promise<MstarViewBridgeResult<{ readonly ok: true; readonly server: ActiveMstarServer }>>
+  >();
   let watchId: string | null = null;
   let watchStarting: Promise<{ readonly ok: boolean; readonly watchId: string | null }> | null = null;
   let snapshot: MstarStatusSnapshot | null = null;
@@ -216,11 +266,15 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       readonly reused: boolean;
     }>
   > => {
-    if (activeServer !== null) {
-      return { ok: true, server: activeServer, reused: true };
+    const scopeTarget = resolveScopeTarget(target);
+    const key = scopeKeyFor(scopeTarget);
+    const existing = activeServers.get(key);
+    if (existing !== undefined) {
+      return { ok: true, server: existing, reused: true };
     }
-    if (startingPromise !== null) {
-      const joined = await startingPromise;
+    const inflight = startingPromises.get(key);
+    if (inflight !== undefined) {
+      const joined = await inflight;
       if (!joined.ok) return joined;
       return { ok: true, server: joined.server, reused: true };
     }
@@ -228,12 +282,8 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       return { ok: false, code: "IO_FAILED", message: "mstarViewServeStart is unavailable" };
     }
     const startCall = (async () => {
-      const dynamicRepoHandle = target?.repoHandle ?? options.resolveRepoHandle?.();
       const started = await options.factoryExec.mstarViewServeStart!({
-        ...resolveTargetArgs(),
-        ...(dynamicRepoHandle !== undefined && dynamicRepoHandle.trim() !== ""
-          ? { repoHandle: dynamicRepoHandle }
-          : {}),
+        ...scopeTarget,
         lang,
       });
       if (!started.ok) {
@@ -260,16 +310,18 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
         origin: started.value.origin,
         token: started.value.token,
       };
-      activeServer = server;
+      activeServers.set(key, server);
       return { ok: true as const, server };
     })();
-    startingPromise = startCall;
+    startingPromises.set(key, startCall);
     try {
       const resolved = await startCall;
       if (!resolved.ok) return resolved;
       return { ok: true, server: resolved.server, reused: false };
     } finally {
-      startingPromise = null;
+      if (startingPromises.get(key) === startCall) {
+        startingPromises.delete(key);
+      }
     }
   };
 
@@ -375,11 +427,38 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
           message: `mstar view decisions failed: ${decisionsRes.code}`,
         };
       }
+      const listPayload = unwrapCliEnvelopeData(listRes.value.data);
+      const decisionsPayload = unwrapCliEnvelopeData(decisionsRes.value.data);
+      const bundles =
+        isRecord(listPayload) && Array.isArray(listPayload.bundles)
+          ? listPayload.bundles
+          : Array.isArray(listPayload)
+            ? listPayload
+            : [];
+      const decisionsRec = isRecord(decisionsPayload) ? decisionsPayload : null;
+      const pendingDecisions =
+        decisionsRec !== null && Array.isArray(decisionsRec.pendingDecisions)
+          ? decisionsRec.pendingDecisions
+          : decisionsRec !== null && Array.isArray(decisionsRec.pending)
+            ? decisionsRec.pending
+            : decisionsRec !== null && Array.isArray(decisionsRec.decisions)
+              ? decisionsRec.decisions
+              : Array.isArray(decisionsPayload)
+                ? decisionsPayload
+                : [];
+      const records =
+        decisionsRec !== null && Array.isArray(decisionsRec.records)
+          ? decisionsRec.records
+          : undefined;
       next = {
         source: "fallback",
         refreshedAt: at,
-        execution: listRes.value.data,
-        review: decisionsRes.value.data,
+        execution: { runs: [], bundles },
+        review: {
+          bundles,
+          pendingDecisions,
+          ...(records !== undefined ? { records } : {}),
+        },
         raw: { list: listRes.value.data, decisions: decisionsRes.value.data },
       };
     } else {
@@ -452,6 +531,9 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
       String(request.revision),
       request.action,
       request.option ?? null,
+      request.supersedes ?? null,
+      targetArgs.repoHandle ?? null,
+      targetArgs.harnessPath ?? null,
     ]);
     if (recordedDecisions.has(dedupeKey)) {
       return { ok: true, data: recordedDecisions.get(dedupeKey) };
@@ -476,6 +558,18 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     return { ok: true, data: res.value.data };
   };
 
+  const serverInfo = (target?: {
+    readonly repoHandle?: string;
+    readonly harnessPath?: string;
+  }): ActiveMstarServer | null => {
+    if (target !== undefined) {
+      return activeServers.get(scopeKeyFor(resolveScopeTarget(target))) ?? null;
+    }
+    const defaultMatch = activeServers.get(scopeKeyFor(resolveTargetArgs()));
+    if (defaultMatch !== undefined) return defaultMatch;
+    return activeServers.values().next().value ?? null;
+  };
+
   const dispose = async (): Promise<void> => {
     disposed = true;
     const activeWatch = watchId;
@@ -483,13 +577,14 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     if (activeWatch !== null && options.factoryExec.stopWatch !== undefined) {
       await options.factoryExec.stopWatch({ watchId: activeWatch });
     }
-    const server = activeServer;
-    activeServer = null;
-    if (server !== null && options.factoryExec.mstarViewServeStop !== undefined) {
-      await options.factoryExec.mstarViewServeStop({
-        serverKey: server.serverKey,
-        ...resolveTargetArgs(),
-      });
+    const servers = [...activeServers.values()];
+    activeServers.clear();
+    if (options.factoryExec.mstarViewServeStop !== undefined) {
+      for (const server of servers) {
+        await options.factoryExec.mstarViewServeStop({
+          serverKey: server.serverKey,
+        });
+      }
     }
   };
 
@@ -500,7 +595,7 @@ export function createMstarViewBridge(options: MstarViewBridgeOptions): MstarVie
     refresh,
     decide,
     lastSnapshot: () => snapshot,
-    serverInfo: () => activeServer,
+    serverInfo,
     dispose,
   };
 }

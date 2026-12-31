@@ -6,6 +6,7 @@
 //! before spawning the CLI.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -51,19 +52,70 @@ impl ViewServer {
 static SERVERS: LazyLock<Mutex<HashMap<String, ViewServer>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) fn command(args: &[&str]) -> Command {
-    let mut cmd = Command::new("mstar");
-    cmd.args(args);
-    crate::apply_enriched_path(&mut cmd);
-    #[cfg(test)]
+fn is_exec_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves `mstar-harness` ahead of `mstar` across `search_path`, falling back to bare `"mstar"`.
+pub(crate) fn resolve_cli_binary(search_path: &OsStr) -> PathBuf {
+    for candidate_name in ["mstar-harness", "mstar"] {
+        for dir in std::env::split_paths(search_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(candidate_name);
+            if is_exec_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("mstar")
+}
+
+pub(crate) fn command(args: &[&str]) -> Command {
+    let enriched = crate::enriched_path();
+    #[cfg(test)]
+    let (search_path, test_vars): (std::ffi::OsString, Vec<(String, String)>) = {
         let guard = TEST_ENV
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(env) = guard.as_ref() {
-            for (k, v) in &env.vars {
-                cmd.env(k, v);
-            }
+            let override_path = env
+                .vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| std::ffi::OsString::from(v));
+            (override_path.unwrap_or_else(|| enriched.clone()), env.vars.clone())
+        } else {
+            (enriched.clone(), Vec::new())
+        }
+    };
+    #[cfg(not(test))]
+    let search_path = enriched.clone();
+
+    let binary = resolve_cli_binary(&search_path);
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    cmd.env("PATH", enriched);
+    #[cfg(test)]
+    {
+        for (k, v) in test_vars {
+            cmd.env(k, v);
         }
     }
     cmd

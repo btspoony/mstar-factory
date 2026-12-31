@@ -123,8 +123,8 @@ test("bridge lazy-starts single view serve instance with lang=zh, falls back fro
   expect(bridge.lastSnapshot()).toEqual({
     source: "fallback",
     refreshedAt: 5_000,
-    execution: [{ id: "iter-1" }],
-    review: [{ key: "d-1" }],
+    execution: { runs: [], bundles: [{ id: "iter-1" }] },
+    review: { bundles: [{ id: "iter-1" }], pendingDecisions: [{ key: "d-1" }] },
     raw: { list: [{ id: "iter-1" }], decisions: [{ key: "d-1" }] },
   });
 
@@ -348,4 +348,187 @@ test("refresh + attachWatch lifecycle dedupes watch start, records snapshot and 
   await bridge.dispose();
   expect(watchStops).toBe(1);
   expect(stops).toBe(0);
+});
+
+test("bridge normalizes mstar 7.0.0 runs[] snapshot envelope (with and without execution)", async () => {
+  const runs = [{ id: "run-1", status: "active", archived: null }];
+  const review = { bundles: [{ bundleId: "notes:a", pendingCount: 1 }], pendingDecisions: [] };
+  const exec1 = fakeExec({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: {
+        supported: true,
+        fallbackRequired: false,
+        data: {
+          version: 1,
+          command: "status.snapshot",
+          status: "ok",
+          exitCode: 0,
+          data: { runs, review },
+        },
+      },
+    }),
+  });
+  const bridge1 = createMstarViewBridge({ factoryExec: exec1, repoHandle: "repo_1", now: () => 8_000 });
+  expect((await bridge1.refresh()).ok).toBe(true);
+  expect(bridge1.lastSnapshot()).toMatchObject({
+    source: "snapshot",
+    refreshedAt: 8_000,
+    execution: { runs },
+    review,
+  });
+
+  const exec2 = fakeExec({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: {
+        supported: true,
+        fallbackRequired: false,
+        data: { execution: { available: true }, runs, review },
+      },
+    }),
+  });
+  const bridge2 = createMstarViewBridge({ factoryExec: exec2, repoHandle: "repo_1", now: () => 8_500 });
+  expect((await bridge2.refresh()).ok).toBe(true);
+  expect(bridge2.lastSnapshot()).toMatchObject({
+    source: "snapshot",
+    execution: { available: true, runs },
+    review,
+  });
+});
+
+test("bridge fallback unwraps CLI envelopes and normalizes decisions/pending/records", async () => {
+  const bundles = [{ bundleId: "notes:demo", pendingCount: 1 }];
+  const decisions = [{ id: "d1", bundleId: "notes:demo", decisionKey: "k1" }];
+  const records = [{ decisionId: "dec-old" }];
+
+  const execDecisions = fakeExec({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: { supported: false, fallbackRequired: true, reason: "snapshot_unavailable" },
+    }),
+    mstarViewList: async () => ({
+      ok: true,
+      value: { data: { version: 1, command: "view.list", data: { bundles } } },
+    }),
+    mstarViewDecisions: async () => ({
+      ok: true,
+      value: { data: { version: 1, command: "view.decisions", data: { decisions, records } } },
+    }),
+  });
+  const b1 = createMstarViewBridge({ factoryExec: execDecisions, repoHandle: "repo_1", now: () => 9_000 });
+  expect((await b1.refresh()).ok).toBe(true);
+  expect(b1.lastSnapshot()).toMatchObject({
+    source: "fallback",
+    execution: { runs: [], bundles },
+    review: { bundles, pendingDecisions: decisions, records },
+  });
+
+  const pending = [{ id: "p1", bundleId: "notes:demo", decisionKey: "k2" }];
+  const execPending = fakeExec({
+    mstarStatusSnapshot: async () => ({
+      ok: true,
+      value: { supported: false, fallbackRequired: true, reason: "snapshot_unavailable" },
+    }),
+    mstarViewList: async () => ({
+      ok: true,
+      value: { data: { version: 1, command: "view.list", data: { bundles } } },
+    }),
+    mstarViewDecisions: async () => ({
+      ok: true,
+      value: { data: { version: 1, command: "view.decisions", data: { pending } } },
+    }),
+  });
+  const b2 = createMstarViewBridge({ factoryExec: execPending, repoHandle: "repo_1", now: () => 9_100 });
+  expect((await b2.refresh()).ok).toBe(true);
+  expect(b2.lastSnapshot()).toMatchObject({
+    source: "fallback",
+    execution: { runs: [], bundles },
+    review: { bundles, pendingDecisions: pending },
+  });
+});
+
+test("bridge isolates view serve instances per {repoHandle, harnessPath} scope and disposes all", async () => {
+  const started: { readonly repoHandle?: string; readonly harnessPath?: string }[] = [];
+  const stoppedKeys: string[] = [];
+  let seq = 0;
+  const exec = fakeExec({
+    mstarViewServeStart: async (req) => {
+      seq += 1;
+      started.push({
+        ...(req?.repoHandle !== undefined ? { repoHandle: req.repoHandle } : {}),
+        ...(req?.harnessPath !== undefined ? { harnessPath: req.harnessPath } : {}),
+      });
+      return {
+        ok: true,
+        value: {
+          serverKey: `srv_${seq}`,
+          origin: `http://127.0.0.1:${45000 + seq}`,
+          token: `tok_${seq}`,
+          reused: false,
+        },
+      };
+    },
+    mstarViewServeStop: async (req) => {
+      if (req?.serverKey !== undefined) stoppedKeys.push(req.serverKey);
+      return { ok: true, value: { stopped: true, count: 1 } };
+    },
+  });
+  const bridge = createMstarViewBridge({ factoryExec: exec });
+  const a1 = await bridge.openNode({ deeplinkPath: "/p/notes/a", repoHandle: "repo_A" });
+  const b1 = await bridge.openNode({ deeplinkPath: "/p/notes/b", repoHandle: "repo_B" });
+  const a2 = await bridge.openNode({ deeplinkPath: "/p/notes/a2", repoHandle: "repo_A" });
+  expect(started).toHaveLength(2);
+  expect(a1).toMatchObject({ ok: true, serverKey: "srv_1", reused: false });
+  expect(b1).toMatchObject({ ok: true, serverKey: "srv_2", reused: false });
+  expect(a2).toMatchObject({ ok: true, serverKey: "srv_1", reused: true });
+  expect(bridge.serverInfo({ repoHandle: "repo_A" })?.serverKey).toBe("srv_1");
+  expect(bridge.serverInfo({ repoHandle: "repo_B" })?.serverKey).toBe("srv_2");
+  expect(bridge.serverInfo()?.serverKey).toBe("srv_1");
+
+  await bridge.dispose();
+  expect(stoppedKeys.sort()).toEqual(["srv_1", "srv_2"]);
+  expect(bridge.serverInfo()).toBeNull();
+});
+
+test("bridge decide dedupeKey differentiates supersedes and target scope", async () => {
+  const calls: unknown[] = [];
+  const exec = fakeServe({
+    mstarViewDecide: async (request) => {
+      calls.push(request);
+      return { ok: true, value: { data: { call: calls.length } } };
+    },
+  });
+  const shared = new Map<string, unknown>();
+  const bridgeA = createMstarViewBridge({
+    factoryExec: exec.exec,
+    repoHandle: "repo_A",
+    recordedDecisions: shared,
+  });
+  const bridgeB = createMstarViewBridge({
+    factoryExec: exec.exec,
+    repoHandle: "repo_B",
+    recordedDecisions: shared,
+  });
+  const base = {
+    bundle: "notes:demo",
+    key: "k1",
+    revision: "r1",
+    action: "lock-direction",
+    humanConfirmed: true,
+    source: "owner_click" as const,
+  };
+  expect((await bridgeA.decide(base)).ok).toBe(true);
+  expect(calls).toHaveLength(1);
+  // Same request on same scope is deduped.
+  expect((await bridgeA.decide(base)).ok).toBe(true);
+  expect(calls).toHaveLength(1);
+  // Adding supersedes must NOT be deduped.
+  expect((await bridgeA.decide({ ...base, supersedes: "dec-prev" })).ok).toBe(true);
+  expect(calls).toHaveLength(2);
+  // Different repoHandle must NOT be deduped even with shared cache.
+  expect((await bridgeB.decide(base)).ok).toBe(true);
+  expect(calls).toHaveLength(3);
+  await bridgeA.dispose();
+  await bridgeB.dispose();
 });

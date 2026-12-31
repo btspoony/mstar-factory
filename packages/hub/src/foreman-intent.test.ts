@@ -11,7 +11,6 @@ import {
   admitIntent,
   applyIntentReceipt,
   buildRepairPrompt,
-  enforceBaseHeadDelta,
   ensureIntentSchema,
   formatDispatchId,
   formatWorkerReportBlock,
@@ -25,10 +24,8 @@ import {
   parseMstarIntent,
   pendingIntents,
   planIntentRepair,
-  readBaseHead,
   reconcileIntentViews,
   reconcileStalePendingIntents,
-  recordBaseHead,
   recordIntent,
   runIntentOutbox,
   shotModeFor,
@@ -882,46 +879,6 @@ describe("reconcileStalePendingIntents", () => {
 
       expect(reconcileStalePendingIntents(db, { maxAgeMs: 5_000, now: 10_000 })).toEqual([]);
       expect(() => reconcileStalePendingIntents(db, { maxAgeMs: -1, now: 10_000 })).toThrow();
-    });
-  });
-});
-
-describe("A-13 base HEAD", () => {
-  it("records once, reads back, and detects any HEAD movement", () => {
-    withDb((db) => {
-      expect(readBaseHead(db, "o1/c1/1")).toBeNull();
-      const record = recordBaseHead(db, {
-        factoryId: "f1",
-        cellId: "c1",
-        dispatchId: "o1/c1/1",
-        baseHead: "abc123",
-        now: 1_000,
-      });
-      expect(record).toEqual({
-        dispatchId: "o1/c1/1",
-        factoryId: "f1",
-        cellId: "c1",
-        baseHead: "abc123",
-        recordedAt: new Date(1_000).toISOString(),
-      });
-      expect(readBaseHead(db, "o1/c1/1")).toEqual(record);
-
-      const duplicate = recordBaseHead(db, {
-        factoryId: "f1",
-        cellId: "c1",
-        dispatchId: "o1/c1/1",
-        baseHead: "different",
-        now: 2_000,
-      });
-      expect(duplicate).toEqual(record);
-
-      expect(enforceBaseHeadDelta(record, "abc123")).toEqual({ ok: true });
-      expect(enforceBaseHeadDelta(record, "def456")).toEqual({
-        ok: false,
-        code: "BASE_HEAD_CHANGED",
-        baseHead: "abc123",
-        observedHead: "def456",
-      });
     });
   });
 });

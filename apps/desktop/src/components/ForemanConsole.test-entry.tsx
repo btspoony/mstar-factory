@@ -1404,6 +1404,27 @@ function createFakeHub(options?: {
     });
   }
   if (options?.withL2LoopSnapshot === true) {
+    const viewDecide = (request: {
+      readonly bundle: string;
+      readonly option?: string;
+      readonly humanConfirmed?: boolean;
+      readonly source?: string;
+    }) => {
+      collabLog.set([
+        ...collabLog(),
+        `view-decide:${request.bundle}:${String(request.humanConfirmed)}:${String(request.source)}`,
+        ...(options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist"
+          ? [`view-option:${request.option}`]
+          : []),
+      ]);
+      if (options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist") {
+        return new Promise<{ ok: true; data: { recorded: boolean } }>((resolve) => {
+          releaseStalePersistView = () => resolve({ ok: true, data: { recorded: true } });
+        });
+      }
+      return Promise.resolve({ ok: true as const, data: { recorded: true } });
+    };
+    let viewDecidedOnce = false;
     Object.assign(hub, {
       acknowledgeDecision: async (input: {
         readonly decisionId: string;
@@ -1411,6 +1432,32 @@ function createFakeHub(options?: {
         readonly source: "outbox" | "alarm" | "mstar_view";
         readonly targetActorId?: string;
       }) => {
+        // Mirror Task 1 SingleProcessHub.acknowledgeDecision: write View before ack/send.
+        if (options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist") {
+          await viewDecide({
+            bundle: "bundle-exact-1",
+            option: input.optionId,
+            humanConfirmed: true,
+            source: "owner_click",
+          });
+        } else if (options.l2LoopScenario === "deferred-retry") {
+          if (!viewDecidedOnce) {
+            viewDecidedOnce = true;
+            await viewDecide({
+              bundle: "bundle-exact-1",
+              option: input.optionId,
+              humanConfirmed: true,
+              source: "owner_click",
+            });
+          }
+        } else if (options.l2LoopScenario === "same-card-deferred") {
+          await viewDecide({
+            bundle: "bundle-exact-1",
+            option: input.optionId,
+            humanConfirmed: true,
+            source: "owner_click",
+          });
+        }
         l2AckCallCount += 1;
         collabLog.set([
           ...collabLog(),
@@ -1455,19 +1502,7 @@ function createFakeHub(options?: {
         return { ok: true, acknowledged: true, deliveredToOrche: true, message: "已落账并送达" };
       },
       mstarViewBridge: {
-        decide: (request: { readonly bundle: string; readonly option?: string; readonly humanConfirmed?: boolean; readonly source?: string }) => {
-          collabLog.set([
-            ...collabLog(),
-            `view-decide:${request.bundle}:${String(request.humanConfirmed)}:${String(request.source)}`,
-            ...(options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist" ? [`view-option:${request.option}`] : []),
-          ]);
-          if (options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist") {
-            return new Promise<{ ok: true; data: { recorded: boolean } }>((resolve) => {
-              releaseStalePersistView = () => resolve({ ok: true, data: { recorded: true } });
-            });
-          }
-          return Promise.resolve({ ok: true as const, data: { recorded: true } });
-        },
+        decide: viewDecide,
       },
     });
   }

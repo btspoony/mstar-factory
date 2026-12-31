@@ -5,12 +5,14 @@ import type { ForemanAlarm } from "../../../packages/hub/src/foreman-alarms.ts";
 import {
   alarmDecision,
   buildForemanState,
+  engineDispatchCapability,
   factoryRefusalText,
   formatClockTime,
   frameActivity,
   isTerminalWorkerState,
   petActivityFor,
   petAggregate,
+  watchPetActivity,
   workerActivityFor,
   workerProfileForEngine,
 } from "./console-state";
@@ -210,4 +212,87 @@ test("factoryRefusalText maps codes to calm Chinese messages without raw code or
   expect(factoryRefusalText("LABEL_MISMATCH")).toContain("标签");
   expect(factoryRefusalText("GITIGNORE_MISSING_MSTAR")).toContain(".mstar/");
   expect(factoryRefusalText("/tmp/secret-path FAILED")).toBe("操作未完成，请稍后重试");
+});
+
+test("engineDispatchCapability marks the 6 whitelisted engines supported and returns honest Chinese notices otherwise", () => {
+  for (const engine of ["codex", "claude", "opencode", "dsh", "pi", "omp"]) {
+    expect(engineDispatchCapability(engine)).toEqual({ supported: true, notice: null });
+  }
+  for (const engine of ["kimi", "cursor-agent", "agy"]) {
+    const cap = engineDispatchCapability(engine);
+    expect(cap.supported).toBe(false);
+    expect(cap.notice).toContain("团队分工");
+    expect(cap.notice).toContain(engine);
+  }
+  const missing = engineDispatchCapability(null);
+  expect(missing.supported).toBe(false);
+  expect(missing.notice).toContain("团队分工");
+});
+
+test("watchPetActivity sums openAlarms + outboxL2 + mstarView and refreshes immediately on scene events", () => {
+  let alarms: ForemanAlarm[] = [
+    alarm("a1", "f1", "2026-12-25T14:00:00.000Z"),
+    alarm("a2", "f1", "2026-12-25T14:01:00.000Z", "2026-12-25T14:02:00.000Z"),
+  ];
+  let pending = { outboxL2: 2, mstarView: 3 };
+  let working = false;
+  const sceneListeners = new Set<(event: unknown) => void>();
+  const busListeners = new Set<(event: unknown) => void>();
+  const published: { mode: string; label: string; count: number; activeWorkers?: number }[] = [];
+
+  const stop = watchPetActivity(
+    {
+      bus: {
+        onAny: (listener) => {
+          busListeners.add(listener as (event: unknown) => void);
+          return () => busListeners.delete(listener as (event: unknown) => void);
+        },
+      },
+      listAlarms: () => alarms,
+      turnActive: () => working,
+      listFactories: () => [],
+      pendingDecisionCounts: () => pending,
+      subscribeSceneEvents: (listener) => {
+        sceneListeners.add(listener);
+        return () => sceneListeners.delete(listener);
+      },
+    },
+    (activity) => published.push(activity),
+  );
+
+  expect(published[published.length - 1]).toEqual({
+    mode: "needs-attention",
+    label: "待我处理 · 6",
+    count: 6,
+    activeWorkers: 0,
+  });
+
+  // Clearing alarms and decisions drops the badge back to idle on scene event.
+  alarms = [];
+  pending = { outboxL2: 0, mstarView: 0 };
+  for (const listener of sceneListeners) listener({ kind: "harness_refreshed" });
+  expect(published[published.length - 1]).toEqual({
+    mode: "idle",
+    label: "待命",
+    count: 0,
+    activeWorkers: 0,
+  });
+
+  // A new mstar_view decision raises the badge immediately via scene event.
+  pending = { outboxL2: 0, mstarView: 2 };
+  for (const listener of sceneListeners) listener({ kind: "harness_refreshed" });
+  expect(published[published.length - 1]).toEqual({
+    mode: "needs-attention",
+    label: "待我处理 · 2",
+    count: 2,
+    activeWorkers: 0,
+  });
+
+  // Unsubscribe cleans up scene listeners so later events do not publish.
+  stop();
+  expect(sceneListeners.size).toBe(0);
+  working = true;
+  const countAfterStop = published.length;
+  for (const listener of sceneListeners) listener({ kind: "harness_refreshed" });
+  expect(published.length).toBe(countAfterStop);
 });

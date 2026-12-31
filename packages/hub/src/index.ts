@@ -10,10 +10,12 @@ export {
   type ExternalBrainPort,
   type ExternalBrainProvider,
   type ExternalBrainReclaimProof,
+  type ExternalBrainRecoveryClass,
   type ExternalBrainRefusalCode,
   type ExternalBrainResult,
   type ExternalBrainSession,
   type ExternalBrainTarget,
+  type ExternalBrainTrustFailureReason,
   type ExternalBrainUsage,
 } from "./external-brain-port.js";
 export type { ForemanFrameEvent } from "./foreman-episode.js";

@@ -652,7 +652,12 @@ fn path_enrichment_command_builders_select_temporary_executables() {
     let _lock = scratch_lock();
     let dir = TempDir::new("path-select");
     let bin = dir.path.join("bin");
-    for (name, marker) in [("git", "fake-git"), ("hc", "fake-hc"), ("mstar", "fake-mstar")] {
+    for (name, marker) in [
+        ("git", "fake-git"),
+        ("hc", "fake-hc"),
+        ("mstar", "fake-mstar"),
+        ("mstar-harness", "fake-mstar"),
+    ] {
         write_script(&bin, name, &format!("#!/bin/sh\necho {marker}\n"));
     }
     let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
@@ -958,6 +963,9 @@ fn orphan_reap_kills_long_lived_children_after_parent_sigkill() {
     ] {
         let dir = TempDir::new(&format!("orphan-{mode}"));
         write_script(&dir.path.join("bin"), name, script);
+        if mode == "view" {
+            write_script(&dir.path.join("bin"), "mstar-harness", script);
+        }
         let mut child = spawn_orphan_helper(mode, &dir.path);
         let pid_file = dir.path.join("pid");
         let ready = dir.path.join("ready");
@@ -977,6 +985,7 @@ fn orphan_reap_kills_view_server_started_before_ready_line_after_parent_sigkill(
     let script = "#!/bin/sh\necho $$ > \"$FACTORY_TEST_PIDFILE\"\nexec /bin/sleep 60\n";
     let dir = TempDir::new("orphan-view-startup");
     write_script(&dir.path.join("bin"), "mstar", script);
+    write_script(&dir.path.join("bin"), "mstar-harness", script);
     let mut child = spawn_orphan_helper("view-startup", &dir.path);
     let pid_file = dir.path.join("pid");
     let target_pid = await_orphan_pid(
@@ -2649,12 +2658,11 @@ esac
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
 
-    let inherited_path = std::env::var("PATH").unwrap_or_default();
     let _guard = scratch_lock();
     *mstar_cli::TEST_ENV
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
-        vars: vec![("PATH".into(), format!("{}:{inherited_path}", dir.path.display()))],
+        vars: vec![("PATH".into(), format!("{}:/usr/bin:/bin", dir.path.display()))],
     });
 
     let snap = value_of(mstar_cli::status_snapshot("{}"));
@@ -2702,6 +2710,444 @@ esac
     *mstar_cli::TEST_ENV
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[test]
+fn mstar_cli_prefers_mstar_harness_and_falls_back_to_mstar() {
+    struct TestEnvReset;
+    impl Drop for TestEnvReset {
+        fn drop(&mut self) {
+            *mstar_cli::TEST_ENV
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    let _guard = scratch_lock();
+    let _reset = TestEnvReset;
+    let dir_a = TempDir::new("mstar-bin-a");
+    let dir_b = TempDir::new("mstar-bin-b");
+
+    // Only `mstar` exists in dir_a -> falls back to `mstar`.
+    write_script(&dir_a.path, "mstar", "#!/bin/sh\necho from-mstar\n");
+    *mstar_cli::TEST_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
+        vars: vec![("PATH".into(), format!("{}:/usr/bin:/bin", dir_a.path.display()))],
+    });
+    let (ok, out) = run_capture_with_timeout(mstar_cli::command(&["--version"]), 1024, Duration::from_secs(5))
+        .expect("fallback command should run");
+    assert!(ok);
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "from-mstar");
+
+    // Both exist (even with `mstar` earlier in PATH) -> prefers `mstar-harness`.
+    write_script(&dir_b.path, "mstar-harness", "#!/bin/sh\necho from-mstar-harness\n");
+    *mstar_cli::TEST_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mstar_cli::MstarEnv {
+        vars: vec![(
+            "PATH".into(),
+            format!("{}:{}:/usr/bin:/bin", dir_a.path.display(), dir_b.path.display()),
+        )],
+    });
+    let (ok, out) = run_capture_with_timeout(mstar_cli::command(&["--version"]), 1024, Duration::from_secs(5))
+        .expect("preferred command should run");
+    assert!(ok);
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "from-mstar-harness");
+}
+
+#[test]
+fn start_mstar_watch_includes_runs_subdir_and_emits_events() {
+    let dir = TempDir::new("mstar-watch-runs");
+    let harness = dir.path.join(".mstar");
+    let runs_dir = harness.join("runs").join("r1");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    std::fs::create_dir_all(harness.join("notes")).unwrap();
+    std::fs::create_dir_all(harness.join("evidence")).unwrap();
+
+    let started = value_of(watch::start_mstar_watch(
+        &json!({ "harnessPath": harness.to_str().unwrap() }).to_string(),
+    ));
+    let watch_id = started["watchId"].as_str().unwrap().to_string();
+    let watched = started["watchedSubdirs"].as_array().unwrap();
+    assert!(
+        watched.iter().any(|item| item.as_str() == Some("runs")),
+        "expected runs in watchedSubdirs: {watched:?}"
+    );
+
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::write(runs_dir.join("ledger.json"), r#"{"version":1,"id":"r1","status":"active"}"#).unwrap();
+
+    let mut saw_ledger = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let drained = value_of(watch::drain_watch_events(
+            &json!({"watchId": watch_id}).to_string(),
+        ));
+        let events = drained["events"].as_array().unwrap();
+        if events.iter().any(|ev| ev["fileName"].as_str() == Some("ledger.json")) {
+            saw_ledger = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = watch::stop_watch(&json!({"watchId": watch_id}).to_string());
+    assert!(saw_ledger, "expected notify watcher to observe .mstar/runs/r1/ledger.json within 5s");
+}
+
+#[test]
+#[ignore = "requires mstar-harness 7.0.0 binary on PATH; run with --ignored"]
+fn real_mstar_harness_7_end_to_end_cli_watch_decide_and_dual_serve_isolation() {
+    let enriched = enriched_path();
+    let has_real_harness = std::env::split_paths(&enriched)
+        .any(|dir| dir.join("mstar-harness").is_file());
+    assert!(
+        has_real_harness,
+        "mstar-harness 7.0.0 binary must be installed on PATH when running this ignored E2E test"
+    );
+
+    struct ServeCleanup;
+    impl Drop for ServeCleanup {
+        fn drop(&mut self) {
+            let _ = mstar_cli::stop_all();
+        }
+    }
+
+    fn seed_project(root: &Path, marker: &str, rel_bundle: &str) -> PathBuf {
+        let harness = root.join(".mstar");
+        let bundle_dir = harness.join("notes").join(rel_bundle);
+        std::fs::create_dir_all(harness.join("runs").join("r-active")).unwrap();
+        std::fs::create_dir_all(harness.join("runs").join("r-stopped")).unwrap();
+        std::fs::create_dir_all(harness.join("evidence")).unwrap();
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+
+        std::fs::write(
+            harness.join("runs").join("r-active").join("ledger.json"),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "id": "r-active",
+                "createdAt": "2026-12-31T00:00:00.000Z",
+                "updatedAt": "2026-12-31T00:00:00.000Z",
+                "base": "deadbeef",
+                "target": "main",
+                "mode": "single",
+                "plan": "p1",
+                "status": "active",
+                "archived": null,
+                "tracks": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            harness.join("runs").join("r-stopped").join("ledger.json"),
+            serde_json::to_string(&json!({
+                "version": 1,
+                "id": "r-stopped",
+                "createdAt": "2026-12-31T00:00:00.000Z",
+                "updatedAt": "2026-12-31T00:00:00.000Z",
+                "base": "deadbeef",
+                "target": "main",
+                "mode": "single",
+                "plan": "p2",
+                "status": "stopped",
+                "archived": null,
+                "tracks": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            bundle_dir.join("goal-contract.md"),
+            format!(
+                "---\nrevision: r1\nprocess_lang: zh\ndecisions:\n  - key: lock-dir\n    kind: lock\n    title: Lock direction\n    prompt: Lock this direction?\n    status: open\n  - key: pick-one\n    kind: choice\n    title: Pick one option\n    prompt: Which option?\n    status: open\n    options:\n      - id: opt-a\n        label: Option A\n      - id: opt-b\n        label: Option B\n---\n# {marker}\nUnique marker: {marker}\n"
+            ),
+        )
+        .unwrap();
+        harness
+    }
+
+    fn http_get(
+        origin: &str,
+        path_and_query: &str,
+        cookies: &mut std::collections::BTreeMap<String, String>,
+    ) -> (u16, String) {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let addr = origin.strip_prefix("http://").expect("http origin");
+        let mut target = path_and_query.to_string();
+        for _ in 0..3 {
+            let mut stream = TcpStream::connect(addr).expect("connect loopback view server");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let cookie_header = if cookies.is_empty() {
+                String::new()
+            } else {
+                let joined = cookies
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("Cookie: {joined}\r\n")
+            };
+            let req = format!(
+                "GET {target} HTTP/1.1\r\nHost: {addr}\r\n{cookie_header}Connection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+            let status_line = head.lines().next().unwrap_or("");
+            let code: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut next_loc: Option<String> = None;
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim();
+                    if key == "set-cookie" {
+                        if let Some(pair) = val.split(';').next() {
+                            if let Some((ck, cv)) = pair.trim().split_once('=') {
+                                cookies.insert(ck.trim().to_string(), cv.trim().to_string());
+                            }
+                        }
+                    } else if key == "location" {
+                        next_loc = Some(val.to_string());
+                    }
+                }
+            }
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = next_loc {
+                    target = loc;
+                    continue;
+                }
+            }
+            return (code, body.to_string());
+        }
+        panic!("too many redirects for {path_and_query}");
+    }
+
+    let _guard = scratch_lock();
+    let _cleanup = ServeCleanup;
+    let dir_a = TempDir::new("real-mstar-a");
+    let dir_b = TempDir::new("real-mstar-b");
+    let rel_a = "2026-12-31/demo-a";
+    let rel_b = "2026-12-31/demo-b";
+    let bundle_a = format!("notes:{rel_a}");
+    let harness_a = seed_project(&dir_a.path, "PROJECT_A_MARKER", rel_a);
+    let harness_b = seed_project(&dir_b.path, "PROJECT_B_MARKER", rel_b);
+
+    // 1. Real status snapshot returns runs[] with active run and omits stopped run.
+    let snap = value_of(mstar_cli::status_snapshot(
+        &json!({ "harnessPath": harness_a.to_str().unwrap() }).to_string(),
+    ));
+    assert_eq!(snap["supported"], true);
+    let runs = snap["data"]["data"]["runs"].as_array().expect("runs array");
+    assert!(runs.iter().any(|r| r["id"] == "r-active" && r["status"] == "active"));
+    assert!(!runs.iter().any(|r| r["id"] == "r-stopped"));
+
+    // 2. Real start_mstar_watch includes `.mstar/runs/` and observes ledger writes.
+    let started_watch = value_of(watch::start_mstar_watch(
+        &json!({ "harnessPath": harness_a.to_str().unwrap() }).to_string(),
+    ));
+    let watch_id = started_watch["watchId"].as_str().unwrap().to_string();
+    assert!(
+        started_watch["watchedSubdirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("runs"))
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    let watch_run = harness_a.join("runs").join("r-watch");
+    std::fs::create_dir_all(&watch_run).unwrap();
+    std::fs::write(
+        watch_run.join("ledger.json"),
+        serde_json::to_string(&json!({
+            "version": 1,
+            "id": "r-watch",
+            "createdAt": "2026-12-31T00:00:00.000Z",
+            "updatedAt": "2026-12-31T00:00:00.000Z",
+            "base": "deadbeef",
+            "target": "main",
+            "mode": "single",
+            "plan": "p-watch",
+            "status": "active",
+            "archived": null,
+            "tracks": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut saw_watch = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let drained = value_of(watch::drain_watch_events(
+            &json!({ "watchId": watch_id }).to_string(),
+        ));
+        if drained["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["fileName"].as_str() == Some("ledger.json"))
+        {
+            saw_watch = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = watch::stop_watch(&json!({ "watchId": watch_id }).to_string());
+    assert!(saw_watch, "real watch did not observe .mstar/runs/r-watch/ledger.json");
+
+    // 3. Real fallback shape: view list + view decisions --pending.
+    let list = value_of(mstar_cli::view_list(
+        &json!({ "harnessPath": harness_a.to_str().unwrap() }).to_string(),
+    ));
+    let bundles = list["data"]["data"]["bundles"].as_array().expect("bundles");
+    assert!(bundles.iter().any(|b| b["bundleId"] == bundle_a && b["deeplinkPath"] == format!("/p/notes/{rel_a}")));
+
+    let decs = value_of(mstar_cli::view_decisions(
+        &json!({ "harnessPath": harness_a.to_str().unwrap(), "pending": true }).to_string(),
+    ));
+    assert!(decs["data"]["data"]["decisions"].as_array().unwrap().len() >= 2);
+    assert_eq!(decs["data"]["data"]["records"], json!([]));
+
+    // 4. Real view decide: lock forbids --option, succeeds without --option; choice + supersedes.
+    assert!(mstar_cli::view_decide(
+        &json!({
+            "harnessPath": harness_a.to_str().unwrap(),
+            "bundle": bundle_a,
+            "key": "lock-dir",
+            "revision": "r1",
+            "action": "lock-direction",
+            "option": "lock-direction",
+            "humanConfirmed": true,
+            "source": "owner_click",
+        })
+        .to_string(),
+    )
+    .is_err());
+
+    let lock_ok = value_of(mstar_cli::view_decide(
+        &json!({
+            "harnessPath": harness_a.to_str().unwrap(),
+            "bundle": bundle_a,
+            "key": "lock-dir",
+            "revision": "r1",
+            "action": "lock-direction",
+            "humanConfirmed": true,
+            "source": "owner_click",
+        })
+        .to_string(),
+    ));
+    assert_eq!(lock_ok["data"]["data"]["receipt"]["action"], "lock-direction");
+
+    let choice_1 = value_of(mstar_cli::view_decide(
+        &json!({
+            "harnessPath": harness_a.to_str().unwrap(),
+            "bundle": bundle_a,
+            "key": "pick-one",
+            "revision": "r1",
+            "action": "select",
+            "option": "opt-a",
+            "humanConfirmed": true,
+            "source": "owner_click",
+        })
+        .to_string(),
+    ));
+    let first_id = choice_1["data"]["data"]["receipt"]["decisionId"]
+        .as_str()
+        .expect("decisionId")
+        .to_string();
+
+    // Missing supersedes must fail on revision of active receipt.
+    assert!(mstar_cli::view_decide(
+        &json!({
+            "harnessPath": harness_a.to_str().unwrap(),
+            "bundle": bundle_a,
+            "key": "pick-one",
+            "revision": "r1",
+            "action": "select",
+            "option": "opt-b",
+            "humanConfirmed": true,
+            "source": "owner_click",
+        })
+        .to_string(),
+    )
+    .is_err());
+
+    let choice_2 = value_of(mstar_cli::view_decide(
+        &json!({
+            "harnessPath": harness_a.to_str().unwrap(),
+            "bundle": bundle_a,
+            "key": "pick-one",
+            "revision": "r1",
+            "action": "select",
+            "option": "opt-b",
+            "supersedes": first_id,
+            "humanConfirmed": true,
+            "source": "owner_click",
+        })
+        .to_string(),
+    ));
+    assert_eq!(choice_2["data"]["data"]["receipt"]["selectedOption"], "opt-b");
+
+    // 5. Real dual view serve isolation + HTTP 200 on /p/notes/... vs HTTP 404 on /p/f1/n1.
+    let srv_a = value_of(mstar_cli::view_serve_start(
+        &json!({ "harnessPath": harness_a.to_str().unwrap(), "lang": "zh" }).to_string(),
+    ));
+    let srv_b = value_of(mstar_cli::view_serve_start(
+        &json!({ "harnessPath": harness_b.to_str().unwrap(), "lang": "zh" }).to_string(),
+    ));
+    assert_ne!(srv_a["serverKey"], srv_b["serverKey"]);
+    assert_ne!(srv_a["origin"], srv_b["origin"]);
+
+    let origin_a = srv_a["origin"].as_str().unwrap();
+    let token_a = srv_a["token"].as_str().unwrap();
+    let origin_b = srv_b["origin"].as_str().unwrap();
+    let token_b = srv_b["token"].as_str().unwrap();
+
+    let mut cookies_a = std::collections::BTreeMap::new();
+    let (code_a, _) = http_get(
+        origin_a,
+        &format!("/p/notes/{rel_a}?token={token_a}"),
+        &mut cookies_a,
+    );
+    assert_eq!(code_a, 200, "expected 200 on valid /p/notes path");
+    let (code_packets_a, packets_a) = http_get(origin_a, "/api/packets", &mut cookies_a);
+    assert_eq!(code_packets_a, 200, "expected 200 on /api/packets for Project A");
+    assert!(packets_a.contains("demo-a"), "expected Project A bundle in /api/packets: {packets_a}");
+    assert!(!packets_a.contains("demo-b"), "Project A must not leak Project B bundle");
+
+    let (code_invalid, _) = http_get(origin_a, "/p/f1/n1", &mut cookies_a);
+    assert!(
+        code_invalid == 403 || code_invalid == 404,
+        "expected 403 or 404 on invalid /p/f1/n1 path, got {code_invalid}"
+    );
+
+    let mut cookies_b = std::collections::BTreeMap::new();
+    let (code_b, _) = http_get(
+        origin_b,
+        &format!("/p/notes/{rel_b}?token={token_b}"),
+        &mut cookies_b,
+    );
+    assert_eq!(code_b, 200, "expected 200 on valid Project B /p/notes path");
+    let (code_packets_b, packets_b) = http_get(origin_b, "/api/packets", &mut cookies_b);
+    assert_eq!(code_packets_b, 200, "expected 200 on /api/packets for Project B");
+    assert!(packets_b.contains("demo-b"), "expected Project B bundle in /api/packets: {packets_b}");
+    assert!(!packets_b.contains("demo-a"), "Project B must not leak Project A bundle");
+
+    let stopped_a = value_of(mstar_cli::view_serve_stop(
+        &json!({ "serverKey": srv_a["serverKey"] }).to_string(),
+    ));
+    let stopped_b = value_of(mstar_cli::view_serve_stop(
+        &json!({ "serverKey": srv_b["serverKey"] }).to_string(),
+    ));
+    assert_eq!(stopped_a["count"], 1);
+    assert_eq!(stopped_b["count"], 1);
 }
 
 #[test]

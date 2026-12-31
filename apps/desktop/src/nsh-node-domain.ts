@@ -22,4 +22,3 @@ export {
 } from "../../../packages/node/src/workspace/foreman-archive.ts";
 export { readFactories, writeFactory } from "../../../packages/node/src/workspace/factory-registry.ts";
 export { createFactory } from "../../../packages/node/src/domain/factory.ts";
-export { escalateToHuman } from "../../../packages/node/src/workspace/factory-tools.ts";

@@ -1,12 +1,10 @@
 /**
  * The strict `mstar-intent/v1` protocol core: one fenced JSON block per Foreman turn,
- * receiver-owned identifiers, at most one repair, intent-before-effect persistence over
- * the Hub's single-writer store, and deterministic A-13 base-HEAD enforcement.
+ * receiver-owned identifiers, at most one repair, and intent-before-effect persistence over
+ * the Hub's single-writer store.
  *
  * Intent log contract: `foreman_intents` is the authoritative single-writer Hub turn-intent log.
- * The per-factory `factory_intent_log` table in `@mstar-factory/node` (`notepad.sqlite`) is the
- * legacy notepad log preserved for backwards compatibility until callers migrate. Canonical
- * `dispatch_id` values use `${factoryId}/${orderId}/${cellId}/${attemptNo}` (4 canonical
+ * Canonical `dispatch_id` values use `${factoryId}/${orderId}/${cellId}/${attemptNo}` (4 canonical
  * segments); legacy 3-part `${orderId}/${cellId}/${attemptNo}` and opaque keys are accepted
  * read-only via `parseDispatchId`/`normalizeLegacyIntentRow`.
  */
@@ -316,31 +314,6 @@ interface ApplyIntentReceiptInput extends IntentReceipt {
   readonly now?: number;
 }
 
-interface BaseHeadRecord {
-  readonly dispatchId: string;
-  readonly factoryId: string;
-  readonly cellId: string;
-  readonly baseHead: string;
-  readonly recordedAt: string;
-}
-
-interface RecordBaseHeadInput {
-  readonly factoryId: string;
-  readonly cellId: string;
-  readonly dispatchId: string;
-  readonly baseHead: string;
-  readonly now?: number;
-}
-
-type BaseHeadDeltaResult =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly code: "BASE_HEAD_CHANGED";
-      readonly baseHead: string;
-      readonly observedHead: string;
-    };
-
 interface IntentOutboxDeps {
   readonly db: LeaseDb;
   readonly dispatch: (
@@ -378,19 +351,10 @@ CREATE TABLE IF NOT EXISTS foreman_intents (
   receipt TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS foreman_dispatch_base_head (
-  dispatch_id TEXT PRIMARY KEY,
-  factory_id TEXT NOT NULL,
-  cell_id TEXT NOT NULL,
-  base_head TEXT NOT NULL,
-  recorded_at TEXT NOT NULL
 )`;
 
 const INTENT_COLUMNS =
   "intent_id, factory_id, order_id, cell_id, dispatch_id, action, task, status, receipt, created_at, updated_at";
-
-const BASE_HEAD_COLUMNS = "dispatch_id, factory_id, cell_id, base_head, recorded_at";
 
 export function ensureIntentSchema(db: LeaseDb): void {
   db.connection.exec(SCHEMA);
@@ -408,14 +372,6 @@ interface IntentRow {
   readonly receipt: string | null;
   readonly created_at: string;
   readonly updated_at: string;
-}
-
-interface BaseHeadRow {
-  readonly dispatch_id: string;
-  readonly factory_id: string;
-  readonly cell_id: string;
-  readonly base_head: string;
-  readonly recorded_at: string;
 }
 
 function parseStoredReceipt(raw: string | null): IntentReceipt | null {
@@ -450,16 +406,6 @@ function toIntent(row: IntentRow): RecordedIntent {
     receipt: parseStoredReceipt(row.receipt),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-  };
-}
-
-function toBaseHead(row: BaseHeadRow): BaseHeadRecord {
-  return {
-    dispatchId: row.dispatch_id,
-    factoryId: row.factory_id,
-    cellId: row.cell_id,
-    baseHead: row.base_head,
-    recordedAt: row.recorded_at,
   };
 }
 
@@ -803,38 +749,6 @@ export function pendingIntents(db: LeaseDb): readonly RecordedIntent[] {
     )
     .all() as unknown as IntentRow[];
   return rows.map(toIntent);
-}
-
-export function recordBaseHead(db: LeaseDb, input: RecordBaseHeadInput): BaseHeadRecord {
-  const recordedAt = new Date(input.now ?? Date.now()).toISOString();
-  db.connection
-    .prepare(
-      "INSERT OR IGNORE INTO foreman_dispatch_base_head (dispatch_id, factory_id, cell_id, base_head, recorded_at) VALUES (?, ?, ?, ?, ?)",
-    )
-    .run(input.dispatchId, input.factoryId, input.cellId, input.baseHead, recordedAt);
-  const record = readBaseHead(db, input.dispatchId);
-  if (!record) throw new Error("base head record missing after insert");
-  return record;
-}
-
-export function readBaseHead(db: LeaseDb, dispatchId: string): BaseHeadRecord | null {
-  const row = db.connection
-    .prepare(`SELECT ${BASE_HEAD_COLUMNS} FROM foreman_dispatch_base_head WHERE dispatch_id = ?`)
-    .get(dispatchId) as unknown as BaseHeadRow | undefined;
-  return row ? toBaseHead(row) : null;
-}
-
-export function enforceBaseHeadDelta(
-  record: BaseHeadRecord,
-  observedHead: string,
-): BaseHeadDeltaResult {
-  if (record.baseHead === observedHead) return { ok: true };
-  return {
-    ok: false,
-    code: "BASE_HEAD_CHANGED",
-    baseHead: record.baseHead,
-    observedHead,
-  };
 }
 
 export async function runIntentOutbox(

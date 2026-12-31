@@ -1898,8 +1898,22 @@ test("repos page binds directories to projects and canvas additively renders pro
 
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
-  // One click opens the draft for confirmation; it never auto-fills or launches immediately.
+  // One click opens the draft for confirmation; with 0 repos mounted it blocks honestly instead of auto-filling.
   expect(app.value("id:hub-composer-input")).toBe("");
+  expect(app.texts("id:repo-launch-empty-factory-1").join("")).toBe(
+    "请先为该项目挂载至少一个代码仓库目录后再发起工头",
+  );
+  expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(false);
+
+  await app.press("id:repo-attach-target-factory-1");
+  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
+  await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
+
+  await app.waitUntil(() => app.enabled("id:repo-launch-confirm-factory-1"), { timeout: 10000 });
   await app.press("id:repo-launch-confirm-factory-1");
   await app.waitUntil(
     () => app.value("id:hub-composer-input") === "新开工头推进项目「多目录项目」任务",
@@ -1909,15 +1923,7 @@ test("repos page binds directories to projects and canvas additively renders pro
   expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
 
   await app.press("id:rail-item-repos");
-  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 10000 });
-  await app.press("id:repo-attach-target-factory-1");
-  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
-  await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
-  await app.press("id:repo-attach");
-  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
-  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
-  expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
-
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   await app.press("id:repo-panel-close");
   await app.waitUntil(() => app.shows("id:scene-project-card-factory-1"), { timeout: 10000 });
   expect(app.texts("id:scene-project-card-factory-1").join("\n")).toContain("多目录项目");
@@ -2128,7 +2134,7 @@ test("PR deep link direct URL selection only allows http/https URLs", () => {
   expect(selectPrDirectUrl("javascript:alert(1)")).toBeNull();
 });
 
-test("L2 failed confirmation then re-select clears stale feedback and submits the new optionId to both ports", async () => {
+test("L2 failed confirmation then re-select clears stale feedback and uses single hub acknowledgeDecision path", async () => {
   const cardId = "d-reselect-1";
   const baseCard: L2DecisionCardItem = {
     id: cardId,
@@ -2175,7 +2181,8 @@ test("L2 failed confirmation then re-select clears stale feedback and submits th
     hub,
   });
   expect(failedAttempt).not.toBeNull();
-  expect(recordOptionIds).toEqual(["approve"]);
+  // Single authoritative path: recordDecision must NOT run when hub.acknowledgeDecision exists.
+  expect(recordOptionIds).toEqual([]);
   expect(ackOptionIds).toEqual(["approve"]);
   expect(failedAttempt!.deliveryFeedback).toMatchObject({ state: "failed", optionId: "approve" });
 
@@ -2196,10 +2203,11 @@ test("L2 failed confirmation then re-select clears stale feedback and submits th
     hub,
   });
   expect(retryAttempt).not.toBeNull();
-  expect(recordOptionIds).toEqual(["approve", "hold"]);
+  expect(recordOptionIds).toEqual([]);
   expect(ackOptionIds).toEqual(["approve", "hold"]);
   expect(retryAttempt!.chosen).toBe("hold");
   expect(retryAttempt!.outcome.acknowledged).toBe(true);
+  expect(retryAttempt!.synced).toBe(true);
   expect(retryAttempt!.deliveryFeedback).toMatchObject({ state: "delivered", optionId: "hold" });
 
   // Precedence guard: explicit current selection beats an attached stale deliveryFeedback optionId.
@@ -2215,8 +2223,26 @@ test("L2 failed confirmation then re-select clears stale feedback and submits th
     hub,
   });
   expect(precedenceAttempt!.chosen).toBe("hold");
-  expect(recordOptionIds).toEqual(["approve", "hold", "hold"]);
+  expect(recordOptionIds).toEqual([]);
   expect(ackOptionIds).toEqual(["approve", "hold", "hold"]);
+
+  // Legacy compatibility fallback: when hub.acknowledgeDecision is absent, recordDecision runs once.
+  const legacyAlarmIds: string[] = [];
+  const legacyAttempt = await runL2ConfirmationAttempt({
+    card: baseCard,
+    selection: "approve",
+    recordDecision,
+    hub: {
+      acknowledgeAlarm: (alarmId: string) => {
+        legacyAlarmIds.push(alarmId);
+        return true;
+      },
+    },
+  });
+  expect(legacyAttempt!.outcome.acknowledged).toBe(true);
+  expect(legacyAttempt!.synced).toBe(true);
+  expect(recordOptionIds).toEqual(["approve"]);
+  expect(legacyAlarmIds).toEqual([cardId]);
 });
 
 test("in-flight L2 confirmations merge only their card feedback into the latest delivery map", async () => {
@@ -2327,6 +2353,7 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
   };
   const recordOptionIds: string[] = [];
   const ackOptionIds: string[] = [];
+  const legacyAlarmIds: string[] = [];
   let releaseRecord: () => void = () => {};
   const recordGate = new Promise<void>((resolve) => { releaseRecord = resolve; });
   let recordStarted = false;
@@ -2335,6 +2362,12 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
     acknowledgeDecision: async (input: { readonly optionId: string }) => {
       ackOptionIds.push(input.optionId);
       return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+    },
+  };
+  const legacyHub = {
+    acknowledgeAlarm: (alarmId: string) => {
+      legacyAlarmIds.push(alarmId);
+      return true;
     },
   };
 
@@ -2353,7 +2386,7 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
   expect(recordOptionIds).toEqual([]);
   expect(ackOptionIds).toEqual([]);
 
-  // Re-selection during a non-persisting recordDecision still cancels before acknowledgeDecision.
+  // Re-selection during a non-persisting legacy recordDecision still cancels before acknowledgeAlarm.
   let stale = false;
   const inFlight = runL2ConfirmationAttempt({
     card,
@@ -2364,7 +2397,7 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
       await recordGate;
       return { ok: true, connected: true, persisted: false, message: "" };
     },
-    hub,
+    hub: legacyHub,
     isStale: () => stale,
   });
   while (!recordStarted) await Promise.resolve();
@@ -2372,10 +2405,10 @@ test("runL2ConfirmationAttempt stops before outbound writes and acks once attemp
   releaseRecord();
   expect(await inFlight).toBeNull();
   expect(recordOptionIds).toEqual(["approve"]);
-  expect(ackOptionIds).toEqual([]);
+  expect(legacyAlarmIds).toEqual([]);
 });
 
-test("runL2ConfirmationAttempt acks the persisted option when stale flips after recordDecision persisted", async () => {
+test("runL2ConfirmationAttempt acks the persisted option when stale flips after legacy recordDecision persisted", async () => {
   const card: L2DecisionCardItem = {
     id: "d-stale-persist",
     factoryId: "factory-1",
@@ -2397,16 +2430,15 @@ test("runL2ConfirmationAttempt acks the persisted option when stale flips after 
     bundle: "bundle-stale-persist",
   };
   const recordOptionIds: string[] = [];
-  const ackOptionIds: string[] = [];
+  const legacyAlarmIds: string[] = [];
   let releaseRecord: () => void = () => {};
   const recordGate = new Promise<void>((resolve) => { releaseRecord = resolve; });
   let recordStarted = false;
   let stale = false;
-  const hub = {
-    acknowledgeAlarm: () => false,
-    acknowledgeDecision: async (input: { readonly optionId: string }) => {
-      ackOptionIds.push(input.optionId);
-      return { ok: true, acknowledged: true, deliveredToOrche: true, message: "sent" };
+  const legacyHub = {
+    acknowledgeAlarm: (alarmId: string) => {
+      legacyAlarmIds.push(alarmId);
+      return true;
     },
   };
 
@@ -2419,7 +2451,7 @@ test("runL2ConfirmationAttempt acks the persisted option when stale flips after 
       await recordGate;
       return { ok: true, connected: true, persisted: true, message: "已同步回写至 MStar View 决策记录。" };
     },
-    hub,
+    hub: legacyHub,
     isStale: () => stale,
   });
   while (!recordStarted) await Promise.resolve();
@@ -2427,7 +2459,7 @@ test("runL2ConfirmationAttempt acks the persisted option when stale flips after 
   releaseRecord();
   const reconciled = await inFlight;
 
-  // MStar View already holds approve: ack must converge on approve, never return null or ack a divergent option.
+  // MStar View already holds approve: legacy ack must converge on approve, never return null.
   expect(reconciled).not.toBeNull();
   expect(reconciled!.persistedStale).toBe(true);
   expect(reconciled!.chosen).toBe("approve");
@@ -2435,7 +2467,7 @@ test("runL2ConfirmationAttempt acks the persisted option when stale flips after 
   expect(reconciled!.syncNote).toContain("MStar View");
   expect(reconciled!.outcome.acknowledged).toBe(true);
   expect(recordOptionIds).toEqual(["approve"]);
-  expect(ackOptionIds).toEqual(["approve"]);
+  expect(legacyAlarmIds).toEqual(["d-stale-persist"]);
 });
 
 test("executeL2Confirmation calls acknowledgeDecision for scene decisions and maps honest three states", async () => {
@@ -2723,12 +2755,11 @@ test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → deli
   expect(app.shows("id:rail-badge-canvas")).toBe(false);
   expect(app.texts("id:hub-composer-status").join("")).toBe("已送达 @ops-lead");
 
-  // Request payload preserved across all three attempts; every local view write uses exact bundle + owner_click.
+  // Request payload preserved across all three attempts; hub writes exact bundle once (no double call).
   const log = app.texts("id:probe-collab-log").join(" ");
   expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#3");
   const viewWrites = log.split(" ").filter((entry) => entry.startsWith("view-decide:"));
-  expect(viewWrites.length).toBeGreaterThan(0);
-  expect(viewWrites.every((entry) => entry === "view-decide:bundle-exact-1:true:owner_click")).toBe(true);
+  expect(viewWrites).toEqual(["view-decide:bundle-exact-1:true:owner_click"]);
   expectCleanCopy(app.texts());
 });
 
@@ -2834,13 +2865,12 @@ test("L2 re-selection during MStar View persist reconciles persisted option with
 
   await app.press("id:harness-l2-release-view");
   await app.waitUntil(
-    () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「同意发布」")
-      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+    () => app.texts("id:probe-collab-log").join(" ").includes("ack:dec-l2-loop:approve:outbox:actor-ops#1")
+      && app.texts("id:l2-pending-count").join("") === "0 项待拍板"
+      && !app.shows("id:l2-card-dec-l2-loop"),
     { timeout: 10000 },
   );
-  const notice = app.texts("id:hub-composer-status").join("");
-  expect(notice).toContain("在线看板已写入「同意发布」");
-  expect(notice).toContain("MStar View");
+  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
 
   const log = app.texts("id:probe-collab-log").join(" ");
   expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
@@ -2891,17 +2921,18 @@ test("QC2-W-004 overlapping same-card confirm during View write is rejected; pos
   await app.press("id:harness-l2-ack-fail");
   await app.waitUntil(
     () => logText().includes("ack-settled:approve#1")
-      && app.texts("id:l2-feedback-text-dec-l2-loop").join("") === "发送失败可重试",
+      && app.texts("id:l2-pending-count").join("") === "1 项待拍板"
+      && app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true",
     { timeout: 10000 },
   );
+  await app.waitUntil(
+    () => app.texts("id:hub-composer-status").join("") === "改选尚未确认，请重新确认最新选项。",
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:l2-record-dec-l2-loop")).toBe(false);
 
   // After the first attempt completes, confirming the newest selection (hold) becomes authoritative.
-  await app.press("id:l2-option-dec-l2-loop-hold");
-  await app.waitUntil(
-    () => app.accessibility("id:l2-option-dec-l2-loop-hold")?.checked === "true"
-      && app.enabled("id:l2-confirm-dec-l2-loop"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.enabled("id:l2-confirm-dec-l2-loop"), { timeout: 10000 });
   await app.press("id:l2-confirm-dec-l2-loop");
   await app.waitUntil(() => viewOptions().join(",") === "view-option:approve,view-option:hold", { timeout: 10000 });
   await app.press("id:harness-l2-release-view");

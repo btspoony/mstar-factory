@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
+import type { TrustFailureReason } from "agents-hub";
 import {
   AGENTS_HUB_ENGINE_DESCRIPTOR,
   createAgentsHubClient,
@@ -408,16 +409,43 @@ test("an UNTRUSTED_FILE trustReason appends fixed safe guidance without leaking 
   expect(fake.calls.probes).toHaveLength(1);
 });
 
-test("each trustReason literal maps to its own fixed guidance step", async () => {
-  const { journey } = await readyJourney({
-    discover: async () => singleDiscovery(),
-    probeFor: async () => {
-      throw { code: "UNTRUSTED_FILE", message: "fixture untrusted", trustReason: "not_executable" };
-    },
-  });
-  expect(journey.state().choices[0]).toMatchObject({ state: "untrusted" });
-  expect(journey.state().guide?.steps).toHaveLength(3);
-  expect(journey.state().guide?.steps[2]?.detail).toBe("该引擎入口缺少可执行权限，请添加可执行权限后重试。");
+const ALL_TRUST_REASON_CASES: readonly (readonly [TrustFailureReason, string])[] = [
+  ["unreadable", "无法读取该引擎的入口文件，请确认文件存在且当前用户可读。"],
+  ["not_regular_file", "该引擎的入口不是普通文件，请改用真实的普通可执行文件。"],
+  ["not_executable", "该引擎入口缺少可执行权限，请添加可执行权限后重试。"],
+  ["world_writable", "该引擎入口对其他用户可写，请收紧写权限，仅保留当前用户可写。"],
+  ["foreign_owner", "该引擎入口归属于其他用户，请确认文件归属为当前用户后重试。"],
+  ["identity_unobservable", "无法确认该引擎入口的文件身份，请检查入口文件状态后重试。"],
+  ["identity_changed", "该引擎入口在检查期间发生变化，请确认入口未被替换后重新检查。"],
+  ["shebang_chain_too_deep", "该引擎入口的解释器链过深，请使用更直接的解释器启动入口。"],
+  ["shebang_line_too_long", "该引擎入口的首行脚本声明过长，请缩短首行解释器声明。"],
+  ["shebang_not_utf8", "该引擎入口的首行脚本声明编码无效，请将其改为有效的 UTF-8 文本。"],
+  ["empty_shebang", "该引擎入口缺少有效的脚本解释器声明，请修正首行脚本声明。"],
+  ["shebang_not_absolute", "该引擎入口的脚本解释器路径不是绝对路径，请改用绝对路径的解释器。"],
+  ["dacl_unreadable", "无法读取该引擎入口的访问控制列表，请检查文件访问控制设置。"],
+  ["untrusted_dacl", "该引擎入口的访问控制列表未通过信任检查，请收紧文件访问控制权限。"],
+  ["untrusted_owner", "该引擎入口的所有者未通过信任检查，请确认文件归属为可信用户。"],
+  ["unsupported_platform", "当前平台不支持该信任检查方式，请在受支持的平台上使用可信入口。"],
+];
+
+test("each of the 16 trustReason literals maps to its own fixed guidance step", async () => {
+  expect(ALL_TRUST_REASON_CASES).toHaveLength(16);
+  const seen = new Set<string>();
+  for (const [trustReason, expected] of ALL_TRUST_REASON_CASES) {
+    const { journey } = await readyJourney({
+      discover: async () => singleDiscovery(),
+      probeFor: async () => {
+        throw { code: "UNTRUSTED_FILE", message: "fixture untrusted", trustReason };
+      },
+    });
+    expect(journey.state().choices[0]).toMatchObject({ state: "untrusted", status: "未通过信任" });
+    expect(journey.state().guide?.steps).toHaveLength(3);
+    const detail = journey.state().guide?.steps[2]?.detail ?? "";
+    expect(detail).toBe(expected);
+    expect(seen.has(detail)).toBe(false);
+    seen.add(detail);
+  }
+  expect(seen.size).toBe(16);
 });
 
 test("an UNTRUSTED_FILE refusal without trustReason keeps the two fixed guide steps", async () => {
@@ -431,24 +459,73 @@ test("an UNTRUSTED_FILE refusal without trustReason keeps the two fixed guide st
   expect(journey.state().guide?.steps).toHaveLength(2);
 });
 
-test("legacy AgentsHub doubles without refusalTrustReason still map UNTRUSTED_FILE to untrusted", async () => {
-  const saved = AgentsHub.refusalTrustReason;
-  const fake = fakeClient({
-    discover: async () => singleDiscovery(),
-    probeFor: async () => {
-      throw { code: "UNTRUSTED_FILE", message: "fixture untrusted", trustReason: "world_writable" };
-    },
+test("the default client prefers discoverSummary and forwards doctor with probe enabled", async () => {
+  let doctorArgs: unknown = null;
+  const openHub = async () =>
+    ({
+      discover: async () => {
+        throw new Error("should not call discover when discoverSummary exists");
+      },
+      discoverSummary: async () => [
+        {
+          entry: "claude",
+          status: "verified",
+          runtime: CLAUDE,
+          adaptation: adaptation("claude", ["agentic"], "catalog"),
+          profileBindings: [],
+          hostAuth: "ready",
+          catalogTier: "catalog",
+        },
+        {
+          entry: "dsh",
+          status: "untrusted",
+          trustFailureReason: "world_writable",
+          adaptation: adaptation("dsh", ["agentic"], "unavailable"),
+          profileBindings: [],
+          hostAuth: "unobserved",
+          catalogTier: "unavailable",
+        },
+        {
+          entry: "codex",
+          status: "not_installed",
+          adaptation: adaptation("codex", ["agentic"], "unavailable"),
+          profileBindings: [],
+          hostAuth: "unobserved",
+          catalogTier: "unavailable",
+        },
+        {
+          entry: "kimi",
+          status: "probe_failed",
+          adaptation: adaptation("kimi", ["agentic"], "unavailable"),
+          profileBindings: [],
+          hostAuth: "unobserved",
+          catalogTier: "unavailable",
+        },
+      ],
+      doctor: async (opts: unknown) => {
+        doctorArgs = opts;
+        return { entries: [] };
+      },
+      probeFor: async (_runtime: unknown, profile: string) => ({ profile }),
+      close: async () => {},
+    }) as unknown as AgentsHub;
+  const client = createAgentsHubClient(openHub);
+  expect(await client.discover()).toEqual({
+    runtimes: [CLAUDE],
+    notInstalled: ["codex"],
+    untrusted: ["dsh"],
+    probeFailed: ["kimi"],
+    untrustedReasons: [{ entry: "dsh", reason: "untrusted_executable", trustReason: "world_writable" }],
+    adaptations: [
+      { entry: "claude", supportedProfiles: ["agentic"], catalogTier: "catalog" },
+      { entry: "dsh", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
+      { entry: "codex", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
+      { entry: "kimi", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
+    ],
   });
-  const journey = createAgentsHubEngine({ client: fake.client, retryDelayMs: 0 }).create();
-  try {
-    expect(Reflect.set(AgentsHub, "refusalTrustReason", undefined)).toBe(true);
-    journey.start();
-    await settle();
-    expect(journey.state().choices[0]).toMatchObject({ state: "untrusted", status: "未通过信任" });
-    expect(journey.state().guide?.steps).toHaveLength(2);
-  } finally {
-    Reflect.set(AgentsHub, "refusalTrustReason", saved);
-  }
+  expect(await client.doctor?.("claude")).toEqual({ entries: [] });
+  expect(doctorArgs).toEqual({ probe: true, entry: "claude" });
+  await client.close?.();
 });
 
 test("0-installed shows the curated six, the full 26 list and gates entering the factory", async () => {

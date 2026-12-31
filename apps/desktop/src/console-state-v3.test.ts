@@ -847,10 +847,10 @@ test("MStarViewUiPort enforces humanConfirmed + owner_click + exact bundle on ms
     ok: true,
     connected: true,
     persisted: false,
-    url: "http://127.0.0.1:4321/p/f1/n1?token=tok",
+    url: "http://127.0.0.1:4321/?token=tok",
   });
   expect(opened.message).toContain("http://127.0.0.1:4321");
-  expect(openCalls).toEqual([{ deeplinkPath: "/p/f1/n1", file: "notes/plan.md" }]);
+  expect(openCalls).toEqual([{ deeplinkPath: "/", file: "notes/plan.md" }]);
 
   // Refused when humanConfirmed is missing/false, source is not owner_click, or bundle is missing/not exact.
   const baseRequest: Parameters<typeof ports.mstarView.recordDecision>[0] = {

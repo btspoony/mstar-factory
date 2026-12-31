@@ -63,11 +63,11 @@ export function PetDock(props: PetDockProps) {
     if (isPending() && props.activity?.pendingLabel) {
       return { text: props.activity.pendingLabel };
     }
-    if ((props.activity?.activeWorkers ?? 0) > 0) {
-      return { text: `${props.activity?.activeWorkers} 个 Worker 运行中` };
-    }
     if (isPending()) {
       return { text: `${props.activity?.count} 项待拍板` };
+    }
+    if ((props.activity?.activeWorkers ?? 0) > 0) {
+      return { text: `${props.activity?.activeWorkers} 个 Worker 运行中` };
     }
     return undefined;
   };
