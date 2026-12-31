@@ -2,9 +2,9 @@
 
 Status: rejected — the unbuilt `dispatch_attempt` schema, atomic `cell_provision_and_dispatch` transaction, restart replay and Factory-side commit fencing were superseded by `HC + mstar-harness` lifecycle and commit ownership; the delivered `mstar-intent/v1` parser/outbox lives under `implemented/architecture/2026-12-25-mstar-intent-v1-cross-engine-dispatch.md` and the original proposal body is frozen for lineage
 Date: 2026-12-02
-Depends on: rejected/architecture/2026-12-01-foreman-tool-carrier.md (A-7), implemented/architecture/2026-12-01-hc-session-isolation-model.md (A-8), proposed/architecture/2026-12-01-factory-sleep-semantics.md (A-18)
-Constrains: proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md (A-13), archived/process/2026-12-01-inspector-position-in-pipeline.md (A-17), archived/architecture/2026-12-02-cell-session-continuity.md
-Related: [v0.3 Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [mstar-intent v1 cross-engine dispatch](2026-12-25-mstar-intent-v1-cross-engine-dispatch.md), [factory-exec opaque native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
+Depends on: rejected/architecture/2026-12-01-foreman-tool-carrier.md (A-7), implemented/architecture/2026-12-01-hc-session-isolation-model.md (A-8), rejected/architecture/2026-12-01-factory-sleep-semantics.md (A-18)
+Constrains: rejected/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md (A-13), archived/process/2026-12-01-inspector-position-in-pipeline.md (A-17), archived/architecture/2026-12-02-cell-session-continuity.md
+Related: [v0.3 Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [mstar-intent v1 cross-engine dispatch](../../implemented/architecture/2026-12-25-mstar-intent-v1-cross-engine-dispatch.md), [factory-exec opaque native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
 
 ## v0.3 Direction Update (2026-12-25)
 
