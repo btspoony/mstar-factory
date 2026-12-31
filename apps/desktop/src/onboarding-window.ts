@@ -1,20 +1,16 @@
-/** The Hub window's content policy: it grows and shrinks with what the journey
- * actually lays out, keeps whatever size the user chose, stays inside the work
- * area of its own display, and turns the app's foreground state into the
- * leave/return edges the journey needs.
+/** The Hub window's content policy: first-run onboarding opens as a centered
+ * compact window, the console opens directly at its working size, and a
+ * verified setup completion expands from onboarding to the console with motion
+ * unless reduced motion is requested.
  *
- * The view measures its own content (`onLayout` on an auto-height column inside
- * the Scroll) and passes the height here; nothing is sized per scene.
- *
- * The window's frame is what `setBounds` moves, its content is what the layout
- * measures, and the two differ by the system's title bar: the difference is
- * read from `state()` each time rather than assumed.
+ * The window's frame is what `setBounds` moves, its content is what the
+ * platform reports, and the two differ by the system's title bar: the
+ * difference is read from `state()` each time rather than assumed.
  *
  * What the window reports of its frame is read against the requests on
  * record: a frame asked for is the app's own, even when a newer request
- * overtook it. The last settled frame distinguishes an opening report or a
- * move from a resize; any other size is the user's, and the window keeps it
- * from then on. A frame is reported once it settles, so between reports
+ * overtook it. Any other size is the user's, and the window keeps it until the
+ * next phase change. A frame is reported once it settles, so between reports
  * `state()` is where the window was, not where it is.
  *
  * Activation follows the app (`lifecycle()`), not a window: a press on the Pet
@@ -24,11 +20,20 @@
 import { lifecycle, reduceMotion, type Bounds, type Point, type Size } from "nsh";
 import { Application, type WindowRef, type WindowState } from "nsh/desktop";
 
-/** The least content an onboarding window keeps (points), as the console's
- * `minSize` gives it. */
+/** The least content the window keeps (points), as the console's `minSize`
+ * gives it. */
 export const MIN_CONTENT = { width: 720, height: 560 } as const;
 
-/** Whether the window follows its content, or keeps the user's size. */
+/** The compact centered content of first-run onboarding. */
+export const ONBOARDING_CONTENT = { width: 800, height: 560 } as const;
+
+/** The working content of the console after setup. */
+export const CONSOLE_CONTENT = { width: 1360, height: 860 } as const;
+
+/** Whether the window shows first-run onboarding or the console. */
+export type WindowPhase = "onboarding" | "console";
+
+/** Whether the window still follows its phase, or keeps the user's size. */
 type FitPolicy = "auto" | "manual";
 
 /** What the close button does: quit while setup runs (the Pet goes with the
@@ -39,8 +44,8 @@ type CloseDisposition = "quit" | "hide";
 export type AppLifecycle = "active" | "inactive" | "background";
 
 interface FitInput {
-  /** The content root's laid-out height, in points. */
-  contentHeight: number;
+  /** The phase whose content size the window should take. */
+  phase: WindowPhase;
   /** The window's frame as last reported. */
   bounds: Bounds;
   /** Its content area as last reported. */
@@ -49,15 +54,12 @@ interface FitInput {
   area: Bounds | null;
   /** Whether the platform may animate the change. */
   animated: boolean;
-  /** Where the user keeps the window's top left, which it returns to once it
-   * fits there; the frame's own origin when left out. */
-  anchor?: Point;
   /** The frame asked for that the window has not reported back yet, if any. */
   target: { origin: Point; size: Size } | null;
 }
 
 /** A window frame to ask for. */
-interface FitRequest {
+export interface FitRequest {
   origin: Point;
   size: Size;
   animated: boolean;
@@ -65,29 +67,31 @@ interface FitRequest {
 
 const sameSize = (a: Size, b: Size) => Math.abs(a.width - b.width) < 1 && Math.abs(a.height - b.height) < 1;
 
-/** What to ask the window for, or `null` when it already is that: the content
- * height, never below the console's least one, clamped to the work area, with
- * the frame keeping its top left unless it would leave that area. */
+/** What to ask the window for, or `null` when it already is that: the phase's
+ * content size, never below the console's least one, clamped to the work area
+ * and centered in it. */
 export function fitRequest(input: FitInput): FitRequest | null {
-  const { contentHeight, bounds, contentBounds, area, animated, anchor, target } = input;
+  const { phase, bounds, contentBounds, area, animated, target } = input;
+  const chromeWidth = Math.max(0, bounds.size.width - contentBounds.size.width);
   const chromeHeight = Math.max(0, bounds.size.height - contentBounds.size.height);
-  let content = Math.max(MIN_CONTENT.height, Math.ceil(contentHeight));
+  const desired: Size = phase === "onboarding" ? ONBOARDING_CONTENT : CONSOLE_CONTENT;
+  let width = desired.width;
+  let height = desired.height;
   if (area) {
-    // A display shorter than the least content keeps it; the view scrolls.
-    content = Math.min(content, Math.max(MIN_CONTENT.height, Math.floor(area.size.height - chromeHeight)));
+    width = Math.min(width, Math.max(MIN_CONTENT.width, Math.floor(area.size.width - chromeWidth)));
+    height = Math.min(height, Math.max(MIN_CONTENT.height, Math.floor(area.size.height - chromeHeight)));
   }
-  const size = { width: bounds.size.width, height: content + chromeHeight };
-  let origin = anchor ?? bounds.origin;
+  const size = { width: width + chromeWidth, height: height + chromeHeight };
+  let origin = bounds.origin;
   if (area) {
-    // It moves only to stay inside its own display's work area: never to
-    // another display, never to the front.
+    // A display smaller than the least content keeps the top left at the area's start.
     const inside = (value: number, start: number, extent: number, length: number) => {
       const most = start + extent - length;
       return most < start ? start : Math.min(Math.max(value, start), most);
     };
     origin = {
-      x: inside(origin.x, area.origin.x, area.size.width, size.width),
-      y: inside(origin.y, area.origin.y, area.size.height, size.height),
+      x: inside(area.origin.x + Math.floor((area.size.width - size.width) / 2), area.origin.x, area.size.width, size.width),
+      y: inside(area.origin.y + Math.floor((area.size.height - size.height) / 2), area.origin.y, area.size.height, size.height),
     };
   }
   // On its way to the frame it was asked for, that is where the window is
@@ -143,11 +147,12 @@ interface OnboardingWindow {
   /** Binds the window the view renders in (`<Window ref>`); a different one
    * is a new opening, the same one changes nothing. */
   attach(win: WindowRef | null): void;
-  /** The content root's laid-out height, in points. */
-  measureContent(height: number): void;
+  /** Moves the window to its phase size; `animate` gates motion for transitions
+   * between phases, while reduced motion always applies immediately. */
+  setPhase(phase: WindowPhase, animate?: boolean): void;
   /** Handles the close press: quits during setup, hides after it. */
   close(setupComplete: boolean): CloseDisposition;
-  /** Whether the window still follows its content. */
+  /** Whether the window still follows its phase. */
   policy(): FitPolicy;
   /** Stops listening to the window. */
   dispose(): void;
@@ -158,49 +163,33 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
   const { quit = () => Application.quit(), hide, motionReduced = reduceMotion } = options;
   let win: WindowRef | null = null;
   let offs: (() => void)[] = [];
-  let measured: number | null = null;
+  // Null until the app knows whether saved preferences enter the console or onboarding.
+  let phase: WindowPhase | null = null;
   let policy: FitPolicy = "auto";
   // The frame the window reported last, null until it showed.
   let settled: Bounds | null = null;
-  // Where the user keeps the window's top left: a frame that had to move to
-  // fit comes back to it once it fits.
-  let anchor: Point | null = null;
   // What was asked for and not reported back yet, oldest first: the frame the
   // window is on its way to, and any a newer request overtook.
   const pending: FitRequest[] = [];
-  // Whether the view has reported a measurement: the first one is laid out
-  // without motion, whatever it measures.
-  let laidOut = false;
 
   const fit = (animate: boolean) => {
-    if (!win || measured === null || policy !== "auto") return;
+    if (!win || policy !== "auto" || phase === null) return;
     const state: WindowState | null = win.state();
-    // Not shown yet: the measurement waits for a later pass.
+    // Not shown yet: the phase waits for the opening report.
     if (!state) return;
-    anchor ??= state.bounds.origin;
     settled ??= state.bounds;
     const request = fitRequest({
-      contentHeight: measured,
+      phase,
       bounds: state.bounds,
       contentBounds: state.contentBounds,
       area: state.display?.visibleBounds ?? null,
       animated: !motionReduced(),
-      anchor,
       target: pending.at(-1) ?? null,
     });
     if (!request) return;
     const animated = animate && request.animated;
     pending.push(request);
     win.setBounds({ origin: request.origin, size: request.size, animated });
-  };
-
-  // The window is at `bounds`. Where the user has it moves only when the
-  // frame arrived somewhere other than its own request, or that place.
-  const settle = (expected: Point | null, bounds: Bounds) => {
-    if (!anchor || !expected || expected.x !== bounds.origin.x || expected.y !== bounds.origin.y) {
-      anchor = bounds.origin;
-    }
-    settled = bounds;
   };
 
   const attach = (next: WindowRef | null) => {
@@ -210,10 +199,7 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
     win = next;
     policy = "auto";
     settled = null;
-    anchor = null;
     pending.length = 0;
-    measured = null;
-    laidOut = false;
     if (!next) return;
     offs.push(
       next.on("boundsChange", ({ bounds }) => {
@@ -221,43 +207,38 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
         // window still passes through it.
         const passed = pending.findIndex((asked) => sameSize(asked.size, bounds.size));
         if (passed !== -1) {
-          settle(pending[passed].origin, bounds);
+          settled = bounds;
           pending.splice(0, passed + 1);
           return;
         }
-        // The window's own opening report, whichever side of the first
-        // measurement it lands on.
+        // The window's own opening report, whichever side of a phase change it lands on.
         if (!settled) {
-          settle(null, bounds);
-          // A measurement buffered while `state()` was null is applied on the
-          // opening report, unless a pass already produced a request.
-          if (measured !== null && pending.length === 0) fit(false);
+          settled = bounds;
+          if (pending.length === 0) fit(false);
           return;
         }
         // Unchanged in size: a move, or the frame it already had.
         if (sameSize(settled.size, bounds.size)) {
-          settle(anchor, bounds);
+          settled = bounds;
           return;
         }
-        // A different size that was not requested is the user's; do not
-        // treat heights between two targets as animation, because a person
-        // can resize during the same transition.
+        // A different size that was not requested is the user's; keep it until
+        // the next phase change.
         policy = "manual";
       }),
       next.on("displayChange", () => fit(true)),
     );
-    fit(true);
+    fit(false);
   };
 
   return {
     attach,
-    measureContent(height: number) {
-      // A hidden or not yet laid out view reports nothing usable.
-      if (!Number.isFinite(height) || height <= 0) return;
-      const opening = !laidOut;
-      laidOut = true;
-      measured = height;
-      fit(!opening);
+    setPhase(next: WindowPhase, animate = true) {
+      if (next === phase) return;
+      phase = next;
+      // A phase change is the app's own transition: it wins over a manual size.
+      policy = "auto";
+      fit(animate);
     },
     close(setupComplete: boolean): CloseDisposition {
       const disposition = closeDisposition(setupComplete);

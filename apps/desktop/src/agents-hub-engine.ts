@@ -72,6 +72,20 @@ const toCatalogItem = (e: (typeof AGENT_CATALOG)[number]): FactoryCatalogItem =>
 });
 const CATALOG = AGENT_CATALOG.map(toCatalogItem);
 const CURATED = POPULAR_AGENTS.map(toCatalogItem);
+const CURATED_PRIORITY = new Map<string, number>(POPULAR_AGENTS.map((item, index) => [item.entry, index]));
+const CATALOG_PRIORITY = new Map<string, number>(
+  AGENT_CATALOG.map((item, index) => [item.entry, POPULAR_AGENTS.length + index]),
+);
+const MAX_PARALLEL_PROBES = 2;
+
+/** Curated engines rank first, then the remaining catalog entries. */
+export function enginePriority(entry: string): number {
+  return (
+    CURATED_PRIORITY.get(entry) ??
+    CATALOG_PRIORITY.get(entry) ??
+    POPULAR_AGENTS.length + AGENT_CATALOG.length
+  );
+}
 
 const TRUST_REASON_GUIDANCE: Readonly<Record<TrustFailureReason, string>> = {
   unreadable: "无法读取该引擎的入口文件，请确认文件存在且当前用户可读。",
@@ -190,7 +204,8 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
     seen.add(entry);
     engines.push({ entry, runtime, catalogTier: tiers.get(entry) ?? "unavailable", state, ...(trustReason !== undefined ? { trustReason } : {}) });
   };
-  for (const runtime of discovery.runtimes) if (tiers.has(runtime.entry)) push(runtime.entry, runtime, "pending");
+  const runtimes = [...discovery.runtimes].sort((a, b) => enginePriority(a.entry) - enginePriority(b.entry));
+  for (const runtime of runtimes) if (tiers.has(runtime.entry)) push(runtime.entry, runtime, "pending");
   for (const entry of discovery.untrusted) push(entry, null, "untrusted", trustReasons.get(entry));
   for (const entry of discovery.probeFailed) push(entry, null, "probe_failed");
   return engines;
@@ -222,7 +237,9 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       let disposed = false;
       let operation = 0;
       let latestCheck = 0;
-      let probeInFlight = false;
+      let probesInFlight = 0;
+      let queue: string[] = [];
+      let clientClosed = false;
       let engines: DiscoveredEngine[] = [];
       let selectedEntry: string | null = null;
       let entering = false;
@@ -230,14 +247,26 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       const listeners = new Set<() => void>();
 
       const notify = () => { if (!disposed) for (const listener of listeners) listener(); };
-      const isChecking = (): boolean => phase === "checking";
-      const closeClient = async () => { try { await client.close?.(); } catch { /* Next check opens cleanly. */ } };
 
-      const maybeProbeSelected = (): boolean => {
-        if (disposed || probeInFlight || phase !== "ready" || selectedEntry === null) return false;
-        const engine = engines.find((item) => item.entry === selectedEntry);
-        if (!engine || engine.state !== "pending" || !engine.runtime) return false;
-        probeInFlight = true;
+      async function closeWhenIdle(): Promise<void> {
+        if (clientClosed || probesInFlight > 0 || queue.length > 0) return;
+        clientClosed = true;
+        try { await client.close?.(); } catch { /* Next check opens cleanly. */ }
+      }
+
+      function probeQueue(): DiscoveredEngine[] {
+        const pending = engines
+          .filter((item) => item.runtime !== null && item.state === "pending")
+          .sort((a, b) => enginePriority(a.entry) - enginePriority(b.entry));
+        const index = selectedEntry === null ? -1 : pending.findIndex((item) => item.entry === selectedEntry);
+        if (index > 0) pending.unshift(...pending.splice(index, 1));
+        return pending;
+      }
+
+      function startProbe(engine: DiscoveredEngine): void {
+        if (disposed || phase !== "ready" || probesInFlight >= MAX_PARALLEL_PROBES) return;
+        if (engine.state !== "pending" || !engine.runtime) return;
+        probesInFlight += 1;
         engine.state = "checking";
         const seq = operation;
         const { entry, runtime } = engine;
@@ -259,19 +288,30 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
               if (disposed || seq !== operation) break;
             }
           }
-          probeInFlight = false;
+          if (seq !== operation) return;
+          probesInFlight -= 1;
           if (disposed) return;
-          if (seq !== operation) {
-            if (!maybeProbeSelected() && !isChecking()) await closeClient();
-            return;
-          }
           const target = engines.find((item) => item.entry === entry);
           if (target) { target.state = next; target.trustReason = next === "untrusted" ? nextTrustReason : undefined; }
           notify();
-          if (!maybeProbeSelected()) await closeClient();
+          pumpProbes();
         })();
-        return true;
-      };
+      }
+
+      function pumpProbes(): void {
+        if (disposed) return;
+        if (phase !== "ready") {
+          if (probesInFlight === 0) void closeWhenIdle();
+          return;
+        }
+        while (probesInFlight < MAX_PARALLEL_PROBES && queue.length > 0) {
+          const entry = queue.shift()!;
+          const engine = engines.find((item) => item.entry === entry);
+          if (!engine || engine.state !== "pending" || !engine.runtime) continue;
+          startProbe(engine);
+        }
+        if (probesInFlight === 0 && queue.length === 0) void closeWhenIdle();
+      }
 
       const runScan = (preserveEntry: string | null): void => {
         if (disposed) return;
@@ -282,26 +322,30 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         engines = [];
         selectedEntry = null;
         persistenceError = null;
+        probesInFlight = 0;
+        queue = [];
+        clientClosed = false;
         notify();
         void (async () => {
           let discovery: AgentsHubDiscoveryView | null = null;
           let error: unknown = null;
           try { discovery = await client.discover(); } catch (caught) { error = caught; }
           if (disposed) return;
-          if (seq !== operation) { if (seq === latestCheck && !probeInFlight) await closeClient(); return; }
+          if (seq !== operation) { if (seq === latestCheck && probesInFlight === 0) await closeWhenIdle(); return; }
           if (discovery === null) {
             phase = AgentsHub.parseRefusal(error)?.code === "HOST_AUTH_UNAVAILABLE" ? "auth-unavailable" : "probe-failed";
             notify();
-            await closeClient();
+            await closeWhenIdle();
             return;
           }
           const next = discoveredEngines(discovery);
           engines = next;
-          if (next.length === 0) { phase = "empty"; notify(); await closeClient(); return; }
+          if (next.length === 0) { phase = "empty"; notify(); await closeWhenIdle(); return; }
           selectedEntry = preserveEntry !== null && next.some((item) => item.entry === preserveEntry) ? preserveEntry : next[0].entry;
           phase = "ready";
+          queue = probeQueue().map((item) => item.entry);
           notify();
-          if (!probeInFlight && !maybeProbeSelected()) await closeClient();
+          pumpProbes();
         })();
       };
 
@@ -309,13 +353,17 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         if (disposed || finished || phase !== "ready") return;
         const target = engines.find((item) => item.entry === entry);
         if (!target) return;
-        if (selectedEntry !== entry) { selectedEntry = entry; persistenceError = null; notify(); }
-        if (target.state === "pending") maybeProbeSelected();
+        if (selectedEntry !== entry) { selectedEntry = entry; persistenceError = null; }
+        if (target.state === "pending") {
+          queue = [entry, ...queue.filter((key) => key !== entry)];
+          pumpProbes();
+        }
+        notify();
       };
 
       const stop = () => {
         if (disposed || phase !== "checking") return;
-        operation += 1; phase = "stopped"; engines = []; selectedEntry = null; notify();
+        operation += 1; phase = "stopped"; engines = []; selectedEntry = null; queue = []; probesInFlight = 0; notify();
       };
       const enterFactory = () => {
         if (disposed || finished || entering || phase !== "ready") return;
@@ -409,7 +457,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         state: derive,
         start() { if (disposed || started) return; started = true; runScan(null); },
         setFocused(focused) {
-          if (disposed || !focused || finished || phase === "checking" || probeInFlight) return;
+          if (disposed || !focused || finished || phase === "checking" || probesInFlight > 0) return;
           if (PHASE_GUIDE_STEPS[phase]) { runScan(selectedEntry); return; }
           if (phase === "ready") {
             const selected = engines.find((item) => item.entry === selectedEntry);
@@ -420,7 +468,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         reset() {
           if (disposed) return derive();
           operation += 1; finished = false; entering = false; persistenceError = null;
-          phase = "stopped"; engines = []; selectedEntry = null; started = false;
+          phase = "stopped"; engines = []; selectedEntry = null; queue = []; probesInFlight = 0; started = false;
           const view = derive(); notify(); return view;
         },
         subscribe(listener) {
@@ -430,7 +478,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         },
         dispose() {
           if (disposed) return;
-          disposed = true; operation += 1; listeners.clear();
+          disposed = true; operation += 1; queue = []; probesInFlight = 0; clientClosed = true; listeners.clear();
           try { void client.close?.().catch(() => {}); } catch { /* Already gone. */ }
         },
       };

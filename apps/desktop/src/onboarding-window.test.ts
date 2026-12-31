@@ -3,7 +3,9 @@ import { expect, test } from "nsh/test";
 import type { Bounds, Point, Size } from "nsh";
 import type { Display, WindowRef, WindowState } from "nsh/desktop";
 import {
+  CONSOLE_CONTENT,
   MIN_CONTENT,
+  ONBOARDING_CONTENT,
   closeDisposition,
   createAppActivation,
   createOnboardingWindow,
@@ -11,7 +13,7 @@ import {
   type AppLifecycle,
 } from "./onboarding-window";
 
-// The console's frame at 720 × 560 content: the system title bar is 28 points.
+// The frame's title bar is 28 points tall.
 const CHROME = 28;
 const AREA: Bounds = { origin: { x: 0, y: 0 }, size: { width: 1440, height: 900 } };
 
@@ -92,7 +94,7 @@ function fakeWindow(content: Size, area: Bounds = AREA, chrome = CHROME, shown =
   };
 }
 
-function adapter() {
+function adapter(motionReduced = false) {
   let quit = 0;
   let hide = 0;
   return {
@@ -103,6 +105,7 @@ function adapter() {
       hide: () => {
         hide += 1;
       },
+      motionReduced: () => motionReduced,
     }),
     quits: () => quit,
     hides: () => hide,
@@ -111,65 +114,53 @@ function adapter() {
 
 // --- fitRequest ------------------------------------------------------------------------
 
-test("keeps the frame when the content fits, expands and contracts keeping the top left", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+test("centers onboarding at 800x560 and the console at 1360x860 in the work area", () => {
+  const frame = fakeWindow({ width: 1360, height: 860 });
   expect(
     fitRequest({
-      contentHeight: MIN_CONTENT.height,
-      bounds: fake.state.bounds,
-      contentBounds: fake.state.contentBounds,
+      phase: "onboarding",
+      bounds: frame.state.bounds,
+      contentBounds: frame.state.contentBounds,
+      area: AREA,
+      animated: false,
+      target: null,
+    }),
+  ).toEqual({
+    origin: { x: (AREA.size.width - ONBOARDING_CONTENT.width) / 2, y: (AREA.size.height - ONBOARDING_CONTENT.height - CHROME) / 2 },
+    size: { width: ONBOARDING_CONTENT.width, height: ONBOARDING_CONTENT.height + CHROME },
+    animated: false,
+  });
+
+  const consoleBounds = { origin: { x: 40, y: 6 }, size: { width: 1360, height: 888 } };
+  expect(
+    fitRequest({
+      phase: "console",
+      bounds: consoleBounds,
+      contentBounds: { origin: { x: 40, y: 34 }, size: { width: CONSOLE_CONTENT.width, height: CONSOLE_CONTENT.height } },
       area: AREA,
       animated: true,
       target: null,
     }),
   ).toBeNull();
-  const request = fitRequest({
-    contentHeight: 612.4,
-    bounds: fake.state.bounds,
-    contentBounds: fake.state.contentBounds,
-    area: AREA,
-    animated: true,
-    target: null,
-  });
-  expect(request).toEqual({
-    origin: { x: 10, y: 20 },
-    size: { width: 720, height: 613 + CHROME },
-    animated: true,
-  });
-  const smaller = fitRequest({
-    contentHeight: 500,
-    bounds: { origin: { x: 10, y: 20 }, size: { width: 720, height: 613 + CHROME } },
-    contentBounds: { origin: { x: 10, y: 20 + CHROME }, size: { width: 720, height: 613 } },
-    area: AREA,
-    animated: false,
-    target: null,
-  });
-  expect(smaller).toEqual({
-    origin: { x: 10, y: 20 },
-    size: { width: 720, height: MIN_CONTENT.height + CHROME },
-    animated: false,
-  });
-});
 
-test("does not ask again while the target stands", () => {
-  const fake = fakeWindow({ width: 720, height: 640 });
+  const onboardingBounds = { origin: { x: 320, y: 156 }, size: { width: 800, height: 588 } };
   expect(
     fitRequest({
-      contentHeight: 640,
-      bounds: fake.state.bounds,
-      contentBounds: fake.state.contentBounds,
+      phase: "onboarding",
+      bounds: onboardingBounds,
+      contentBounds: { origin: { x: 320, y: 184 }, size: { width: ONBOARDING_CONTENT.width, height: 560 } },
       area: AREA,
       animated: true,
-      target: { origin: fake.state.bounds.origin, size: fake.state.bounds.size },
+      target: { origin: onboardingBounds.origin, size: onboardingBounds.size },
     }),
   ).toBeNull();
 });
 
-test("clamps to the visible work area and moves only what does not fit", () => {
+test("clamps the phase frame to a smaller work area and centers it there", () => {
   const short: Bounds = { origin: { x: 0, y: 25 }, size: { width: 1280, height: 640 } };
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height }, short);
+  const fake = fakeWindow({ width: 800, height: 560 }, short);
   const request = fitRequest({
-    contentHeight: 900,
+    phase: "console",
     bounds: fake.state.bounds,
     contentBounds: fake.state.contentBounds,
     area: short,
@@ -177,248 +168,162 @@ test("clamps to the visible work area and moves only what does not fit", () => {
     target: null,
   });
   expect(request).toEqual({
-    origin: { x: 10, y: 25 },
-    size: { width: 720, height: 640 },
+    origin: { x: 0, y: 25 },
+    size: { width: 1280, height: 640 },
     animated: true,
   });
 });
 
-test("a display below the least content keeps 560 and stays at the area's top", () => {
+test("a display below the least content keeps 720x560 and stays at the area's top", () => {
   const tiny: Bounds = { origin: { x: 0, y: 0 }, size: { width: 1024, height: 500 } };
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height }, tiny);
+  const fake = fakeWindow({ width: 800, height: 560 }, tiny);
   const request = fitRequest({
-    contentHeight: 900,
-    bounds: { origin: { x: 100, y: 200 }, size: { width: 720, height: 588 } },
+    phase: "console",
+    bounds: fake.state.bounds,
     contentBounds: fake.state.contentBounds,
     area: tiny,
     animated: false,
     target: null,
   });
   expect(request).toEqual({
-    origin: { x: 100, y: 0 },
-    size: { width: 720, height: MIN_CONTENT.height + CHROME },
+    origin: { x: 0, y: 0 },
+    size: { width: 1024, height: MIN_CONTENT.height + CHROME },
     animated: false,
   });
 });
 
 // --- the window adapter ----------------------------------------------------------------
 
-test("opens without motion, then grows and shrinks in place with motion", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+test("opens centered at the compact onboarding frame without motion", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
-  window.measureContent(640);
+  // The host opens at the console default until saved preferences decide the phase.
+  expect(fake.calls).toHaveLength(0);
+  window.setPhase("onboarding", false);
+  expect(fake.calls).toEqual([
+    { origin: { x: 320, y: 156 }, size: { width: 800, height: 588 }, animated: false },
+  ]);
+  expect(window.policy()).toBe("auto");
+  window.setPhase("onboarding", true);
   expect(fake.calls).toHaveLength(1);
-  expect(fake.calls[0]).toEqual({ origin: { x: 10, y: 20 }, size: { width: 720, height: 668 }, animated: false });
-  window.measureContent(560);
-  expect(fake.calls[1]).toEqual({ origin: { x: 10, y: 20 }, size: { width: 720, height: 588 }, animated: true });
   window.dispose();
 });
 
-test("an identical opening measurement asks for nothing, and the first expansion still animates", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+test("verified setup completion expands smoothly to the 1360x860 console frame", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
-  // The compact design fits the default window: the opening pass asks for nothing.
-  window.measureContent(MIN_CONTENT.height);
-  expect(fake.calls).toHaveLength(0);
-  // The first change after that pass is a normal, animated expansion.
-  window.measureContent(640);
-  expect(fake.calls).toEqual([{ origin: { x: 10, y: 20 }, size: { width: 720, height: 668 }, animated: true }]);
+  window.setPhase("onboarding", false);
+  window.setPhase("console", true);
+  expect(fake.calls).toEqual([
+    { origin: { x: 320, y: 156 }, size: { width: 800, height: 588 }, animated: false },
+    { origin: { x: 40, y: 6 }, size: { width: 1360, height: 888 }, animated: true },
+  ]);
+  window.setPhase("console", true);
+  expect(fake.calls).toHaveLength(2);
   window.dispose();
 });
 
-test("reduced motion makes every frame change, including the first expansion, immediate", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const still = createOnboardingWindow({ hide: () => {}, motionReduced: () => true });
+test("reduced motion expands the console frame immediately", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 });
+  const still = adapter(true).window;
   still.attach(fake.ref);
-  still.measureContent(MIN_CONTENT.height);
-  expect(fake.calls).toHaveLength(0);
-  still.measureContent(640);
-  still.measureContent(560);
+  still.setPhase("onboarding", false);
+  still.setPhase("console", true);
   expect(fake.calls.map((call) => call.animated)).toEqual([false, false]);
   still.dispose();
 });
 
-test("a measurement buffered before the window shows is applied on the opening report", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height }, AREA, CHROME, false);
+test("a saved console preference opens directly at 1360x860 without motion", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
-  // Nothing is known about the frame yet, so the tall layout asks for nothing.
-  window.measureContent(640);
+  window.setPhase("console", false);
+  expect(fake.calls).toEqual([
+    { origin: { x: 40, y: 6 }, size: { width: 1360, height: 888 }, animated: false },
+  ]);
+  window.dispose();
+});
+
+test("a phase requested before the window shows applies on the opening report", () => {
+  const fake = fakeWindow({ width: 800, height: 560 }, AREA, CHROME, false);
+  const { window } = adapter();
+  window.attach(fake.ref);
+  window.setPhase("console", false);
   expect(fake.calls).toHaveLength(0);
 
   fake.show();
   fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(fake.calls).toEqual([{ origin: { x: 10, y: 20 }, size: { width: 720, height: 668 }, animated: false }]);
-  expect(window.policy()).toBe("auto");
-  window.dispose();
-});
-
-test("rapid reflow settles on the last measurement without repeating itself", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const { window } = adapter();
-  window.attach(fake.ref);
-  window.measureContent(600);
-  window.measureContent(560);
-  window.measureContent(640);
-  window.measureContent(640);
-  expect(fake.calls.map((call) => call.size.height)).toEqual([628, 588, 668]);
-  expect(fake.calls.at(-1)).toEqual({ origin: { x: 10, y: 20 }, size: { width: 720, height: 668 }, animated: true });
-});
-
-test("macOS superseded target receipts keep auto-fit through collapse and re-expand", () => {
-  const area: Bounds = { origin: { x: 0, y: 34 }, size: { width: 1728, height: 1083 } };
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height }, area, 32);
-  fake.resize({ width: 720, height: 592 }, { x: 264, y: 97 });
-  const { window } = adapter();
-  window.attach(fake.ref);
-
-  window.measureContent(1082.5);
-  window.measureContent(893);
-  expect(fake.calls.map((call) => call.size.height)).toEqual([1083, 925]);
-
-  fake.resize({ width: 720, height: 1083 }, { x: 264, y: 34 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("auto");
-  fake.resize({ width: 720, height: 925 }, { x: 264, y: 97 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("auto");
-
-  window.measureContent(MIN_CONTENT.height);
-  fake.resize({ width: 720, height: 925 }, { x: 264, y: 97 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  fake.resize({ width: 720, height: 592 }, { x: 264, y: 97 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("auto");
-
-  window.measureContent(893);
-  fake.resize({ width: 720, height: 592 }, { x: 264, y: 97 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  fake.resize({ width: 720, height: 925 }, { x: 264, y: 97 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("auto");
-  expect(fake.calls.map((call) => call.size.height)).toEqual([1083, 925, 592, 925]);
-  expect(fake.calls.map((call) => call.origin)).toEqual([
-    { x: 264, y: 34 },
-    { x: 264, y: 97 },
-    { x: 264, y: 97 },
-    { x: 264, y: 97 },
+  expect(fake.calls).toEqual([
+    { origin: { x: 40, y: 6 }, size: { width: 1360, height: 888 }, animated: false },
   ]);
-
-  window.measureContent(893);
-  expect(fake.calls).toHaveLength(4);
-  window.dispose();
-});
-
-test("reduced motion keeps superseded target receipts automatic", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const still = createOnboardingWindow({ hide: () => {}, motionReduced: () => true });
-  still.attach(fake.ref);
-  still.measureContent(800);
-  still.measureContent(640);
-  expect(fake.calls.map((call) => call.animated)).toEqual([false, false]);
-
-  fake.resize({ width: 720, height: 828 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  fake.resize({ width: 720, height: 668 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(still.policy()).toBe("auto");
-  still.dispose();
-});
-
-test("a user resize between pending targets is not mistaken for animation", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const { window } = adapter();
-  window.attach(fake.ref);
-  window.measureContent(800);
-  window.measureContent(640);
-
-  fake.resize({ width: 720, height: 700 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("manual");
-  const calls = fake.calls.length;
-  window.measureContent(MIN_CONTENT.height);
-  expect(fake.calls).toHaveLength(calls);
-  window.dispose();
-});
-
-test("a user resize keeps the user's size while our own settling does not", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const { window } = adapter();
-  window.attach(fake.ref);
-  window.measureContent(640);
-  fake.emit("boundsChange", { bounds: { origin: { x: 10, y: 20 }, size: { width: 720, height: 668 } } });
   expect(window.policy()).toBe("auto");
-  window.measureContent(560);
-  expect(fake.calls).toHaveLength(2);
-
-  fake.resize({ width: 800, height: 700 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("manual");
-  window.measureContent(900);
-  expect(fake.calls).toHaveLength(2);
   window.dispose();
 });
 
-test("a resize on the opening scene is kept even though no fit was needed", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+test("superseded target receipts keep auto-fit through the expansion", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
-  // The compact opening content needs no request at all.
-  window.measureContent(MIN_CONTENT.height);
-  expect(fake.calls).toHaveLength(0);
+  window.setPhase("onboarding", false);
+  window.setPhase("console", true);
 
-  fake.resize({ width: 720, height: 700 });
+  // The compact onboarding receipt arrives first, then the console frame.
+  fake.resize({ width: 800, height: 588 }, { x: 320, y: 156 });
+  fake.emit("boundsChange", { bounds: fake.state.bounds });
+  expect(window.policy()).toBe("auto");
+  fake.resize({ width: 1360, height: 888 }, { x: 40, y: 6 });
+  fake.emit("boundsChange", { bounds: fake.state.bounds });
+  expect(window.policy()).toBe("auto");
+  window.dispose();
+});
+
+test("a user resize keeps the user's size until the next phase change", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 });
+  const { window } = adapter();
+  window.attach(fake.ref);
+  window.setPhase("onboarding", false);
+  fake.resize({ width: 800, height: 588 }, { x: 320, y: 156 });
+  fake.emit("boundsChange", { bounds: fake.state.bounds });
+
+  fake.resize({ width: 900, height: 650 }, { x: 300, y: 150 });
   fake.emit("boundsChange", { bounds: fake.state.bounds });
   expect(window.policy()).toBe("manual");
-  window.measureContent(900);
-  expect(fake.calls).toHaveLength(0);
+
+  window.setPhase("console", true);
+  expect(window.policy()).toBe("auto");
+  expect(fake.calls.at(-1)).toEqual({
+    origin: { x: 40, y: 6 },
+    size: { width: 1360, height: 888 },
+    animated: true,
+  });
+  window.dispose();
 });
 
-test("the opening report is never a user resize, before or after the first measurement", () => {
-  const before = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const first = adapter().window;
-  first.attach(before.ref);
-  before.emit("boundsChange", { bounds: before.state.bounds });
-  expect(first.policy()).toBe("auto");
-  first.measureContent(640);
-  expect(before.calls).toHaveLength(1);
-
-  const after = fakeWindow({ width: 720, height: MIN_CONTENT.height });
-  const second = adapter().window;
-  second.attach(after.ref);
-  second.measureContent(640);
-  after.emit("boundsChange", { bounds: { origin: { x: 10, y: 20 }, size: { width: 720, height: 588 } } });
-  expect(second.policy()).toBe("auto");
-  after.resize({ width: 800, height: 700 });
-  after.emit("boundsChange", { bounds: after.state.bounds });
-  expect(second.policy()).toBe("manual");
-});
-
-test("a repeated measurement does not restart the same resize", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+test("the opening report is never a user resize", () => {
+  const fake = fakeWindow({ width: 1360, height: 860 }, AREA, CHROME, false);
   const { window } = adapter();
   window.attach(fake.ref);
-  window.measureContent(640);
-  window.measureContent(640);
-  expect(fake.calls).toHaveLength(1);
+  window.setPhase("onboarding", false);
+  expect(fake.calls).toHaveLength(0);
+  fake.show();
+  fake.emit("boundsChange", { bounds: fake.state.bounds });
+  expect(window.policy()).toBe("auto");
+  expect(fake.calls).toEqual([
+    { origin: { x: 320, y: 156 }, size: { width: 800, height: 588 }, animated: false },
+  ]);
+  window.dispose();
 });
 
 test("moving to another display refits to its work area", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+  const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
-  window.measureContent(800);
-  expect(fake.calls[0]?.size.height).toBe(828);
+  window.setPhase("console", false);
   fake.state.display = display({ origin: { x: 0, y: 0 }, size: { width: 1280, height: 620 } });
   fake.emit("displayChange", { display: fake.state.display });
-  expect(fake.calls[1]?.size.height).toBe(620);
-  fake.resize({ width: 720, height: 828 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
-  expect(window.policy()).toBe("auto");
-  fake.resize({ width: 720, height: 620 });
-  fake.emit("boundsChange", { bounds: fake.state.bounds });
+  expect(fake.calls.at(-1)?.size).toEqual({ width: 1280, height: 620 });
   expect(window.policy()).toBe("auto");
   window.dispose();
 });
@@ -436,13 +341,15 @@ test("quits while setup runs and hides once it finished", () => {
 });
 
 test("dispose stops listening to the window", () => {
-  const fake = fakeWindow({ width: 720, height: MIN_CONTENT.height });
+  const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();
   window.attach(fake.ref);
+  window.setPhase("onboarding", false);
   window.dispose();
-  window.measureContent(900);
-  fake.emit("boundsChange", { bounds: { origin: { x: 10, y: 20 }, size: { width: 720, height: 700 } } });
-  expect(fake.calls).toHaveLength(0);
+  window.setPhase("console", true);
+  fake.resize({ width: 900, height: 700 });
+  fake.emit("boundsChange", { bounds: fake.state.bounds });
+  expect(fake.calls).toHaveLength(1);
   expect(window.policy()).toBe("auto");
 });
 

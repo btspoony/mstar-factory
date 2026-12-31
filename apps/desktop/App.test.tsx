@@ -156,14 +156,14 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
   expect(app.accessibility("id:engine-row-codex")).toMatchObject({
     selected: false,
-    label: "Codex：待检测",
+    label: "Codex：需登录",
   });
   expect(app.accessibility("id:engine-row-dsh")).toMatchObject({
     selected: false,
-    label: "DeepSeek Harness：待检测",
+    label: "DeepSeek Harness：已就绪",
   });
 
-  // Selecting Codex probes it on demand and shows exact-engine auth recovery.
+  // Selecting Codex shows exact-engine auth recovery.
   await app.press("id:engine-row-codex");
   await app.waitUntil(() => app.texts().includes("Codex 尚未完成登录授权"), { timeout: 15000 });
   const recovery = app.texts().join("\n");
@@ -440,8 +440,8 @@ test("the compact 720 x 560 surface keeps the engine list, guide and action reac
   expect(action!.clipped).toBe(false);
   expect(bottom - (action!.y + action!.height) >= 8).toBe(true);
 
-  // The guide's read-only steps are reachable in the one body scroll surface.
-  await app.scroll("id:onboarding-scroll", 800);
+  // The guide's read-only steps stay inside the left detail scroll surface.
+  expect(app.layout("id:onboarding-scroll")).not.toBeNull();
   await app.waitUntil(() => app.layout("id:guide-step-1")?.clipped === false, { timeout: 10000 });
   expect(app.layout("id:onboarding-primary")!.clipped).toBe(false);
 });

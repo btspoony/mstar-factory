@@ -17,6 +17,8 @@ const closes = signal(0);
 const discovers = signal(0);
 const probed = signal("none");
 const probeCalls = signal<readonly string[]>([]);
+const maxProbes = signal(0);
+let activeProbes = 0;
 
 const RUNTIMES = (["claude", "codex", "dsh", "gemini"] as const).map((entry, index) => ({
   handle: `rt_${String(index + 1).repeat(32)}`,
@@ -50,12 +52,19 @@ const fakeClient: AgentsHubEngineClient = {
     };
   },
   async probeFor(runtime) {
+    activeProbes += 1;
+    if (activeProbes > maxProbes()) maxProbes.set(activeProbes);
     probed.set(runtime.entry);
     probeCalls.set([...probeCalls(), runtime.entry]);
-    if (runtime.entry === "codex") {
-      throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
+    await Promise.resolve();
+    try {
+      if (runtime.entry === "codex") {
+        throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
+      }
+      return {};
+    } finally {
+      activeProbes -= 1;
     }
-    return {};
   },
   async close() {
     closes.set(closes() + 1);
@@ -81,7 +90,7 @@ mount(() => (
           <Text class="text-(length:--text-label) text-accent">reopen</Text>
         </Button>
         <Text testID="fixture-state" class="text-(length:--text-label) text-ink-dim">
-          {`applied:${applied()} cancels:${cancels()} closes:${closes()} discovers:${discovers()} probed:${probed()} probes:${probeCalls().join(",")}`}
+          {`applied:${applied()} cancels:${cancels()} closes:${closes()} discovers:${discovers()} probed:${probed()} probes:${probeCalls().join(",")} maxprobes:${maxProbes()}`}
         </Text>
       </View>
       <View class="relative flex-1">

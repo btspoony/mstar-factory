@@ -1,4 +1,4 @@
-import { Canvas, type CanvasPaint } from "nsh";
+import { Canvas, View, type CanvasPaint } from "nsh";
 import type { OnboardingStage } from "../engine-flow";
 import { drawWorker } from "./worker-art";
 
@@ -9,18 +9,23 @@ interface FactorySceneProps {
 }
 
 /**
- * The retained r2 pixel factory artwork on a native 2D canvas (360 x 142 grid).
+ * The retained r2 pixel factory artwork on a native 2D canvas (360 x 142 grid),
+ * drawn strictly at 1x inside its rounded dark frame: no stretch or letterboxing.
  * Static by construction: no entrance animation or frame loop, so reduced motion
  * needs no special case. Stage 2 raises the sun; `lit` lights the factory lamps.
  */
 export function FactoryScene(props: FactorySceneProps) {
   return (
-    <Canvas
-      testID="factory-scene"
-      accessibilityElementsHidden
-      class="w-full shrink-0"
-      style={{ aspectRatio: "360/142" }}
-      draw={(cx, size) => {
+    <View
+      testID="factory-frame"
+      class="self-center rounded-(--radius-sm) border border-edge-strong bg-canvas-bg p-[3px]"
+    >
+      <Canvas
+        testID="factory-scene"
+        accessibilityElementsHidden
+        class="h-[142px] w-[360px] shrink-0"
+        style={{ width: 360, height: 142 }}
+        draw={(cx) => {
         const stage = props.stage;
         const lit = props.lit;
         let seed = 537;
@@ -42,18 +47,8 @@ export function FactoryScene(props: FactorySceneProps) {
         };
 
         cx.save();
-        // The approved 360 x 142 artwork keeps its aspect ratio: uniform scale, centered
-        // letterbox, and the sky gradient fills the frame behind it.
-        const scale = Math.min(size.width / 360, size.height / 142);
-        const top = (size.height - 142 * scale) / 2;
+        // The approved 360 x 142 artwork renders at its native 1x grid.
         const skyStops = [stage === 2 ? "#194879" : "#102548", "#294c86", "#618bc0", "#ffac91", "#ffe2ab"];
-        // The letterbox bands keep the content's own sky at the same height, so no seam shows.
-        const backdrop = cx.createLinearGradient(0, top, 0, top + 142 * scale);
-        skyStops.forEach((value, i) => backdrop.addColorStop([0, 0.34, 0.59, 0.83, 1][i], value));
-        cx.fillStyle = backdrop;
-        cx.fillRect(0, 0, size.width, size.height);
-        cx.translate((size.width - 360 * scale) / 2, top);
-        cx.scale(scale, scale);
         const sky = cx.createLinearGradient(0, 0, 0, 142);
         skyStops.forEach((value, i) => sky.addColorStop([0, 0.34, 0.59, 0.83, 1][i], value));
         rect(0, 0, 360, 142, sky);
@@ -155,7 +150,8 @@ export function FactoryScene(props: FactorySceneProps) {
         drawWorker(cx, 141, 80, lit);
         for (let i = 0; i < 16; i++) rect(rand() * 360, 124 + rand() * 15, 3, 1, "#e7a068");
         cx.restore();
-      }}
-    />
+        }}
+      />
+    </View>
   );
 }

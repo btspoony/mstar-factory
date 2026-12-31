@@ -1,4 +1,4 @@
-import { Storage, Text, View, appInfo, computed, effect, host, mount, signal } from "nsh";
+import { Storage, Text, View, appInfo, computed, effect, host, mount, signal, untracked } from "nsh";
 import { Button } from "nsh/base";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
@@ -27,7 +27,12 @@ import {
 import { createFactoryExec } from "./src/factory-exec";
 import { createEngineFlow, type EngineFlow, type EngineViewModel } from "./src/engine-flow";
 import { createLoginControl } from "./src/login";
-import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
+import {
+  CONSOLE_CONTENT,
+  MIN_CONTENT,
+  createAppActivation,
+  createOnboardingWindow,
+} from "./src/onboarding-window";
 import {
   readPreferences,
   savePreferences,
@@ -350,8 +355,10 @@ function Shell() {
         prefs.set(saved);
         if (saved !== null && startupView(saved) === "console") {
           appliedEngineId.set(saved.selectedEngineId || null);
+          windowPolicy.setPhase("console", false);
           return;
         }
+        windowPolicy.setPhase("onboarding", false);
         const flow = createEngineFlow({
           engines: [
             createAgentsHubEngine({
@@ -361,6 +368,7 @@ function Shell() {
                 if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) return false;
                 prefs.set(next);
                 appliedEngineId.set(entry);
+                windowPolicy.setPhase("console", true);
                 return true;
               },
             }),
@@ -449,7 +457,7 @@ function Shell() {
     attach();
     return () => {
       cancelled = true;
-      liveHub.set(null);
+      untracked(() => liveHub.set(null));
       releaseHub();
     };
   });
@@ -457,16 +465,16 @@ function Shell() {
   effect(() => {
     const hub = liveHub();
     if (hub === null) {
-      petActivity.set({ mode: "idle", label: "待命", count: 0 });
+      untracked(() => petActivity.set({ mode: "idle", label: "待命", count: 0 }));
       return;
     }
-    return watchPetActivity(hub, (next) => petActivity.set(next));
+    return watchPetActivity(hub, (next) => untracked(() => petActivity.set(next)));
   });
   // PetCue follows scene events and the initial snapshot without replacing activity badges.
   effect(() => {
     const hub = liveHub();
     if (hub === null) {
-      petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle });
+      untracked(() => petCue.set({ kind: "idle", label: PET_CUE_LABELS.idle }));
       return;
     }
     let cancelled = false;
@@ -513,8 +521,8 @@ mount(() => (
     <Window
       id={CONSOLE}
       title={TITLE}
-      defaultSize={{ width: 1360, height: 860 }}
-      minSize={{ width: 720, height: 560 }}
+      defaultSize={{ width: CONSOLE_CONTENT.width, height: CONSOLE_CONTENT.height }}
+      minSize={{ width: MIN_CONTENT.width, height: MIN_CONTENT.height }}
       closeOnPress={false}
       ref={(node) => {
         consoleWindow.set(node);
@@ -576,38 +584,35 @@ mount(() => (
             }}
             onApplyEngine={(entry) => {
               const next = withPreservedSync(prefs(), { selectedEngineId: entry });
-              const run = async () => {
+              const run = async (): Promise<boolean> => {
                 preferenceError.set(null);
                 if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) {
                   preferenceError.set({
                     message: "无法保存驱动引擎设置：请检查磁盘空间与写入权限后重试。",
                     retry: () => void run(),
                   });
-                  return;
+                  return false;
                 }
                 engineAlert.set(null);
                 prefs.set(next);
                 appliedEngineId.set(entry);
                 switcherOpen.set(false);
                 monitorNonce.set(monitorNonce() + 1);
+                return true;
               };
-              void run();
+              return run();
             }}
             engineSwitcherClient={fixturePortsEnabled ? (fixtureClient ?? undefined) : undefined}
             onChangeEngine={() => {
               preferenceError.set(null);
               switcherOpen.set(true);
             }}
-            onMeasureContent={(height) => windowPolicy.measureContent(height)}
             assistantName={assistantName()}
             onRenameAssistant={renameAssistant}
             petJumpSeq={petJumpSeq}
           />
         ) : startupView(prefs()) === "onboarding" && engineFlow() !== null ? (
-          <OnboardingView
-            flow={engineFlow()!}
-            onMeasureContent={(height) => windowPolicy.measureContent(height)}
-          />
+          <OnboardingView flow={engineFlow()!} />
         ) : null}
         {preferenceError() !== null ? (
           <View

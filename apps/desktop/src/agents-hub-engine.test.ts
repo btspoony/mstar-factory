@@ -168,7 +168,7 @@ test("the engine descriptor never exposes an internal library name", () => {
   expect(engine.descriptor).toEqual(AGENTS_HUB_ENGINE_DESCRIPTOR);
 });
 
-test("start lists every discovered engine with official names and auto-probes only the first", async () => {
+test("start lists every discovered engine with official names and probes curated-priority engines", async () => {
   const fake = fakeClient({
     discover: async () =>
       discovery({
@@ -192,9 +192,12 @@ test("start lists every discovered engine with official names and auto-probes on
   await settle();
   expect(notifications).toBeGreaterThanOrEqual(2);
   expect(fake.calls.discovers()).toBe(1);
-  expect(fake.calls.probes).toEqual([{ runtime: CLAUDE, profile: "agentic" }]);
+  expect(fake.calls.probes).toEqual([
+    { runtime: CLAUDE, profile: "agentic" },
+    { runtime: CODEX, profile: "agentic" },
+  ]);
   expect(fake.calls.closes()).toBe(1);
-  expect(fake.calls.maxConcurrentProbes()).toBe(1);
+  expect(fake.calls.maxConcurrentProbes()).toBeLessThanOrEqual(2);
 
   const ready = journey.state();
   expect(ready).toMatchObject({
@@ -208,7 +211,7 @@ test("start lists every discovered engine with official names and auto-probes on
   });
   expect(ready.choices.map((choice) => [choice.label, choice.state, choice.status, choice.selected])).toEqual([
     ["Claude Code", "ready", "已就绪", true],
-    ["Codex", "pending", "待检测", false],
+    ["Codex", "ready", "已就绪", false],
   ]);
   expect(ready.primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
   expect(ready.secondaryAction?.label).toBe("重新扫描");
@@ -236,12 +239,21 @@ test("auto-start through the engine flow creates and starts the selected journey
   flow.dispose();
 });
 
-test("selecting another discovered engine probes it on demand without concurrent probes", async () => {
-  const claudeGate = holdGate();
+test("probes by curated priority with at most two in flight and keeps entering disabled until ready", async () => {
+  const gates = new Map<string, { readonly promise: Promise<void>; open(): void }>();
+  for (const entry of ["claude", "codex", "dsh", "opencode"]) gates.set(entry, holdGate());
+  const ordered = ["opencode", "dsh", "codex", "claude"].map((entry, index) => ({
+    handle: `rt_${String(index + 1).repeat(32)}`,
+    entry,
+  }));
   const fake = fakeClient({
-    discover: async () => twoDiscovery(),
+    discover: async () =>
+      discovery({
+        runtimes: ordered,
+        adaptations: ordered.map((runtime) => adaptation(runtime.entry)),
+      }),
     probeFor: async (runtime) => {
-      if (runtime.entry === "claude") await claudeGate.promise;
+      await gates.get(runtime.entry)!.promise;
       return {};
     },
   });
@@ -249,31 +261,40 @@ test("selecting another discovered engine probes it on demand without concurrent
   journey.start();
   await settle();
 
-  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude"]);
+  expect(journey.state().choices.map((choice) => choice.id)).toEqual(["claude", "codex", "dsh", "opencode"]);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
+  expect(fake.calls.maxConcurrentProbes()).toBe(2);
   expect(journey.state().choices.map((choice) => [choice.id, choice.state, choice.selected])).toEqual([
     ["claude", "checking", true],
-    ["codex", "pending", false],
+    ["codex", "checking", false],
+    ["dsh", "pending", false],
+    ["opencode", "pending", false],
   ]);
+  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
+  expect(journey.state().finished).toBe(false);
 
-  // Selecting the pending engine changes selection but must not start a second probe.
-  choose(journey, "codex");
-  expect(journey.state().choices.map((choice) => [choice.id, choice.state, choice.selected])).toEqual([
-    ["claude", "checking", false],
-    ["codex", "pending", true],
-  ]);
+  gates.get("codex")!.open();
   await settle();
-  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude"]);
-  expect(fake.calls.maxConcurrentProbes()).toBe(1);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "dsh"]);
+  expect(fake.calls.maxConcurrentProbes()).toBe(2);
 
-  claudeGate.open();
+  gates.get("claude")!.open();
   await settle();
-  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex"]);
-  expect(fake.calls.maxConcurrentProbes()).toBe(1);
-  expect(journey.state()).toMatchObject({ title: "驱动引擎已就绪", selectedEngine: "Codex" });
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "dsh", "opencode"]);
+  expect(fake.calls.maxConcurrentProbes()).toBe(2);
+  expect(journey.state().primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
+
+  gates.get("dsh")!.open();
+  gates.get("opencode")!.open();
+  await settle();
+  expect(fake.calls.maxConcurrentProbes()).toBe(2);
   expect(journey.state().choices.map((choice) => [choice.id, choice.state])).toEqual([
     ["claude", "ready"],
     ["codex", "ready"],
+    ["dsh", "ready"],
+    ["opencode", "ready"],
   ]);
+  expect(journey.state().finished).toBe(false);
 });
 
 test("switching to a ready engine keeps its state without re-probing", async () => {
@@ -302,7 +323,7 @@ test("auth recovery names the exact engine while other discovered engines stay c
   expect(blocked.primaryAction).toMatchObject({ label: "进入工厂", enabled: false });
   expect(blocked.choices.map((choice) => [choice.label, choice.state, choice.status])).toEqual([
     ["Claude Code", "auth_unavailable", "需登录"],
-    ["Codex", "pending", "待检测"],
+    ["Codex", "ready", "已就绪"],
   ]);
   expect(blocked.guide?.title).toContain("Claude Code");
   expect(blocked.guide?.title).toContain("登录");
@@ -382,7 +403,7 @@ test("an UNTRUSTED_FILE refusal maps to untrusted recovery naming the engine", a
   });
   expect(journey.state().guide?.title).toContain("Claude Code");
   expect(journey.state().guide?.title).toContain("信任");
-  expect(journey.state().choices[1]).toMatchObject({ label: "Codex", state: "pending", selected: false });
+  expect(journey.state().choices[1]).toMatchObject({ label: "Codex", state: "ready", selected: false });
 });
 
 test("an UNTRUSTED_FILE trustReason appends fixed safe guidance without leaking host details or retrying", async () => {
@@ -632,6 +653,7 @@ test("a blocking lifecycle return rechecks the selected second engine and keeps 
     "codex",
     "codex",
     "codex",
+    "claude",
     "codex",
   ]);
   expect(journey.state().selectedEngine).toBe("Codex");
@@ -812,7 +834,7 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
   expect(journey.state()).toMatchObject({ title: "正在扫描本机驱动引擎", busy: true, finished: false });
   await settle();
   expect(fake.calls.discovers()).toBe(2);
-  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "claude"]);
+  expect(fake.calls.probes.map((call) => call.runtime.entry)).toEqual(["claude", "codex", "claude", "codex"]);
   expect(journey.state()).toMatchObject({
     title: "驱动引擎已就绪",
     finished: false,

@@ -18,6 +18,16 @@ function stateText(texts: readonly string[]): string {
   return texts.find((text) => text.startsWith("applied:")) ?? "";
 }
 
+function probeList(texts: readonly string[]): string[] {
+  const match = /probes:([^ ]*)/.exec(stateText(texts));
+  return match && match[1].length > 0 ? match[1].split(",") : [];
+}
+
+function maxProbes(texts: readonly string[]): number {
+  const match = /maxprobes:(\d+)/.exec(stateText(texts));
+  return match ? Number(match[1]) : 0;
+}
+
 async function ready() {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 15000 });
@@ -34,6 +44,11 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.shows("id:engine-switcher-row-kimi")).toBe(true);
   expect(app.accessibility("id:engine-switcher-row-kimi")?.label).toBe("Kimi Code：未通过信任");
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
+  await app.waitUntil(() => probeList(app.texts()).includes("dsh"), { timeout: 10000 });
+  expect(maxProbes(app.texts())).toBeGreaterThan(0);
+  expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
+  expect(app.texts()).toContain("已安装可用");
+  expect(app.texts()).toContain("需要处理");
   expect(app.texts()).toContain("‹ 返回");
   expectCleanCopy(app.texts());
 });
@@ -43,7 +58,7 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
   await app.press("id:engine-switcher-row-codex");
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
-  expect(stateText(app.texts())).toContain("probed:codex");
+  expect(probeList(app.texts())).toContain("codex");
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   await expect(app.press("id:engine-switcher-apply")).rejects.toMatchObject({
     code: "ERR_NSH_TEST_DISABLED",
@@ -52,7 +67,7 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
 
   await app.press("id:engine-switcher-row-dsh");
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪" && app.accessibility("id:engine-switcher-row-dsh")?.selected === true, { timeout: 10000 });
-  expect(stateText(app.texts())).toContain("probed:dsh");
+  expect(probeList(app.texts())).toContain("dsh");
   expect(app.enabled("id:engine-switcher-apply")).toBe(true);
   await app.press("id:engine-switcher-apply");
   await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
@@ -63,12 +78,7 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
 test("clicking the already-selected row re-runs runtime probe", async () => {
   const app = await ready();
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
-  const countClaudeProbes = () => {
-    const text = app.texts().find((item) => item.startsWith("applied:")) ?? "";
-    const match = /probes:([^ ]*)/.exec(text);
-    const list = match && match[1].length > 0 ? match[1].split(",") : [];
-    return list.filter((entry) => entry === "claude").length;
-  };
+  const countClaudeProbes = () => probeList(app.texts()).filter((entry) => entry === "claude").length;
   await app.waitUntil(() => countClaudeProbes() >= 1, { timeout: 10000 });
   const before = countClaudeProbes();
   await app.press("id:engine-switcher-row-claude");
