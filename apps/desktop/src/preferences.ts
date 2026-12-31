@@ -18,8 +18,8 @@ export interface StoredPreferences {
 }
 
 /**
- * The filesystem calls a preference read or write needs. Headless `nsh test` grants no
- * filesystem root, so tests inject an in-memory implementation of this seam.
+ * The filesystem calls a preference read or write needs. Tests cover both the default
+ * NSH_IO under `process.dataDir` and an injected in-memory implementation of this seam.
  */
 export interface PreferencesIo {
   mkdir(path: string, options: { readonly recursive: boolean }): Promise<void>;
@@ -117,4 +117,16 @@ export async function writePreferences(
     }
     return false;
   }
+}
+
+/** Writes the preference and verifies the stored record by reading it back. */
+export async function savePreferences(
+  dataDir: string | null,
+  prefs: StoredPreferences,
+  io: PreferencesIo = NSH_IO,
+): Promise<boolean> {
+  const normalized = normalizePreferences(prefs);
+  if (normalized === null || !(await writePreferences(dataDir, normalized, io))) return false;
+  const stored = await readPreferences(dataDir, io);
+  return JSON.stringify(stored) === JSON.stringify(normalized);
 }

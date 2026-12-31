@@ -1,4 +1,5 @@
-import { Storage, View, appInfo, computed, effect, host, mount, signal } from "nsh";
+import { Storage, Text, View, appInfo, computed, effect, host, mount, signal } from "nsh";
+import { Button } from "nsh/base";
 import { Application, Tray, Window, displays, type MenuItem, type WindowRef } from "nsh/desktop";
 import statusIcon from "./assets/status-helmet.svg";
 import {
@@ -29,7 +30,7 @@ import { createLoginControl } from "./src/login";
 import { createAppActivation, createOnboardingWindow } from "./src/onboarding-window";
 import {
   readPreferences,
-  writePreferences,
+  savePreferences,
   type PreferencesIo,
   type StoredPreferences,
 } from "./src/preferences";
@@ -59,6 +60,7 @@ const prefs = signal<StoredPreferences | null | undefined>(undefined);
 const appliedEngineId = signal<string | null>(null);
 const appliedCatalogTier = signal<CatalogTier>("unavailable");
 const engineAlert = signal<string | null>(null);
+const preferenceError = signal<{ readonly message: string; readonly retry: () => void } | null>(null);
 const switcherOpen = signal(false);
 const monitorNonce = signal(0);
 const consoleReady = computed(() => startupView(prefs()) === "console");
@@ -71,6 +73,16 @@ function engineLabel(): string {
   const id = appliedEngineId();
   return id !== null ? agentName(id) : (journey()?.selectedEngine ?? "驱动引擎");
 }
+
+function withPreservedSync(
+  existing: StoredPreferences | null | undefined,
+  next: Omit<StoredPreferences, "syncHcLabels">,
+): StoredPreferences {
+  return {
+    ...next,
+    ...(existing?.syncHcLabels !== undefined ? { syncHcLabels: existing.syncHcLabels } : {}),
+  };
+}
 const petActivity = signal<PetActivity>({ mode: "idle", label: "待命", count: 0 });
 
 // Test fixtures run only in development builds that explicitly opt in via
@@ -82,6 +94,7 @@ const fixturePortsEnabled =
   appInfo().development && host.params["mstarAppFixtureMode"] === true;
 const effectiveDataDir = fixturePortsEnabled ? null : process.dataDir;
 const preferenceDataDir = fixturePortsEnabled ? "/mstar-preference-store" : effectiveDataDir;
+let preferenceWriteFailures = 0;
 const preferenceIo: PreferencesIo | undefined = fixturePortsEnabled
   ? {
       async mkdir() {},
@@ -90,7 +103,13 @@ const preferenceIo: PreferencesIo | undefined = fixturePortsEnabled
         if (value === null) throw new Error("ENOENT");
         return value;
       },
-      writeFile: (path, data) => Storage.setItem(path, data),
+      async writeFile(path, data) {
+        if (preferenceWriteFailures > 0) {
+          preferenceWriteFailures -= 1;
+          throw new Error("fixture preference write failure");
+        }
+        await Storage.setItem(path, data);
+      },
       async rename(from, to) {
         const value = await Storage.getItem(from);
         if (value === null) throw new Error("ENOENT");
@@ -106,6 +125,7 @@ interface AppTestFixture {
   readonly probeErrors?: readonly string[];
   readonly failAfterFirstProbe?: readonly string[];
   readonly probeDelayMs?: number;
+  readonly failPreferenceWrites?: number;
   readonly scene?: {
     readonly snapshot: FactorySceneIR;
     readonly events: readonly { readonly delayMs: number; readonly event: SceneEventIR }[];
@@ -325,9 +345,10 @@ function Shell() {
       ([saved, fixture]) => {
         if (disposed) return;
         appFixture = fixturePortsEnabled ? fixture : null;
+        preferenceWriteFailures = appFixture?.failPreferenceWrites ?? 0;
         fixtureClient = appFixture !== null ? fixtureEngineClient(appFixture) : null;
         prefs.set(saved);
-        if (saved !== null) {
+        if (saved !== null && startupView(saved) === "console") {
           appliedEngineId.set(saved.selectedEngineId || null);
           return;
         }
@@ -335,11 +356,12 @@ function Shell() {
           engines: [
             createAgentsHubEngine({
               ...(fixturePortsEnabled && fixtureClient !== null ? { client: fixtureClient } : {}),
-              onSetupComplete: (entry) => {
-                const next: StoredPreferences = { selectedEngineId: entry };
-                void writePreferences(preferenceDataDir, next, preferenceIo);
+              onSetupComplete: async (entry) => {
+                const next = withPreservedSync(prefs(), { selectedEngineId: entry });
+                if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) return false;
                 prefs.set(next);
                 appliedEngineId.set(entry);
+                return true;
               },
             }),
           ],
@@ -522,31 +544,60 @@ mount(() => (
             modelSelection={prefs()?.model ?? null}
             onSelectModel={(pref) => {
               const engine = appliedEngineId() ?? prefs()?.selectedEngineId ?? "";
-              const next: StoredPreferences = {
+              const next = withPreservedSync(prefs(), {
                 selectedEngineId: engine,
                 ...(pref ? { model: pref } : {}),
+              });
+              const run = async () => {
+                preferenceError.set(null);
+                if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) {
+                  preferenceError.set({
+                    message: "无法保存模型设置：请检查磁盘空间与写入权限后重试。",
+                    retry: () => void run(),
+                  });
+                  return;
+                }
+                prefs.set(next);
+                void liveHub()?.setChiefModel?.(pref ?? null);
               };
-              void writePreferences(preferenceDataDir, next, preferenceIo);
-              prefs.set(next);
-              void liveHub()?.setChiefModel?.(pref ?? null);
+              void run();
             }}
             modelSummary={describeModelPreference(prefs()?.model, engineLabel())}
             engineAlert={engineAlert()}
             engineDispatchNotice={engineDispatchCapability(appliedEngineId()).notice}
             engineSwitcherOpen={switcherOpen}
-            onOpenEngineSwitcher={() => switcherOpen.set(true)}
-            onCancelEngineSwitcher={() => switcherOpen.set(false)}
-            onApplyEngine={(entry) => {
-              engineAlert.set(null);
-              const next: StoredPreferences = { selectedEngineId: entry };
-              void writePreferences(preferenceDataDir, next, preferenceIo);
-              prefs.set(next);
-              appliedEngineId.set(entry);
+            onOpenEngineSwitcher={() => {
+              preferenceError.set(null);
+              switcherOpen.set(true);
+            }}
+            onCancelEngineSwitcher={() => {
+              preferenceError.set(null);
               switcherOpen.set(false);
-              monitorNonce.set(monitorNonce() + 1);
+            }}
+            onApplyEngine={(entry) => {
+              const next = withPreservedSync(prefs(), { selectedEngineId: entry });
+              const run = async () => {
+                preferenceError.set(null);
+                if (!(await savePreferences(preferenceDataDir, next, preferenceIo))) {
+                  preferenceError.set({
+                    message: "无法保存驱动引擎设置：请检查磁盘空间与写入权限后重试。",
+                    retry: () => void run(),
+                  });
+                  return;
+                }
+                engineAlert.set(null);
+                prefs.set(next);
+                appliedEngineId.set(entry);
+                switcherOpen.set(false);
+                monitorNonce.set(monitorNonce() + 1);
+              };
+              void run();
             }}
             engineSwitcherClient={fixturePortsEnabled ? (fixtureClient ?? undefined) : undefined}
-            onChangeEngine={() => switcherOpen.set(true)}
+            onChangeEngine={() => {
+              preferenceError.set(null);
+              switcherOpen.set(true);
+            }}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
             assistantName={assistantName()}
             onRenameAssistant={renameAssistant}
@@ -557,6 +608,23 @@ mount(() => (
             flow={engineFlow()!}
             onMeasureContent={(height) => windowPolicy.measureContent(height)}
           />
+        ) : null}
+        {preferenceError() !== null ? (
+          <View
+            testID="preference-error"
+            accessibilityLiveRegion="polite"
+            class="absolute left-3 right-3 bottom-3 flex-row items-center justify-between gap-3 rounded-[12px] border border-danger bg-surface-raised px-4 py-3"
+          >
+            <Text class="flex-1 text-[13px] text-danger">{preferenceError()!.message}</Text>
+            <Button
+              testID="preference-retry"
+              accessibilityLabel="重试保存偏好设置"
+              onPress={preferenceError()!.retry}
+              class="min-h-[36px] items-center justify-center rounded-[10px] bg-accent px-4 py-1"
+            >
+              <Text class="text-[13px] font-semibold text-primary-ink">重试</Text>
+            </Button>
+          </View>
         ) : null}
       </View>
     </Window>

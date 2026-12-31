@@ -128,6 +128,7 @@ interface AppFixtureInput {
   readonly probeErrors?: readonly string[];
   readonly failAfterFirstProbe?: readonly string[];
   readonly probeDelayMs?: number;
+  readonly failPreferenceWrites?: number;
   readonly scene?: {
     readonly snapshot: FactorySceneIR;
     readonly events: readonly { readonly delayMs: number; readonly event: SceneEventIR }[];
@@ -146,6 +147,14 @@ const TWO_ENGINE_DISCOVERY: AgentsHubDiscoveryView = {
     { entry: "claude", supportedProfiles: ["agentic"] },
     { entry: "codex", supportedProfiles: ["agentic"] },
   ],
+};
+
+const SINGLE_ENGINE_DISCOVERY: AgentsHubDiscoveryView = {
+  runtimes: [{ handle: "rt-claude", entry: "claude" }],
+  notInstalled: [],
+  untrusted: [],
+  probeFailed: [],
+  adaptations: [{ entry: "claude", supportedProfiles: ["agentic"] }],
 };
 
 type OpenedApp = App;
@@ -251,6 +260,98 @@ test("missing, corrupt JSON and corrupt-shape preferences open production onboar
     expect(app.shows("id:foreman-console")).toBe(false);
     expect(realAgentsHubOpens).toEqual([]);
   }
+});
+
+test("a failed preference write keeps onboarding with a Chinese error and retries into the console", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    null,
+    { discovery: SINGLE_ENGINE_DISCOVERY, failPreferenceWrites: 1 },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:guide-action-failure"), { timeout: 15000 });
+  expect(app.shows("id:onboarding")).toBe(true);
+  expect(app.shows("id:foreman-console")).toBe(false);
+  expect(app.texts("id:guide-action-failure").join("")).toContain("无法保存偏好设置");
+  expect(app.storage()[PREFS_STORAGE_KEY]).toBeUndefined();
+
+  await app.press("id:guide-action");
+  await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+  });
+});
+
+test("empty-engine preferences with syncHcLabels start onboarding and keep syncHcLabels after setup", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({ selectedEngineId: "", syncHcLabels: false }),
+    { discovery: SINGLE_ENGINE_DISCOVERY },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.shows("id:foreman-console")).toBe(false);
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+  });
+});
+
+test("applying an engine from the switcher preserves syncHcLabels and drops the stored model", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({
+      selectedEngineId: "claude",
+      syncHcLabels: false,
+      model: { provider: "openai", modelId: "gpt-old-model" },
+    }),
+    { discovery: TWO_ENGINE_DISCOVERY },
+    realAgentsHubOpens,
+  );
+  await applyEngineThroughSwitcher(app, "codex");
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "codex",
+    syncHcLabels: false,
+  });
+});
+
+test("a failed switcher write keeps the switcher open with a Chinese error and retries", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({ selectedEngineId: "claude", syncHcLabels: false }),
+    { discovery: TWO_ENGINE_DISCOVERY, failPreferenceWrites: 1 },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => !app.shows("id:hub-connecting") && app.shows("id:foreman-console"), {
+    timeout: 15000,
+  });
+  await app.press("id:console-settings");
+  await app.waitUntil(() => app.shows("id:settings-change-engine"), { timeout: 15000 });
+  await app.press("id:settings-change-engine");
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-codex"), { timeout: 15000 });
+  await app.press("id:engine-switcher-row-codex");
+  await app.waitUntil(() => app.enabled("id:engine-switcher-apply"), { timeout: 15000 });
+  await app.press("id:engine-switcher-apply");
+  await app.waitUntil(() => app.shows("id:preference-error"), { timeout: 15000 });
+  expect(app.shows("id:engine-switcher")).toBe(true);
+  expect(app.texts("id:preference-error").join("")).toContain("无法保存驱动引擎设置");
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+  });
+
+  await app.press("id:preference-retry");
+  await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 15000 });
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "codex",
+    syncHcLabels: false,
+  });
 });
 
 test("applying an engine from the switcher clears the old alert immediately and drops the stored model", async () => {

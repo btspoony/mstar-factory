@@ -207,7 +207,11 @@ export function OnboardingView(props: OnboardingViewProps) {
             </Text>
           </Button>
           {guide.action.failure === null ? null : (
-            <Text testID="guide-action-failure" class="text-[13px] text-danger">
+            <Text
+              testID="guide-action-failure"
+              accessibilityLiveRegion="polite"
+              class="text-[13px] text-danger"
+            >
               {guide.action.failure}
             </Text>
           )}

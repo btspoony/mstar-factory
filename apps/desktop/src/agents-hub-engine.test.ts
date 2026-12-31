@@ -52,7 +52,7 @@ function twoDiscovery(overrides: Partial<AgentsHubDiscoveryView> = {}): AgentsHu
 
 interface EngineOptions {
   readonly retryDelayMs?: number;
-  readonly onSetupComplete?: (entry: string) => void;
+  readonly onSetupComplete?: (entry: string) => void | boolean | Promise<void | boolean>;
 }
 
 function makeJourney(options: FakeClientOptions, engineOptions: EngineOptions = {}) {
@@ -785,7 +785,9 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
   const fake = fakeClient({ discover: async () => twoDiscovery() });
   const journey = createAgentsHubEngine({
     client: fake.client,
-    onSetupComplete: (entry) => completed.push({ entry, finishedAtCallback: journey.state().finished }),
+    onSetupComplete: (entry) => {
+      completed.push({ entry, finishedAtCallback: journey.state().finished });
+    },
   }).create();
   journey.start();
   await settle();
@@ -817,6 +819,58 @@ test("enterFactory reports the selected entry before finishing and reset re-ente
     selectedEngine: "Claude Code",
     selectedEngineId: "claude",
   });
+});
+
+test("an async setup write failure keeps the page, exposes a Chinese error and retries to finish", async () => {
+  let attempts = 0;
+  const { journey } = await readyJourney(
+    { discover: async () => singleDiscovery() },
+    {
+      onSetupComplete: async () => {
+        attempts += 1;
+        return attempts > 1;
+      },
+    },
+  );
+
+  journey.state().primaryAction?.run();
+  expect(journey.state().finished).toBe(false);
+  await settle();
+  const failed = journey.state();
+  expect(failed.finished).toBe(false);
+  expect(failed.selectedEngineId).toBe("claude");
+  expect(failed.guide?.title).toContain("无法保存偏好设置");
+  expect(failed.guide?.action?.label).toBe("重试进入工厂");
+  expect(failed.guide?.action?.failure).toContain("无法保存偏好设置");
+  expect(failed.primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
+
+  failed.guide?.action?.run();
+  await settle();
+  expect(attempts).toBe(2);
+  expect(journey.state()).toMatchObject({ finished: true, selectedEngineId: "claude" });
+});
+
+test("a rejected setup write keeps the page and offers retry", async () => {
+  let attempts = 0;
+  const { journey } = await readyJourney(
+    { discover: async () => singleDiscovery() },
+    {
+      onSetupComplete: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("disk full");
+        return true;
+      },
+    },
+  );
+
+  journey.state().primaryAction?.run();
+  await settle();
+  expect(journey.state().finished).toBe(false);
+  expect(journey.state().guide?.action?.failure).toContain("无法保存偏好设置");
+
+  journey.state().guide?.action?.run();
+  await settle();
+  expect(journey.state().finished).toBe(true);
 });
 
 test("selectedCatalogTier follows the selected engine's adaptation and defaults to unavailable", async () => {

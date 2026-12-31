@@ -2,6 +2,7 @@ import { expect, test } from "nsh/test";
 import {
   isHcLabelSyncEnabled,
   readPreferences,
+  savePreferences,
   writePreferences,
   type PreferencesIo,
   type StoredPreferences,
@@ -62,6 +63,23 @@ test("engine-only and model preferences round-trip through a sibling temp file a
   };
   expect(await writePreferences(ROOT, prefs, memory.io)).toBe(true);
   expect(await readPreferences(ROOT, memory.io)).toEqual(prefs);
+});
+
+test("savePreferences verifies the stored record by reading it back", async () => {
+  const memory = memoryIo();
+  expect(await savePreferences(ROOT, { selectedEngineId: "claude" }, memory.io)).toBe(true);
+  expect(await readPreferences(ROOT, memory.io)).toEqual({ selectedEngineId: "claude" });
+
+  const failingWrite = memoryIo({ failWrite: true });
+  expect(await savePreferences(ROOT, { selectedEngineId: "claude" }, failingWrite.io)).toBe(false);
+
+  const mismatched: PreferencesIo = {
+    ...memory.io,
+    async readFile() {
+      return JSON.stringify({ selectedEngineId: "other" });
+    },
+  };
+  expect(await savePreferences(ROOT, { selectedEngineId: "claude" }, mismatched)).toBe(false);
 });
 
 test("a missing file, corrupt JSON or bad shape reads as null", async () => {

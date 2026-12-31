@@ -42,9 +42,12 @@ function fakeClient(
   };
 }
 
-test("startupView shows onboarding only for null preferences", () => {
+test("startupView shows onboarding until a non-empty engine preference exists", () => {
   expect(startupView(undefined)).toBe("loading");
   expect(startupView(null)).toBe("onboarding");
+  expect(startupView({ selectedEngineId: "" })).toBe("onboarding");
+  expect(startupView({ selectedEngineId: "   " })).toBe("onboarding");
+  expect(startupView({ selectedEngineId: "", syncHcLabels: false })).toBe("onboarding");
   expect(startupView({ selectedEngineId: "claude" })).toBe("console");
   expect(
     startupView({ selectedEngineId: "codex", model: { provider: "openai", modelId: "gpt-5.2" } }),

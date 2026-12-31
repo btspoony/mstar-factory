@@ -35,11 +35,12 @@ export interface AgentsHubEngineClient {
 
 interface AgentsHubEngineOptions {
   readonly client?: AgentsHubEngineClient;
-  readonly onSetupComplete?: (entry: string) => void;
+  readonly onSetupComplete?: (entry: string) => void | boolean | Promise<void | boolean>;
   readonly retryDelayMs?: number;
 }
 
 export const AGENTS_HUB_ENGINE_DESCRIPTOR: FactoryEngineDescriptor = { id: "agents-hub", label: "驱动引擎", optionLabel: "驱动引擎" };
+const PERSISTENCE_ERROR = "无法保存偏好设置：请检查磁盘空间与写入权限后重试。";
 
 type Phase = "idle" | "checking" | "ready" | "empty" | "stopped" | "auth-unavailable" | "probe-failed";
 type EngineState = EngineChoiceState;
@@ -224,6 +225,8 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
       let probeInFlight = false;
       let engines: DiscoveredEngine[] = [];
       let selectedEntry: string | null = null;
+      let entering = false;
+      let persistenceError: string | null = null;
       const listeners = new Set<() => void>();
 
       const notify = () => { if (!disposed) for (const listener of listeners) listener(); };
@@ -278,6 +281,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         phase = "checking";
         engines = [];
         selectedEntry = null;
+        persistenceError = null;
         notify();
         void (async () => {
           let discovery: AgentsHubDiscoveryView | null = null;
@@ -305,7 +309,7 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         if (disposed || finished || phase !== "ready") return;
         const target = engines.find((item) => item.entry === entry);
         if (!target) return;
-        if (selectedEntry !== entry) { selectedEntry = entry; notify(); }
+        if (selectedEntry !== entry) { selectedEntry = entry; persistenceError = null; notify(); }
         if (target.state === "pending") maybeProbeSelected();
       };
 
@@ -314,10 +318,42 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         operation += 1; phase = "stopped"; engines = []; selectedEntry = null; notify();
       };
       const enterFactory = () => {
-        if (disposed || finished || phase !== "ready") return;
+        if (disposed || finished || entering || phase !== "ready") return;
         const selected = engines.find((item) => item.entry === selectedEntry);
         if (!selected || selected.state !== "ready") return;
-        options.onSetupComplete?.(selected.entry); finished = true; notify();
+        const fail = () => {
+          entering = false;
+          finished = false;
+          persistenceError = PERSISTENCE_ERROR;
+          notify();
+        };
+        persistenceError = null;
+        let result: void | boolean | Promise<void | boolean>;
+        try {
+          result = options.onSetupComplete?.(selected.entry);
+        } catch {
+          fail();
+          return;
+        }
+        if (result === false) { fail(); return; }
+        const pending = typeof result === "object" && result !== null && "then" in result ? result : null;
+        if (pending === null) {
+          finished = true;
+          notify();
+          return;
+        }
+        entering = true;
+        notify();
+        void Promise.resolve(pending).then(
+          (ok) => {
+            if (disposed) return;
+            if (ok === false) { fail(); return; }
+            entering = false;
+            finished = true;
+            notify();
+          },
+          () => { if (!disposed) fail(); },
+        );
       };
       const rescan = () => { if (!disposed && !finished) runScan(null); };
       const recheckSelected = () => { if (!disposed && !finished) runScan(selectedEntry); };
@@ -331,11 +367,29 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
           selected: item.entry === selectedEntry, select: () => selectEngine(item.entry),
         }));
         const phaseSteps = PHASE_GUIDE_STEPS[phase];
+        const persistenceGuide: FactoryGuide | null =
+          persistenceError !== null && phase === "ready" && selected?.state === "ready"
+            ? {
+                title: "无法保存偏好设置",
+                steps: [
+                  { detail: "驱动引擎已就绪，但偏好设置未能写入本机。" },
+                  { detail: "请确认磁盘空间与写入权限后点击“重试进入工厂”。" },
+                ],
+                action: {
+                  label: "重试进入工厂",
+                  run: enterFactory,
+                  busy: entering,
+                  failure: persistenceError,
+                },
+              }
+            : null;
         const guide = busy || finished ? null
-          : phaseSteps ? { title: PHASE_TITLE[phase], steps: phaseSteps.map((detail) => ({ detail })) }
-          : phase === "ready" && selected && needsAttentionState(selected.state)
-            ? recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason) : null;
-        const primaryAction: FactoryAction | null = finished ? null : { label: "进入工厂", run: enterFactory, enabled: ready };
+          : persistenceGuide
+            ?? (phaseSteps ? { title: PHASE_TITLE[phase], steps: phaseSteps.map((detail) => ({ detail })) }
+            : phase === "ready" && selected && needsAttentionState(selected.state)
+              ? recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason) : null);
+        const primaryAction: FactoryAction | null = finished ? null
+          : { label: "进入工厂", run: enterFactory, enabled: ready && !entering };
         const secondaryAction: FactoryAction | null = finished ? null
           : phase === "checking" ? { label: "停止检查", run: stop } : { label: "重新扫描", run: rescan };
         return {
@@ -365,7 +419,8 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
         reopenSnapshot() { const view = derive(); notify(); return view; },
         reset() {
           if (disposed) return derive();
-          operation += 1; finished = false; phase = "stopped"; engines = []; selectedEntry = null; started = false;
+          operation += 1; finished = false; entering = false; persistenceError = null;
+          phase = "stopped"; engines = []; selectedEntry = null; started = false;
           const view = derive(); notify(); return view;
         },
         subscribe(listener) {
