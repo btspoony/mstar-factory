@@ -9287,7 +9287,7 @@ test("acknowledgeDecision reconciles outbox and alarm ledgers, writes mstar view
       now: 2_200,
     });
     const wildcard = await hub.acknowledgeDecision?.({ decisionId: "card-wildcard", optionId: "x", source: "outbox" });
-    expect(wildcard).toMatchObject({ ok: false, acknowledged: true, deliveredToOrche: false, deliveryCode: "MSTAR_VIEW_DECIDE_FAILED" });
+    expect(wildcard).toMatchObject({ ok: false, acknowledged: true, deliveredToOrche: false, deliveryCode: "INVALID_BUNDLE" });
     expect(wildcard?.message).toContain("INVALID_BUNDLE");
     expect(decideCalls).toHaveLength(2);
 
@@ -10456,6 +10456,476 @@ test("chief prompt aggregates mstar_view pending decisions across all active per
     expect(prompt).toContain("BETA-PENDING-MARKER");
     expect(prompt).toContain("mstar_view");
     await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("hub counts runs[] (skipping terminal/archived), applies fallback summaries, and emits scene events", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let useFallback = false;
+    let pendingCount = 0;
+    const fake = fakeFactoryExec({
+      attachRepo: async () => ({
+        ok: true,
+        value: { ...ATTACHED_REPO, repoHandle: "repo_runs_1" },
+      }),
+      mstarStatusSnapshot: async () => {
+        if (useFallback) {
+          return {
+            ok: true,
+            value: { supported: false, fallbackRequired: true, reason: "snapshot_unavailable" },
+          };
+        }
+        return {
+          ok: true,
+          value: {
+            supported: true,
+            fallbackRequired: false,
+            data: {
+              version: 1,
+              data: {
+                runs: [
+                  { id: "r-active", status: "active", archived: null },
+                  { id: "r-stopped", status: "stopped", archived: null },
+                  { id: "r-archived", status: "active", archived: "2026-12-31T00:00:00Z" },
+                  { id: "r-done", status: "done", archived: null },
+                ],
+                review: {
+                  bundles: [{ bundleId: "notes:2026-12-31/demo", pendingCount, deeplinkPath: "/p/notes/2026-12-31/demo", primaryFile: "00-overview.md" }],
+                  pendingDecisions: pendingCount > 0 ? [{ id: "d1", bundleId: "notes:2026-12-31/demo", decisionKey: "k1", title: "Lock", options: [] }] : [],
+                },
+              },
+            },
+          },
+        };
+      },
+      mstarViewList: async () => ({
+        ok: true,
+        value: {
+          data: {
+            version: 1,
+            data: { bundles: [{ bundleId: "notes:2026-12-31/demo", pendingCount: 1, primaryFile: "00-overview.md" }] },
+          },
+        },
+      }),
+      mstarViewDecisions: async () => ({
+        ok: true,
+        value: {
+          data: {
+            version: 1,
+            data: {
+              decisions: [{ id: "d-fb", bundleId: "notes:2026-12-31/demo", decisionKey: "k-fb", targetRevision: "r1", title: "Fallback decision", options: [] }],
+              records: [],
+            },
+          },
+        },
+      }),
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_runs", kind: "mstar", watchedSubdirs: ["notes", "evidence", "runs"] },
+      }),
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+
+    const events: string[] = [];
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      now: () => 12_000,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const unsub = hub.subscribeSceneEvents?.((ev) => events.push(ev.kind));
+    const alpha = await hub.createFactory("Alpha");
+    await hub.attachRepo("/fixture/runs", alpha!.id);
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+
+    let summary = (await hub.getSceneSnapshot?.())?.factories.find((f) => f.id === alpha!.id)?.harnessSummary;
+    expect(summary).toEqual({
+      activeWorkflows: 1,
+      pendingBundleCount: 0,
+      pendingDecisionCount: 0,
+      updatedAtMs: 12_000,
+      source: "snapshot",
+    });
+    expect(events).toContain("actor_progressed");
+
+    pendingCount = 1;
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+    expect(events).toContain("decision_requested");
+
+    useFallback = true;
+    await hub.refreshProjectHarnessState?.(alpha!.id);
+    summary = (await hub.getSceneSnapshot?.())?.factories.find((f) => f.id === alpha!.id)?.harnessSummary;
+    expect(summary).toEqual({
+      activeWorkflows: 0,
+      pendingBundleCount: 1,
+      pendingDecisionCount: 1,
+      updatedAtMs: 12_000,
+      source: "fallback",
+    });
+    expect(hub.resolveMstarDeeplink?.(alpha!.id, "notes:2026-12-31/demo")).toEqual({
+      deeplinkPath: "/p/notes/2026-12-31/demo",
+      file: "00-overview.md",
+      repoHandle: "repo_runs_1",
+    });
+    unsub?.();
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("multi-repo factory aggregates harness summaries, routes mstar_view decisions per repo, and sends lock/choice/supersedes args", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    const decideCalls: Record<string, unknown>[] = [];
+    const fake = fakeFactoryExec({
+      attachRepo: async (path) => ({
+        ok: true,
+        value: {
+          ...ATTACHED_REPO,
+          repoHandle: path.endsWith("repo-b") ? "repo_bbbbbbbbbbbbbbbb" : "repo_aaaaaaaaaaaaaaaa",
+        },
+      }),
+      mstarStatusSnapshot: async (request) => {
+        const isB = request?.repoHandle === "repo_bbbbbbbbbbbbbbbb";
+        return {
+          ok: true,
+          value: {
+            supported: true,
+            fallbackRequired: false,
+            data: {
+              runs: [{ id: isB ? "r-b" : "r-a", status: "active", archived: null }],
+              review: {
+                bundles: [
+                  {
+                    bundleId: isB ? "notes:2026-12-31/b" : "notes:2026-12-31/a",
+                    pendingCount: 1,
+                    deeplinkPath: isB ? "/p/notes/2026-12-31/b" : "/p/notes/2026-12-31/a",
+                    primaryFile: isB ? "b.md" : "a.md",
+                  },
+                ],
+                pendingDecisions: [
+                  isB
+                    ? {
+                        id: "dec-choice-b",
+                        bundleId: "notes:2026-12-31/b",
+                        decisionKey: "pick-key",
+                        kind: "choice",
+                        targetRevision: "r2",
+                        supersedesDecisionId: "dec-prev-99",
+                        title: "Pick B",
+                        options: [{ id: "opt-b", label: "Opt B" }],
+                      }
+                    : {
+                        id: "dec-lock-a",
+                        bundleId: "notes:2026-12-31/a",
+                        decisionKey: "lock-key",
+                        kind: "lock",
+                        targetRevision: "r1",
+                        title: "Lock A",
+                        options: [
+                          { id: "lock-direction", label: "Lock" },
+                          { id: "request-revision", label: "Revise" },
+                        ],
+                      },
+                ],
+              },
+            },
+          },
+        };
+      },
+      mstarViewDecide: async (req) => {
+        decideCalls.push(req as unknown as Record<string, unknown>);
+        return { ok: true, value: { data: { ok: true } } };
+      },
+      startMstarWatch: async () => ({
+        ok: true,
+        value: { watchId: "w_multi", kind: "mstar", watchedSubdirs: ["notes", "evidence", "runs"] },
+      }),
+      stopWatch: async () => ({ ok: true, value: { stopped: true, count: 1 } }),
+    });
+
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      now: () => 15_000,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const f = await hub.createFactory("Multi");
+    await hub.attachRepo("/fixture/repo-a", f!.id);
+    await hub.attachRepo("/fixture/repo-b", f!.id);
+    await hub.refreshProjectHarnessState?.(f!.id);
+
+    const summary = (await hub.getSceneSnapshot?.())?.factories.find((item) => item.id === f!.id)?.harnessSummary;
+    expect(summary).toEqual({
+      activeWorkflows: 2,
+      pendingBundleCount: 2,
+      pendingDecisionCount: 2,
+      updatedAtMs: 15_000,
+      source: "snapshot",
+    });
+    expect(hub.getMstarViewBridge?.(f!.id, "repo_aaaaaaaaaaaaaaaa")).not.toBeNull();
+    expect(hub.getMstarViewBridge?.(f!.id, "repo_bbbbbbbbbbbbbbbb")).not.toBeNull();
+    expect(hub.getMstarViewBridge?.(f!.id, "repo_aaaaaaaaaaaaaaaa")).not.toBe(
+      hub.getMstarViewBridge?.(f!.id, "repo_bbbbbbbbbbbbbbbb"),
+    );
+    expect(hub.resolveMstarDeeplink?.(f!.id, "notes:2026-12-31/b")).toEqual({
+      deeplinkPath: "/p/notes/2026-12-31/b",
+      file: "b.md",
+      repoHandle: "repo_bbbbbbbbbbbbbbbb",
+    });
+
+    // lock decision omits `option` and routes to repo-a.
+    expect(
+      await hub.acknowledgeDecision?.({
+        decisionId: "dec-lock-a",
+        optionId: "lock-direction",
+        source: "mstar_view",
+      }),
+    ).toMatchObject({ ok: true, acknowledged: true });
+    expect(decideCalls[0]?.repoHandle).toBe("repo_aaaaaaaaaaaaaaaa");
+    expect(decideCalls[0]?.action).toBe("lock-direction");
+    expect("option" in decideCalls[0]!).toBe(false);
+
+    // choice decision sends action="select", option="opt-b", supersedes="dec-prev-99" to repo-b.
+    expect(
+      await hub.acknowledgeDecision?.({
+        decisionId: "dec-choice-b",
+        optionId: "opt-b",
+        source: "mstar_view",
+      }),
+    ).toMatchObject({ ok: true, acknowledged: true });
+    expect(decideCalls[1]?.repoHandle).toBe("repo_bbbbbbbbbbbbbbbb");
+    expect(decideCalls[1]?.action).toBe("select");
+    expect(decideCalls[1]?.option).toBe("opt-b");
+    expect(decideCalls[1]?.supersedes).toBe("dec-prev-99");
+
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("I-000427: outbox card calls bridge.decide before sendToAlias, preserves exact error code, and retries incomplete steps idempotently", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let viewCalls = 0;
+    let sendCalls = 0;
+    let failView = true;
+    let failSend = true;
+    const callOrder: string[] = [];
+
+    const fake = fakeFactoryExec({
+      attachRepo: async () => ({
+        ok: true,
+        value: { ...ATTACHED_REPO, repoHandle: "repo_427" },
+      }),
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: address,
+        },
+      }),
+      mstarViewDecide: async () => {
+        viewCalls += 1;
+        callOrder.push("view");
+        if (failView) return { ok: false, code: "TIMEOUT" };
+        return { ok: true, value: { data: { decided: true } } };
+      },
+      sendToAdoptedTerminal: async () => {
+        sendCalls += 1;
+        callOrder.push("send");
+        if (failSend) return { ok: false, code: "IO_FAILED" };
+        return { ok: true, value: { sent: true } };
+      },
+    });
+
+    const hub = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      mstarView: {},
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    const f = await hub.createFactory("F427");
+    await hub.attachRepo("/fixture/427", f!.id);
+    expect((await hub.adoptExternalActor?.({ address: "t1", alias: "alpha" }))?.ok).toBe(true);
+    appendOutboxCard(shared, {
+      cardId: "card-427",
+      factoryId: f!.id,
+      tier: "L2",
+      conclusion: "Lock?",
+      body: "Need decision",
+      bundleId: "notes:2026-12-31/d427",
+      options: [{ id: "lock-direction", label: "Lock" }],
+      now: 1_000,
+    });
+    enqueueInboxEvent(shared, {
+      dedupeKey: "card-427",
+      sessionKey: "main",
+      factoryId: f!.id,
+      source: "worker",
+      eventType: "decision.required",
+      tier: "L2",
+      payload: {
+        card_id: "card-427",
+        targetActorId: "t1",
+        decisionKey: "approve",
+        revision: "r1",
+      },
+      now: 1_000,
+    });
+
+    // Attempt 1: view decide fails with TIMEOUT -> MUST NOT call sendToAlias, MUST pass exact code.
+    const a1 = await hub.acknowledgeDecision?.({
+      decisionId: "card-427",
+      optionId: "lock-direction",
+      source: "outbox",
+    });
+    expect(a1).toMatchObject({
+      ok: false,
+      acknowledged: true,
+      deliveredToOrche: false,
+      deliveryCode: "TIMEOUT",
+    });
+    expect(viewCalls).toBe(1);
+    expect(sendCalls).toBe(0);
+    expect(callOrder).toEqual(["view"]);
+
+    // Attempt 2: view succeeds, send fails -> viewSettled becomes true, deliveredToOrche stays false.
+    failView = false;
+    failSend = true;
+    const a2 = await hub.acknowledgeDecision?.({
+      decisionId: "card-427",
+      optionId: "lock-direction",
+      source: "outbox",
+    });
+    expect(a2).toMatchObject({
+      ok: true,
+      acknowledged: true,
+      deliveredToOrche: false,
+      deliveryCode: "IO_FAILED",
+    });
+    expect(viewCalls).toBe(2);
+    expect(sendCalls).toBe(1);
+    expect(callOrder).toEqual(["view", "view", "send"]);
+
+    // Attempt 3: retry skips already-settled view decide and only retries sendToAlias.
+    failSend = false;
+    const a3 = await hub.acknowledgeDecision?.({
+      decisionId: "card-427",
+      optionId: "lock-direction",
+      source: "outbox",
+    });
+    expect(a3).toMatchObject({
+      ok: true,
+      acknowledged: true,
+      deliveredToOrche: true,
+    });
+    expect(viewCalls).toBe(2);
+    expect(sendCalls).toBe(2);
+    expect(callOrder).toEqual(["view", "view", "send", "send"]);
+
+    await hub.dispose();
+  } finally {
+    db.close();
+  }
+});
+
+test("takingOverKeys persist across hub restart and suppress auto-send and label sync until cleared", async () => {
+  const { db } = memoryDb();
+  const shared: LeaseDb = { path: db.path, connection: db.connection, close: () => {} };
+  try {
+    let sendCalls = 0;
+    let labelCalls = 0;
+    const fake = fakeFactoryExec({
+      listAllHcTerminals: async () => ({
+        ok: true,
+        value: {
+          machines: [{ name: "local", state: "connected" }],
+          terminals: [{ address: "t1", name: "alpha", state: "live", status: "idle" }],
+        },
+      }),
+      getHcTerminalDetail: async (address): Promise<FactoryExecResult<HcTerminalDetail>> => ({
+        ok: true,
+        value: {
+          address,
+          created_ms: null,
+          finished_ms: null,
+          status_ms: null,
+          foreground: null,
+          labels: {},
+          keep: true,
+          title: address,
+        },
+      }),
+      setHcTerminalLabels: async () => {
+        labelCalls += 1;
+        return { ok: true, value: { address: "t1", labels: {} } };
+      },
+      sendToAdoptedTerminal: async () => {
+        sendCalls += 1;
+        return { ok: true, value: { sent: true } };
+      },
+    });
+
+    const hub1 = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    expect((await hub1.adoptExternalActor?.({ address: "t1", alias: "alpha" }))?.ok).toBe(true);
+    expect(labelCalls).toBe(1);
+    await hub1.setTakingOver?.("t1", true);
+    await hub1.dispose();
+
+    // Restart Hub on the same SQLite DB -> TAKING_OVER must remain active.
+    const hub2 = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    expect(await hub2.sendToAlias?.({ alias: "alpha", text: "auto-msg" })).toEqual({
+      ok: false,
+      code: "TAKING_OVER",
+    });
+    expect(sendCalls).toBe(0);
+    expect((await hub2.upsertActorIdentity?.({ address: "t1", alias: "alpha", duty: "updated" }))?.ok).toBe(true);
+    expect(labelCalls).toBe(1);
+
+    // Clearing TAKING_OVER removes persisted keys across a subsequent restart.
+    await hub2.setTakingOver?.("t1", false);
+    await hub2.dispose();
+
+    const hub3 = await mountedHubOn(shared, {
+      factoryExec: fake.port,
+      hubMind: null,
+      factoryMindFor: () => null,
+    });
+    expect((await hub3.sendToAlias?.({ alias: "alpha", text: "after-release" }))?.ok).toBe(true);
+    expect(sendCalls).toBe(1);
+    await hub3.dispose();
   } finally {
     db.close();
   }

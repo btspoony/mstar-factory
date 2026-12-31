@@ -234,7 +234,7 @@ pub(crate) fn start_outbox_watch(request_json: &str) -> Outcome {
     }))
 }
 
-/// Starts a recursive watcher on existing `<harness>/{notes,evidence}` directories.
+/// Starts a recursive watcher on existing `<harness>/{notes,evidence,runs}` directories.
 pub(crate) fn start_mstar_watch(request_json: &str) -> Outcome {
     let object = parse_object(request_json)?;
     let harness_dir = if let Some(raw) = optional_str(&object, "harnessPath")? {
@@ -272,7 +272,7 @@ pub(crate) fn start_mstar_watch(request_json: &str) -> Outcome {
     .map_err(|_| Code::IoFailed)?;
 
     let mut watched_subdirs = Vec::new();
-    for subdir in ["notes", "evidence"] {
+    for subdir in ["notes", "evidence", "runs"] {
         let path = harness_dir.join(subdir);
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             if !meta.file_type().is_symlink() && meta.is_dir() {
