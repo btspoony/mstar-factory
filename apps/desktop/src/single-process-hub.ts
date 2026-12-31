@@ -75,9 +75,7 @@ import {
   parseDispatchId,
   parseMstarIntent,
   planIntentRepair,
-  readBaseHead,
   reconcileIntentViews,
-  recordBaseHead,
   recordIntent,
   runIntentOutbox,
   type ForemanIntent,
@@ -4478,13 +4476,6 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
           await cleanup();
           return fail(head.code);
         }
-        recordBaseHead(handle, {
-          factoryId: ctx.factoryId,
-          cellId: ctx.cellId,
-          dispatchId: ctx.dispatchId,
-          baseHead: head.value.head,
-          now: now(),
-        });
         const worktreeHandle = created.worktreeHandle;
         const storedTemplates = await loadStoredTemplates();
         const hasStoredTemplates = storedTemplates.length > 0;
@@ -5174,15 +5165,11 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
 
   const verifyWorkerHead = async (
     worktreeHandle: string,
-    dispatchId: string,
+    _dispatchId: string,
   ): Promise<WorkerHeadVerification> => {
     await ready;
-    const handle = db;
-    if (handle === null) return { ok: false, code: "IO_FAILED" };
     const head = await factoryExec.worktreeHead(worktreeHandle);
     if (!head.ok) return { ok: false, code: head.code };
-    const record = readBaseHead(handle, dispatchId);
-    if (record === null) return { ok: false, code: "IO_FAILED" };
     // mstar-harness orchestrator commits are expected; commit gating lives in the harness.
     return { ok: true };
   };

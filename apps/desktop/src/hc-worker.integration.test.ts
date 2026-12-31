@@ -134,12 +134,6 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
       .get(factory) as unknown as { readonly status?: string } | undefined;
     return row?.status;
   };
-  const latestBaseHead = (): string | undefined => {
-    const row = db.connection
-      .prepare("SELECT base_head FROM foreman_dispatch_base_head ORDER BY rowid DESC LIMIT 1")
-      .get() as unknown as { readonly base_head?: string } | undefined;
-    return row?.base_head;
-  };
   const port: FactoryExecPort = {
     attachRepo: async () => ok(ATTACHED_REPO),
     rehydrateRepos: async () => ok({ results: [] }),
@@ -181,7 +175,6 @@ function fakeFactoryExec(db: LeaseDb): { readonly port: FactoryExecPort; readonl
       state.observed.push({
         step: "runSession",
         status: latestIntentStatus(request.labels.factory_id),
-        baseHead: latestBaseHead(),
       });
       if (state.failNextRunSession) {
         state.failNextRunSession = false;
@@ -277,7 +270,7 @@ test(
 
       expect(fake.state.observed).toEqual([
         { step: "createWorktree", status: "pending" },
-        { step: "runSession", status: "pending", baseHead: BASE_HEAD },
+        { step: "runSession", status: "pending" },
       ]);
       const sessionRequest = fake.state.calls.find((call) => call.method === "runSession")?.args[0] as RunSessionRequest;
       expect(sessionRequest.labels).toEqual({

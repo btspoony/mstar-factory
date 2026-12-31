@@ -1,7 +1,6 @@
 /**
- * The official 26-entry agent registry from goal-contract.md@r2 (SSOT: agents-hub
- * harnesses.json). Entries carry only public product names, transport facts and
- * install/login guidance; no host path or credential ever lives here.
+ * Official 26-entry agent registry (SSOT: agents-hub harnesses.json).
+ * Public product names, transport facts, and install/login guidance only.
  */
 
 type AgentTransport = "native_sdk" | "acp" | "rpc" | "headless";
@@ -10,9 +9,7 @@ interface AgentCatalogEntry {
   readonly entry: string;
   readonly name: string;
   readonly transports: readonly AgentTransport[];
-  /** The accurate user-facing protocol label shown only in the full supported list. */
   readonly transportLabel: string;
-  /** Official install/login guidance in Chinese; never claims every agent speaks ACP. */
   readonly guidance: string;
 }
 
@@ -23,108 +20,50 @@ const TRANSPORT_LABEL: Readonly<Record<AgentTransport, string>> = {
   headless: "Headless",
 };
 
-function transportLabel(transports: readonly AgentTransport[]): string {
-  return transports.map((transport) => TRANSPORT_LABEL[transport]).join(" / ");
-}
+const DEFAULT_TRANSPORTS: readonly AgentTransport[] = ["acp"];
+type Row = readonly [entry: string, name: string, guidance?: string, transports?: readonly AgentTransport[]];
 
-function item(
-  entry: string,
-  name: string,
-  transports: readonly AgentTransport[],
-  guidance: string,
-): AgentCatalogEntry {
-  return { entry, name, transports, transportLabel: transportLabel(transports), guidance };
-}
-
-export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
-  item(
-    "claude",
-    "Claude Code",
-    ["native_sdk"],
-    "按 Anthropic 官方文档安装 Claude Code，并运行 claude 完成账号登录。",
-  ),
-  item(
-    "codex",
-    "Codex",
-    ["native_sdk"],
-    "按 OpenAI 官方文档安装 Codex CLI，并运行 codex login 完成登录。",
-  ),
-  item(
-    "dsh",
-    "DeepSeek Harness",
-    ["native_sdk", "acp"],
-    "按 DeepSeek 官方文档安装 DeepSeek Harness，并完成官方登录。",
-  ),
-  item(
-    "omp",
-    "OMP (oh-my-pi)",
-    ["acp", "rpc", "headless"],
-    "按 oh-my-pi 官方文档安装，并完成模型提供商配置。",
-  ),
-  item("hermes", "Hermes", ["acp"], "按 Hermes 官方文档安装并完成官方登录。"),
-  item("devin", "Devin", ["acp"], "按 Devin 官方文档安装并完成官方登录。"),
-  item(
-    "opencode",
-    "OpenCode",
-    ["acp"],
-    "按 OpenCode 官方文档安装，并完成提供商登录与配置。",
-  ),
-  item("grok", "Grok", ["acp"], "按 Grok 官方文档安装并完成官方登录。"),
-  item("kimi", "Kimi Code", ["acp"], "按 Kimi Code 官方文档安装，并按官方提示完成登录。"),
-  item(
-    "cursor-agent",
-    "Cursor Agent",
-    ["acp"],
-    "按 Cursor 官方文档安装 Cursor CLI，并运行 cursor-agent login 完成账号登录。",
-  ),
-  item("qwen", "Qwen Code", ["acp"], "按 Qwen Code 官方文档安装并完成授权配置。"),
-  item("qodercli", "Qoder", ["acp"], "按 Qoder 官方文档安装并完成登录。"),
-  item(
-    "copilot",
-    "GitHub Copilot CLI",
-    ["acp"],
-    "按 GitHub Copilot CLI 官方文档安装，并完成 GitHub 授权。",
-  ),
-  item("amp", "Amp", ["acp"], "按 Amp 官方文档安装并完成授权。"),
-  item("kiro-cli", "Kiro", ["acp"], "按 Kiro 官方文档安装并完成授权。"),
-  item("kilo", "Kilo Code", ["acp"], "按 Kilo Code 官方文档安装并完成配置。"),
-  item("vibe-acp", "Mistral Vibe", ["acp"], "按 Mistral Vibe 官方文档安装并完成配置。"),
-  item("agy", "Antigravity", ["acp"], "按 Antigravity 官方文档安装并完成授权。"),
-  item("codebuddy", "CodeBuddy", ["acp"], "按 CodeBuddy 官方文档安装并完成登录。"),
-  item(
-    "pi",
-    "Pi",
-    ["rpc"],
-    "按 Pi 官方文档安装，并按官方说明配置模型提供商。",
-  ),
-  item("goose", "Goose", ["acp"], "按 Goose 官方文档安装并完成配置。"),
-  item("gemini", "Gemini CLI", ["acp"], "按 Gemini CLI 官方文档安装并完成 Google 授权。"),
-  item("mastracode", "Mastra Code", ["acp"], "按 Mastra Code 官方文档安装并完成配置。"),
-  item("muse", "Muse", ["acp"], "按 Muse 官方文档安装并完成配置。"),
-  item("command-code", "Command Code", ["acp"], "按 Command Code 官方文档安装并完成配置。"),
-  item("prime-agent", "Prime Agent", ["acp"], "按 Prime Agent 官方文档安装并完成配置。"),
+const ROWS: readonly Row[] = [
+  ["claude", "Claude Code", "按 Anthropic 官方文档安装 Claude Code，并运行 claude 完成账号登录。", ["native_sdk"]],
+  ["codex", "Codex", "按 OpenAI 官方文档安装 Codex CLI，并运行 codex login 完成登录。", ["native_sdk"]],
+  ["dsh", "DeepSeek Harness", "按 DeepSeek 官方文档安装 DeepSeek Harness，并完成官方登录。", ["native_sdk", "acp"]],
+  ["omp", "OMP (oh-my-pi)", "按 oh-my-pi 官方文档安装，并完成模型提供商配置。", ["acp", "rpc", "headless"]],
+  ["hermes", "Hermes", "按 Hermes 官方文档安装并完成官方登录。"],
+  ["devin", "Devin", "按 Devin 官方文档安装并完成官方登录。"],
+  ["opencode", "OpenCode", "按 OpenCode 官方文档安装，并完成提供商登录与配置。"],
+  ["grok", "Grok", "按 Grok 官方文档安装并完成官方登录。"],
+  ["kimi", "Kimi Code", "按 Kimi Code 官方文档安装，并按官方提示完成登录。"],
+  ["cursor-agent", "Cursor Agent", "按 Cursor 官方文档安装 Cursor CLI，并运行 cursor-agent login 完成账号登录。"],
+  ["qwen", "Qwen Code", "按 Qwen Code 官方文档安装并完成授权配置。"],
+  ["qodercli", "Qoder", "按 Qoder 官方文档安装并完成登录。"],
+  ["copilot", "GitHub Copilot CLI", "按 GitHub Copilot CLI 官方文档安装，并完成 GitHub 授权。"],
+  ["amp", "Amp", "按 Amp 官方文档安装并完成授权。"],
+  ["kiro-cli", "Kiro", "按 Kiro 官方文档安装并完成授权。"],
+  ["kilo", "Kilo Code"],
+  ["vibe-acp", "Mistral Vibe"],
+  ["agy", "Antigravity", "按 Antigravity 官方文档安装并完成授权。"],
+  ["codebuddy", "CodeBuddy", "按 CodeBuddy 官方文档安装并完成登录。"],
+  ["pi", "Pi", "按 Pi 官方文档安装，并按官方说明配置模型提供商。", ["rpc"]],
+  ["goose", "Goose"],
+  ["gemini", "Gemini CLI", "按 Gemini CLI 官方文档安装并完成 Google 授权。"],
+  ["mastracode", "Mastra Code"],
+  ["muse", "Muse"],
+  ["command-code", "Command Code"],
+  ["prime-agent", "Prime Agent"],
 ];
 
+export const AGENT_CATALOG: readonly AgentCatalogEntry[] = ROWS.map(([entry, name, guidance, transports = DEFAULT_TRANSPORTS]) => ({
+  entry,
+  name,
+  transports,
+  transportLabel: transports.map((t) => TRANSPORT_LABEL[t]).join(" / "),
+  guidance: guidance ?? `按 ${name} 官方文档安装并完成配置。`,
+}));
+
 /** The curated six shown when nothing is installed, in owner-confirmed order. */
-export const POPULAR_ENTRIES = [
-  "claude",
-  "codex",
-  "dsh",
-  "opencode",
-  "kimi",
-  "cursor-agent",
-] as const;
+export const POPULAR_ENTRIES = ["claude", "codex", "dsh", "opencode", "kimi", "cursor-agent"] as const;
 
 const BY_ENTRY = new Map(AGENT_CATALOG.map((entry) => [entry.entry, entry]));
-
-export const POPULAR_AGENTS: readonly AgentCatalogEntry[] = POPULAR_ENTRIES.map(
-  (entry) => BY_ENTRY.get(entry)!,
-);
-
-export function agentByEntry(entry: string): AgentCatalogEntry | undefined {
-  return BY_ENTRY.get(entry);
-}
-
-export function agentName(entry: string): string {
-  return BY_ENTRY.get(entry)?.name ?? entry;
-}
+export const POPULAR_AGENTS: readonly AgentCatalogEntry[] = POPULAR_ENTRIES.map((entry) => BY_ENTRY.get(entry)!);
+export const agentByEntry = (entry: string): AgentCatalogEntry | undefined => BY_ENTRY.get(entry);
+export const agentName = (entry: string): string => BY_ENTRY.get(entry)?.name ?? entry;

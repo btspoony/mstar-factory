@@ -1632,10 +1632,10 @@ test("mount, worktree and worker operations pass through the injected factory po
   expect(hub.factoryExec).toBe(fake.port);
   const tables = db.connection
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('foreman_intents', 'foreman_dispatch_base_head') ORDER BY name",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'foreman_intents' ORDER BY name",
     )
     .all() as unknown as { readonly name: string }[];
-  expect(tables.map((row) => row.name)).toEqual(["foreman_dispatch_base_head", "foreman_intents"]);
+  expect(tables.map((row) => row.name)).toEqual(["foreman_intents"]);
 
   expect(await hub.attachRepo("/fixture/repo")).toEqual({ ok: true, value: ATTACHED_REPO });
   expect(hub.listMountedRepos()).toEqual([ATTACHED_REPO]);
@@ -1706,7 +1706,6 @@ test("dispatchIntent records the intent pending before worktree and orchestrator
   const observed: {
     readonly step: string;
     readonly status: string | undefined;
-    readonly baseHead?: string | undefined;
   }[] = [];
   const statusOf = (): string | undefined => {
     const row = db.connection
@@ -1714,19 +1713,13 @@ test("dispatchIntent records the intent pending before worktree and orchestrator
       .get(intentId) as unknown as { readonly status?: string } | undefined;
     return row?.status;
   };
-  const baseHeadOf = (): string | undefined => {
-    const row = db.connection
-      .prepare("SELECT base_head FROM foreman_dispatch_base_head WHERE dispatch_id = ?")
-      .get("o1/c1/1") as unknown as { readonly base_head?: string } | undefined;
-    return row?.base_head;
-  };
   const fake = fakeFactoryExec({
     createWorktree: async (request) => {
       observed.push({ step: "createWorktree", status: statusOf() });
       return { ok: true, value: worktreeFor(request) };
     },
     runSession: async (request) => {
-      observed.push({ step: "runSession", status: statusOf(), baseHead: baseHeadOf() });
+      observed.push({ step: "runSession", status: statusOf() });
       return { ok: true, value: runSessionOk(request) };
     },
   });
@@ -1749,7 +1742,7 @@ test("dispatchIntent records the intent pending before worktree and orchestrator
   expect(outcome).toEqual({ ok: true, intentId, dispatched: true, workerAddress: "t7" });
   expect(observed).toEqual([
     { step: "createWorktree", status: "pending" },
-    { step: "runSession", status: "pending", baseHead: BASE_HEAD },
+    { step: "runSession", status: "pending" },
   ]);
   expect(fake.calls.map((call) => call.method)).toEqual([
     "attachRepo",
@@ -2117,10 +2110,6 @@ test("a refused dispatch records a failed intent, one alarm row and one foreman.
     "runSession",
     "removeWorktree",
   ]);
-  const baseRow = db.connection
-    .prepare("SELECT base_head FROM foreman_dispatch_base_head WHERE dispatch_id = ?")
-    .get("o1/c1/1") as unknown as { readonly base_head?: string } | undefined;
-  expect(baseRow?.base_head).toBe(BASE_HEAD);
   await hub.dispose();
 });
 

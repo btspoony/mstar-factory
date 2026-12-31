@@ -187,8 +187,30 @@ function fakeSession(options: FakeSessionOptions = {}): FakeSession {
     async turn(request, onFrame) {
       turnRequests.push(request);
       for (const frame of options.frames ?? []) onFrame?.(frame);
-      if (options.neverSettles) return await new Promise<TurnOutcomeView>(() => {});
-      if (gate) return await gate;
+      if (request.signal?.aborted) {
+        return { stop: { reason: "cancelled" } };
+      }
+      if (options.neverSettles) {
+        return await new Promise<TurnOutcomeView>((resolve) => {
+          request.signal?.addEventListener(
+            "abort",
+            () => {
+              void session.cancel().catch(() => {});
+              resolve({ stop: { reason: "cancelled" } });
+            },
+            { once: true },
+          );
+        });
+      }
+      if (gate) {
+        const onAbort = () => void session.cancel().catch(() => {});
+        request.signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          return await gate;
+        } finally {
+          request.signal?.removeEventListener("abort", onAbort);
+        }
+      }
       return options.outcome ?? { stop: { reason: "end_turn" } };
     },
     async cancel() {
@@ -366,21 +388,6 @@ function providerMapping(code: RefusalCode): ExternalBrainRefusalCode {
   return mapped === "PROBE_FAILED" ? "PROVIDER_FAILED" : mapped;
 }
 
-const RETRYABLE: Record<ExternalBrainRefusalCode, boolean> = {
-  RATE_LIMITED: true,
-  TIMEOUT: true,
-  PROVIDER_FAILED: true,
-  QUOTA_EXCEEDED: false,
-  MODEL_NOT_FOUND: false,
-  CONTEXT_OVERFLOW: false,
-  HOST_AUTH_UNAVAILABLE: false,
-  UNSUPPORTED: false,
-  CANCELLED: false,
-  NOT_INSTALLED: false,
-  PROBE_FAILED: false,
-  INVALID_REQUEST: false,
-};
-
 function expectRefusal(
   result: ExternalBrainResult<unknown>,
   code: ExternalBrainRefusalCode,
@@ -534,42 +541,6 @@ test("every refusal code maps through probe, listModels, openSession and turn", 
     expect("recoveryClass" in result).toBe(false);
     expect("trustReason" in result).toBe(false);
     expect("promptDispatched" in result).toBe(false);
-  }
-});
-
-test("falls back to local retryable table and omits new metadata when static helpers are missing", async () => {
-  const leak = "/Users/example/private pid 424242";
-  const saved = {
-    retryable: AgentsHub.refusalRetryable,
-    recoveryClass: AgentsHub.refusalRecoveryClass,
-    trustReason: AgentsHub.refusalTrustReason,
-  };
-  let thrown: unknown;
-  const failing = fakeHub({
-    probeFor: async () => {
-      throw thrown;
-    },
-  });
-  const port = createAgentsHubBrainPort(failing.hub);
-  expect((await port.discover()).ok).toBe(true);
-  try {
-    expect(Reflect.set(AgentsHub, "refusalRetryable", undefined)).toBe(true);
-    expect(Reflect.set(AgentsHub, "refusalRecoveryClass", undefined)).toBe(true);
-    expect(Reflect.set(AgentsHub, "refusalTrustReason", undefined)).toBe(true);
-    for (const code of AgentsHub.refusalCodes()) {
-      thrown = { code, message: leak, promptDispatched: true };
-      const result = await port.probe(TARGET);
-      expectRefusal(result, probeMapping(code));
-      if (result.ok) continue;
-      expect(result.retryable).toBe(RETRYABLE[result.code]);
-      expect("recoveryClass" in result).toBe(false);
-      expect("trustReason" in result).toBe(false);
-      expect(result.promptDispatched).toBe(true);
-    }
-  } finally {
-    Reflect.set(AgentsHub, "refusalRetryable", saved.retryable);
-    Reflect.set(AgentsHub, "refusalRecoveryClass", saved.recoveryClass);
-    Reflect.set(AgentsHub, "refusalTrustReason", saved.trustReason);
   }
 });
 
@@ -1717,6 +1688,7 @@ test("createDefaultHandoffCompactor requests low reasoning effort through the ag
   expect(fake.calls.openSession[0]?.contract).toEqual({
     profile: "agentic",
     reasoningEffort: "low",
+    timeoutMs: 30_000,
   });
 });
 
@@ -1776,4 +1748,76 @@ test("setModel forwards model selection, maps errors via probe refusal, and repo
     code: "UNSUPPORTED",
     message: "The external harness operation is unsupported.",
   });
+});
+
+test("discoverSummary and runOnce use the native 0.6.2 hub APIs when available", async () => {
+  const seenCalls: { contract?: ContractView; request?: TurnRequestView } = {};
+  const fake = fakeHub();
+  fake.hub.discoverSummary = async () => [
+    {
+      entry: ENTRY,
+      status: "verified",
+      runtime: { handle: HANDLE, entry: ENTRY },
+      adaptation: adaptation(ENTRY, ["agentic"], "catalog"),
+      profileBindings: [],
+      hostAuth: "ready",
+      catalogTier: "catalog",
+    },
+    {
+      entry: OTHER_ENTRY,
+      status: "untrusted",
+      trustFailureReason: "world_writable",
+      adaptation: adaptation(OTHER_ENTRY, ["agentic"], "unavailable"),
+      profileBindings: [],
+      hostAuth: "unobserved",
+      catalogTier: "unavailable",
+    },
+  ];
+  fake.hub.runOnce = async (_runtime, contract, request, onFrame) => {
+    seenCalls.contract = contract;
+    seenCalls.request = request;
+    onFrame?.({ kind: "text", seq: 1, delta: "COMPACTED" });
+    onFrame?.({ kind: "usage", seq: 2, usage: { inputTokens: 8, outputTokens: 3 } });
+    return { outcome: { stop: { reason: "end_turn" } }, proof: proof() };
+  };
+
+  const port = createAgentsHubBrainPort(fake.hub, { mkdir: async () => {} });
+  expect(await port.discover()).toEqual({
+    ok: true,
+    value: [{ id: ENTRY, executable: ENTRY, catalogTier: "catalog" }],
+  });
+  expect(fake.calls.discover()).toBe(0);
+
+  const frames: ExternalBrainFrame[] = [];
+  const res = await port.runOnce!(
+    { target: TARGET, prompt: "hi", reasoningBudget: "low", timeoutMs: 5_000 },
+    (frame) => frames.push(frame),
+  );
+  expect(res).toEqual({ ok: true, value: undefined });
+  expect(seenCalls.contract).toEqual({ profile: "agentic", reasoningEffort: "low", timeoutMs: 5_000 });
+  expect(seenCalls.request?.prompt).toBe("hi");
+  expect(frames).toEqual([
+    { kind: "text", text: "COMPACTED" },
+    {
+      kind: "status",
+      status: "end_turn",
+      usage: {
+        inputTokens: 8,
+        cacheReadTokens: null,
+        cacheWriteTokens: null,
+        outputTokens: 3,
+        reasoningTokens: null,
+        costUsd: null,
+        contextWindowUsed: null,
+        contextWindowSize: null,
+      },
+    },
+  ]);
+
+  const compacted = await createDefaultHandoffCompactor({ brain: port, target: TARGET, timeoutMs: 1_500 })(
+    compactionRequest({ transcript: "Round 1." }),
+  );
+  expect(compacted).toBe("COMPACTED");
+  expect(fake.calls.openSession).toHaveLength(0);
+  expect(seenCalls.contract).toEqual({ profile: "agentic", reasoningEffort: "low", timeoutMs: 1_500 });
 });
