@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./EngineSwitcher.test-entry.tsx";
-const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
+const DESKTOP = { platform: "macos", width: 800, height: 560 } as const;
 const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
 
 function expectCleanCopy(texts: readonly string[]) {
@@ -50,6 +50,15 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.texts()).toContain("已安装可用");
   expect(app.texts()).toContain("需要处理");
   expect(app.texts()).toContain("‹ 返回");
+  expect(app.texts()).toContain("更换驱动引擎");
+  expect(app.texts()).toContain("原生 SDK");
+  expect(app.shows("id:engine-mark-claude")).toBe(true);
+  const left = app.layout("id:engine-switcher-left");
+  const list = app.layout("id:engine-switcher-list");
+  expect(left?.width).toBe(400);
+  expect(list?.width).toBe(400);
+  expect(app.layout("id:factory-scene")).toMatchObject({ width: 360, height: 142 });
+  expect(app.shows("id:engine-switcher-catalog-toggle")).toBe(true);
   expectCleanCopy(app.texts());
 });
 

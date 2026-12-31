@@ -171,12 +171,33 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
   // What was asked for and not reported back yet, oldest first: the frame the
   // window is on its way to, and any a newer request overtook.
   const pending: FitRequest[] = [];
+  let showRetry: ReturnType<typeof setTimeout> | null = null;
+  let showRetries = 0;
+
+  const clearShowRetry = () => {
+    if (showRetry !== null) {
+      clearTimeout(showRetry);
+      showRetry = null;
+    }
+  };
 
   const fit = (animate: boolean) => {
     if (!win || policy !== "auto" || phase === null) return;
     const state: WindowState | null = win.state();
-    // Not shown yet: the phase waits for the opening report.
-    if (!state) return;
+    // Not shown yet: wait for the opening report, or poll briefly in case the
+    // host shows the window without emitting one.
+    if (!state) {
+      if (showRetry === null && showRetries < 60) {
+        showRetries += 1;
+        showRetry = setTimeout(() => {
+          showRetry = null;
+          fit(animate);
+        }, 16);
+      }
+      return;
+    }
+    showRetries = 0;
+    clearShowRetry();
     settled ??= state.bounds;
     const request = fitRequest({
       phase,
@@ -200,6 +221,8 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
     policy = "auto";
     settled = null;
     pending.length = 0;
+    showRetries = 0;
+    clearShowRetry();
     if (!next) return;
     offs.push(
       next.on("boundsChange", ({ bounds }) => {
@@ -238,6 +261,8 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
       phase = next;
       // A phase change is the app's own transition: it wins over a manual size.
       policy = "auto";
+      showRetries = 0;
+      clearShowRetry();
       fit(animate);
     },
     close(setupComplete: boolean): CloseDisposition {
@@ -248,6 +273,7 @@ export function createOnboardingWindow(options: OnboardingWindowOptions): Onboar
     },
     policy: () => policy,
     dispose() {
+      clearShowRetry();
       for (const off of offs) off();
       offs = [];
       win = null;

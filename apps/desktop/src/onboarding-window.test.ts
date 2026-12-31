@@ -262,6 +262,22 @@ test("a phase requested before the window shows applies on the opening report", 
   window.dispose();
 });
 
+test("a window shown without an opening bounds report still takes the phase frame", async () => {
+  const fake = fakeWindow({ width: 1360, height: 860 }, AREA, CHROME, false);
+  const { window } = adapter();
+  window.attach(fake.ref);
+  window.setPhase("onboarding", false);
+  expect(fake.calls).toHaveLength(0);
+
+  fake.show();
+  // The adapter polls with a real platform timer when no opening report arrives.
+  await new Promise<void>((resolve) => setTimeout(resolve, 40));
+  expect(fake.calls).toEqual([
+    { origin: { x: 320, y: 156 }, size: { width: 800, height: 588 }, animated: false },
+  ]);
+  window.dispose();
+});
+
 test("superseded target receipts keep auto-fit through the expansion", () => {
   const fake = fakeWindow({ width: 1360, height: 860 });
   const { window } = adapter();

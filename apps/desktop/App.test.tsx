@@ -9,6 +9,15 @@ import { watchPetActivity } from "./src/console-state";
 // only the headless engine has (`modules`, `reopen`, reading whether the app
 // quit) live in App.lifecycle.test.ts, which CI runs headless.
 const DESKTOP = { platform: "macos" } as const;
+const PREFS_STORAGE_KEY = "/mstar-preference-store/preferences.json";
+const APP_FIXTURE_STORAGE_KEY = "mstar.appFixture";
+const SINGLE_ENGINE_DISCOVERY = {
+  runtimes: [{ handle: "rt-claude", entry: "claude" }],
+  notInstalled: [],
+  untrusted: [],
+  probeFailed: [],
+  adaptations: [{ entry: "claude", supportedProfiles: ["agentic"] }],
+};
 
 /** The guided journey's own titles: whichever one the real probe answers, setup has started. */
 const SETUP_TITLES = [
@@ -85,6 +94,10 @@ test("the App Pet aggregate reports 运行中 for a live worker, clears after fo
 test("the console opens on the guided setup and starts its own check", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.waitUntil(() => started(app), { timeout: 15000 });
+  await app.waitUntil(() => app.window("console").state()?.contentBounds.size.width === 800, {
+    timeout: 5000,
+  });
+  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 800, height: 560 });
   const texts = app.texts();
   expect(texts).toContain("选择驱动引擎");
   expect(texts).toContain("就绪");
@@ -120,7 +133,9 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
   expect(emptyTexts).toContain("Kimi Code");
   expect(emptyTexts).toContain("Cursor Agent");
   expectCleanCopy(emptyTexts);
-  expect(emptyTexts).not.toContain("ACP");
+  expect(emptyTexts).toContain("原生 SDK");
+  expect(emptyTexts).toContain("ACP");
+  expect(emptyTexts).toContain("○ 未安装");
   expect(app.shows("id:curated-list")).toBe(true);
   expect(app.shows("id:catalog-list")).toBe(false);
 
@@ -170,6 +185,9 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
   expect(recovery).toContain("Codex");
   expect(recovery).toContain("重新检查 Codex");
   expect(recovery).toContain("需登录");
+  expect(recovery).toContain("codex login");
+  expect(recovery).toContain("右侧其他驱动引擎");
+  expect(app.shows("id:guide-copy-0")).toBe(true);
   expectCleanCopy(app.texts());
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
   expect(app.shows("id:onboarding")).toBe(true);
@@ -239,6 +257,55 @@ test("Variant A probe renders untrusted, probe-failed and auth-unavailable recov
   });
   expect(app.texts()).toContain("重新检查 Codex");
   expect(app.texts().join("\n")).not.toContain("credential");
+});
+
+test("a probe write failure stays on onboarding with a Chinese error and retries into the Hub", async () => {
+  const app = await open("./probes/onboarding/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  await app.press("id:probe-write-failure");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.shows("id:guide-action-failure"), { timeout: 15000 });
+  expect(app.shows("id:onboarding")).toBe(true);
+  expect(app.shows("id:hub-settings")).toBe(false);
+  expect(app.texts("id:guide-action-failure").join("")).toContain("无法保存偏好设置");
+  await app.press("id:guide-action");
+  await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
+});
+
+test("saved preferences open the real console window at 1360x860", async () => {
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    host: { params: { mstarAppFixtureMode: true } },
+    storage: {
+      [PREFS_STORAGE_KEY]: JSON.stringify({ selectedEngineId: "claude" }),
+      [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({ discovery: SINGLE_ENGINE_DISCOVERY }),
+    },
+  });
+  await app.waitUntil(() => app.window("console").state()?.contentBounds.size.width === 1360, {
+    timeout: 15000,
+  });
+  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
+  expect(app.shows("id:onboarding")).toBe(false);
+});
+
+test("verified setup completion expands the real console window from 800x560 to 1360x860", async () => {
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    host: { params: { mstarAppFixtureMode: true } },
+    storage: {
+      [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({ discovery: SINGLE_ENGINE_DISCOVERY }),
+    },
+  });
+  await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
+  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 800, height: 560 });
+  await app.press("id:onboarding-primary");
+  await app.waitUntil(() => app.window("console").state()?.contentBounds.size.width === 1360, {
+    timeout: 15000,
+  });
+  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
 });
 
 test("a single ready engine enters the Hub, and Settings shows its official name with 更换驱动引擎", async () => {

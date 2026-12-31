@@ -97,7 +97,7 @@ const FIXTURES: readonly (readonly [Scenario, string])[] = [
 ];
 
 mount(() => (
-  <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 720, height: 560 }} minSize={{ width: 720, height: 560 }}>
+  <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 800, height: 560 }} minSize={{ width: 800, height: 560 }}>
     <View class="h-full flex-col bg-surface font-sans">
       <View class="flex-row items-center gap-2 border-b border-edge px-2 py-1">
         {FIXTURES.map(([value, label]) => (

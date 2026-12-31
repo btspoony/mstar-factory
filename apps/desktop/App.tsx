@@ -30,6 +30,7 @@ import { createLoginControl } from "./src/login";
 import {
   CONSOLE_CONTENT,
   MIN_CONTENT,
+  ONBOARDING_CONTENT,
   createAppActivation,
   createOnboardingWindow,
 } from "./src/onboarding-window";
@@ -531,13 +532,18 @@ function Shell() {
   return null;
 }
 
-mount(() => (
+mount(() => {
+  // First-run onboarding (including the loading state before preferences resolve)
+  // opens compact; saved-prefs console startup expands through windowPolicy.setPhase.
+  const initialContent =
+    startupView(prefs()) === "console" ? CONSOLE_CONTENT : ONBOARDING_CONTENT;
+  return (
   <>
     <Shell />
     <Window
       id={CONSOLE}
       title={TITLE}
-      defaultSize={{ width: CONSOLE_CONTENT.width, height: CONSOLE_CONTENT.height }}
+      defaultSize={{ width: initialContent.width, height: initialContent.height }}
       minSize={{ width: MIN_CONTENT.width, height: MIN_CONTENT.height }}
       closeOnPress={false}
       ref={(node) => {
@@ -666,4 +672,5 @@ mount(() => (
       />
     </Window>
   </>
-));
+  );
+});

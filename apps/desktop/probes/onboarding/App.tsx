@@ -35,6 +35,7 @@ type ProbeScenario =
   | "auth-unavailable"
   | "untrusted-and-probe-failed"
   | "none-installed"
+  | "write-failure"
   | "command";
 
 const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }[] = [
@@ -43,6 +44,7 @@ const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }
   { id: "auth-unavailable", label: "需登录" },
   { id: "untrusted-and-probe-failed", label: "信任与探测失败" },
   { id: "none-installed", label: "未安装任何引擎" },
+  { id: "write-failure", label: "写盘失败" },
   { id: "command", label: "探针命令指引" },
 ];
 
@@ -131,7 +133,7 @@ function createFixture(initial: ProbeScenario = "none-installed") {
           ],
         };
       }
-      if (scenario === "single-ready") {
+      if (scenario === "single-ready" || scenario === "write-failure") {
         return {
           runtimes: [CLAUDE],
           notInstalled: [],
@@ -189,8 +191,22 @@ function createFixture(initial: ProbeScenario = "none-installed") {
 }
 
 const fixture = createFixture();
+let failNextWrite = false;
 const engines = createEngineFlow({
-  engines: [createAgentsHubEngine({ client: fixture.client }), probeGuideEngine],
+  engines: [
+    createAgentsHubEngine({
+      client: fixture.client,
+      // Deterministic failed-save stay-on-page scenario for visual capture and retry tests.
+      onSetupComplete: () => {
+        if (failNextWrite) {
+          failNextWrite = false;
+          return false;
+        }
+        return true;
+      },
+    }),
+    probeGuideEngine,
+  ],
 });
 const journey = signal(engines.state());
 const scenario = signal<ProbeScenario>("none-installed");
@@ -225,6 +241,7 @@ function chooseScenario(next: ProbeScenario) {
     journey.set(engines.state());
     return;
   }
+  if (next === "write-failure") failNextWrite = true;
   fixture.select(next);
   if (engines.state().engine.id !== "agents-hub") engines.select("agents-hub");
   engines.reset();

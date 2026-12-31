@@ -107,7 +107,7 @@ const TRUST_REASON_GUIDANCE: Readonly<Record<TrustFailureReason, string>> = {
 };
 
 const PHASE_GUIDE_STEPS: Partial<Record<Phase, readonly string[]>> = {
-  empty: ["安装并登录下方任一驱动引擎后点击“重新扫描”，无需在本应用填写 API Key。", "也可以展开“查看全部 26 个支持列表”，查看全部已支持的驱动引擎。"],
+  empty: ["安装并登录右侧任一驱动引擎后点击“重新扫描”，无需在本应用填写 API Key。", "也可以展开“查看全部 26 个支持列表”，查看全部已支持的驱动引擎。"],
   "auth-unavailable": ["本机宿主认证暂不可用，无法读取已安装的驱动引擎。", "请确认本机账号状态后点击“重新扫描”。"],
   "probe-failed": ["无法读取本机已安装的驱动引擎列表。", "请稍后点击“重新扫描”重试。"],
 };
@@ -116,6 +116,15 @@ const RECOVERY_COPY: Partial<Record<EngineState, readonly [title: string, step1:
   auth_unavailable: ["尚未完成登录授权", "{n} 需要先在本机完成自身登录。请在终端按 {n} 官方说明完成登录，无需在本应用填写 API Key。", "登录完成后"],
   untrusted: ["未通过本机信任检查", "{n} 的可执行入口或配置文件未通过本机信任检查。请确认它来自可信来源，并检查相关文件权限。", "修正后"],
   probe_failed: ["探测失败", "无法确认 {n} 的运行能力。请确认 {n} 可在终端正常运行。", "确认后"],
+};
+
+/** Real login or presence-check commands mirrored from onboarding-p1.html `commands`. */
+const RECOVERY_COMMANDS: Readonly<Record<string, string>> = {
+  claude: "claude",
+  codex: "codex login",
+  "cursor-agent": "cursor-agent login",
+  qwen: "command -v qwen",
+  gemini: "command -v gemini",
 };
 
 function fromSummaries(rows: readonly RuntimeSummaryView[]): AgentsHubDiscoveryView {
@@ -215,9 +224,10 @@ function recoveryGuide(entry: string, state: EngineState, retry: () => void, tru
   const copy = RECOVERY_COPY[state];
   if (!copy) return null;
   const name = agentName(entry);
+  const command = RECOVERY_COMMANDS[entry];
   const steps: FactoryGuide["steps"][number][] = [
-    { detail: copy[1].replaceAll("{n}", name) },
-    { detail: `${copy[2]}点击“重新检查 ${name}”，或直接改选上方其他驱动引擎。` },
+    { detail: copy[1].replaceAll("{n}", name), ...(command !== undefined ? { command } : {}) },
+    { detail: `${copy[2]}点击“重新检查 ${name}”，或直接改选右侧其他驱动引擎。` },
   ];
   if (state === "untrusted" && trustReason !== undefined) steps.push({ detail: TRUST_REASON_GUIDANCE[trustReason] });
   return { title: `${name} ${copy[0]}`, steps, action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null } };

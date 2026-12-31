@@ -845,7 +845,37 @@ test("user-facing copy uses driving-engine terminology with accurate protocol la
   expect(codex?.transportLabel).toBe("原生 SDK");
   expect(pi?.transportLabel).toBe("RPC");
   expect(dsh?.transportLabel).toBe("原生 SDK / ACP");
-  expect(journey.state().guide?.steps.every((step) => step.command === undefined)).toBe(true);
+  expect(journey.state().guide?.steps[0]?.command).toBe("claude");
+});
+
+test("recovery guides expose the prototype login and check commands for blocked engines", async () => {
+  const { journey } = await readyJourney({
+    discover: async () =>
+      discovery({
+        runtimes: [
+          { handle: `rt_${"d".repeat(32)}`, entry: "codex" },
+          { handle: `rt_${"e".repeat(32)}`, entry: "cursor-agent" },
+        ],
+        adaptations: [adaptation("codex"), adaptation("cursor-agent")],
+      }),
+    probeFor: async () => {
+      throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
+    },
+  });
+  expect(journey.state().guide?.steps[0]?.command).toBe("codex login");
+  expect(journey.state().guide?.steps[1]?.detail).toContain("右侧其他驱动引擎");
+  choose(journey, "cursor-agent");
+  expect(journey.state().guide?.steps[0]?.command).toBe("cursor-agent login");
+
+  const blocked = fakeClient({
+    discover: async () => discovery({ untrusted: ["qwen"], probeFailed: ["gemini"] }),
+  });
+  const blockedJourney = createAgentsHubEngine({ client: blocked.client }).create();
+  blockedJourney.start();
+  await settle();
+  expect(blockedJourney.state().guide?.steps[0]?.command).toBe("command -v qwen");
+  choose(blockedJourney, "gemini");
+  expect(blockedJourney.state().guide?.steps[0]?.command).toBe("command -v gemini");
 });
 
 test("enterFactory reports the selected entry before finishing and reset re-enters onboarding cleanly", async () => {
