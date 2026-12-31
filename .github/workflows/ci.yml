@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           lfs: true
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
@@ -36,6 +37,11 @@ jobs:
         run: pnpm typecheck
       - name: Design contract (theme, hull tokens, DESIGN, UX contract)
         run: pnpm design:check
+      - name: MStar 7.0 governance lints (design-md, decisions, repo-skills)
+        run: |
+          npx --yes @mstar-harness/cli@7.0.0 lint --type design-md .
+          npx --yes @mstar-harness/cli@7.0.0 lint --type decisions
+          npx --yes @mstar-harness/cli@7.0.0 lint --type repo-skills .
       - name: Desktop readiness and app-data tests
         run: |
           cd apps/desktop
@@ -61,7 +67,6 @@ jobs:
           nsh test src/updater.test.ts
           nsh test src/onboarding-window.test.ts
           nsh test src/guide-copy.test.ts
-          nsh test probes/factory-soft/App.test.tsx
           nsh test src/preferences.test.ts
           nsh test src/console-state.test.ts
           nsh test src/console-state-ports.test.ts

@@ -5,6 +5,8 @@ Depends on: rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtime.md
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 The PRD lists ten foreman tools (`notepad_update` … `order_mark_ready_to_ship`) with names and semantics but no carrier. The carrier decides the blast radius of every dsh upgrade and whether "a tool is executing" is observable from the factory process. The embedding decision (`rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md`) made this harder in one specific way: the same ten tools must be reachable from both dsh channels, `sdk` and `headless`, and from `deterministic`, and their readiness behaviour differs.

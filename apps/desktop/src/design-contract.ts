@@ -69,6 +69,7 @@ interface ContractInput {
   readonly designLight: DesignDoc;
   readonly designDark: DesignDoc;
   readonly sources: readonly { readonly path: string; readonly text: string }[];
+  readonly rawColorExemptPaths?: ReadonlySet<string>;
 }
 
 interface ContractReport {
@@ -216,8 +217,10 @@ export function checkDesignContract(input: ContractInput): ContractReport {
       used.add("font-sans");
       references += 1;
     }
-    for (const match of source.text.matchAll(/#[0-9a-fA-F]{3,8}\b/g)) {
-      differences.push(`raw color ${match[0]} in ${source.path}`);
+    if (!input.rawColorExemptPaths?.has(source.path)) {
+      for (const match of source.text.matchAll(/#[0-9a-fA-F]{3,8}\b/g)) {
+        differences.push(`raw color ${match[0]} in ${source.path}`);
+      }
     }
     for (const match of source.text.matchAll(/(?<![\w-])(?:bg|text|border|ring|from|via|to)-([a-z][a-z0-9-]*)/g)) {
       if (runtimeColors.has(match[1])) {

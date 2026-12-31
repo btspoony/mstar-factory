@@ -1,6 +1,6 @@
 # ADR: Enforcing "the foreman never merges main" with three layers
 
-Status: proposed — layer 3's deterministic merge gate and the single-writer intent boundary remain the target enforcement. The single-process NSH cutover landed with PR #108/#109/#112: layer 1's zero-extra-friction external Harness policy is current, the retired `factory-mcp` carrier, Cordis profile assertions, dual-file `hrtime` receipts, `factory-carrier-plugin`, standalone Node Hub, `packages/hub/src/dsh/` and `runtime-probe` are deleted, and the single-writer intent boundary runs through `mstar-store` in-process with the generic `packages/node/src/workspace/intent-log.ts` landed. The deterministic external merge gate, push/PR steps and patrol remain pending.
+Status: rejected — the proposed three-layer Factory-owned merge gate and patrol were superseded by `HC + mstar-harness` owning commits, merge gates and PRs; the original proposal body is frozen for lineage
 Date: 2026-12-01
 Related: [Use agents-hub as the external brain runtime inside single-process NSH](../../implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md) (supersedes `rejected/architecture/2026-12-01-foreman-tool-carrier.md` and the dsh version/composition assertion record)
 

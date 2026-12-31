@@ -1,8 +1,8 @@
 # ADR: `TAKING_OVER` is a factory state, not an `hc` lock
 
-Status: proposed — revised for v0.4: takeover is an explicit `herdr-app do agent.focus` action represented by `TAKING_OVER`; automatic sends and scene progression are suppressed until hand-back.
+Status: proposed — retained pending Track B `takingOverKeys` SQLite persistence; takeover is an explicit `herdr-app do agent.focus` action represented by `TAKING_OVER`, suppressing automatic sends and scene progression until hand-back.
 Date: 2026-12-01
-Depends on: [HC session isolation](../../implemented/architecture/2026-12-01-hc-session-isolation-model.md), [Factory sleep semantics](../architecture/2026-12-01-factory-sleep-semantics.md), [Factory exec native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
+Depends on: [HC session isolation](../../implemented/architecture/2026-12-01-hc-session-isolation-model.md), [Factory sleep semantics](../../rejected/architecture/2026-12-01-factory-sleep-semantics.md), [Factory exec native boundary](../../implemented/architecture/2026-12-25-factory-exec-opaque-native-boundary.md)
 
 ## v0.4 Direction Update (2026-12-27)
 

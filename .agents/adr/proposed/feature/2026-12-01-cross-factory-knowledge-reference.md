@@ -1,8 +1,8 @@
 # ADR: Cross-factory read-only knowledge reference uses `knowledge.adopt` copy semantics
 
-Status: proposed — `mindcore-nshm` now provides multi-process recall/capture and the Hub provides serial `adopt`/`ingestStep`; the remaining proposal is the product policy for explicit copy-on-adopt, source provenance and when a named consumer may use it.
+Status: proposed — `MemoryPanel.tsx` UI and serial bridge entry points exist, but Mindcore `adopt` currently fails with `NOT_AUTHORIZED` when no `adoptionRoute` is configured; cross-factory copy-on-adopt policy, `adoptionRoute` wiring and provenance remain v0.9 W1 work.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (the tenant boundary this crosses), archived/architecture/2026-12-01-mode-b-transport-and-spoke-endpoint-timing.md (superseded for cross-process Mindcore reads by direct multi-process access in v0.3)
+Depends on: implemented/architecture/2026-12-01-factory-as-mindcore-tenant.md (the tenant boundary this crosses), archived/architecture/2026-12-01-mode-b-transport-and-spoke-endpoint-timing.md (superseded for cross-process Mindcore reads by direct multi-process access in v0.3)
 Related: [v0.3 Attention Hub and multi-process Mindcore](../../implemented/architecture/2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — cross-platform multi-process Mindcore and serial Hub `adopt` / `ingestStep` convergence
 
 ## v0.3 Direction Update (2026-12-25)
@@ -11,7 +11,7 @@ Under [2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md](../../implemen
 
 - **Same-project concurrent sharing needs no copy and no socket:** multiple `hc` `orche` / `pm` terminals working on the same project open that project's single authoritative Factory Mind directly via upstream pure-Rust `mindcore-mcp` (stdio) or `mindcore-cli` (`t1tr`, `pm-b-multiprocess`), scoped to least-privilege `recall` + `knowledge_read` + `capture`. Zero Unix socket, zero daemon, zero TCP port.
 - **Cross-Factory knowledge reference stays explicit copy-on-adopt:** the NSH desktop main process (linking `mindcore-nshm` in-process, planned for Track V1 under the 5-point FS boundary record in the v0.3 master ADR) remains the serial administrator for cross-Mind `adopt` / `knowledge.adopt` alongside `review` / `absorb` / `ingestStep`.
-- **Current v0.4 capability:** `apps/desktop/src/mindcore-bridge.ts` and `packages/hub/src/mindcore-port.ts` provide serial `adopt` and `ingestStep`, and the console exposes a read-only adoption preview with explicit per-item confirmation. The remaining open question is the cross-factory product policy and consumer workflow, not native adapter availability.
+- **Current status note:** `MemoryPanel.tsx` exposes the UI entry and `apps/desktop/src/mindcore-bridge.ts` / `packages/hub/src/mindcore-port.ts` carry the `adopt` and `ingestStep` signatures, but Mindcore `adopt` fails with `NOT_AUTHORIZED` without a configured `adoptionRoute`. Cross-factory adoption wiring, product policy and consumer workflow remain v0.9 W1 work.
 
 The original 2026-12-01 decision text below is preserved for lineage.
 
@@ -33,7 +33,7 @@ Scheduling follows demand: no implementation until a named consumer exists — a
 
 ## Alternatives considered
 
-- **The publisher writes into the consumer tenant's `shared` area.** A true reference with one history, and it is how shared Knowledge is meant to work inside a tenant (`2026-11-27-dual-store-knowledge-boundary.md:41`). Lost because the publisher needs a write grant on the consumer's collection, so every consuming factory couples its tenant's `shared` area to a foreign writer, and the directory-level isolation of `proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md` is weakened one grant at a time.
+- **The publisher writes into the consumer tenant's `shared` area.** A true reference with one history, and it is how shared Knowledge is meant to work inside a tenant (`2026-11-27-dual-store-knowledge-boundary.md:41`). Lost because the publisher needs a write grant on the consumer's collection, so every consuming factory couples its tenant's `shared` area to a foreign writer, and the directory-level isolation of `implemented/architecture/2026-12-01-factory-as-mindcore-tenant.md` is weakened one grant at a time.
 - **An implicit cross-tenant read.** Forbidden by Mindcore's record; not viable.
 - **Phase 2 ships no cross-factory reference.** Genuinely viable, and it is what happens if no consumer is named. It lost only because the PRD names the capability as a Phase 2 exit criterion and this record has to say what shape it takes when it is built.
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,18 +14,50 @@ import {
 
 const app = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (path) => readFileSync(join(app, path), "utf8");
-const COMPONENTS = "ReadinessHull PetDock ForemanConsole AppearanceSettings SoftStatusPill SoftAttentionQueue SoftDecisionPrompt SoftActivity SoftComposer ModelDrawer EngineSwitcher RepoMountPanel SceneRenderer WorkbenchRail MemoryPanel NodeInspectorDrawer OnboardingView".split(" ");
-const sources = () => [
-  { path: "App.tsx", text: read("App.tsx") },
-  ...COMPONENTS.map((name) => ({ path: `src/components/${name}.tsx`, text: read(`src/components/${name}.tsx`) })),
+// Pixel-art TSX exemption: raw hex literals are allowed only for palette artwork.
+// Related pixel-art `.ts` modules (`src/components/pet-skin.ts`, `src/components/worker-art.ts`)
+// are outside the `.tsx` component scan.
+const PIXEL_ART_RAW_COLOR_EXEMPT = new Set(["src/components/FactoryScene.tsx"]);
+function collectProductionTsx(dir, prefix = "") {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectProductionTsx(full, rel));
+    } else if (
+      entry.isFile() &&
+      entry.name.endsWith(".tsx") &&
+      !entry.name.endsWith(".test.tsx") &&
+      !entry.name.endsWith(".test-entry.tsx")
+    ) {
+      results.push(rel);
+    }
+  }
+  return results.sort();
+}
+const PRODUCTION_TSX_PATHS = [
+  "App.tsx",
+  ...collectProductionTsx(join(app, "src"), "src"),
 ];
+const sources = () => PRODUCTION_TSX_PATHS.map((path) => ({ path, text: read(path) }));
+const sourceByPath = (path) => {
+  const found = sources().find((entry) => entry.path === path);
+  assert.ok(found, `missing production source ${path}`);
+  return found;
+};
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));
 const designLight = () => parseDesign(read("../../DESIGN.md"));
 const designDark = () => parseDesign(read("../../DESIGN.dark.md"));
 const hasDifference = (report, fragment) => report.differences.some((difference) => difference.includes(fragment));
-const reportWith = ({ config = manifest(), theme = loadTheme(config.theme), designDark: dark = designDark(), source = sources() } = {}) =>
-  checkDesignContract({ theme, designLight: designLight(), designDark: dark, sources: source });
+const reportWith = ({
+  config = manifest(),
+  theme = loadTheme(config.theme),
+  designDark: dark = designDark(),
+  source = sources(),
+  rawColorExemptPaths = PIXEL_ART_RAW_COLOR_EXEMPT,
+} = {}) => checkDesignContract({ theme, designLight: designLight(), designDark: dark, sources: source, rawColorExemptPaths });
 
 function checkManifest(config) {
   assert.equal(config.appearance, "dark", "nsh.json appearance must start dark");
@@ -42,12 +74,57 @@ test("the packaged manifest keeps the fixed dark appearance, the regular Dock an
 
 test("the runtime theme, the hull's token usage and both DESIGN files agree", () => {
   const report = checkManifest(manifest());
-  console.log(formatReport(report));
+  console.log(`${formatReport(report)}, ${PRODUCTION_TSX_PATHS.length} production TSX files`);
   assert.deepEqual(report.differences, []);
   assert.equal(report.colors, COLOR_TOKENS.length);
   assert.equal(report.values, COLOR_TOKENS.length * 2);
   assert.equal(report.tokens, SCALAR_TOKENS.length);
   assert.ok(report.references >= report.colors + report.tokens);
+});
+
+test("auto-discovery covers >= 23 production TSX files and scopes raw-color exemptions strictly", () => {
+  assert.ok(
+    PRODUCTION_TSX_PATHS.length >= 23,
+    `expected >= 23 production TSX files, got ${PRODUCTION_TSX_PATHS.length}`,
+  );
+  for (const required of [
+    "App.tsx",
+    "src/components/HubAssistantPanel.tsx",
+    "src/components/L2DecisionCard.tsx",
+    "src/openui/OpenUISurfaceRenderer.tsx",
+    "src/openui/presets.tsx",
+  ]) {
+    assert.ok(PRODUCTION_TSX_PATHS.includes(required), `auto-discovery must include ${required}`);
+  }
+  const nonExemptRawHex = reportWith({
+    source: [
+      ...sources(),
+      { path: "src/components/NonExemptSample.tsx", text: "const bad = '#abcdef';" },
+    ],
+  });
+  assert.ok(hasDifference(nonExemptRawHex, "raw color #abcdef in src/components/NonExemptSample.tsx"));
+
+  const exemptRawHex = reportWith({
+    source: [
+      ...sources().filter((entry) => entry.path !== "src/components/FactoryScene.tsx"),
+      {
+        path: "src/components/FactoryScene.tsx",
+        text: `${sourceByPath("src/components/FactoryScene.tsx").text}\n// #123456`,
+      },
+    ],
+  });
+  assert.equal(hasDifference(exemptRawHex, "raw color #123456"), false);
+
+  const exemptBadUtility = reportWith({
+    source: [
+      ...sources().filter((entry) => entry.path !== "src/components/FactoryScene.tsx"),
+      {
+        path: "src/components/FactoryScene.tsx",
+        text: `${sourceByPath("src/components/FactoryScene.tsx").text}\n<View class="bg-red-500" />`,
+      },
+    ],
+  });
+  assert.ok(hasDifference(exemptBadUtility, "unmatched color utility bg-red-500 in src/components/FactoryScene.tsx"));
 });
 
 test("the system-only appearance and a different configured theme are checked", () => {
@@ -68,7 +145,7 @@ test("the system-only appearance and a different configured theme are checked", 
 
 test("rendered Hub and update-error badges meet normal-text contrast in both themes", () => {
   const theme = loadTheme(manifest().theme);
-  const hull = sources()[1].text;
+  const hull = sourceByPath("src/components/ReadinessHull.tsx").text;
   const luminance = (hex) => {
     assert.match(hex, /^#[0-9a-f]{6}$/i);
     const channels = hex.slice(1).match(/../g).map((part) => {
@@ -95,7 +172,7 @@ test("rendered Hub and update-error badges meet normal-text contrast in both the
 test("a drifted value, an unknown token and a raw color are differences", () => {
   const theme = loadTheme("theme.json");
   theme.cssVars.dark.surface = "#000000";
-  const hull = sources()[1].text.replace(/text-positive/g, "text-carbon-drift");
+  const hull = sourceByPath("src/components/ReadinessHull.tsx").text.replace(/text-positive/g, "text-carbon-drift");
   const report = reportWith({
     theme,
     source: [{ path: "src/components/ReadinessHull.tsx", text: `${hull}\n// #ffffff` }],
@@ -111,7 +188,7 @@ test("the Obsidian Carbon dark palette and paired light tokens match OD-D", () =
     "surface-raised": "#171920", "surface-hover": "#1f222b", "code-bg": "#0e1015",
     edge: "#22252d", "edge-strong": "#313540", ink: "#f2f4f7",
     "ink-dim": "#b4b9c4", "ink-faint": "#767c8a", accent: "#a9d5ff",
-    "primary-ink": "#0c1829", "zone-bg": "rgba(16,17,22,0.88)", "zone-local": "rgba(20,22,28,0.94)",
+    "primary-ink": "#0c1829", "zone-bg": "#101116e0", "zone-local": "#14161cf0",
     warn: "#ffcb93", danger: "#ff9c9c", focus: "#ffcb91", positive: "#90e1c5",
   };
   const theme = loadTheme(manifest().theme);
@@ -139,13 +216,13 @@ test("new Obsidian Carbon tokens reject drift in theme.json and either DESIGN fi
   assert.ok(hasDifference(themeDrift, "theme light code-bg is #11243d"));
 
   const dark = designDark();
-  dark.colors["zone-bg"] = "rgba(0,0,0,0.5)";
+  dark.colors["zone-bg"] = "#00000080";
   const darkDocDrift = reportWith({ designDark: dark });
-  assert.ok(hasDifference(darkDocDrift, "theme dark zone-bg is rgba(16,17,22,0.88), DESIGN zone-bg is rgba(0,0,0,0.5)"));
+  assert.ok(hasDifference(darkDocDrift, "theme dark zone-bg is #101116e0, DESIGN zone-bg is #00000080"));
 });
 
 test("new Obsidian Carbon color utilities and CSS variables are recognized", () => {
-  const base = sources()[1].text;
+  const base = sourceByPath("src/components/ReadinessHull.tsx").text;
   const sample = {
     path: "src/components/ObsidianConsumer.tsx",
     text: `${base}\n<View class="bg-canvas-bg bg-chrome-bg bg-code-bg bg-surface-hover text-ink border-edge-strong" style="background: var(--zone-bg); fill: var(--zone-local)" />\n`,
@@ -160,7 +237,7 @@ test("new Obsidian Carbon color utilities and CSS variables are recognized", () 
 });
 
 test("an unmatched color utility is rejected while non-color utilities pass", () => {
-  const hull = sources()[1].text.replace('class="flex-1', 'class="bg-red-500 text-sm ring-2 bg-cover flex-1');
+  const hull = sourceByPath("src/components/ReadinessHull.tsx").text.replace('class="flex-1', 'class="bg-red-500 text-sm ring-2 bg-cover flex-1');
   const report = reportWith({ source: [{ path: "src/components/ReadinessHull.tsx", text: hull }] });
   assert.ok(hasDifference(report, "unmatched color utility bg-red-500"));
   assert.ok(!hasDifference(report, "text-sm"));

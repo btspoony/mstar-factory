@@ -3,8 +3,8 @@
 Status: implemented — factory-exec enforces one shared hc core, atomic labels and live label checks
 
 Date: 2026-12-01
-Depends on: `proposed/process/2026-12-01-human-takeover-as-factory-state.md` (A-9), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
-Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [mstar-intent v1 cross-engine dispatch](../../proposed/architecture/2026-12-25-mstar-intent-v1-cross-engine-dispatch.md), [factory-exec opaque native boundary](2026-12-25-factory-exec-opaque-native-boundary.md)
+Depends on: `proposed/process/2026-12-01-human-takeover-as-factory-state.md` (A-9), `rejected/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md), [mstar-intent v1 cross-engine dispatch](2026-12-25-mstar-intent-v1-cross-engine-dispatch.md), [factory-exec opaque native boundary](2026-12-25-factory-exec-opaque-native-boundary.md)
 
 ## Problem
 

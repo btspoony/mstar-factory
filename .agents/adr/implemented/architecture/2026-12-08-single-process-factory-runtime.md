@@ -4,7 +4,7 @@ Status: implemented — the application hosts Hub services, factory tasks, the e
 
 Date: 2026-12-08
 Desktop scope: aligned with [external-first onboarding](../../implemented/architecture/2026-12-12-external-first-foreman-onboarding.md) — desktop discovery of external Harnesses runs in-process through `agents-hub-nshm` built-in `PathEnrichment` (the former `runtime-probe` extension is retired), and Factory never supervises the user's external Harness installation or credentials.
-Depends on: `architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `architecture/2026-12-24-agents-hub-external-brain-runtime.md`, `architecture/2026-12-01-hc-session-isolation-model.md`, `proposed/architecture/2026-12-01-factory-sleep-semantics.md`
+Depends on: `architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `architecture/2026-12-24-agents-hub-external-brain-runtime.md`, `architecture/2026-12-01-hc-session-isolation-model.md`, `rejected/architecture/2026-12-01-factory-sleep-semantics.md`
 Supersedes: `rejected/architecture/2026-12-01-hub-node-runtime-distribution.md`, `rejected/architecture/2026-12-01-node-lifecycle-without-hub.md`, `archived/architecture/2026-12-01-local-gateway-topology.md`
 Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — v0.3 architecture direction and 5-point FS boundary record for `mindcore-nshm`; [Use agents-hub as the external brain runtime inside single-process NSH](../../implemented/architecture/2026-12-24-agents-hub-external-brain-runtime.md) — external Harness session runtime inside single-process NSH
 

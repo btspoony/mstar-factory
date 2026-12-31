@@ -6,6 +6,8 @@ Superseded by: proposed/architecture/2026-12-24-agents-hub-external-brain-runtim
 Desktop scope: historical, superseded by [external-first onboarding](../../implemented/architecture/2026-12-12-external-first-foreman-onboarding.md). Console-triggered sign-in, browser opening and manual retry below are retained only as Hub/DSH bridge evidence, not desktop requirements. The desktop uses external authorization plus a separate, user-requested native account check with fresh DSH evidence for the verified runtime and dedicated target; a saved grant or cached profile is not proof. DSH alone handles credentials; the Hub launcher is not part of the desktop.
 Depends on: rejected/architecture/2026-12-01-foreman-dsh-embedding-channel.md, archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md, proposed/architecture/2026-12-08-single-process-factory-runtime.md, proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 "Hub works out of the box" means that onboarding on a fresh machine must leave the foreman brain able to run its first turn, and able to run again after the credential it uses is rejected. dsh offers no path to either without a decision.
