@@ -4,6 +4,8 @@ Status: rejected — the shell moves to a Native Shell Rust application, whose o
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 A resident floating window needs low memory, a global hotkey, always-on-top, transparency, click-through and cross-platform support. The PRD names none of the shell and offers "jump to herdr-app" as the pet's host. That states a property as if the dependency provided the mechanism: `herdr-app` is a Rust 2024 + GPUI native GPU-drawn application with a fixed component set (no canvas, no Lottie) — a windowed application, not a web shell — so "extend it" means writing QuickJS mods or Rust, and closing its window leaves no pet.

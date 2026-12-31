@@ -5,6 +5,8 @@ Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
 Depends on: `rejected/architecture/2026-12-01-hub-node-runtime-distribution.md` (A-21), `rejected/architecture/2026-12-01-pet-shell-technology.md` (A-26), `archived/process/2026-12-01-dsh-version-pin-and-composition-assert.md` (A-11), `rejected/architecture/2026-12-01-onboarding-foreman-account-sign-in.md` (A-27), `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 "Works out of the box" needs four things on the machine, and the PRD defines how none of them arrives:

@@ -6,6 +6,8 @@ Superseded by: proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md
 Depends on: rejected/architecture/2026-12-01-hub-node-runtime-distribution.md (Node 24 is the runtime; the binding is best-effort on Bun)
 Change request: https://github.com/42ch-dev/mindcore/issues/87
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 Mindcore ships three delivery forms whose API surfaces differ (Mindcore ADR `2026-11-25-three-delivery-forms.md`; its spec `.agents/specs/architecture/native-binding.md` lists what each form reaches). The TypeScript native binding deliberately does not export `deliberate` and has no JavaScript-to-Rust callback channel: `native-binding.md:22-24` states that `deliberate` reasons with a `Reasoner` and other providers "an embedding host injects as Rust trait objects; a JavaScript host cannot supply one", and `crates/mindcore-binding/src/lib.rs` contains no `JsFunction` or `ThreadsafeFunction`. The Rust facade does have the seam — `Mind::with_providers(MindProviders)` at `crates/mindcore-runtime/src/mind.rs:190` and `Mind::deliberate` at `:785` — but the binding never calls it.

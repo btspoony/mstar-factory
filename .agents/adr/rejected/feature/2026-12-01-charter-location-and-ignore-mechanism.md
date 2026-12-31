@@ -1,6 +1,6 @@
 # ADR: Charter lands in `.mstar/runtime/charter.md` and stays out of the diff through the harness gitignore
 
-Status: proposed — decided, but the `!.mstar/factory.yaml` exception is not yet written into any mounted repository and the Phase 1 `clarifications[]` exchange is unbuilt. The single-process NSH cutover landed with PR #108/#109/#112 (`mstar-store` sole application SQLite writer, `agents-hub-nshm` in-process, Rust crates `updater-native` and `mstar-store`, generic `intent-log.ts` landed); the retired `factory-mcp` stdio carrier is deleted, so no model-callable tool carrier exists in the current runtime. v0.8 status note: the responsibility boundary is carried by `HC + mstar-harness` (HC: multi-machine terminals, parent-child attachment, labels, message channel; mstar-harness: task books, plan breakdown, worktree, checkpoints, pm/mgr/drt dispatch, commits and PRs); commit gating belongs to mstar-harness. The original decision text below is preserved for lineage.
+Status: rejected — the unbuilt `.mstar/runtime/charter.md` provisioning check, `!.mstar/factory.yaml` exception and `clarifications[]` / `charter_upsert_and_lock` exchange were never adopted and are superseded by `HC + mstar-harness` plan/task-book ownership; the original proposal body is frozen for lineage
 Date: 2026-12-01
 
 ## Cutover status

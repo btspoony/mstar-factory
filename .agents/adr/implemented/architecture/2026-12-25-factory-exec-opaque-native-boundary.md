@@ -3,8 +3,8 @@
 Status: implemented — factory-exec is the closed native boundary for repository, worktree, interactive hc and Herdr operations
 
 Date: 2026-12-25
-Depends on: `architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `architecture/2026-12-01-repo-mount-exclusivity.md` (A-24), `proposed/feature/2026-12-01-charter-location-and-ignore-mechanism.md`, `architecture/2026-12-12-foreman-dsh-hc-boundary.md`
-Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — interactive `hc` `orche` direction and 5-point FS boundary record for future `mindcore-nshm`; `proposed/architecture/2026-12-25-mstar-intent-v1-cross-engine-dispatch.md` — the receiver whose `dispatch` intent reaches a worktree or a worker only through this module
+Depends on: `architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `architecture/2026-12-01-repo-mount-exclusivity.md` (A-24), `rejected/feature/2026-12-01-charter-location-and-ignore-mechanism.md`, `architecture/2026-12-12-foreman-dsh-hc-boundary.md`
+Related: [v0.3 Attention Hub and multi-process Mindcore](2026-12-25-v03-attention-hub-and-multiprocess-mindcore.md) — interactive `hc` `orche` direction and 5-point FS boundary record for future `mindcore-nshm`; `implemented/architecture/2026-12-25-mstar-intent-v1-cross-engine-dispatch.md` — the receiver whose `dispatch` intent reaches a worktree or a worker only through this module
 
 ## Problem
 

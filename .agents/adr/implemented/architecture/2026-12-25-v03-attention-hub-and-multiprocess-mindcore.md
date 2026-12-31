@@ -3,7 +3,7 @@
 Status: implemented — the Attention Hub, unified assistant timeline, event kernel, renderer themes and multi-process Mindcore are assembled
 
 Date: 2026-12-25
-Related: [Foreman, agents-hub, HC and Mindcore boundary](2026-12-12-foreman-dsh-hc-boundary.md), [Factory work surfaces](../../proposed/feature/2026-12-13-factory-work-surfaces.md), [Continuous timeline and cache episodes](../../proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md), [Factory positioning layers](../../proposed/feature/2026-12-02-factory-positioning-layers.md), [Factory sleep semantics](../../proposed/architecture/2026-12-01-factory-sleep-semantics.md), [Slot and port lease carrier](../../archived/architecture/2026-12-01-slot-and-port-lease-carrier.md), [Factory and harness lifecycle authority](2026-12-01-factory-and-harness-lifecycle-authority.md), [Factory Soft design language](../../implemented/architecture/2026-12-13-factory-soft-design-language.md)
+Related: [Foreman, agents-hub, HC and Mindcore boundary](2026-12-12-foreman-dsh-hc-boundary.md), [Factory work surfaces](../feature/2026-12-13-factory-work-surfaces.md), [Continuous timeline and cache episodes](2026-12-03-foreman-continuous-timeline-and-cache-episodes.md), [Factory positioning layers](../../rejected/feature/2026-12-02-factory-positioning-layers.md), [Factory sleep semantics](../../rejected/architecture/2026-12-01-factory-sleep-semantics.md), [Slot and port lease carrier](../../archived/architecture/2026-12-01-slot-and-port-lease-carrier.md), [Factory and harness lifecycle authority](2026-12-01-factory-and-harness-lifecycle-authority.md), [Factory Soft design language](../../implemented/architecture/2026-12-13-factory-soft-design-language.md)
 
 ## Problem
 

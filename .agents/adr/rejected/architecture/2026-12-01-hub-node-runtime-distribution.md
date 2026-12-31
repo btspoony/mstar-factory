@@ -4,6 +4,8 @@ Status: rejected — the Hub becomes a set of services inside the application's 
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-08-single-process-factory-runtime.md
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Problem
 
 The Hub has to be three things at once — a supervisor (child processes, signals, IPC), a lease store and a WebSocket endpoint — and the PRD names no runtime for it. The two candidates differ exactly where the rest of the design leans. Node 24 documents `detached: true` ("the child process will be made the leader of a new process group and session"), the IPC channel (`process.send()`, `'message'`, `'disconnect'`, `'exit'` carrying `code` or `signal`) and ships `node:sqlite`; it has no built-in WebSocket server and labels `node:sqlite` "Stability: 1.2 - Release candidate". Bun 1.4.5 ships `Bun.serve` with built-in HTTP + WebSocket and topic fan-out, and `bun:sqlite`; but its `node:child_process` is a compatibility layer whose `detached` process-group and session behaviour is unverified, and napi-rs describes Bun native addons as "Best effort", which is what the Mindcore binding is. Three records hang on the choice: the process group a node survives in (`rejected/architecture/2026-12-01-node-lifecycle-without-hub.md`), the endpoint the gateway terminates (`archived/architecture/2026-12-01-local-gateway-topology.md`) and the runtime that loads the Mindcore TypeScript binding (`rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md`).
