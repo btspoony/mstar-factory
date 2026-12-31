@@ -2797,14 +2797,15 @@ fn start_mstar_watch_includes_runs_subdir_and_emits_events() {
 }
 
 #[test]
+#[ignore = "requires mstar-harness 7.0.0 binary on PATH; run with --ignored"]
 fn real_mstar_harness_7_end_to_end_cli_watch_decide_and_dual_serve_isolation() {
     let enriched = enriched_path();
     let has_real_harness = std::env::split_paths(&enriched)
         .any(|dir| dir.join("mstar-harness").is_file());
-    if !has_real_harness {
-        eprintln!("skipping real mstar-harness 7.0.0 integration test: mstar-harness is not installed");
-        return;
-    }
+    assert!(
+        has_real_harness,
+        "mstar-harness 7.0.0 binary must be installed on PATH when running this ignored E2E test"
+    );
 
     struct ServeCleanup;
     impl Drop for ServeCleanup {

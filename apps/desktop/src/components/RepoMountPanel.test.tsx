@@ -213,6 +213,23 @@ test("resolveLaunchRepoHandle and executeLaunchOrche guard 0-repo launches and f
   });
 });
 
+test("executeLaunchOrche catches a throwing fallback handler when launchFactoryOrche is absent", async () => {
+  const result = await executeLaunchOrche({
+    hub: {} as unknown as SingleProcessHub,
+    factoryId: "factory-1",
+    repoHandle: "repo_alpha",
+    task: "推进任务",
+    onFallbackLaunchOrche: () => {
+      throw new Error("fallback boom");
+    },
+  });
+  expect(result).toEqual({
+    launched: false,
+    clearDraft: false,
+    notice: "新开工头请求失败，请稍后重试",
+  });
+});
+
 test("explicitLaunchFailure maps refusal codes and raw statuses to Chinese notices without raw tokens", () => {
   const notices = [
     explicitLaunchFailure({ ok: false, code: "REPO_NOT_ATTACHED" }),

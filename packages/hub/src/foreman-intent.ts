@@ -1,12 +1,10 @@
 /**
  * The strict `mstar-intent/v1` protocol core: one fenced JSON block per Foreman turn,
- * receiver-owned identifiers, at most one repair, intent-before-effect persistence over
- * the Hub's single-writer store, and deterministic A-13 base-HEAD enforcement.
+ * receiver-owned identifiers, at most one repair, and intent-before-effect persistence over
+ * the Hub's single-writer store.
  *
  * Intent log contract: `foreman_intents` is the authoritative single-writer Hub turn-intent log.
- * The per-factory `factory_intent_log` table in `@mstar-factory/node` (`notepad.sqlite`) is the
- * legacy notepad log preserved for backwards compatibility until callers migrate. Canonical
- * `dispatch_id` values use `${factoryId}/${orderId}/${cellId}/${attemptNo}` (4 canonical
+ * Canonical `dispatch_id` values use `${factoryId}/${orderId}/${cellId}/${attemptNo}` (4 canonical
  * segments); legacy 3-part `${orderId}/${cellId}/${attemptNo}` and opaque keys are accepted
  * read-only via `parseDispatchId`/`normalizeLegacyIntentRow`.
  */
@@ -353,13 +351,6 @@ CREATE TABLE IF NOT EXISTS foreman_intents (
   receipt TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS foreman_dispatch_base_head (
-  dispatch_id TEXT PRIMARY KEY,
-  factory_id TEXT NOT NULL,
-  cell_id TEXT NOT NULL,
-  base_head TEXT NOT NULL,
-  recorded_at TEXT NOT NULL
 )`;
 
 const INTENT_COLUMNS =

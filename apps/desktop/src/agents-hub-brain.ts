@@ -334,27 +334,44 @@ export function createDefaultHandoffCompactor(input: {
     const chunks: string[] = [];
     const onFrame = (frame: ExternalBrainFrame): void => { if (frame.kind === "text") chunks.push(frame.text); };
     const controller = new AbortController();
-    let active: ExternalBrainSession | null = null;
-    const timer = setTimeout(() => { controller.abort(); active?.cancel(); }, timeoutMs);
-    try {
-      let result: ExternalBrainResult<void>;
+    const state: { active: ExternalBrainSession | null } = { active: null };
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        state.active?.cancel();
+        resolve(null);
+      }, timeoutMs);
+    });
+    const run = (async (): Promise<ExternalBrainResult<void> | null> => {
       if (typeof input.brain.runOnce === "function") {
-        result = await input.brain.runOnce({ target: input.target, reasoningBudget: "low", prompt, timeoutMs }, onFrame, controller.signal);
-      } else {
-        const opened = await input.brain.openSession({ target: input.target, reasoningBudget: "low" });
-        if (!opened.ok) return fallback;
-        active = opened.value;
-        if (controller.signal.aborted) return fallback;
-        result = await active.turn(prompt, onFrame, controller.signal);
+        return await input.brain.runOnce(
+          { target: input.target, reasoningBudget: "low", prompt, timeoutMs },
+          onFrame,
+          controller.signal,
+        );
       }
-      if (controller.signal.aborted || !result.ok) return fallback;
+      const opened = await input.brain.openSession({ target: input.target, reasoningBudget: "low" });
+      if (!opened.ok) return null;
+      if (controller.signal.aborted) {
+        await opened.value.close().catch(() => undefined);
+        return null;
+      }
+      state.active = opened.value;
+      return await state.active.turn(prompt, onFrame, controller.signal);
+    })().catch(() => null);
+    try {
+      const result = await Promise.race([run, timeout]);
+      if (timedOut || controller.signal.aborted || result === null || !result.ok) return fallback;
       const trimmed = chunks.join("").trim();
       return trimmed.length > 0 ? truncateUtf8Bytes(trimmed, request.maxBytes) : fallback;
     } catch {
       return fallback;
     } finally {
-      clearTimeout(timer);
-      await active?.close().catch(() => undefined);
+      if (timer !== undefined) clearTimeout(timer);
+      await state.active?.close().catch(() => undefined);
     }
   };
 }

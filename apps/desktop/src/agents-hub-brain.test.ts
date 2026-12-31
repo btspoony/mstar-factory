@@ -1821,3 +1821,74 @@ test("discoverSummary and runOnce use the native 0.6.2 hub APIs when available",
   expect(fake.calls.openSession).toHaveLength(0);
   expect(seenCalls.contract).toEqual({ profile: "agentic", reasoningEffort: "low", timeoutMs: 1_500 });
 });
+
+test("createDefaultHandoffCompactor returns fallback on timeout when runOnce ignores AbortSignal", async () => {
+  const deferred: { release?: (result: ExternalBrainResult<void>) => void } = {};
+  let observedSignal: AbortSignal | undefined;
+  let runOnceCalls = 0;
+  const port: ExternalBrainPort = {
+    discover: async () => ({ ok: true, value: [TARGET] }),
+    probe: async () => ({ ok: true, value: undefined }),
+    openSession: async () => ({ ok: false, code: "UNSUPPORTED", message: "unused" }),
+    runOnce: async (_request, _onFrame, signal) => {
+      runOnceCalls += 1;
+      observedSignal = signal;
+      // Intentionally ignore AbortSignal until released after assertion.
+      return await new Promise<ExternalBrainResult<void>>((resolve) => {
+        deferred.release = resolve;
+      });
+    },
+  };
+
+  try {
+    const compact = createDefaultHandoffCompactor({ brain: port, target: TARGET, timeoutMs: 30 });
+    const result = await compact(compactionRequest({ previousHeader: "PREVIOUS", maxBytes: 12 }));
+    expect(result).toBe("PREVI\nTRANSC");
+    expect(runOnceCalls).toBe(1);
+    expect(observedSignal?.aborted).toBe(true);
+  } finally {
+    deferred.release?.({ ok: false, code: "CANCELLED", message: "released" });
+  }
+});
+
+test("createDefaultHandoffCompactor returns fallback on timeout and closes a late-opened session", async () => {
+  const openDeferred: { release?: (result: ExternalBrainResult<ExternalBrainSession>) => void } = {};
+  const closeDeferred: { resolve?: () => void } = {};
+  const closedPromise = new Promise<void>((resolve) => {
+    closeDeferred.resolve = resolve;
+  });
+  let closeCalls = 0;
+  let turnCalls = 0;
+  const lateSession: ExternalBrainSession = {
+    pgid: null,
+    async turn() {
+      turnCalls += 1;
+      return { ok: true, value: undefined };
+    },
+    cancel() {},
+    async close() {
+      closeCalls += 1;
+      closeDeferred.resolve?.();
+      return { pgid: null, treeState: "gone" };
+    },
+  };
+  const port: ExternalBrainPort = {
+    discover: async () => ({ ok: true, value: [TARGET] }),
+    probe: async () => ({ ok: true, value: undefined }),
+    openSession: async () =>
+      await new Promise<ExternalBrainResult<ExternalBrainSession>>((resolve) => {
+        openDeferred.release = resolve;
+      }),
+  };
+
+  const compact = createDefaultHandoffCompactor({ brain: port, target: TARGET, timeoutMs: 30 });
+  const result = await compact(compactionRequest({ previousHeader: "PREVIOUS", maxBytes: 12 }));
+  expect(result).toBe("PREVI\nTRANSC");
+  expect(closeCalls).toBe(0);
+  expect(turnCalls).toBe(0);
+
+  openDeferred.release?.({ ok: true, value: lateSession });
+  await closedPromise;
+  expect(closeCalls).toBe(1);
+  expect(turnCalls).toBe(0);
+});

@@ -107,22 +107,22 @@ export async function executeLaunchOrche(input: {
   }
   const hub = input.hub;
   const launch = hub ? (hub as unknown as SceneHubV08Extensions).launchFactoryOrche : undefined;
-  if (typeof launch !== "function") {
-    if (input.onFallbackLaunchOrche !== undefined) {
-      input.onFallbackLaunchOrche(input.factoryId);
+  try {
+    if (typeof launch !== "function") {
+      if (input.onFallbackLaunchOrche !== undefined) {
+        input.onFallbackLaunchOrche(input.factoryId);
+        return {
+          launched: false,
+          clearDraft: false,
+          notice: "一键开工头接口暂未接入，已转入小星派活入口并填入草稿，确认后发送",
+        };
+      }
       return {
         launched: false,
         clearDraft: false,
-        notice: "一键开工头接口暂未接入，已转入小星派活入口并填入草稿，确认后发送",
+        notice: "一键新开工头暂不可用：当前连接未提供开工头接口",
       };
     }
-    return {
-      launched: false,
-      clearDraft: false,
-      notice: "一键新开工头暂不可用：当前连接未提供开工头接口",
-    };
-  }
-  try {
     const result = await launch.call(hub, {
       factoryId: input.factoryId as FactoryId,
       repoHandle: trimmedRepoHandle,
