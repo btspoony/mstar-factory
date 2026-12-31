@@ -1898,8 +1898,22 @@ test("repos page binds directories to projects and canvas additively renders pro
 
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
-  // One click opens the draft for confirmation; it never auto-fills or launches immediately.
+  // One click opens the draft for confirmation; with 0 repos mounted it blocks honestly instead of auto-filling.
   expect(app.value("id:hub-composer-input")).toBe("");
+  expect(app.texts("id:repo-launch-empty-factory-1").join("")).toBe(
+    "请先为该项目挂载至少一个代码仓库目录后再发起工头",
+  );
+  expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(false);
+
+  await app.press("id:repo-attach-target-factory-1");
+  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
+  await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
+
+  await app.waitUntil(() => app.enabled("id:repo-launch-confirm-factory-1"), { timeout: 10000 });
   await app.press("id:repo-launch-confirm-factory-1");
   await app.waitUntil(
     () => app.value("id:hub-composer-input") === "新开工头推进项目「多目录项目」任务",
@@ -1909,15 +1923,7 @@ test("repos page binds directories to projects and canvas additively renders pro
   expect(app.shows("id:scene-actor-factory-1:wk-1")).toBe(true);
 
   await app.press("id:rail-item-repos");
-  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 10000 });
-  await app.press("id:repo-attach-target-factory-1");
-  expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
-  await app.paste("id:repo-path-input", { text: "/tmp/repo-alpha" });
-  await app.press("id:repo-attach");
-  await app.waitUntil(() => app.shows("id:repo-row-repo_console"), { timeout: 10000 });
-  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("1 目录"), { timeout: 10000 });
-  expect(app.texts("id:repo-project-counts-factory-1").join("")).not.toContain("0 工头");
-
+  await app.waitUntil(() => app.shows("id:repo-mount-panel"), { timeout: 10000 });
   await app.press("id:repo-panel-close");
   await app.waitUntil(() => app.shows("id:scene-project-card-factory-1"), { timeout: 10000 });
   expect(app.texts("id:scene-project-card-factory-1").join("\n")).toContain("多目录项目");

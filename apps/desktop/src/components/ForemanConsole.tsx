@@ -185,6 +185,7 @@ export interface ForemanConsoleProps {
   readonly onChangeEngine: () => void;
   readonly onMeasureContent?: (height: number) => void;
   readonly engineAlert?: string | null;
+  readonly engineDispatchNotice?: string | null;
   readonly engineSwitcherOpen?: Accessor<boolean>;
   readonly onOpenEngineSwitcher?: () => void;
   readonly onCancelEngineSwitcher?: () => void;
@@ -4134,6 +4135,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             factories={factories()}
             selectedFactoryId={selected()?.factoryId ?? factories()[0]?.id ?? null}
             orchestratorCounts={projectOrchestratorCounts(sceneIr().actors)}
+            engineDispatchNotice={props.engineDispatchNotice}
             onFactoryCreated={async () => {
               const hub = props.hub;
               if (hub !== null) await loadSnapshot(hub, isDisposed);
@@ -4368,6 +4370,29 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               打开设置
             </Text>
           </Button>
+        </View>
+      ) : null}
+
+      {props.engineDispatchNotice != null && props.engineDispatchNotice.trim() !== "" ? (
+        <View
+          testID="engine-dispatch-notice"
+          class="flex-row items-center gap-2 border-b border-edge bg-surface-raised px-3 py-1.5"
+        >
+          <Text class="min-w-0 flex-1 text-(length:--text-label) text-warn">
+            {props.engineDispatchNotice}
+          </Text>
+          {props.hub !== null && hubReady() ? (
+            <Button
+              testID="engine-dispatch-notice-team"
+              accessibilityLabel="打开团队分工配置驱动引擎"
+              onPress={() => selectModuleView("team")}
+              class={`min-h-7 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-2.5 py-0.5 ${FOCUS_RING}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-ink">
+                团队分工
+              </Text>
+            </Button>
+          ) : null}
         </View>
       ) : null}
 

@@ -15,7 +15,7 @@ import { describeModelPreference, type CatalogTier } from "./src/model-catalog";
 import { OnboardingView } from "./src/components/OnboardingView";
 import { PetDock, type PetActivity } from "./src/components/PetDock";
 import type { FactorySceneIR, PetCue, SceneEventIR } from "./src/components/scene-ir-contract";
-import { watchPetActivity, workerProfileForEngine } from "./src/console-state";
+import { engineDispatchCapability, watchPetActivity, workerProfileForEngine } from "./src/console-state";
 import { PET_CUE_LABELS, petCueFromSceneEvent } from "./src/console-state-scene";
 import {
   DEFAULT_ASSISTANT_NAME,
@@ -394,6 +394,7 @@ function Shell() {
       ...(fixturePortsEnabled ? { openDb: async () => null } : {}),
       mstarView: {},
       target: { id: engineId, executable: engineId },
+      resolveChiefModel: () => prefs()?.model ?? null,
       sessionRequest: (factoryId) => {
         const paths = factoryPaths(effectiveDataDir, factoryId);
         const model = prefs()?.model;
@@ -527,9 +528,11 @@ mount(() => (
               };
               void writePreferences(preferenceDataDir, next, preferenceIo);
               prefs.set(next);
+              void liveHub()?.setChiefModel?.(pref ?? null);
             }}
             modelSummary={describeModelPreference(prefs()?.model, engineLabel())}
             engineAlert={engineAlert()}
+            engineDispatchNotice={engineDispatchCapability(appliedEngineId()).notice}
             engineSwitcherOpen={switcherOpen}
             onOpenEngineSwitcher={() => switcherOpen.set(true)}
             onCancelEngineSwitcher={() => switcherOpen.set(false)}

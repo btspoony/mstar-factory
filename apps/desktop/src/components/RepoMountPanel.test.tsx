@@ -1,5 +1,12 @@
 import { expect, open, test, type App } from "nsh/test";
-import { explicitLaunchFailure, groupMountedReposByProject } from "./RepoMountPanel";
+import {
+  ZERO_REPO_LAUNCH_COPY,
+  executeLaunchOrche,
+  explicitLaunchFailure,
+  groupMountedReposByProject,
+  resolveLaunchRepoHandle,
+} from "./RepoMountPanel";
+import type { SingleProcessHub } from "../single-process-hub";
 
 const ENTRY = "./RepoMountPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 720, height: 560 } as const;
@@ -141,9 +148,18 @@ test("new-project failure and missing launch capability report honestly without 
 
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
+  // 0-repo draft renders honest blocking copy and disables confirm instead of claiming project-level launch.
+  expect(app.texts("id:repo-launch-empty-factory-1").join("")).toBe(ZERO_REPO_LAUNCH_COPY);
+  expect(app.texts("id:repo-launch-draft-factory-1").join("\n")).not.toContain("未挂载目录，将按项目级工头发起");
+  expect(app.enabled("id:repo-launch-confirm-factory-1")).toBe(false);
   // Opening the draft never fires launch by itself and reports no fake launch failure/success yet.
   expect(app.texts("id:repo-project-notice").join("")).not.toContain("一键新开工头暂不可用");
   expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
+
+  // Once a repository is mounted for the project, confirm becomes enabled and reports missing capability honestly.
+  await fillAndAttach(app, "/tmp/alpha");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  await app.waitUntil(() => app.enabled("id:repo-launch-confirm-factory-1"), { timeout: 10000 });
   await app.press("id:repo-launch-confirm-factory-1");
   await app.waitUntil(
     () => app.texts("id:repo-project-notice").join("").includes("一键新开工头暂不可用"),
@@ -151,6 +167,50 @@ test("new-project failure and missing launch capability report honestly without 
   );
   expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 工头");
   expect(FORBIDDEN_COPY.every((word) => !app.texts().join("\n").includes(word))).toBe(true);
+});
+
+test("resolveLaunchRepoHandle and executeLaunchOrche guard 0-repo launches and forward chosen repoHandle", async () => {
+  const alpha = { repoHandle: "repo_alpha", displayName: "alpha", defaultBranch: "main", ignoresMstar: true, headCommit: "111" };
+  const beta = { repoHandle: "repo_beta", displayName: "beta", defaultBranch: "develop", ignoresMstar: true, headCommit: "222" };
+
+  expect(resolveLaunchRepoHandle([], null)).toBeNull();
+  expect(resolveLaunchRepoHandle([alpha, beta], null)).toBe("repo_alpha");
+  expect(resolveLaunchRepoHandle([alpha, beta], "repo_beta")).toBe("repo_beta");
+  expect(resolveLaunchRepoHandle([alpha], "repo_beta")).toBe("repo_alpha");
+
+  const calls: Array<{ factoryId: string; repoHandle?: string; task: string }> = [];
+  const hub = {
+    launchFactoryOrche: async (input: { factoryId: string; repoHandle?: string; task: string }) => {
+      calls.push(input);
+      return { ok: false as const, code: "INVALID_INPUT" as const, message: "当前工厂挂载了多个仓库（alpha、beta），请明确指定。" };
+    },
+  } as unknown as SingleProcessHub;
+
+  const blockedZeroRepo = await executeLaunchOrche({
+    hub,
+    factoryId: "factory-1",
+    repoHandle: null,
+    task: "推进任务",
+  });
+  expect(blockedZeroRepo).toEqual({
+    launched: false,
+    clearDraft: false,
+    notice: ZERO_REPO_LAUNCH_COPY,
+  });
+  expect(calls).toHaveLength(0);
+
+  const chosenBeta = await executeLaunchOrche({
+    hub,
+    factoryId: "factory-1",
+    repoHandle: "repo_beta",
+    task: "联调 beta",
+  });
+  expect(calls).toEqual([{ factoryId: "factory-1", repoHandle: "repo_beta", task: "联调 beta" }]);
+  expect(chosenBeta).toEqual({
+    launched: false,
+    clearDraft: false,
+    notice: "当前工厂挂载了多个仓库（alpha、beta），请明确指定。",
+  });
 });
 
 test("explicitLaunchFailure maps refusal codes and raw statuses to Chinese notices without raw tokens", () => {
@@ -178,6 +238,9 @@ test("explicitLaunchFailure maps refusal codes and raw statuses to Chinese notic
   }
 
   expect(explicitLaunchFailure({ status: "refused", message: "该工头已在启动中，请稍候" })).toBe("该工头已在启动中，请稍候");
+  expect(explicitLaunchFailure({ ok: false, code: "INVALID_INPUT", message: "当前工厂挂载了多个仓库（alpha、beta），请先指定仓库。" })).toBe(
+    "当前工厂挂载了多个仓库（alpha、beta），请先指定仓库。",
+  );
   expect(explicitLaunchFailure({ ok: true, status: "started" })).toBeNull();
 });
 
