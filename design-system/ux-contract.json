@@ -202,7 +202,7 @@
   "components": [
     {
       "slug": "status-pill",
-      "factoryComponent": "SoftStatusPill",
+      "factoryComponent": "ListFallbackView",
       "disposition": "adopted"
     },
     {
@@ -212,22 +212,22 @@
     },
     {
       "slug": "approval-queue",
-      "factoryComponent": "SoftAttentionQueue",
+      "factoryComponent": "ForemanConsole",
       "disposition": "adopted"
     },
     {
       "slug": "decision-prompt",
-      "factoryComponent": "SoftDecisionPrompt",
+      "factoryComponent": "L2DecisionCard",
       "disposition": "adopted"
     },
     {
       "slug": "composer",
-      "factoryComponent": "SoftComposer",
+      "factoryComponent": "HubAssistantPanel",
       "disposition": "adopted"
     },
     {
       "slug": "reasoning-trail",
-      "factoryComponent": "SoftActivity",
+      "factoryComponent": "NodeInspectorDrawer",
       "disposition": "adopted"
     }
   ]

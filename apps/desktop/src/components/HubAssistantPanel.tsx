@@ -504,7 +504,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 testID={`mention-candidate-${bare}`}
                 accessibilityState={{ selected: active }}
                 onPress={() => insertMention(candidate)}
-                class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left ${active ? "bg-surface-raised border border-accent" : "border border-transparent"}`}
+                class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left ${active ? "bg-surface-raised border border-accent" : "border border-surface"}`}
               >
               <View class="w-full flex-row items-center gap-2">
                 <View

@@ -21,8 +21,8 @@ colors:
   focus: "#a04c0a"
   positive: "#09664b"
   primary-ink: "#ffffff"
-  zone-bg: "rgba(244,246,250,0.88)"
-  zone-local: "rgba(255,255,255,0.94)"
+  zone-bg: "#f4f6fae0"
+  zone-local: "#fffffff0"
 
 typography:
   copy-15:
@@ -64,6 +64,66 @@ rounded:
   md: 16px
   lg: 22px
   full: 9999px
+
+components:
+  button-primary:
+    backgroundColor: "{colors.accent}"
+    textColor: "{colors.primary-ink}"
+    typography: "{typography.button-12}"
+    rounded: "{rounded.sm}"
+    height: "36px"
+  button-secondary:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.ink}"
+    borderColor: "{colors.edge-strong}"
+    typography: "{typography.button-12}"
+    rounded: "{rounded.sm}"
+    height: "36px"
+  card:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.ink}"
+    borderColor: "{colors.edge}"
+    typography: "{typography.copy-15}"
+    rounded: "{rounded.md}"
+    padding: "16px"
+  badge-selected:
+    backgroundColor: "{colors.bubble}"
+    textColor: "{colors.accent}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  badge-warn:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.warn}"
+    borderColor: "{colors.warn}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  badge-danger:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.danger}"
+    borderColor: "{colors.danger}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  badge-positive:
+    backgroundColor: "{colors.surface-raised}"
+    textColor: "{colors.positive}"
+    borderColor: "{colors.positive}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.full}"
+    height: "24px"
+  code-block:
+    backgroundColor: "{colors.code-bg}"
+    textColor: "{colors.ink}"
+    typography: "{typography.copy-15}"
+    rounded: "{rounded.sm}"
+    padding: "12px"
+
+primitiveGlobs:
+  - "apps/desktop/src/components/AppearanceSettings.tsx"
+  - "apps/desktop/src/components/ReadinessHull.tsx"
+  - "apps/desktop/src/components/ListFallbackView.tsx"
 
 # LEVEL2_PLACEHOLDER: complete the component scales — Button, Input and size variants — and the full color/typography scales. See references/completeness-checklist.md § Level 2.
 ---
@@ -148,8 +208,8 @@ Light-theme decisions (the dark file carries the approved Obsidian Carbon values
 | `focus` | `#ffcb91` | `#a04c0a` | warm focus ring readable on both themes |
 | `positive` | `#90e1c5` | `#09664b` | success text readable on white |
 | `primary-ink` | `#0c1829` | `#ffffff` | text on the primary action fill |
-| `zone-bg` | `rgba(16,17,22,0.88)` | `rgba(244,246,250,0.88)` | recessed machine zone surface |
-| `zone-local` | `rgba(20,22,28,0.94)` | `rgba(255,255,255,0.94)` | recessed local machine zone surface |
+| `zone-bg` | `#101116e0` | `#f4f6fae0` | recessed machine zone surface |
+| `zone-local` | `#14161cf0` | `#fffffff0` | recessed local machine zone surface |
 
 ## Typography
 
@@ -259,30 +319,18 @@ alone; the label or status text says it.
 
 ### Guided setup, recovery, close and Settings boundaries
 
-- **Inline `工厂引擎` selection & adapter-owned ordered rows:** Environment setup exposes the inline
-  `工厂引擎 DSH ▾` selector (expanded option `DSH · DeepSeek Harness`, the only real shipped choice with
-  no fake options) and starts automatically. The UI renders arbitrary ordered rows supplied by the
-  active engine adapter (`Node.js · 运行 DSH` then `DSH · 连接 Foreman` belong to the DSH adapter, not
-  global prerequisites). Waiting, active checking, verified tick, action-required and uncertain states
-  stay visually and accessibly distinct: a passed row displays `✓` (with a version only when it helps,
-  never echoing a redundant `已通过` beside the tick) alongside a non-color accessible status. The
-  account step displays the active engine and offers `更换引擎`; switching cancels the prior adapter and
-  drops stale replies, prior checks and completion.
-- **Inline real-error recovery, explicit profile creation & click-only copy:** Use one compact inline
-  expander on the blocking row (never a separate `收起指引` row) with one-line action steps—no repeated
-  guide heading or heading+description pairs—and full verified commands clarifying global install scope
-  and replacement risk without `sudo`, self-diagnosis commands or raw personal paths. Command copy uses
-  the owner-approved clipboard capability solely to write the exact displayed command on explicit click
-  (never reading the clipboard), flipping `复制 → 已复制` in place once and showing a single concise
-  failure/unconfirmed message on error. For genuinely absent dedicated Foreman configuration only, offer
-  explicit `创建 Foreman 配置` (never auto-writing, overwriting or repairing existing, linked or unsafe
-  entries) followed by recheck. Keep dedicated-profile and separate user-initiated account recovery
-  distinct from version mismatches (guiding external sign-in via the displayed dedicated `HOME` +
-  `DSH_HOME` + `workspace` `dsh web` command—never bare `dsh web` or personal paths—so the user
-  confirms identity in the browser account UI and returns to press `检查账号`), never present a timeout
-  or uncertain probe as an installation claim, and drive the single automatic return recheck from
-  application-level lifecycle edges only when installation guidance was visible before leaving and the
-  user returns to that same state.
+- **Two-step driving-engine onboarding (`1 选择驱动引擎` → `2 就绪`):** First-run setup discovers
+  supported driving engines via `agents-hub-nshm` and renders each discovered choice with its own
+  non-color state mark (`✓` ready, `○` pending, `⋯` checking, `!` auth unavailable, `■` untrusted,
+  `×` probe failed) plus accessible status text. When no engine is installed yet, curated engines
+  appear with an expandable list of supported engines. Switching or re-probing drops stale replies
+  and keeps the window fitted to intrinsic content height.
+- **Zero credential custody & inline recovery:** The desktop shell never stores, reads, or proxies
+  model/account credentials; sign-in and installation stay in the user's external environment. Any
+  blocking row expands one compact inline guide with one-line action steps and exact displayed
+  commands (click-only copy flipping `复制 → 已复制` once in place, with a single concise error line
+  on failure/unconfirmed write and zero clipboard reads). Timeout or uncertain probes are never
+  presented as installation claims.
 - **No developer UI during setup:** Omit raw diagnostic lists, internal runtime-slice tables, the
   retired console footer/drawer and any secondary competing quit control on every setup state.
 - **Post-setup Settings only:** Independent Hub Settings—housing app updates, the fixed Factory Soft
