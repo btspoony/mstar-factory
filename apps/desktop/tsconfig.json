@@ -10,6 +10,8 @@
     "src/app-data.test.ts",
     "src/preferences.ts",
     "src/preferences.test.ts",
+    "src/preferences.nsh-io.test.ts",
+    "src/preferences.nsh-io.test-entry.tsx",
     "src/app-startup.ts",
     "src/app-startup.test.ts",
     "src/login.ts",
