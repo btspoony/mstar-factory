@@ -6734,7 +6734,7 @@ function build(options: Partial<SingleProcessHubOptions>): BuiltHub {
         repoFactories.delete(handle);
         const storeHandle = db;
         if (storeHandle !== null) deleteRepoMount(storeHandle, handle);
-        for (const [key, entry] of [...mstarViewBridges.entries()]) {
+        for (const [key, entry] of Array.from(mstarViewBridges.entries())) {
           if (entry.repoHandle === handle) {
             mstarViewBridges.delete(key);
             void entry.bridge.dispose().catch((cause) => {

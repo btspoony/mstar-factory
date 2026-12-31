@@ -477,8 +477,20 @@ export function isFactoryMindConnected(
   }
 }
 
-const MSTAR_DEEPLINK_FORBIDDEN_RE = /[\u0000-\u001f\u007f\s\\?#]/;
+const MSTAR_DEEPLINK_FORBIDDEN_CHAR_RE = /[\s\\?#]/;
 const MSTAR_BUNDLE_ROOTS = ["notes", "iterations", "evidence"] as const;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function hasForbiddenMstarDeeplinkChar(value: string): boolean {
+  return hasControlChar(value) || MSTAR_DEEPLINK_FORBIDDEN_CHAR_RE.test(value);
+}
 
 function nonEmptyTrimmed(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -489,7 +501,7 @@ function nonEmptyTrimmed(value: unknown): string | undefined {
 function isValidMstarDeeplinkPath(value: unknown): value is string {
   if (typeof value !== "string") return false;
   if (value === "/") return true;
-  if (value.includes("..") || MSTAR_DEEPLINK_FORBIDDEN_RE.test(value)) return false;
+  if (value.includes("..") || hasForbiddenMstarDeeplinkChar(value)) return false;
   const match = /^\/p\/(notes|iterations|evidence)\/(.+)$/.exec(value);
   return match !== null && match[2]!.replace(/^\/+/, "").length > 0;
 }
@@ -500,7 +512,7 @@ function deriveMstarDeeplinkFromBundleId(bundleId: string | undefined): string |
     const prefix = `${root}:`;
     if (!bundleId.startsWith(prefix)) continue;
     const relPath = bundleId.slice(prefix.length).replace(/^\/+/, "");
-    if (relPath.length === 0 || relPath.includes("..") || MSTAR_DEEPLINK_FORBIDDEN_RE.test(relPath)) {
+    if (relPath.length === 0 || relPath.includes("..") || hasForbiddenMstarDeeplinkChar(relPath)) {
       return undefined;
     }
     return `/p/${root}/${relPath}`;
