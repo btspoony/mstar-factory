@@ -549,7 +549,11 @@ export async function runL2ConfirmationAttempt(input: {
   let synced = false;
   let syncNote: string | null = null;
   let persistedStale = false;
-  if (!deliveryRetryOnly && card.factoryId !== "global") {
+  // Single authoritative write path: when hub.acknowledgeDecision is available for non-alarm
+  // cards, skip pre-calling input.recordDecision so bridge.decide fires at most once.
+  const usesSingleHubAckPath =
+    card.source !== "alarm" && typeof hub.acknowledgeDecision === "function";
+  if (!deliveryRetryOnly && card.factoryId !== "global" && !usesSingleHubAckPath) {
     try {
       const recorded = await input.recordDecision({
         factoryId: card.factoryId,
@@ -588,6 +592,14 @@ export async function runL2ConfirmationAttempt(input: {
     alarmOnly: card.source === "alarm",
   });
   if (!persistedStale && input.isStale?.() === true) return null;
+
+  if (usesSingleHubAckPath) {
+    synced =
+      outcome.acknowledged &&
+      outcome.feedback?.warning === undefined &&
+      (card.bundle !== undefined || card.source === "mstar_view");
+    syncNote = outcome.feedback?.warning ?? null;
+  }
 
   return {
     chosen,
@@ -3011,11 +3023,21 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     readonly factoryId: string;
     readonly nodeId: string;
     readonly label: string;
+    readonly bundleId?: string;
+    readonly deeplinkPath?: string;
+    readonly planId?: string;
+    readonly file?: string;
+    readonly repoHandle?: string;
   }): Promise<void> => {
     const res = await activePorts().mstarView.open({
       factoryId: input.factoryId,
       nodeId: input.nodeId,
       label: input.label,
+      ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
+      ...(input.deeplinkPath !== undefined ? { deeplinkPath: input.deeplinkPath } : {}),
+      ...(input.planId !== undefined ? { planId: input.planId } : {}),
+      ...(input.file !== undefined ? { file: input.file } : {}),
+      ...(input.repoHandle !== undefined ? { repoHandle: input.repoHandle } : {}),
     });
     if (disposed) return;
     if (!res.ok || res.url === undefined || res.url.trim() === "") {
@@ -3445,9 +3467,30 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           typeof action.params.nodeId === "string"
             ? action.params.nodeId
             : factoryId;
+        const explicitBundleId =
+          typeof action.params.bundleId === "string" && action.params.bundleId.trim() !== ""
+            ? action.params.bundleId.trim()
+            : typeof action.params.bundle === "string" && action.params.bundle.trim() !== ""
+              ? action.params.bundle.trim()
+              : undefined;
+        const explicitDeeplinkPath =
+          typeof action.params.deeplinkPath === "string" && action.params.deeplinkPath.trim() !== ""
+            ? action.params.deeplinkPath.trim()
+            : typeof action.params.path === "string" && action.params.path.trim() !== ""
+              ? action.params.path.trim()
+              : undefined;
+        const explicitLabel =
+          typeof action.params.label === "string" ? action.params.label : undefined;
+        const explicitPlanId =
+          typeof action.params.planId === "string" ? action.params.planId : undefined;
         const matchedNode = findCanvasNodeById(nodeId, factoryId || undefined);
         if (matchedNode !== null) {
-          void handleOpenMStarView(matchedNode)
+          void handleOpenMStarView(matchedNode, {
+            ...(explicitBundleId !== undefined ? { bundleId: explicitBundleId } : {}),
+            ...(explicitDeeplinkPath !== undefined ? { deeplinkPath: explicitDeeplinkPath } : {}),
+            ...(explicitLabel !== undefined ? { label: explicitLabel } : {}),
+            ...(explicitPlanId !== undefined ? { planId: explicitPlanId } : {}),
+          })
             .then(() => {
               if (disposed || props.hub !== hub) return;
               if (inspectorActionNotice() !== null) {
@@ -3464,18 +3507,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           .mstarView.open({
             factoryId,
             nodeId,
-            label:
-              typeof action.params.label === "string"
-                ? action.params.label
-                : undefined,
-            planId:
-              typeof action.params.planId === "string"
-                ? action.params.planId
-                : undefined,
-            deeplinkPath:
-              typeof action.params.path === "string"
-                ? action.params.path
-                : undefined,
+            ...(explicitLabel !== undefined ? { label: explicitLabel } : {}),
+            ...(explicitPlanId !== undefined ? { planId: explicitPlanId } : {}),
+            ...(explicitBundleId !== undefined ? { bundleId: explicitBundleId } : {}),
+            ...(explicitDeeplinkPath !== undefined ? { deeplinkPath: explicitDeeplinkPath } : {}),
           })
           .then((res) => {
             if (disposed || props.hub !== hub) return;
@@ -3597,11 +3632,43 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       });
   };
 
-  const handleOpenMStarView = async (node: CanvasNodeItem): Promise<void> => {
+  const handleOpenMStarView = async (
+    node: CanvasNodeItem,
+    overrides?: {
+      readonly bundleId?: string;
+      readonly deeplinkPath?: string;
+      readonly planId?: string;
+      readonly label?: string;
+    },
+  ): Promise<void> => {
+    const nodeExtras = node as CanvasNodeItem & {
+      readonly bundleId?: string;
+      readonly deeplinkPath?: string;
+    };
+    const matchedActor = sceneIr().actors.find(
+      (item) => item.id === node.id || (node.addr !== "" && item.address === node.addr),
+    );
+    const matchedCard =
+      node.l2CardId !== null ? l2Cards().find((item) => item.id === node.l2CardId) : undefined;
+    const bundleId =
+      overrides?.bundleId ??
+      (typeof nodeExtras.bundleId === "string" && nodeExtras.bundleId.trim() !== ""
+        ? nodeExtras.bundleId.trim()
+        : undefined) ??
+      matchedActor?.bundleId ??
+      matchedCard?.bundle;
+    const deeplinkPath =
+      overrides?.deeplinkPath ??
+      (typeof nodeExtras.deeplinkPath === "string" && nodeExtras.deeplinkPath.trim() !== ""
+        ? nodeExtras.deeplinkPath.trim()
+        : undefined);
     await openMStarViewDeepLink({
       factoryId: node.factoryId,
       nodeId: node.id,
-      label: node.mstarViewLabel ?? node.title,
+      label: overrides?.label ?? node.mstarViewLabel ?? node.title,
+      ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(deeplinkPath !== undefined ? { deeplinkPath } : {}),
+      ...(overrides?.planId !== undefined ? { planId: overrides.planId } : {}),
     });
   };
 
@@ -3611,6 +3678,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     readonly label: string;
     readonly prRef: string;
     readonly previewUrl?: string;
+    readonly bundleId?: string;
+    readonly deeplinkPath?: string;
   }): void => {
     const directUrl = selectPrDirectUrl(input.prRef, input.previewUrl);
     if (directUrl !== null) {
@@ -3621,6 +3690,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       factoryId: input.factoryId || "hub",
       nodeId: input.nodeId,
       label: input.label,
+      ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
+      ...(input.deeplinkPath !== undefined ? { deeplinkPath: input.deeplinkPath } : {}),
     });
   };
 
@@ -3737,12 +3808,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onSelectMemory: (factoryId) => openInspector(factoryId, "mind"),
     onOpenPreview: handleScenePreview,
     onOpenPrLink: (factoryId, prRef, previewUrl) => {
+      const actor = sceneIr().actors.find((item) => item.prRef === prRef);
       handleOpenPrDeepLink({
         factoryId: factoryId || inspectedNode()?.factoryId || "hub",
         nodeId: prRef,
         label: prRef,
         prRef,
         ...(previewUrl !== undefined ? { previewUrl } : {}),
+        ...(actor?.bundleId !== undefined ? { bundleId: actor.bundleId } : {}),
       });
     },
     onTakeOver: handleSceneTakeOver,
@@ -4202,12 +4275,14 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 }}
                 onOpenPrLink={(prRef, previewUrl) => {
                   const node = inspectedNode();
+                  const actor = inspectedActor();
                   handleOpenPrDeepLink({
-                    factoryId: inspectedActor()?.factoryId ?? node?.factoryId ?? "hub",
+                    factoryId: actor?.factoryId ?? node?.factoryId ?? "hub",
                     nodeId: node?.id ?? prRef,
                     label: prRef,
                     prRef,
                     ...(previewUrl !== undefined ? { previewUrl } : {}),
+                    ...(actor?.bundleId !== undefined ? { bundleId: actor.bundleId } : {}),
                   });
                 }}
                 refusalNotice={props.refusalNotice}

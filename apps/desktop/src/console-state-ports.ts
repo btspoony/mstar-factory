@@ -94,6 +94,8 @@ export interface MStarViewOpenRequest {
   readonly label?: string;
   readonly planId?: string;
   readonly deeplinkPath?: string;
+  readonly bundleId?: string;
+  readonly repoHandle?: string;
   readonly file?: string;
 }
 
@@ -106,6 +108,8 @@ export interface MStarViewDecideRequest {
   readonly key?: string;
   readonly revision?: string | number;
   readonly action?: string;
+  readonly kind?: string;
+  readonly supersedes?: string;
   readonly humanConfirmed?: boolean;
   readonly source?: "owner_click";
 }
@@ -473,6 +477,81 @@ export function isFactoryMindConnected(
   }
 }
 
+const MSTAR_DEEPLINK_FORBIDDEN_RE = /[\u0000-\u001f\u007f\s\\?#]/;
+const MSTAR_BUNDLE_ROOTS = ["notes", "iterations", "evidence"] as const;
+
+function nonEmptyTrimmed(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isValidMstarDeeplinkPath(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value === "/") return true;
+  if (value.includes("..") || MSTAR_DEEPLINK_FORBIDDEN_RE.test(value)) return false;
+  const match = /^\/p\/(notes|iterations|evidence)\/(.+)$/.exec(value);
+  return match !== null && match[2]!.replace(/^\/+/, "").length > 0;
+}
+
+function deriveMstarDeeplinkFromBundleId(bundleId: string | undefined): string | undefined {
+  if (bundleId === undefined) return undefined;
+  for (const root of MSTAR_BUNDLE_ROOTS) {
+    const prefix = `${root}:`;
+    if (!bundleId.startsWith(prefix)) continue;
+    const relPath = bundleId.slice(prefix.length).replace(/^\/+/, "");
+    if (relPath.length === 0 || relPath.includes("..") || MSTAR_DEEPLINK_FORBIDDEN_RE.test(relPath)) {
+      return undefined;
+    }
+    return `/p/${root}/${relPath}`;
+  }
+  return undefined;
+}
+
+function matchSnapshotBundleDeeplink(
+  snapshot: unknown,
+  bundleId?: string,
+): { readonly deeplinkPath: string; readonly file?: string } | null {
+  if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) return null;
+  const review = (snapshot as { readonly review?: unknown }).review;
+  if (typeof review !== "object" || review === null || Array.isArray(review)) return null;
+  const bundles = (review as { readonly bundles?: unknown }).bundles;
+  if (!Array.isArray(bundles)) return null;
+  let matched: Record<string, unknown> | undefined;
+  if (bundleId !== undefined) {
+    for (const raw of bundles) {
+      if (typeof raw === "object" && raw !== null && !Array.isArray(raw) && (raw as Record<string, unknown>).bundleId === bundleId) {
+        matched = raw as Record<string, unknown>;
+        break;
+      }
+    }
+  } else {
+    for (const raw of bundles) {
+      if (
+        typeof raw === "object" &&
+        raw !== null &&
+        !Array.isArray(raw) &&
+        typeof (raw as Record<string, unknown>).pendingCount === "number" &&
+        ((raw as Record<string, unknown>).pendingCount as number) > 0
+      ) {
+        matched = raw as Record<string, unknown>;
+        break;
+      }
+    }
+    if (matched === undefined && bundles.length > 0 && typeof bundles[0] === "object" && bundles[0] !== null && !Array.isArray(bundles[0])) {
+      matched = bundles[0] as Record<string, unknown>;
+    }
+  }
+  if (matched === undefined) return null;
+  const matchedBundleId = nonEmptyTrimmed(matched.bundleId) ?? bundleId;
+  const deeplinkPath = isValidMstarDeeplinkPath(matched.deeplinkPath)
+    ? matched.deeplinkPath
+    : deriveMstarDeeplinkFromBundleId(matchedBundleId);
+  if (deeplinkPath === undefined) return null;
+  const file = nonEmptyTrimmed(matched.primaryFile);
+  return { deeplinkPath, ...(file !== undefined ? { file } : {}) };
+}
+
 /**
  * Default V3 UI ports wired to merged Track V2 modules and an optional V1
  * `SingleProcessHub`. Returns honest Chinese status feedback whenever an
@@ -588,26 +667,49 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
     }
   };
 
+  const resolveMstarBridge = (factoryIdValue: string, repoHandle?: string) => {
+    if (hub === null) return null;
+    try {
+      const isolated =
+        typeof hub.getMstarViewBridge === "function"
+          ? hub.getMstarViewBridge(factoryIdValue, repoHandle)
+          : null;
+      return isolated ?? hub.mstarViewBridge ?? null;
+    } catch {
+      return hub.mstarViewBridge ?? null;
+    }
+  };
+
   const mstarView: MStarViewUiPort = {
     async open(request) {
       const target = request.label ?? request.nodeId;
-      const bridge = hub?.mstarViewBridge ?? null;
-      if (bridge === null) {
-        return {
-          ok: false,
-          connected: false,
-          persisted: false,
-          message: `MStar View 后端桥接尚未接入，暂无法在浏览器打开「${target}」。`,
-        };
-      }
       try {
-        const deeplinkPath =
-          request.deeplinkPath ??
-          `/p/${encodeURIComponent(request.factoryId)}/${encodeURIComponent(request.nodeId)}`;
-        const repoHandle = resolveOpenRepoHandle(request.factoryId);
+        const bundleId = nonEmptyTrimmed(request.bundleId);
+        let targetRepoHandle = nonEmptyTrimmed(request.repoHandle) ?? resolveOpenRepoHandle(request.factoryId);
+        let deeplinkPath = isValidMstarDeeplinkPath(request.deeplinkPath)
+          ? request.deeplinkPath
+          : undefined;
+        let file = nonEmptyTrimmed(request.file);
+
+        // Priority 2a: hub-resolved deeplink (also supplies repoHandle/file when available).
+        if (deeplinkPath === undefined && typeof hub?.resolveMstarDeeplink === "function") {
+          try {
+            const resolved = hub.resolveMstarDeeplink(request.factoryId, bundleId);
+            if (resolved !== null && resolved !== undefined) {
+              if (isValidMstarDeeplinkPath(resolved.deeplinkPath)) {
+                deeplinkPath = resolved.deeplinkPath;
+              }
+              if (file === undefined) file = nonEmptyTrimmed(resolved.file);
+              if (targetRepoHandle === undefined) targetRepoHandle = nonEmptyTrimmed(resolved.repoHandle);
+            }
+          } catch {
+            // Fall through to snapshot / bundle derivation / directory root.
+          }
+        }
+
         const hasRepoBindingInfo =
           typeof hub?.listMountedRepos === "function" && typeof hub?.repoBindingFor === "function";
-        if (repoHandle === undefined && hasRepoBindingInfo) {
+        if (targetRepoHandle === undefined && hasRepoBindingInfo) {
           return {
             ok: false,
             connected: true,
@@ -615,10 +717,50 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
             message: `目标工厂未绑定仓库，暂无法打开「${target}」的 MStar View。`,
           };
         }
+
+        const bridge = resolveMstarBridge(request.factoryId, targetRepoHandle);
+        if (bridge === null) {
+          return {
+            ok: false,
+            connected: false,
+            persisted: false,
+            message: `MStar View 后端桥接尚未接入，暂无法在浏览器打开「${target}」。`,
+          };
+        }
+
+        // Priority 2b: factory-isolated bridge snapshot (refresh once when empty).
+        if (deeplinkPath === undefined) {
+          let snapshot: unknown =
+            typeof bridge.lastSnapshot === "function" ? bridge.lastSnapshot() : null;
+          if (snapshot === null && typeof bridge.refresh === "function") {
+            try {
+              const refreshed = await bridge.refresh();
+              if (refreshed.ok) snapshot = refreshed.snapshot;
+            } catch {
+              // Fall through to bundle derivation / directory root.
+            }
+          }
+          const matched = matchSnapshotBundleDeeplink(snapshot, bundleId);
+          if (matched !== null) {
+            deeplinkPath = matched.deeplinkPath;
+            if (file === undefined && matched.file !== undefined) file = matched.file;
+          }
+        }
+
+        // Priority 3: derive `/p/<root>/<relPath>` from exact bundleId.
+        if (deeplinkPath === undefined) {
+          deeplinkPath = deriveMstarDeeplinkFromBundleId(bundleId);
+        }
+
+        // Priority 4: safe directory root (real HTTP 200), never `/p/<factoryId>/<nodeId>`.
+        if (deeplinkPath === undefined) {
+          deeplinkPath = "/";
+        }
+
         const res = await bridge.openNode({
           deeplinkPath,
-          ...(request.file !== undefined ? { file: request.file } : {}),
-          ...(repoHandle !== undefined ? { repoHandle } : {}),
+          ...(file !== undefined ? { file } : {}),
+          ...(targetRepoHandle !== undefined ? { repoHandle: targetRepoHandle } : {}),
         });
         if (!res.ok) {
           return {
@@ -645,7 +787,8 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
       }
     },
     async recordDecision(request) {
-      const bridge = hub?.mstarViewBridge ?? null;
+      const targetRepoHandle = resolveOpenRepoHandle(request.factoryId);
+      const bridge = resolveMstarBridge(request.factoryId, targetRepoHandle);
       if (bridge === null) {
         return {
           ok: false,
@@ -671,13 +814,18 @@ export function createDefaultV3Ports(options: DefaultV3PortsOptions = {}): V3UiP
           message: "该告警暂无精确审阅包（bundleId），选择已记录在当前会话。",
         };
       }
+      const action = request.action ?? request.optionId;
+      const omitOption =
+        request.kind === "lock" || action === "lock-direction" || action === "request-revision";
+      const supersedes = nonEmptyTrimmed(request.supersedes);
       try {
         const res = await bridge.decide({
           bundle: request.bundle,
           key: request.key ?? request.decisionId,
           revision: request.revision ?? "1",
-          action: request.action ?? request.optionId,
-          option: request.optionId,
+          action,
+          ...(!omitOption ? { option: request.optionId } : {}),
+          ...(supersedes !== undefined ? { supersedes } : {}),
           humanConfirmed: true,
           source: "owner_click",
         });

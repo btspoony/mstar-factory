@@ -254,13 +254,13 @@ test("mstarView.open passes the target factory mounted repoHandle to bridge.open
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
   expect((await ports.mstarView.open({ factoryId: "f-beta", nodeId: "n1" })).ok).toBe(true);
-  expect(openCalls[0]).toEqual({ deeplinkPath: "/p/f-beta/n1", repoHandle: "repo_beta" });
+  expect(openCalls[0]).toEqual({ deeplinkPath: "/", repoHandle: "repo_beta" });
   const unbound = await ports.mstarView.open({ factoryId: "f-other", nodeId: "n2" });
   expect(unbound.ok).toBe(false);
   expect(unbound.message).toContain("目标工厂未绑定仓库");
   expect(openCalls).toHaveLength(1);
   expect((await ports.mstarView.open({ factoryId: "f-unbound", nodeId: "n3" })).ok).toBe(true);
-  expect(openCalls[1]).toEqual({ deeplinkPath: "/p/f-unbound/n3", repoHandle: "repo_unbound" });
+  expect(openCalls[1]).toEqual({ deeplinkPath: "/", repoHandle: "repo_unbound" });
 });
 
 test("mstarView.open does not treat a partial hub without repoBindingFor as unbound", async () => {
@@ -274,7 +274,7 @@ test("mstarView.open does not treat a partial hub without repoBindingFor as unbo
           ok: true as const,
           serverKey: "srv_1",
           origin: "http://127.0.0.1:45555",
-          url: "http://127.0.0.1:45555/p/f1/n1",
+          url: "http://127.0.0.1:45555/",
           reused: false,
         };
       },
@@ -283,7 +283,215 @@ test("mstarView.open does not treat a partial hub without repoBindingFor as unbo
 
   const ports = createDefaultV3Ports({ hub: fakeHub });
   expect((await ports.mstarView.open({ factoryId: "f1", nodeId: "n1" })).ok).toBe(true);
-  expect(openCalls).toEqual([{ deeplinkPath: "/p/f1/n1" }]);
+  expect(openCalls).toEqual([{ deeplinkPath: "/" }]);
+});
+
+test("mstarView.open resolves real /p/ deeplinks by priority, uses isolated bridge, and never falls back to /p/<factoryId>/<nodeId>", async () => {
+  const sharedCalls: unknown[] = [];
+  const isolatedCalls: unknown[] = [];
+  const bridgeLookups: unknown[] = [];
+  let refreshCalls = 0;
+  let snapshot: unknown = null;
+
+  const isolatedBridge = {
+    lastSnapshot: () => snapshot,
+    refresh: async () => {
+      refreshCalls += 1;
+      snapshot = {
+        review: {
+          bundles: [
+            {
+              bundleId: "notes:iter-1/plan",
+              pendingCount: 1,
+              deeplinkPath: "/p/notes/iter-1/plan",
+              primaryFile: "summary.md",
+            },
+          ],
+        },
+      };
+      return { ok: true as const, snapshot };
+    },
+    openNode: async (target: unknown) => {
+      isolatedCalls.push(target);
+      return {
+        ok: true as const,
+        serverKey: "srv_iso",
+        origin: "http://127.0.0.1:45556",
+        url: "http://127.0.0.1:45556/p/notes/iter-1/plan",
+        reused: true,
+      };
+    },
+  };
+
+  let resolverResult: { readonly deeplinkPath: string; readonly file?: string; readonly repoHandle?: string } | null = null;
+  const fakeHub = hubOf({
+    getMstarViewBridge: (factoryId: string, repoHandle?: string) => {
+      bridgeLookups.push({ factoryId, repoHandle });
+      return factoryId === "f-iso" ? isolatedBridge : null;
+    },
+    resolveMstarDeeplink: () => resolverResult,
+    mstarViewBridge: {
+      openNode: async (target: unknown) => {
+        sharedCalls.push(target);
+        return {
+          ok: true as const,
+          serverKey: "srv_shared",
+          origin: "http://127.0.0.1:45557",
+          url: "http://127.0.0.1:45557/",
+          reused: false,
+        };
+      },
+    },
+  });
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+
+  // 1) Explicit valid deeplinkPath wins directly.
+  await ports.mstarView.open({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    deeplinkPath: "/p/evidence/run-1/report",
+    repoHandle: "repo_iso",
+  });
+  expect(isolatedCalls.at(-1)).toEqual({
+    deeplinkPath: "/p/evidence/run-1/report",
+    repoHandle: "repo_iso",
+  });
+
+  // 2a) Invalid explicit deeplinkPath is rejected; hub.resolveMstarDeeplink supplies path/file/repoHandle.
+  resolverResult = {
+    deeplinkPath: "/p/iterations/001/direction",
+    file: "direction.md",
+    repoHandle: "repo_from_resolver",
+  };
+  await ports.mstarView.open({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    deeplinkPath: "/p/f-iso/n1",
+  });
+  expect(isolatedCalls.at(-1)).toEqual({
+    deeplinkPath: "/p/iterations/001/direction",
+    file: "direction.md",
+    repoHandle: "repo_from_resolver",
+  });
+
+  // 2b) Resolver miss refreshes empty isolated snapshot once and matches review.bundles.
+  resolverResult = null;
+  await ports.mstarView.open({ factoryId: "f-iso", nodeId: "n1" });
+  expect(refreshCalls).toBe(1);
+  expect(isolatedCalls.at(-1)).toEqual({
+    deeplinkPath: "/p/notes/iter-1/plan",
+    file: "summary.md",
+  });
+
+  // 3) Empty snapshot derives /p/<root>/<relPath> from exact bundleId.
+  snapshot = { review: { bundles: [] } };
+  await ports.mstarView.open({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    bundleId: "evidence:check/pass",
+  });
+  expect(isolatedCalls.at(-1)).toEqual({ deeplinkPath: "/p/evidence/check/pass" });
+
+  // 4) Unmatched bundleId & unsafe deeplinkPath safely fall back to "/".
+  await ports.mstarView.open({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    deeplinkPath: "/p/notes/../secret?x=1",
+    bundleId: "unknown:foo",
+  });
+  expect(isolatedCalls.at(-1)).toEqual({ deeplinkPath: "/" });
+
+  // Shared bridge was never used for isolated factory.
+  expect(sharedCalls).toHaveLength(0);
+  expect(bridgeLookups[0]).toEqual({ factoryId: "f-iso", repoHandle: "repo_iso" });
+  expect(bridgeLookups[1]).toEqual({ factoryId: "f-iso", repoHandle: "repo_from_resolver" });
+});
+
+test("mstarView.recordDecision omits option for lock actions, forwards supersedes, and selects isolated bridge", async () => {
+  const sharedCalls: unknown[] = [];
+  const isolatedCalls: Record<string, unknown>[] = [];
+  const fakeHub = hubOf({
+    listMountedRepos: () => [
+      { repoHandle: "repo_iso", displayName: "iso", defaultBranch: "main", ignoresMstar: true, headCommit: "111" },
+    ],
+    repoBindingFor: (handle: string) => (handle === "repo_iso" ? "f-iso" : null),
+    getMstarViewBridge: (factoryId: string, repoHandle?: string) =>
+      factoryId === "f-iso" && repoHandle === "repo_iso"
+        ? {
+            decide: async (input: Record<string, unknown>) => {
+              isolatedCalls.push(input);
+              return { ok: true as const, data: {} };
+            },
+          }
+        : null,
+    mstarViewBridge: {
+      decide: async (input: unknown) => {
+        sharedCalls.push(input);
+        return { ok: true as const, data: {} };
+      },
+    },
+  });
+
+  const ports = createDefaultV3Ports({ hub: fakeHub });
+
+  // kind: "lock" omits option and forwards supersedes.
+  const lockRes = await ports.mstarView.recordDecision({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    decisionId: "dec-lock",
+    optionId: "lock-direction",
+    bundle: "notes:iter-1/dir",
+    key: "direction",
+    revision: 2,
+    action: "lock-direction",
+    kind: "lock",
+    supersedes: "dec-old-1",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect(lockRes.ok).toBe(true);
+  expect("option" in isolatedCalls[0]!).toBe(false);
+  expect(isolatedCalls[0]).toMatchObject({
+    bundle: "notes:iter-1/dir",
+    key: "direction",
+    revision: 2,
+    action: "lock-direction",
+    supersedes: "dec-old-1",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+
+  // request-revision also omits option even without kind: "lock".
+  await ports.mstarView.recordDecision({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    decisionId: "dec-rev",
+    optionId: "request-revision",
+    bundle: "notes:iter-1/dir",
+    action: "request-revision",
+    supersedes: "   ",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect("option" in isolatedCalls[1]!).toBe(false);
+  expect("supersedes" in isolatedCalls[1]!).toBe(false);
+
+  // Regular decision preserves option.
+  await ports.mstarView.recordDecision({
+    factoryId: "f-iso",
+    nodeId: "n1",
+    decisionId: "dec-opt",
+    optionId: "opt-a",
+    bundle: "notes:iter-1/q1",
+    humanConfirmed: true,
+    source: "owner_click",
+  });
+  expect(isolatedCalls[2]).toMatchObject({
+    action: "opt-a",
+    option: "opt-a",
+  });
+  expect(sharedCalls).toHaveLength(0);
 });
 
 test("hub scope falls back to the in-memory snapshot when hub.hubMind is unavailable", async () => {
