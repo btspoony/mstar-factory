@@ -21,8 +21,8 @@ test("BrandMark mounts in the onboarding left column and at the top of the workb
   const onboardingMark = onboarding.layout("id:onboarding-brand-mark");
   expect(left).not.toBeNull();
   expect(onboardingMark).not.toBeNull();
-  expect(onboardingMark!.width).toBe(36);
-  expect(onboardingMark!.height).toBe(36);
+  expect(onboardingMark!.width).toBe(28);
+  expect(onboardingMark!.height).toBe(28);
   expect(onboardingMark!.x).toBeGreaterThanOrEqual(left!.x);
   expect(onboardingMark!.y).toBeGreaterThanOrEqual(left!.y);
   expect(onboardingMark!.y).toBeLessThan(onboarding.layout("id:factory-frame")!.y);

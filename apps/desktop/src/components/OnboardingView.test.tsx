@@ -10,8 +10,8 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   const list = app.layout("id:onboarding-list");
   expect(left).not.toBeNull();
   expect(list).not.toBeNull();
-  expect(left!.width).toBe(400);
-  expect(list!.width).toBe(400);
+  expect(left!.width).toBe(392);
+  expect(list!.width).toBe(408);
   expect(list!.x).toBeGreaterThan(left!.x);
   expect(app.layout("id:factory-scene")).toMatchObject({ width: 360, height: 142 });
 
@@ -38,11 +38,13 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(dsh).not.toBeNull();
   expect(claude!.y).toBe(dsh!.y);
   expect(dsh!.x).toBeGreaterThan(claude!.x);
+  expect(Math.abs(dsh!.width - claude!.width)).toBeLessThan(1);
   expect(opencode).not.toBeNull();
   expect(Math.abs(opencode!.width - dsh!.width)).toBeLessThan(1);
   expect(opencode!.x).toBe(claude!.x);
   expect(codex).not.toBeNull();
   expect(Math.abs(codex!.width - claude!.width)).toBeLessThan(1);
+  expect(codex!.x).toBe(claude!.x);
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
 });
 

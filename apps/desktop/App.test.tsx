@@ -267,11 +267,13 @@ test("a probe write failure stays on onboarding with a Chinese error and retries
   await app.press("id:onboarding-rescan");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.shows("id:guide-action-failure"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:onboarding-primary")?.label === "重试保存", { timeout: 15000 });
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:hub-settings")).toBe(false);
-  expect(app.texts("id:guide-action-failure").join("")).toContain("无法保存偏好设置");
-  await app.press("id:guide-action");
+  expect(app.shows("id:guide-action")).toBe(false);
+  expect(app.texts().join("\n")).toContain("无法保存偏好设置");
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ label: "重试保存", disabled: false });
+  await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:hub-settings"), { timeout: 15000 });
 });
 

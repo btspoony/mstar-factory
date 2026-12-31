@@ -65,8 +65,10 @@ const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
 
 const MAX_PARALLEL_PROBES = 2;
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
+// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
+const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
 // Matches the card box so the odd trailing cell shares the two-column width exactly.
-const GRID_PLACEHOLDER = "min-h-[64px] min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong px-2.5 py-2";
+const GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
 
 function rowsFromDiscovery(discovery: AgentsHubDiscoveryView): SwitcherRow[] {
   const agentic = new Set(
@@ -268,23 +270,24 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         accessibilityState={{ selected }}
         disabled={applying()}
         onPress={() => selectRow(row)}
-        class={`min-h-[64px] min-w-0 flex-1 flex-col justify-center gap-1.5 rounded-(--radius-sm) border px-2.5 py-2 ${focusRing} ${
+        style={GRID_CELL}
+        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${focusRing} ${
           selected ? "border-accent bg-bubble" : "border-edge-strong bg-surface-raised"
         }`}
       >
-        <View class="min-w-0 flex-row items-center gap-2">
+        <View class="min-w-0 flex-row items-center gap-1.5">
           <EngineBadgeMark entry={row.entry} size={20} />
           <Text
-            style={{ numberOfLines: 1, textOverflow: "ellipsis", letterSpacing: -0.2 }}
+            style={{ fontSize: 14, letterSpacing: -0.2 }}
             class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${selected ? "text-accent" : "text-ink"}`}
           >
             {agentName(row.entry)}
           </Text>
         </View>
-        <View class="min-w-0 flex-row items-center gap-1.5">
+        <View class="min-w-0 flex-row items-center gap-1">
           {protocol.length > 0 ? (
             <Text
-              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+              style={{ fontSize: 11 }}
               class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
             >
               {protocol}
@@ -315,7 +318,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         {pairRows(items).map((pair) => (
           <View class="flex-row gap-2">
             {pair.map((row) => card(row))}
-            {pair.length === 1 ? <View class={GRID_PLACEHOLDER} style={{ opacity: 0 }} /> : null}
+            {pair.length === 1 ? <View class={GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
           </View>
         ))}
       </View>
@@ -378,7 +381,6 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         <View class="min-w-0 flex-row items-center gap-2">
           <EngineBadgeMark entry={row.entry} size={20} />
           <Text
-            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
             class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
           >
             {agentName(row.entry)}
@@ -421,12 +423,12 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         >
           <View
             testID="engine-switcher-left"
-            class="w-[400px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
+            class="w-[392px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
           >
-            <View class="shrink-0 items-center px-5 pt-3 pb-1">
+            <View class="shrink-0 items-center px-4 pt-3 pb-1">
               <FactoryScene stage={2} lit />
             </View>
-            <View class="shrink-0 flex-row items-center gap-2 border-b border-edge px-5 pt-2 pb-2">
+            <View class="shrink-0 flex-row items-center gap-2 border-b border-edge px-4 pt-2 pb-2">
               <Button
                 testID="engine-switcher-back"
                 accessibilityLabel="返回设置"
@@ -445,7 +447,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
             <Scroll
               testID="engine-switcher-detail-scroll"
               class="min-h-0 flex-1"
-              contentClass="gap-2 px-5 pt-3 pb-2"
+              contentClass="gap-2 px-4 pt-3 pb-2"
             >
               <View class="gap-1">
                 <Text
@@ -460,7 +462,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               </View>
               {selectedRow() !== null ? selectedDetail(selectedRow()!) : null}
             </Scroll>
-            <View class="shrink-0 gap-1.5 border-t border-edge px-5 pt-2 pb-3">
+            <View class="shrink-0 gap-1.5 border-t border-edge px-4 pt-2 pb-3">
               <Text
                 style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
                 class="text-(length:--text-label) text-ink-dim"
@@ -510,7 +512,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                 </View>
               </View>
             ) : (
-              <Scroll testID="engine-switcher-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-4 pt-3 pb-3">
+              <Scroll testID="engine-switcher-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 pt-3 pb-3">
                 {catalogOpen() ? (
                   <View class="gap-2">
                     <View class="flex-row items-center justify-between gap-2">

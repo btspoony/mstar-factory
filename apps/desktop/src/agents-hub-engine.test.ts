@@ -938,11 +938,11 @@ test("an async setup write failure keeps the page, exposes a Chinese error and r
   expect(failed.finished).toBe(false);
   expect(failed.selectedEngineId).toBe("claude");
   expect(failed.guide?.title).toContain("无法保存偏好设置");
-  expect(failed.guide?.action?.label).toBe("重试进入工厂");
-  expect(failed.guide?.action?.failure).toContain("无法保存偏好设置");
-  expect(failed.primaryAction).toMatchObject({ label: "进入工厂", enabled: true });
+  expect(failed.guide?.action).toBeUndefined();
+  expect(failed.guide?.steps.map((step) => step.detail).join("\n")).toContain("重试保存");
+  expect(failed.primaryAction).toMatchObject({ label: "重试保存", enabled: true });
 
-  failed.guide?.action?.run();
+  failed.primaryAction?.run();
   await settle();
   expect(attempts).toBe(2);
   expect(journey.state()).toMatchObject({ finished: true, selectedEngineId: "claude" });
@@ -964,9 +964,10 @@ test("a rejected setup write keeps the page and offers retry", async () => {
   journey.state().primaryAction?.run();
   await settle();
   expect(journey.state().finished).toBe(false);
-  expect(journey.state().guide?.action?.failure).toContain("无法保存偏好设置");
+  expect(journey.state().guide?.title).toContain("无法保存偏好设置");
+  expect(journey.state().primaryAction).toMatchObject({ label: "重试保存", enabled: true });
 
-  journey.state().guide?.action?.run();
+  journey.state().primaryAction?.run();
   await settle();
   expect(journey.state().finished).toBe(true);
 });

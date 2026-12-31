@@ -434,14 +434,8 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
                 title: "无法保存偏好设置",
                 steps: [
                   { detail: "驱动引擎已就绪，但偏好设置未能写入本机。" },
-                  { detail: "请确认磁盘空间与写入权限后点击“重试进入工厂”。" },
+                  { detail: "请确认磁盘空间与写入权限后点击“重试保存”。" },
                 ],
-                action: {
-                  label: "重试进入工厂",
-                  run: enterFactory,
-                  busy: entering,
-                  failure: persistenceError,
-                },
               }
             : null;
         const guide = busy || finished ? null
@@ -450,7 +444,11 @@ export function createAgentsHubEngine(options: AgentsHubEngineOptions = {}): Fac
             : phase === "ready" && selected && needsAttentionState(selected.state)
               ? recoveryGuide(selected.entry, selected.state, recheckSelected, selected.trustReason) : null);
         const primaryAction: FactoryAction | null = finished ? null
-          : { label: "进入工厂", run: enterFactory, enabled: ready && !entering };
+          : {
+              label: persistenceError !== null && phase === "ready" && ready ? "重试保存" : "进入工厂",
+              run: enterFactory,
+              enabled: ready && !entering,
+            };
         const secondaryAction: FactoryAction | null = finished ? null
           : phase === "checking" ? { label: "停止检查", run: stop } : { label: "重新扫描", run: rescan };
         return {

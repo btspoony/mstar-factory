@@ -272,13 +272,15 @@ test("a failed preference write keeps onboarding with a Chinese error and retrie
   await app.waitUntil(() => app.shows("id:onboarding"), { timeout: 15000 });
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   await app.press("id:onboarding-primary");
-  await app.waitUntil(() => app.shows("id:guide-action-failure"), { timeout: 15000 });
+  await app.waitUntil(() => app.accessibility("id:onboarding-primary")?.label === "重试保存", { timeout: 15000 });
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:foreman-console")).toBe(false);
-  expect(app.texts("id:guide-action-failure").join("")).toContain("无法保存偏好设置");
+  expect(app.shows("id:guide-action")).toBe(false);
+  expect(app.texts().join("\n")).toContain("无法保存偏好设置");
+  expect(app.accessibility("id:onboarding-primary")).toMatchObject({ label: "重试保存", disabled: false });
   expect(app.storage()[PREFS_STORAGE_KEY]).toBeUndefined();
 
-  await app.press("id:guide-action");
+  await app.press("id:onboarding-primary");
   await app.waitUntil(() => app.shows("id:foreman-console"), { timeout: 15000 });
   expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
     selectedEngineId: "claude",

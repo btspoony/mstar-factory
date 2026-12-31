@@ -37,8 +37,10 @@ const ONBOARDING_PANEL = "bg-chrome-bg";
 const ONBOARDING_LIST = "bg-surface";
 const ONBOARDING_CARD = "rounded-(--radius-sm) border border-edge-strong bg-surface-raised";
 const ONBOARDING_FOCUS = "focus-visible:ring-2 focus-visible:ring-focus";
+// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
+const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
 // Matches the card box so the odd trailing cell shares the two-column width exactly.
-const ONBOARDING_GRID_PLACEHOLDER = "min-h-[64px] min-w-0 flex-1 rounded-(--radius-sm) border border-edge-strong px-2.5 py-2";
+const ONBOARDING_GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
 
 const STAGES: readonly { readonly index: 0 | 1; readonly label: string }[] = [
   { index: 0, label: "选择驱动引擎" },
@@ -293,23 +295,24 @@ export function OnboardingView(props: OnboardingViewProps) {
         accessibilityLabel={`${choice.label}：${choice.status}`}
         accessibilityState={{ selected: choice.selected }}
         onPress={choice.select}
-        class={`min-h-[64px] min-w-0 flex-1 flex-col justify-center gap-1.5 border px-2.5 py-2 rounded-(--radius-sm) ${ONBOARDING_FOCUS} ${
+        style={GRID_CELL}
+        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${ONBOARDING_FOCUS} ${
           choice.selected ? "border-accent bg-bubble" : "border-edge-strong bg-surface-raised"
         }`}
       >
-        <View class="min-w-0 flex-row items-center gap-2">
+        <View class="min-w-0 flex-row items-center gap-1.5">
           <EngineBadgeMark entry={choice.id} size={20} />
           <Text
-            style={{ numberOfLines: 1, textOverflow: "ellipsis", letterSpacing: -0.2 }}
+            style={{ fontSize: 14, letterSpacing: -0.2 }}
             class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
           >
             {choice.label}
           </Text>
         </View>
-        <View class="min-w-0 flex-row items-center gap-1.5">
+        <View class="min-w-0 flex-row items-center gap-1">
           {protocol.length > 0 ? (
             <Text
-              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+              style={{ fontSize: 11 }}
               class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
             >
               {protocol}
@@ -328,20 +331,21 @@ export function OnboardingView(props: OnboardingViewProps) {
   const curatedCard = (item: FactoryCatalogItem) => (
     <View
       testID={`curated-${item.id}`}
-      class="min-h-[64px] min-w-0 flex-1 flex-col justify-center gap-1.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-2"
+      style={GRID_CELL}
+      class="min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2 py-2"
     >
-      <View class="min-w-0 flex-row items-center gap-2">
+      <View class="min-w-0 flex-row items-center gap-1.5">
         <EngineBadgeMark entry={item.id} size={20} />
         <Text
-          style={{ numberOfLines: 1, textOverflow: "ellipsis", letterSpacing: -0.2 }}
+          style={{ fontSize: 14, letterSpacing: -0.2 }}
           class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
         >
           {item.label}
         </Text>
       </View>
-      <View class="min-w-0 flex-row items-center gap-1.5">
+      <View class="min-w-0 flex-row items-center gap-1">
         <Text
-          style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+          style={{ fontSize: 11 }}
           class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
         >
           {item.transportLabel}
@@ -370,7 +374,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         {pairRows(items).map((row) => (
           <View class="flex-row gap-2">
             {row.map((choice) => engineCard(choice))}
-            {row.length === 1 ? <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ opacity: 0 }} /> : null}
+            {row.length === 1 ? <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
           </View>
         ))}
       </View>
@@ -406,9 +410,9 @@ export function OnboardingView(props: OnboardingViewProps) {
     <View testID="onboarding" class={`h-full w-full flex-row font-sans ${ONBOARDING_PANEL}`}>
       <View
         testID="onboarding-left"
-        class="w-[400px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
+        class="w-[392px] shrink-0 flex-col border-r border-edge bg-chrome-bg"
       >
-        <View class="shrink-0 flex-row items-center gap-2.5 px-5 pt-3 pb-1">
+        <View class="shrink-0 flex-row items-center gap-2.5 px-4 pt-3 pb-1">
           <BrandMark size={28} testID="onboarding-brand-mark" />
           <Text
             testID="onboarding-title"
@@ -418,13 +422,13 @@ export function OnboardingView(props: OnboardingViewProps) {
             {current().title}
           </Text>
         </View>
-        <View class="shrink-0 items-center px-5 pt-2 pb-1">
+        <View class="shrink-0 items-center px-4 pt-2 pb-1">
           <FactoryScene stage={current().stage} lit={current().litFactory} />
         </View>
         <View
           testID="onboarding-stages"
           accessibilityLabel="设置步骤"
-          class="shrink-0 flex-row items-center justify-center gap-2 px-5 pb-2"
+          class="shrink-0 flex-row items-center justify-center gap-2 px-4 pb-2"
         >
           {STAGES.map((item, position) => {
             const active = stepOf(current().stage) === item.index;
@@ -459,7 +463,7 @@ export function OnboardingView(props: OnboardingViewProps) {
             );
           })}
         </View>
-        <Scroll testID="onboarding-scroll" class="min-h-0 flex-1" contentClass="gap-2 px-5 pt-1 pb-3">
+        <Scroll testID="onboarding-scroll" class="min-h-0 flex-1" contentClass="gap-2 px-4 pt-1 pb-3">
           {current().busy ? (
             <View
               testID="scanning-row"
@@ -476,7 +480,6 @@ export function OnboardingView(props: OnboardingViewProps) {
                 <EngineBadgeMark entry={selectedChoice()!.id} size={20} />
                 <Text
                   testID="onboarding-selected"
-                  style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
                   class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
                 >
                   {selectedChoice()!.label}
@@ -499,7 +502,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         {current().primaryAction || current().secondaryAction ? (
           <View
             testID="onboarding-actions"
-            class="shrink-0 flex-row items-center justify-between gap-2 px-5 pt-2 pb-3"
+            class="shrink-0 flex-row items-center justify-between gap-2 px-4 pt-2 pb-3"
           >
             <Text
               testID="onboarding-persistence-hint"
@@ -542,7 +545,7 @@ export function OnboardingView(props: OnboardingViewProps) {
           </View>
         ) : (
           <>
-            <Scroll testID="onboarding-list-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-4 pt-3 pb-2">
+            <Scroll testID="onboarding-list-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 pt-3 pb-2">
               {catalogOpen() ? (
                 <View class="gap-2">
                   <View class="flex-row items-center justify-between gap-2">
@@ -616,7 +619,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                     {pairRows(current().curated).map((row) => (
                       <View class="flex-row gap-2">
                         {row.map((item) => curatedCard(item))}
-                        {row.length === 1 ? <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ opacity: 0 }} /> : null}
+                        {row.length === 1 ? <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} /> : null}
                       </View>
                     ))}
                   </View>
@@ -628,7 +631,7 @@ export function OnboardingView(props: OnboardingViewProps) {
               )}
             </Scroll>
             {current().catalog.length > 0 ? (
-              <View class="shrink-0 px-4 pt-1 pb-3">{catalogToggle()}</View>
+              <View class="shrink-0 px-3 pt-1 pb-3">{catalogToggle()}</View>
             ) : null}
           </>
         )}
