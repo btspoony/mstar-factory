@@ -182,12 +182,40 @@ test("workbench shell renders slim topbar, 56px rail, canvas stage, collapsible 
   expect(app.shows("id:toggle-hub-btn")).toBe(true);
   expect(app.shows("id:detail-mode-toggle")).toBe(true);
   expect(app.shows("id:new-factory")).toBe(true);
+  expect(app.texts("id:new-factory").join("")).toContain("+ 新建项目");
+  expect(app.texts().filter((text) => text === "+ 新建项目")).toHaveLength(1);
+  expect(app.shows("id:scene-create-factory")).toBe(false);
   expect(app.shows("id:nav-tab-canvas")).toBe(false);
   expect(app.texts()).toContain("全局画布");
-  expect(app.texts()).toContain("+ 新建产线");
   expect(app.texts()).toContain("小星");
+  expect(app.texts()).toContain("你好，我是小星");
+  expect(app.texts().join("\n")).not.toContain("+ 新建产线");
+  expect(app.texts().join("\n")).not.toContain("+ 新建工厂");
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   expect(app.texts("id:workbench-statusbar").join("\n")).toContain("值守中");
+  // Zero-project cold start: calm launchpad instead of empty HUDs, zero counts, and duplicate CTAs.
+  const launchpad = app.texts("id:scene-empty").join("\n");
+  expect(launchpad).toContain("从第一个项目开始");
+  expect(launchpad).toContain("把目标和团队放在一起，随时看见进展。");
+  for (const id of ["scene-minimap", "scene-minimap-hud", "scene-top-bar-hud", "scene-bottom-right-hud", "scene-loc-filters", "scene-zoom-readout"]) {
+    expect(app.count(`id:${id}`)).toBe(0);
+  }
+  for (const zero of ["0 项需关注", "已过滤 0 条播报", "0 项待拍板"]) {
+    expect(app.texts().join("\n")).not.toContain(zero);
+  }
+  expect(app.shows("id:statusbar-counts")).toBe(false);
+  // Empty data keeps the assistant single-layer header and drops zero counts and the blue summary card.
+  const hubPanel = app.layout("id:hub-assistant-panel")!;
+  const hubStream = app.layout("id:hub-assistant-stream")!;
+  expect(hubStream.y - hubPanel.y).toBeLessThanOrEqual(72);
+  expect(app.shows("id:l2-pending-count")).toBe(false);
+  expect(app.shows("id:zero-llm-gate-pill")).toBe(false);
+  expect(app.shows("id:hub-snapshot-global-summary")).toBe(false);
+  const hubText = app.texts("id:hub-assistant-panel").join("\n");
+  for (const zero of ["0 件事等你拿主意", "0 条进展简报", "0 条线在推进", "0 件等你拿主意", "0 条新经验待点头"]) {
+    expect(hubText).not.toContain(zero);
+  }
+  expect(hubText).toContain("你好，我是小星");
   expectLayer1NoJargon(app.texts());
   expectCleanCopy(app.texts());
 
@@ -211,6 +239,19 @@ test("workbench shell renders slim topbar, 56px rail, canvas stage, collapsible 
   await app.press("id:context-modal-close");
   await app.waitUntil(() => !app.shows("id:context-handoff-modal"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("settingsOpen routes to in-shell settings instead of full-screen ReadinessHull", async () => {
+  const app = await openWide();
+  await app.press("id:engine-alert-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:workbench-rail")).toBe(true);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.shows("id:settings-view")).toBe(false);
+  expect(app.shows("id:hub-scroll")).toBe(false);
+  expect(app.shows("id:appearance-settings")).toBe(false);
+  expect(app.texts("id:console-header-title")).toEqual(["偏好设置"]);
+  expect(app.accessibility("id:rail-item-settings")).toMatchObject({ selected: true });
 });
 
 test("detail-mode-toggle expands Layer 2 expert fields smoothly and collapses back", async () => {
@@ -340,6 +381,10 @@ test("module rail routes team, list, memory, settings and canvas views with boss
 
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:workbench-rail")).toBe(true);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.shows("id:settings-view")).toBe(false);
+  expect(app.shows("id:hub-scroll")).toBe(false);
   expect(app.shows("id:settings-persona-card")).toBe(true);
   expect(app.shows("id:settings-hc-label-sync")).toBe(true);
   expect(app.shows("id:settings-engine-card")).toBe(true);
@@ -368,6 +413,13 @@ test("module rail routes team, list, memory, settings and canvas views with boss
 
 test("create factory flow updates SceneRenderer actors and memory card, and memory opens drawer", async () => {
   const app = await openWide();
+  await app.press("id:new-factory");
+  await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
+  // Esc dismisses the inline create bar without creating a project.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:new-factory-input"), { timeout: 10000 });
+  expect(app.shows("id:scene-empty")).toBe(true);
+
   await app.press("id:new-factory");
   await app.waitUntil(() => app.shows("id:new-factory-input"), { timeout: 10000 });
   await app.paste("id:new-factory-input", { text: "不会保留" });
@@ -525,7 +577,7 @@ test("rejected cancelTurn surfaces failure notice and keeps stop button availabl
   expectCleanCopy(app.texts());
 });
 
-test("node brief drawer slides over canvas right edge without leaving canvas, Escape closes modal before drawer, and Mind tab uses boss copy", async () => {
+test("node brief drawer docks non-occluding at 372px without covering the canvas HUD, Escape closes modal before drawer, and Mind tab uses boss copy", async () => {
   const app = await openWide();
   await createFactoryWithActor(app, "抽屉工厂");
   const stageBefore = app.layout("id:scene-stage-pane");
@@ -544,10 +596,14 @@ test("node brief drawer slides over canvas right edge without leaving canvas, Es
   expect(canvasBox).not.toBeNull();
   expect(drawerBox).not.toBeNull();
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
-  expect(canvasBox!.width).toBe(stageBefore!.width);
-  expect(drawerBox!.x).toBeGreaterThan(canvasBox!.x);
-  expect(drawerBox!.x + drawerBox!.width).toBeLessThanOrEqual(canvasBox!.x + canvasBox!.width + 2);
-  expect(drawerBox!.width).toBeGreaterThanOrEqual(350);
+  // Docked side panel: 372px, the canvas yields space instead of being covered, and the HUD stays clear.
+  expect(drawerBox!.width).toBeCloseTo(372, 0);
+  expect(canvasBox!.width).toBeLessThan(stageBefore!.width - 300);
+  expect(drawerBox!.x).toBeGreaterThanOrEqual(canvasBox!.x + canvasBox!.width - 2);
+  expect(drawerBox!.x + drawerBox!.width).toBeLessThanOrEqual(stageBefore!.x + stageBefore!.width + 2);
+  const hudBox = app.layout("id:scene-bottom-right-hud");
+  expect(hudBox).not.toBeNull();
+  expect(hudBox!.x + hudBox!.width).toBeLessThanOrEqual(drawerBox!.x + 1);
 
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"), { timeout: 10000 });
@@ -565,18 +621,67 @@ test("node brief drawer slides over canvas right edge without leaving canvas, Es
   expect(app.texts()).toContain("新经验等你点头（0 条待确认）");
   expect(app.texts()).toContain("全部记住（0）");
   expect(app.enabled("id:mind-absorb-all")).toBe(false);
-  await app.press("id:mind-footer-close");
+  // Bottom exit action is shared across tabs; the third duplicate close control is gone.
+  expect(app.count("id:mind-footer-close")).toBe(0);
+  expect(app.shows("id:inspector-footer-close")).toBe(true);
+  await app.press("id:inspector-footer-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
   expectCleanCopy(app.texts());
 });
 
-test("model drawer, ReadinessHull settings, engine switcher, repo and node drawer open and close cleanly without legacy Worker button", async () => {
+test("double Esc closes the Level 1 brief drawer first and only then returns to Level 0", async () => {
+  const app = await openWide();
+  await createFactoryWithActor(app, "双Esc工厂");
+  await enterActorSubCanvas(app, "factory-1:wk-1");
+  await app.waitUntil(
+    () => app.shows("id:scene-subcanvas-breadcrumb") && (app.accessibility("id:scene-dashboard")?.value ?? "").includes("level=1"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:scene-actor-select-factory-1:wk-1");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("level=1");
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  // First Esc only closes the brief; the sub-canvas stays open.
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("level=1");
+  expect(app.shows("id:scene-subcanvas-breadcrumb")).toBe(true);
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(
+    () => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0,
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("level=0");
+});
+
+test("pet rail entry links petVisible and the popover state and closes on Esc", async () => {
+  const app = await openWide();
+  expect(app.texts("id:probe-pet-visible").join("")).toBe("petVisible:true");
+
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.texts("id:pet-popover-window-state").join("")).toContain("显示中");
+  await app.press("id:pet-popover-toggle");
+  await app.waitUntil(() => app.texts("id:probe-pet-visible").join("") === "petVisible:false", { timeout: 10000 });
+  expect(app.texts("id:pet-popover-window-state").join("")).toContain("已隐藏");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.accessibility("id:rail-item-pet")).toMatchObject({ selected: false });
+});
+
+test("model drawer, in-shell settings, engine switcher, repo and node drawer open and close cleanly without legacy Worker button", async () => {
   const app = await openWide();
   expect(app.shows("id:engine-alert")).toBe(true);
 
   await app.press("id:detail-mode-toggle");
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:settings-open-model"), { timeout: 10000 });
+  expect(app.shows("id:workbench-rail")).toBe(true);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  // The bottom-bar standalone full-screen settings entry is gone.
+  expect(app.count("id:console-settings")).toBe(0);
   await app.press("id:settings-open-model");
   await app.waitUntil(() => app.shows("id:model-drawer"), { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:model-option-openai-gpt-5.2-mini"), { timeout: 10000 });
@@ -585,17 +690,18 @@ test("model drawer, ReadinessHull settings, engine switcher, repo and node drawe
   await app.waitUntil(() => !app.shows("id:model-drawer"), { timeout: 10000 });
   expect(app.texts("id:settings-model-summary")).toEqual(["Claude Code · gpt-5.2-mini"]);
 
-  await app.press("id:console-settings");
-  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
   await app.press("id:settings-change-engine");
   await app.waitUntil(() => app.shows("id:engine-switcher-row-dsh"), { timeout: 10000 });
   await app.press("id:engine-switcher-row-dsh");
   await app.waitUntil(() => app.enabled("id:engine-switcher-apply"), { timeout: 10000 });
   await app.press("id:engine-switcher-apply");
   await app.waitUntil(() => !app.shows("id:engine-switcher"), { timeout: 10000 });
-  expect(app.texts()).toContain("DeepSeek Harness · 默认模型");
-  await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("DeepSeek Harness · 默认模型"), { timeout: 10000 });
+  // Still inside the workbench shell; no full-screen ReadinessHull takeover.
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.shows("id:appearance-settings")).toBe(false);
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => app.shows("id:scene-dashboard") && app.shows("id:workbench-topbar"), { timeout: 10000 });
   if (app.accessibility("id:detail-mode-toggle")?.expanded) {
     await app.press("id:detail-mode-toggle");
     await app.waitUntil(() => !app.accessibility("id:detail-mode-toggle")?.expanded, { timeout: 10000 });
@@ -890,7 +996,8 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
   expect(app.texts()).toContain("正在连接团队……");
   expectLayer1NoJargon(app.texts());
-  await app.press("id:console-settings");
+  expect(app.count("id:console-settings")).toBe(0);
+  await app.press("id:engine-alert-settings");
   await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
   expect(app.texts()).toContain("当前工作方式尚未就绪，暂时无法打开设置，请连接成功后再试。");
   expectLayer1NoJargon(app.texts());
@@ -910,10 +1017,11 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => app.texts().includes("当前工作方式未通过信任校验，请在偏好设置中完成信任后重新扫描。"), { timeout: 10000 });
 
-  await app.press("id:console-settings");
-  await app.waitUntil(() => app.shows("id:appearance-settings"), { timeout: 10000 });
-  await app.press("id:settings-back");
-  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 10000 });
+  await app.press("id:engine-alert-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.shows("id:appearance-settings")).toBe(false);
+  expect(app.shows("id:settings-view")).toBe(false);
 });
 
 test("node mind tab cross-project adopt previews read-only and adopts explicitly through mindcore ports", async () => {
@@ -997,7 +1105,7 @@ test("scene snapshot decision counts on rail badge and status bar without fabric
 
   await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 10000 });
   expect(app.texts("id:rail-badge-canvas")).toEqual(["1"]);
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.count("id:scene-decision-section")).toBe(0);
   expect(app.count("id:scene-decision-dec-snapshot-1")).toBe(0);
 
@@ -1100,16 +1208,18 @@ test("hub mind candidates hydrate from scene snapshot and promote or absorb pers
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
 });
 
-test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom context, and list inspect still works", async () => {
+test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom context, and list inspect keeps list with side preview", async () => {
   const app = await openWide();
   await createFactoryViaUi(app, "驻留画布工厂");
   await app.waitUntil(() => app.shows("id:scene-actor-select-factory-1:wk-1"), { timeout: 10000 });
   expect(app.shows("id:scene-factory-strip")).toBe(false);
   expect(app.shows("id:scene-footer-bar")).toBe(false);
+  expect(app.count("id:statusbar-zoom")).toBe(0);
 
   await app.wheel("id:scene-canvas-viewport", { y: -100 });
-  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] !== "100%", { timeout: 10000 });
-  const zoomAfterWheel = app.texts("id:statusbar-zoom")[0];
+  await app.waitUntil(() => app.texts("id:scene-zoom-readout")[0] !== "100%", { timeout: 10000 });
+  const zoomAfterWheel = app.texts("id:scene-zoom-readout")[0];
+  expect(app.count("id:scene-zoom-readout")).toBe(1);
   const dashboardBefore = app.layout("id:scene-dashboard");
   expect(dashboardBefore).not.toBeNull();
 
@@ -1118,15 +1228,15 @@ test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.layout("id:scene-dashboard")?.width).toBe(dashboardBefore!.width);
-  expect(app.texts("id:statusbar-zoom")[0]).toBe(zoomAfterWheel);
+  expect(app.texts("id:scene-zoom-readout")[0]).toBe(zoomAfterWheel);
 
   await app.press("id:scene-memory-select-factory-1");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   expect(app.shows("id:scene-dashboard")).toBe(true);
   expect(app.shows("id:memory-scope-all")).toBe(false);
-  expect(app.layout("id:scene-dashboard")?.width).toBe(dashboardBefore!.width);
-  expect(app.texts("id:statusbar-zoom")[0]).toBe(zoomAfterWheel);
+  expect(app.layout("id:scene-dashboard")!.width).toBeLessThan(dashboardBefore!.width);
+  expect(app.texts("id:scene-zoom-readout")[0]).toBe(zoomAfterWheel);
 
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
@@ -1137,33 +1247,44 @@ test("R-CANVAS-STAY: canvas memory card and node clicks stay on canvas with zoom
   expect(app.shows("id:brief-identity")).toBe(true);
   expect(app.shows("id:memory-panel-drawer")).toBe(false);
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
-  expect(app.texts("id:statusbar-zoom")[0]).toBe(zoomAfterWheel);
+  expect(app.texts("id:scene-zoom-readout")[0]).toBe(zoomAfterWheel);
 
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.layout("id:scene-dashboard")?.width).toBe(dashboardBefore!.width);
   await app.press("id:rail-item-list");
   await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
   await app.press("id:list-inspect-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:brief-identity"), { timeout: 10000 });
-  expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
+  // List inspect opens the right-side preview and stays in the list view (no forced canvas jump).
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
+  expect(app.shows("id:list-fallback-view")).toBe(true);
+  expect(app.shows("id:node-inspector-drawer")).toBe(true);
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
+  expect(app.shows("id:list-fallback-view")).toBe(true);
 
-  await app.press("id:rail-item-list");
-  await app.waitUntil(() => app.shows("id:list-fallback-view"), { timeout: 10000 });
   await app.press("id:list-mind-factory-1:wk-1");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   expect(app.shows("id:node-inspector-drawer")).toBe(true);
+  expect(app.texts("id:console-header-title")).toEqual(["清单视图"]);
+  expect(app.shows("id:list-fallback-view")).toBe(true);
   expectCleanCopy(app.texts());
 
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await app.press("id:rail-item-canvas");
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
   await app.press("id:scene-reset-canvas");
-  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === "100%", { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:scene-zoom-readout")[0] === "100%", { timeout: 10000 });
   await app.press("id:scene-zoom-in");
-  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === "112%", { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:scene-zoom-readout")[0] === "112%", { timeout: 10000 });
   await app.press("id:scene-fit-canvas");
-  await app.waitUntil(() => app.texts("id:statusbar-zoom")[0] === app.texts("id:scene-zoom-readout")[0], { timeout: 10000 });
+  await app.waitUntil(() => {
+    const readout = app.texts("id:scene-zoom-readout")[0] ?? "";
+    return readout.endsWith("%") && Number.parseInt(readout, 10) <= 100;
+  }, { timeout: 10000 });
 });
 
 test("reconcilePendingHandbacks keeps a non-taking-over petCue while clearing pending handback", async () => {
@@ -1342,8 +1463,13 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   await app.press("id:scene-subteam-pill-p2-orche");
   await app.waitUntil(() => app.shows("id:scene-subcanvas-stage") && app.shows("id:scene-memory-select-factory-1"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("移动端配色核对");
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
+
+  // Exactly one attention filter remains in the topbar; the canvas HUD no longer duplicates it.
+  expect(app.shows("id:attention-locate")).toBe(true);
+  expect(app.count("id:scene-toggle-attention")).toBe(0);
+  expect(app.count("id:console-attention-bar")).toBe(0);
 
   // Right resident chief panel shows seeded chief timeline and pending L2 decision card.
   await app.waitUntil(() => app.shows("id:l2-card-alarm-1"), { timeout: 10000 });
@@ -1358,6 +1484,53 @@ test("populated full ForemanConsole renders topbar, p2 Canvas and chief timeline
   } catch (error) {
     if (!String(error).includes("needs a real platform")) throw error;
   }
+});
+
+test("topbar project switcher scopes canvas and hub to one factory and returns to 全部项目", async () => {
+  const app = await open(ENTRY, {
+    platform: "macos",
+    width: 1600,
+    height: 1000,
+    storage: { "mstar.p2.fullConsoleCapture": "1" },
+  });
+  await app.setViewport(1600, 1000);
+  await app.waitUntil(
+    () => app.shows("id:workbench-topbar") && app.shows("id:scene-actor-select-p2-orche"),
+    { timeout: 15000 },
+  );
+  expect(app.shows("id:project-switcher")).toBe(true);
+  expect(app.texts("id:project-switcher").join("")).toContain("全部项目");
+
+  await app.press("id:project-switcher");
+  await app.waitUntil(() => app.shows("id:project-switcher-menu"), { timeout: 10000 });
+  expect(app.shows("id:project-switch-all")).toBe(true);
+  expect(app.texts("id:project-switch-all").join("")).toContain("全部项目");
+  expect(app.texts("id:project-switch-factory-1").join("")).toContain("一号项目");
+  expect(app.texts("id:project-switch-factory-2").join("")).toContain("二号项目");
+  expect(app.accessibility("id:project-switch-all")?.selected).toBe(true);
+
+  await app.press("id:project-switch-factory-2");
+  await app.waitUntil(() => !app.shows("id:project-switcher-menu"), { timeout: 5000 });
+  await app.waitUntil(() => app.texts("id:project-switcher").join("").includes("二号项目"), { timeout: 10000 });
+  // Canvas focus and the hub chief scope follow the selected factory.
+  await app.waitUntil(
+    () => app.shows("id:scene-actor-select-p2-mini-visual") && !app.shows("id:scene-actor-select-p2-orche"),
+    { timeout: 10000 },
+  );
+  await app.waitUntil(
+    () => /选厂:[^:]+:factory-2/.test(app.texts("id:exit-port-log").join("")),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:project-switcher");
+  await app.waitUntil(() => app.shows("id:project-switcher-menu"), { timeout: 10000 });
+  await app.press("id:project-switch-all");
+  await app.waitUntil(() => !app.shows("id:project-switcher-menu"), { timeout: 5000 });
+  await app.waitUntil(() => app.texts("id:project-switcher").join("").includes("全部项目"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.shows("id:scene-actor-select-p2-orche") && app.shows("id:scene-actor-select-p2-mini-visual"),
+    { timeout: 10000 },
+  );
 });
 
 test("stage refusal banner renders RATE_LIMITED recovery bar and retries remembered prompt", async () => {
@@ -1498,13 +1671,16 @@ test("drawer retry through real console retry wiring clears hub refusal exactly 
   expectCleanCopy(app.texts());
 });
 
-test("attention bar locates attention, drills into sub-canvas and card @他 fills assistant composer", async () => {
+test("single topbar attention filter locates attention, drills into sub-canvas and card @他 fills assistant composer", async () => {
   const app = await openWide();
   await app.press("id:harness-collab-alias");
   await app.waitUntil(
-    () => app.shows("id:scene-actor-select-c-orche") && app.shows("id:console-attention-bar"),
+    () => app.shows("id:scene-actor-select-c-orche") && app.shows("id:attention-locate"),
     { timeout: 15000 },
   );
+  // Exactly one attention filter remains: the topbar control, not a second canvas/dock filter.
+  expect(app.count("id:console-attention-bar")).toBe(0);
+  expect(app.count("id:scene-toggle-attention")).toBe(0);
   expect(app.texts("id:attention-locate").join("")).toContain("2 项需关注 · 点击定位");
   expect(app.shows("id:attention-drill")).toBe(true);
   expect(app.texts("id:attention-drill").join("")).toContain("深入子画布 ↗");
@@ -1517,7 +1693,6 @@ test("attention bar locates attention, drills into sub-canvas and card @他 fill
   );
   expect(app.accessibility("id:attention-locate")?.selected).toBe(true);
   expect(app.shows("id:scene-actor-c-mind")).toBe(true);
-  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(true);
   expect(app.viewStyle("id:scene-actor-c-mind")?.effectiveOpacity).toBeCloseTo(0.18, 5);
   expect(app.viewStyle("id:scene-actor-c-harness")?.effectiveOpacity).toBeCloseTo(0.18, 5);
   expect(app.viewStyle("id:scene-actor-c-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
@@ -1531,7 +1706,7 @@ test("attention bar locates attention, drills into sub-canvas and card @他 fill
 
   await app.press("id:attention-locate");
   await app.waitUntil(() => Math.abs((app.viewStyle("id:scene-actor-c-mind")?.effectiveOpacity ?? 0) - 1) < 0.001, { timeout: 10000 });
-  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(false);
+  expect(app.accessibility("id:attention-locate")?.selected).toBe(false);
 
   await app.hover("id:scene-actor-c-mind");
   await app.waitUntil(() => app.shows("id:scene-actor-at-c-mind"), { timeout: 5000 });
@@ -1544,7 +1719,7 @@ test("attention bar locates attention, drills into sub-canvas and card @他 fill
     { timeout: 10000 },
   );
   expect(app.texts("id:scene-crumb-current").join("")).toContain("@factory");
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(
     () => app.shows("id:scene-zones-grid") && !app.shows("id:scene-subcanvas-breadcrumb"),
     { timeout: 10000 },
@@ -1629,7 +1804,7 @@ test("Level 1 external port drawer follows and jumps peer relative to owner for 
     { timeout: 10000 },
   );
 
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && !app.shows("id:scene-subcanvas-breadcrumb"), { timeout: 10000 });
 
   // Ordering 2: pair.actorAId = peer z-peer (> owner a-owner); pair.actorBId = owner a-owner.
@@ -2572,7 +2747,7 @@ test("scene snapshot decisions enter the unified L2 list with strict badge parit
   await showInAssistantStream(app, "l2-card-dec-snapshot-1");
 
   expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
   expect(app.texts("id:l2-card-dec-snapshot-1").join("\n")).toContain("快照拍板事项");
   expect(app.enabled("id:l2-confirm-dec-snapshot-1")).toBe(false);
@@ -2588,7 +2763,7 @@ test("scene snapshot decisions enter the unified L2 list with strict badge parit
   expect(app.texts("id:l2-feedback-text-dec-snapshot-1").join("")).toBe("发送失败可重试");
   expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
   expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
 
   await showInAssistantStream(app, "l2-retry-dec-snapshot-1");
@@ -2600,7 +2775,7 @@ test("scene snapshot decisions enter the unified L2 list with strict badge parit
   expect(app.accessibility("id:l2-option-dec-snapshot-1-approve")?.checked).toBe("true");
   expect(app.shows("id:l2-record-dec-snapshot-1")).toBe(false);
   expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
 });
 
@@ -2616,7 +2791,7 @@ test("mixed alarm and outbox decisions share one pending count and drop only on 
   await showInAssistantStream(app, "l2-card-alarm-1");
 
   expect(app.texts("id:rail-badge-canvas").join("")).toBe("2");
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 2");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.texts("id:l2-pending-count").join("")).toContain("2 项待拍板");
   expect(app.enabled("id:l2-confirm-d-full-1")).toBe(false);
   expect(app.enabled("id:l2-confirm-alarm-1")).toBe(false);
@@ -2638,7 +2813,7 @@ test("mixed alarm and outbox decisions share one pending count and drop only on 
   await app.waitUntil(() => app.shows("id:l2-record-alarm-1"), { timeout: 10000 });
 
   expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
   expect(app.shows("id:l2-record-d-full-1")).toBe(false);
   expect(app.shows("id:l2-retry-d-full-1")).toBe(true);
@@ -2727,8 +2902,8 @@ test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → deli
   expect(app.texts("id:probe-collab-log").join(" ")).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
   expect(app.shows("id:l2-record-dec-l2-loop")).toBe(true);
   expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(true);
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
-  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
+  expect(app.shows("id:l2-pending-count")).toBe(false);
 
   // Retry #1 fails acknowledgement: card must keep retry action and re-enter pending counts.
   await showInAssistantStream(app, "l2-retry-dec-l2-loop");
@@ -2738,7 +2913,7 @@ test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → deli
     { timeout: 10000 },
   );
   expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(true);
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
   expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
   expect(app.accessibility("id:l2-option-dec-l2-loop-approve")?.checked).toBe("true");
 
@@ -2750,8 +2925,8 @@ test("ForemanConsole → HubAssistantPanel L2 deferred → failed retry → deli
     { timeout: 10000 },
   );
   expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
-  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
+  expect(app.shows("id:l2-pending-count")).toBe(false);
   expect(app.shows("id:rail-badge-canvas")).toBe(false);
   expect(app.texts("id:hub-composer-status").join("")).toBe("已送达 @ops-lead");
 
@@ -2780,7 +2955,7 @@ test("QC2-W-003 same-card in-flight re-selection keeps failed attempt pending an
     expect(app.shows("id:l2-feedback-dec-l2-loop")).toBe(false);
     expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
     expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
-    expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+    expect(app.shows("id:statusbar-counts")).toBe(false);
   };
 
   // Failure path: approve confirm in flight, owner re-selects hold, approve ack fails late.
@@ -2824,12 +2999,12 @@ test("QC2-W-003 same-card in-flight re-selection keeps failed attempt pending an
   await app.press("id:harness-l2-ack-ok");
   await app.waitUntil(() => ackLogHas("ack-settled:approve#2"), { timeout: 10000 });
   await app.waitUntil(
-    () => app.texts("id:l2-pending-count").join("") === "0 项待拍板"
+    () => !app.shows("id:l2-pending-count")
       && !app.shows("id:l2-card-dec-l2-loop"),
     { timeout: 10000 },
   );
   expect(app.shows("id:l2-confirm-dec-l2-loop")).toBe(false);
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
 
   // No divergent hold confirmation or extra MStar View write was issued for the re-selected option.
   const log = app.texts("id:probe-collab-log").join(" ");
@@ -2866,11 +3041,11 @@ test("L2 re-selection during MStar View persist reconciles persisted option with
   await app.press("id:harness-l2-release-view");
   await app.waitUntil(
     () => app.texts("id:probe-collab-log").join(" ").includes("ack:dec-l2-loop:approve:outbox:actor-ops#1")
-      && app.texts("id:l2-pending-count").join("") === "0 项待拍板"
+      && !app.shows("id:l2-pending-count")
       && !app.shows("id:l2-card-dec-l2-loop"),
     { timeout: 10000 },
   );
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
 
   const log = app.texts("id:probe-collab-log").join(" ");
   expect(log).toContain("ack:dec-l2-loop:approve:outbox:actor-ops#1");
@@ -2944,7 +3119,7 @@ test("QC2-W-004 overlapping same-card confirm during View write is rejected; pos
   await app.press("id:harness-l2-ack-ok");
   await app.waitUntil(
     () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
-      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+      && !app.shows("id:l2-pending-count"),
     { timeout: 10000 },
   );
   expect(viewOptions()).toEqual(["view-option:approve", "view-option:hold"]);
@@ -3007,7 +3182,7 @@ test("QC2-W-004 overlapping same-card confirm after View write completion during
   await app.press("id:harness-l2-ack-ok");
   await app.waitUntil(
     () => app.texts("id:l2-record-dec-l2-loop").join("").includes("已选「暂缓发布」")
-      && app.texts("id:l2-pending-count").join("") === "0 项待拍板",
+      && !app.shows("id:l2-pending-count"),
     { timeout: 10000 },
   );
   expectCleanCopy(app.texts());
@@ -3031,8 +3206,8 @@ test("QC2-W-002 delivered receipt with MStar View failure shows 已送达 and in
   expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).toContain("在线看板回写未成功");
   expect(app.texts("id:l2-feedback-warning-dec-l2-loop").join("")).not.toContain("MStar View");
   expect(app.shows("id:l2-retry-dec-l2-loop")).toBe(false);
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 0");
-  expect(app.texts("id:l2-pending-count").join("")).toContain("0 项待拍板");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
+  expect(app.shows("id:l2-pending-count")).toBe(false);
   expect(app.shows("id:rail-badge-canvas")).toBe(false);
 
   // Detail mode surfaces the raw MStar View warning + receipt code.

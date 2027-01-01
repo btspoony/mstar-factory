@@ -18,6 +18,14 @@ const SINGLE_ENGINE_DISCOVERY = {
   probeFailed: [],
   adaptations: [{ entry: "claude", supportedProfiles: ["agentic"] }],
 };
+const CONSOLE_FIXTURE_OPTIONS = {
+  platform: "macos" as const,
+  host: { params: { mstarAppFixtureMode: true } },
+  storage: {
+    [PREFS_STORAGE_KEY]: JSON.stringify({ selectedEngineId: "claude" }),
+    [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({ discovery: SINGLE_ENGINE_DISCOVERY }),
+  },
+};
 
 /** The guided journey's own titles: whichever one the real probe answers, setup has started. */
 const SETUP_TITLES = [
@@ -526,6 +534,42 @@ test("reading preferences opens the console window directly at its saved size wi
   expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
   expect(app.shows("id:onboarding")).toBe(false);
   expect(app.shows("id:foreman-console")).toBe(true);
+});
+
+test("petVisible controls the production Pet window open state from the console entry", async () => {
+  const app = await open("./App.tsx", CONSOLE_FIXTURE_OPTIONS);
+  await app.waitUntil(() => app.shows("id:foreman-console") && app.shows("id:workbench-topbar"), { timeout: 15000 });
+  await app.waitUntil(() => app.window("pet").state()?.visible === true, { timeout: 10000 });
+
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.texts("id:pet-popover-window-state").join("")).toContain("显示中");
+  await app.press("id:pet-popover-toggle");
+  await app.waitUntil(() => app.window("pet").state()?.visible !== true, { timeout: 10000 });
+  await app.waitUntil(() => app.texts("id:pet-popover-window-state").join("").includes("已隐藏"), { timeout: 10000 });
+  await app.press("id:pet-popover-toggle");
+  await app.waitUntil(() => app.window("pet").state()?.visible === true, { timeout: 10000 });
+});
+
+test("settingsOpen and the in-console settings entry stay inside the workbench shell", async () => {
+  const app = await open("./App.tsx", CONSOLE_FIXTURE_OPTIONS);
+  await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 15000 });
+
+  await app.press("id:rail-item-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:workbench-rail")).toBe(true);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+
+  // The legacy full-settings action used to flip settingsOpen into a full-screen ReadinessHull.
+  await app.scroll("id:hub-settings-view", 700);
+  await app.press("id:settings-open-full");
+  await app.waitUntil(
+    () => app.shows("id:hub-settings-view") && app.shows("id:workbench-rail") && app.shows("id:workbench-topbar"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:settings-view")).toBe(false);
+  expect(app.shows("id:hub-scroll")).toBe(false);
+  expect(app.texts("id:console-header-title")).toEqual(["偏好设置"]);
 });
 
 test("mounts one production pet overlay that never takes focus", async () => {

@@ -256,18 +256,19 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
     expect(app.shows(`id:${id}`)).toBe(true);
   }
 
-  // Top bar/HUD collaboration toggles exist with initial states.
+  // Top bar/HUD keeps collaboration and motion toggles; the attention filter lives once in the shell topbar.
   expect(app.texts("id:scene-toggle-collab-flow")).toContain("协作流");
   expect(app.accessibility("id:scene-toggle-collab-flow")?.selected).toBe(true);
-  expect(app.texts("id:scene-toggle-attention")).toContain("仅看需处理 (2)");
-  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(false);
+  expect(app.count("id:scene-toggle-attention")).toBe(0);
   expect(app.texts("id:scene-toggle-reduce-motion")).toContain("减弱动效");
 
   const vpBox = app.layout("id:scene-canvas-viewport");
   expect(vpBox).not.toBeNull();
-  const initFitScale = Math.min(1.02, Math.max(0.55, Math.min((vpBox!.width - 30) / 1100, (vpBox!.height - 36) / 620)));
+  const initFitScale = Math.min(1.00, Math.max(0.55, Math.min((vpBox!.width - 30) / 1100, (vpBox!.height - 36) / 620)));
   const initFitZoom = Math.min(1.6, Math.max(0.45, Math.round(initFitScale * 100) / 100));
   await app.waitUntil(() => app.texts("id:scene-zoom-readout").join("").includes(`${Math.round(initFitZoom * 100)}%`), { timeout: 10000 });
+  expect(app.count("id:scene-zoom-readout")).toBe(1);
+  expect(app.count("id:statusbar-zoom")).toBe(0);
 
   const gridBox = app.layout("id:scene-canvas-dot-grid");
   expect(gridBox!.width).toBeGreaterThan(1000);
@@ -330,7 +331,7 @@ test("factory-soft-dashboard renders p2 Level 0 Foreman cards, soft territories,
   expect(app.texts("id:action-log").join("\n")).not.toContain("select-actor:a-orche");
   // Task 3: sub-team capsule now also drills into Level 1; return to Level 0 for remaining L0 checks.
   await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb"), { timeout: 5000 });
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 5000 });
 
   // Resting card minimal 3 elements; ID/repo and @他 progressively disclosed on hover.
@@ -417,9 +418,9 @@ test("HUD toggles dim attention focus in place, collab flow and motion", async (
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => (app.accessibility("id:scene-cross-zone-edges")?.value ?? "").includes("pairs=5"), { timeout: 15000 });
 
-  // 仅看需处理 (N): keeps every node/arc and dims non-attention ones (p2 semantics: node .18, arc .09).
-  await app.press("id:scene-toggle-attention");
-  expect(app.accessibility("id:scene-toggle-attention")?.selected).toBe(true);
+  // 仅看需处理 (N): controlled by the shell topbar filter; keeps every node/arc and dims non-attention ones (p2 semantics: node .18, arc .09).
+  expect(app.count("id:scene-toggle-attention")).toBe(0);
+  await app.press("id:btn-focus-attention");
   for (const id of FOREMAN_IDS) expect(app.shows(`id:scene-actor-${id}`)).toBe(true);
   expect(app.viewStyle("id:scene-actor-a-orche")?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle("id:scene-actor-a-taking")?.effectiveOpacity).toBeCloseTo(1, 5);
@@ -440,7 +441,7 @@ test("HUD toggles dim attention focus in place, collab flow and motion", async (
   expect(app.viewStyle(`id:${collabPillTestID("a-orche::a-taking")}`)?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle(`id:${collabPillTestID("a-mind::a-orche")}`)?.effectiveOpacity).toBeCloseTo(1, 5);
   expect(app.viewStyle(`id:${collabPillTestID("a-hub::a-mini")}`)?.effectiveOpacity).toBeCloseTo(0.14, 5);
-  await app.press("id:scene-toggle-attention");
+  await app.press("id:btn-focus-attention");
   await app.waitUntil(() => {
     const value = app.accessibility("id:scene-cross-zone-edges")?.value ?? "";
     return value.includes("focus=0") && value.includes("pairs=5");
@@ -462,11 +463,58 @@ test("HUD toggles dim attention focus in place, collab flow and motion", async (
   expect(app.accessibility("id:scene-toggle-reduce-motion")?.pressed).toBe("true");
 
   const log = app.texts("id:action-log").join(" ");
-  expect(log).toContain("focus-attention:true");
-  expect(log).toContain("focus-attention:false");
   expect(log).toContain("collab-flow:false");
   expect(log).toContain("collab-flow:true");
   expect(log).toContain("reduce-motion:true");
+});
+
+test("zero-project empty IR hides all four corner HUDs, minimap, and zoom readout", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.waitUntil(() => app.shows("id:scene-loc-filters"), { timeout: 10000 });
+
+  await app.press("id:btn-toggle-empty-ir");
+  await app.waitUntil(
+    () =>
+      !app.shows("id:scene-loc-filters") &&
+      !app.shows("id:scene-top-bar-hud") &&
+      !app.shows("id:scene-minimap-hud") &&
+      !app.shows("id:scene-bottom-right-hud"),
+    { timeout: 10000 },
+  );
+  expect(app.count("id:scene-minimap")).toBe(0);
+  expect(app.count("id:scene-zoom-readout")).toBe(0);
+  expect(app.count("id:scene-actor-a-orche")).toBe(0);
+
+  // Restoring data brings the corner HUDs back with exactly one zoom readout.
+  await app.press("id:btn-toggle-empty-ir");
+  await app.waitUntil(
+    () =>
+      app.shows("id:scene-loc-filters") &&
+      app.shows("id:scene-top-bar-hud") &&
+      app.shows("id:scene-minimap-hud") &&
+      app.shows("id:scene-bottom-right-hud"),
+    { timeout: 10000 },
+  );
+  expect(app.count("id:scene-zoom-readout")).toBe(1);
+});
+
+test("native NSH reducedMotion signal drives SceneRenderer motion immediately", async () => {
+  const app = await open(ENTRY, { ...DESKTOP, reducedMotion: true });
+  await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 15000 });
+  await app.waitUntil(
+    () => (app.accessibility("id:scene-dashboard")?.value ?? "").includes("reduceMotion=1"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:scene-toggle-reduce-motion")?.selected).toBe(true);
+  await app.press("id:scene-subteam-pill-a-orche");
+  await app.waitUntil(
+    () =>
+      app.shows("id:scene-subcanvas-stage") &&
+      (app.accessibility("id:scene-dashboard")?.value ?? "").includes("sub=a-orche"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:scene-dashboard")?.value).toContain("transitionMs=0");
 });
 
 test("exchange_observed events trigger restrained arc pulses respecting reduced motion", async () => {
@@ -658,7 +706,7 @@ test("location capsule and zoom/fit/reset/wheel update transform and onZoomChang
 
   await app.press("id:scene-fit-canvas");
   const vpLayout = app.layout("id:scene-canvas-viewport")!;
-  const fitScale = Math.min(1.02, Math.max(0.55, Math.min((vpLayout.width - 30) / 1100, (vpLayout.height - 36) / 620)));
+  const fitScale = Math.min(1.00, Math.max(0.55, Math.min((vpLayout.width - 30) / 1100, (vpLayout.height - 36) / 620)));
   const fitZoom = Math.min(1.6, Math.max(0.45, Math.round(fitScale * 100) / 100));
   const fitPan = {
     x: Math.max(8, Math.round((vpLayout.width - 1100 * fitZoom) / 2)),
@@ -1041,9 +1089,9 @@ test("populated multi-machine p2 fixture renders deterministically and captures 
   expect(app.shows("id:scene-subteam-anomaly-a-orche")).toBe(true);
   expect(app.texts("id:scene-folded-shells-local").join(" ")).toContain("2 个普通终端已折叠");
   expect(app.shows("id:scene-toggle-collab-flow")).toBe(true);
-  expect(app.shows("id:scene-toggle-attention")).toBe(true);
+  expect(app.count("id:scene-toggle-attention")).toBe(0);
   expect(app.shows("id:scene-toggle-reduce-motion")).toBe(true);
-  expect(app.texts().join("\n")).toContain("仅看需处理 (2)");
+  expect(app.texts("id:scene-dashboard").join("\n")).not.toContain("仅看需处理");
 
   // Level 0 has no inline takeover/handback buttons, memory cards, or L2 list dumps.
   expect(app.count("id:scene-actor-takeover-a-worker")).toBe(0);
@@ -1684,10 +1732,12 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
   expect(enterEntries).toHaveLength(1);
   expect(app.accessibility("id:scene-dashboard")?.value).toContain("transitionMs=200");
 
-  // Breadcrumb 全局画布 › @factory + 返回全局 (Esc); Level 0 zones and cross-zone arcs unmounted.
+  // Single return breadcrumb 全局画布 › @factory; no second back button, Level 0 zones and arcs unmounted.
   expect(app.accessibility("id:scene-subcanvas-breadcrumb")?.label).toBe("全局画布 › @factory");
   const crumbText = app.texts("id:scene-subcanvas-breadcrumb").join(" ");
-  for (const piece of ["全局画布", "›", "@factory", "返回全局 (Esc)"]) expect(crumbText).toContain(piece);
+  for (const piece of ["全局画布", "›", "@factory"]) expect(crumbText).toContain(piece);
+  expect(app.shows("id:scene-crumb-global")).toBe(true);
+  expect(app.count("id:scene-subcanvas-back")).toBe(0);
   expect(app.count("id:scene-zones-grid")).toBe(0);
   expect(app.count("id:scene-loc-filters")).toBe(0);
   expect(app.count("id:scene-cross-zone-edges")).toBe(0);
@@ -1752,7 +1802,7 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
   expect(app.texts("id:scene-crumb-current").join("")).toContain("@factory");
 
   // Return to Level 0 and double-click @mindcore: empty sub-team carries its own memory and ports.
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
   await app.press("id:scene-actor-select-a-mind", { position: { x: 30, y: 18 } });
   await app.press("id:scene-actor-select-a-mind", { position: { x: 30, y: 18 } });
@@ -1760,10 +1810,14 @@ test("Level 1 sub-canvas enters via capsule, renders buses/arcs/memory/ports and
   expect(app.accessibility("id:scene-dashboard")?.value).toContain("sub=a-mind");
   expect(app.texts("id:action-log").join(" ")).toContain("enter-sub-canvas:a-mind");
   expect(app.shows("id:scene-subcanvas-empty")).toBe(true);
+  expect(app.shows("id:scene-subcanvas-empty-at")).toBe(true);
+  expect(app.texts("id:scene-subcanvas-empty-at").join("")).toContain("向 @mindcore 派活");
+  await app.press("id:scene-subcanvas-empty-at");
+  await app.waitUntil(() => app.texts("id:action-log").join("\n").includes("quick-at:a-mind"), { timeout: 5000 });
   expect(app.shows("id:scene-ext-port-a-orche")).toBe(true);
 
   // Level 1 copy obeys LAYER1_BANNED and R-COPY-MINIMAL forbidden terms.
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
   await app.press("id:scene-subteam-pill-a-orche");
   await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb"), { timeout: 10000 });
@@ -1793,11 +1847,13 @@ test("Level 1 double-click enters Foreman sub-canvas, reduced motion skips zoom 
   expect(app.texts("id:action-log").join(" ")).toContain("enter-sub-canvas:a-hub");
   expect(app.shows("id:scene-actor-a-hub")).toBe(true);
   expect(app.shows("id:scene-subcanvas-empty")).toBe(true);
+  expect(app.shows("id:scene-subcanvas-empty-at")).toBe(true);
+  expect(app.texts("id:scene-subcanvas-empty-at").join("")).toContain("向 @harness 派活");
   expect(app.shows("id:scene-ext-port-a-taking")).toBe(true);
   expect(app.shows("id:scene-ext-port-a-mini")).toBe(true);
 
   // Breadcrumb returns to Level 0; second double-click then Esc returns.
-  await app.press("id:scene-subcanvas-back");
+  await app.press("id:scene-crumb-global");
   await app.waitUntil(() => app.shows("id:scene-zones-grid") && app.count("id:scene-subcanvas-breadcrumb") === 0, { timeout: 10000 });
   await app.press("id:scene-actor-select-a-hub", { position: { x: 30, y: 18 } });
   await app.press("id:scene-actor-select-a-hub", { position: { x: 30, y: 18 } });

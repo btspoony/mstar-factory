@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy } from "../console-state-v3";
 import {
   buildAdoptExternalInput,
@@ -39,6 +39,13 @@ async function ready() {
   return app;
 }
 
+async function openTechDetails(app: App) {
+  if (!app.shows("id:brief-tech-body")) {
+    await app.press("id:brief-tech-toggle");
+    await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
+  }
+}
+
 test("renders null when closed and closes on Escape key", async () => {
   const app = await ready();
   await app.press("id:harness-toggle-open");
@@ -60,10 +67,35 @@ test("brief mode displays 5 boss elements, zero-preselection inline L2 card, and
   expect(texts).toContain("研发主管 · 已耗时 12:34");
   expect(texts).not.toContain("在 Herdr 中接管");
   expect(texts).not.toContain("在浏览器打开 MStar View");
-  for (const id of ["id:inspector-tab-brief", "id:inspector-tab-mind", "id:brief-identity", "id:brief-conclusion", "id:brief-inline-l2"]) {
+  // Five L1 elements: identity, one-line conclusion, next action, exit action, expand details.
+  for (const id of [
+    "id:inspector-tab-brief",
+    "id:inspector-tab-mind",
+    "id:brief-identity",
+    "id:brief-conclusion",
+    "id:brief-next-action",
+    "id:brief-tech-toggle",
+    "id:brief-exits",
+    "id:brief-inline-l2",
+    "id:inspector-close",
+    "id:inspector-footer-close",
+  ]) {
     expect(app.shows(id)).toBe(true);
   }
-  for (const text of ["● 进行中", "12:34", "核心结论"]) expect(texts).toContain(text);
+  for (const text of ["● 进行中", "12:34", "一句话结论", "下一步动作", "展开详情"]) expect(texts).toContain(text);
+  const exitText = app.texts("id:inspector-footer-close").join(" ");
+  expect(exitText).toContain("Esc");
+  expect(exitText).toMatch(/退出|关闭/);
+  // Close controls are deduplicated to the header glyph plus the bottom exit action.
+  expect(app.count("id:inspector-close")).toBe(1);
+  expect(app.count("id:inspector-footer-close")).toBe(1);
+  expect(app.count("id:mind-footer-close")).toBe(0);
+  // Technical fields stay out of the L1 brief until details expand.
+  expect(app.shows("id:brief-tech-body")).toBe(false);
+  expect(app.shows("id:external-terminal-tail-section")).toBe(false);
+  expect(app.shows("id:project-mcp-status")).toBe(false);
+  expect(app.shows("id:usage-view-section")).toBe(false);
+  expect(app.shows("id:tool-call-update-section")).toBe(false);
   expect(app.enabled("id:l2-confirm-card-ci")).toBe(false);
   expect(app.accessibility("id:l2-option-card-ci-merge")).toMatchObject({
     role: "radio",
@@ -169,14 +201,23 @@ test("mind adopt preview lists records read-only and adopts only on explicit cli
   await app.waitUntil(() => app.texts().includes("event:adopt-entry:ent-2"), { timeout: 10000 });
 });
 
-test("expanding technical details reveals hc address, files, snippet, and diff", async () => {
+test("expanding technical details reveals L2 technical fields, single terminal tail, hc address, files, snippet, and diff", async () => {
   const app = await ready();
   expect(app.shows("id:brief-tech-body")).toBe(false);
 
   await app.press("id:brief-tech-toggle");
   await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
 
-  const joined = app.texts().join("\n");
+  const joined = app.texts("id:node-inspector-drawer").join("\n");
+  // L2 technical detail contract: mstar.alias / engine / device / MCP / tool calls / usage + recent tool calls + terminal tail.
+  for (const label of ["mstar.alias", "驱动引擎", "执行设备", "MCP", "工具调用", "用量", "最近工具调用"]) {
+    expect(joined).toContain(label);
+  }
+  expect(app.shows("id:usage-view-section")).toBe(true);
+  expect(app.shows("id:tool-call-update-section")).toBe(true);
+  expect(app.shows("id:external-terminal-tail-section")).toBe(true);
+  // Single terminal tail only; the old second "终端尾行（有界）" copy is gone.
+  expect((joined.match(/终端尾行/g) ?? []).length).toBe(1);
   expect(joined).toContain("hc://local/mstar-factory/t3a1");
   expect(joined).toContain("packages/hub/src/inbox-store.ts");
   expect(joined).toContain("write tmp -> rename inbox-004.json (atomic)");
@@ -418,8 +459,12 @@ test("three tabs switch between brief, collaboration flow and preferences with o
   expect(app.texts()).toContain("已记住的偏好与判断（2 条）");
   expect(app.texts("id:probe-tab-event")).toEqual(["tab:mind"]);
 
+  await app.press("id:inspector-tab-mind");
+  await app.waitUntil(() => app.shows("id:mind-candidates"), { timeout: 10000 });
   await app.press("id:inspector-tab-brief");
   await app.waitUntil(() => app.shows("id:inspector-scroll-brief"), { timeout: 10000 });
+  expect(app.shows("id:brief-identity")).toBe(true);
+  await openTechDetails(app);
   expect(app.shows("id:actor-identity-section")).toBe(true);
   expect(app.texts("id:probe-tab-event")).toEqual(["tab:brief"]);
 });
@@ -582,6 +627,7 @@ test("Level 1 context follow and jump peer relative to sub-canvas owner for both
 
 test("brief inline edits @alias and duty with validation and saves via callback or hub extension", async () => {
   const app = await ready();
+  await openTechDetails(app);
   expect(app.value("id:identity-alias-input")).toBe("factory-lead");
   expect(app.value("id:identity-duty-input")).toBe("统筹 inbox 原子写入与协作");
 
@@ -623,6 +669,7 @@ test("brief inline edits @alias and duty with validation and saves via callback 
 
 test("readonly_external claim-and-allow-dispatch works via callback and hub extension", async () => {
   const app = await ready();
+  await openTechDetails(app);
   expect(app.shows("id:adopt-external-btn")).toBe(false);
 
   await app.press("id:harness-actor-readonly");
@@ -653,6 +700,7 @@ test("readonly_external claim-and-allow-dispatch works via callback and hub exte
 test("TAKING_OVER notice from actor state hands back, and default hc label sync status toggles", async () => {
   const app = await ready();
   expect(app.shows("id:taking-over-banner")).toBe(false);
+  await openTechDetails(app);
   await app.press("id:harness-actor-state-takeover");
   await app.waitUntil(() => app.shows("id:taking-over-banner"), { timeout: 10000 });
   expect(app.texts("id:taking-over-banner").join("\n")).toContain("TAKING_OVER");
@@ -680,6 +728,7 @@ test("TAKING_OVER notice from actor state hands back, and default hc label sync 
 
 test("controlled hc label sync prefers host prop over local shadow and reports toggles", async () => {
   const app = await ready();
+  await openTechDetails(app);
   expect(app.texts("id:hc-label-sync-status")).toEqual(["开启"]);
   await app.press("id:harness-controlled-hc");
   await app.press("id:hc-label-sync-toggle");
@@ -756,6 +805,7 @@ test("MCP status copy reflects binary availability honestly and never invents a 
 
 test("brief shows project ownership selector, shared memory and honest MCP status", async () => {
   const app = await ready();
+  await openTechDetails(app);
   expect(app.shows("id:identity-factory-section")).toBe(true);
   expect(app.accessibility("id:identity-factory-mstar-factory")).toMatchObject({ selected: true });
 
@@ -808,10 +858,13 @@ test("harnessSummary, terminal tail display and PR link helpers never fabricate 
   expect(drawerPrLinkLabel({ ...baseActor, previewUrl: "http://127.0.0.1:4173/p" })).toBe("打开在线预览");
 });
 
-test("brief shows terminal tail section directly and omits absent harnessSummary and PR link", async () => {
+test("brief shows a single terminal tail inside L2 details and omits absent harnessSummary and PR link", async () => {
   const app = await ready();
-  expect(app.shows("id:external-terminal-tail-section")).toBe(true);
+  expect(app.shows("id:external-terminal-tail-section")).toBe(false);
+  await openTechDetails(app);
+  expect(app.count("id:external-terminal-tail-section")).toBe(1);
   expect(app.texts("id:external-terminal-tail-text").join("")).toContain("write tmp -> rename inbox-004.json (atomic)");
+  expect((app.texts("id:node-inspector-drawer").join("\n").match(/终端尾行/g) ?? []).length).toBe(1);
   expect(app.shows("id:project-harness-summary")).toBe(false);
   expect(app.shows("id:brief-pr-link")).toBe(false);
   expectCleanCopy(app.texts());

@@ -53,6 +53,24 @@ test("Full 12-component board renders with 0-Token Live-Ref hydration and live s
   for (const text of ["运行中", "rev 12", "活跃 Worker 4"]) expect(updatedBody).toContain(text);
 });
 
+test("flexible hosting never clamps the board to 256px and keeps its ActionBar reachable by scrolling", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.press("id:mode-full");
+  await app.waitUntil(() => app.shows("id:openui-board-surf-full"), { timeout: 15000 });
+
+  const slot = app.layout("id:dynamic-surface-slot");
+  expect(slot).not.toBeNull();
+  expect(slot!.height).toBeGreaterThan(256);
+  const before = app.layout("id:openui-action-bar");
+  expect(before === null || before.y + before.height > 760 || before.hidden || before.clipped).toBe(true);
+
+  await app.scroll("id:dynamic-surface-slot", 2400);
+  await app.waitUntil(() => {
+    const bar = app.layout("id:openui-action-bar");
+    return bar !== null && !bar.hidden && bar.height > 0 && bar.y >= 0 && bar.y + bar.height <= 760;
+  }, { timeout: 10000 });
+});
+
 test("DecisionCard enforces zero preselection and switches to resolved state on live sync", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.press("id:mode-full");

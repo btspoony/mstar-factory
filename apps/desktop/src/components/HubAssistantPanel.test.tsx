@@ -1,5 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 import { findForbiddenUiCopy, l2FeedbackFromAcknowledgeResult, projectUnifiedL2Cards } from "../console-state-v3";
+import * as HubAssistantPanelModule from "./HubAssistantPanel";
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 760 } as const;
@@ -60,6 +61,25 @@ test("renders single persistent thread with no New Chat action and Layer 1 boss 
   expect(texts).toContain("✓ 看板已同步");
   expect(texts).toContain("此刻全局速览");
   expectCleanCopy(texts);
+});
+
+test("header compresses to one ~56px layer", async () => {
+  const app = await ready();
+  const panel = app.layout("id:hub-assistant-panel")!;
+  const stream = app.layout("id:hub-assistant-stream")!;
+  expect(panel).not.toBeNull();
+  expect(stream).not.toBeNull();
+  expect(stream.y - panel.y).toBeLessThanOrEqual(72);
+
+  const nameBox = app.layout("id:assistant-header-name")!;
+  expect(nameBox).not.toBeNull();
+  const nameCenter = nameBox.y + nameBox.height / 2;
+  for (const id of ["zero-llm-gate-pill", "assistant-context-pill"]) {
+    const box = app.layout(`id:${id}`);
+    expect(box).not.toBeNull();
+    expect(Math.abs(box!.y + box!.height / 2 - nameCenter)).toBeLessThanOrEqual(16);
+  }
+  expectCleanCopy(app.texts());
 });
 
 test("interleaves user, L1 brief, L2 cards and snapshot in one timeline ordered by time", async () => {
@@ -329,6 +349,25 @@ test("@ autocomplete lists candidate fields and supports ArrowDown/ArrowUp/Enter
   await app.waitUntil(() => app.value("id:hub-composer-input") === "@vps-relay ", { timeout: 10000 });
 });
 
+test("@mention insertion keeps the caret at the token position instead of value.length", () => {
+  // Headless Input has no caret-move API, so the insertion contract is asserted directly:
+  // accepting or typing a mention must preserve the suffix and return the token caret.
+  const insertMentionAt = (HubAssistantPanelModule as unknown as Record<string, unknown>)["insertMentionAt"] as
+    | ((draft: string, cursor: number, alias: string) => { readonly text: string; readonly cursor: number })
+    | undefined;
+  expect(typeof insertMentionAt).toBe("function");
+
+  const first = insertMentionAt!("请检查 @fa 再继续", 7, "factory-ui");
+  expect(first.text).toBe("请检查 @factory-ui  再继续");
+  expect(first.cursor).toBe(16);
+  expect(first.cursor).toBeLessThan(first.text.length);
+
+  const second = insertMentionAt!("请检查 @factory-ui  @mi 再继续", 21, "mini-runner");
+  expect(second.text).toBe("请检查 @factory-ui  @mini-runner  再继续");
+  expect(second.cursor).toBe(31);
+  expect(second.cursor).toBeLessThan(second.text.length);
+});
+
 test("mention menu scrolls and keeps the 7th candidate vps-relay visible for pointer selection", async () => {
   const app = await ready();
   await app.press("id:probe-focus-composer");
@@ -451,7 +490,7 @@ test("L2 pending count matches open cards through zero-preselection confirm and 
   await app.press("id:l2-option-card-perm-deny");
   await app.waitUntil(() => app.enabled("id:l2-confirm-card-perm"), { timeout: 10000 });
   await app.press("id:l2-confirm-card-perm");
-  await app.waitUntil(() => app.texts("id:l2-pending-count")[0] === "0 项待拍板", { timeout: 10000 });
+  await app.waitUntil(() => !app.shows("id:l2-pending-count"), { timeout: 10000 });
   await app.waitUntil(() => app.shows("id:l2-record-card-perm"), { timeout: 10000 });
 
   await app.press("id:probe-same-minute");

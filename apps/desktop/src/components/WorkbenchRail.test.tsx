@@ -97,6 +97,10 @@ test("56px pure-icon rail renders ordered groups, active bar, labels, and hover 
 
   await app.hover("id:rail-item-repos");
   await app.waitUntil(() => app.shows("id:rail-tooltip-repos") || app.texts().includes("项目与仓库"), { timeout: 5000 });
+
+  // Pet entry stays discoverable through its label and tooltip.
+  await app.hover("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:rail-tooltip-pet") || app.texts().includes("桌宠"), { timeout: 5000 });
 });
 
 test("rail selection switches modules, updates active highlight, and toggles pet popover", async () => {
@@ -114,8 +118,25 @@ test("rail selection switches modules, updates active highlight, and toggles pet
 
   await app.press("id:rail-item-pet");
   await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.accessibility("id:rail-item-pet")).toMatchObject({ selected: true, label: "桌宠" });
   expect(app.texts("id:pet-popover").join("\n")).toContain("桌宠状态");
   expect(app.texts("id:pet-popover-status").join("")).toMatch(/^\d+ 项待定 · \d+ 项进行$/);
+  expect(app.texts("id:probe-pet-visible").join("")).toBe("petVisible:true");
+  expect(app.shows("id:pet-popover-toggle")).toBe(true);
+  expect(app.texts("id:pet-popover-window-state").join("")).toContain("显示中");
+  await app.press("id:pet-popover-toggle");
+  await app.waitUntil(() => app.texts("id:probe-pet-visible").join("") === "petVisible:false", { timeout: 10000 });
+  expect(app.texts("id:pet-popover-window-state").join("")).toContain("已隐藏");
+  await app.press("id:pet-popover-toggle");
+  await app.waitUntil(() => app.texts("id:probe-pet-visible").join("") === "petVisible:true", { timeout: 10000 });
+
+  // Esc closes the pet popover and clears the rail active state.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:pet-popover"), { timeout: 10000 });
+  expect(app.accessibility("id:rail-item-pet")).toMatchObject({ selected: false });
+
+  await app.press("id:rail-item-pet");
+  await app.waitUntil(() => app.shows("id:pet-popover"), { timeout: 10000 });
   await app.press("id:pet-popover-close");
   await app.waitUntil(() => !app.shows("id:pet-popover"), { timeout: 10000 });
 
@@ -123,6 +144,11 @@ test("rail selection switches modules, updates active highlight, and toggles pet
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.texts("id:console-header-title")).toEqual(["偏好设置"]);
   expect(app.accessibility("id:rail-item-settings")).toMatchObject({ selected: true });
+  // Settings stay in-shell: the workbench chrome remains mounted, never a full-screen hull.
+  expect(app.shows("id:workbench-rail")).toBe(true);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.shows("id:settings-view")).toBe(false);
+  expect(app.shows("id:hub-scroll")).toBe(false);
 });
 
 test("decision badge hides at zero and appears with pending decision state", async () => {
@@ -139,7 +165,8 @@ test("decision badge hides at zero and appears with pending decision state", asy
   await app.press("id:hub-composer-send");
   await app.waitUntil(() => app.shows("id:rail-badge-canvas"), { timeout: 10000 });
   expect(app.texts("id:rail-badge-canvas").join("")).toBe("1");
-  expect(app.texts("id:statusbar-counts").join("")).toContain("待定 1");
+  expect(app.shows("id:statusbar-counts")).toBe(false);
+  expect(app.texts("id:l2-pending-count").join("")).toContain("1 项待拍板");
 });
 
 test("memory badge and memory module reflect real candidates and clear after promote", async () => {
