@@ -16,7 +16,6 @@ async function newStateDir(): Promise<string> {
   return dir;
 }
 
-/** Opens a raw hub-state handle outside the lease and registry modules. */
 function rawStore(dir: string): StoreConnection {
   return openStore(join(dir, "hub-state.sqlite"));
 }
@@ -36,7 +35,6 @@ async function open(dir: string): Promise<LeaseDb> {
   return db;
 }
 
-/** The registry as a released build wrote it: `factory_id` keyed, and no creation order column. */
 const LEGACY_SCHEMA = `
 CREATE TABLE factories (
   factory_id   TEXT PRIMARY KEY,
@@ -89,7 +87,6 @@ describe("factory registry", () => {
 
   it("upgrades a registry that predates seq, keeping every factory in its written order", async () => {
     const dir = await newStateDir();
-    // Insertion order differs from `factory_id` order, so only a row-order copy can reproduce it.
     writeLegacyRegistry(dir, [
       ["factory-z", "Cell Zulu", null, "sleeping"],
       ["factory-a", "Cell Alpha", "/charters/alpha.md", "running"],
@@ -100,12 +97,10 @@ describe("factory registry", () => {
       { id: "factory-z", name: "Cell Zulu", charterPath: null, runState: "sleeping" },
       { id: "factory-a", name: "Cell Alpha", charterPath: "/charters/alpha.md", runState: "running" },
     ]);
-    // The upgraded table carries the current key: later factories take their place after these.
     writeFactory(upgraded, factory({ id: factoryId("factory-0"), name: "Cell Zero" }));
     expect(readFactories(upgraded).map((entry) => entry.id)).toEqual(["factory-z", "factory-a", "factory-0"]);
     upgraded.close();
 
-    // A second open finds the current shape and changes nothing.
     expect(readFactories(await open(dir)).map((entry) => entry.id)).toEqual(["factory-z", "factory-a", "factory-0"]);
   });
 
@@ -123,7 +118,6 @@ describe("factory registry", () => {
 
   it("closes the handle and keeps the original error when the upgrade cannot read the legacy table", async () => {
     const dir = await newStateDir();
-    // Drifted from the four released columns: the rebuild's copy cannot resolve `charter_path`.
     const legacy = rawStore(dir);
     legacy.exec(`
       CREATE TABLE factories (factory_id TEXT PRIMARY KEY, name TEXT NOT NULL, run_state TEXT NOT NULL);
@@ -133,13 +127,9 @@ describe("factory registry", () => {
 
     const failure = await captureFailure(() => openLeaseDb(dir, openStore));
     expect(failure?.message).toMatch(/no such column: charter_path/);
-    // Not the `cannot rollback - no transaction is active` an unguarded rollback would substitute.
     expect(failure?.message).not.toMatch(/rollback/);
-    // A failed open returns no handle, so the connection must already be closed: SQLite deletes
-    // its WAL sidecars only when the last connection closes.
     expect(await readdir(dir)).toEqual(["hub-state.sqlite"]);
 
-    // The failed upgrade rolled back: the legacy table and its row are untouched.
     const kept = rawStore(dir);
     expect(kept.prepare("SELECT name FROM pragma_table_info('factories')").all().map((column) => column.name)).toEqual([
       "factory_id", "name", "run_state",
@@ -154,8 +144,6 @@ describe("factory registry", () => {
     writeFactory(db, factory({ id: factoryId("factory-2"), name: "Cell Two" }));
     writeFactory(db, factory({ id: factoryId("factory-3"), name: "Cell Three" }));
 
-    // A compaction that copies the columns into a table without the creation key: the rows land
-    // in reverse physical order and take fresh rowids, while `seq` alone says when they were made.
     db.connection.exec(`
       CREATE TABLE factories_rebuilt (
         factory_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, charter_path TEXT,
@@ -198,8 +186,6 @@ describe("registry membership", () => {
     expect(unopened.ok).toBe(false);
     if (!unopened.ok) expect(unopened.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
 
-    // A regular file as the state directory resolves, but probing its database fails with ENOTDIR:
-    // an access error, never proof that nothing is registered.
     const stateFile = join(await newStateDir(), "state-file");
     await writeFile(stateFile, "");
     const misdirected = isRegisteredFactory(stateFile, "factory-1", openStore);
@@ -210,7 +196,6 @@ describe("registry membership", () => {
       });
     }
 
-    // A table whose columns drifted from the registry schema fails the membership query.
     const unreadable = await newStateDir();
     const drifted = rawStore(unreadable);
     drifted.exec("CREATE TABLE factories (junk TEXT)");

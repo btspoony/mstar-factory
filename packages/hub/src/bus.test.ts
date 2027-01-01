@@ -103,8 +103,6 @@ describe("bus", () => {
 
     expect(() => bus.emit({ type: "factory.created", factory: first })).not.toThrow();
 
-    // The thrower's own subscriber set is exhausted for the outer event, and the
-    // queued event still reaches the later subscriber in emit order.
     expect(recorded).toEqual([first, second]);
   });
 

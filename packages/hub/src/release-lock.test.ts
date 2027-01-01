@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { APP_RELEASE_LOCK, loadReleaseLock, parseReleaseLock } from "./release-lock.js";
 
-/** `x.y.z` with an optional prerelease: the only spelling a lock may carry. */
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 describe("release lock", () => {

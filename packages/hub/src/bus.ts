@@ -57,7 +57,6 @@ export interface Bus {
   onAny(handler: (event: BusEvent) => void): () => void;
 }
 
-/** A subscriber observes the bus; its failure is logged and delivery continues to the rest. */
 function notify(handler: (event: BusEvent) => void, event: BusEvent): void {
   try {
     handler(event);

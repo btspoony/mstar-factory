@@ -11,7 +11,6 @@ import { projectConversation } from "./foreman-conversation.js";
 
 const FACTORY = factoryId("factory-1");
 const AT = "2026-12-05T09:00:00.000Z";
-/** The wake and ordinal a resident episode writes on its human row and its reply. */
 const TURN = { wakeId: "resident:1:1", attempt: 1 } as const;
 
 function entry(
@@ -69,7 +68,6 @@ describe("foreman conversation projection", () => {
       ok: true,
       entries: [
         projectedEntry(1, "human", "hello"),
-        // The panel owns the failure copy; the entry carries no stored text.
         projectedEntry(2, "turn-failed", ""),
       ],
     });
@@ -126,7 +124,6 @@ describe("foreman conversation projection", () => {
       sequence: 1,
     });
 
-    // The timeline refuses these same rows: one store cannot be malformed for one read only.
     const at = "2026-02-30T09:00:00.000Z";
     const cases = [
       [entry(1, "human", "hello", TURN, at)],

@@ -838,10 +838,6 @@ export function acknowledgeOutboxCard(db: LeaseDb, cardId: string, now?: number)
   return result.changes > 0;
 }
 
-// ---------------------------------------------------------------------------
-// Zero-LLM Deterministic Attention Gate
-// ---------------------------------------------------------------------------
-
 export interface AttentionGateOptions {
   readonly bus?: Bus;
   readonly db?: LeaseDb;
@@ -1290,10 +1286,6 @@ export function createAttentionGate(options: AttentionGateOptions = {}): Attenti
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Single Per-Session Scheduler
-// ---------------------------------------------------------------------------
 
 export interface SessionScheduler {
   schedule<T>(sessionKey: string, work: () => Promise<T>): Promise<T>;

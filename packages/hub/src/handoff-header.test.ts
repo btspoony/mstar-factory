@@ -72,15 +72,12 @@ describe("truncateUtf8Bytes", () => {
     expect(truncateUtf8Bytes("hello", 0)).toBe("");
     expect(truncateUtf8Bytes("hello", 3)).toBe("hel");
     expect(truncateUtf8Bytes("hello", 10)).toBe("hello");
-    // "中" is 3 UTF-8 bytes.
     expect(truncateUtf8Bytes("a中b", 3)).toBe("a");
     expect(truncateUtf8Bytes("a中b", 4)).toBe("a中");
     expect(utf8ByteLength(truncateUtf8Bytes("a中b", 4))).toBe(4);
-    // "🚀" is a 4-byte UTF-8 surrogate pair.
     expect(truncateUtf8Bytes("🚀ok", 3)).toBe("");
     expect(truncateUtf8Bytes("🚀ok", 4)).toBe("🚀");
     expect(truncateUtf8Bytes("🚀ok", 5)).toBe("🚀o");
-    // Lone high surrogate counts as 3 bytes (U+FFFD).
     expect(truncateUtf8Bytes("\ud800a", 2)).toBe("");
     expect(truncateUtf8Bytes("\ud800a", 3)).toBe("\ud800");
     expect(truncateUtf8Bytes("\ud800a", 4)).toBe("\ud800a");
@@ -108,7 +105,6 @@ describe("handoff_headers SQLite persistence", () => {
         updatedAt: new Date(1_000).toISOString(),
       });
 
-      // Oversized multibyte output (~11.3 KB like Spike F3) is capped strictly to <= 4,096 B.
       const bloated = "摘要🚀".repeat(1_700);
       expect(utf8ByteLength(bloated)).toBeGreaterThan(10_000);
       const second = saveHandoffHeader(db, {
@@ -251,7 +247,6 @@ describe("createHandoffCompactor", () => {
         onUpdated,
       });
 
-      // Below 0.6E: ignored.
       expect(
         compactor.maybeCompact({
           sessionKey: "factory-1",
@@ -262,7 +257,6 @@ describe("createHandoffCompactor", () => {
       ).toBe(false);
       expect(compact).not.toHaveBeenCalled();
 
-      // At 0.6E: schedules in background without blocking.
       expect(
         compactor.maybeCompact({
           sessionKey: "factory-1",
@@ -274,7 +268,6 @@ describe("createHandoffCompactor", () => {
       expect(compactor.inFlight("factory-1")).toBe(true);
       expect(compactor.inFlight()).toBe(true);
 
-      // Duplicate trigger while in flight for the same session is skipped.
       expect(
         compactor.maybeCompact({
           sessionKey: "factory-1",
@@ -292,7 +285,6 @@ describe("createHandoffCompactor", () => {
         reasoningBudget: "low",
       });
 
-      // Resolve with bloated 11.3 KB payload -> post-hoc capped strictly to <= 4,096 B.
       gate.resolve("压缩头🚀".repeat(1_150));
       await compactor.waitForIdle();
 

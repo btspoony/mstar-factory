@@ -64,7 +64,6 @@ export interface ArchiveEntry {
   readonly text: string;
 }
 
-/** The store returns untyped rows; these shapes are fixed by this module's own SQL. */
 interface ArchiveRow {
   readonly factory_id: string;
   readonly sequence: number;
@@ -112,7 +111,6 @@ interface OpenEpisodeRow {
 
 const COLUMNS = "factory_id, sequence, wake_id, attempt, kind, occurred_at, text";
 
-/** Shared by the table's own DDL and the pre-`human` upgrade, so the two shapes cannot drift. */
 const ARCHIVE_COLUMN_DDL = `
   factory_id  TEXT NOT NULL,
   sequence    INTEGER NOT NULL,
@@ -229,7 +227,6 @@ export function migrateForemanArchive(db: LeaseDb): void {
       DROP TABLE foreman_archive;
       ALTER TABLE foreman_archive_upgraded RENAME TO foreman_archive;
     `);
-    // The drop took the old table's triggers with it; the current set goes back in the same transaction.
     connection.exec(FOREMAN_ARCHIVE_SCHEMA);
     connection.exec("COMMIT");
   } catch (cause) {
@@ -561,7 +558,6 @@ export function claimHumanTurn(
         "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM foreman_archive WHERE factory_id = ?",
       )
       .get(input.factoryId) as unknown as NextSequenceRow;
-    // `attempt` is the turn's ordinal in its episode: 1 for the first human turn.
     const prior = db.connection
       .prepare(
         "SELECT COUNT(*) AS rows FROM foreman_archive WHERE factory_id = ? AND wake_id = ? AND kind = 'human'",

@@ -16,7 +16,6 @@ import {
 
 const eventLine = "event: cell.ready cell cell-1";
 
-/** The measured unit: the JSON string payload of `text`, its two quotes included. */
 function escapedBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), "utf8");
 }

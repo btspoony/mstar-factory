@@ -50,7 +50,6 @@ function portSlice(db: LeaseDb, n: number, basePort: number, portCount = 10, ttl
   return acquireLease(db, { kind: "port_slice", ...cell(n), basePort, portCount, ttlMs });
 }
 
-/** The eval'd worker source: a raw second connection, because the holder runs outside vitest. */
 const RIVAL_WORKER = readFileSync(
   new URL("../../test/fixtures/lease-rival-worker.js", import.meta.url),
   "utf8",
@@ -70,7 +69,6 @@ async function holdWriteLock(
     eval: true,
     workerData: { path: pathName, holdMs },
   });
-  // `on` not `once`: the helper waits for two messages (locked, then released).
   worker.on("message", (message: string) => {
     if (message === "locked") onLocked();
     else onReleased();
@@ -139,7 +137,6 @@ describe("openLeaseDb", () => {
       { sequence: 1, kind: "event", text: "entry 1" },
       { sequence: 2, kind: "reply", text: "entry 2" },
     ]);
-    // The store returns untyped rows; the shape is fixed by this query.
     const table = db.connection
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'foreman_archive'")
       .get() as unknown as { readonly sql: string };
@@ -204,10 +201,8 @@ describe("acquireLease validation", () => {
       ok: false, error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
     });
 
-    // Nothing was written, so the same slot is still free for the next caller.
     const live = granted(slot(db, 1));
     expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(new Date(live.lastHeartbeat).getTime());
-    // An immediately following acquire on the same slot is refused: the grant is live.
     expect(slot(db, 2)).toMatchObject({
       ok: false, error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
     });
@@ -242,9 +237,6 @@ describe("acquireLease contention", () => {
     const lock = await holdWriteLock(join(dir, "hub-state.sqlite"), 250);
 
     try {
-      // The holder releases 250 ms after the countdown starts, which the 50 ms TTL cannot outlast.
-      // Whether the grant is refused or granted, the contract is checked against the real clock
-      // at the moment of return — not against the record's own two timestamps.
       lock.startCountdown();
       const grant = slot(db, 1, 1, 50);
       await lock.released;
@@ -252,13 +244,10 @@ describe("acquireLease contention", () => {
         expect(Date.parse(grant.value.expiresAt)).toBeGreaterThan(Date.now());
         expect(Date.parse(grant.value.lastHeartbeat)).toBeLessThanOrEqual(Date.now());
       } else {
-        // The lock was released in time (busy_timeout 5 s), so this is the deadline refusal,
-        // not a busy shortcut.
         expect(grant.error.details.busy).toBeUndefined();
         expect(grant.error.details).toMatchObject({ reason: "invalid_request", field: "ttlMs" });
       }
 
-      // Whatever happened, the slot is free again for a normal grant that stays live.
       if (grant.ok) releaseLease(db, grant.value.leaseId);
       const live = granted(slot(db, 2));
       expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(Date.now());
@@ -274,8 +263,6 @@ describe("acquireLease contention", () => {
 describe("acquireLease return contract", () => {
   it("never returns success for a lease that expired during insert/commit", async () => {
     const db = await newDb();
-    // A test-owned slow insert stalls the write after the pre-commit check, so the 5 ms deadline
-    // passes before COMMIT returns.
     const prepare = db.connection.prepare.bind(db.connection);
     db.connection.prepare = (sql: string) => {
       const statement = prepare(sql);
@@ -285,20 +272,16 @@ describe("acquireLease return contract", () => {
         run: (...params: Parameters<typeof statement.run>) => {
           const until = Date.now() + 40;
           while (Date.now() < until) {
-            // busy-wait: the transaction is the only writer, so this cannot deadlock
           }
           return statement.run(...params);
         },
       };
     };
 
-    // The 40 ms stall is spent many times over by a 5 ms TTL, so this must be refused:
-    // returning ok here would hand back a lease that was already dead at the return.
     expect(slot(db, 1, 1, 5)).toMatchObject({
       ok: false, error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
     });
 
-    // The dead row was expired in place, so the slot is free again and no row stays live.
     expect(listLeases(db, cellId("cell-1"))).toEqual([]);
     expect(slot(db, 1).ok).toBe(true);
   });
@@ -307,7 +290,6 @@ describe("acquireLease return contract", () => {
 describe("acquireLease rollback", () => {
   it("leaves no partial row when a write fails inside the transaction", async () => {
     const db = await newDb();
-    // Test-owned trigger: the insert fails after BEGIN IMMEDIATE has taken the write lock.
     db.connection.exec(
       "CREATE TRIGGER boom BEFORE INSERT ON leases WHEN NEW.pid = 4009 BEGIN SELECT RAISE(ABORT, 'boom'); END",
     );

@@ -44,7 +44,6 @@ async function newDb(): Promise<LeaseDb> {
   return await openDbAt(await newDir());
 }
 
-/** Closes a handle before `afterEach` would close it again. */
 function closeDb(db: LeaseDb): void {
   openDbs.splice(openDbs.indexOf(db), 1);
   db.close();
@@ -65,7 +64,6 @@ const TABLES = [
   "foreman_model_calls",
 ] as const;
 
-/** One mutable column per table, so the append-only probes never touch a primary key. */
 const MUTABLE_COLUMN = {
   foreman_wake_claims: "claimed_at",
   foreman_identity_versions: "created_at",
@@ -89,7 +87,6 @@ function entryFor(factory: string, n: number) {
   };
 }
 
-/** The Archive as it was before the `human` kind existed, for the upgrade cases. */
 const LEGACY_ARCHIVE = `
 CREATE TABLE foreman_archive (
   factory_id TEXT NOT NULL,
@@ -110,7 +107,6 @@ WHEN EXISTS (SELECT 1 FROM foreman_archive WHERE factory_id = NEW.factory_id AND
 BEGIN SELECT RAISE(ABORT, 'foreman_archive is append-only'); END;
 `;
 
-/** A pre-`openLeaseDb` file: no lease schema, no triggers, one legacy Archive table. */
 async function legacyDb(): Promise<{ readonly dir: string; readonly db: LeaseDb }> {
   const dir = await newDir();
   const path = join(dir, "hub-state.sqlite");
@@ -171,7 +167,6 @@ describe("foreman archive append", () => {
 
   it("commits no row when the second insert of one batch fails", async () => {
     const db = await newDb();
-    // A trigger aborts the second row of the batch: the first must not survive with it.
     db.connection.exec(`
       CREATE TRIGGER refuse_second BEFORE INSERT ON foreman_archive
       WHEN NEW.text = 'second'
@@ -204,7 +199,6 @@ describe("foreman archive read", () => {
   it("listArchiveEntries returns one factory's entries in ascending sequence order", async () => {
     const db = await newDb();
 
-    // Interleaved writers: each factory's own sequence stays dense and ascending.
     appendArchiveEntry(db, entryFor("factory-a", 1));
     appendArchiveEntry(db, entryFor("factory-b", 1));
     appendArchiveEntry(db, entryFor("factory-a", 2));
@@ -239,7 +233,6 @@ function claimFor(factory: string, wakeId: string, snapshot = "snap-1") {
   return { factoryId: factoryId(factory), wakeId, snapshot };
 }
 
-/** Full row contents, so the reopen case compares values and not just counts. */
 function episodeRows(db: LeaseDb) {
   return db.connection
     .prepare("SELECT factory_id, wake_id, attempt, step, transition, at FROM foreman_episode_transitions ORDER BY attempt, step")
@@ -287,7 +280,6 @@ describe("foreman wake claim", () => {
       .prepare("SELECT snapshot FROM foreman_identity_versions WHERE factory_id = ? AND version = 1")
       .get("factory-a") as unknown as { snapshot: string };
     expect(identity.snapshot).toBe("snap-1");
-    // A redelivery rolls back, so the next write must still be able to start a transaction.
     expect(db.connection.isTransaction).toBe(false);
 
     appendArchiveEntry(db, entryFor("factory-a", 1));
@@ -364,7 +356,6 @@ describe("foreman replay projection", () => {
 
     if (!atZero.ok) throw new Error(atZero.error.code);
     if (!atThree.ok) throw new Error(atThree.error.code);
-    // One store, two cutoffs: the row exists either way and the bound is what decides.
     expect(atZero.value.entries).toEqual([]);
     expect(atThree.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
   });
@@ -518,8 +509,6 @@ describe("foreman archive durability", () => {
     const readFirst = () => listArchiveEntries(first, factoryId("factory-a"));
     expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(readFirst());
 
-    // A rival write transaction on the same file: with no busy waiting, the competing append
-    // must refuse rather than read the sequence the rival is about to reuse.
     first.connection.exec("BEGIN IMMEDIATE");
     second.connection.exec("PRAGMA busy_timeout = 0");
     let refusal: number | undefined;
@@ -531,10 +520,8 @@ describe("foreman archive durability", () => {
     } finally {
       first.connection.exec("COMMIT");
     }
-    // SQLITE_BUSY / SQLITE_LOCKED: the contender is refused, not queued behind the rival.
     expect([5, 6]).toContain(refusal);
 
-    // The lock is gone, so the next append is numbered after the rival's committed rows.
     expect(appendArchiveEntry(second, entryFor("factory-a", 7)).sequence).toBe(7);
     expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(readFirst());
   });
@@ -601,8 +588,6 @@ describe("foreman human turn claim", () => {
 
   it("writes the human row in the same transaction as its claim", async () => {
     const db = await newDb();
-    // The claim insert fails after the human row insert has already run, so only a rollback can
-    // leave neither row behind.
     db.connection.exec(
       "CREATE TRIGGER reject_claim BEFORE INSERT ON foreman_turn_claims BEGIN SELECT RAISE(ABORT, 'rejected'); END",
     );
@@ -700,7 +685,6 @@ describe("foreman archive tail", () => {
     const db = await newDb();
     for (const n of [1, 2, 3, 4, 5, 6]) appendArchiveEntry(db, tailEntry(n));
 
-    // 8 selected bytes fits rows 4+5; 8 plus row3's 4 bytes crosses both budgets, so rows 1-3 stay out.
     for (const byteBudget of [8, 11]) {
       const rows = tail(db, 6, byteBudget);
       expect(rows.map((entry) => entry.sequence)).toEqual([4, 5]);
@@ -718,7 +702,6 @@ describe("foreman archive tail", () => {
     }
 
     const zeroTexts = await newDb();
-    // Empty texts cost no bytes, but a zero budget still admits nothing.
     for (const _ of [1, 2]) appendArchiveEntry(zeroTexts, { ...tailEntry(1), text: "" });
     expect(tail(zeroTexts, 100, 0)).toEqual([]);
   });
@@ -733,12 +716,10 @@ describe("foreman archive tail", () => {
 
   it("counts UTF-8 bytes rather than characters", async () => {
     const db = await newDb();
-    // Appended oldest first: "a" (1 byte), "中文" (6 bytes), "é" (2 bytes).
     for (const text of ["a", "\u4e2d\u6587", "\u00e9"]) {
       appendArchiveEntry(db, { ...tailEntry(1), text });
     }
 
-    // 2 + 6 bytes fit exactly; a character count would have admitted the older "a" as well.
     expect(tail(db, 100, 8).map((entry) => entry.text)).toEqual(["\u4e2d\u6587", "\u00e9"]);
   });
 
@@ -749,7 +730,6 @@ describe("foreman archive tail", () => {
     ).join(",");
     db.connection.exec(`INSERT INTO foreman_archive VALUES ${values}`);
 
-    // Ten 4-byte rows fit under 40 bytes; the eleventh would cross, so the other 4,990 stay out.
     expect(tail(db, 5_001, 40).map((entry) => entry.sequence)).toEqual([
       4_991, 4_992, 4_993, 4_994, 4_995, 4_996, 4_997, 4_998, 4_999, 5_000,
     ]);
@@ -801,8 +781,6 @@ describe("foreman archive migration", () => {
     db.connection.exec(`INSERT INTO foreman_archive VALUES ${legacyEntry(1)}`);
     const sql = tableSql(db, "foreman_archive");
     const rows = db.connection.prepare("SELECT * FROM foreman_archive").all();
-    // An index named like one of the new tables survives the drop and makes the schema re-creation
-    // after the drop and rename fail, so the rollback must restore the table that was already gone.
     db.connection.exec("CREATE TABLE probe (x TEXT); CREATE INDEX foreman_turn_claims ON probe (x)");
 
     expect(() => migrateForemanArchive(db)).toThrow(/already an index named foreman_turn_claims/u);

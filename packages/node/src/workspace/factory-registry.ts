@@ -4,7 +4,6 @@ import { err, ok, type Factory, type FactoryId, type FactoryRunState, type Resul
 import type { LeaseDb } from "./lease.ts";
 import type { StoreConnection, StoreOpener } from "./store-contract.ts";
 
-/** Shared by the table's own DDL and the pre-`seq` upgrade, so the two shapes cannot drift. */
 const COLUMN_DDL = `
   seq          INTEGER PRIMARY KEY AUTOINCREMENT,
   factory_id   TEXT NOT NULL UNIQUE,
@@ -18,7 +17,6 @@ export const FACTORY_REGISTRY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS factories (${COLUMN_DDL});
 `;
 
-/** The store returns untyped rows; this shape is fixed by this module's own SQL. */
 interface FactoryRow {
   readonly factory_id: string;
   readonly name: string;
@@ -88,8 +86,8 @@ export function writeFactory(db: LeaseDb, factory: Factory): void {
     .run(factory.id, factory.name, factory.charterPath, factory.runState);
 }
 
-// shortcut: mirrors the lease DB filename because this plan must not edit `lease.ts`; move the
-// constant there when that constraint lifts.
+// shortcut: mirrors the lease DB filename because this plan must not edit `lease.ts`;
+// upgrade: move the constant there when that constraint lifts.
 const HUB_STATE_DB = "hub-state.sqlite";
 
 /**
@@ -126,7 +124,6 @@ export function isRegisteredFactory(
     return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be opened");
   }
   try {
-    // No registry table: nothing was ever registered in this database.
     const table = db
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'factories'")
       .get();

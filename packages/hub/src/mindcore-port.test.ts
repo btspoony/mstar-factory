@@ -21,10 +21,10 @@ describe("utf8ByteLength", () => {
     for (const [text, bytes] of [
       ["", 0],
       ["hello", 5],
-      ["café", 5], // c(1)+a(1)+f(1)+é(2)
-      ["你好", 6], // 3 bytes per CJK char
-      ["🚀", 4], // surrogate pair -> 4 UTF-8 bytes
-      ["Aé中🚀", 10], // 1+2+3+4
+      ["café", 5],
+      ["你好", 6],
+      ["🚀", 4],
+      ["Aé中🚀", 10],
       ["\ud800", 3],
       ["a\ud800b", 5],
     ] as const) {
@@ -368,7 +368,7 @@ describe("driveIngestLoop", () => {
     const oversizedResult = await driveIngestLoop(
       oversized.handle,
       "run-1",
-      async () => ({ text: "你".repeat(20) }), // 60 bytes + JSON wrapper > 64 bytes
+      async () => ({ text: "你".repeat(20) }),
       { maxSteps: 3, maxOutputBytes: 64 },
     );
     expect(oversizedResult.ok).toBe(false);

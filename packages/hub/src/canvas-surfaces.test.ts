@@ -212,7 +212,6 @@ describe("canvas surfaces", () => {
         });
       }
 
-      // Multi-byte UTF-8 characters (3 bytes each) exceeding 32_768 bytes while under 32_768 chars.
       const multibyteOver = "中".repeat(Math.floor(CANVAS_SURFACE_MAX_DSL_BYTES / 3) + 1);
       expect(multibyteOver.length).toBeLessThan(CANVAS_SURFACE_MAX_DSL_BYTES);
       expect(surface(db, "id-4", { title: "Too large multibyte", dsl: multibyteOver })).toMatchObject({
@@ -230,16 +229,13 @@ describe("canvas surfaces", () => {
         expect(surface(db, `board-${i}`, { dsl: `root = Text('${i}')`, now: 1_000 + i }).ok).toBe(true);
       }
 
-      // Inserting a 13th pinned row is refused.
       expect(surface(db, "board-overflow", { title: "Overflow", dsl: "root = Text('overflow')", now: 2_000 })).toMatchObject({
         ok: false,
         code: "CANVAS_SURFACE_LIMIT_REACHED",
       });
 
-      // Inserting an unpinned row is still permitted.
       expect(surface(db, "board-unpinned", { title: "Unpinned", dsl: "root = Text('unpinned')", pinned: false, now: 2_001 }).ok).toBe(true);
 
-      // Pinning that unpinned row while at capacity is refused.
       expect(setCanvasSurfacePinned(db, "board-unpinned", true, 2_002)).toMatchObject({
         ok: false,
         code: "CANVAS_SURFACE_LIMIT_REACHED",
@@ -249,12 +245,10 @@ describe("canvas surfaces", () => {
         code: "CANVAS_SURFACE_LIMIT_REACHED",
       });
 
-      // Updating an already-pinned row succeeds at capacity.
       const updated = surface(db, "board-0", { title: "Board 0 updated", dsl: "root = Text('0-v2')", now: 3_000 });
       expect(updated.ok).toBe(true);
       expect(updated.ok && updated.value.title).toBe("Board 0 updated");
 
-      // Unpinning one frees a slot for the unpinned row.
       expect(setCanvasSurfacePinned(db, "board-1", false, 3_001).ok).toBe(true);
       expect(setCanvasSurfacePinned(db, "board-unpinned", true, 3_002).ok).toBe(true);
       expect(listCanvasSurfaces(db, { pinnedOnly: true })).toHaveLength(CANVAS_SURFACE_MAX_PINNED);
