@@ -7,6 +7,8 @@ import type {
   ExternalBrainModelPreference,
 } from "../../../../packages/hub/src/external-brain-port.ts";
 import { modelDrawerState, type CatalogTier } from "../model-catalog";
+import type { ContextSegmentSummary } from "../console-state-v3";
+import { ContextHandoffModal } from "./ContextHandoffModal";
 import { ModelDrawer } from "./ModelDrawer";
 
 const CATALOG: ExternalBrainModelCatalog = {
@@ -33,6 +35,46 @@ const ADVERTISED: readonly ExternalBrainModel[] = [
   { modelId: "session-model-b", displayName: "Session Model B", isDefault: false, capabilities: ["文本"], reasoningEfforts: [] },
 ];
 
+const CONTEXT_SEGMENTS: readonly [
+  ContextSegmentSummary,
+  ContextSegmentSummary,
+  ContextSegmentSummary,
+  ContextSegmentSummary,
+] = [
+  {
+    index: 1,
+    title: "① 系统提示与工具（段内冻结）",
+    badge: "静态可缓存",
+    badgeTone: "done",
+    body: "身份约束、L0/L1/L2 汇报门控与工具定义；段内冻结。",
+    bytes: null,
+  },
+  {
+    index: 2,
+    title: "② 交接头（0.6E 后台异步更新）",
+    badge: "尚未生成",
+    badgeTone: "neutral",
+    body: "尚未生成交接头，等待达到 0.6E 阈值后后台异步整理。",
+    bytes: 0,
+  },
+  {
+    index: 3,
+    title: "③ 最近轮次（换段完整保留）",
+    badge: "6 轮原文",
+    badgeTone: "neutral",
+    body: "保留最近完整交互与 owner-decisions.md 记录原文。",
+    bytes: null,
+  },
+  {
+    index: 4,
+    title: "④ 本轮输入（Inbox 事件增量）",
+    badge: "增量 2 条",
+    badgeTone: "neutral",
+    body: "来自持久化 hub_inbox 的本轮增量：用户输入原文、L1/L2 事件。",
+    bytes: null,
+  },
+];
+
 type Scenario =
   | "catalog"
   | "catalog_loading"
@@ -49,6 +91,10 @@ const selected = signal<ExternalBrainModelPreference | null>({
   modelId: "gpt-5.2",
 });
 const lastSelected = signal("none");
+const retryEnabled = signal(true);
+const retryCount = signal(0);
+const contextOpen = signal(false);
+const contextDetail = signal(false);
 
 function switchScenario(next: Scenario): void {
   scenario.set(next);
@@ -93,8 +139,20 @@ mount(() => (
           <Button testID="drawer-reopen" onPress={() => open.set(true)} class="px-2 py-1">
             <Text class="text-(length:--text-label) text-accent">reopen</Text>
           </Button>
+          <Button testID="toggle-retry" onPress={() => retryEnabled.set(!retryEnabled())} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">{retryEnabled() ? "retry on" : "retry off"}</Text>
+          </Button>
+          <Button testID="context-open" onPress={() => contextOpen.set(true)} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">context</Text>
+          </Button>
+          <Button testID="context-detail" onPress={() => contextDetail.set(!contextDetail())} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">{contextDetail() ? "L2" : "L1"}</Text>
+          </Button>
           <Text testID="drawer-last-select" class="text-(length:--text-label) text-ink-dim">
             {lastSelected()}
+          </Text>
+          <Text testID="drawer-retry-count" class="text-(length:--text-label) text-ink-dim">
+            {String(retryCount())}
           </Text>
         </View>
       </View>
@@ -117,9 +175,23 @@ mount(() => (
           selected={selected()}
           onSelect={(pref) => {
             lastSelected.set(pref ? JSON.stringify(pref) : "null");
-            if (pref !== null) selected.set(pref);
+            selected.set(pref);
           }}
+          onRetry={
+            retryEnabled()
+              ? () => {
+                  retryCount.set(retryCount() + 1);
+                }
+              : undefined
+          }
           onClose={() => open.set(false)}
+        />
+        <ContextHandoffModal
+          open={contextOpen()}
+          assistantName="小星"
+          segments={CONTEXT_SEGMENTS}
+          detailMode={contextDetail()}
+          onClose={() => contextOpen.set(false)}
         />
       </View>
     </View>

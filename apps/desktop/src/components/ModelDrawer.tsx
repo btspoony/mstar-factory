@@ -1,4 +1,4 @@
-import { Scroll, Text, View, effect, keymap } from "nsh";
+import { Scroll, Text, View, effect, keymap, type JSX } from "nsh";
 import { Button } from "nsh/base";
 import type {
   ExternalBrainModel,
@@ -6,6 +6,7 @@ import type {
   ExternalBrainProvider,
 } from "../../../../packages/hub/src/external-brain-port.ts";
 import { selectableModel, type CatalogTier, type ModelDrawerViewState } from "../model-catalog";
+import { MiniIcon } from "./OnboardingView";
 
 interface ModelDrawerProps {
   readonly open: boolean;
@@ -14,7 +15,30 @@ interface ModelDrawerProps {
   readonly view: ModelDrawerViewState;
   readonly selected: ExternalBrainModelPreference | null;
   readonly onSelect: (pref: ExternalBrainModelPreference | null) => void;
+  readonly onRetry?: () => void;
   readonly onClose: () => void;
+}
+
+export interface ModalScrimProps {
+  readonly testID?: string;
+  readonly onPress: () => void;
+}
+
+/** Translucent dark scrim (NSH-safe, no CSS blur); pressing it closes the modal. */
+export function ModalScrim(props: ModalScrimProps): JSX.Element {
+  return (
+    <View
+      testID={props.testID}
+      accessibilityElementsHidden
+      focusable={false}
+      onPress={props.onPress}
+      class="absolute left-0 right-0 top-0 bottom-0 bg-canvas-bg opacity-75"
+    />
+  );
+}
+
+function formatContextWindow(tokens: number): string {
+  return tokens >= 1000 ? `${Math.round(tokens / 1000)}K` : String(tokens);
 }
 
 const TIER_LABELS: Record<CatalogTier, string> = {
@@ -61,15 +85,42 @@ export function ModelDrawer(props: ModelDrawerProps) {
     }
     if (view.error !== null) {
       return (
-        <Text testID="model-error" class="py-4 text-(length:--text-copy) text-warn">
-          暂时无法读取模型目录
-        </Text>
+        <View
+          testID="model-error"
+          class="gap-2 rounded-(--radius-md) border border-edge bg-surface px-3 py-3"
+        >
+          <Text class="text-(length:--text-copy) text-warn">暂时无法读取模型目录</Text>
+          {props.onRetry !== undefined ? (
+            <Button
+              testID="model-retry"
+              onPress={() => props.onRetry?.()}
+              class={`min-h-9 self-start items-center justify-center rounded-(--radius-md) border border-edge-strong bg-surface-raised px-3 py-1 ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-ink">重试</Text>
+            </Button>
+          ) : null}
+        </View>
       );
     }
     const active = activeCatalogModel(view, props.selected);
     return (
       <>
         <View testID="model-drawer-real-providers" role="radiogroup" class="gap-2">
+          <Button
+            testID="model-option-follow-default"
+            role="radio"
+            accessibilityState={{ checked: props.selected === null }}
+            onPress={() => props.onSelect(null)}
+            class={`min-h-11 w-full flex-row items-center gap-2 rounded-(--radius-md) border px-3 py-2 ${focusRing} ${
+              props.selected === null ? "border-accent bg-bubble" : "border-edge bg-surface"
+            }`}
+          >
+            <MiniIcon name="catalog" tone={props.selected === null ? "ink" : "ink-dim"} />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-(length:--text-copy) font-semibold text-ink">跟随引擎默认</Text>
+              <Text class="text-(length:--text-label) text-ink-faint">由驱动引擎自动选择模型</Text>
+            </View>
+          </Button>
           <View class="flex-row items-center justify-between">
             <Text class="text-(length:--text-label) font-semibold text-ink-dim">可选 Provider</Text>
             <Text class="text-(length:--text-label) text-accent">可透传覆盖</Text>
@@ -126,7 +177,7 @@ export function ModelDrawer(props: ModelDrawerProps) {
             <View class="flex-row flex-wrap gap-1">
               {active.model.contextWindow !== undefined ? (
                 <Text class="rounded-(--radius-full) bg-bubble px-2 py-0.5 text-(length:--text-label) text-ink-dim">
-                  {`上下文：${active.model.contextWindow}`}
+                  {`上下文：${formatContextWindow(active.model.contextWindow)}`}
                 </Text>
               ) : null}
               {active.model.capabilities.map((capability) => (
@@ -199,7 +250,7 @@ export function ModelDrawer(props: ModelDrawerProps) {
             {`Provider：${view.defaultProvider ?? "引擎默认"}`}
           </Text>
           <Text class="text-(length:--text-copy) text-ink-dim">
-            当前驱动引擎直接沿用宿主默认配置运行，无需在此另行切换模型。这不是故障或异常状态。
+            当前驱动引擎直接沿用宿主默认配置运行，无需在此另行切换模型。
           </Text>
         </View>
       );
@@ -306,51 +357,41 @@ export function ModelDrawer(props: ModelDrawerProps) {
 
   return (
     <>
-    {props.open ? (
-    <View
-      testID="model-drawer-backdrop"
-      class="absolute left-0 right-0 top-0 bottom-0 flex-row justify-end bg-surface"
-    >
-      <View
-        testID="model-drawer"
-        role="dialog"
-        accessibilityLabel="模型与 Provider"
-        class="h-full w-[364px] flex-col border-l border-edge-strong bg-surface-raised"
-      >
-        <View class="flex-row items-center gap-2 border-b border-edge px-3 py-3">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="text-(length:--text-heading) font-semibold text-ink">模型与 Provider</Text>
-            <Text testID="model-drawer-subtitle" class="text-(length:--text-label) text-ink-dim">
-              {`驱动引擎：${props.engineName} · ${TIER_LABELS[props.tier]}`}
-            </Text>
+      {props.open ? (
+        <View class="absolute left-0 right-0 top-0 bottom-0 flex-row justify-end">
+          <ModalScrim testID="model-drawer-backdrop" onPress={props.onClose} />
+          <View
+            testID="model-drawer"
+            role="dialog"
+            accessibilityLabel="模型与 Provider"
+            class="h-full w-[364px] flex-col border-l border-edge-strong bg-surface-raised"
+          >
+            <View class="flex-row items-center gap-2 border-b border-edge px-3 py-3">
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text class="text-(length:--text-heading) font-semibold text-ink">模型与 Provider</Text>
+                <Text testID="model-drawer-subtitle" class="text-(length:--text-label) text-ink-dim">
+                  {`驱动引擎：${props.engineName} · ${TIER_LABELS[props.tier]}`}
+                </Text>
+              </View>
+            </View>
+
+            <Scroll testID="model-drawer-scroll" class="min-h-0 flex-1" contentClass="gap-3 px-3 py-3">
+              {renderBody()}
+            </Scroll>
+
+            <View class="flex-row items-center gap-2 border-t border-edge px-3 py-2">
+              <View class="min-w-0 flex-1">{renderFooterNote()}</View>
+              <Button
+                testID="model-drawer-done"
+                onPress={props.onClose}
+                class={`min-h-9 items-center justify-center rounded-(--radius-md) bg-bubble px-4 py-1 ${focusRing}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-accent">完成</Text>
+              </Button>
+            </View>
           </View>
-          <Button
-            testID="model-drawer-close"
-            accessibilityLabel="关闭模型面板"
-            onPress={props.onClose}
-            class={`min-h-9 items-center justify-center rounded-(--radius-full) border border-edge px-3 py-1 ${focusRing}`}
-          >
-            <Text class="text-(length:--text-label) text-ink-dim">关闭</Text>
-          </Button>
         </View>
-
-        <Scroll testID="model-drawer-scroll" class="flex-1" contentClass="gap-3 px-3 py-3">
-          {renderBody()}
-        </Scroll>
-
-        <View class="flex-row items-center gap-2 border-t border-edge px-3 py-2">
-          <View class="min-w-0 flex-1">{renderFooterNote()}</View>
-          <Button
-            testID="model-drawer-done"
-            onPress={props.onClose}
-            class={`min-h-9 items-center justify-center rounded-(--radius-md) bg-bubble px-4 py-1 ${focusRing}`}
-          >
-            <Text class="text-(length:--text-label) font-semibold text-accent">完成</Text>
-          </Button>
-        </View>
-      </View>
-    </View>
-    ) : null}
+      ) : null}
     </>
   );
 }
