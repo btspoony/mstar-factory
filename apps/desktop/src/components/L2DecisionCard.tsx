@@ -2,6 +2,7 @@ import { Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { stripMstarIntentBlock } from "../console-state-copy";
 import type { L2DecisionCardItem, L2DeliveryFeedback } from "../console-state-v3";
+import { DecorativeGlyph } from "./OnboardingView";
 
 interface L2DecisionCardProps {
   readonly card: L2DecisionCardItem;
@@ -131,13 +132,18 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
       <View class="flex-row items-center justify-between gap-2">
         <View class={`rounded-(--radius-full) border px-2 py-0.5 ${pillClass()}`}>
           <Text class={`text-(length:--text-label) font-semibold ${pillTextClass()}`}>
-            {isResolved()
-              ? "✓ 已记录拍板"
-              : detailMode()
-                ? displayText(props.card.badge)
-                : isBlocked()
-                  ? "卡住了"
-                  : "等你拿主意"}
+            {isResolved() ? (
+              <>
+                <DecorativeGlyph glyph="✓" />
+                {" 已记录拍板"}
+              </>
+            ) : detailMode() ? (
+              displayText(props.card.badge)
+            ) : isBlocked() ? (
+              "卡住了"
+            ) : (
+              "等你拿主意"
+            )}
           </Text>
         </View>
         {!props.compact && props.onJumpNode ? (

@@ -501,7 +501,10 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
       >
         <View class="flex-row items-center justify-between px-2 py-1">
           <Text class="text-(length:--text-label) text-ink-faint">选择目标</Text>
-          <Text class="text-(length:--text-label) text-ink-faint">↑↓ · Enter · Esc</Text>
+          <Text class="text-(length:--text-label) text-ink-faint">
+            <DecorativeGlyph glyph="↑↓" />
+            {" · Enter · Esc"}
+          </Text>
         </View>
         {items.map((candidate, index) => {
           const bare = bareAliasName(candidate.alias);
@@ -656,7 +659,8 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
             class={`self-start min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5 ${focusRing}`}
           >
             <Text class="text-(length:--text-label) text-accent">
-              在看板中查看 →
+              {"在看板中查看 "}
+              <DecorativeGlyph glyph="→" />
             </Text>
           </Button>
         ) : null}
@@ -910,7 +914,8 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
             testID="hub-light-hint-text"
             class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint"
           >
-            {`${props.hint.icon} ${stripMstarIntentBlock(props.hint.text)}`}
+            <DecorativeGlyph glyph={props.hint.icon} />
+            {` ${stripMstarIntentBlock(props.hint.text)}`}
           </Text>
         </View>
       ) : null}

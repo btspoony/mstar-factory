@@ -518,7 +518,7 @@ export const COLLAB_PULSE_DURATION_MS = 780;
 export const COLLAB_ACTIVE_WINDOW_MS = 2600;
 export const COLLAB_PILL_HEIGHT = 26;
 export const COLLAB_PILL_RESTING_WIDTH = 24;
-const TAKEOVER_BANNER_TEXT = "⏸ 已暂停自动推进，等你处理完再交还给团队";
+const TAKEOVER_BANNER_TEXT = "已暂停自动推进，等你处理完再交还给团队";
 
 export const SOFT_TERRITORY_SPEC = {
   borderWidth: 1,
@@ -1543,7 +1543,8 @@ function Level0ForemanCard(props: {
             style={{ borderColor: token("focus"), backgroundColor: withAlpha(token("focus"), 0.14) }}
           >
             <Text style={{ numberOfLines: 2, color: token("focus") }} class="text-(length:--text-label) font-semibold">
-              {TAKEOVER_BANNER_TEXT}
+              <DecorativeGlyph glyph="⏸" />
+              {` ${TAKEOVER_BANNER_TEXT}`}
             </Text>
           </View>
         ) : null}
@@ -1586,7 +1587,8 @@ function Level0ForemanCard(props: {
               style={{ color: sub.hasAttention ? token("warn") : token("ink-dim"), numberOfLines: 1 }}
               class="text-(length:--text-label) font-medium"
             >
-              {sub.label}
+              {sub.label.slice(0, -1)}
+              <DecorativeGlyph glyph="↗" />
             </Text>
           </Button>
         ) : null}
@@ -2268,7 +2270,8 @@ function FactoryDashboardCanvas(props: {
               style={{ backgroundColor: shellsOpen ? token("surface-hover") : withAlpha(token("surface-raised"), 0.7) }}
             >
               <Text class="text-(length:--text-label) text-ink-faint">
-                {`${shellCount} 个普通终端已折叠 ${shellsOpen ? "▾" : "▸"}`}
+                {`${shellCount} 个普通终端已折叠 `}
+                <DecorativeGlyph glyph={shellsOpen ? "▾" : "▸"} />
               </Text>
             </Button>
           ) : null}
@@ -2408,7 +2411,8 @@ function FactoryDashboardCanvas(props: {
               style={{ color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
               class="text-(length:--text-label) font-medium"
             >
-              {`${sym} ${collabPairTopic(model.pair)}`}
+              <DecorativeGlyph glyph={sym} />
+              {` ${collabPairTopic(model.pair)}`}
             </Text>
           ) : null}
         </Button>
@@ -2785,7 +2789,8 @@ function FactoryDashboardCanvas(props: {
                   }}
                 >
                   <Text style={{ color: selected ? token("accent") : token("ink-dim"), numberOfLines: 1 }} class="text-(length:--text-label) min-w-0 flex-1 font-medium">
-                    {`${port.directionSymbol} ${port.peerLabel}`}
+                    <DecorativeGlyph glyph={port.directionSymbol} />
+                    {` ${port.peerLabel}`}
                   </Text>
                   <Text style={{ color: selected ? token("accent") : token("ink") }} class="text-(length:--text-label) font-mono font-semibold">
                     {String(port.pair.count)}
@@ -3035,7 +3040,8 @@ function FactoryDashboardCanvas(props: {
                             style={{ color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
                             class="text-(length:--text-label) font-medium"
                           >
-                            {`${sym} ${collabPairTopic(model.pair)}`}
+                            <DecorativeGlyph glyph={sym} />
+                            {` ${collabPairTopic(model.pair)}`}
                           </Text>
                         ) : null}
                       </Button>

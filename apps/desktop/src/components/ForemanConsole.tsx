@@ -3958,7 +3958,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           <Button
             testID="attention-drill"
             onPress={handleAttentionDrill}
-            class={`min-h-7 shrink-0 flex-row items-center justify-center rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-0.5 ${FOCUS_RING}`}
+            class={`min-h-7 shrink-0 flex-row items-center justify-center gap-1 rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-0.5 ${FOCUS_RING}`}
           >
             <Text class="text-(length:--text-label) font-semibold text-accent">深入子画布 </Text>
             <DecorativeGlyph glyph="↗" class="text-(length:--text-label) font-semibold text-accent" />

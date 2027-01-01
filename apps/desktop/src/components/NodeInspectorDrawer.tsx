@@ -345,18 +345,19 @@ const STATUS_PILL_TEXT: Readonly<Record<CanvasNodeStatus, string>> = {
 const PERMISSION_ROWS: readonly {
   readonly name: string;
   readonly grant: string;
+  readonly glyph?: string;
   readonly isHubOnly: boolean;
 }[] = [
-  { name: "recall", grant: "✓ 并发读", isHubOnly: false },
-  { name: "knowledge_read", grant: "✓ 并发读", isHubOnly: false },
-  { name: "capture", grant: "✓ 候选写", isHubOnly: false },
+  { name: "recall", grant: "并发读", glyph: "✓", isHubOnly: false },
+  { name: "knowledge_read", grant: "并发读", glyph: "✓", isHubOnly: false },
+  { name: "capture", grant: "候选写", glyph: "✓", isHubOnly: false },
   { name: "knowledge_write", grant: "仅 Hub 串行", isHubOnly: true },
 ];
 
 function KvRow(props: { readonly label: string; readonly value: string }) {
   return (
     <View class="flex-row items-start gap-2">
-      <Text class="w-20 shrink-0 text-(length:--text-label) text-ink-faint">
+      <Text style={{ numberOfLines: 1 }} class="shrink-0 text-(length:--text-label) text-ink-faint">
         {props.label}
       </Text>
       <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink">
@@ -630,19 +631,21 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     return { a: resolveAlias(pair.actorAId), b: resolveAlias(pair.actorBId) };
   };
 
-  const pairHeaderRoute = (): string => {
+  const pairHeaderRoute = (): { readonly from: string; readonly sym: string; readonly to: string } => {
     const pair = props.pair;
-    if (pair === null || pair === undefined) return "";
+    if (pair === null || pair === undefined) return { from: "", sym: "→", to: "" };
     const { a, b } = pairAliases();
     const list = scopedExchanges();
     const aTokens = actorTokensOf(pair.actorAId);
     const ab = list.some((record) => recordMatchesTokens(record, aTokens, "from"));
     const ba = list.some((record) => recordMatchesTokens(record, aTokens, "to"));
-    if (ab && !ba) return `@${a} → @${b}`;
-    if (ba && !ab) return `@${b} → @${a}`;
-    if (ab && ba) return `@${a} ⇄ @${b}`;
-    if (pair.bidirectional) return `@${a} ⇄ @${b}`;
-    return pair.latestDirection === "b_to_a" ? `@${b} → @${a}` : `@${a} → @${b}`;
+    if (ab && !ba) return { from: `@${a}`, sym: "→", to: `@${b}` };
+    if (ba && !ab) return { from: `@${b}`, sym: "→", to: `@${a}` };
+    if (ab && ba) return { from: `@${a}`, sym: "⇄", to: `@${b}` };
+    if (pair.bidirectional) return { from: `@${a}`, sym: "⇄", to: `@${b}` };
+    return pair.latestDirection === "b_to_a"
+      ? { from: `@${b}`, sym: "→", to: `@${a}` }
+      : { from: `@${a}`, sym: "→", to: `@${b}` };
   };
 
   const followTarget = (): { readonly alias: string; readonly actorId?: string } | null => {
@@ -812,7 +815,14 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       return detailMode() ? props.mind.label : "项目偏好与经验";
     }
     if (showCollab() && props.pair != null) {
-      return pairHeaderRoute();
+      const route = pairHeaderRoute();
+      return (
+        <>
+          {`${route.from} `}
+          <DecorativeGlyph glyph={route.sym} />
+          {` ${route.to}`}
+        </>
+      );
     }
     if (props.node !== null) {
       return `${nodeRoleText(props.node)} · ${props.node.title}`;
@@ -1134,7 +1144,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             value={usage?.costUsd !== null && usage?.costUsd !== undefined ? `$${usage.costUsd}` : "—"}
           />
           <View class="flex-row items-start gap-2">
-            <Text class="w-20 shrink-0 text-(length:--text-label) text-ink-faint">
+            <Text style={{ numberOfLines: 1 }} class="shrink-0 text-(length:--text-label) text-ink-faint">
               resumeToken
             </Text>
             {token !== "" ? (
@@ -1419,9 +1429,17 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               <Text
                 class={`text-(length:--text-label) font-semibold ${STATUS_PILL_TEXT[node.status]}`}
               >
-                {isTakingOverNode(node)
-                  ? "⏸ 你正在亲自处理"
-                  : `${STATUS_SYMBOL[node.status]} ${bossStatusLabel(node.status, detailMode())}`}
+                {isTakingOverNode(node) ? (
+                  <>
+                    <DecorativeGlyph glyph="⏸" />
+                    {" 你正在亲自处理"}
+                  </>
+                ) : (
+                  <>
+                    <DecorativeGlyph glyph={STATUS_SYMBOL[node.status]} />
+                    {` ${bossStatusLabel(node.status, detailMode())}`}
+                  </>
+                )}
               </Text>
             </View>
           </View>
@@ -1716,8 +1734,18 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               {mind.liveConnected
                 ? mind.rev === 0 && mind.cognitionCount === 0 && mind.candidates.length === 0
                   ? "已检测到句柄 · 快照同步待接入"
-                  : "● 已连接实时句柄"
-                : "○ 待连接"}
+                  : (
+                      <>
+                        <DecorativeGlyph glyph="●" />
+                        {" 已连接实时句柄"}
+                      </>
+                    )
+                : (
+                    <>
+                      <DecorativeGlyph glyph="○" />
+                      {" 待连接"}
+                    </>
+                  )}
             </Text>
           </View>
         </View>
@@ -1746,6 +1774,12 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                   row.isHubOnly ? "text-accent" : "text-positive"
                 }`}
               >
+                {row.glyph !== undefined ? (
+                  <>
+                    <DecorativeGlyph glyph={row.glyph} />
+                    {" "}
+                  </>
+                ) : null}
                 {row.grant}
               </Text>
             </View>
@@ -1982,7 +2016,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 >
                   <View class="flex-row flex-wrap items-center justify-between gap-1.5">
                     <Text class="min-w-0 flex-1 text-(length:--text-label) font-semibold text-ink">
-                      {`@${bareAlias(record.fromAlias) || record.fromActorId} → @${bareAlias(record.toAlias) || record.toActorId}`}
+                      {`@${bareAlias(record.fromAlias) || record.fromActorId} `}
+                      <DecorativeGlyph glyph="→" />
+                      {` @${bareAlias(record.toAlias) || record.toActorId}`}
                     </Text>
                     <View class="shrink-0 rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
                       <Text
@@ -2068,7 +2104,8 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             class={`min-h-9 flex-1 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-1.5 ${focusRing}`}
           >
             <Text class="text-(length:--text-label) font-semibold text-ink">
-              {`进入 @${target?.alias ?? ""} ↗`}
+              {`进入 @${target?.alias ?? ""} `}
+              <DecorativeGlyph glyph="↗" />
             </Text>
           </Button>
         ) : (
