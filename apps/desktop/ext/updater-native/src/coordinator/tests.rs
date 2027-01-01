@@ -194,19 +194,11 @@ fn healthy_update_clears_and_failed_start_restores() {
 
     // The install landed the new app, which never reports health.
     write_version(&app, "0.1.0", 2);
-    wait_for("the rollback record", || locator.rollback().exists());
-
-    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
-    assert_eq!(rollback["restored"], true, "{rollback}");
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
+    let rollback = assert_restored(&locator, &app, "0.0.9", 1);
     let failed = PathBuf::from(rollback["failedCopy"].as_str().unwrap());
     assert!(failed.is_dir(), "the failed app is kept, not deleted");
     assert_eq!(bundle_version(&failed).unwrap(), ("0.1.0".to_owned(), 2));
     assert!(failed.join("Contents/MacOS/mstar-factory").is_file(), "nothing was removed recursively");
-    let status = update_status(&locator);
-    assert_eq!(status["status"], "rolled-back", "{status}");
-    assert_eq!(status["failedCopy"], rollback["failedCopy"]);
-    assert_eq!(status["restored"], true);
 }
 
 #[test]
@@ -224,10 +216,7 @@ fn delayed_installs_stay_supervised_before_and_after_begin() {
 
     // The install lands late, and the new app still never starts healthy.
     write_version(&app, "0.1.0", 2);
-    wait_for("the late rollback", || locator.rollback().exists());
-    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
-    assert_eq!(update_status(&locator)["status"], "rolled-back");
+    assert_restored(&locator, &app, "0.0.9", 1);
 
     let (_root, app, locator) = fixture("begun", "0.0.9", 1);
     let mut prompt = limits();
@@ -243,10 +232,7 @@ fn delayed_installs_stay_supervised_before_and_after_begin() {
     assert!(!locator.expired().exists());
     assert!(!locator.rollback().exists());
     write_version(&app, "0.1.0", 2);
-    wait_for("the late rollback", || locator.rollback().exists());
-    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
-    assert_eq!(update_status(&locator)["status"], "rolled-back");
+    assert_restored(&locator, &app, "0.0.9", 1);
 }
 
 #[test]
@@ -458,14 +444,26 @@ fn begin_install_refuses_without_a_supervised_attempt() {
 
 // --- Outcomes that replace each other ------------------------------------------------
 
+fn assert_restored(locator: &Locator, app: &Path, version: &str, build: u64) -> Value {
+    wait_for("the rollback record", || locator.rollback().exists());
+    wait_for("the settled rollback", || !locator.marker().exists());
+    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
+    assert_eq!(rollback["restored"], true, "{rollback}");
+    assert_eq!(bundle_version(app).unwrap(), (version.to_owned(), build));
+    let status = update_status(locator);
+    assert_eq!(status["status"], "rolled-back", "{status}");
+    assert_eq!(status["failedCopy"], rollback["failedCopy"]);
+    assert_eq!(status["restored"], true);
+    rollback
+}
+
 /// Drives a real rollback: prepare, replace the app without health, wait for the restore.
 fn roll_back(locator: &Locator, app: &Path) {
     assert_prepared(&prepare(locator, &limits(), "0.1.0", None, 0));
     write_version(app, "0.1.0", 2);
-    wait_for("the rollback record", || locator.rollback().exists());
+    assert_restored(locator, app, "0.0.9", 1);
     // The helper removes the marker once the record is in place: only then is the rollback settled.
     wait_for("the settled rollback", || !locator.marker().exists());
-    assert_eq!(update_status(locator)["status"], "rolled-back");
 }
 
 #[test]
@@ -728,16 +726,8 @@ fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
     assert_prepared(&prepare(&locator, &limits(), "0.3.0", Some(4), 0));
     assert_eq!(begin_install(&locator)["status"], "begun");
     write_version(&app, "0.3.0", 4);
-    wait_for("the rollback record", || locator.rollback().exists());
-
-    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
-    assert_eq!(rollback["restored"], true, "{rollback}");
-    assert_eq!(bundle_version(&app).unwrap(), ("0.2.0".to_owned(), 3));
+    let rollback = assert_restored(&locator, &app, "0.2.0", 3);
     assert_eq!(bundle_version(Path::new(rollback["failedCopy"].as_str().unwrap())).unwrap(), ("0.3.0".to_owned(), 4));
-    let rolled_back = update_status(&locator);
-    assert_eq!(rolled_back["status"], "rolled-back", "{rolled_back}");
-    assert_eq!(rolled_back["failedCopy"], rollback["failedCopy"]);
-    assert_eq!(rolled_back["restored"], true);
 }
 
 #[test]

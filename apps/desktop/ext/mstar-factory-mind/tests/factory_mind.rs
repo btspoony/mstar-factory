@@ -239,6 +239,26 @@ fn recv(reader: &mut BufReader<ChildStdout>) -> Value {
     serde_json::from_str(&line).expect("json-rpc response")
 }
 
+fn send_initialize(stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>) -> Value {
+    send(stdin, &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    recv(reader)
+}
+
+fn send_ask(stdin: &mut ChildStdin, id: u32, question: &str) {
+    send(stdin, &json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": TOOL_NAME, "arguments": {"question": question}}
+    }));
+}
+
+fn call_ask(stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>, id: u32, question: &str) -> Value {
+    send_ask(stdin, id, question);
+    recv(reader)
+}
+
 fn write_fake_harness(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("fake-omp");
     std::fs::write(
@@ -262,11 +282,7 @@ fn stdio_mcp_exposes_tools_and_returns_structured_receipt() {
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
 
-    send(&mut stdin, &json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
-    }));
-    let init = recv(&mut reader);
+    let init = send_initialize(&mut stdin, &mut reader);
     assert_eq!(init["result"]["serverInfo"]["name"], "mstar-factory-mind");
 
     send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
@@ -280,11 +296,7 @@ fn stdio_mcp_exposes_tools_and_returns_structured_receipt() {
     assert!(names.contains(&TOOL_NAME), "tools: {names:?}");
     assert!(names.contains(&"mind_frame"));
 
-    send(&mut stdin, &json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": TOOL_NAME, "arguments": {"question": "What does this project remember?"}}
-    }));
-    let call = recv(&mut reader);
+    let call = call_ask(&mut stdin, &mut reader, 3, "What does this project remember?");
     assert_eq!(call["result"]["isError"], false, "call: {call:?}");
     let payload: Value = serde_json::from_str(
         call["result"]["content"][0]["text"].as_str().expect("text"),
@@ -314,16 +326,8 @@ fn stdio_mcp_reports_honest_structured_error_without_harness() {
     );
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
-    send(&mut stdin, &json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
-    }));
-    let _ = recv(&mut reader);
-    send(&mut stdin, &json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": TOOL_NAME, "arguments": {"question": "Anything?"}}
-    }));
-    let call = recv(&mut reader);
+    let _ = send_initialize(&mut stdin, &mut reader);
+    let call = call_ask(&mut stdin, &mut reader, 2, "Anything?");
     let text = call["result"]["content"][0]["text"].as_str().expect("text");
     let payload: Value = serde_json::from_str(text).expect("error envelope");
     // A missing authority root or an unavailable harness both yield an honest structured error,
@@ -353,15 +357,8 @@ fn two_concurrent_stdio_processes_see_no_read_only_secondary_and_leave_no_childr
         );
         let mut stdin = child.stdin.take().expect("stdin");
         let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
-        send(&mut stdin, &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
-        }));
-        let _ = recv(&mut reader);
-        send(&mut stdin, &json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": TOOL_NAME, "arguments": {"question": "concurrent question"}}
-        }));
+        let _ = send_initialize(&mut stdin, &mut reader);
+        send_ask(&mut stdin, 2, "concurrent question");
         children.push((child, stdin, reader));
     }
     let mut texts = Vec::new();
