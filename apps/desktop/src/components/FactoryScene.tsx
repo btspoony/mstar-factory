@@ -47,7 +47,6 @@ export function FactoryScene(props: FactorySceneProps) {
         };
 
         cx.save();
-        // The approved 360 x 142 artwork renders at its native 1x grid.
         const skyStops = [stage === 2 ? "#194879" : "#102548", "#294c86", "#618bc0", "#ffac91", "#ffe2ab"];
         const sky = cx.createLinearGradient(0, 0, 0, 142);
         skyStops.forEach((value, i) => sky.addColorStop([0, 0.34, 0.59, 0.83, 1][i], value));
@@ -145,8 +144,6 @@ export function FactoryScene(props: FactorySceneProps) {
         rect(0, 128, 360, 14, ink);
         for (let i = 0; i < 55; i++) rect(rand() * 360, 130 + rand() * 10, (rand() * 15) | 0, 1, "#1b3151");
 
-        // The console's small factory guide: the shared worker drawing, on the
-        // scene's 360 x 142 grid.
         drawWorker(cx, 141, 80, lit);
         for (let i = 0; i < 16; i++) rect(rand() * 360, 124 + rand() * 15, 3, 1, "#e7a068");
         cx.restore();

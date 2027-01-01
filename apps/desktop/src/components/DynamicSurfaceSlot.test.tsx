@@ -46,7 +46,6 @@ test("Full 12-component board renders with 0-Token Live-Ref hydration and live s
     expect(initialBody).not.toContain(banned);
   }
 
-  // Updating liveSource signal updates status, elapsed, workers, and Mindcore rev at 0 Token.
   await app.press("id:bump-live");
   await app.waitUntil(() => app.texts().join("\n").includes("09:45"), { timeout: 10000 });
   const updatedBody = app.texts().join("\n");
@@ -76,7 +75,6 @@ test("DecisionCard enforces zero preselection and switches to resolved state on 
   await app.press("id:mode-full");
   await app.waitUntil(() => app.shows("id:openui-decision-card-card-l2-1"), { timeout: 15000 });
 
-  // Zero preselection: confirm starts disabled and all radio options are unchecked.
   expect(app.enabled("id:openui-decision-confirm-card-l2-1")).toBe(false);
   expect(app.accessibility("id:openui-decision-option-card-l2-1-opt-approve")).toMatchObject({
     role: "radio",
@@ -88,7 +86,6 @@ test("DecisionCard enforces zero preselection and switches to resolved state on 
   });
   expect(app.texts()).toContain("none");
 
-  // Explicit human option pick enables confirm and dispatches owner_click payload.
   await app.press("id:openui-decision-option-card-l2-1-opt-approve");
   await app.waitUntil(() => app.enabled("id:openui-decision-confirm-card-l2-1"), {
     timeout: 10000,
@@ -103,8 +100,6 @@ test("DecisionCard enforces zero preselection and switches to resolved state on 
     { timeout: 10000 },
   );
 
-  // Live resolution via allL2Cards flips card to green confirmation record
-  // while pendingL2Cards stays empty (inbox.pending metric drops to 0).
   await app.press("id:resolve-live-l2");
   await app.waitUntil(() => app.shows("id:openui-decision-resolved-card-l2-1"), { timeout: 10000 });
   const resolvedBody = app.texts().join("\n");

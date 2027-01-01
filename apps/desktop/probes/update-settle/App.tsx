@@ -48,7 +48,6 @@ const native: NativeUpdaterModule = {
   completeUpdate: () => Promise.resolve(JSON.stringify({ status: "cleared" })),
   cancelUpdate: () => Promise.resolve(JSON.stringify({ status: "cancelled" })),
   updateStatus: () => {
-    // The attempt is pending until the settle clears it, then idle.
     const snapshot = settled
       ? {
           status: "idle",

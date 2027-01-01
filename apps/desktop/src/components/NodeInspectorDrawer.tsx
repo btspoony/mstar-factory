@@ -1409,7 +1409,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         ) : null}
 
-        {/* 1. Identity */}
         <View
           testID="brief-identity"
           class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
@@ -1452,7 +1451,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
 
         {isExternalActor() ? terminalTailSection(node) : null}
 
-        {/* 2. One-line conclusion */}
         <View
           testID="brief-conclusion"
           class={`gap-1.5 rounded-(--radius-md) border bg-surface p-3 ${
@@ -1471,7 +1469,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </Text>
         </View>
 
-        {/* 3. Next action */}
         <View
           testID="brief-next-action"
           class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
@@ -1527,7 +1524,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           ) : null}
         </View>
 
-        {/* 4. Inline L2 decision card */}
         {props.l2Card !== null ? (
           <View testID="brief-inline-l2">
             <L2DecisionCard
@@ -1541,7 +1537,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         ) : null}
 
-        {/* 5. Exit actions */}
         <View
           testID="brief-exits"
           class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
@@ -1620,7 +1615,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           </View>
         </View>
 
-        {/* 6. Expand technical details (L2) */}
         <View class="rounded-(--radius-md) border border-edge bg-surface">
           <Button
             testID="brief-tech-toggle"
@@ -1711,7 +1705,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         </View>
       ) : null}
 
-      {/* Multi-process access summary */}
       {detailMode() ? (
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <View class="flex-row items-center justify-between gap-2">
@@ -1757,7 +1750,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       </View>
       ) : null}
 
-      {/* Minimal permission matrix */}
       {detailMode() ? (
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <Text class="text-(length:--text-label) font-semibold text-ink-dim">
@@ -1788,7 +1780,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
       </View>
       ) : null}
 
-      {/* Active Cognition notes */}
       <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
         <Text class="text-(length:--text-label) font-semibold text-ink-dim">
           {detailMode()
@@ -1810,7 +1801,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         )}
       </View>
 
-      {/* Pending capture candidate queue */}
       <View
         testID="mind-candidates"
         class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
@@ -1898,7 +1888,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
         )}
       </View>
 
-      {/* Cross-factory preference sync: read-only preview, explicit per-item adopt */}
       <View
         testID="mind-adopt-section"
         class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
@@ -2138,7 +2127,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
           accessibilityLabel="节点简报与心智检查抽屉"
           class="h-full w-full max-w-[440px] flex-col rounded-(--radius-md) border border-edge-strong bg-surface-raised"
         >
-          {/* Drawer header */}
           <View class="gap-2 border-b border-edge bg-surface px-4 py-3">
             <View class="flex-row items-start justify-between gap-2">
               <View class="min-w-0 flex-1 gap-0.5">
@@ -2237,7 +2225,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             ) : null}
           </View>
 
-          {/* Optional honest action notice */}
           {!isMemoryMode() && props.actionNotice != null && props.actionNotice.trim().length > 0 ? (
             <View
               testID="inspector-action-notice"
@@ -2285,7 +2272,6 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             </Scroll>
           ) : null}
 
-          {/* Drawer footer: single shared exit action plus tab-specific actions */}
           {isMemoryMode() ? null : (
           <View class="gap-2 border-t border-edge bg-surface px-4 py-2.5">
             {showMind() && props.mind !== null ? (

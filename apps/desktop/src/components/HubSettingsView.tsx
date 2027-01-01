@@ -512,14 +512,12 @@ export function HubSettingsView(props: HubSettingsViewProps) {
       class="min-h-0 flex-1 bg-surface font-sans"
     >
       <View class="gap-4 p-5 pb-20">
-        {/* Header */}
         <View class="gap-1">
           <Text class="text-(length:--text-heading) font-semibold text-ink">
             {detailMode() ? "驱动与设置" : "偏好设置"}
           </Text>
         </View>
 
-        {/* Card 1: Unified Assistant & Pet Persona */}
         <View
           testID="settings-persona-card"
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
@@ -572,7 +570,6 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           ) : null}
         </View>
 
-        {/* Card 2: Active Driving Engine */}
         <View
           testID="settings-engine-card"
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
@@ -656,7 +653,6 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           </View>
         </View>
 
-        {/* Card 3: Obsidian Carbon appearance */}
         <View
           testID="settings-appearance-card"
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
@@ -676,7 +672,6 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           </View>
         </View>
 
-        {/* Card 4: Mindcore Cross-platform Multi-process Status */}
         <View
           testID="settings-mindcore-card"
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
@@ -729,7 +724,6 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           )}
         </View>
 
-        {/* Card 4: Window Boundary & Full Settings */}
         <View
           testID="settings-window-card"
           class="gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4"

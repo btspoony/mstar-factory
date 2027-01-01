@@ -196,14 +196,12 @@ test("MemoryPanel drawer remember/ignore and keep-all share live state with full
   );
   expect(app.texts("id:memory-kept-section").join("\n")).not.toContain("经验乙先跑单测");
 
-  // Drawer keeps Canvas active and still shows hub scope in tabs.
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);
   expect(app.shows("id:scene-dashboard")).toBe(true);
 
   await app.press("id:inspector-close");
   await app.waitUntil(() => !app.shows("id:node-inspector-drawer"), { timeout: 10000 });
 
-  // Full-page module reflects the same live mutations immediately.
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-module-view"), { timeout: 10000 });
   await app.waitUntil(
@@ -215,13 +213,11 @@ test("MemoryPanel drawer remember/ignore and keep-all share live state with full
   expect(app.shows("id:memory-candidate-cand-hub-2")).toBe(false);
   expect(app.shows("id:memory-candidate-cand-hub-3")).toBe(true);
 
-  // Keep-all in the drawer absorbs remaining scoped pending candidates.
   await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-memory-select-hub-local"), { timeout: 10000 });
   await app.press("id:scene-memory-select-hub-local");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   await app.waitUntil(() => app.enabled("id:memory-keep-all"), { timeout: 10000 });
-  // Search filter hides the pending row; keep-all still counts the whole scope.
   await app.paste("id:memory-search-input", { text: "没有任何匹配" });
   await app.waitUntil(
     () => app.texts("id:memory-panel-drawer").join("\n").includes("没有匹配的偏好。"),
@@ -258,7 +254,6 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(app.shows("id:memory-scope-factory-2")).toBe(true);
   expect(app.shows("id:memory-scope-hub")).toBe(true);
 
-  // Kept preferences are the primary section above pending candidates.
   await app.waitUntil(
     () => app.texts("id:memory-kept-section").join("\n").includes("喜欢简洁排版") &&
       app.texts("id:memory-pending-section").join("\n").includes("偏好留白多一点"),
@@ -270,7 +265,6 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(pendingBox).not.toBeNull();
   expect(keptBox!.y).toBeLessThan(pendingBox!.y);
 
-  // Search filters by item text, then by scope label, case-insensitively.
   await app.paste("id:memory-search-input", { text: "局域网" });
   await app.waitUntil(
     () => app.texts("id:memory-pending-section").join("\n").includes("预览链接优先给局域网直连") &&
@@ -288,7 +282,6 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(app.texts("id:memory-kept-section").join("\n")).toContain("喜欢简洁排版");
   await app.clear("id:memory-search-input");
 
-  // Status filter switches between kept-only, pending-only and all.
   await app.press("id:memory-filter-pending");
   await app.waitUntil(() => !app.shows("id:memory-kept-section"), { timeout: 10000 });
   expect(app.shows("id:memory-pending-section")).toBe(true);
@@ -308,7 +301,6 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(allPending).toContain("预览链接优先给局域网直连");
   expect(allPending).not.toContain("capture");
 
-  // Global scope shows 全局 badge and no sync button.
   await app.press("id:memory-scope-hub");
   await app.waitUntil(
     () => app.accessibility("id:memory-scope-hub")?.selected === true,
@@ -320,7 +312,6 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(app.texts("id:memory-pending-section").join("\n")).toContain("暂无待确认候选。");
   expect(app.enabled("id:memory-keep-all")).toBe(false);
 
-  // Project scope filters candidates and shows 同步到其他项目 for non-global kept items.
   await app.press("id:memory-scope-factory-1");
   await app.waitUntil(
     () => app.accessibility("id:memory-scope-factory-1")?.selected === true,
@@ -332,16 +323,13 @@ test("MemoryPanel full-page scope tabs, global badge, and honest sync-to-other-p
   expect(app.texts("id:memory-kept-section").join("\n")).not.toContain("先给结论和效果");
 
   expect(app.shows("id:memory-sync-kept-factory-1-0-factory-2")).toBe(true);
-  // No empty-target fallback button without eligible project targets.
   expect(app.shows("id:memory-sync-kept-factory-1-0")).toBe(false);
-  // Global scope is not offered as an "other project" sync target.
   expect(app.shows("id:memory-sync-kept-factory-1-0-hub")).toBe(false);
   await app.press("id:memory-sync-kept-factory-1-0-factory-2");
   await app.waitUntil(
     () => app.texts("id:memory-panel-notice").join("\n").includes("未在来源项目中找到"),
     { timeout: 10000 },
   );
-  // No matching record -> port.adopt never invoked (no fake local-only sync).
   expect(app.texts("id:exit-port-log").join("")).not.toContain("采纳条目:");
   expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
 });
@@ -384,7 +372,6 @@ test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three sta
 
   await app.press("id:rail-item-memory");
   await app.waitUntil(() => app.shows("id:memory-panel"), { timeout: 10000 });
-  // Boss L1 hides MCP/stdio internals completely.
   expect(app.shows("id:memory-denoise-banner")).toBe(false);
   expect(app.shows("id:memory-denoise-hint")).toBe(false);
   expect(app.shows("id:memory-version-status")).toBe(false);
@@ -401,7 +388,6 @@ test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three sta
   expect(app.texts("id:memory-denoise-hint").join("\n")).toContain("已去噪：仅沉淀规矩/决定/纠偏");
   expect(app.texts("id:memory-version-status").join("\n")).toContain("Mindcore 0.6.2");
 
-  // Scope factory-1: binary ready + real command hint + live connection from sceneIr().memories.
   await app.press("id:memory-scope-factory-1");
   await app.waitUntil(
     () => app.accessibility("id:memory-scope-factory-1")?.selected === true,
@@ -411,7 +397,6 @@ test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three sta
   expect(app.texts("id:memory-mcp-hint").join("\n")).toBe("mstar-factory-mind --stdio --factory factory-1");
   expect(app.texts("id:memory-version-status").join("\n")).toContain("实时已连接");
 
-  // Scope factory-2: binary unavailable -> 未就绪, never 可用.
   await app.press("id:memory-scope-factory-2");
   await app.waitUntil(
     () => app.accessibility("id:memory-scope-factory-2")?.selected === true,
@@ -421,7 +406,6 @@ test("MemoryPanel full page hides the MCP banner in L1, wires real MCP three sta
   expect(app.texts("id:memory-mcp-status").join("\n")).not.toContain("可用");
   expect(app.texts("id:memory-mcp-hint").join("\n")).toBe("stdio 接入命令未提供");
 
-  // Hub scope omits mcpBinaryAvailable in IR -> honest 状态未提供 third state.
   await app.press("id:memory-scope-hub");
   await app.waitUntil(
     () => app.accessibility("id:memory-scope-hub")?.selected === true,

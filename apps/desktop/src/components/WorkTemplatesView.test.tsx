@@ -118,7 +118,6 @@ test("renders 4 operable role cards, catalog engines, policy banner, routing car
     "OMP (oh-my-pi)", "Codex", "Claude Code", "DSH", "OpenCode", "Pi",
   ]) expect(texts).toContain(text);
   expect(app.texts("id:templates-routing-card").join("\n")).toContain("专家");
-  // The default guidance appears once globally, never repeated on all 4 cards.
   expect(texts.filter((text) => text === "默认按推荐方式安排，无需手动调整。").length).toBe(1);
   expect(texts.join("\n")).not.toContain("不再提供假开关");
   expect(app.enabled("id:templates-save-btn")).toBe(false);
@@ -456,14 +455,12 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   expect(joined()).not.toContain("designme.dev");
   expectCleanCopy(app.texts());
 
-  // Boss Layer 1 can change the engine, pick a model and manage memory.
   expect(app.enabled("id:settings-change-engine")).toBe(true);
   await app.press("id:settings-change-engine");
   await app.press("id:settings-open-model");
   await app.press("id:settings-open-full");
   await app.waitUntil(() => app.texts().includes("engine:1|model:1|full:1"), { timeout: 10000 });
 
-  // Pet overlay switch keeps state on the left and the action verb on the right.
   expect(app.accessibility("id:settings-pet-toggle")).toMatchObject({
     role: "switch",
     checked: "true",
@@ -481,10 +478,8 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
     { timeout: 10000 },
   );
 
-  // Rename validation and save; unchanged draft keeps the save button muted and disabled.
   await renameAssistantWithValidation(app);
 
-  // System: update check, error badge, and start-at-login.
   await app.scroll("id:hub-settings-view", 400);
   expect(joined()).toContain("尚未检查更新。");
   expect(app.texts()).toContain("已关闭");
@@ -504,7 +499,6 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   expect(app.texts("id:login-state")).toEqual(["已开启"]);
   expect(app.texts()).toContain("关闭开机启动");
 
-  // Advanced section holds hc label sync and the memory service row.
   expect(app.shows("id:settings-hc-label-sync")).toBe(false);
   expect(joined()).not.toContain("默认自动同步至 hc label");
   await app.press("id:settings-advanced-toggle");
@@ -525,7 +519,6 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   expect(app.texts("id:settings-hc-sync-state")).toEqual(["已关闭"]);
   expect(joined()).toContain("开启同步");
 
-  // Mindcore live status flip: Layer 1 boss status, then Layer 2 expert status.
   await app.press("id:probe-toggle-mindcore");
   await app.waitUntil(() => joined().includes("实时同步已就绪"), { timeout: 10000 });
   await app.press("id:toggle-detail-mode");
@@ -533,7 +526,6 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   expect(app.texts()).toContain("驱动与设置");
   expect(joined()).toContain("Mindcore 0.6.2");
 
-  // MIT license disclosure.
   expect(app.shows("id:appearance-license")).toBe(false);
   await app.press("id:appearance-license-toggle");
   await app.waitUntil(() => app.shows("id:appearance-license"), { timeout: 10000 });
@@ -574,7 +566,6 @@ test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props a
   await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "false", {
     timeout: 10000,
   });
-  // Legacy layout keeps the 开启/关闭 switch copy asserted by HubAssistantPanel.test.tsx.
   expect(app.texts()).toContain("关闭");
 
   await renameAssistantWithValidation(app);

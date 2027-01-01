@@ -3,9 +3,6 @@ import { Window } from "nsh/desktop";
 import { ReadinessHull } from "../../src/components/ReadinessHull";
 import type { UpdaterState } from "../../src/updater";
 
-// Renders the console's update panel with the state a restored trial
-// reports, so the persistent rollback line is asserted where a headless
-// app cannot drive a real rollback helper.
 const state = signal<UpdaterState>({
   status: "idle",
   lock: { appVersion: "0.1.0" },

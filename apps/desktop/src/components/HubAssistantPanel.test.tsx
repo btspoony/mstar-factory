@@ -205,7 +205,6 @@ test("L2DecisionCard enforces zero preselection and boss sync copy, then expert 
 
 test("confirming L2 returns keyboard focus to composer and focusComposerSeq focuses it", async () => {
   const app = await ready();
-  // Move keyboard focus away from the composer first via the rename input.
   await app.press("id:assistant-rename-trigger");
   await app.waitUntil(() => app.shows("id:assistant-rename-input"), { timeout: 10000 });
   await app.paste("id:assistant-rename-input", { text: "临时名字" });
@@ -355,8 +354,6 @@ test("@ autocomplete lists candidate fields and supports ArrowDown/ArrowUp/Enter
 });
 
 test("@mention insertion keeps the caret at the token position instead of value.length", () => {
-  // Headless Input has no caret-move API, so the insertion contract is asserted directly:
-  // accepting or typing a mention must preserve the suffix and return the token caret.
   const first = insertMentionAt("请检查 @fa 再继续", 7, "factory-ui");
   expect(first.text).toBe("请检查 @factory-ui  再继续");
   expect(first.cursor).toBe(16);

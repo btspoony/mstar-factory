@@ -280,7 +280,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </View>
         </View>
 
-        {/* Collapsed 12-seat expert override accordion inside the drt card */}
         {card.id === "drt" ? (
           <View class="gap-2.5 border-t border-edge pt-3">
             <DisclosureButton
@@ -418,7 +417,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
       contentClass="items-center px-4 py-5"
     >
       <View class="w-full max-w-[920px] gap-4 pb-20">
-        {/* Header */}
         <View class="flex-row flex-wrap items-start justify-between gap-3">
           <View class="min-w-0 flex-1 gap-1">
             <Text class="text-(length:--text-title) font-semibold text-ink">
@@ -492,7 +490,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </View>
         ) : null}
 
-        {/* Auto-managed policy banner */}
         <View
           testID="templates-auto-policy"
           class="rounded-(--radius-md) border border-edge bg-surface px-3.5 py-2.5"
@@ -504,7 +501,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </Text>
         </View>
 
-        {/* Exactly 4 top-level role cards: 3 primary cards in a multi-column row + full-width drt expert card */}
         <View testID="role-cards-list" class="gap-3">
           <View class="flex-row flex-wrap items-stretch gap-3">
             {primaryCards().map((card) =>
@@ -519,7 +515,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           ) : null}
         </View>
 
-        {/* Task auto-routing card */}
         <SettingsSection testID="templates-routing-card" title="任务自动路由">
           <View class="flex-row flex-wrap gap-2">
             {TASK_ROUTING_ROWS.map((row) => (
@@ -539,7 +534,6 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
           </View>
         </SettingsSection>
 
-        {/* Default-collapsed read-only local template import preview */}
         {detailMode() ? (
           <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
             <DisclosureButton

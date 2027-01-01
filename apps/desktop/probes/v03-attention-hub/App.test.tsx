@@ -1,8 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { FORBIDDEN_UI_COPY } from "./fixtures";
 
-// Opens the isolated v0.3 Attention Hub visual probe and exercises all 5 locked
-// hub-canvas-p2.html@p2 scenarios (s1-s5) plus narrow 720x560 layout checks.
 const PROBE = "./App.tsx";
 
 async function openWide() {
@@ -37,7 +35,6 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   const texts = app.texts();
   expect(texts).toContain("小星");
   expect(texts).not.toContain("3 条待归并候选 (capture)");
-  // v0.7: Level 0 renders Foreman cards + sub-team capsules only; memory cards live in Level 1.
   expect(app.count("id:scene-memory-mstar-factory")).toBe(0);
   expect(app.count("id:scene-actor-w-qc2")).toBe(0);
   expect(texts.join("\n")).not.toContain("(t4c2) (t4c2)");
@@ -45,7 +42,6 @@ test("s1 renders the concurrent Layout 3a canvas with 3 factories, shared Mind, 
   expect(texts).not.toContain("新建对话");
   assertNoForbiddenCopy(texts);
 
-  // Sub-team capsule drills into Level 1 where memory and child cards live.
   await app.press("id:scene-subteam-pill-orche-1");
   await app.waitUntil(() => app.shows("id:scene-subcanvas-breadcrumb") && app.shows("id:scene-subcanvas-stage"), { timeout: 10000 });
   expect(app.shows("id:scene-actor-w-qc2")).toBeTruthy();
@@ -64,11 +60,9 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   await app.press("id:scenario-s2");
   await app.waitUntil(() => app.shows("id:l2-card-l2-ci-cache"));
 
-  // Zero preselection enforced on both L2 cards
   expect(app.enabled("id:l2-confirm-l2-ci-cache")).toBe(false);
   expect(app.enabled("id:l2-confirm-l2-demo-perm")).toBe(false);
 
-  // Zero-LLM gate pill expands all 6 events
   expect(app.count("id:zero-llm-gate-log")).toBe(0);
   await app.press("id:zero-llm-gate-pill");
   await app.waitUntil(() => app.shows("id:zero-llm-gate-log"));
@@ -79,7 +73,6 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   ).toHaveLength(6);
   expect(gateLogText).not.toContain("hc.status");
 
-  // 4-segment context modal opens and closes cleanly
   await app.press("id:assistant-context-pill");
   await app.waitUntil(() => app.shows("id:context-handoff-modal"));
   for (const idx of [1, 2, 3, 4]) {
@@ -91,7 +84,6 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   await app.press("id:context-modal-close");
   await app.waitFor("id:context-handoff-modal", { state: "gone" });
 
-  // Inline rename syncs assistant header, pet bubble, and topbar toggle
   await app.press("id:assistant-rename-trigger");
   await app.waitUntil(() => app.shows("id:assistant-rename-input"));
   await app.clear("id:assistant-rename-input");
@@ -100,7 +92,6 @@ test("s2 enforces L2 zero preselection, expands zero-LLM gate and 4-segment cont
   await app.waitUntil(() => app.texts().includes("阿星"));
   expect(app.texts().join("\n")).toContain("阿星：2 项待拍板");
 
-  // Select L2 option and confirm decision
   await app.press("id:l2-option-l2-ci-cache-open-pr");
   expect(app.enabled("id:l2-confirm-l2-ci-cache")).toBe(true);
   await app.press("id:l2-confirm-l2-ci-cache");
@@ -149,7 +140,6 @@ test("s4 opens node brief drawer for orche-2 and switches to Mindcore candidate 
   await app.press("id:scenario-s4");
   await app.waitUntil(() => app.shows("id:node-inspector-drawer"));
 
-  // 5-section brief drawer checks
   for (const id of ["id:brief-identity", "id:brief-conclusion", "id:brief-inline-l2", "id:brief-open-mstar-view", "id:brief-takeover-herdr", "id:brief-jump-mind"]) {
     expect(app.shows(id)).toBeTruthy();
   }
@@ -158,7 +148,6 @@ test("s4 opens node brief drawer for orche-2 and switches to Mindcore candidate 
   await app.press("id:brief-tech-toggle");
   await app.waitUntil(() => app.shows("id:brief-tech-body"));
 
-  // Switch to Mindcore tab and exercise promote, drop, and absorb
   await app.press("id:inspector-tab-mind");
   await app.waitUntil(() => app.shows("id:mind-candidates"));
   for (const id of ["id:cand-row-cand-1", "id:cand-row-cand-2", "id:cand-row-cand-3"]) expect(app.shows(id)).toBeTruthy();

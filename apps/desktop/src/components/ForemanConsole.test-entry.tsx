@@ -1318,7 +1318,6 @@ function createFakeHub(options?: {
               ? "local/hc-hub-4"
               : "local/hc-orche-1";
         const exchangeId = `ex-${input.alias}-${Date.now()}`;
-        // Match W1 sendToAlias: record exchange and emit hub-chief -> target address event.
         for (const listener of sceneListeners) {
           listener({
             id: `hub-send-${exchangeId}`,
@@ -1432,7 +1431,6 @@ function createFakeHub(options?: {
         readonly source: "outbox" | "alarm" | "mstar_view";
         readonly targetActorId?: string;
       }) => {
-        // Mirror Task 1 SingleProcessHub.acknowledgeDecision: write View before ack/send.
         if (options.l2LoopScenario === "stale-persist-view" || options.l2LoopScenario === "overlap-persist") {
           await viewDecide({
             bundle: "bundle-exact-1",
@@ -1465,13 +1463,12 @@ function createFakeHub(options?: {
         ]);
         if (options.l2LoopScenario === "same-card-deferred" || options.l2LoopScenario === "overlap-persist") {
           const ackSeq = l2AckCallCount;
-          // App lib target is ES2023, so Promise.withResolvers is unavailable.
+          // shortcut: Promise.withResolvers is unavailable under lib ES2023, upgrade: lib >= es2024.
           let resolve!: (value: SameCardAckReceipt) => void;
           const deferred = new Promise<SameCardAckReceipt>((res) => { resolve = res; });
           sameCardAckResolvers.push(resolve);
           const receipt = await deferred;
           if (receipt.acknowledged) sameCardAckedOption = input.optionId;
-          // Emit after microtask continuations of this attempt have had a chance to run.
           setTimeout(() => {
             collabLog.set([...collabLog(), `ack-settled:${input.optionId}#${ackSeq}`]);
           }, 0);
