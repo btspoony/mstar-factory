@@ -323,11 +323,11 @@ test("the three hierarchy scalars are referenced by OnboardingView and fail clos
   ]) {
     assert.ok(onboarding.includes(shorthand), `OnboardingView must reference ${shorthand}`);
   }
-  const source = sources().map((entry) =>
-    entry.path === "src/components/OnboardingView.tsx"
-      ? { path: entry.path, text: entry.text.replaceAll("--text-title", "--text-heading") }
-      : entry,
-  );
+  // Every production source drops --text-title, so the runtime token is genuinely unnamed.
+  const source = sources().map((entry) => ({
+    path: entry.path,
+    text: entry.text.replaceAll("--text-title", "--text-heading"),
+  }));
   const report = reportWith({ source });
   assert.ok(hasDifference(report, "runtime token --text-title is not named by a class"));
 });

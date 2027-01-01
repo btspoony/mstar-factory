@@ -38,7 +38,7 @@ Read-only guidance for UI and style changes in `mstar-factory`. The desktop shel
 
 ## 3. Single-source primitives, fixture and CI closure
 
-- `primitiveGlobs` in both DESIGN files guards nine files, all passing `mstar-harness lint --type design-md .` with zero findings and no allowlist entry:
+- `primitiveGlobs` in both DESIGN files guards eleven files, all passing `mstar-harness lint --type design-md .` with zero findings and no allowlist entry:
   - `apps/desktop/src/components/AppearanceSettings.tsx`
   - `apps/desktop/src/components/ReadinessHull.tsx`
   - `apps/desktop/src/components/ListFallbackView.tsx`
@@ -48,8 +48,10 @@ Read-only guidance for UI and style changes in `mstar-factory`. The desktop shel
   - `apps/desktop/src/components/MemoryPanel.tsx`
   - `apps/desktop/src/components/RepoMountPanel.tsx`
   - `apps/desktop/src/components/WorkTemplatesView.tsx`
-- Not yet guarded because they still hardcode dimensions (`design-md.single-source.primitive-hardcode`): `OnboardingView.tsx` and `EngineSwitcher.tsx` (`h-[11px]`, `h-[20px]`, `fontSize: 14` / `fontSize: 11` in `Text` style objects, `height: 12` on the status-mark `Canvas`), `WorkbenchRail.tsx` (`h-[38px]`, `h-4`), `HubAssistantPanel.tsx`, `L2DecisionCard.tsx`, `NodeInspectorDrawer.tsx`, `HubSettingsView.tsx`, `PetDock.tsx`, `ForemanConsole.tsx`, `SceneRenderer.tsx`.
-  `OnboardingView.tsx` / `EngineSwitcher.tsx` join `primitiveGlobs` after their hardcode cleanup; Track 2/3 files join when their owning track removes the literals.
+  - `apps/desktop/src/components/OnboardingView.tsx`
+  - `apps/desktop/src/components/EngineSwitcher.tsx`
+- Not yet guarded because they still hardcode dimensions (`design-md.single-source.primitive-hardcode`): `WorkbenchRail.tsx` (`h-[38px]`, `h-4`), `HubAssistantPanel.tsx`, `L2DecisionCard.tsx`, `NodeInspectorDrawer.tsx`, `HubSettingsView.tsx`, `PetDock.tsx`, `ForemanConsole.tsx`, `SceneRenderer.tsx`.
+  Track 2/3 files join `primitiveGlobs` when their owning track removes the literals.
   Inside `primitiveGlobs`, the lint rejects a fixed `h-*` height, a Tailwind palette size or radius, and a `height` / `min-height` / `font-size` / `border-radius` literal in a style object; bind them to `rounded-(--radius-*)`, `text-(length:--text-*)` and the `geometry` steps instead, and extend `primitiveGlobs` in both DESIGN files at once.
 - Keep `DESIGN.md` and `DESIGN.dark.md` `colors`, `typography`, `spacing`, `rounded`, `components` and `geometry` keys in exact parity (`>= 4.5:1` text AA contrast, `>= 3.0:1` non-text).
 - **Fixture contract.** `designSystem.fixture: "design-system/tokens.fixture.json"` is declared in both DESIGN files; `design-system/sync-tokens-fixture.mjs` derives it deterministically from the DESIGN frontmatter (`--write` regenerates, `--check` fails on missing or drifted output; no timestamps, never hand-edit).

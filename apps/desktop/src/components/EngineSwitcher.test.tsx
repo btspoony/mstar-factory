@@ -1,8 +1,13 @@
 import { expect, open, test } from "nsh/test";
+import { AgentsHub } from "agents-hub";
 import { findForbiddenUiCopy } from "../console-state-v3";
 
 const ENTRY = "./EngineSwitcher.test-entry.tsx";
-const DESKTOP = { platform: "macos", width: 800, height: 560 } as const;
+const DESKTOP = { platform: "macos", width: 1360, height: 860 } as const;
+// Confirms the copied text is the catalog-named command; any other text reports failure.
+const CLIPBOARD = {
+  nsh: { "Clipboard.writeText": (text: string) => Promise.resolve(text === "codex" ? "written" : "failed") },
+} as const;
 const FORBIDDEN_COPY = ["Agents Hub", "大脑", "Foreman 脑"] as const;
 
 function expectCleanCopy(texts: readonly string[]) {
@@ -29,9 +34,13 @@ function maxProbes(texts: readonly string[]): number {
 }
 
 async function ready() {
-  const app = await open(ENTRY, DESKTOP);
+  const app = await open(ENTRY, { ...DESKTOP, modules: CLIPBOARD });
   await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 15000 });
   return app;
+}
+
+function countProbes(texts: readonly string[], entry: string): number {
+  return probeList(texts).filter((item) => item === entry).length;
 }
 
 test("scan lists agentic runtimes with official names and status copy, excluding non-agentic entries", async () => {
@@ -50,8 +59,14 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: false });
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   expect(app.shows("id:engine-switcher-detail")).toBe(false);
-  expect(app.texts()).toContain("正在使用 Claude Code");
   expect(app.texts()).toContain("选择已就绪的驱动引擎，确认后生效。");
+  // A single 当前使用 indicator: the footer line plus the current card's badge.
+  expect(app.texts().some((text) => text.includes("正在使用"))).toBe(false);
+  expect(app.texts().filter((text) => text === "当前使用")).toHaveLength(1);
+  expect(app.texts().filter((text) => text === "当前使用 Claude Code")).toHaveLength(1);
+  expect(app.shows("id:engine-switcher-current-claude")).toBe(true);
+  expect(app.shows("id:engine-switcher-current-codex")).toBe(false);
+  expect(app.texts("id:engine-switcher-current-claude")).toEqual(["当前使用"]);
   expect(maxProbes(app.texts())).toBeGreaterThan(0);
   expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
   expect(app.texts()).toContain("已安装可用");
@@ -60,11 +75,29 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.texts()).toContain("更换驱动引擎");
   expect(app.texts()).toContain("原生 SDK");
   expect(app.shows("id:engine-mark-claude")).toBe(true);
+  // The split grid sits in an 800x560 card centered in the 1360x860 window.
+  const overlay = app.layout("id:engine-switcher");
+  const card = app.layout("id:engine-switcher-card");
+  expect(overlay).toMatchObject({ x: 0, y: 0, width: 1360, height: 860 });
+  expect(card).not.toBeNull();
+  expect(card!.width).toBe(800);
+  expect(card!.height).toBe(560);
+  expect(Math.abs(card!.x - 280)).toBeLessThan(1);
+  expect(Math.abs(card!.y - 150)).toBeLessThan(1);
+  expect(app.accessibility("id:engine-switcher-card")).toMatchObject({ role: "dialog" });
   const left = app.layout("id:engine-switcher-left");
   const list = app.layout("id:engine-switcher-list");
   expect(left?.width).toBe(392);
   expect(list?.width).toBe(408);
-  expect(app.layout("id:factory-scene")).toMatchObject({ width: 360, height: 142 });
+  const scene = app.layout("id:factory-scene");
+  expect(scene).toMatchObject({ width: 360, height: 142 });
+  // ‹ 返回 sits left-aligned above the scene.
+  const back = app.layout("id:engine-switcher-back");
+  expect(back).not.toBeNull();
+  expect(scene).not.toBeNull();
+  expect(back!.y + back!.height <= scene!.y).toBe(true);
+  expect(back!.x).toBeLessThan(left!.x + left!.width / 2);
+  expect(Math.abs(back!.x - scene!.x)).toBeLessThan(1);
   const claude = app.layout("id:engine-switcher-row-claude");
   const dsh = app.layout("id:engine-switcher-row-dsh");
   const codex = app.layout("id:engine-switcher-row-codex");
@@ -111,16 +144,51 @@ test("selecting probes, apply enables only when ready and calls onApply", async 
   expectCleanCopy(app.texts());
 });
 
-test("clicking a ready row selects it and re-runs its runtime probe", async () => {
+test("clicking a ready row selects it and never resets it to pending or re-probes it", async () => {
   const app = await ready();
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.label === "Claude Code：已就绪", { timeout: 10000 });
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-dsh")?.label === "DeepSeek Harness：已就绪", { timeout: 10000 });
   expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: false });
-  const countClaudeProbes = () => probeList(app.texts()).filter((entry) => entry === "claude").length;
-  await app.waitUntil(() => countClaudeProbes() >= 1, { timeout: 10000 });
-  const before = countClaudeProbes();
+  await app.waitUntil(() => countProbes(app.texts(), "claude") >= 1, { timeout: 10000 });
+  const before = countProbes(app.texts(), "claude");
   await app.press("id:engine-switcher-row-claude");
-  await app.waitUntil(() => countClaudeProbes() === before + 1, { timeout: 10000 });
-  expect(app.accessibility("id:engine-switcher-row-claude")).toMatchObject({ selected: true });
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-claude")?.selected === true, { timeout: 10000 });
+  await app.wait(150);
+  expect(countProbes(app.texts(), "claude")).toBe(before);
+  expect(app.accessibility("id:engine-switcher-row-claude")?.label).toBe("Claude Code：已就绪");
+  expect(app.texts("id:engine-switcher-state-claude")).toEqual(["✓已就绪"]);
+  expect(app.shows("id:engine-switcher-recovery-claude")).toBe(false);
+});
+
+test("a blocked engine shows the catalog recovery command, copies it and rechecks", async () => {
+  const app = await ready();
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
+  await app.press("id:engine-switcher-row-codex");
+  await app.waitUntil(() => app.shows("id:engine-switcher-recovery-codex"), { timeout: 10000 });
+  const loginHint = AgentsHub.harnessMeta("codex")?.loginHint ?? "";
+  expect(loginHint.length).toBeGreaterThan(0);
+  expect(app.texts("id:engine-switcher-recovery-hint-codex").join("")).toBe(loginHint);
+  // The command is the one the catalog hint names, never invented here.
+  const command = /`([^`]+)`/.exec(loginHint)?.[1] ?? "";
+  expect(command.length).toBeGreaterThan(0);
+  expect(app.texts("id:engine-switcher-recovery-command-codex")).toEqual([command]);
+  await app.press("id:engine-switcher-recovery-copy-codex");
+  await app.waitUntil(() => app.texts("id:engine-switcher-recovery-copy-codex").includes("已复制"), { timeout: 10000 });
+  await app.waitUntil(() => countProbes(app.texts(), "codex") >= 1, { timeout: 10000 });
+  const before = countProbes(app.texts(), "codex");
+  await app.press("id:engine-switcher-recheck-codex");
+  await app.waitUntil(() => countProbes(app.texts(), "codex") === before + 1, { timeout: 10000 });
+  await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
+  expect(app.accessibility("id:engine-switcher-row-codex")).toMatchObject({ selected: true });
+  expectCleanCopy(app.texts());
+
+  // An untrusted discovery row has no runtime; recheck rescans the machine.
+  await app.waitUntil(() => stateText(app.texts()).includes("discovers:1"), { timeout: 10000 });
+  await app.press("id:engine-switcher-row-kimi");
+  await app.waitUntil(() => app.shows("id:engine-switcher-recheck-kimi"), { timeout: 10000 });
+  await app.press("id:engine-switcher-recheck-kimi");
+  await app.waitUntil(() => stateText(app.texts()).includes("discovers:2"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:engine-switcher-row-kimi"), { timeout: 10000 });
 });
 
 test("back cancels without applying, preserves selection and closes the client; rescan rescans", async () => {

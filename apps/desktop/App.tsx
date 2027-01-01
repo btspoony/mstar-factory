@@ -71,6 +71,10 @@ const preferenceError = signal<{ readonly message: string; readonly retry: () =>
 const switcherOpen = signal(false);
 const monitorNonce = signal(0);
 const consoleReady = computed(() => startupView(prefs()) === "console");
+const preferencesLoaded = computed(() => startupView(prefs()) !== "loading");
+const initialContent = computed(() =>
+  startupView(prefs()) === "console" ? CONSOLE_CONTENT : ONBOARDING_CONTENT,
+);
 const liveHub = signal<SingleProcessHub | null>(null);
 const assistantName = signal(DEFAULT_ASSISTANT_NAME);
 const petJumpSeq = signal(0);
@@ -154,6 +158,7 @@ interface AppTestFixture {
   readonly failAfterFirstProbe?: readonly string[];
   readonly probeDelayMs?: number;
   readonly discoverDelayMs?: number;
+  readonly prefsDelayMs?: number;
   readonly failPreferenceWrites?: number;
   /** Deterministic fixture seam invoking the production onSelectModel handler once at startup. */
   readonly selectModel?: StoredModelPreference;
@@ -175,7 +180,13 @@ async function loadAppFixture(): Promise<AppTestFixture | null> {
   if (raw === null) return null;
   try {
     const parsed: unknown = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null ? (parsed as AppTestFixture) : null;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const fixture = parsed as AppTestFixture;
+    if (fixture.prefsDelayMs !== undefined && fixture.prefsDelayMs > 0) {
+      // shortcut: Promise.withResolvers is absent from the configured lib target; upgrade when lib >= es2024.
+      await new Promise<void>((resolve) => setTimeout(resolve, fixture.prefsDelayMs));
+    }
+    return fixture;
   } catch {
     return null;
   }
@@ -552,23 +563,22 @@ function Shell() {
     activation.follow();
   });
   effect(() => {
-    settlePetPlacement();
+    if (consoleWindow() !== null) settlePetPlacement();
   });
   return null;
 }
 
 mount(() => {
-  // First-run onboarding (including the loading state before preferences resolve)
-  // opens compact; saved-prefs console startup expands through windowPolicy.setPhase.
-  const initialContent =
-    startupView(prefs()) === "console" ? CONSOLE_CONTENT : ONBOARDING_CONTENT;
+  // The console window opens only once preferences resolve, at its phase's own
+  // content size, so a saved-prefs start never flashes the compact onboarding frame.
   return (
   <>
     <Shell />
     <Window
       id={CONSOLE}
       title={TITLE}
-      defaultSize={{ width: initialContent.width, height: initialContent.height }}
+      open={preferencesLoaded()}
+      defaultSize={{ width: initialContent().width, height: initialContent().height }}
       minSize={{ width: MIN_CONTENT.width, height: MIN_CONTENT.height }}
       closeOnPress={false}
       ref={(node) => {
@@ -643,20 +653,31 @@ mount(() => {
           <OnboardingView flow={engineFlow()!} />
         ) : null}
         {preferenceError() !== null ? (
-          <View
-            testID="preference-error"
-            accessibilityLiveRegion="polite"
-            class="absolute left-3 right-3 bottom-3 flex-row items-center justify-between gap-3 rounded-(--radius-sm) border border-danger bg-surface-raised px-4 py-3"
-          >
-            <Text class="flex-1 text-(length:--text-label) text-danger">{preferenceError()!.message}</Text>
-            <Button
-              testID="preference-retry"
-              accessibilityLabel="重试保存偏好设置"
-              onPress={preferenceError()!.retry}
-              class="min-h-9 items-center justify-center rounded-(--radius-sm) bg-accent px-4 py-1"
+          <View class="absolute left-0 right-0 top-3 z-50 flex-row items-start justify-center px-3.5">
+            <View
+              testID="preference-error"
+              role="alert"
+              accessibilityLiveRegion="polite"
+              class="max-w-[560px] flex-row items-center gap-3 rounded-(--radius-sm) border border-danger bg-surface-raised px-4 py-2.5"
             >
-              <Text class="text-(length:--text-label) font-semibold text-primary-ink">重试</Text>
-            </Button>
+              <Text class="min-w-0 flex-1 text-(length:--text-label) text-danger">{preferenceError()!.message}</Text>
+              <Button
+                testID="preference-retry"
+                accessibilityLabel="重试保存偏好设置"
+                onPress={preferenceError()!.retry}
+                class="min-h-9 shrink-0 items-center justify-center rounded-(--radius-xs) bg-accent px-4 py-1"
+              >
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">重试</Text>
+              </Button>
+              <Button
+                testID="preference-error-close"
+                accessibilityLabel="关闭偏好设置错误提示"
+                onPress={() => preferenceError.set(null)}
+                class="min-h-9 shrink-0 items-center justify-center rounded-(--radius-xs) border border-edge-strong px-3 py-1"
+              >
+                <Text class="text-(length:--text-label) text-ink-dim">关闭</Text>
+              </Button>
+            </View>
           </View>
         ) : null}
       </View>

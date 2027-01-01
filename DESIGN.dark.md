@@ -174,6 +174,7 @@ primitiveGlobs:
   - "apps/desktop/src/components/RepoMountPanel.tsx"
   - "apps/desktop/src/components/WorkTemplatesView.tsx"
   - "apps/desktop/src/components/OnboardingView.tsx"
+  - "apps/desktop/src/components/EngineSwitcher.tsx"
 
 # LEVEL2_PLACEHOLDER: mirror the component scales when DESIGN.md reaches Level 2. See references/completeness-checklist.md § Level 2.
 ---

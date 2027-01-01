@@ -97,9 +97,22 @@ const FIXTURES: readonly (readonly [Scenario, string])[] = [
 ];
 
 mount(() => (
-  <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 800, height: 560 }} minSize={{ width: 800, height: 560 }}>
-    <View class="h-full flex-col bg-surface font-sans">
-      <View class="flex-row items-center gap-2 border-b border-edge px-2 py-1">
+  <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 1360, height: 860 }} minSize={{ width: 1360, height: 860 }}>
+    <View class="relative h-full w-full bg-surface font-sans">
+      <EngineSwitcher
+        open={open()}
+        currentEngineId="claude"
+        onCancel={() => {
+          cancels.set(cancels() + 1);
+          open.set(false);
+        }}
+        onApply={(entry) => {
+          applied.set(entry);
+          open.set(false);
+        }}
+        client={fakeClient}
+      />
+      <View class="absolute left-0 top-0 z-50 flex-row items-center gap-1 border-b border-edge bg-chrome-bg px-2 py-1">
         {FIXTURES.map(([value, label]) => (
           <Button testID={`fixture-${label}`} onPress={() => { scenario.set(value); holdActive = value === "held"; open.set(false); }} class="px-2 py-1">
             <Text class="text-(length:--text-label) text-ink">{label}</Text>
@@ -114,21 +127,6 @@ mount(() => (
         <Text testID="fixture-state" class="text-(length:--text-label) text-ink-dim">
           {`applied:${applied()} cancels:${cancels()} closes:${closes()} discovers:${discovers()} probed:${probed()} probes:${probeCalls().join(",")} maxprobes:${maxProbes()}`}
         </Text>
-      </View>
-      <View class="relative flex-1">
-        <EngineSwitcher
-          open={open()}
-          currentEngineId="claude"
-          onCancel={() => {
-            cancels.set(cancels() + 1);
-            open.set(false);
-          }}
-          onApply={(entry) => {
-            applied.set(entry);
-            open.set(false);
-          }}
-          client={fakeClient}
-        />
       </View>
     </View>
   </Window>
