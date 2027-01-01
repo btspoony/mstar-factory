@@ -88,9 +88,10 @@ test("renders 4 operable role cards, catalog engines, policy banner, routing car
     "工头", "项目经理", "验证管家", "执行席位",
     "总管", "开发", "核验", "专项", "与默认推荐一致",
     "会话保持、中断恢复等底层安排由团队自动处理，无需你手动操心。",
-    "小修", "→ 专家", "标准功能", "调研与审计",
+    "小修", "标准功能", "调研与审计",
     "OMP (oh-my-pi)", "Codex", "Claude Code", "DSH", "OpenCode", "Pi",
   ]) expect(texts).toContain(text);
+  expect(app.texts("id:templates-routing-card").join("\n")).toContain("专家");
   // The default guidance appears once globally, never repeated on all 4 cards.
   expect(texts.filter((text) => text === "默认按推荐方式安排，无需手动调整。").length).toBe(1);
   expect(texts.join("\n")).not.toContain("不再提供假开关");
@@ -105,12 +106,21 @@ test("renders 4 operable role cards, catalog engines, policy banner, routing car
   expect(texts.join("\n")).not.toContain("模型");
   expectCleanCopy(texts);
 
+  const primaryCards = ["foreman", "pm", "mgr"].map((id) => app.layout(`id:role-card-${id}`));
+  expect(primaryCards.every((box) => box !== null)).toBe(true);
+  for (const box of primaryCards) {
+    expect(Math.abs(box!.height - primaryCards[0]!.height)).toBeLessThan(2);
+    expect(Math.abs(box!.y + box!.height - (primaryCards[0]!.y + primaryCards[0]!.height))).toBeLessThan(2);
+  }
+
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.texts().includes("Foreman (orche)"), { timeout: 10000 });
   expect(app.texts()).toContain("工作安排模板");
   expect(app.shows("id:advanced-roles-list")).toBe(true);
   expect(app.texts().join("\n")).toContain("引擎");
   expect(app.texts().join("\n")).toContain("模型");
+  const modelNote = app.texts("id:work-templates-view").join("\n");
+  expect(modelNote.split("模板不指定模型").length - 1).toBe(1);
 });
 
 test("12 canonical leaf roles use a compact 3-column grid with Chinese names, L2-only slugs, and operable controls", async () => {
@@ -133,10 +143,14 @@ test("12 canonical leaf roles use a compact 3-column grid with Chinese names, L2
   }
   const l1Seats = app.texts("id:advanced-roles-list").join("\n");
   expect(l1Seats).toContain("架构");
-  expect(l1Seats).toContain("跟随席位");
+  expect(l1Seats).toContain("跟随执行席位");
   expect(l1Seats).not.toContain("不再提供假开关");
   expect(l1Seats).not.toContain("只读");
   for (const role of CANONICAL_LEAF_ROLES) expect(l1Seats).not.toContain(role);
+  for (const role of CANONICAL_LEAF_ROLES) {
+    expect(app.shows(`id:leaf-role-${role}-follow`)).toBe(false);
+    expect(app.shows(`id:leaf-role-${role}-engine-codex`)).toBe(false);
+  }
 
   await app.scroll("id:work-templates-view", 520);
   const firstRow = ["architect", "prototyper", "verifier"].map((role) =>
@@ -150,13 +164,25 @@ test("12 canonical leaf roles use a compact 3-column grid with Chinese names, L2
   expect(firstRow[0]!.x).toBeLessThan(firstRow[1]!.x);
   expect(firstRow[1]!.x).toBeLessThan(firstRow[2]!.x);
   expect(nextRow!.y).toBeGreaterThan(firstRow[0]!.y);
+  expect(app.layout("id:advanced-roles-list")!.height).toBeLessThan(320);
+
+  await app.press("id:leaf-role-architect-toggle");
+  await app.waitUntil(() => app.shows("id:leaf-role-architect-follow"), { timeout: 10000 });
+  expect(app.shows("id:leaf-role-prototyper-follow")).toBe(false);
+  await app.press("id:leaf-role-prototyper-toggle");
+  await app.waitUntil(() => app.shows("id:leaf-role-prototyper-follow"), { timeout: 10000 });
+  expect(app.shows("id:leaf-role-architect-follow")).toBe(false);
+  await app.press("id:leaf-role-prototyper-toggle");
+  await app.waitUntil(() => !app.shows("id:leaf-role-prototyper-follow"), { timeout: 10000 });
+  await app.press("id:leaf-role-architect-toggle");
+  await app.waitUntil(() => app.shows("id:leaf-role-architect-follow"), { timeout: 10000 });
   expectBalancedChipRows(
     app,
-    [
-      "id:leaf-role-architect-follow",
-      ...ENGINE_SLUGS.map((slug) => `id:leaf-role-architect-engine-${slug}`),
-    ],
-    { rows: 3, maxPerRow: 3, maxHeight: 28 },
+    ENGINE_SLUGS.map((slug) => `id:leaf-role-architect-engine-${slug}`),
+    { rows: 3, maxPerRow: 2, maxHeight: 28 },
+  );
+  expect(app.layout("id:leaf-role-architect-follow")!.width).toBeGreaterThan(
+    app.layout("id:leaf-role-architect-engine-codex")!.width,
   );
 
   await app.press("id:toggle-detail-mode");
@@ -184,12 +210,12 @@ test("detailMode auto-expands advanced roles and toggle collapses and re-expands
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
   expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: true });
-  expect(app.texts()).toContain("收起 ▴");
+  expect(app.texts()).toContain("收起");
 
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => !app.shows("id:advanced-roles-list"), { timeout: 10000 });
   expect(app.accessibility("id:toggle-advanced-roles")).toMatchObject({ expanded: false });
-  expect(app.texts()).toContain("展开 ▾");
+  expect(app.texts()).toContain("展开");
 
   await app.press("id:toggle-advanced-roles");
   await app.waitUntil(() => app.shows("id:advanced-roles-list"), { timeout: 10000 });
@@ -267,6 +293,7 @@ test("team view never renders non-effective model options or model chips", async
   await app.press("id:toggle-detail-mode");
   await app.waitUntil(() => app.texts().includes("Foreman (orche)"), { timeout: 10000 });
 
+  expect(app.texts("id:work-templates-view").join("\n").split("模板不指定模型").length - 1).toBe(1);
   for (const model of ["default-high", "reasoning-pro", "fast-draft", "gpt-5-codex", "codex-mini", "claude-sonnet-4", "claude-opus-4", "dsh-default", "dsh-fast"]) {
     expect(app.texts("id:work-templates-view").join("\n")).not.toContain(model);
     expect(app.shows(`id:role-card-foreman-model-${model}`)).toBe(false);
@@ -293,8 +320,11 @@ test("imported templates read-only preview lives in detailMode and shows empty/p
   expect(app.texts()).toContain("当前未发现本地模板文件");
 
   await app.press("id:probe-set-imported");
-  await app.waitUntil(() => app.texts().includes("• mstar-orche.md -> Foreman 默认模板"), { timeout: 10000 });
-  expect(app.texts()).toContain("• cross-qc-codex.md -> 安全审查交叉复核");
+  await app.waitUntil(
+    () => app.texts().includes("mstar-orche.md -> Foreman 默认模板"),
+    { timeout: 10000 },
+  );
+  expect(app.texts()).toContain("cross-qc-codex.md -> 安全审查交叉复核");
 });
 
 test("HubSettingsView unified settings groups engine, model, nickname, appearance, pet, system, advanced and license controls in a 760px column", async () => {
@@ -359,33 +389,40 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   await app.press("id:settings-open-full");
   await app.waitUntil(() => app.texts().includes("engine:1|model:1|full:1"), { timeout: 10000 });
 
-  // Pet overlay switch and shortcut hint.
+  // Pet overlay switch keeps state on the left and the action verb on the right.
   expect(app.accessibility("id:settings-pet-toggle")).toMatchObject({
     role: "switch",
     checked: "true",
   });
+  expect(app.texts("id:settings-pet-state")).toEqual(["已显示"]);
+  expect(joined()).toContain("收起浮窗");
   await app.press("id:settings-pet-toggle");
   await app.waitUntil(() => app.accessibility("id:settings-pet-toggle")?.checked === "false", {
     timeout: 10000,
   });
-  expect(joined()).toContain("使用快捷键随时唤出小星");
+  expect(app.texts("id:settings-pet-state")).toEqual(["已隐藏"]);
+  expect(joined()).toContain("显示浮窗");
   await app.waitUntil(
     () => app.texts().some((text) => /^pet:1\|login:0\|checks:0\|withdraw:0\|measured:[1-9]\d*\|updater:idle$/.test(text)),
     { timeout: 10000 },
   );
 
-  // Rename validation and save.
+  // Rename validation and save; unchanged draft keeps the save button muted and disabled.
+  expect(app.enabled("id:settings-name-save")).toBe(false);
   await app.clear("id:settings-name-input");
   await app.paste("id:settings-name-input", { text: "   " });
+  expect(app.enabled("id:settings-name-save")).toBe(true);
   await app.press("id:settings-name-save");
   await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
   expect(app.texts()).toContain("名字不能为空");
   expect(app.texts()).toContain("renamed:none");
   await app.clear("id:settings-name-input");
   await app.paste("id:settings-name-input", { text: "星河" });
+  expect(app.enabled("id:settings-name-save")).toBe(true);
   await app.press("id:settings-name-save");
   await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
   expect(app.shows("id:settings-name-saved")).toBe(true);
+  expect(app.enabled("id:settings-name-save")).toBe(false);
 
   // System: update check, error badge, and start-at-login.
   await app.scroll("id:hub-settings-view", 400);
@@ -419,10 +456,14 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
     role: "switch",
     checked: "true",
   });
+  expect(app.texts("id:settings-hc-sync-state")).toEqual(["已开启"]);
+  expect(joined()).toContain("关闭同步");
   await app.press("id:settings-hc-label-sync");
   await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "false", {
     timeout: 10000,
   });
+  expect(app.texts("id:settings-hc-sync-state")).toEqual(["已关闭"]);
+  expect(joined()).toContain("开启同步");
 
   // Mindcore live status flip: Layer 1 boss status, then Layer 2 expert status.
   await app.press("id:probe-toggle-mindcore");
@@ -473,9 +514,13 @@ test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props a
   await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "false", {
     timeout: 10000,
   });
+  // Legacy layout keeps the 开启/关闭 switch copy asserted by HubAssistantPanel.test.tsx.
+  expect(app.texts()).toContain("关闭");
 
+  expect(app.enabled("id:settings-name-save")).toBe(false);
   await app.clear("id:settings-name-input");
   await app.paste("id:settings-name-input", { text: "   " });
+  expect(app.enabled("id:settings-name-save")).toBe(true);
   await app.press("id:settings-name-save");
   await app.waitUntil(() => app.shows("id:settings-name-error"), { timeout: 10000 });
   expect(app.texts()).toContain("名字不能为空");
@@ -484,6 +529,7 @@ test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props a
   await app.press("id:settings-name-save");
   await app.waitUntil(() => app.texts().includes("renamed:星河"), { timeout: 10000 });
   expect(app.shows("id:settings-name-saved")).toBe(true);
+  expect(app.enabled("id:settings-name-save")).toBe(false);
 
   await app.press("id:probe-toggle-mindcore");
   await app.waitUntil(() => app.texts().includes("实时同步已就绪"), { timeout: 10000 });

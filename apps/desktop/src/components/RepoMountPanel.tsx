@@ -1,4 +1,4 @@
-import { Canvas, Path2D, Scroll, Text, View, effect, keymap, signal, token, untracked, type JSX, type ViewProps } from "nsh";
+import { Canvas, Path2D, Scroll, Text, View, effect, keymap, signal, token, untracked, type Accessor, type InputRef, type JSX, type ViewProps } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { AttachedRepo } from "../factory-exec";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
@@ -18,6 +18,8 @@ export interface RepoMountPanelProps {
   readonly engineDispatchNotice?: string | null;
   readonly onClose?: () => void;
   readonly detailMode?: boolean;
+  /** Capture fixture hook; production callers never set it. */
+  readonly probeState?: Accessor<"mount-error" | "focus-path" | null>;
 }
 
 export interface RepoProjectGroup {
@@ -279,6 +281,100 @@ export function SegmentedTabs<T extends string>(props: SegmentedTabsProps<T>): J
   );
 }
 
+export interface ToggleRowProps {
+  readonly testID: string;
+  readonly label: string;
+  readonly labelClassName?: string;
+  readonly labelTestID?: string;
+  readonly detail?: string;
+  readonly lead?: ViewProps["children"];
+  readonly state: string;
+  readonly stateTestID?: string;
+  readonly actionLabel: string;
+  readonly toggleTestID: string;
+  readonly checked: boolean;
+  readonly accessibilityLabel: string;
+  readonly disabled?: boolean;
+  readonly onToggle: () => void;
+}
+
+/** Boolean setting row: current state reads on the left, the action verb on the right. */
+export function ToggleRow(props: ToggleRowProps): JSX.Element {
+  return (
+    <SettingsRow testID={props.testID} class="flex-wrap">
+      <View class="min-w-0 flex-1 gap-1">
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Text
+            testID={props.labelTestID}
+            class={props.labelClassName ?? "w-24 shrink-0 text-(length:--text-label) text-ink-faint"}
+          >
+            {props.label}
+          </Text>
+          {props.lead}
+          <Text testID={props.stateTestID} class="text-(length:--text-copy) text-ink-dim">
+            {props.state}
+          </Text>
+        </View>
+        {props.detail !== undefined ? (
+          <Text class="text-(length:--text-label) text-ink-dim">{props.detail}</Text>
+        ) : null}
+      </View>
+      <Button
+        testID={props.toggleTestID}
+        accessibilityLabel={props.accessibilityLabel}
+        role="switch"
+        accessibilityState={{ checked: props.checked }}
+        disabled={props.disabled}
+        onPress={props.onToggle}
+        class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-3 py-1 disabled:opacity-40 ${FOCUS_RING} ${
+          props.checked ? "border-accent bg-bubble" : "border-edge-strong bg-surface"
+        }`}
+      >
+        <Text
+          class={`text-(length:--text-label) font-semibold ${
+            props.checked ? "text-accent" : "text-ink-dim"
+          }`}
+        >
+          {props.actionLabel}
+        </Text>
+      </Button>
+    </SettingsRow>
+  );
+}
+
+export interface DisclosureButtonProps {
+  readonly testID: string;
+  readonly label: string;
+  readonly expanded: boolean;
+  readonly onPress: () => void;
+  readonly class?: string;
+}
+
+/** Disclosure trigger; the chevron stays out of the accessibility tree. */
+export function DisclosureButton(props: DisclosureButtonProps): JSX.Element {
+  return (
+    <Button
+      testID={props.testID}
+      expanded={props.expanded}
+      onPress={props.onPress}
+      class={`w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) bg-surface-raised ${FOCUS_RING} ${props.class ?? ""}`}
+    >
+      <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
+        {props.label}
+      </Text>
+      <View class="shrink-0 flex-row items-center gap-1">
+        <Text class="text-(length:--text-label) text-ink-faint">
+          {props.expanded ? "收起" : "展开"}
+        </Text>
+        <DecorativeGlyph
+          glyph={props.expanded ? "▴" : "▾"}
+          class="text-(length:--text-label) text-ink-faint"
+        />
+      </View>
+    </Button>
+  );
+}
+
 export function RepoMountPanel(props: RepoMountPanelProps) {
   const path = signal("");
   const repos = signal<readonly AttachedRepo[]>([]);
@@ -297,6 +393,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     readonly task: string;
   } | null>(null);
   const localFactories = signal<readonly { readonly id: string; readonly name: string }[]>([]);
+  let pathInput: InputRef | null = null;
   // detailMode undefined means a legacy caller (ForemanConsole/probes); explicit boolean is the in-shell page mode.
   const pageMode = () => props.detailMode !== undefined;
   const showDetail = () => props.detailMode === true;
@@ -385,6 +482,22 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     repos.set([...(hub.listMountedRepos?.() ?? [...repos(), result.value])]);
     repoPaths.set({ ...repoPaths(), [result.value.repoHandle]: value });
   };
+
+  // Deterministic capture fixture: replay the real attach or focus the path input on demand.
+  effect(() => {
+    if (props.open === false) return;
+    const probe = props.probeState?.() ?? null;
+    if (probe === "focus-path") {
+      pathInput?.focus();
+      return;
+    }
+    if (probe === "mount-error" && props.hub !== null) {
+      untracked(() => {
+        path.set("/tmp/not-a-repo");
+        void attach();
+      });
+    }
+  });
 
   const verify = async (handle: string): Promise<void> => {
     const hub = props.hub;
@@ -522,7 +635,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     return (
       <View
         testID={`repo-launch-draft-${group.factoryId}`}
-        class="gap-2 rounded-(--radius-sm) bg-surface-raised p-3"
+        class="gap-2 border-t border-edge bg-surface-raised px-3 py-2.5"
       >
         <Text class="text-(length:--text-label) font-semibold text-ink">确认新开工头任务与关联目录</Text>
         {dispatchNotice() !== null ? (
@@ -609,7 +722,7 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const renderRepoRow = (repo: AttachedRepo) => (
     <View
       testID={`repo-row-${repo.repoHandle}`}
-      class="gap-2 rounded-(--radius-sm) bg-surface-raised px-3 py-2.5"
+      class="gap-2 border-t border-edge bg-surface-raised px-3 py-2.5"
     >
       <View class="flex-row items-center gap-3">
         <FolderGlyph />
@@ -823,6 +936,9 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                   <Input
                     testID="repo-path-input"
                     accessibilityLabel="关联目录路径"
+                    ref={(node: InputRef) => {
+                      pathInput = node;
+                    }}
                     value={path()}
                     placeholder="输入关联目录路径，例如 ~/Developer/atlas/desktop"
                     onChange={(event) => path.set(event.value)}
@@ -839,17 +955,6 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                   </Text>
                 ) : null}
               </SettingsSection>
-
-              {allFactories().length === 0 ? (
-                <View
-                  testID="repo-empty-projects"
-                  class="min-h-14 items-center justify-center gap-2 rounded-(--radius-md) border border-edge bg-surface px-4 py-5"
-                >
-                  <FolderGlyph />
-                  <Text class="text-(length:--text-heading) font-semibold text-ink">还没有项目</Text>
-                  <Text class="text-(length:--text-label) text-ink-dim">先创建项目，再把关联目录关联到它。</Text>
-                </View>
-              ) : null}
 
               {projectGroups().groups.map((group) => (
                 <SettingsSection testID={`repo-project-group-${group.factoryId}`}>
@@ -914,16 +1019,27 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                 </SettingsSection>
               ) : null}
 
-              {repos().length === 0 ? (
+              {allFactories().length === 0 || repos().length === 0 ? (
                 <View
                   testID="repo-empty"
                   class="min-h-14 items-center justify-center gap-2 rounded-(--radius-md) border border-edge bg-surface px-4 py-5"
                 >
                   <FolderGlyph />
-                  <Text class="text-(length:--text-heading) font-semibold text-ink">还没有关联目录</Text>
-                  <Text class="text-(length:--text-label) text-ink-dim">
-                    输入本机文件夹路径并确认关联，就可以把任务交给工头。
-                  </Text>
+                  {allFactories().length === 0 ? (
+                    <View testID="repo-empty-projects" class="items-center gap-1">
+                      <Text class="text-(length:--text-heading) font-semibold text-ink">还没有项目</Text>
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        先创建项目，再输入路径关联目录。
+                      </Text>
+                    </View>
+                  ) : (
+                    <View class="items-center gap-1">
+                      <Text class="text-(length:--text-heading) font-semibold text-ink">还没有关联目录</Text>
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        输入本机文件夹路径并确认关联，就可以把任务交给工头。
+                      </Text>
+                    </View>
+                  )}
                 </View>
               ) : null}
             </View>

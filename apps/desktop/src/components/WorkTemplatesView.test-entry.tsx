@@ -92,6 +92,25 @@ const PROBE_BUTTONS: readonly {
     label: "更新错误态",
     onPress: () => updaterState.set(updaterState().status === "error" ? IDLE_UPDATER : ERROR_UPDATER),
   },
+  {
+    testID: "probe-toggle-dirty",
+    label: "脏态",
+    onPress: () => {
+      const current = snapshot();
+      saveNotice.set(null);
+      if (current.dirtyCount > 0) {
+        snapshot.set(createDefaultWorkTemplateSnapshot());
+        return;
+      }
+      snapshot.set({
+        ...current,
+        dirtyCount: 1,
+        roleCards: current.roleCards.map((card) =>
+          card.id === "foreman" ? { ...card, harness: "Codex" } : card,
+        ),
+      });
+    },
+  },
 ];
 
 mount(() => (

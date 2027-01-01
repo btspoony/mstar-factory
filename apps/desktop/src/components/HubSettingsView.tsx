@@ -15,7 +15,7 @@ import {
   type HubUpdaterProps,
 } from "../readiness";
 import { LicenseNotice } from "./AppearanceSettings";
-import { SectionLabel, SettingsRow, SettingsSection } from "./RepoMountPanel";
+import { DisclosureButton, SectionLabel, SettingsRow, SettingsSection, ToggleRow } from "./RepoMountPanel";
 
 export interface HubSettingsViewProps {
   readonly assistantName: string;
@@ -75,6 +75,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
   const localHcLabelSync = signal(true);
   const advancedOpen = signal(false);
   const nameDraft = () => editingDraft() ?? props.assistantName;
+  const nameDirty = () => normalizeAssistantName(nameDraft()) !== props.assistantName;
   const detailMode = () => props.detailMode === true;
   const hcLabelSyncOn = () => props.hcLabelSyncEnabled ?? localHcLabelSync();
   const unified = () =>
@@ -96,6 +97,28 @@ export function HubSettingsView(props: HubSettingsViewProps) {
   };
   const memorySummary = () =>
     detailMode() ? `Mindcore 0.6.2 · ${memoryStatus()}` : `已开启 · ${memoryStatus()}`;
+
+  const saveNameButton = () => {
+    const dirty = nameDirty();
+    return (
+      <Button
+        testID="settings-name-save"
+        disabled={!dirty}
+        onPress={submitRename}
+        class={`min-h-8 items-center justify-center rounded-(--radius-sm) px-3 py-1 disabled:opacity-40 ${FOCUS_RING} ${
+          dirty ? "bg-accent" : "border border-edge-strong bg-surface-hover"
+        }`}
+      >
+        <Text
+          class={`text-(length:--text-label) font-semibold ${
+            dirty ? "text-primary-ink" : "text-ink-dim"
+          }`}
+        >
+          保存名字
+        </Text>
+      </Button>
+    );
+  };
 
   const submitRename = () => {
     const normalized = normalizeAssistantName(nameDraft());
@@ -147,15 +170,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           onSubmit={submitRename}
           class="min-h-8 w-40 rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 text-(length:--text-label) text-ink focus-within:ring-2 focus-within:ring-focus"
         />
-        <Button
-          testID="settings-name-save"
-          onPress={submitRename}
-          class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${FOCUS_RING}`}
-        >
-          <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-            保存名字
-          </Text>
-        </Button>
+        {saveNameButton()}
       </View>
       {nameError() !== null ? (
         <Text
@@ -231,23 +246,19 @@ export function HubSettingsView(props: HubSettingsViewProps) {
         ) : null}
 
         {login !== undefined && toggle !== null ? (
-          <SettingsRow testID="settings-login-row">
-            <Text class={ROW_LABEL}>开机启动</Text>
-            <View class={ROW_BODY}>
-              <Text testID="login-state" class="text-(length:--text-copy) text-ink-dim">
-                {LOGIN_TEXT[login]}
-              </Text>
-              <Button
-                testID="login"
-                accessibilityLabel={toggle.label}
-                disabled={!toggle.enabled || props.onToggleLogin === undefined}
-                onPress={() => props.onToggleLogin?.()}
-                class={`${SECONDARY_BUTTON} disabled:opacity-40`}
-              >
-                <Text class={SECONDARY_TEXT}>{toggle.label}</Text>
-              </Button>
-            </View>
-          </SettingsRow>
+          <ToggleRow
+            testID="settings-login-row"
+            label="开机启动"
+            labelClassName={ROW_LABEL}
+            stateTestID="login-state"
+            state={LOGIN_TEXT[login]}
+            actionLabel={toggle.label}
+            toggleTestID="login"
+            accessibilityLabel={toggle.label}
+            checked={login === "on"}
+            disabled={!toggle.enabled || props.onToggleLogin === undefined}
+            onToggle={() => props.onToggleLogin?.()}
+          />
         ) : null}
       </>
     );
@@ -380,40 +391,26 @@ export function HubSettingsView(props: HubSettingsViewProps) {
               </View>
             </SettingsRow>
 
-            <SettingsRow testID="settings-pet-row">
-              <Text class={ROW_LABEL}>桌宠浮窗</Text>
-              <View class={ROW_BODY}>
-                <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
-                  <Text
-                    testID="settings-pet-shortcut"
-                    class="rounded-(--radius-xs) border border-edge bg-surface px-1.5 py-0.5 text-(length:--text-label) text-ink-faint"
-                  >
-                    ⌥ ⌘ P
-                  </Text>
-                  <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint">
-                    {petOn() ? "已显示 · 再按一次可收起" : "使用快捷键随时唤出小星"}
-                  </Text>
-                </View>
-                <Button
-                  testID="settings-pet-toggle"
-                  accessibilityLabel="桌宠浮窗"
-                  role="switch"
-                  accessibilityState={{ checked: petOn() }}
-                  onPress={() => props.onTogglePet?.()}
-                  class={`min-h-7 items-center justify-center rounded-(--radius-full) border px-3 py-1 ${FOCUS_RING} ${
-                    petOn() ? "border-accent bg-bubble" : "border-edge-strong bg-surface"
-                  }`}
+            <ToggleRow
+              testID="settings-pet-row"
+              label="桌宠浮窗"
+              labelClassName={ROW_LABEL}
+              lead={
+                <Text
+                  testID="settings-pet-shortcut"
+                  class="rounded-(--radius-xs) border border-edge bg-surface px-1.5 py-0.5 text-(length:--text-label) text-ink-faint"
                 >
-                  <Text
-                    class={`text-(length:--text-label) font-semibold ${
-                      petOn() ? "text-accent" : "text-ink-dim"
-                    }`}
-                  >
-                    {petOn() ? "开启" : "关闭"}
-                  </Text>
-                </Button>
-              </View>
-            </SettingsRow>
+                  ⌥ ⌘ P
+                </Text>
+              }
+              stateTestID="settings-pet-state"
+              state={petOn() ? "已显示" : "已隐藏"}
+              actionLabel={petOn() ? "收起浮窗" : "显示浮窗"}
+              toggleTestID="settings-pet-toggle"
+              accessibilityLabel="桌宠浮窗"
+              checked={petOn()}
+              onToggle={() => props.onTogglePet?.()}
+            />
 
             <SettingsRow testID="settings-workbench-row">
               <Text class={ROW_LABEL}>显示工作台</Text>
@@ -440,36 +437,30 @@ export function HubSettingsView(props: HubSettingsViewProps) {
             testID="settings-advanced-section"
             class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3"
           >
-            <Button
+            <DisclosureButton
               testID="settings-advanced-toggle"
+              label="高级 / 开发者选项 (L2)"
               expanded={advancedOpen()}
               onPress={() => advancedOpen.set(!advancedOpen())}
-              class={`min-h-8 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) bg-surface-raised px-3 py-1 ${FOCUS_RING}`}
-            >
-              <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
-                高级 / 开发者选项 (L2)
-              </Text>
-              <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-                {advancedOpen() ? "收起 ▴" : "展开 ▾"}
-              </Text>
-            </Button>
+              class="min-h-8 px-3 py-1"
+            />
 
             {advancedOpen() ? (
               <View testID="settings-advanced-body" class="gap-2">
-                <SettingsRow testID="settings-hc-label-sync-row">
-                  <View class="min-w-0 flex-1 gap-0.5">
-                    <Text
-                      testID="settings-hc-label-sync-label"
-                      class="text-(length:--text-copy) font-semibold text-ink"
-                    >
-                      默认自动同步至 hc label
-                    </Text>
-                    <Text class="text-(length:--text-label) text-ink-dim">
-                      修改 @别名 或职责后，自动写回 mstar.alias / mstar.duty。
-                    </Text>
-                  </View>
-                  {hcLabelSyncSwitch()}
-                </SettingsRow>
+                <ToggleRow
+                  testID="settings-hc-label-sync-row"
+                  label="默认自动同步至 hc label"
+                  labelClassName="text-(length:--text-copy) font-semibold text-ink"
+                  labelTestID="settings-hc-label-sync-label"
+                  detail="修改 @别名 或职责后，自动写回 mstar.alias / mstar.duty。"
+                  stateTestID="settings-hc-sync-state"
+                  state={hcLabelSyncOn() ? "已开启" : "已关闭"}
+                  actionLabel={hcLabelSyncOn() ? "关闭同步" : "开启同步"}
+                  toggleTestID="settings-hc-label-sync"
+                  accessibilityLabel="默认自动同步至 hc label"
+                  checked={hcLabelSyncOn()}
+                  onToggle={toggleHcLabelSync}
+                />
                 <SettingsRow testID="settings-memory-service-row">
                   <Text class={ROW_LABEL}>记忆服务</Text>
                   <View class={ROW_BODY}>
@@ -553,15 +544,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
               onSubmit={submitRename}
               class="min-h-8 w-40 rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 text-(length:--text-label) text-ink focus-within:ring-2 focus-within:ring-focus"
             />
-            <Button
-              testID="settings-name-save"
-              onPress={submitRename}
-              class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${FOCUS_RING}`}
-            >
-              <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                保存名字
-              </Text>
-            </Button>
+            {saveNameButton()}
           </View>
 
           {nameError() !== null ? (

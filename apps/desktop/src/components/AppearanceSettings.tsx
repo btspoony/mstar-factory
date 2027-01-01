@@ -1,6 +1,7 @@
 import { Text, View, reduceMotion, signal } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 import { DESIGNME_LICENSE, STYLE_NAME } from "../appearance";
+import { DecorativeGlyph } from "./OnboardingView";
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 
@@ -29,9 +30,13 @@ export function LicenseNotice(props: { readonly title?: string }) {
           onPress={() => licenseOpen.set(!licenseOpen())}
           class={`min-h-11 self-start items-center justify-center rounded-(--radius-sm) border border-edge px-3 py-2 ${FOCUS_RING}`}
         >
-          <Text class="text-(length:--text-copy) text-ink-dim">
-            {`${licenseOpen() ? "▾" : "▸"} ${title}`}
-          </Text>
+          <View class="flex-row items-center gap-1">
+            <DecorativeGlyph
+              glyph={licenseOpen() ? "▾" : "▸"}
+              class="text-(length:--text-copy) text-ink-dim"
+            />
+            <Text class="text-(length:--text-copy) text-ink-dim">{title}</Text>
+          </View>
         </Button>
       </Collapsible>
     </View>

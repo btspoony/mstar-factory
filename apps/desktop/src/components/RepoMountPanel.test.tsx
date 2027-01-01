@@ -118,13 +118,26 @@ test("legacy callers without detailMode keep the repo-panel-close path and 目�
   expect(app.shows("id:repo-path-input")).toBe(false);
 });
 
-test("empty states show 还没有项目 and 还没有关联目录", async () => {
+test("empty states converge into one calm guidance card", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
   await app.press("id:repo-mode-no-projects");
   await app.waitUntil(() => app.shows("id:repo-empty-projects"), { timeout: 10000 });
   expect(app.texts("id:repo-empty-projects").join("\n")).toContain("还没有项目");
-  expect(app.texts("id:repo-empty").join("\n")).toContain("还没有关联目录");
+  expect(app.texts("id:repo-empty-projects").join("\n")).toContain("先创建项目");
+  expect(app.shows("id:repo-empty")).toBe(true);
+  expect(app.count("id:repo-empty")).toBe(1);
+});
+
+test("capture probes reproduce the mount error state and focus the path input", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  await app.press("id:repo-probe-error");
+  await app.waitUntil(() => app.shows("id:repo-mount-error"), { timeout: 10000 });
+  expect(app.value("id:repo-path-input")).toBe("/tmp/not-a-repo");
+  expect(app.texts("id:repo-mount-error").join("")).toContain("无法挂载：不是 Git 仓库根目录");
+  await app.press("id:repo-probe-focus");
+  expect(app.value("id:repo-path-input")).toBe("/tmp/not-a-repo");
 });
 
 test("defaults binding to the selected project, supports choosing another or none, and shows bound project names", async () => {

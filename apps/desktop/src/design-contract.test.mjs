@@ -155,7 +155,7 @@ test("rendered unified Settings status and update-error badges meet normal-text 
     return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
   };
   for (const id of ["hub-state", "update-error"]) {
-    const section = settings.match(new RegExp(`<View class=\"([^\"]*bg-[^\"]*)\">\\s*<Text testID=\"${id}\" class=\"([^\"]*)\"`));
+    const section = settings.match(new RegExp(`<View class="([^"]*bg-[^"]*)">\\s*<Text testID="${id}" class="([^"]*)"`));
     assert.ok(section, `missing rendered colors for ${id}`);
     const background = section[1].match(/\bbg-([\w-]+)/)?.[1];
     const foreground = section[2].match(/(?:^|\s)text-([a-z][\w-]*)/)?.[1];

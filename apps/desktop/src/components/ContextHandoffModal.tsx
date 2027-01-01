@@ -108,7 +108,13 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
                 onPress={props.onClose}
                 class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface-raised px-2.5 py-1 ${focusRing}`}
               >
-                <Text class="text-(length:--text-label) text-ink-dim">关闭 ✕</Text>
+                <View class="flex-row items-center gap-1">
+                  <Text class="text-(length:--text-label) text-ink-dim">关闭</Text>
+                  <DecorativeGlyph
+                    glyph="✕"
+                    class="text-(length:--text-label) text-ink-dim"
+                  />
+                </View>
               </Button>
             </View>
 
