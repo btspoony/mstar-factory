@@ -1,7 +1,7 @@
 ---
 version: 0.1.0
 name: "Factory Soft"
-description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Dark theme and carries the approved dark values. The Light theme uses the same token names with different values and lives at /DESIGN.md. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
+description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Dark theme and carries the approved dark values. The Light theme uses the same token names with different values and lives at /DESIGN.md. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts. The Tier-2 keys geometry, surfacePatterns and primitiveGlobs are identical in both files."
 colors:
   canvas-bg: "#090a0d"
   chrome-bg: "#0d0e12"
@@ -37,6 +37,18 @@ typography:
     fontWeight: 600
     lineHeight: 1.5
     letterSpacing: 0
+  title-18:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
+    fontSize: 18px
+    fontWeight: 600
+    lineHeight: 1.5
+    letterSpacing: 0
+  ui-13:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.5
+    letterSpacing: 0
   label-12:
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
     fontSize: 12px
@@ -60,6 +72,7 @@ spacing:
   8: 32px
 
 rounded:
+  xs: 8px
   sm: 12px
   md: 16px
   lg: 22px
@@ -120,10 +133,44 @@ components:
     rounded: "{rounded.sm}"
     padding: "12px"
 
+geometry:
+  bodyTypography: "{typography.copy-15}"
+  controlHeights:
+    sm: 24px
+    md: 32px
+    lg: 36px
+  rowHeights:
+    sm: 44px
+    md: 56px
+    lg: 64px
+  tabHeight: 28px
+
+surfacePatterns:
+  elevation:
+    order: "canvas-bg < chrome-bg < surface < surface-raised < surface-hover"
+    rule: "each token sits on top of the one before it; a child never reuses its parent's surface"
+  separation:
+    rule: "tone first, then border"
+    card: "surface on chrome-bg, one edge border; a nested row separates by surface-raised or surface-hover tone alone"
+  nesting:
+    rule: "no cards in cards"
+    cardOnCard: "flatten into rows on the parent card; never a second bordered card"
+
+primitiveGlobs:
+  - "apps/desktop/src/components/AppearanceSettings.tsx"
+  - "apps/desktop/src/components/ReadinessHull.tsx"
+  - "apps/desktop/src/components/ListFallbackView.tsx"
+  - "apps/desktop/src/components/DynamicSurfaceSlot.tsx"
+  - "apps/desktop/src/components/ModelDrawer.tsx"
+  - "apps/desktop/src/components/ContextHandoffModal.tsx"
+  - "apps/desktop/src/components/MemoryPanel.tsx"
+  - "apps/desktop/src/components/RepoMountPanel.tsx"
+  - "apps/desktop/src/components/WorkTemplatesView.tsx"
+
 # LEVEL2_PLACEHOLDER: mirror the component scales when DESIGN.md reaches Level 2. See references/completeness-checklist.md § Level 2.
 ---
 
-<!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-13 -->
+<!-- COMPLETENESS_LEVEL: BELOW_MVP — last audited 2027-01-01 -->
 
 # Factory Soft — Dark
 
@@ -139,7 +186,9 @@ references without claiming native implementation of upstream code.
 
 This file carries the approved dark values. `apps/desktop/theme.json` is the current runtime theme:
 `apps/desktop/src/design-contract.ts` checks both DESIGN files and the token classes of the hull and
-settings console against it, and fails closed on drift.
+settings console against it, and fails closed on drift. The Tier-2 keys `geometry`,
+`surfacePatterns` and `primitiveGlobs` are identical to `DESIGN.md`; `DESIGN.md` documents their
+intent, and this file only mirrors the values.
 
 ## Colors
 
@@ -184,14 +233,21 @@ grid, hover or inactive zone wash. `warn`, `danger`, `focus` and `positive` keep
 ## Typography
 
 Token values are defined in the frontmatter `typography:` map and are identical to the light theme:
-one native system stack, `copy-15` body, `heading-15` panel heading, `label-12` metadata and
-`button-12` control labels.
+one native system stack, `copy-15` body, `heading-15` panel heading, `title-18` page and dialog
+title, `ui-13` control, helper and record text, `label-12` metadata and `button-12` control labels.
+The runtime scalar mapping (`title-18` → `text-title`, `ui-13` → `text-ui`, `copy-15` →
+`text-copy`, `heading-15` → `text-heading`, `label-12` → `text-label`) is recorded in `DESIGN.md`.
 
 ## Spacing & Layout
 
 Token values are defined in the frontmatter `spacing:` and `rounded:` maps and are identical to the
-light theme. The base unit is 4px. Radii: `sm` 12px controls, `md` 16px cards and bubbles, `lg` 22px
-panel, `full` 9999px pills and round controls.
+light theme. The base unit is 4px. Radii: `xs` 8px compact controls (runtime `radius-xs`), `sm`
+12px larger controls and code blocks, `md` 16px cards and bubbles, `lg` 22px panel, `full` 9999px
+pills and round controls.
+
+`geometry` is identical to the light theme: `bodyTypography` references `copy-15`, `controlHeights`
+and `rowHeights` carry the `sm` / `md` / `lg` steps, and `tabHeight` is the pill-shaped scope-filter
+height. `DESIGN.md` records what grounds each step; in dark every height is a minimum.
 
 Adaptive content sizing matches `DESIGN.md`: start at a `720 × 560` point content area, grow and shrink
 with inline guidance within the current work area, keep the primary action fixed with at most one scroll
@@ -203,7 +259,8 @@ shrinking fonts or hit targets, preserve deliberate manual resizing and never lo
 The breakpoints are identical to `DESIGN.md`; do not duplicate them here. In short: `sm: 560px` is
 the one width breakpoint, and `prefers-reduced-motion: no-preference` gates the thinking-dot loop.
 The PM-approved scoped Level 1 exception for the single width breakpoint (2026-12-06) applies to
-both themes; `DESIGN.md` records it.
+both themes; `DESIGN.md` records it, together with the 2027-01-01 completeness audit
+(`BELOW_MVP`, 13 of 35 items, 16 of 16 AA text pairs) and the reason each remaining item is open.
 
 ## Elevation & Depth
 
@@ -231,6 +288,21 @@ title subtitles, accent on roughly one tenth of the view, spacing on whole multi
 and secondary actions revealed with their context. Soft interaction states are identical to the light
 theme: border, focus ring, selected surface and disabled text stay readable and never carry meaning by
 color alone.
+
+### Surfaces
+
+`surfacePatterns` is identical to the light theme and is the canonical Obsidian Carbon grammar in
+its home appearance: the elevation order `canvas-bg` < `chrome-bg` < `surface` < `surface-raised` <
+`surface-hover` is also the dark brightness ramp, so a nested row separates by tone alone. A card is
+`surface` on `chrome-bg` with one `edge` border; `edge-strong` is reserved for inputs, the focused
+outline and the primary structural frame; no card sits inside a card. The 20 dark values are kept
+as approved.
+
+### Single-source primitives
+
+`primitiveGlobs` is identical to the light theme. `mstar-harness lint --type design-md .` enforces
+the listed primitive files full-repo under `design-md.single-source.primitive-hardcode`; the rules
+and the rejected shapes are recorded in `DESIGN.md`.
 
 Guided setup boundaries match `DESIGN.md`: two-step driving-engine onboarding (`1 选择驱动引擎` →
 `2 就绪`) powered by `agents-hub-nshm`, rendering each discovered engine with distinct non-color state

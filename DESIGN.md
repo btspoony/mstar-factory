@@ -1,7 +1,7 @@
 ---
 version: 0.1.0
 name: "Factory Soft"
-description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Light theme; every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
+description: "Factory Soft is the compact, dark-first control and appearance system of the mstar-factory desktop shell. It adapts DesignMe Soft interaction and shape decisions into native NSH surfaces: rounded controls, one accent, textual status and the retained pixel skyline. This is the Light theme; every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts. The Tier-2 keys geometry, surfacePatterns and primitiveGlobs are identical in both files."
 colors:
   canvas-bg: "#f4f6fa"
   chrome-bg: "#eceff5"
@@ -37,6 +37,18 @@ typography:
     fontWeight: 600
     lineHeight: 1.5
     letterSpacing: 0
+  title-18:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
+    fontSize: 18px
+    fontWeight: 600
+    lineHeight: 1.5
+    letterSpacing: 0
+  ui-13:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.5
+    letterSpacing: 0
   label-12:
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif'
     fontSize: 12px
@@ -60,6 +72,7 @@ spacing:
   8: 32px
 
 rounded:
+  xs: 8px
   sm: 12px
   md: 16px
   lg: 22px
@@ -120,15 +133,44 @@ components:
     rounded: "{rounded.sm}"
     padding: "12px"
 
+geometry:
+  bodyTypography: "{typography.copy-15}"
+  controlHeights:
+    sm: 24px
+    md: 32px
+    lg: 36px
+  rowHeights:
+    sm: 44px
+    md: 56px
+    lg: 64px
+  tabHeight: 28px
+
+surfacePatterns:
+  elevation:
+    order: "canvas-bg < chrome-bg < surface < surface-raised < surface-hover"
+    rule: "each token sits on top of the one before it; a child never reuses its parent's surface"
+  separation:
+    rule: "tone first, then border"
+    card: "surface on chrome-bg, one edge border; a nested row separates by surface-raised or surface-hover tone alone"
+  nesting:
+    rule: "no cards in cards"
+    cardOnCard: "flatten into rows on the parent card; never a second bordered card"
+
 primitiveGlobs:
   - "apps/desktop/src/components/AppearanceSettings.tsx"
   - "apps/desktop/src/components/ReadinessHull.tsx"
   - "apps/desktop/src/components/ListFallbackView.tsx"
+  - "apps/desktop/src/components/DynamicSurfaceSlot.tsx"
+  - "apps/desktop/src/components/ModelDrawer.tsx"
+  - "apps/desktop/src/components/ContextHandoffModal.tsx"
+  - "apps/desktop/src/components/MemoryPanel.tsx"
+  - "apps/desktop/src/components/RepoMountPanel.tsx"
+  - "apps/desktop/src/components/WorkTemplatesView.tsx"
 
 # LEVEL2_PLACEHOLDER: complete the component scales — Button, Input and size variants — and the full color/typography scales. See references/completeness-checklist.md § Level 2.
 ---
 
-<!-- COMPLETENESS_LEVEL: 1 — last audited 2026-12-13 -->
+<!-- COMPLETENESS_LEVEL: BELOW_MVP — last audited 2027-01-01 -->
 
 # Factory Soft
 
@@ -153,6 +195,12 @@ All concrete token values live in the YAML frontmatter above. The Dark theme use
 names with the approved dark values and lives at `/DESIGN.dark.md`. The current runtime theme is
 `apps/desktop/theme.json`: `apps/desktop/src/design-contract.ts` checks its light and dark values,
 the hull's and settings console's token classes and both DESIGN files, and fails closed on drift.
+
+The frontmatter also carries the Tier-2 declarations, identical in both theme files: `geometry`
+(the body typography reference, control and row heights and the tab height), `surfacePatterns`
+(the surface elevation and nesting grammar) and `primitiveGlobs` (the files the single-source guard
+enforces full-repo). They declare values for the NSH runtime, not a Web CSS pipeline: no
+`designSystem.consumerRoots` and no `designSystem.generatedStylesheet` is set.
 
 ## Colors
 
@@ -216,10 +264,21 @@ Light-theme decisions (the dark file carries the approved Obsidian Carbon values
 Token values are defined in the frontmatter `typography:` map. The one font stack is the native
 system stack: `-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif`.
 
-- `copy-15` is the 15px body and bubble copy at a 1.5 line height.
+- `copy-15` is the 15px body and bubble copy at a 1.5 line height; `geometry.bodyTypography`
+  references it.
 - `heading-15` is the 15px panel heading at 600 weight.
+- `title-18` is the 18px page and dialog title at 600 weight, so a conclusion reads before its
+  actions and records.
+- `ui-13` is the 13px control, helper and record text at 400 weight.
 - `label-12` is the 12px status and metadata label at 600 weight.
 - `button-12` is the 12px control label at 600 weight.
+
+Runtime scalar mapping: NSH reads sizes from `apps/desktop/theme.json` (`cssVars.theme`) through
+the class shorthand `text-(length:--<token>)`. `title-18` maps to `text-title`, `ui-13` to
+`text-ui`, `copy-15` to `text-copy`, `heading-15` to `text-heading` and `label-12` to `text-label`;
+the `fontFamily` of every token is the `font-sans` stack. `apps/desktop/src/design-contract.ts`
+names the runtime tokens it checks and fails closed when a DESIGN scalar and its runtime value
+drift.
 
 Guided onboarding, post-setup Hub and independent Hub Settings own their Chinese user-facing copy under
 the desktop shell; future conversation copy belongs to the conversation migration. Typography tokens
@@ -235,9 +294,28 @@ related groups, and the large step between sections. The panel's measured paddin
 approved literal values, recorded as design decisions; they are not rounded to the
 scale.
 
-Radii: `sm` 12px for controls, `md` 16px for cards and bubbles, `lg` 22px for the panel and
-`full` 9999px for pills and round controls. Factory Soft controls keep a native
-boxed hit target of at least 44 points where the platform expects one, whatever the glyph size.
+Radii: `xs` 8px for compact controls (buttons, inputs, tiles and rows), `sm` 12px for larger
+controls and code blocks, `md` 16px for cards and bubbles, `lg` 22px for the panel and `full`
+9999px for pills and round controls. The runtime radii are `radius-xs`, `radius-sm`, `radius-md`,
+`radius-lg` and `radius-full`, read through `rounded-(--radius-*)`. Factory Soft controls keep a
+native boxed hit target of at least 44 points where the platform expects one, whatever the glyph
+size.
+
+### Geometry
+
+`geometry` in the frontmatter is identical in both themes and records the heights the approved
+views already use, so a new view picks a step instead of a literal. Every height is a minimum:
+content may grow a row, never shrink it.
+
+| Group | Step | Height | Grounded in |
+|---|---|---|---|
+| `controlHeights` | `sm` | 24px | the `badge-*` components |
+| | `md` | 32px | the default button, select and input height |
+| | `lg` | 36px | the `button-primary` / `button-secondary` height and the footer primary action |
+| `rowHeights` | `sm` | 44px | rail items and compact list rows (the boxed hit target) |
+| | `md` | 56px | settings and list rows |
+| | `lg` | 64px | the driving-engine choice cards |
+| `tabHeight` | | 28px | the pill-shaped `role="tab"` scope filters |
 
 ### Adaptive window sizing and manual resize
 
@@ -267,11 +345,35 @@ fluid.
 (P23 Task 1 fix round) that this design's single responsive width breakpoint is an explicit,
 scoped exception to the `mstar-design-md` Level 1 checklist item "Breakpoints — at least 2
 responsive breakpoints documented in body". The approved r2 design has exactly one; adding a
-second would change the approved design, so none is added. Achieved level: **MVP (Level 1) with
-this one exception** — every other Level 1 item passes, this item does not, and the completeness
-audit reports `breakpoints-2` as failed. The exception covers that item only; any other Level 1 gap
-would still fail the claim. It expires if the panel becomes fluid, at which point a second
-breakpoint returns to prototype review.
+second would change the approved design, so none is added. The lint reports `breakpoints-2` as
+failed. The exception covers that item only. It expires if the panel becomes fluid, at which point
+a second breakpoint returns to prototype review.
+
+### Completeness audit
+
+Audited 2027-01-01 with `mstar-harness lint --type design-md .`: `BELOW_MVP`, 13 of 35 checklist
+items passing, 16 of 16 component text pairs at or above WCAG AA across both themes. The verdict is
+recorded as-is; no token is added only to raise the level.
+
+**Level 1 gaps (frontmatter).** `colors-background`, `colors-text` and `colors-semantic` fail
+because the engine looks for scale names (`background-100`; `gray-1000` with `gray-900`; `red-700`
+with `amber-700`) or semantic aliases (`bg-canvas` / `bg-surface`; `text-primary` / `text-secondary`
+/ `text-muted`; `success` / `warning` / `danger`). Factory Soft carries the 20 Obsidian Carbon names
+instead (`canvas-bg` / `surface`, `ink` / `ink-dim` / `ink-faint`, `positive` / `warn` / `danger`),
+and `apps/desktop/src/design-contract.ts` rejects a DESIGN color that has no runtime `theme.json`
+token, so an alias would be an unused duplicate rather than a token.
+
+**Level 1 gap (body).** `breakpoints-2` is the approved single-breakpoint exception above. The CLI
+lint never reads the body, so every body item reports as unverified whatever the body says.
+
+**Level 2 gaps (frontmatter).** Full background, gray-solid, gray-alpha and accent scales; three
+`heading-*` levels (the design has `heading-15` and `title-18`); the nine-step spacing scale (the
+approved panel uses six); `button-small`; `input`.
+
+**Body items the document states but the CLI cannot verify.** `breakpoints-4`, button and input
+states, the spacing rhythm, three elevation shadows, motion durations and reduced motion, and the
+voice rules. `motion-easing` is the one body item the document does not state: the approved design
+is silent on an easing curve, so none is invented.
 
 ## Elevation & Depth
 
@@ -317,6 +419,33 @@ a `focus` ring at `:focus-visible`, a selected state on `bubble` with `accent` t
 disabled state whose text stays readable and whose press does nothing. Color never carries state
 alone; the label or status text says it.
 
+### Surfaces
+
+`surfacePatterns` in the frontmatter is the canonical Obsidian Carbon surface grammar, identical
+in both themes. The 20 color values are kept; hierarchy comes from the surface tone before any
+border.
+
+- **Elevation order:** `canvas-bg` < `chrome-bg` < `surface` < `surface-raised` < `surface-hover`.
+  Each token sits on top of the one before it, and a child never reuses its parent's surface. In
+  dark the order is also the brightness ramp, so a step stays visible without a border.
+- **Tone first, then border:** a card is `surface` on `chrome-bg` with one `edge` border. A row
+  nested in that card separates by `surface-raised` or `surface-hover` tone alone and adds no
+  second border. `edge-strong` is reserved for inputs, the focused outline and the primary
+  structural frame.
+- **No cards in cards:** a child of a card is a row on the parent surface, never a second bordered
+  card. A view that needs a nested container flattens it into rows or promotes it to a sibling
+  card on `chrome-bg`.
+
+### Single-source primitives
+
+`primitiveGlobs` in the frontmatter lists the shared shell, card, decision, drawer and panel
+primitives that `mstar-harness lint --type design-md .` enforces full-repo under
+`design-md.single-source.primitive-hardcode`: a fixed `h-*` height, a Tailwind palette size or
+radius (`text-sm`, `rounded-md`, `text-[13px]`), and a `height`, `min-height`, `font-size` or
+`border-radius` literal in a style object are rejected. Bind them to `rounded-(--radius-*)`,
+`text-(length:--text-*)` and the `geometry` steps instead. A file joins the list only once it
+passes without exemption; no `.design-system-allowlist.json` entry is in use.
+
 ### Guided setup, recovery, close and Settings boundaries
 
 - **Two-step driving-engine onboarding (`1 选择驱动引擎` → `2 就绪`):** First-run setup discovers
@@ -353,9 +482,11 @@ work; no live tool result, background install or login is claimed.
 - Use `ink` for primary text and `ink-dim` for secondary text.
 - Keep the accent for the human voice and the single most important action in view.
 - Show a focus ring at `:focus-visible`; never remove focus without moving it deliberately.
-- Use the frontmatter tokens instead of setting colors, sizes or radii by hand.
+- Use the frontmatter tokens instead of setting colors, sizes or radii by hand; in a `primitiveGlobs` file every height, size and radius comes from a `geometry` step or a runtime token.
+- Keep a nested row on its parent card's surface.
 - Keep onboarding headings intent-based and free of routine subtitles, negative assurances and developer diagnostics.
 - Don't signal state with color alone; pair it with the status copy or a distinct shape mark.
 - Don't expose Hub Settings, the retired console drawer or a competing quit control before setup completes.
 - Don't animate under reduced motion or overwrite a user's manual window resize.
+- Don't wrap a card in a card, and don't add a second border where a surface tone already separates.
 - Don't mix rounded and sharp corners in one view.
