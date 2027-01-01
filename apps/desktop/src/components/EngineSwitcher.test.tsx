@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import { recoveryCommand, recoveryCopy } from "../agents-hub-engine";
 import { findForbiddenUiCopy } from "../console-state-v3";
+import * as EngineSwitcherModule from "./EngineSwitcher";
 
 const ENTRY = "./EngineSwitcher.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 1360, height: 860 } as const;
@@ -373,4 +374,23 @@ test("empty and error states stay calm and rescan recovers", async () => {
   await app.press("id:fixture-reopen");
   await app.waitUntil(() => app.shows("id:engine-switcher-row-claude"), { timeout: 10000 });
   expectCleanCopy(app.texts());
+});
+
+test("EngineSwitcher exposes only the component and leaves shared primitives to their modules", () => {
+  const module = EngineSwitcherModule as unknown as Record<string, unknown>;
+  expect(typeof module.EngineSwitcher).toBe("function");
+  for (const name of [
+    "DecorativeGlyph",
+    "MiniIcon",
+    "FOCUS_RING",
+    "pairRows",
+    "GRID_CELL",
+    "GRID_PLACEHOLDER",
+    "STATE_TEXT",
+    "STATE_GLYPH",
+    "STATE_TONE",
+    "STATE_HINT",
+  ]) {
+    expect(module[name]).toBeUndefined();
+  }
 });

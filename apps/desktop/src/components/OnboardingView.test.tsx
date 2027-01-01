@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import { AGENT_CATALOG } from "../agents-hub-catalog";
+import * as OnboardingViewModule from "./OnboardingView";
 import { engineIcon, onboardingSceneState } from "./OnboardingView";
+import * as uiPrimitives from "./ui-primitives";
 
 const PROBE = "../../probes/onboarding/App.tsx";
 const DESKTOP = { platform: "macos", width: 800, height: 700 } as const;
@@ -292,9 +294,26 @@ test("scanning keeps one status message and one indicator", async () => {
   ).toEqual(["正在扫描本机驱动引擎"]);
   expect(app.shows("id:scanning-row")).toBe(false);
   expect(app.shows("id:onboarding-scanning")).toBe(true);
+  expect(app.accessibility("id:onboarding-scanning")).toBeNull();
   expect(app.accessibility("text:⋯")).toBeNull();
   await app.press("id:probe-multi-mixed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+});
+
+test("ui-primitives exports the shared layout primitives and OnboardingView drops compat re-exports", () => {
+  const primitives = uiPrimitives as unknown as Record<string, unknown>;
+  expect(typeof primitives.FOCUS_RING === "string" && primitives.FOCUS_RING.length > 0).toBe(true);
+  expect(typeof primitives.GRID_PLACEHOLDER === "string" && primitives.GRID_PLACEHOLDER.length > 0).toBe(true);
+  expect(primitives.GRID_CELL).toEqual({ flexGrow: 1, flexShrink: 1, flexBasis: 0 });
+  expect(typeof primitives.pairRows).toBe("function");
+  const pairRows = primitives.pairRows as <T>(items: readonly T[]) => T[][];
+  expect(pairRows([1, 2, 3])).toEqual([[1, 2], [3]]);
+  expect(pairRows(["a", "b"])).toEqual([["a", "b"]]);
+  expect(pairRows([])).toEqual([]);
+
+  const onboarding = OnboardingViewModule as unknown as Record<string, unknown>;
+  expect(onboarding.DecorativeGlyph).toBeUndefined();
+  expect(onboarding.MiniIcon).toBeUndefined();
 });
 
 test("a selected ready engine lights the factory scene at stage 2", () => {

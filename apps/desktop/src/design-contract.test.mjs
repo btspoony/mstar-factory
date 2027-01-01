@@ -58,6 +58,29 @@ const reportWith = ({
   source = sources(),
   rawColorExemptPaths = PIXEL_ART_RAW_COLOR_EXEMPT,
 } = {}) => checkDesignContract({ theme, designLight: designLight(), designDark: dark, sources: source, rawColorExemptPaths });
+const parseHexColor = (hex) => {
+  assert.match(hex, /^#[0-9a-f]{6}([0-9a-f]{2})?$/i, `invalid color ${hex}`);
+  const channel = (start) => parseInt(hex.slice(start, start + 2), 16);
+  return { r: channel(1), g: channel(3), b: channel(5), a: hex.length === 9 ? channel(7) / 255 : 1 };
+};
+const compositeOver = (foreground, background) => {
+  const top = parseHexColor(foreground);
+  const bottom = parseHexColor(background);
+  assert.equal(bottom.a, 1, `background ${background} must be opaque`);
+  const blend = (near, far) => Math.round(near * top.a + far * (1 - top.a));
+  return { r: blend(top.r, bottom.r), g: blend(top.g, bottom.g), b: blend(top.b, bottom.b), a: 1 };
+};
+const relativeLuminance = ({ r, g, b }) => {
+  const linear = (value) => {
+    const channel = value / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  return linear(r) * 0.2126 + linear(g) * 0.7152 + linear(b) * 0.0722;
+};
+const contrastRatio = (foreground, background) => {
+  const values = [relativeLuminance(foreground), relativeLuminance(background)].sort((a, b) => a - b);
+  return (values[1] + 0.05) / (values[0] + 0.05);
+};
 
 function checkManifest(config) {
   assert.equal(config.appearance, "dark", "nsh.json appearance must start dark");
@@ -145,14 +168,6 @@ test("the system-only appearance and a different configured theme are checked", 
 
 test("rendered Settings and ReadinessHull status and update-error badges meet normal-text contrast in both themes", () => {
   const theme = loadTheme(manifest().theme);
-  const luminance = (hex) => {
-    assert.match(hex, /^#[0-9a-f]{6}$/i);
-    const channels = hex.slice(1).match(/../g).map((part) => {
-      const value = parseInt(part, 16) / 255;
-      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-    });
-    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
-  };
   for (const path of ["src/components/HubSettingsView.tsx", "src/components/ReadinessHull.tsx"]) {
     const source = sourceByPath(path).text;
     for (const id of ["hub-state", "update-error"]) {
@@ -163,9 +178,29 @@ test("rendered Settings and ReadinessHull status and update-error badges meet no
       assert.ok(background && foreground, `missing token for ${id} in ${path}`);
       for (const appearance of ["light", "dark"]) {
         const colors = theme.cssVars[appearance];
-        const values = [luminance(colors[foreground]), luminance(colors[background])].sort((a, b) => a - b);
-        const ratio = (values[1] + 0.05) / (values[0] + 0.05);
+        const ratio = contrastRatio(parseHexColor(colors[foreground]), parseHexColor(colors[background]));
         assert.ok(ratio >= 4.5, `${id} ${path} ${appearance}: ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});
+
+test("every text token meets WCAG AA normal-text contrast on every surface in both themes", () => {
+  const theme = loadTheme(manifest().theme);
+  const foregrounds = ["ink", "ink-dim", "ink-faint"];
+  const solidBackgrounds = ["canvas-bg", "chrome-bg", "surface", "surface-raised", "surface-hover", "code-bg", "bubble"];
+  const compositedBackgrounds = ["zone-bg", "zone-local"];
+  for (const appearance of ["light", "dark"]) {
+    const colors = theme.cssVars[appearance];
+    for (const foreground of foregrounds) {
+      const foregroundColor = parseHexColor(colors[foreground]);
+      for (const background of solidBackgrounds) {
+        const ratio = contrastRatio(foregroundColor, parseHexColor(colors[background]));
+        assert.ok(ratio >= 4.5, `${appearance} ${foreground} on ${background}: ${ratio.toFixed(2)}:1`);
+      }
+      for (const background of compositedBackgrounds) {
+        const ratio = contrastRatio(foregroundColor, compositeOver(colors[background], colors["canvas-bg"]));
+        assert.ok(ratio >= 4.5, `${appearance} ${foreground} on ${background} over canvas-bg: ${ratio.toFixed(2)}:1`);
       }
     }
   }
@@ -189,7 +224,7 @@ test("the Obsidian Carbon dark palette and paired light tokens match OD-D", () =
     "canvas-bg": "#090a0d", "chrome-bg": "#0d0e12", surface: "#121318",
     "surface-raised": "#171920", "surface-hover": "#1f222b", "code-bg": "#0e1015",
     edge: "#22252d", "edge-strong": "#313540", ink: "#f2f4f7",
-    "ink-dim": "#b4b9c4", "ink-faint": "#767c8a", accent: "#a9d5ff",
+    "ink-dim": "#b4b9c4", "ink-faint": "#858b9a", accent: "#a9d5ff",
     "primary-ink": "#0c1829", "zone-bg": "#101116e0", "zone-local": "#14161cf0",
     warn: "#ffcb93", danger: "#ff9c9c", focus: "#ffcb91", positive: "#90e1c5",
   };
