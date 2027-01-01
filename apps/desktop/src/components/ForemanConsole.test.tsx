@@ -1043,6 +1043,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   expect(app.count("id:console-settings")).toBe(0);
   await app.press("id:engine-alert-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:settings-open-full")).toBe(false);
   expect(app.shows("id:hub-unready-settings-notice")).toBe(false);
   expect(app.shows("id:hub-settings-back")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
@@ -1064,6 +1065,7 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
 
   await app.press("id:engine-alert-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:settings-open-full")).toBe(true);
   expect(app.shows("id:workbench-topbar")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:settings-view")).toBe(false);

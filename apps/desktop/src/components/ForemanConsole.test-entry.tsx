@@ -1869,10 +1869,6 @@ function mountConsole(fullCapture: boolean, withV08Theme = false) {
         onRenameAssistant={(next) => assistantName.set(next)}
         engineName={consoleEngineName()}
         modelSummary={describeModelPreference(modelSelection(), consoleEngineName())}
-        {...({
-          settingsOpen: () => false,
-          onToggleSettings: () => {},
-        } as Record<string, unknown>)}
         onRetryHub={() => hubRetryCount.set(hubRetryCount() + 1)}
         consoleShortcutState={consoleShortcutState}
         petShortcutState={petShortcutState}

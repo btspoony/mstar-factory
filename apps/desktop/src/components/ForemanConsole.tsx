@@ -4331,7 +4331,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       onRenameAssistant={renameAssistant}
       onChangeEngine={props.onOpenEngineSwitcher ?? props.onChangeEngine}
       onOpenModel={openModelDrawer}
-      onOpenMemory={() => selectModuleView("memory")}
+      onOpenMemory={props.hub !== null && hubReady() && !hubFailed() ? () => selectModuleView("memory") : undefined}
       mindcoreLiveConnected={anyMindLive()}
       detailMode={detailMode()}
       hcLabelSyncEnabled={hcLabelSyncEnabled()}
