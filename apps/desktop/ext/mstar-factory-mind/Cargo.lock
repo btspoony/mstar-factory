@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "agents-hub"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "109445b4768542934046009116275821e896285945c6e7850ed048ecc0e58de3"
+checksum = "aafb158eb84dfdcd058bcc032be6bc5f031216d2dc50583026db88d04f7fb82a"
 dependencies = [
  "async-trait",
  "claude-codes",

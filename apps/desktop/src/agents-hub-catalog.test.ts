@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { AgentsHub } from "agents-hub";
 import {
   AGENT_CATALOG,
   POPULAR_AGENTS,
@@ -37,12 +38,16 @@ const EXPECTED: readonly (readonly [string, string, readonly string[]])[] = [
 ];
 
 test("the registry carries all 26 official entries in contract order with exact transport facts and labels", () => {
+  const official = AgentsHub.harnessCatalog();
   expect(AGENT_CATALOG).toHaveLength(26);
+  expect(official).toHaveLength(26);
   expect(AGENT_CATALOG.map((entry) => entry.entry)).toEqual(EXPECTED.map(([entry]) => entry));
+  expect(AGENT_CATALOG.map((entry) => entry.entry)).toEqual(official.map((entry) => entry.id));
   EXPECTED.forEach(([entry, name, transports], index) => {
     expect(AGENT_CATALOG[index]).toMatchObject({ entry, name, transports });
     expect(AGENT_CATALOG[index].transportLabel.length).toBeGreaterThan(0);
     expect(AGENT_CATALOG[index].guidance.length).toBeGreaterThan(0);
+    expect(AGENT_CATALOG[index].transports).toEqual(official[index].transports);
   });
 
   const labels = Object.fromEntries(AGENT_CATALOG.map((entry) => [entry.entry, entry.transportLabel]));
@@ -57,6 +62,38 @@ test("the registry carries all 26 official entries in contract order with exact 
   });
   for (const entry of ["claude", "codex", "pi", "omp"]) {
     expect(labels[entry]).not.toBe("ACP");
+  }
+});
+
+test("static harness metadata resolves aliases and exposes official and fallback icons", () => {
+  expect(AgentsHub.harnessMeta("oh-my-pi")?.id).toBe("omp");
+  expect(AgentsHub.harnessMeta("OH-MY-PI")?.id).toBe("omp");
+  expect(AgentsHub.harnessMeta("claude-code")?.id).toBe("claude");
+  expect(AgentsHub.harnessMeta("missing")).toBeNull();
+  expect(AgentsHub.harnessIcon("missing")).toBeNull();
+  expect(AgentsHub.harnessCatalog().filter((entry) => entry.hasOfficialIcon)).toHaveLength(25);
+
+  const official = AgentsHub.harnessIconOrFallback("claude");
+  expect(official.kind).toBe("official");
+  expect(official.viewBox.length).toBeGreaterThan(0);
+  expect(official.paths.length).toBeGreaterThan(0);
+  for (const path of official.paths) {
+    expect(path.d.length).toBeGreaterThan(0);
+    expect(["nonzero", "evenodd"]).toContain(path.fillRule);
+  }
+
+  const fallback = AgentsHub.harnessIconOrFallback("missing-harness", "Missing Harness");
+  expect(fallback.kind).toBe("fallback");
+  expect(fallback.paths).toHaveLength(0);
+  expect(fallback.initials).toBe("MH");
+  expect(AgentsHub.harnessIconOrFallback("missing-harness", "Missing Harness")).toEqual(fallback);
+});
+
+test("catalog guidance is derived from official 0.7.0 install and login hints", () => {
+  for (const meta of AgentsHub.harnessCatalog()) {
+    const guidance = agentByEntry(meta.id)?.guidance ?? "";
+    if (meta.installHint) expect(guidance).toContain(meta.installHint);
+    if (meta.loginHint) expect(guidance).toContain(meta.loginHint);
   }
 });
 

@@ -1,5 +1,5 @@
 /**
- * Shipped factory engine adapter over `agents-hub` (0.6.2+). Owns discovery and
+ * Shipped factory engine adapter over `agents-hub` (0.7.0+). Owns discovery and
  * probing of externally installed agentic runtimes; no credential is read or stored here.
  */
 import { AgentsHub } from "agents-hub";

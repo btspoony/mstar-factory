@@ -90,7 +90,21 @@ test(
   TARGET_TIMEOUT_MS,
 );
 
-test("the real 0.6.2 agents-hub surface exposes contract/profile fields, recovery and trust enums, FrameView.usage variant, additive surfaces, and static refusal helpers", async () => {
+test("the real 0.7.0 agents-hub surface exposes static harness metadata/icons, contract/profile fields, recovery and trust enums, FrameView.usage variant, additive surfaces, and static refusal helpers", async () => {
+  const catalog = AgentsHub.harnessCatalog();
+  expect(catalog).toHaveLength(26);
+  expect(catalog.filter((entry) => entry.hasOfficialIcon)).toHaveLength(25);
+  expect(AgentsHub.harnessMeta("oh-my-pi")?.id).toBe("omp");
+  expect(AgentsHub.harnessMeta("omp")?.displayName.length).toBeGreaterThan(0);
+  expect(AgentsHub.harnessMeta("missing-harness")).toBeNull();
+  const officialIcon = AgentsHub.harnessIcon("claude");
+  expect(officialIcon?.kind).toBe("official");
+  expect(officialIcon?.paths.length).toBeGreaterThan(0);
+  expect(AgentsHub.harnessIcon("missing-harness")).toBeNull();
+  const fallbackIcon = AgentsHub.harnessIconOrFallback("missing-harness", "Missing Harness");
+  expect(fallbackIcon.kind).toBe("fallback");
+  expect(fallbackIcon.paths).toHaveLength(0);
+  expect(fallbackIcon.initials).toBe("MH");
   const contract: ContractView = {
     profile: "agentic",
     approvalTimeoutMs: 5_000,
@@ -200,7 +214,7 @@ test("the real 0.6.2 agents-hub surface exposes contract/profile fields, recover
   const hub = await AgentsHub.open({ cwd: resolve(".") });
   try {
     expect(typeof hub.findRuntime).toBe("function");
-    expect(await hub.findRuntime("agents-hub-062-absent")).toBe(null);
+    expect(await hub.findRuntime("agents-hub-070-absent")).toBe(null);
   } finally {
     await hub.close();
   }
