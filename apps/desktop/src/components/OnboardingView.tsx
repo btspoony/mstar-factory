@@ -64,7 +64,7 @@ const ENGINE_PILL: Readonly<
 };
 
 const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
-  ready: "保存成功后，下次启动将直接进入工作台。",
+  ready: "保存成功后，下次启动将直接进入工厂。",
   pending: "已排队，将在当前检查完成后开始。",
   checking: "正在检查本机连接和授权状态……",
   auth_unavailable: "在终端完成登录后重新检查。",
@@ -79,6 +79,16 @@ const COPY_ALERT: Readonly<Partial<Record<GuideCopyResult, string>>> = {
 
 function stepOf(stage: OnboardingStage): 0 | 1 {
   return stage === 0 ? 0 : 1;
+}
+
+/** p1 lights the scene at stage 2 once a ready engine is selected; flow fields stand otherwise. */
+export function onboardingSceneState(
+  stage: OnboardingStage,
+  litFactory: boolean,
+  selectedState: EngineChoiceState | null,
+): { readonly stage: OnboardingStage; readonly lit: boolean } {
+  const ready = selectedState === "ready";
+  return { stage: ready ? 2 : stage, lit: ready || litFactory };
 }
 
 function transportLabelOf(entry: string): string {
@@ -408,6 +418,15 @@ export function OnboardingView(props: OnboardingViewProps) {
     </View>
   );
 
+  const recoveryCard = (guide: FactoryGuide) => (
+    <View
+      testID="onboarding-recovery-card"
+      class="gap-1 rounded-(--radius-sm) border border-warn bg-surface-raised px-3 py-2"
+    >
+      {guideBody(guide)}
+    </View>
+  );
+
   const engineCard = (choice: FactoryEngineChoice) => {
     const pill = ENGINE_PILL[choice.state];
     const protocol = transportLabelOf(choice.id);
@@ -519,7 +538,7 @@ export function OnboardingView(props: OnboardingViewProps) {
               {row.map((choice) => engineCard(choice))}
               {row.length === 1 ? (
                 index === rows.length - 1 && withCatalogToggle
-                  ? catalogToggle(true)
+                  ? catalogToggle("cell")
                   : <View class={ONBOARDING_GRID_PLACEHOLDER} style={{ ...GRID_CELL, opacity: 0 }} />
               ) : null}
             </View>
@@ -529,27 +548,39 @@ export function OnboardingView(props: OnboardingViewProps) {
     );
   };
 
-  const catalogToggle = (inCard = false) => (
-    <Button
-      testID="catalog-toggle"
-      expanded={catalogOpen()}
-      accessibilityLabel={`查看全部 26 个支持列表，${catalogOpen() ? "收起" : "展开"}`}
-      onPress={() => catalogOpen.set(!catalogOpen())}
-      style={inCard ? GRID_CELL : undefined}
-      class={`${
-        inCard ? "min-h-[64px] min-w-0 gap-1.5 px-2" : "min-h-10 w-full gap-2 px-3"
-      } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
-    >
-      <MiniIcon name="catalog" />
-      <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-        {catalogOpen() ? "收起列表" : "查看全部 26 个支持列表"}
-      </Text>
-      <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
-    </Button>
-  );
+  const catalogToggle = (mode: "full" | "cell" | "compact" = "full") => {
+    const open = catalogOpen();
+    const box =
+      mode === "cell"
+        ? "min-h-[64px] min-w-0 gap-1.5 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-2 py-2 hover:bg-surface-hover"
+        : mode === "compact"
+          ? "min-h-8 shrink-0 gap-1.5 rounded-(--radius-xs) bg-surface-hover px-2.5 py-1"
+          : "min-h-10 w-full gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 hover:bg-surface-hover";
+    return (
+      <Button
+        testID="catalog-toggle"
+        expanded={open}
+        accessibilityLabel={`查看全部 26 个支持列表，${open ? "收起" : "展开"}`}
+        onPress={() => catalogOpen.set(!open)}
+        style={mode === "cell" ? GRID_CELL : undefined}
+        class={`${box} flex-row items-center justify-center ${ONBOARDING_FOCUS}`}
+      >
+        {mode === "compact" ? null : <MiniIcon name="catalog" />}
+        <Text class={`text-(length:--text-label) ${mode === "compact" ? "text-ink-dim" : "font-semibold text-ink-dim"}`}>
+          {open ? "收起列表" : "查看全部 26 个支持列表"}
+        </Text>
+        <MiniIcon name="next" rotate={open ? 90 : 0} />
+      </Button>
+    );
+  };
 
   const selectedChoice = () => current().choices.find((choice) => choice.selected) ?? null;
   const persistenceFailure = () => current().guide?.title === PERSISTENCE_GUIDE_TITLE;
+  /** Per-engine recovery guidance renders in the right column; other guides stay in the left. */
+  const recoveryGuide = (): FactoryGuide | null => {
+    const guide = current().guide;
+    return guide !== null && selectedChoice() !== null && !persistenceFailure() ? guide : null;
+  };
 
   const selectedSummary = (hint: string) => {
     const choice = selectedChoice();
@@ -584,8 +615,6 @@ export function OnboardingView(props: OnboardingViewProps) {
 
   const idleGuidance = () => {
     const found = current().choices.length;
-    const ready = current().choices.filter((choice) => choice.state === "ready").length;
-    const attention = blockedChoices().length;
     return (
       <View testID="onboarding-idle" class="gap-2">
         <View class="flex-row items-center gap-1.5">
@@ -601,10 +630,17 @@ export function OnboardingView(props: OnboardingViewProps) {
         <Text testID="onboarding-idle-hint" class="text-(length:--text-label) leading-[1.5] text-ink-dim">
           选择一项查看检查结果，就绪后即可进入工厂。
         </Text>
-        <View
-          testID="onboarding-idle-summary"
-          class="mt-1 gap-1.5 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-2"
-        >
+      </View>
+    );
+  };
+
+  /** p1 Tab 5 Option A: a flat top-line environment summary pinned above the settings hint. */
+  const environmentSummary = () => {
+    const ready = current().choices.filter((choice) => choice.state === "ready").length;
+    const attention = blockedChoices().length;
+    return (
+      <View class="shrink-0 px-4">
+        <View testID="onboarding-idle-summary" class="gap-1.5 border-t border-edge pt-3 pb-2">
           <View class="flex-row items-center justify-between gap-2">
             <View class="flex-row items-center gap-1.5">
               <MiniIcon name="desk" />
@@ -622,6 +658,27 @@ export function OnboardingView(props: OnboardingViewProps) {
       </View>
     );
   };
+
+  const catalogStateOf = (entry: string): { readonly label: string; readonly tone: string } => {
+    const choice = current().choices.find((item) => item.id === entry);
+    if (choice === undefined) return { label: "未安装", tone: "text-ink-dim" };
+    if (choice.state === "ready") return { label: "已就绪", tone: "text-positive" };
+    if (choice.state === "auth_unavailable") return { label: "需登录", tone: "text-warn" };
+    return { label: choice.status, tone: "text-ink-dim" };
+  };
+
+  const readyLegend = () => (
+    <View
+      testID="onboarding-ready-legend"
+      class="shrink-0 flex-row items-center justify-between gap-2 px-3 pb-2 pt-1"
+    >
+      <View class="flex-row items-center gap-1.5">
+        <View class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive" />
+        <Text class="text-(length:--text-label) text-ink-dim">已就绪</Text>
+      </View>
+      <Text class="text-(length:--text-label) text-ink-dim">仅列出本机已安装的驱动引擎</Text>
+    </View>
+  );
 
   const usableChoices = () =>
     current().choices.filter(
@@ -646,10 +703,16 @@ export function OnboardingView(props: OnboardingViewProps) {
         {blocked.length > 0
           ? choiceGroup("需要处理", "group-attention", blocked, usable.length === 0, toggleInBlocked)
           : null}
-        {toggleInline || current().catalog.length === 0 ? null : catalogToggle(false)}
+        {toggleInline || current().catalog.length === 0 ? null : catalogToggle("full")}
       </View>
     );
   };
+
+  const scene = onboardingSceneState(
+    current().stage,
+    current().litFactory,
+    selectedChoice()?.state ?? null,
+  );
 
   return (
     <View testID="onboarding" class={`h-full w-full flex-row font-sans ${ONBOARDING_PANEL}`}>
@@ -668,7 +731,7 @@ export function OnboardingView(props: OnboardingViewProps) {
           </Text>
         </View>
         <View class="shrink-0 items-center px-4 pt-2 pb-1">
-          <FactoryScene stage={current().stage} lit={current().litFactory} />
+          <FactoryScene stage={scene.stage} lit={scene.lit} />
         </View>
         <View
           testID="onboarding-stages"
@@ -709,20 +772,21 @@ export function OnboardingView(props: OnboardingViewProps) {
           })}
         </View>
         <Scroll testID="onboarding-scroll" class="min-h-0 flex-1" contentClass="gap-2 px-4 pt-1 pb-3">
-          {current().guide !== null ? (
-            persistenceFailure() ? (
-              <View testID="onboarding-persistence-failure" class="gap-2">
-                {selectedSummary("已保留本次选择。保存成功后才能进入工厂。")}
-              </View>
-            ) : (
-              guideBody(current().guide!)
-            )
+          {persistenceFailure() ? (
+            <View testID="onboarding-persistence-failure" class="gap-2">
+              {selectedSummary("已保留本次选择。保存成功后才能进入工厂。")}
+            </View>
+          ) : recoveryGuide() !== null ? (
+            selectedSummary(STATE_HINT[selectedChoice()!.state])
+          ) : current().guide !== null ? (
+            guideBody(current().guide!)
           ) : selectedChoice() !== null ? (
             selectedSummary(STATE_HINT[selectedChoice()!.state])
           ) : current().choices.length > 0 ? (
             idleGuidance()
           ) : null}
         </Scroll>
+        {current().choices.length > 0 ? environmentSummary() : null}
         {current().primaryAction || current().secondaryAction ? (
           <View
             testID="onboarding-actions"
@@ -798,44 +862,60 @@ export function OnboardingView(props: OnboardingViewProps) {
                 <View class="gap-2">
                   <View class="flex-row items-center justify-between gap-2">
                     <Text class="text-(length:--text-heading) font-semibold text-ink">全部 26 个驱动引擎</Text>
-                    {rescanButton()}
+                    <View class="flex-row items-center gap-1">
+                      {rescanButton()}
+                      {catalogToggle("compact")}
+                    </View>
                   </View>
-                  {catalogToggle(false)}
                   <View
                     testID="catalog-list"
                     role="list"
                     accessibilityLabel="全部 26 个支持的驱动引擎"
                     class="gap-2"
                   >
-                    {current().catalog.map((item) => (
-                      <View
-                        testID={`catalog-item-${item.id}`}
-                        accessibilityLabel={`${item.label}，${item.transportLabel}`}
-                        class="flex-row items-start gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-2"
-                      >
-                        <EngineBadgeMark entry={item.id} size={20} />
-                        <View class="min-w-0 flex-1 gap-0.5">
-                          <Text
-                            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-                            class="text-(length:--text-copy) font-semibold text-ink"
-                          >
-                            {item.label}
-                          </Text>
-                          <Text class="text-(length:--text-label) leading-[1.4] text-ink-dim">
-                            {item.guidance}
-                          </Text>
+                    {current().catalog.map((item) => {
+                      const state = catalogStateOf(item.id);
+                      return (
+                        <View
+                          testID={`catalog-item-${item.id}`}
+                          accessibilityLabel={`${item.label}，${item.transportLabel}`}
+                          class="flex-row items-start gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-2"
+                        >
+                          <EngineBadgeMark entry={item.id} size={20} />
+                          <View class="min-w-0 flex-1 gap-0.5">
+                            <Text
+                              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+                              class="text-(length:--text-copy) font-semibold text-ink"
+                            >
+                              {item.label}
+                            </Text>
+                            <Text class="text-(length:--text-label) leading-[1.4] text-ink-dim">
+                              {item.guidance}
+                            </Text>
+                          </View>
+                          <View class="shrink-0 items-end gap-1">
+                            <View class="rounded-(--radius-full) border border-edge-strong bg-bubble px-2 py-0.5">
+                              <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                                {item.transportLabel}
+                              </Text>
+                            </View>
+                            <Text
+                              testID={`catalog-state-${item.id}`}
+                              class={`text-(length:--text-label) font-semibold ${state.tone}`}
+                            >
+                              {state.label}
+                            </Text>
+                          </View>
                         </View>
-                        <View class="shrink-0 rounded-(--radius-full) border border-edge-strong bg-bubble px-2 py-0.5">
-                          <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-                            {item.transportLabel}
-                          </Text>
-                        </View>
-                      </View>
-                    ))}
+                      );
+                    })}
                   </View>
                 </View>
               ) : current().choices.length > 0 ? (
-                choicesView()
+                <View class="gap-3">
+                  {choicesView()}
+                  {recoveryGuide() === null ? null : recoveryCard(recoveryGuide()!)}
+                </View>
               ) : current().empty ? (
                 <View class="gap-2">
                   <View class="flex-row items-center justify-between gap-2">
@@ -860,17 +940,20 @@ export function OnboardingView(props: OnboardingViewProps) {
                       </View>
                     ))}
                   </View>
-                  {current().catalog.length > 0 ? catalogToggle(false) : null}
+                  {current().catalog.length > 0 ? catalogToggle("full") : null}
                 </View>
               ) : (
                 <View class="gap-3">
                   <View testID="onboarding-list-idle" class="flex-row items-center justify-end">
                     {rescanButton()}
                   </View>
-                  {current().catalog.length > 0 ? catalogToggle(false) : null}
+                  {current().catalog.length > 0 ? catalogToggle("full") : null}
                 </View>
               )}
             </Scroll>
+            {!catalogOpen() && current().choices.length > 0 && recoveryGuide() === null
+              ? readyLegend()
+              : null}
           </>
         )}
       </View>
