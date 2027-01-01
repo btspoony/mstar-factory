@@ -65,6 +65,36 @@ interface FakeDeps {
   readonly native: MindcoreNativeBinding;
 }
 
+type ReceiptOperation =
+  | "memory.capture"
+  | "memory.candidates.review"
+  | "memory.absorb"
+  | "knowledge.adopt"
+  | "knowledge.document.write"
+  | "knowledge.supersede"
+  | "knowledge.revoke";
+
+function committedReceipt(
+  receiptId: string,
+  idempotencyKey: string,
+  operation: ReceiptOperation,
+  artifactIds: string[],
+) {
+  return {
+    receiptId,
+    idempotencyKey,
+    state: "committed" as const,
+    replayed: false as const,
+    provenance: {
+      principalId: "hub-admin",
+      mindId: "factory-alpha",
+      operation,
+      artifactIds,
+    },
+    outcomes: [],
+  };
+}
+
 function makeFakeDeps(overrides?: {
   refusal?: ReturnType<MindcoreNativeBinding["parseRefusal"]>;
   steps?: unknown[];
@@ -202,19 +232,7 @@ function makeFakeDeps(overrides?: {
       return {
         candidateIds: ["cand-1"],
         classified: 1,
-        receipt: {
-          receiptId: "rcpt-1",
-          idempotencyKey: "k",
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "memory.capture",
-            artifactIds: ["cand-1"],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt("rcpt-1", "k", "memory.capture", ["cand-1"]),
       };
     },
     async review(input) {
@@ -225,19 +243,12 @@ function makeFakeDeps(overrides?: {
       return {
         outcome: "accepted",
         recordIds: [input.candidateId],
-        receipt: {
-          receiptId: `rcpt-${input.candidateId}`,
-          idempotencyKey: input.idempotencyKey,
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "memory.candidates.review",
-            artifactIds: [input.candidateId],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt(
+          `rcpt-${input.candidateId}`,
+          input.idempotencyKey,
+          "memory.candidates.review",
+          [input.candidateId],
+        ),
       };
     },
     async absorb(input) {
@@ -246,19 +257,7 @@ function makeFakeDeps(overrides?: {
       state.reviewOrder.push(`end:absorb:${input.idempotencyKey}`);
       return {
         outcomes: [],
-        receipt: {
-          receiptId: "rcpt-absorb",
-          idempotencyKey: input.idempotencyKey,
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "memory.absorb",
-            artifactIds: [],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt("rcpt-absorb", input.idempotencyKey, "memory.absorb", []),
       };
     },
     async adopt(input) {
@@ -275,19 +274,12 @@ function makeFakeDeps(overrides?: {
           modules: {},
           extensions: {},
         },
-        receipt: {
-          receiptId: "rcpt-adopt",
-          idempotencyKey: input.idempotencyKey,
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "knowledge.adopt",
-            artifactIds: [input.sourceEntryId],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt(
+          "rcpt-adopt",
+          input.idempotencyKey,
+          "knowledge.adopt",
+          [input.sourceEntryId],
+        ),
       };
     },
     async issueGrant() {
@@ -315,19 +307,7 @@ function makeFakeDeps(overrides?: {
       return {
         requestId: "req-1",
         requestDigest: "abc",
-        receipt: {
-          receiptId: "rcpt-imp",
-          idempotencyKey: "imp-1",
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "knowledge.document.write",
-            artifactIds: [],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt("rcpt-imp", "imp-1", "knowledge.document.write", []),
         documents: [],
       };
     },
@@ -491,19 +471,12 @@ function makeFakeDeps(overrides?: {
         entryId: input.entryId,
         revision: 2,
         supersededBy: input.supersedingEntryId,
-        receipt: {
-          receiptId: `rcpt-sup-${input.entryId}`,
-          idempotencyKey: input.idempotencyKey,
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "knowledge.supersede",
-            artifactIds: [input.entryId],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt(
+          `rcpt-sup-${input.entryId}`,
+          input.idempotencyKey,
+          "knowledge.supersede",
+          [input.entryId],
+        ),
         replayed: false,
       };
     },
@@ -516,19 +489,12 @@ function makeFakeDeps(overrides?: {
         entryId: input.entryId,
         revision: 3,
         supersededBy: null,
-        receipt: {
-          receiptId: `rcpt-rev-${input.entryId}`,
-          idempotencyKey: input.idempotencyKey,
-          state: "committed",
-          replayed: false,
-          provenance: {
-            principalId: "hub-admin",
-            mindId: "factory-alpha",
-            operation: "knowledge.revoke",
-            artifactIds: [input.entryId],
-          },
-          outcomes: [],
-        },
+        receipt: committedReceipt(
+          `rcpt-rev-${input.entryId}`,
+          input.idempotencyKey,
+          "knowledge.revoke",
+          [input.entryId],
+        ),
         replayed: false,
       };
     },
