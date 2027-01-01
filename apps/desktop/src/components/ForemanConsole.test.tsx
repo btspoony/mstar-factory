@@ -86,6 +86,21 @@ function expectLayer1NoJargon(texts: readonly string[], allow: readonly string[]
   }
 }
 
+// texts() lists a view's subtree as one contiguous run in tree order; drop that run so the rest of the screen stays strictly guarded.
+function outsideViewTexts(app: App, selector: string): string[] {
+  const all = app.texts();
+  const scoped = app.texts(selector).join("");
+  if (scoped.length === 0) return all;
+  for (let start = 0; start < all.length; start++) {
+    let joined = "";
+    for (let end = start; end < all.length && joined.length < scoped.length; end++) {
+      joined += all[end];
+      if (joined === scoped) return [...all.slice(0, start), ...all.slice(end + 1)];
+    }
+  }
+  throw new Error(`view ${selector} is not a contiguous run of app texts`);
+}
+
 async function openWide() {
   const app = await open(ENTRY, WIDE);
   await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), {
@@ -401,7 +416,8 @@ test("module rail routes team, list, memory, settings and canvas views with boss
   expect(app.shows("id:settings-advanced-body")).toBe(false);
   expect(app.texts()).toContain("偏好设置");
   expect(app.texts()).toContain("项目记忆");
-  expectLayer1NoJargon(app.texts(), ["引擎", "模型"]);
+  expectLayer1NoJargon(outsideViewTexts(app, "id:hub-settings-view"));
+  expectLayer1NoJargon(app.texts("id:hub-settings-view"), ["引擎", "模型"]);
 
   await app.press("id:settings-advanced-toggle");
   await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
@@ -415,7 +431,8 @@ test("module rail routes team, list, memory, settings and canvas views with boss
 
   await app.press("id:detail-mode-toggle");
   await app.waitUntil(() => !app.shows("id:settings-catalog-tier"), { timeout: 10000 });
-  expectLayer1NoJargon(app.texts(), ["引擎", "模型"]);
+  expectLayer1NoJargon(outsideViewTexts(app, "id:hub-settings-view"));
+  expectLayer1NoJargon(app.texts("id:hub-settings-view"), ["引擎", "模型"]);
 
   await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-dashboard"), { timeout: 10000 });
@@ -487,7 +504,8 @@ test("inline rename in Hub Assistant syncs toggle button, rail Pet popover, and 
   await app.press("id:rail-item-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   expect(app.texts().join("\n")).toContain("阿明");
-  expectCleanCopy(app.texts(), ["DesignMe"]);
+  expectCleanCopy(outsideViewTexts(app, "id:hub-settings-view"));
+  expectCleanCopy(app.texts("id:hub-settings-view"), ["DesignMe"]);
 });
 
 test("alarm creates L2 card with ZERO preselection; confirm clears badge, keeps timeline record and returns composer focus", async () => {
@@ -1770,7 +1788,8 @@ test("collab arc opens drawer collaboration tab and follow fills composer; setti
     { timeout: 10000 },
   );
   expect(app.texts("id:probe-collab-log").join(" ")).toContain("hc-sync:false");
-  expectCleanCopy(app.texts(), ["DesignMe"]);
+  expectCleanCopy(outsideViewTexts(app, "id:hub-settings-view"));
+  expectCleanCopy(app.texts("id:hub-settings-view"), ["DesignMe"]);
 });
 
 test("pair drawer fetches full history via listActorExchanges beyond recentExchanges preview slice", async () => {

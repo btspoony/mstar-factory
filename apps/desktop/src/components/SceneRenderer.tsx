@@ -1562,7 +1562,7 @@ function Level0ForemanCard(props: {
         {sub.count > 0 ? (
           <Button
             testID={`scene-subteam-pill-${actor.id}`}
-            accessibilityLabel={sub.label}
+            accessibilityLabel={sub.label.replace(/\s*↗$/, "")}
             accessibilityValue={{ text: sub.hasAttention ? `${sub.attentionCount} attention` : "calm" }}
             onPress={() => actions.onEnterSubCanvas?.(actor.id)}
             class={`flex-row items-center gap-1.5 rounded-(--radius-full) border px-2 py-0.5 ${FOCUS_RING}`}
