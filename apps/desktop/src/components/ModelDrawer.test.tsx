@@ -159,9 +159,17 @@ test("session_advertised renders pre-open calm copy and open-session advertised 
   await app.press("id:scenario-session-open");
   await app.waitUntil(() => app.texts().includes("会话已打开 · 可用模型"), { timeout: 10000 });
   expect(app.texts()).toContain("当前会话模型");
+  expect(app.accessibility("id:model-option-follow-default")).toMatchObject({ checked: "true" });
   await app.press("id:model-option-session-model-b");
   await app.waitUntil(() => app.texts().includes('{"modelId":"session-model-b"}'), { timeout: 10000 });
   expect(app.texts()).toContain("当前会话：session-model-b");
+  expect(app.accessibility("id:model-option-follow-default")).toMatchObject({ checked: "false" });
+  expect(app.accessibility("id:model-option-session-model-b")).toMatchObject({ checked: "true" });
+
+  await app.press("id:model-option-follow-default");
+  await app.waitUntil(() => app.texts("id:drawer-last-select").join("") === "null", { timeout: 10000 });
+  expect(app.accessibility("id:model-option-follow-default")).toMatchObject({ checked: "true" });
+  expect(app.accessibility("id:model-option-session-model-b")).toMatchObject({ checked: "false" });
   expectCleanCopy(app.texts());
 });
 

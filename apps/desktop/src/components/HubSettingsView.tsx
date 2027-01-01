@@ -293,7 +293,7 @@ export function HubSettingsView(props: HubSettingsViewProps) {
           </View>
 
           <SettingsSection testID="settings-workbench-section">
-            <SectionLabel label="小星与工作台" />
+            <SectionLabel label={`${props.assistantName}与工作台`} />
             <SettingsRow testID="settings-engine-row">
               <Text class={ROW_LABEL}>驱动引擎</Text>
               <View class={ROW_BODY}>

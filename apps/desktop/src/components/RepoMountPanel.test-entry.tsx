@@ -82,7 +82,6 @@ const open = signal(true);
 const boundFactory = signal<string | null>("factory-1");
 const detailMode = signal<boolean | undefined>(false);
 const factoriesOn = signal(true);
-const probeState = signal<"mount-error" | "focus-path" | null>(null);
 
 mount(() => (
   <Window
@@ -109,7 +108,6 @@ mount(() => (
         }
         selectedFactoryId={factoriesOn() ? boundFactory() : null}
         onClose={() => open.set(false)}
-        probeState={probeState}
       />
       <View class="absolute bottom-1 left-1 z-50 flex-row gap-1 rounded-(--radius-sm) border border-edge bg-surface px-1 py-0.5">
         <Button testID="repo-mode-page" onPress={() => detailMode.set(false)}>
@@ -123,24 +121,6 @@ mount(() => (
         </Button>
         <Button testID="repo-mode-no-projects" onPress={() => factoriesOn.set(false)}>
           <Text class="text-(length:--text-label) text-ink-dim">empty</Text>
-        </Button>
-        <Button
-          testID="repo-probe-error"
-          onPress={() => {
-            open.set(true);
-            probeState.set("mount-error");
-          }}
-        >
-          <Text class="text-(length:--text-label) text-ink-dim">error</Text>
-        </Button>
-        <Button
-          testID="repo-probe-focus"
-          onPress={() => {
-            open.set(true);
-            probeState.set("focus-path");
-          }}
-        >
-          <Text class="text-(length:--text-label) text-ink-dim">focus</Text>
         </Button>
       </View>
     </View>

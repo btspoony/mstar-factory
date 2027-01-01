@@ -129,15 +129,20 @@ test("empty states converge into one calm guidance card", async () => {
   expect(app.count("id:repo-empty")).toBe(1);
 });
 
-test("capture probes reproduce the mount error state and focus the path input", async () => {
+test("invalid path attach reports the mount error and recovers on the next real input", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
-  await app.press("id:repo-probe-error");
+  await app.paste("id:repo-path-input", { text: "/tmp/not-a-repo" });
+  await app.press("id:repo-attach");
   await app.waitUntil(() => app.shows("id:repo-mount-error"), { timeout: 10000 });
   expect(app.value("id:repo-path-input")).toBe("/tmp/not-a-repo");
   expect(app.texts("id:repo-mount-error").join("")).toContain("无法挂载：不是 Git 仓库根目录");
-  await app.press("id:repo-probe-focus");
-  expect(app.value("id:repo-path-input")).toBe("/tmp/not-a-repo");
+
+  await app.clear("id:repo-path-input");
+  await app.paste("id:repo-path-input", { text: "/tmp/alpha" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  expect(app.shows("id:repo-mount-error")).toBe(false);
 });
 
 test("defaults binding to the selected project, supports choosing another or none, and shows bound project names", async () => {

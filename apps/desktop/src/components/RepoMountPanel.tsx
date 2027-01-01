@@ -1,4 +1,4 @@
-import { Canvas, Path2D, Scroll, Text, View, effect, keymap, signal, token, untracked, type Accessor, type InputRef, type JSX, type ViewProps } from "nsh";
+import { Canvas, Path2D, Scroll, Text, View, effect, keymap, signal, token, untracked, type JSX, type ViewProps } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { AttachedRepo } from "../factory-exec";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
@@ -18,8 +18,6 @@ export interface RepoMountPanelProps {
   readonly engineDispatchNotice?: string | null;
   readonly onClose?: () => void;
   readonly detailMode?: boolean;
-  /** Capture fixture hook; production callers never set it. */
-  readonly probeState?: Accessor<"mount-error" | "focus-path" | null>;
 }
 
 export interface RepoProjectGroup {
@@ -393,7 +391,6 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     readonly task: string;
   } | null>(null);
   const localFactories = signal<readonly { readonly id: string; readonly name: string }[]>([]);
-  let pathInput: InputRef | null = null;
   // detailMode undefined means a legacy caller (ForemanConsole/probes); explicit boolean is the in-shell page mode.
   const pageMode = () => props.detailMode !== undefined;
   const showDetail = () => props.detailMode === true;
@@ -482,22 +479,6 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     repos.set([...(hub.listMountedRepos?.() ?? [...repos(), result.value])]);
     repoPaths.set({ ...repoPaths(), [result.value.repoHandle]: value });
   };
-
-  // Deterministic capture fixture: replay the real attach or focus the path input on demand.
-  effect(() => {
-    if (props.open === false) return;
-    const probe = props.probeState?.() ?? null;
-    if (probe === "focus-path") {
-      pathInput?.focus();
-      return;
-    }
-    if (probe === "mount-error" && props.hub !== null) {
-      untracked(() => {
-        path.set("/tmp/not-a-repo");
-        void attach();
-      });
-    }
-  });
 
   const verify = async (handle: string): Promise<void> => {
     const hub = props.hub;
@@ -936,9 +917,6 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                   <Input
                     testID="repo-path-input"
                     accessibilityLabel="关联目录路径"
-                    ref={(node: InputRef) => {
-                      pathInput = node;
-                    }}
                     value={path()}
                     placeholder="输入关联目录路径，例如 ~/Developer/atlas/desktop"
                     onChange={(event) => path.set(event.value)}

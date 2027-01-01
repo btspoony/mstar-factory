@@ -279,9 +279,23 @@ export function ModelDrawer(props: ModelDrawerProps) {
           <Text class="text-(length:--text-label) font-semibold text-ink-dim">
             会话已打开 · 可用模型
           </Text>
+          <Button
+            testID="model-option-follow-default"
+            role="radio"
+            accessibilityState={{ checked: props.selected === null }}
+            onPress={() => props.onSelect(null)}
+            class={`min-h-11 w-full flex-row items-center gap-2 rounded-(--radius-md) border px-3 py-2 ${focusRing} ${
+              props.selected === null ? "border-accent bg-bubble" : "border-edge bg-surface"
+            }`}
+          >
+            <MiniIcon name="catalog" tone={props.selected === null ? "ink" : "ink-dim"} />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-(length:--text-copy) font-semibold text-ink">跟随引擎默认</Text>
+              <Text class="text-(length:--text-label) text-ink-faint">由驱动引擎自动选择模型</Text>
+            </View>
+          </Button>
           {view.advertised.map((model) => {
-            const currentModelId = props.selected?.modelId ?? view.current?.modelId ?? null;
-            const checked = currentModelId === model.modelId;
+            const checked = props.selected?.modelId === model.modelId;
             return (
               <Button
                 testID={`model-option-${model.modelId}`}
