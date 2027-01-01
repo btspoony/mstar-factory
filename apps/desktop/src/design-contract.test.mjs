@@ -51,6 +51,46 @@ const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"))
 const designLight = () => parseDesign(read("../../DESIGN.md"));
 const designDark = () => parseDesign(read("../../DESIGN.dark.md"));
 const hasDifference = (report, fragment) => report.differences.some((difference) => difference.includes(fragment));
+const FORBIDDEN_COMPAT_REEXPORTS = new Set(["DecorativeGlyph", "MiniIcon", "engineIcon"]);
+// Parses every export form (declarations, brace clauses, star re-exports, default) so a boundary
+// guard cannot pass vacuously when a module switches export syntax.
+function exportedSymbols(source) {
+  const starReexports = [...source.matchAll(/^\s*export\s+\*\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/gm)].map((match) => match[1]);
+  const exported = [];
+  const referenced = [];
+  for (const match of source.matchAll(/^\s*export\s*\{([^}]*)\}/gm)) {
+    for (const raw of match[1].split(",")) {
+      const spec = raw.trim().replace(/^type\s+/, "");
+      if (!spec) continue;
+      const parts = spec.split(/\s+as\s+/).map((part) => part.trim());
+      referenced.push(...parts);
+      exported.push(parts[parts.length - 1]);
+    }
+  }
+  for (const match of source.matchAll(/^\s*export\s+(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([\w$]+)/gm)) {
+    exported.push(match[1]);
+  }
+  if (/^\s*export\s+default\b/m.test(source)) exported.push("default");
+  return { starReexports, exported: [...new Set(exported)], referenced };
+}
+function exportBoundaryViolations(source, expected) {
+  const { starReexports, exported, referenced } = exportedSymbols(source);
+  const violations = [];
+  for (const specifier of starReexports) {
+    violations.push(`export * from "${specifier}" is a star re-export`);
+  }
+  for (const name of referenced) {
+    if (FORBIDDEN_COMPAT_REEXPORTS.has(name)) {
+      violations.push(`re-exports forbidden symbol ${name}`);
+    }
+  }
+  const expectedNames = [...expected].sort();
+  const actualNames = [...exported].sort();
+  if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
+    violations.push(`exported symbols are [${actualNames.join(", ")}], expected [${expectedNames.join(", ")}]`);
+  }
+  return violations;
+}
 const reportWith = ({
   config = manifest(),
   theme = loadTheme(config.theme),
@@ -402,11 +442,30 @@ test("component modules keep a one-way boundary: primitives import only nsh, swi
   assert.ok(switcher.includes("./ui-primitives"), "EngineSwitcher.tsx must import ./ui-primitives");
   assert.ok(switcher.includes("../agents-hub-engine"), "EngineSwitcher.tsx must import ../agents-hub-engine");
 
-  const onboarding = sourceByPath("src/components/OnboardingView.tsx").text;
-  for (const match of onboarding.matchAll(/export\s*\{([^}]*)\}/g)) {
-    assert.ok(
-      !/\b(?:DecorativeGlyph|MiniIcon)\b/.test(match[1]),
-      `OnboardingView.tsx must not re-export DecorativeGlyph or MiniIcon: export {${match[1]}}`,
-    );
+  for (const [path, expected] of [
+    ["src/components/OnboardingView.tsx", ["onboardingSceneState", "OnboardingView"]],
+    ["src/components/EngineSwitcher.tsx", ["EngineSwitcher"]],
+  ]) {
+    const violations = exportBoundaryViolations(sourceByPath(path).text, expected);
+    assert.deepEqual(violations, [], `${path} export boundary violated: ${violations.join("; ")}`);
   }
+});
+
+test("the export-boundary guard catches synthetic star and compat re-exports", () => {
+  const expected = ["onboardingSceneState", "OnboardingView"];
+  const clean = "export function onboardingSceneState() {}\nexport function OnboardingView() {}\n";
+  assert.deepEqual(exportBoundaryViolations(clean, expected), []);
+
+  const star = exportBoundaryViolations(`${clean}export * from "./ui-primitives";\n`, expected);
+  assert.equal(star.length, 1, `star re-export must be rejected: ${star.join("; ")}`);
+  assert.ok(star[0].includes('export * from "./ui-primitives"'));
+
+  const compat = exportBoundaryViolations(`${clean}export { DecorativeGlyph } from "./ui-primitives";\n`, expected);
+  assert.ok(compat.some((v) => v.includes("DecorativeGlyph")), `compat re-export must be rejected: ${compat.join("; ")}`);
+
+  const alias = exportBoundaryViolations(`${clean}export { MiniIcon as Icon } from "./ui-primitives";\n`, expected);
+  assert.ok(alias.some((v) => v.includes("MiniIcon")), `aliased compat re-export must be rejected: ${alias.join("; ")}`);
+
+  const extra = exportBoundaryViolations(`${clean}export function engineIcon() {}\n`, expected);
+  assert.ok(extra.some((v) => v.includes("engineIcon")), `unexpected export must be rejected: ${extra.join("; ")}`);
 });
