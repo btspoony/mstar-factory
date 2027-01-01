@@ -2320,7 +2320,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
                 <Button
                   testID="brief-footer-mention"
                   onPress={() => props.onMentionActor?.(mentionAlias())}
-                class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 hover:bg-surface-hover ${focusRing}`}
+                class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1.5 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   {`@${mentionAlias()} 发消息`}

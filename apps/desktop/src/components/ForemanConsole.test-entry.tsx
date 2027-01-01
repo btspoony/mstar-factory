@@ -1,5 +1,5 @@
 import { Storage, Text, View, mount, signal } from "nsh";
-import type { Accessor, JSX } from "nsh";
+import type { JSX } from "nsh";
 import { Button } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { createBus } from "../../../../packages/hub/src/bus.ts";
@@ -12,7 +12,7 @@ import type { MindcoreHandlePort } from "../../../../packages/hub/src/mindcore-p
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { CellId, FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { ExternalBrainModelPreference } from "../../../../packages/hub/src/external-brain-port.ts";
-import { ForemanConsole, type ForemanConsoleProps } from "./ForemanConsole";
+import { ForemanConsole } from "./ForemanConsole";
 import {
   registerSceneRenderer,
   sceneRendererById,
@@ -1701,13 +1701,6 @@ let savedHub: SingleProcessHub | null = null;
 const settingsOpen = signal(false);
 const petVisible = signal(true);
 
-// Track 2 adds petVisible/onTogglePet to ForemanConsoleProps; keep the harness
-// type-checking before implementation lands while still passing the props at runtime.
-type PetConsoleProps = ForemanConsoleProps & {
-  readonly petVisible?: Accessor<boolean>;
-  readonly onTogglePet?: () => void;
-};
-const ConsoleWithPetProps = ForemanConsole as unknown as (props: PetConsoleProps) => JSX.Element;
 const consoleEngineName = signal("Claude Code");
 const switcherOpen = signal(false);
 const engineAlert = signal<string | null>(
@@ -1857,7 +1850,7 @@ function mountConsole(fullCapture: boolean, withV08Theme = false) {
     minSize={{ width: 720, height: 560 }}
   >
     <View class="relative h-full w-full">
-      <ConsoleWithPetProps
+      <ForemanConsole
         petVisible={petVisible}
         onTogglePet={() => petVisible.set(!petVisible())}
         hub={liveHub()}

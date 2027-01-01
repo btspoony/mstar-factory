@@ -255,7 +255,7 @@ export function L2DecisionCard(props: L2DecisionCardProps) {
                 testID={`l2-confirm-${props.card.id}`}
                 disabled={props.card.selectedOptionId === null}
                 onPress={confirm}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 hover:bg-surface-hover disabled:opacity-40 ${focusRing}`}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   确认拍板

@@ -1033,7 +1033,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 accessibilityLabel="发送指令"
                 disabled={Boolean(props.sending) || props.draft.trim() === ""}
                 onPress={send}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 hover:bg-surface-hover disabled:opacity-40 ${focusRing}`}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   {props.sending ? "发送中……" : "发送"}

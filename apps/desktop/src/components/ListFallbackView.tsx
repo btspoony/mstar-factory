@@ -294,7 +294,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
                 <Button
                   testID="list-empty-create-project"
                   onPress={() => props.onCreateProject?.()}
-                  class={`min-h-8 self-start items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
+                  class={`min-h-8 self-start items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${FOCUS_RING}`}
                 >
                   <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新建项目</Text>
                 </Button>
