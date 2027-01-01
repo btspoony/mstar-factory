@@ -4583,7 +4583,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   testID="factory-error"
                   class="text-(length:--text-copy) text-warn"
                 >
-                  无法连接工作台，请重试或前往设置检查驱动引擎。
+                  无法连接工作台，请重试或前往设置检查当前工作方式。
                 </Text>
                 <Button
                   testID="hub-failed-retry"

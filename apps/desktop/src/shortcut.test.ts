@@ -50,9 +50,12 @@ test("a late older registration never overwrites the latest state and its timer 
   const reg = createShortcutRegistration();
   let fireOld = () => {};
   let cancelOldCalls = 0;
-  const old = Promise.withResolvers<boolean>();
+  let resolveOld = (_value: boolean) => {};
+  const old = new Promise<boolean>((resolve) => {
+    resolveOld = resolve;
+  });
   reg.register("mod+alt+m", noop, {
-    register: () => old.promise,
+    register: () => old,
     schedule: (onSettle) => {
       fireOld = onSettle;
       return () => {
@@ -71,7 +74,7 @@ test("a late older registration never overwrites the latest state and its timer 
 
   fireOld();
   expect(reg.state()).toBe("registered");
-  old.resolve(false);
+  resolveOld(false);
   await Promise.resolve();
   await Promise.resolve();
   expect(reg.state()).toBe("registered");
@@ -80,9 +83,12 @@ test("a late older registration never overwrites the latest state and its timer 
 test("a timed-out registration does not overwrite a successful retry", async () => {
   const reg = createShortcutRegistration();
   let fireFirst = () => {};
-  const first = Promise.withResolvers<boolean>();
+  let resolveFirst = (_value: boolean) => {};
+  const first = new Promise<boolean>((resolve) => {
+    resolveFirst = resolve;
+  });
   reg.register("mod+alt+m", noop, {
-    register: () => first.promise,
+    register: () => first,
     schedule: (onSettle) => {
       fireFirst = onSettle;
       return () => {};
@@ -99,7 +105,7 @@ test("a timed-out registration does not overwrite a successful retry", async () 
   await Promise.resolve();
   expect(reg.state()).toBe("registered");
 
-  first.resolve(false);
+  resolveFirst(false);
   await Promise.resolve();
   await Promise.resolve();
   expect(reg.state()).toBe("registered");

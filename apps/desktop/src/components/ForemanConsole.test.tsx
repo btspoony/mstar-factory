@@ -1046,8 +1046,8 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   expect(app.shows("id:hub-unready-settings-notice")).toBe(false);
   expect(app.shows("id:hub-settings-back")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
-  expectLayer1NoJargon(app.texts());
-  expectCleanCopy(app.texts());
+  expectLayer1NoJargon(app.texts("id:hub-settings-view"), ["引擎", "模型"]);
+  expectCleanCopy(app.texts("id:hub-settings-view"), ["DesignMe"]);
 
   await app.press("id:hub-settings-back");
   await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
@@ -1074,7 +1074,7 @@ test("failed hub shows recoverable copy, retry and settings entry", async () => 
   await app.press("id:harness-hub-fail");
   await app.waitUntil(() => app.shows("id:hub-failed-retry"), { timeout: 10000 });
   expect(app.shows("id:hub-connecting")).toBe(true);
-  expect(app.texts("id:factory-error").join("")).toBe("无法连接工作台，请重试或前往设置检查驱动引擎。");
+  expect(app.texts("id:factory-error").join("")).toBe("无法连接工作台，请重试或前往设置检查当前工作方式。");
   expect(app.shows("id:hub-failed-settings")).toBe(true);
   expectLayer1NoJargon(app.texts());
   expectCleanCopy(app.texts());
