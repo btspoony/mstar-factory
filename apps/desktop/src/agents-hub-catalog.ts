@@ -42,10 +42,32 @@ const DISPLAY_NAME_FALLBACK: Readonly<Record<string, string>> = {
   muse: "Muse",
 };
 
+function localizeHint(hint: string): string {
+  const see = /^See (https?:\/\/\S+)$/.exec(hint);
+  if (see) return `请参阅官方文档：${see[1]}`;
+  const signInAt = /^Sign in at (https?:\/\/\S+) or when prompted\.$/.exec(hint);
+  if (signInAt) return `请前往 ${signInAt[1]} 登录，或按提示完成登录`;
+  const runPrompt = /^Run `([^`]+)` and sign in with the `([^`]+)` prompt\.$/.exec(hint);
+  if (runPrompt) return `在终端运行 ${runPrompt[1]}，并按 ${runPrompt[2]} 提示完成登录`;
+  const runSignIn = /^Run `([^`]+)` and sign in when prompted\.$/.exec(hint);
+  if (runSignIn) return `在终端运行 ${runSignIn[1]} 完成登录`;
+  const runOrInside = /^Run `([^`]+)` or `([^`]+)` inside ([^.]+)\.$/.exec(hint);
+  if (runOrInside) return `在 ${runOrInside[3]} 中运行 ${runOrInside[1]} 或 ${runOrInside[2]} 完成登录`;
+  const runInside = /^Run `([^`]+)` inside ([^.]+)\.$/.exec(hint);
+  if (runInside) return `在 ${runInside[2]} 中运行 ${runInside[1]} 完成登录`;
+  const runChoose = /^Run `([^`]+)` to choose a provider\.$/.exec(hint);
+  if (runChoose) return `在终端运行 ${runChoose[1]} 选择服务商`;
+  const runSimple = /^Run `([^`]+)`\.$/.exec(hint);
+  if (runSimple) return `在终端运行 ${runSimple[1]} 完成登录`;
+  if (hint === "Follow the sign-in wizard on first launch.") return "首次启动后按引导完成登录";
+  if (hint === "Choose a sign-in method on first launch.") return "首次启动后选择登录方式";
+  return hint.replace(/`/g, "");
+}
+
 function guidanceFor(meta: HarnessCatalogEntryView, name: string): string {
   const hints: string[] = [];
-  if (meta.installHint) hints.push(`安装：${meta.installHint}`);
-  if (meta.loginHint) hints.push(`登录：${meta.loginHint}`);
+  if (meta.installHint) hints.push(`安装：${localizeHint(meta.installHint)}`);
+  if (meta.loginHint) hints.push(`登录：${localizeHint(meta.loginHint)}`);
   return hints.length > 0 ? hints.join("；") : `按 ${name} 官方文档安装并完成配置。`;
 }
 

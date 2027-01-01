@@ -89,12 +89,35 @@ test("static harness metadata resolves aliases and exposes official and fallback
   expect(AgentsHub.harnessIconOrFallback("missing-harness", "Missing Harness")).toEqual(fallback);
 });
 
-test("catalog guidance is derived from official 0.7.0 install and login hints", () => {
+test("catalog guidance localizes official 0.7.0 install and login hints without raw Markdown", () => {
   for (const meta of AgentsHub.harnessCatalog()) {
     const guidance = agentByEntry(meta.id)?.guidance ?? "";
-    if (meta.installHint) expect(guidance).toContain(meta.installHint);
-    if (meta.loginHint) expect(guidance).toContain(meta.loginHint);
+    expect(guidance).not.toContain("`");
+    expect(guidance).not.toMatch(/See https?:\/\//);
+    expect(guidance).not.toContain("Run `");
+    expect(guidance).not.toContain("Run ");
+    if (meta.installHint) {
+      const url = /^See (https?:\/\/\S+)$/.exec(meta.installHint)?.[1];
+      if (url) expect(guidance).toContain(`安装：请参阅官方文档：${url}`);
+      else expect(guidance).toContain(`安装：${meta.installHint}`);
+    }
+    if (meta.loginHint) {
+      expect(guidance).toContain("登录：");
+      for (const match of meta.loginHint.matchAll(/`([^`]+)`/g)) {
+        expect(guidance).toContain(match[1]);
+      }
+    }
   }
+  expect(agentByEntry("claude")?.guidance).toContain(
+    "登录：在终端运行 claude，并按 /login 提示完成登录",
+  );
+  expect(agentByEntry("codex")?.guidance).toContain("登录：在终端运行 codex 完成登录");
+  expect(agentByEntry("devin")?.guidance).toContain("登录：在终端运行 devin auth login 完成登录");
+  expect(agentByEntry("kimi")?.guidance).toContain("登录：在 Kimi Code CLI 中运行 /login 完成登录");
+  expect(agentByEntry("copilot")?.guidance).toContain(
+    "登录：在 Copilot CLI 中运行 copilot login 或 /login 完成登录",
+  );
+  expect(agentByEntry("grok")?.guidance).toBe("按 Grok 官方文档安装并完成配置。");
 });
 
 test("the curated six keep the owner-confirmed order and lookup helpers resolve official names", () => {

@@ -61,6 +61,13 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   expect(app.shows("id:engine-switcher-detail")).toBe(false);
   expect(app.texts()).toContain("选择已就绪的驱动引擎，确认后生效。");
+  // Idle left pane keeps the prototype title above the guiding hint.
+  expect(app.texts("id:engine-switcher-idle-title")).toEqual(["选择新的驱动引擎"]);
+  const idleTitle = app.layout("id:engine-switcher-idle-title");
+  const idleHint = app.layout("id:engine-switcher-idle-hint");
+  expect(idleTitle).not.toBeNull();
+  expect(idleHint).not.toBeNull();
+  expect(idleTitle!.y + idleTitle!.height <= idleHint!.y + 1).toBe(true);
   // A single 当前使用 indicator: only the current card's badge, never the footer.
   expect(app.texts().some((text) => text.includes("正在使用"))).toBe(false);
   expect(app.texts().filter((text) => text === "当前使用")).toHaveLength(1);
@@ -202,6 +209,17 @@ test("clicking a ready row selects it and never resets it to pending or re-probe
   expect(app.shows("id:engine-switcher-ready-dot-claude")).toBe(true);
   expect(app.accessibility("id:engine-switcher-state-claude")?.label).toBe("已就绪");
   expect(app.texts("id:engine-switcher-detail").join("\n")).not.toContain("✓");
+  // Ready detail keeps the green dot on the protocol metadata row, never alone below the title.
+  expect(app.shows("id:engine-switcher-detail-ready-dot-claude")).toBe(true);
+  expect(app.accessibility("id:engine-switcher-detail-state-claude")?.label).toBe("已就绪");
+  const detailName = app.layout("id:engine-switcher-detail-name-claude");
+  const detailProtocol = app.layout("id:engine-switcher-detail-protocol-claude");
+  const detailDot = app.layout("id:engine-switcher-detail-ready-dot-claude");
+  expect(detailName).not.toBeNull();
+  expect(detailProtocol).not.toBeNull();
+  expect(detailDot).not.toBeNull();
+  expect(detailName!.y + detailName!.height <= detailProtocol!.y + 1).toBe(true);
+  expect(Math.abs((detailProtocol!.y + detailProtocol!.height / 2) - (detailDot!.y + detailDot!.height / 2))).toBeLessThan(1);
   expect(app.shows("id:engine-switcher-recovery-claude")).toBe(false);
   expect(app.shows("id:engine-switcher-recovery-codex")).toBe(true);
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
@@ -327,6 +345,10 @@ test("an all-ready catalog shows the quiet legend and hides it when the catalog 
   await app.press("id:engine-switcher-catalog-toggle");
   await app.waitUntil(() => app.shows("id:engine-switcher-catalog-list"), { timeout: 10000 });
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
+  const catalogClaude = app.texts("id:engine-switcher-catalog-item-claude").join("\n");
+  expect(catalogClaude).not.toContain("`");
+  expect(catalogClaude).not.toContain("See http");
+  expect(catalogClaude).toContain("请参阅官方文档：https://code.claude.com/docs/en/setup");
   expectCleanCopy(app.texts());
 });
 

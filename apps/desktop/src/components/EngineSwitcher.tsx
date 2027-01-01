@@ -540,33 +540,45 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         <View class="min-w-0 flex-row items-center gap-2">
           <EngineBadgeMark entry={row.entry} size={20} tone="accent" />
           <Text
+            testID={`engine-switcher-detail-name-${row.entry}`}
             class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
           >
             {agentName(row.entry)}
           </Text>
+        </View>
+        <View class="min-w-0 flex-row items-center gap-2">
           {protocol.length > 0 ? (
-            <Text style={{ numberOfLines: 1 }} class="shrink-0 text-(length:--text-label) text-ink-dim">
+            <Text
+              testID={`engine-switcher-detail-protocol-${row.entry}`}
+              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+              class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
+            >
               {protocol}
             </Text>
           ) : null}
-        </View>
-        <View
-          testID={`engine-switcher-detail-state-${row.entry}`}
-          accessibilityLabel={STATE_TEXT[row.state]}
-          class="flex-row items-center gap-1"
-        >
-          {row.state === "ready" ? (
-            <View accessibilityElementsHidden class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive" />
-          ) : (
-            <>
-              <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
-                {STATE_GLYPH[row.state]}
-              </Text>
-              <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
-                {STATE_TEXT[row.state]}
-              </Text>
-            </>
-          )}
+          {protocol.length > 0 ? <View class="self-stretch w-px shrink-0 bg-edge-strong" /> : null}
+          <View
+            testID={`engine-switcher-detail-state-${row.entry}`}
+            accessibilityLabel={STATE_TEXT[row.state]}
+            class="shrink-0 flex-row items-center gap-1"
+          >
+            {row.state === "ready" ? (
+              <View
+                testID={`engine-switcher-detail-ready-dot-${row.entry}`}
+                accessibilityElementsHidden
+                class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive"
+              />
+            ) : (
+              <>
+                <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
+                  {STATE_GLYPH[row.state]}
+                </Text>
+                <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
+                  {STATE_TEXT[row.state]}
+                </Text>
+              </>
+            )}
+          </View>
         </View>
         <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">{STATE_HINT[row.state]}</Text>
       </View>
@@ -677,7 +689,13 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               >
                 {selectedRow() === null ? (
                   <View testID="engine-switcher-idle" class="gap-1">
-                    <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="text-(length:--text-heading) text-ink">✦</Text>
+                      <Text testID="engine-switcher-idle-title" class="text-(length:--text-heading) font-semibold text-ink">
+                        选择新的驱动引擎
+                      </Text>
+                    </View>
+                    <Text testID="engine-switcher-idle-hint" class="text-(length:--text-label) leading-[1.5] text-ink-dim">
                       选择已就绪的驱动引擎，确认后生效。
                     </Text>
                   </View>
