@@ -78,6 +78,8 @@ const relativeLuminance = ({ r, g, b }) => {
   return linear(r) * 0.2126 + linear(g) * 0.7152 + linear(b) * 0.0722;
 };
 const contrastRatio = (foreground, background) => {
+  assert.equal(foreground.a, 1, `contrast foreground must be opaque, got alpha ${foreground.a}`);
+  assert.equal(background.a, 1, `contrast background must be opaque, got alpha ${background.a}`);
   const values = [relativeLuminance(foreground), relativeLuminance(background)].sort((a, b) => a - b);
   return (values[1] + 0.05) / (values[0] + 0.05);
 };
@@ -204,6 +206,17 @@ test("every text token meets WCAG AA normal-text contrast on every surface in bo
       }
     }
   }
+});
+
+test("contrastRatio rejects translucent colors instead of silently ignoring alpha", () => {
+  assert.throws(
+    () => contrastRatio(parseHexColor("#ffffff80"), parseHexColor("#000000")),
+    /contrast foreground must be opaque/,
+  );
+  assert.throws(
+    () => contrastRatio(parseHexColor("#ffffff"), parseHexColor("#ffffff80")),
+    /contrast background must be opaque/,
+  );
 });
 
 test("a drifted value, an unknown token and a raw color are differences", () => {
@@ -367,4 +380,33 @@ test("the three hierarchy scalars are referenced by OnboardingView and fail clos
   }));
   const report = reportWith({ source });
   assert.ok(hasDifference(report, "runtime token --text-title is not named by a class"));
+});
+
+test("component modules keep a one-way boundary: primitives import only nsh, switcher never imports onboarding, onboarding drops compat re-exports", () => {
+  const importSpecifiers = (path) => {
+    const matches = [...sourceByPath(path).text.matchAll(/^\s*import(?:\s+[^;]*?\sfrom)?\s+["']([^"']+)["']/gm)];
+    assert.ok(matches.length > 0, `${path} must declare imports`);
+    return matches.map((match) => match[1]);
+  };
+
+  const primitives = importSpecifiers("src/components/ui-primitives.tsx");
+  for (const specifier of primitives) {
+    assert.ok(
+      specifier === "nsh" || specifier === "nsh/base",
+      `ui-primitives.tsx must import only nsh or nsh/base, found ${specifier}`,
+    );
+  }
+
+  const switcher = importSpecifiers("src/components/EngineSwitcher.tsx");
+  assert.ok(!switcher.includes("./OnboardingView"), "EngineSwitcher.tsx must not import ./OnboardingView");
+  assert.ok(switcher.includes("./ui-primitives"), "EngineSwitcher.tsx must import ./ui-primitives");
+  assert.ok(switcher.includes("../agents-hub-engine"), "EngineSwitcher.tsx must import ../agents-hub-engine");
+
+  const onboarding = sourceByPath("src/components/OnboardingView.tsx").text;
+  for (const match of onboarding.matchAll(/export\s*\{([^}]*)\}/g)) {
+    assert.ok(
+      !/\b(?:DecorativeGlyph|MiniIcon)\b/.test(match[1]),
+      `OnboardingView.tsx must not re-export DecorativeGlyph or MiniIcon: export {${match[1]}}`,
+    );
+  }
 });
