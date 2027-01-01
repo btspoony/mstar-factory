@@ -48,6 +48,21 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
   expect(app.texts()).toContain("已安装可用");
   expect(app.texts()).toContain("需要处理");
+  // Idle summary replaces the empty black with machine counts and the next step.
+  expect(app.shows("id:onboarding-idle-summary")).toBe(true);
+  expect(app.texts()).toContain("本机环境");
+  expect(app.texts()).toContain("已就绪 3 · 需处理 1");
+  expect(app.texts()).toContain("下一步");
+  expect(app.texts()).toContain("进入工厂，选择项目");
+  // Ready cards in the usable group weaken to a dot; blocked cards keep glyph and text.
+  expect(app.shows("id:engine-ready-dot-dsh")).toBe(true);
+  expect(app.accessibility("id:engine-status-dsh")).toMatchObject({ label: "已就绪" });
+  expect(app.shows("id:engine-ready-dot-codex")).toBe(false);
+  expect(app.accessibility("id:engine-status-codex")).toMatchObject({ label: "需登录" });
+  expect(app.texts()).toContain("需登录");
+  expect(app.texts()).toContain("!");
+  // The settings hint carries the prototype info icon, not the paperclip scope mark.
+  expect(app.shows("id:onboarding-settings-icon-info")).toBe(true);
   expect(app.shows("id:group-usable")).toBe(true);
   expect(app.shows("id:group-attention")).toBe(true);
   expect(app.shows("id:engine-row-codex")).toBe(true);
@@ -88,6 +103,8 @@ test("recovery state keeps the command box, retry and rescan visible inside the 
   await app.waitUntil(() => app.accessibility("id:engine-row-codex")?.label === "Codex：需登录", { timeout: 15000 });
   expect(app.accessibility("id:engine-row-codex")).toMatchObject({ selected: false });
   expect(app.shows("id:onboarding-guide")).toBe(false);
+  expect(app.shows("id:engine-ready-dot-codex")).toBe(false);
+  expect(app.accessibility("id:engine-status-codex")).toMatchObject({ label: "需登录" });
   await app.press("id:engine-row-codex");
   await app.waitUntil(() => app.texts().includes("Codex 尚未完成登录授权"), { timeout: 15000 });
   expect(app.texts()).toContain("codex login");
@@ -128,6 +145,8 @@ test("empty discovery shows the curated six and keeps the 26-item catalog collap
 
   await app.press("id:catalog-toggle");
   await app.waitUntil(() => app.shows("id:catalog-list"), { timeout: 10000 });
+  expect(app.texts()).toContain("收起列表");
+  expect(app.texts()).not.toContain("查看全部 26 个支持列表");
   const catalogTree = app.layoutTree();
   for (const entry of AGENT_CATALOG) {
     expect(layoutHasCanvas(catalogTree, `engine-mark-${entry.entry}`)).toBe(true);
@@ -140,6 +159,47 @@ test("empty discovery shows the curated six and keeps the 26-item catalog collap
 
   await app.press("id:catalog-toggle");
   await app.waitUntil(() => !app.shows("id:catalog-list"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("查看全部 26 个支持列表"), { timeout: 10000 });
+  expect(app.texts()).not.toContain("收起列表");
+});
+
+test("OMP card stays single-line with a stretch-aligned protocol divider", async () => {
+  const app = await open(PROBE, DESKTOP);
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  await app.press("id:probe-omp-ready");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(
+    () => app.accessibility("id:engine-row-omp")?.label === "OMP (oh-my-pi)：已就绪",
+    { timeout: 15000 },
+  );
+  const card = app.layout("id:engine-row-omp");
+  const protocol = app.layout("id:engine-protocol-omp");
+  const divider = app.layout("id:engine-divider-omp");
+  const status = app.layout("id:engine-status-omp");
+  expect(card).not.toBeNull();
+  expect(card!.height).toBe(64);
+  expect(protocol).not.toBeNull();
+  expect(protocol!.height).toBeLessThan(24);
+  expect(divider).not.toBeNull();
+  expect(status).not.toBeNull();
+  expect(Math.abs(divider!.y + divider!.height / 2 - (status!.y + status!.height / 2))).toBeLessThan(1.5);
+  expect(app.shows("id:engine-ready-dot-omp")).toBe(true);
+});
+
+test("scanning keeps one status message and one indicator", async () => {
+  const app = await open(PROBE, DESKTOP);
+  await app.waitUntil(() => app.texts().includes("未找到可用的驱动引擎"), { timeout: 15000 });
+  await app.press("id:probe-hold");
+  await app.press("id:onboarding-rescan");
+  await app.waitUntil(() => app.texts().includes("正在扫描本机驱动引擎"), { timeout: 10000 });
+  expect(
+    app.texts().filter((text) => text.includes("正在扫描") || text.includes("正在读取")),
+  ).toEqual(["正在扫描本机驱动引擎"]);
+  expect(app.shows("id:scanning-row")).toBe(false);
+  expect(app.shows("id:onboarding-scanning")).toBe(true);
+  await app.press("id:probe-multi-mixed");
+  await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
 });
 
 test("known harnesses resolve to distinct official icons and unknown entries fall back to initials", () => {

@@ -173,6 +173,7 @@ primitiveGlobs:
   - "apps/desktop/src/components/MemoryPanel.tsx"
   - "apps/desktop/src/components/RepoMountPanel.tsx"
   - "apps/desktop/src/components/WorkTemplatesView.tsx"
+  - "apps/desktop/src/components/OnboardingView.tsx"
 
 # LEVEL2_PLACEHOLDER: complete the component scales — Button, Input and size variants — and the full color/typography scales. See references/completeness-checklist.md § Level 2.
 ---

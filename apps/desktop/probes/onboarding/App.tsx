@@ -28,10 +28,12 @@ const CLAUDE: AgentsHubRuntimeView = { handle: `rt_${"1".repeat(32)}`, entry: "c
 const CODEX: AgentsHubRuntimeView = { handle: `rt_${"2".repeat(32)}`, entry: "codex" };
 const DEEPSEEK: AgentsHubRuntimeView = { handle: `rt_${"3".repeat(32)}`, entry: "dsh" };
 const OPENCODE: AgentsHubRuntimeView = { handle: `rt_${"4".repeat(32)}`, entry: "opencode" };
+const OMP: AgentsHubRuntimeView = { handle: `rt_${"5".repeat(32)}`, entry: "omp" };
 
 type ProbeScenario =
   | "multi-mixed"
   | "single-ready"
+  | "omp-ready"
   | "auth-unavailable"
   | "untrusted-and-probe-failed"
   | "none-installed"
@@ -41,6 +43,7 @@ type ProbeScenario =
 const SCENARIOS: readonly { readonly id: ProbeScenario; readonly label: string }[] = [
   { id: "multi-mixed", label: "多引擎混合" },
   { id: "single-ready", label: "单引擎就绪" },
+  { id: "omp-ready", label: "OMP 单行" },
   { id: "auth-unavailable", label: "需登录" },
   { id: "untrusted-and-probe-failed", label: "信任与探测失败" },
   { id: "none-installed", label: "未安装任何引擎" },
@@ -131,6 +134,15 @@ function createFixture(initial: ProbeScenario = "none-installed") {
             adaptation("dsh"),
             adaptation("opencode"),
           ],
+        };
+      }
+      if (scenario === "omp-ready") {
+        return {
+          runtimes: [OMP],
+          notInstalled: [],
+          untrusted: [],
+          probeFailed: [],
+          adaptations: [adaptation("omp")],
         };
       }
       if (scenario === "single-ready" || scenario === "write-failure") {

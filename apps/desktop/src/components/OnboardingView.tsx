@@ -170,13 +170,16 @@ export function EngineBadgeMark(props: {
   );
 }
 
+const MINI_ICON_SIDE = 12;
+
 const MINI_ICON_PATHS = {
   scan: "M20 10a8.2 8.2 0 0 0-14-4L3 9m0-5v5h5m-4 5a8.2 8.2 0 0 0 14 4l3-3m0 5v-5h-5",
   catalog: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   next: "m9 6 6 6-6 6",
   copy: "M8 8h12v13H8zM15 5V3H3v12h2",
-  scope: "M9 15l6-6M8 10l-3 3a4.24 4.24 0 1 0 6 6l3-3M10 8l3-3a4.24 4.24 0 1 1 6 6l-3 3",
   laptop: "M4 16V5h16v11M2 18h20l-1 2H3z",
+  desk: "M4 5h16v12H4ZM2 20h20m-12 0h4",
+  info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 11v6m0-10v.4",
 } as const;
 
 export type MiniIconName = keyof typeof MINI_ICON_PATHS;
@@ -186,12 +189,14 @@ export function MiniIcon(props: {
   readonly name: MiniIconName;
   readonly tone?: "ink" | "ink-dim";
   readonly rotate?: number;
+  readonly testID?: string;
 }) {
   const path = cachedPath(MINI_ICON_PATHS[props.name]);
   return (
     <Canvas
+      testID={props.testID}
       accessibilityElementsHidden
-      style={{ width: 12, height: 12, pointerEvents: "none" }}
+      style={{ width: MINI_ICON_SIDE, height: MINI_ICON_SIDE, pointerEvents: "none" }}
       draw={(cx, box) => {
         cx.save();
         cx.scale(box.width / 24, box.height / 24);
@@ -422,6 +427,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         <View class="min-w-0 flex-row items-center gap-1.5">
           <EngineBadgeMark entry={choice.id} size={20} tone={choice.selected ? "accent" : "ink-dim"} />
           <Text
+            style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
             class={`min-w-0 flex-1 text-(length:--text-ui) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
           >
             {choice.label}
@@ -430,16 +436,33 @@ export function OnboardingView(props: OnboardingViewProps) {
         <View class="min-w-0 flex-row items-center gap-1">
           {protocol.length > 0 ? (
             <Text
-              style={{ fontSize: 11 }}
-              class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
+              testID={`engine-protocol-${choice.id}`}
+              style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+              class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
             >
               {protocol}
             </Text>
           ) : null}
-          {protocol.length > 0 ? <View class="h-[11px] w-px shrink-0 bg-edge-strong" /> : null}
-          <View testID={`engine-status-${choice.id}`} class="shrink-0 flex-row items-center gap-1">
-            <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{pill.glyph}</Text>
-            <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{choice.status}</Text>
+          {protocol.length > 0 ? (
+            <View testID={`engine-divider-${choice.id}`} class="self-stretch w-px shrink-0 bg-edge-strong" />
+          ) : null}
+          <View
+            testID={`engine-status-${choice.id}`}
+            accessibilityLabel={choice.status}
+            class="shrink-0 flex-row items-center gap-1"
+          >
+            {choice.state === "ready" ? (
+              <View
+                testID={`engine-ready-dot-${choice.id}`}
+                accessibilityElementsHidden
+                class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive"
+              />
+            ) : (
+              <>
+                <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{pill.glyph}</Text>
+                <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{choice.status}</Text>
+              </>
+            )}
           </View>
         </View>
       </Button>
@@ -462,12 +485,12 @@ export function OnboardingView(props: OnboardingViewProps) {
       </View>
       <View class="min-w-0 flex-row items-center gap-1">
         <Text
-          style={{ fontSize: 11 }}
-          class="min-w-0 shrink text-(length:--text-label) text-ink-dim"
+          style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
+          class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim"
         >
           {item.transportLabel}
         </Text>
-        <View class="h-[11px] w-px shrink-0 bg-edge-strong" />
+        <View class="self-stretch w-px shrink-0 bg-edge-strong" />
         <Text class="shrink-0 text-(length:--text-label) text-ink-dim">○ 未安装</Text>
       </View>
     </View>
@@ -518,7 +541,9 @@ export function OnboardingView(props: OnboardingViewProps) {
       } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
     >
       <MiniIcon name="catalog" />
-      <Text class="text-(length:--text-label) font-semibold text-ink-dim">查看全部 26 个支持列表</Text>
+      <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+        {catalogOpen() ? "收起列表" : "查看全部 26 个支持列表"}
+      </Text>
       <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
     </Button>
   );
@@ -559,8 +584,10 @@ export function OnboardingView(props: OnboardingViewProps) {
 
   const idleGuidance = () => {
     const found = current().choices.length;
+    const ready = current().choices.filter((choice) => choice.state === "ready").length;
+    const attention = blockedChoices().length;
     return (
-      <View testID="onboarding-idle" class="gap-1">
+      <View testID="onboarding-idle" class="gap-2">
         <View class="flex-row items-center gap-1.5">
           <MiniIcon name="laptop" />
           <Text
@@ -574,6 +601,24 @@ export function OnboardingView(props: OnboardingViewProps) {
         <Text testID="onboarding-idle-hint" class="text-(length:--text-label) leading-[1.5] text-ink-dim">
           选择一项查看检查结果，就绪后即可进入工厂。
         </Text>
+        <View
+          testID="onboarding-idle-summary"
+          class="mt-1 gap-1.5 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-2"
+        >
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="flex-row items-center gap-1.5">
+              <MiniIcon name="desk" />
+              <Text class="text-(length:--text-label) font-semibold text-ink">本机环境</Text>
+            </View>
+            <Text testID="onboarding-idle-counts" class="shrink-0 text-(length:--text-label) text-ink-dim">
+              {`已就绪 ${ready} · 需处理 ${attention}`}
+            </Text>
+          </View>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-(length:--text-label) text-ink-dim">下一步</Text>
+            <Text class="text-(length:--text-label) text-ink">进入工厂，选择项目</Text>
+          </View>
+        </View>
       </View>
     );
   };
@@ -640,7 +685,7 @@ export function OnboardingView(props: OnboardingViewProps) {
                   testID={`onboarding-step-${item.index}`}
                   accessibilityLabel={`第 ${item.index + 1} 步 ${item.label}`}
                   accessibilityState={{ selected: active, current: active ? "step" : false }}
-                  class={`h-[20px] w-[20px] items-center justify-center rounded-(--radius-full) ${
+                  class={`min-h-[20px] min-w-[20px] items-center justify-center rounded-(--radius-full) ${
                     active || done ? "bg-accent" : "border border-edge-strong"
                   }`}
                 >
@@ -664,14 +709,6 @@ export function OnboardingView(props: OnboardingViewProps) {
           })}
         </View>
         <Scroll testID="onboarding-scroll" class="min-h-0 flex-1" contentClass="gap-2 px-4 pt-1 pb-3">
-          {current().busy ? (
-            <View
-              testID="scanning-row"
-              class="min-h-10 flex-row items-center gap-2 rounded-(--radius-sm) border border-edge bg-code-bg px-3 py-2"
-            >
-              <Text class="text-(length:--text-label) text-ink-dim">正在读取本机已安装的驱动引擎……</Text>
-            </View>
-          ) : null}
           {current().guide !== null ? (
             persistenceFailure() ? (
               <View testID="onboarding-persistence-failure" class="gap-2">
@@ -694,7 +731,7 @@ export function OnboardingView(props: OnboardingViewProps) {
             {persistenceFailure() ? null : (
               <View class="min-w-0 flex-row items-center justify-between gap-2">
                 <View class="min-w-0 flex-1 flex-row items-center justify-center gap-1.5">
-                  <MiniIcon name="scope" />
+                  <MiniIcon name="info" testID="onboarding-settings-icon-info" />
                   <Text
                     testID="onboarding-persistence-hint"
                     style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
@@ -751,9 +788,8 @@ export function OnboardingView(props: OnboardingViewProps) {
       </View>
       <View testID="onboarding-list" class={`min-h-0 min-w-0 flex-1 flex-col ${ONBOARDING_LIST}`}>
         {current().busy ? (
-          <View class="flex-1 items-center justify-center gap-2 px-4">
+          <View testID="onboarding-scanning" class="flex-1 items-center justify-center px-4">
             <Text class="text-(length:--text-heading) font-semibold text-accent">⋯</Text>
-            <Text class="text-(length:--text-copy) text-ink-dim">正在扫描本机驱动引擎……</Text>
           </View>
         ) : (
           <>
