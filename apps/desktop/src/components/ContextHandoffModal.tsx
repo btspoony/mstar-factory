@@ -55,9 +55,8 @@ function overviewRow(segment: ContextSegmentSummary): ContextOverviewRow {
   };
 }
 
-function byteLabel(bytes: number | null, detailMode: boolean): string {
-  if (bytes === null || bytes === 0) return "交接头体积：—";
-  return detailMode ? `交接头体积：${bytes} B` : "交接头体积：已生成";
+function handoffSizeLabel(bytes: number | null): string {
+  return bytes === null || bytes === 0 ? "交接头体积：—" : `交接头体积：${bytes} B`;
 }
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
@@ -92,7 +91,7 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
             testID="context-handoff-modal"
             role="dialog"
             accessibilityLabel={detailMode() ? "4 段上下文装配与 0.6E 异步交接头" : "当前上下文概览"}
-            class="h-full max-h-[86%] w-full max-w-[560px] flex-col overflow-hidden rounded-(--radius-lg) border border-edge-strong bg-surface-raised"
+            class="max-h-[86%] w-full max-w-[560px] flex-col overflow-hidden rounded-(--radius-lg) border border-edge-strong bg-surface-raised"
           >
             <View class="shrink-0 flex-row items-start justify-between gap-3 border-b border-edge bg-surface px-4 py-3">
               <View class="min-w-0 flex-1 gap-0.5">
@@ -113,7 +112,7 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
               </Button>
             </View>
 
-            <Scroll class="min-h-0 flex-1" contentClass="gap-3 p-4">
+            <Scroll testID="context-handoff-scroll" class="min-h-0 shrink" contentClass="gap-3 p-4">
               {!detailMode() ? (
                 <Text class="text-(length:--text-copy) text-ink-dim">
                   {`${props.assistantName}会接着最近的对话继续工作。`}
@@ -140,9 +139,11 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
                         <Text class="text-(length:--text-label) text-ink-dim">
                           {segment.body}
                         </Text>
-                        <Text class="text-(length:--text-label) text-ink-faint">
-                          {byteLabel(segment.bytes, true)}
-                        </Text>
+                        {segment.index === 2 ? (
+                          <Text class="text-(length:--text-label) text-ink-faint">
+                            {handoffSizeLabel(segment.bytes)}
+                          </Text>
+                        ) : null}
                       </View>
                     );
                   })
@@ -165,9 +166,6 @@ export function ContextHandoffModal(props: ContextHandoffModalProps) {
                             <Text class="text-(length:--text-label) text-ink-dim">{row.badge}</Text>
                           </View>
                           <Text class="text-(length:--text-label) text-ink-dim">{row.body}</Text>
-                          <Text class="text-(length:--text-label) text-ink-faint">
-                            {byteLabel(segment.bytes, false)}
-                          </Text>
                         </View>
                       </View>
                     );

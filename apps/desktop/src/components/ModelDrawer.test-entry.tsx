@@ -95,6 +95,21 @@ const retryEnabled = signal(true);
 const retryCount = signal(0);
 const contextOpen = signal(false);
 const contextDetail = signal(false);
+const contextBytes = signal<number | null>(0);
+
+function contextSegments(): readonly [
+  ContextSegmentSummary,
+  ContextSegmentSummary,
+  ContextSegmentSummary,
+  ContextSegmentSummary,
+] {
+  return [
+    CONTEXT_SEGMENTS[0],
+    { ...CONTEXT_SEGMENTS[1], bytes: contextBytes() },
+    CONTEXT_SEGMENTS[2],
+    CONTEXT_SEGMENTS[3],
+  ];
+}
 
 function switchScenario(next: Scenario): void {
   scenario.set(next);
@@ -148,6 +163,9 @@ mount(() => (
           <Button testID="context-detail" onPress={() => contextDetail.set(!contextDetail())} class="px-2 py-1">
             <Text class="text-(length:--text-label) text-ink">{contextDetail() ? "L2" : "L1"}</Text>
           </Button>
+          <Button testID="context-bytes" onPress={() => contextBytes.set(contextBytes() === 0 ? 2048 : 0)} class="px-2 py-1">
+            <Text class="text-(length:--text-label) text-ink">bytes</Text>
+          </Button>
           <Text testID="drawer-last-select" class="text-(length:--text-label) text-ink-dim">
             {lastSelected()}
           </Text>
@@ -189,7 +207,7 @@ mount(() => (
         <ContextHandoffModal
           open={contextOpen()}
           assistantName="小星"
-          segments={CONTEXT_SEGMENTS}
+          segments={contextSegments()}
           detailMode={contextDetail()}
           onClose={() => contextOpen.set(false)}
         />

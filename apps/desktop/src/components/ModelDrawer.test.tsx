@@ -189,11 +189,15 @@ test("ContextHandoffModal summarizes in L1, exposes L2 details, uses em dash for
     expect(app.shows(`id:context-segment-${idx}`)).toBe(true);
     expect(app.layout(`id:context-segment-${idx}`)!.height).toBeGreaterThan(30);
   }
-  for (const friendly of ["当前上下文概览", "工作方式", "交接摘要", "最近的对话", "本轮新增", "交接头体积：—"]) {
+  for (const friendly of ["当前上下文概览", "工作方式", "交接摘要", "最近的对话", "本轮新增"]) {
     expect(app.texts()).toContain(friendly);
   }
+  const l1Modal = app.layout("id:context-handoff-modal")!;
+  const l1Last = app.layout("id:context-segment-4")!;
+  expect(l1Modal.height).toBeLessThan(0.86 * (DESKTOP.height - 32));
+  expect(l1Modal.y + l1Modal.height - (l1Last.y + l1Last.height)).toBeLessThan(40);
   const l1 = app.texts().join("\n");
-  for (const hidden of ["0.6E", "hub_inbox", "owner-decisions.md", "0 B"]) {
+  for (const hidden of ["0.6E", "hub_inbox", "owner-decisions.md", "0 B", "交接头体积"]) {
     expect(l1).not.toContain(hidden);
   }
 
@@ -203,7 +207,29 @@ test("ContextHandoffModal summarizes in L1, exposes L2 details, uses em dash for
   for (const shown of ["0.6E", "hub_inbox", "owner-decisions.md", "交接头体积：—"]) {
     expect(l2).toContain(shown);
   }
+  expect(l2.split("交接头体积").length - 1).toBe(1);
+  expect(app.texts("id:context-segment-2").join("\n")).toContain("交接头体积：—");
+  for (const idx of [1, 3, 4]) {
+    expect(app.texts(`id:context-segment-${idx}`).join("\n")).not.toContain("交接头体积");
+  }
   expect(l2).not.toContain("0 B");
+  const l2Modal = app.layout("id:context-handoff-modal")!;
+  expect(l2Modal.y).toBeGreaterThanOrEqual(0);
+  expect(l2Modal.y + l2Modal.height).toBeLessThanOrEqual(DESKTOP.height);
+  const l2LastBefore = app.layout("id:context-segment-4")!.y;
+  await app.scroll("id:context-handoff-scroll", 400);
+  await app.waitUntil(() => app.layout("id:context-segment-4")!.y < l2LastBefore, { timeout: 10000 });
+
+  await app.press("id:context-bytes");
+  await app.waitUntil(() => app.texts().join("\n").includes("交接头体积：2048 B"), { timeout: 10000 });
+  expect(app.texts("id:context-segment-2").join("\n")).toContain("交接头体积：2048 B");
+  for (const idx of [1, 3, 4]) {
+    expect(app.texts(`id:context-segment-${idx}`).join("\n")).not.toContain("交接头体积");
+  }
+
+  await app.press("id:context-detail");
+  await app.waitUntil(() => app.texts().join("\n").includes("工作方式"), { timeout: 10000 });
+  expect(app.texts().join("\n")).not.toContain("交接头体积");
 
   await app.press("id:context-handoff-backdrop", { position: { x: 16, y: 16 } });
   await app.waitUntil(() => !app.shows("id:context-handoff-modal"), { timeout: 10000 });
