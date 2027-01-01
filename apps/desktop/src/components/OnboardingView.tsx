@@ -226,6 +226,19 @@ export function MiniIcon(props: {
   );
 }
 
+/** Decorative glyph kept out of the accessibility tree; pair it with readable state text. */
+export function DecorativeGlyph(props: {
+  readonly glyph: string;
+  readonly testID?: string;
+  readonly class?: string;
+}) {
+  return (
+    <Text testID={props.testID} accessibilityElementsHidden class={props.class}>
+      {props.glyph}
+    </Text>
+  );
+}
+
 /** Splits a list into rows of two so cards share an even two-column grid. */
 function pairRows<T>(items: readonly T[]): T[][] {
   const rows: T[][] = [];
@@ -478,7 +491,7 @@ export function OnboardingView(props: OnboardingViewProps) {
               />
             ) : (
               <>
-                <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{pill.glyph}</Text>
+                <DecorativeGlyph glyph={pill.glyph} class={`text-(length:--text-label) font-semibold ${pill.tone}`} />
                 <Text class={`text-(length:--text-label) font-semibold ${pill.tone}`}>{choice.status}</Text>
               </>
             )}
@@ -510,7 +523,13 @@ export function OnboardingView(props: OnboardingViewProps) {
           {item.transportLabel}
         </Text>
         <View class="self-stretch w-px shrink-0 bg-edge-strong" />
-        <Text class="shrink-0 text-(length:--text-label) text-ink-dim">○ 未安装</Text>
+        <Text
+          testID={`curated-state-${item.id}`}
+          accessibilityLabel="未安装"
+          class="shrink-0 text-(length:--text-label) text-ink-dim"
+        >
+          <DecorativeGlyph glyph="○ " />未安装
+        </Text>
       </View>
     </View>
   );
@@ -552,7 +571,7 @@ export function OnboardingView(props: OnboardingViewProps) {
     const open = catalogOpen();
     const box =
       mode === "cell"
-        ? "min-h-[64px] min-w-0 gap-1.5 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-2 py-2 hover:bg-surface-hover"
+        ? "min-h-[64px] min-w-0 gap-1 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-2 py-2 hover:bg-surface-hover"
         : mode === "compact"
           ? "min-h-8 shrink-0 gap-1.5 rounded-(--radius-xs) bg-surface-hover px-2.5 py-1"
           : "min-h-10 w-full gap-2 rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised px-3 py-2 hover:bg-surface-hover";
@@ -565,8 +584,11 @@ export function OnboardingView(props: OnboardingViewProps) {
         style={mode === "cell" ? GRID_CELL : undefined}
         class={`${box} flex-row items-center justify-center ${ONBOARDING_FOCUS}`}
       >
-        {mode === "compact" ? null : <MiniIcon name="catalog" />}
-        <Text class={`text-(length:--text-label) ${mode === "compact" ? "text-ink-dim" : "font-semibold text-ink-dim"}`}>
+        {mode === "full" ? <MiniIcon name="catalog" /> : null}
+        <Text
+          style={mode === "cell" ? { numberOfLines: 2, textAlign: "center" } : undefined}
+          class={`${mode === "cell" ? "min-w-0 " : ""}text-(length:--text-label) ${mode === "compact" ? "text-ink-dim" : "font-semibold text-ink-dim"}`}
+        >
           {open ? "收起列表" : "查看全部 26 个支持列表"}
         </Text>
         <MiniIcon name="next" rotate={open ? 90 : 0} />
@@ -673,7 +695,11 @@ export function OnboardingView(props: OnboardingViewProps) {
       class="shrink-0 flex-row items-center justify-between gap-2 px-3 pb-2 pt-1"
     >
       <View class="flex-row items-center gap-1.5">
-        <View class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive" />
+        <View
+          testID="onboarding-ready-legend-dot"
+          accessibilityElementsHidden
+          class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive"
+        />
         <Text class="text-(length:--text-label) text-ink-dim">已就绪</Text>
       </View>
       <Text class="text-(length:--text-label) text-ink-dim">仅列出本机已安装的驱动引擎</Text>
@@ -752,13 +778,22 @@ export function OnboardingView(props: OnboardingViewProps) {
                     active || done ? "bg-accent" : "border border-edge-strong"
                   }`}
                 >
-                  <Text
-                    class={`text-(length:--text-label) font-semibold ${
-                      active || done ? "text-primary-ink" : "text-ink-dim"
-                    }`}
-                  >
-                    {done ? "✓" : String(item.index + 1)}
-                  </Text>
+                  {done ? (
+                    <DecorativeGlyph
+                      glyph="✓"
+                      class={`text-(length:--text-label) font-semibold ${
+                        active || done ? "text-primary-ink" : "text-ink-dim"
+                      }`}
+                    />
+                  ) : (
+                    <Text
+                      class={`text-(length:--text-label) font-semibold ${
+                        active || done ? "text-primary-ink" : "text-ink-dim"
+                      }`}
+                    >
+                      {String(item.index + 1)}
+                    </Text>
+                  )}
                 </View>
                 <Text
                   class={`text-(length:--text-label) ${
@@ -820,10 +855,11 @@ export function OnboardingView(props: OnboardingViewProps) {
               <Text
                 testID="onboarding-persistence-error"
                 role="alert"
+                accessibilityLabel={PERSISTENCE_ERROR}
                 accessibilityLiveRegion="polite"
                 class="text-(length:--text-label) leading-[1.5] text-danger"
               >
-                {`× ${PERSISTENCE_ERROR}`}
+                <DecorativeGlyph glyph="× " />{PERSISTENCE_ERROR}
               </Text>
             ) : null}
             {current().primaryAction ? (
@@ -853,7 +889,11 @@ export function OnboardingView(props: OnboardingViewProps) {
       <View testID="onboarding-list" class={`min-h-0 min-w-0 flex-1 flex-col ${ONBOARDING_LIST}`}>
         {current().busy ? (
           <View testID="onboarding-scanning" class="flex-1 items-center justify-center px-4">
-            <Text class="text-(length:--text-heading) font-semibold text-accent">⋯</Text>
+            <DecorativeGlyph
+              glyph="⋯"
+              testID="onboarding-scanning-glyph"
+              class="text-(length:--text-heading) font-semibold text-accent"
+            />
           </View>
         ) : (
           <>

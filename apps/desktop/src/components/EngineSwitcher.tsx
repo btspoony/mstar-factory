@@ -22,7 +22,7 @@ import {
   type GuideCopyResult,
 } from "../guide-copy";
 import { FactoryScene } from "./FactoryScene";
-import { EngineBadgeMark, MiniIcon } from "./OnboardingView";
+import { DecorativeGlyph, EngineBadgeMark, MiniIcon } from "./OnboardingView";
 
 interface EngineSwitcherProps {
   readonly open: boolean;
@@ -368,9 +368,10 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               />
             ) : (
               <>
-                <Text class={`text-(length:--text-label) font-semibold ${tone}`}>
-                  {STATE_GLYPH[row.state]}
-                </Text>
+                <DecorativeGlyph
+                  glyph={STATE_GLYPH[row.state]}
+                  class={`text-(length:--text-label) font-semibold ${tone}`}
+                />
                 <Text class={`text-(length:--text-label) font-semibold ${tone}`}>{status}</Text>
               </>
             )}
@@ -415,11 +416,14 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
       onPress={() => catalogOpen.set(!catalogOpen())}
       style={inCard ? GRID_CELL : undefined}
       class={`${
-        inCard ? "min-h-[64px] min-w-0 gap-1.5 px-2" : "min-h-10 w-full gap-2 px-3"
+        inCard ? "min-h-[64px] min-w-0 gap-1 px-2" : "min-h-10 w-full gap-2 px-3"
       } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${focusRing}`}
     >
-      <MiniIcon name="catalog" />
-      <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+      {inCard ? null : <MiniIcon name="catalog" />}
+      <Text
+        style={inCard ? { numberOfLines: 2, textAlign: "center" } : undefined}
+        class={`${inCard ? "min-w-0 " : ""}text-(length:--text-label) font-semibold text-ink-dim`}
+      >
         {catalogOpen() ? "收起列表" : "查看全部 26 个支持列表"}
       </Text>
       <MiniIcon name="next" rotate={catalogOpen() ? 90 : 0} />
@@ -570,9 +574,10 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
               />
             ) : (
               <>
-                <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
-                  {STATE_GLYPH[row.state]}
-                </Text>
+                <DecorativeGlyph
+                  glyph={STATE_GLYPH[row.state]}
+                  class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}
+                />
                 <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
                   {STATE_TEXT[row.state]}
                 </Text>
@@ -591,7 +596,11 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
       class="shrink-0 flex-row items-center justify-between gap-2 px-3 pb-2 pt-1"
     >
       <View class="flex-row items-center gap-1.5">
-        <View class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive" />
+        <View
+          testID="engine-switcher-ready-legend-dot"
+          accessibilityElementsHidden
+          class="min-h-2 min-w-2 shrink-0 rounded-(--radius-full) bg-positive"
+        />
         <Text class="text-(length:--text-label) text-ink-dim">已就绪</Text>
       </View>
       <Text class="text-(length:--text-label) text-ink-dim">仅列出本机已安装的驱动引擎</Text>
@@ -670,7 +679,10 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                   onPress={props.onCancel}
                   class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-xs) border border-edge bg-surface-raised px-3 py-1 hover:bg-surface-hover ${focusRing}`}
                 >
-                  <Text class="text-(length:--text-label) text-ink-dim">‹ 返回</Text>
+                  <View class="flex-row items-center gap-1">
+                    <DecorativeGlyph glyph="‹" class="text-(length:--text-label) text-ink-dim" />
+                    <Text class="text-(length:--text-label) text-ink-dim">返回</Text>
+                  </View>
                 </Button>
                 <Text
                   style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
@@ -690,7 +702,11 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                 {selectedRow() === null ? (
                   <View testID="engine-switcher-idle" class="gap-1">
                     <View class="flex-row items-center gap-1.5">
-                      <Text class="text-(length:--text-heading) text-ink">✦</Text>
+                      <DecorativeGlyph
+                        glyph="✦"
+                        testID="engine-switcher-idle-mark"
+                        class="text-(length:--text-heading) text-ink"
+                      />
                       <Text testID="engine-switcher-idle-title" class="text-(length:--text-heading) font-semibold text-ink">
                         选择新的驱动引擎
                       </Text>
@@ -740,7 +756,11 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                 <View class="min-h-0 flex-1 flex-col">
                   <View class="shrink-0 flex-row items-center justify-end px-4 pt-3">{rescanButton()}</View>
                   <View class="flex-1 items-center justify-center gap-2 px-4">
-                    <Text class="text-(length:--text-heading) font-semibold text-accent">⋯</Text>
+                    <DecorativeGlyph
+                      glyph="⋯"
+                      testID="engine-switcher-scanning-mark"
+                      class="text-(length:--text-heading) font-semibold text-accent"
+                    />
                     <Text testID="engine-switcher-scanning" class="text-(length:--text-copy) text-ink-dim">
                       正在扫描本机驱动引擎……
                     </Text>

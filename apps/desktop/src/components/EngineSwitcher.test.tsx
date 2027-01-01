@@ -61,6 +61,14 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.enabled("id:engine-switcher-apply")).toBe(false);
   expect(app.shows("id:engine-switcher-detail")).toBe(false);
   expect(app.texts()).toContain("选择已就绪的驱动引擎，确认后生效。");
+  // Decorative marks stay out of the accessibility tree; the title and back label stay readable.
+  expect(app.shows("id:engine-switcher-idle-mark")).toBe(true);
+  expect(app.accessibility("text:✦")).toBeNull();
+  expect(app.accessibility("id:engine-switcher-idle-title")?.name).toBe("选择新的驱动引擎");
+  expect(app.accessibility("text:‹")).toBeNull();
+  expect(app.texts("id:engine-switcher-back").join("")).toContain("‹");
+  expect(app.texts("id:engine-switcher-back").join("")).toContain("返回");
+  expect(app.accessibility("id:engine-switcher-back")?.label).toBe("返回设置");
   // Idle left pane keeps the prototype title above the guiding hint.
   expect(app.texts("id:engine-switcher-idle-title")).toEqual(["选择新的驱动引擎"]);
   const idleTitle = app.layout("id:engine-switcher-idle-title");
@@ -91,6 +99,13 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(app.shows("id:engine-switcher-ready-dot-claude")).toBe(true);
   expect(app.texts("id:engine-switcher-state-claude").join("")).toBe("");
   expect(app.accessibility("id:engine-switcher-state-claude")?.label).toBe("已就绪");
+  expect(app.accessibility("id:engine-switcher-state-codex")?.label).toBe("需登录");
+  expect(app.accessibility("id:engine-switcher-state-kimi")?.label).toBe("未通过信任");
+  expect(app.accessibility("text:!")).toBeNull();
+  expect(app.accessibility("text:■")).toBeNull();
+  expect(app.accessibility("id:engine-switcher-ready-dot-claude")).toBeNull();
+  expect(app.accessibility("id:engine-mark-claude")).toBeNull();
+  expect(app.accessibility("id:engine-switcher-hint-icon")).toBeNull();
   expect(app.texts("id:engine-switcher-state-codex")).toEqual(["!需登录"]);
   // D-02: the first blocked engine renders an amber recovery card in the right column.
   expect(app.shows("id:engine-switcher-recovery-codex")).toBe(true);
@@ -120,7 +135,6 @@ test("scan lists agentic runtimes with official names and status copy, excluding
   expect(maxProbes(app.texts())).toBeLessThanOrEqual(2);
   expect(app.texts()).toContain("已安装可用");
   expect(app.texts()).toContain("需要处理");
-  expect(app.texts()).toContain("‹ 返回");
   expect(app.texts()).toContain("更换驱动引擎");
   expect(app.texts()).toContain("原生 SDK");
   expect(app.shows("id:engine-mark-claude")).toBe(true);
@@ -211,6 +225,7 @@ test("clicking a ready row selects it and never resets it to pending or re-probe
   expect(app.texts("id:engine-switcher-detail").join("\n")).not.toContain("✓");
   // Ready detail keeps the green dot on the protocol metadata row, never alone below the title.
   expect(app.shows("id:engine-switcher-detail-ready-dot-claude")).toBe(true);
+  expect(app.accessibility("id:engine-switcher-detail-ready-dot-claude")).toBeNull();
   expect(app.accessibility("id:engine-switcher-detail-state-claude")?.label).toBe("已就绪");
   const detailName = app.layout("id:engine-switcher-detail-name-claude");
   const detailProtocol = app.layout("id:engine-switcher-detail-protocol-claude");
@@ -230,6 +245,7 @@ test("a blocked engine shows the shared Chinese recovery copy and command, copie
   await app.waitUntil(() => app.accessibility("id:engine-switcher-row-codex")?.label === "Codex：需登录", { timeout: 10000 });
   await app.press("id:engine-switcher-row-codex");
   await app.waitUntil(() => app.shows("id:engine-switcher-recovery-codex"), { timeout: 10000 });
+  expect(app.accessibility("text:!")).toBeNull();
   // D-03: same command and concise Chinese step as OnboardingView, never raw catalog English.
   const shared = recoveryCopy("codex", "auth_unavailable");
   expect(shared).not.toBeNull();
@@ -330,6 +346,8 @@ test("an all-ready catalog shows the quiet legend and hides it when the catalog 
   );
   expect(app.shows("id:engine-switcher-recovery-codex")).toBe(false);
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(true);
+  // The odd two-column group puts the catalog toggle in cell mode with the full copy.
+  expect(app.texts("id:engine-switcher-catalog-toggle").join("")).toBe("查看全部 26 个支持列表");
   const legend = app.layout("id:engine-switcher-ready-legend");
   const list = app.layout("id:engine-switcher-list");
   expect(legend).not.toBeNull();
@@ -344,6 +362,7 @@ test("an all-ready catalog shows the quiet legend and hides it when the catalog 
   expect(app.texts("id:engine-switcher-summary-counts").join("\n")).toContain("已就绪 3 · 需处理 0");
   await app.press("id:engine-switcher-catalog-toggle");
   await app.waitUntil(() => app.shows("id:engine-switcher-catalog-list"), { timeout: 10000 });
+  expect(app.texts("id:engine-switcher-catalog-toggle").join("")).toContain("收起列表");
   expect(app.shows("id:engine-switcher-ready-legend")).toBe(false);
   const catalogClaude = app.texts("id:engine-switcher-catalog-item-claude").join("\n");
   expect(catalogClaude).not.toContain("`");

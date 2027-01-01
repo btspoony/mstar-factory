@@ -40,6 +40,10 @@ test("split-grid renders the left detail column and grouped two-column engine ca
       app.accessibility("id:engine-row-codex")?.label === "Codex：需登录",
     { timeout: 15000 },
   );
+  // Decorative status glyphs stay out of the accessibility tree; readable text stays.
+  expect(app.accessibility("text:!")).toBeNull();
+  expect(app.accessibility("id:engine-status-codex")?.name).toBe("需登录");
+  expect(app.accessibility("id:onboarding-title")?.name).toBe("选择驱动引擎");
   // P3: no engine is preselected after discovery; the idle detail invites an explicit click.
   expect(app.texts()).toContain("本机已发现 4 个驱动引擎");
   expect(app.texts()).toContain("选择一项查看检查结果，就绪后即可进入工厂。");
@@ -102,6 +106,8 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   expect(toggle!.y).toBe(codex!.y);
   expect(toggle!.x).toBeGreaterThan(codex!.x);
   expect(Math.abs(toggle!.width - codex!.width)).toBeLessThan(1);
+  // The half-width cell toggle keeps the complete catalog copy.
+  expect(app.texts("id:catalog-toggle").join("")).toBe("查看全部 26 个支持列表");
   // The right column carries the quiet ready legend at its bottom edge.
   expect(app.shows("id:onboarding-ready-legend")).toBe(true);
   const legend = app.layout("id:onboarding-ready-legend");
@@ -116,6 +122,9 @@ test("split-grid renders the left detail column and grouped two-column engine ca
   await app.press("id:engine-row-dsh");
   await app.waitUntil(() => app.texts().includes("驱动引擎已就绪"), { timeout: 15000 });
   expect(app.accessibility("id:engine-row-dsh")).toMatchObject({ selected: true });
+  expect(app.accessibility("text:✓")).toBeNull();
+  expect(app.accessibility("id:onboarding-title")?.name).toBe("驱动引擎已就绪");
+  expect(app.accessibility("id:onboarding-step-0")).toMatchObject({ label: "第 1 步 选择驱动引擎" });
   expect(app.accessibility("id:engine-row-claude")).toMatchObject({ selected: false });
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: false });
   // The flat summary stays visible on the selected state and the body copy matches 进入工厂.
@@ -187,6 +196,10 @@ test("empty discovery shows the curated six and keeps the 26-item catalog collap
   await app.waitUntil(() => app.shows("id:curated-list"), { timeout: 15000 });
   expect(app.texts()).toContain("精选驱动引擎");
   expect(app.texts()).toContain("查看全部 26 个支持列表");
+  // Curated placeholder rows keep the visible ○ 未安装 copy but hide the ○ mark from the accessibility tree.
+  expect(app.texts("id:curated-state-claude")).toEqual(["○ 未安装"]);
+  expect(app.accessibility("id:curated-state-claude")?.name).toBe("未安装");
+  expect(app.accessibility("text:○")).toBeNull();
   expect(app.shows("id:curated-claude")).toBe(true);
   expect(app.shows("id:curated-cursor-agent")).toBe(true);
   const curatedTree = app.layoutTree();
@@ -232,6 +245,7 @@ test("expanded catalog labels each engine state and collapses from a compact tit
   );
   await app.press("id:catalog-toggle");
   await app.waitUntil(() => app.shows("id:catalog-list"), { timeout: 10000 });
+  expect(app.texts("id:catalog-toggle").join("")).toContain("收起列表");
   expect(app.texts("id:catalog-state-claude")).toEqual(["已就绪"]);
   expect(app.texts("id:catalog-state-dsh")).toEqual(["已就绪"]);
   expect(app.texts("id:catalog-state-codex")).toEqual(["需登录"]);
@@ -290,6 +304,7 @@ test("scanning keeps one status message and one indicator", async () => {
   ).toEqual(["正在扫描本机驱动引擎"]);
   expect(app.shows("id:scanning-row")).toBe(false);
   expect(app.shows("id:onboarding-scanning")).toBe(true);
+  expect(app.accessibility("text:⋯")).toBeNull();
   await app.press("id:probe-multi-mixed");
   await app.waitUntil(() => app.texts().includes("检查已停止"), { timeout: 10000 });
 });
