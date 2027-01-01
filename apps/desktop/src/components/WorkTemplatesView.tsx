@@ -8,10 +8,14 @@ import type {
   WorkTemplateSnapshot,
 } from "../console-state-ports";
 import { TASK_ROUTING_ROWS, countLeafRoleOverrides } from "../console-state-v3";
-import { AGENT_CATALOG } from "../agents-hub-catalog";
 import { bossRoleLabel } from "../console-state-copy";
-import { DecorativeGlyph, MiniIcon } from "./OnboardingView";
-import { DisclosureButton, SectionLabel, SettingsSection } from "./RepoMountPanel";
+import {
+  DecorativeGlyph,
+  DisclosureButton,
+  MiniIcon,
+  SectionLabel,
+  SettingsSection,
+} from "./RepoMountPanel";
 
 interface WorkTemplatesViewProps {
   readonly snapshot: WorkTemplateSnapshot;
@@ -23,6 +27,8 @@ interface WorkTemplatesViewProps {
     role: CanonicalLeafRoleId,
     patch: Partial<Pick<LeafRoleOverride, "mode" | "harness" | "model">>,
   ) => void;
+  readonly savedSnapshot?: WorkTemplateSnapshot | null;
+  readonly onDiscardChanges?: () => void;
   readonly onSave?: () => void;
   readonly saveNotice?: string | null;
   readonly detailMode?: boolean;
@@ -57,28 +63,16 @@ interface RoleEngineOption {
   readonly slug: string;
 }
 
-const ROLE_ENGINE_ENTRIES = ["omp", "codex", "claude", "dsh", "opencode", "pi"] as const;
-
-/** Drives come straight from the agents-hub 0.7.0 catalog; DSH keeps its legacy stored value. */
-const ROLE_ENGINE_OPTIONS: readonly RoleEngineOption[] = ROLE_ENGINE_ENTRIES.flatMap((entry) => {
-  const meta = AGENT_CATALOG.find((item) => item.entry === entry);
-  if (meta === undefined) return [];
-  const harness = entry === "dsh" ? "DSH" : meta.name;
-  return [
-    {
-      entry,
-      harness,
-      slug: entry === "dsh" ? "dsh" : engineSlug(harness),
-    },
-  ];
-});
-
-function engineSlug(engine: string): string {
-  return engine
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-}
+// Static mirror of the agents-hub 0.7.0 catalog: probes/v03-attention-hub/nsh.json cannot
+// depend on agents-hub, so this view must not import agents-hub-catalog.
+const ROLE_ENGINE_OPTIONS: readonly RoleEngineOption[] = [
+  { entry: "omp", harness: "OMP (oh-my-pi)", slug: "omp-oh-my-pi" },
+  { entry: "codex", harness: "Codex", slug: "codex" },
+  { entry: "claude", harness: "Claude Code", slug: "claude-code" },
+  { entry: "dsh", harness: "DSH", slug: "dsh" },
+  { entry: "opencode", harness: "OpenCode", slug: "opencode" },
+  { entry: "pi", harness: "Pi", slug: "pi" },
+];
 
 // Explicit basis-0 keeps every chip in a row strictly equal regardless of content.
 const CHIP_GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
@@ -142,13 +136,22 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
     props.snapshot.roleCards.filter((card) => card.id === "drt");
 
   effect(() => {
-    if (props.snapshot.dirtyCount === 0) {
+    const saved = props.savedSnapshot;
+    if (saved !== undefined && saved !== null) {
+      untracked(() => savedBaseline.set(saved));
+      return;
+    }
+    if (props.snapshot.dirtyCount === 0 || untracked(savedBaseline) === null) {
       const baseline = props.snapshot;
       untracked(() => savedBaseline.set(baseline));
     }
   });
 
   const undoChanges = () => {
+    if (props.onDiscardChanges !== undefined) {
+      props.onDiscardChanges();
+      return;
+    }
     const baseline = savedBaseline();
     if (baseline === null) return;
     const savedCards = new Map(baseline.roleCards.map((card) => [card.id, card]));

@@ -17,6 +17,10 @@ const snapshot = signal<WorkTemplateSnapshot>(
 );
 const saveCount = signal(0);
 const saveNotice = signal<string | null>(null);
+const savedSnapshot = signal<WorkTemplateSnapshot | null>(null);
+const discardMode = signal(false);
+const discardCount = signal(0);
+const templatesVisible = signal(true);
 const lastRoleEvent = signal("none");
 const lastLeafEvent = signal("none");
 
@@ -111,6 +115,32 @@ const PROBE_BUTTONS: readonly {
       });
     },
   },
+  {
+    testID: "probe-unmount-templates",
+    label: "卸载模板",
+    onPress: () => templatesVisible.set(false),
+  },
+  {
+    testID: "probe-mount-dirty",
+    label: "脏挂载",
+    onPress: () => {
+      const defaults = createDefaultWorkTemplateSnapshot();
+      savedSnapshot.set(defaults);
+      snapshot.set({
+        ...createDefaultWorkTemplateSnapshot(),
+        dirtyCount: 1,
+        roleCards: defaults.roleCards.map((card) =>
+          card.id === "foreman" ? { ...card, harness: "Codex" } : card,
+        ),
+      });
+      templatesVisible.set(true);
+    },
+  },
+  {
+    testID: "probe-discard-mode",
+    label: "弃改回调",
+    onPress: () => discardMode.set(!discardMode()),
+  },
 ];
 
 mount(() => (
@@ -127,7 +157,7 @@ mount(() => (
             <Text class={PROBE_TEXT}>{item.label}</Text>
           </Button>
         ))}
-        {[`role:${lastRoleEvent()}`, `leaf:${lastLeafEvent()}`, `saved:${saveCount()}`, `renamed:${renamedLog()}`].map((text) => (
+        {[`role:${lastRoleEvent()}`, `leaf:${lastLeafEvent()}`, `saved:${saveCount()}`, `renamed:${renamedLog()}`, `discard:${discardCount()}`].map((text) => (
           <Text class={PROBE_OUTPUT}>{text}</Text>
         ))}
         <Button
@@ -145,11 +175,20 @@ mount(() => (
         </Text>
       </View>
 
-      {activeTab() === "templates" ? (
+      {activeTab() === "templates" && templatesVisible() ? (
         <WorkTemplatesView
           snapshot={snapshot()}
+          savedSnapshot={savedSnapshot()}
           saveNotice={saveNotice()}
           detailMode={detailMode()}
+          {...(discardMode()
+            ? {
+                onDiscardChanges: () => {
+                  discardCount.set(discardCount() + 1);
+                  snapshot.set({ ...snapshot(), dirtyCount: 0 });
+                },
+              }
+            : {})}
           onChangeRoleCard={(id, patch) => {
             const current = snapshot();
             lastRoleEvent.set(`${id}:${patch.harness ?? ""}:${patch.model ?? ""}`);
@@ -180,7 +219,7 @@ mount(() => (
             snapshot.set({ ...snapshot(), dirtyCount: 0 });
           }}
         />
-      ) : unifiedSettings() ? (
+      ) : activeTab() === "templates" ? null : unifiedSettings() ? (
         <HubSettingsView
           assistantName={assistantName()}
           engineName="OMP (oh-my-pi)"

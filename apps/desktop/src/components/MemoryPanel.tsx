@@ -2,8 +2,7 @@ import { Text, View, signal } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
 import { stripMstarIntentBlock } from "../console-state-copy";
-import { DecorativeGlyph } from "./OnboardingView";
-import { SegmentedTabs, SettingsRow, SettingsSection } from "./RepoMountPanel";
+import { DecorativeGlyph, SegmentedTabs, SettingsRow, SettingsSection } from "./RepoMountPanel";
 
 export interface MemoryPanelScope {
   readonly id: string;
@@ -166,6 +165,7 @@ export function MemoryPanel(props: MemoryPanelProps) {
     statusFilter() === "kept"
       ? []
       : matchingItems().filter((item) => item.status === "pending");
+  const scopePendingItems = () => scopedItems().filter((item) => item.status === "pending");
   const keptItems = () =>
     statusFilter() === "pending"
       ? []
@@ -274,18 +274,18 @@ export function MemoryPanel(props: MemoryPanelProps) {
         </View>
         <Button
           testID="memory-keep-all"
-          disabled={pendingItems().length === 0}
+          disabled={scopePendingItems().length === 0}
           onPress={() => props.onKeepAll(effectiveScopeId())}
           class={`min-h-8 items-center justify-center rounded-(--radius-sm) border px-3 py-1 disabled:opacity-40 ${focusRing} ${
-            pendingItems().length === 0 ? "border-edge bg-surface-raised" : "border-positive bg-bubble"
+            scopePendingItems().length === 0 ? "border-edge bg-surface-raised" : "border-positive bg-bubble"
           }`}
         >
           <Text
             class={`text-(length:--text-label) font-semibold ${
-              pendingItems().length === 0 ? "text-ink-dim" : "text-positive"
+              scopePendingItems().length === 0 ? "text-ink-dim" : "text-positive"
             }`}
           >
-            {`全部记住（${pendingItems().length}）`}
+            {`全部记住（${scopePendingItems().length}）`}
           </Text>
         </Button>
       </View>

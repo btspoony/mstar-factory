@@ -221,11 +221,19 @@ test("MemoryPanel drawer remember/ignore and keep-all share live state with full
   await app.press("id:scene-memory-select-hub-local");
   await app.waitUntil(() => app.shows("id:memory-panel-drawer"), { timeout: 10000 });
   await app.waitUntil(() => app.enabled("id:memory-keep-all"), { timeout: 10000 });
-  expect(app.texts("id:memory-panel-drawer").join("\n")).toContain("全部记住（1）");
-  await app.press("id:memory-keep-all");
+  // Search filter hides the pending row; keep-all still counts the whole scope.
+  await app.paste("id:memory-search-input", { text: "没有任何匹配" });
   await app.waitUntil(
-    () => !app.enabled("id:memory-keep-all") &&
-      app.texts("id:memory-kept-section").join("\n").includes("经验丙核对分支"),
+    () => app.texts("id:memory-panel-drawer").join("\n").includes("没有匹配的偏好。"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:memory-keep-all").join("")).toContain("全部记住（1）");
+  expect(app.enabled("id:memory-keep-all")).toBe(true);
+  await app.press("id:memory-keep-all");
+  await app.waitUntil(() => !app.enabled("id:memory-keep-all"), { timeout: 15000 });
+  await app.clear("id:memory-search-input");
+  await app.waitUntil(
+    () => app.texts("id:memory-kept-section").join("\n").includes("经验丙核对分支"),
     { timeout: 15000 },
   );
   expect(app.texts("id:console-header-title")).toEqual(["全局画布"]);

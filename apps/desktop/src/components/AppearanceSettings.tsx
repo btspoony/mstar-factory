@@ -1,7 +1,7 @@
 import { Text, View, reduceMotion, signal } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 import { DESIGNME_LICENSE, STYLE_NAME } from "../appearance";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./RepoMountPanel";
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 

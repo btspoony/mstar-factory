@@ -1,7 +1,7 @@
 import { Scroll, Text, View, type Accessor } from "nsh";
 import { Button } from "nsh/base";
 import { AppearanceSettings } from "./AppearanceSettings";
-import { DecorativeGlyph } from "./OnboardingView";
+import { DecorativeGlyph } from "./RepoMountPanel";
 import type { LoginState } from "../login";
 import {
   LOGIN_TEXT,

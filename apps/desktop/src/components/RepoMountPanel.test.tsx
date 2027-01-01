@@ -214,6 +214,11 @@ test("groups mounted directories under each project with orchestrator counts and
   await app.scroll("id:repo-mount-scroll", -400);
   await app.press("id:repo-attach-target-factory-2");
   expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
+  await app.waitUntil(
+    () => app.texts("id:repo-project-notice").join("").includes("关联目标已设为「二号工厂」"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:repo-project-notice")?.role).not.toBe("alert");
 });
 
 test("orphan bindings stay listed under unbound instead of disappearing from the panel", () => {

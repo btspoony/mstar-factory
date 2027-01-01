@@ -5,7 +5,6 @@ import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
 import type { SingleProcessHub } from "../single-process-hub";
 import { factoryRefusalText } from "../console-state";
 import type { SceneHubV08Extensions } from "../console-state-ports";
-import { DecorativeGlyph, MiniIcon } from "./OnboardingView";
 
 export interface RepoMountPanelProps {
   readonly hub: SingleProcessHub | null;
@@ -167,6 +166,76 @@ function FolderGlyph() {
         cx.restore();
       }}
     />
+  );
+}
+
+const PATH_CACHE = new Map<string, Path2D>();
+
+function cachedPath(d: string): Path2D {
+  let path = PATH_CACHE.get(d);
+  if (path === undefined) {
+    path = new Path2D(d);
+    PATH_CACHE.set(d, path);
+  }
+  return path;
+}
+
+const MINI_ICON_SIDE = 12;
+
+const MINI_ICON_PATHS = {
+  scan: "M20 10a8.2 8.2 0 0 0-14-4L3 9m0-5v5h5m-4 5a8.2 8.2 0 0 0 14 4l3-3m0 5v-5h-5",
+  catalog: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  next: "m9 6 6 6-6 6",
+  copy: "M8 8h12v13H8zM15 5V3H3v12h2",
+  laptop: "M4 16V5h16v11M2 18h20l-1 2H3z",
+  desk: "M4 5h16v12H4ZM2 20h20m-12 0h4",
+  info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 11v6m0-10v.4",
+} as const;
+
+export type MiniIconName = keyof typeof MINI_ICON_PATHS;
+
+/** 12x12 token-only line icon ported from onboarding-p1.html `paths`. */
+export function MiniIcon(props: {
+  readonly name: MiniIconName;
+  readonly tone?: "ink" | "ink-dim";
+  readonly rotate?: number;
+  readonly testID?: string;
+}) {
+  const path = cachedPath(MINI_ICON_PATHS[props.name]);
+  return (
+    <Canvas
+      testID={props.testID}
+      accessibilityElementsHidden
+      style={{ width: MINI_ICON_SIDE, height: MINI_ICON_SIDE, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        cx.save();
+        cx.scale(box.width / 24, box.height / 24);
+        if (props.rotate !== undefined) {
+          cx.translate(12, 12);
+          cx.rotate((props.rotate * Math.PI) / 180);
+          cx.translate(-12, -12);
+        }
+        cx.strokeStyle = token(props.tone ?? "ink-dim");
+        cx.lineWidth = 1.8;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        cx.stroke(path);
+        cx.restore();
+      }}
+    />
+  );
+}
+
+/** Decorative glyph kept out of the accessibility tree; pair it with readable state text. */
+export function DecorativeGlyph(props: {
+  readonly glyph: string;
+  readonly testID?: string;
+  readonly class?: string;
+}) {
+  return (
+    <Text testID={props.testID} accessibilityElementsHidden class={props.class}>
+      {props.glyph}
+    </Text>
   );
 }
 
@@ -382,7 +451,9 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const chosenFactoryId = signal<string | null | undefined>(undefined);
   const newProjectName = signal("");
   const newProjectOpen = signal(false);
-  const projectNotice = signal<string | null>(null);
+  const projectNotice = signal<{ readonly text: string; readonly tone: "success" | "error" } | null>(
+    null,
+  );
   const creatingProject = signal(false);
   const launchingFactoryId = signal<string | null>(null);
   const launchDraft = signal<{
@@ -524,13 +595,16 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
   const createProject = async (): Promise<void> => {
     const name = newProjectName().trim();
     if (name === "") {
-      projectNotice.set("请输入项目名称");
+      projectNotice.set({ text: "请输入项目名称", tone: "error" });
       return;
     }
     const hub = props.hub;
     const create = hub?.createFactory;
     if (hub === null || typeof create !== "function") {
-      projectNotice.set("新建项目暂不可用：当前连接未提供创建项目接口");
+      projectNotice.set({
+        text: "新建项目暂不可用：当前连接未提供创建项目接口",
+        tone: "error",
+      });
       return;
     }
     if (creatingProject()) return;
@@ -540,21 +614,22 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
       const created = await create.call(hub, name);
       if (props.hub !== hub) return;
       if (created === null || created === undefined) {
-        projectNotice.set("新建项目未完成，请稍后重试");
+        projectNotice.set({ text: "新建项目未完成，请稍后重试", tone: "error" });
         return;
       }
       localFactories.set([...localFactories(), { id: created.id, name: created.name }]);
       chosenFactoryId.set(created.id);
       newProjectName.set("");
       newProjectOpen.set(false);
-      projectNotice.set(
-        pageMode()
+      projectNotice.set({
+        text: pageMode()
           ? `已创建项目「${created.name}」，当前已选为关联目录的目标项目`
           : `已创建项目「${created.name}」，当前已选为目录挂载目标`,
-      );
+        tone: "success",
+      });
       await props.onFactoryCreated?.();
     } catch {
-      projectNotice.set("新建项目未完成，请稍后重试");
+      projectNotice.set({ text: "新建项目未完成，请稍后重试", tone: "error" });
     } finally {
       creatingProject.set(false);
     }
@@ -578,12 +653,12 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
     if (launchingFactoryId() !== null) return;
     const trimmedTask = task.trim();
     if (trimmedTask === "") {
-      projectNotice.set("请先填写开工任务内容");
+      projectNotice.set({ text: "请先填写开工任务内容", tone: "error" });
       return;
     }
     const trimmedRepoHandle = repoHandle?.trim() ?? "";
     if (trimmedRepoHandle === "") {
-      projectNotice.set(ZERO_REPO_LAUNCH_COPY);
+      projectNotice.set({ text: ZERO_REPO_LAUNCH_COPY, tone: "error" });
       return;
     }
     const hub = props.hub;
@@ -598,7 +673,10 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
         onFallbackLaunchOrche: props.onFallbackLaunchOrche,
       });
       if (props.hub !== hub) return;
-      projectNotice.set(outcome.notice);
+      projectNotice.set({
+        text: outcome.notice,
+        tone: outcome.launched ? "success" : "error",
+      });
       if (outcome.clearDraft) launchDraft.set(null);
     } finally {
       launchingFactoryId.set(null);
@@ -817,13 +895,13 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                 </View>
               </View>
 
-              {projectNotice() !== null && !projectNotice()!.startsWith("已") ? (
+              {projectNotice() !== null && projectNotice()!.tone === "error" ? (
                 <Text testID="repo-project-notice" role="alert" class="text-(length:--text-label) text-danger">
-                  {projectNotice()}
+                  {projectNotice()!.text}
                 </Text>
               ) : projectNotice() !== null ? (
                 <Text testID="repo-project-notice" class="text-(length:--text-label) text-positive">
-                  {projectNotice()}
+                  {projectNotice()!.text}
                 </Text>
               ) : null}
 
@@ -958,11 +1036,12 @@ export function RepoMountPanel(props: RepoMountPanelProps) {
                         testID={`repo-attach-target-${group.factoryId}`}
                         onPress={() => {
                           chosenFactoryId.set(group.factoryId);
-                          projectNotice.set(
-                            pageMode()
+                          projectNotice.set({
+                            text: pageMode()
                               ? `关联目标已设为「${group.factoryName}」，输入路径后点击确认关联`
                               : `目录挂载目标已设为「${group.factoryName}」，输入路径后点击挂载仓库`,
-                          );
+                            tone: "success",
+                          });
                         }}
                         class={SECONDARY_BUTTON}
                       >

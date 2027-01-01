@@ -288,6 +288,41 @@ test("undo restores the saved role engine through the existing role callbacks", 
   await app.waitUntil(() => app.texts().includes("role:foreman:OMP (oh-my-pi):"), { timeout: 10000 });
 });
 
+test("undo restores the saved baseline when the view mounts already dirty", async () => {
+  const app = await ready();
+  await app.press("id:probe-unmount-templates");
+  await app.waitUntil(() => !app.shows("id:work-templates-view"), { timeout: 10000 });
+  await app.press("id:probe-mount-dirty");
+  await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
+  expect(app.shows("id:templates-undo-btn")).toBe(true);
+  expect(app.accessibility("id:role-card-foreman-engine-codex")?.checked).toBe("true");
+
+  await app.press("id:templates-undo-btn");
+  await app.waitUntil(() => app.texts().includes("role:foreman:OMP (oh-my-pi):"), {
+    timeout: 10000,
+  });
+  expect(app.accessibility("id:role-card-foreman-engine-omp-oh-my-pi")?.checked).toBe("true");
+});
+
+test("undo delegates to onDiscardChanges and clears the dirty state in one call", async () => {
+  const app = await ready();
+  await app.press("id:probe-discard-mode");
+  await app.press("id:probe-unmount-templates");
+  await app.waitUntil(() => !app.shows("id:work-templates-view"), { timeout: 10000 });
+  await app.press("id:probe-mount-dirty");
+  await app.waitUntil(() => app.shows("id:work-templates-view"), { timeout: 10000 });
+  expect(app.shows("id:templates-undo-btn")).toBe(true);
+
+  await app.press("id:templates-undo-btn");
+  await app.waitUntil(
+    () => app.texts().includes("discard:1") && app.texts().includes("与默认推荐一致"),
+    { timeout: 10000 },
+  );
+  expect(app.shows("id:templates-undo-btn")).toBe(false);
+  expect(app.enabled("id:templates-save-btn")).toBe(false);
+  expect(app.texts()).toContain("role:none");
+});
+
 test("team view never renders non-effective model options or model chips", async () => {
   const app = await ready();
   await app.press("id:toggle-detail-mode");
