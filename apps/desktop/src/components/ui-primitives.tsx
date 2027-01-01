@@ -1,7 +1,17 @@
 import { Canvas, Path2D, Text, View, token, type JSX, type ViewProps } from "nsh";
 import { Button } from "nsh/base";
 
-const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
+export const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
+// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
+export const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
+// Matches the card box so the odd trailing cell shares the two-column width exactly.
+export const GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
+
+export function pairRows<T>(items: readonly T[]): T[][] {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+  return rows;
+}
 
 const PATH_CACHE = new Map<string, Path2D>();
 
@@ -70,6 +80,71 @@ export function DecorativeGlyph(props: {
     <Text testID={props.testID} accessibilityElementsHidden class={props.class}>
       {props.glyph}
     </Text>
+  );
+}
+
+export interface EngineBadgeIcon {
+  readonly viewBox: string;
+  readonly paths: readonly {
+    readonly d: string;
+    readonly fillRule: "nonzero" | "evenodd";
+    readonly stroke: boolean;
+    readonly strokeWidth?: number | null;
+  }[];
+  readonly initials?: string | null;
+}
+
+function parseIconViewBox(viewBox: string): { x: number; y: number; width: number; height: number } {
+  const parts = viewBox.trim().split(/[\s,]+/).map(Number);
+  if (parts.length === 4 && parts.every(Number.isFinite) && parts[2] > 0 && parts[3] > 0) {
+    return { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
+  }
+  return { x: 0, y: 0, width: 24, height: 24 };
+}
+
+/** Monochrome token-only engine icon; callers pass the agents-hub icon view. */
+export function EngineBadgeMark(props: {
+  readonly entry: string;
+  readonly icon: EngineBadgeIcon;
+  readonly size?: number;
+  readonly tone?: "accent" | "ink-dim";
+}) {
+  const size = props.size ?? 20;
+  const icon = props.icon;
+  const viewBox = parseIconViewBox(icon.viewBox);
+  return (
+    <Canvas
+      testID={`engine-mark-${props.entry}`}
+      accessibilityElementsHidden
+      style={{ width: size, height: size, pointerEvents: "none" }}
+      draw={(cx, box) => {
+        const color = token(props.tone ?? "ink-dim");
+        cx.save();
+        cx.fillStyle = color;
+        cx.strokeStyle = color;
+        cx.lineCap = "round";
+        cx.lineJoin = "round";
+        if (icon.paths.length === 0) {
+          cx.font = `600 ${Math.round(size * 0.42)}px sans-serif`;
+          cx.textAlign = "center";
+          cx.textBaseline = "middle";
+          cx.fillText(icon.initials ?? "?", box.width / 2, box.height / 2);
+        } else {
+          cx.scale(box.width / viewBox.width, box.height / viewBox.height);
+          cx.translate(-viewBox.x, -viewBox.y);
+          for (const glyph of icon.paths) {
+            const p = cachedPath(glyph.d);
+            if (glyph.stroke) {
+              cx.lineWidth = glyph.strokeWidth ?? 1.5;
+              cx.stroke(p);
+            } else {
+              cx.fill(p, glyph.fillRule);
+            }
+          }
+        }
+        cx.restore();
+      }}
+    />
   );
 }
 

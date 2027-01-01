@@ -1,7 +1,7 @@
 ---
 name: design-system
 description: "Use before editing UI styles, tokens, primitives, or layout components in mstar-factory's NSH desktop app: read DESIGN.md, DESIGN.dark.md, apps/desktop/theme.json, and design-system/ux-contract.json. Read-only; no Morning Star CLI required to read."
-sync_commit: "4227fe7f38069fe568c8e95e32635d8e6632d3fb"
+sync_commit: "d7d0416adec2bd3b05105b1cd7cbbde82d0addf2"
 kind: "design-system"
 covered_paths:
   - "DESIGN.md"
@@ -18,7 +18,8 @@ Read-only guidance for UI and style changes in `mstar-factory`. The desktop shel
 ## 1. Read the token and UX contracts first
 
 - Parse YAML frontmatter in `DESIGN.md` (light) and `DESIGN.dark.md` (dark) before editing UI. They are the SSOT for `colors`, `typography`, `spacing`, `rounded`, `components` (8 variants checked for WCAG AA contrast across both themes), and the Tier-2 keys `geometry`, `surfacePatterns`, `primitiveGlobs`. The Tier-2 keys are identical in both files; `geometry` is part of the light/dark parity check, `surfacePatterns` and `primitiveGlobs` are mirrored by convention.
-- `apps/desktop/theme.json` is the sole runtime theme file (`cssVars.theme`, `cssVars.light`, `cssVars.dark`). Keep all 20 Obsidian Carbon semantic color token names (`canvas-bg`, `chrome-bg`, `surface`, `surface-raised`, `surface-hover`, `code-bg`, `bubble`, `edge`, `edge-strong`, `ink-faint`, `ink-dim`, `ink`, `accent`, `warn`, `danger`, `focus`, `positive`, `primary-ink`, `zone-bg`, `zone-local`) and their dark values unchanged; translucent tokens use 8-digit `#rrggbbaa` hex so both NSH and static AA contrast checks agree.
+- `apps/desktop/theme.json` is the sole runtime theme file (`cssVars.theme`, `cssVars.light`, `cssVars.dark`). Keep all 20 Obsidian Carbon semantic color token names (`canvas-bg`, `chrome-bg`, `surface`, `surface-raised`, `surface-hover`, `code-bg`, `bubble`, `edge`, `edge-strong`, `ink-faint`, `ink-dim`, `ink`, `accent`, `warn`, `danger`, `focus`, `positive`, `primary-ink`, `zone-bg`, `zone-local`) and their dark values unchanged except the 2027-01-02 WCAG AA revision of dark `ink-faint` (`#767c8a` -> `#858b9a`, the other 19 dark tokens unchanged);
+  translucent tokens use 8-digit `#rrggbbaa` hex so both NSH and static AA contrast checks agree.
 - **Hierarchy scalars.** The frontmatter declares typography `title-18` (18px / 600) and `ui-13` (13px / 400), plus a custom `scalars` map (`text-title: 18px`, `text-ui: 13px`, `radius-xs: 8px`, `radius-lg: 22px`). `rounded` keeps only `sm` / `md` / `full`, the three slots the Tier-2 fixture can express.
   They map to the runtime tokens `text-title: 18px`, `text-ui: 13px`, `radius-xs: 8px` and `radius-lg: 22px` in `cssVars.theme`, registered in `apps/desktop/src/design-contract.ts` `SCALAR_TOKENS` next to the existing `text-copy`, `text-heading`, `text-label`, `radius-sm`, `radius-md`, `radius-full`.
   A runtime token exists only once it is in both places; `design-contract.ts` rejects a runtime token that no class names and a DESIGN color that has no runtime token, so never add a token on one side alone.

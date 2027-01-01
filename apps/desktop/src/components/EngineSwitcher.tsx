@@ -3,6 +3,8 @@ import { Button } from "nsh/base";
 import { AgentsHub } from "agents-hub";
 import {
   createAgentsHubClient,
+  engineIcon,
+  engineStateDisplay,
   enginePriority,
   recoveryCopy,
   type AgentsHubDiscoveryView,
@@ -22,7 +24,15 @@ import {
   type GuideCopyResult,
 } from "../guide-copy";
 import { FactoryScene } from "./FactoryScene";
-import { DecorativeGlyph, EngineBadgeMark, MiniIcon } from "./OnboardingView";
+import {
+  DecorativeGlyph,
+  EngineBadgeMark,
+  FOCUS_RING,
+  GRID_CELL,
+  GRID_PLACEHOLDER,
+  MiniIcon,
+  pairRows,
+} from "./ui-primitives";
 
 interface EngineSwitcherProps {
   readonly open: boolean;
@@ -38,34 +48,7 @@ interface SwitcherRow {
   readonly state: EngineChoiceState;
 }
 
-const STATE_TEXT: Readonly<Record<EngineChoiceState, string>> = {
-  ready: "已就绪",
-  pending: "待检测",
-  checking: "检查中",
-  auth_unavailable: "需登录",
-  untrusted: "未通过信任",
-  probe_failed: "探测失败",
-};
-
-const STATE_GLYPH: Readonly<Record<EngineChoiceState, string>> = {
-  ready: "✓",
-  pending: "○",
-  checking: "⋯",
-  auth_unavailable: "!",
-  untrusted: "■",
-  probe_failed: "×",
-};
-
-const STATE_TONE: Readonly<Record<EngineChoiceState, string>> = {
-  ready: "text-positive",
-  pending: "text-ink-dim",
-  checking: "text-accent",
-  auth_unavailable: "text-warn",
-  untrusted: "text-danger",
-  probe_failed: "text-danger",
-};
-
-const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
+const SWITCHER_HINTS: Readonly<Partial<Record<EngineChoiceState, string>>> = {
   ready: "确认应用后，将使用这个驱动引擎。",
   pending: "已排队，将在当前检查完成后开始。",
   checking: "正在检查本机连接和授权状态……",
@@ -75,11 +58,6 @@ const STATE_HINT: Readonly<Record<EngineChoiceState, string>> = {
 };
 
 const MAX_PARALLEL_PROBES = 2;
-const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
-// Explicit basis-0 keeps both cells of a two-column row strictly equal regardless of content.
-const GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
-// Matches the card box so the odd trailing cell shares the two-column width exactly.
-const GRID_PLACEHOLDER = "min-h-[64px] min-w-0 rounded-(--radius-sm) border border-edge-strong px-2 py-2";
 const CARD_BOX = ONBOARDING_CONTENT;
 
 const BLOCKED_STATE: Readonly<Record<EngineChoiceState, boolean>> = {
@@ -115,12 +93,6 @@ function rowsFromDiscovery(discovery: AgentsHubDiscoveryView): SwitcherRow[] {
     rows.push({ entry, runtime: null, state: "probe_failed" });
   }
   return rows.sort((a, b) => enginePriority(a.entry) - enginePriority(b.entry));
-}
-
-function pairRows<T>(items: readonly T[]): T[][] {
-  const rows: T[][] = [];
-  for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
-  return rows;
 }
 
 function failureState(error: unknown): EngineChoiceState {
@@ -297,7 +269,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
       onPress={() => {
         if (activeClient !== null) void scan(activeClient);
       }}
-      class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) px-2 py-1 hover:bg-surface-hover ${focusRing}`}
+      class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
     >
       <MiniIcon name="scan" />
       <Text class="text-(length:--text-label) text-ink-dim">重新扫描</Text>
@@ -306,8 +278,9 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
 
   const card = (row: SwitcherRow) => {
     const selected = selectedEntry() === row.entry;
-    const status = STATE_TEXT[row.state];
-    const tone = STATE_TONE[row.state];
+    const display = engineStateDisplay(row.state, SWITCHER_HINTS);
+    const status = display.text;
+    const tone = display.tone;
     const protocol = agentByEntry(row.entry)?.transportLabel ?? "";
     const current = props.currentEngineId === row.entry;
     return (
@@ -320,12 +293,12 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
         disabled={applying()}
         onPress={() => selectRow(row)}
         style={GRID_CELL}
-        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${focusRing} ${
+        class={`min-h-[64px] min-w-0 flex-col justify-center gap-1 rounded-(--radius-sm) border px-2 py-2 ${FOCUS_RING} ${
           selected ? "border-accent bg-bubble" : "border-edge-strong bg-surface-raised"
         }`}
       >
         <View class="min-w-0 flex-row items-center gap-1.5">
-          <EngineBadgeMark entry={row.entry} size={20} tone={selected ? "accent" : "ink-dim"} />
+          <EngineBadgeMark entry={row.entry} icon={engineIcon(row.entry)} size={20} tone={selected ? "accent" : "ink-dim"} />
           <Text
             testID={`engine-switcher-name-${row.entry}`}
             style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
@@ -368,7 +341,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
             ) : (
               <>
                 <DecorativeGlyph
-                  glyph={STATE_GLYPH[row.state]}
+                  glyph={display.glyph}
                   class={`text-(length:--text-label) font-semibold ${tone}`}
                 />
                 <Text class={`text-(length:--text-label) font-semibold ${tone}`}>{status}</Text>
@@ -416,7 +389,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
       style={inCard ? GRID_CELL : undefined}
       class={`${
         inCard ? "min-h-[64px] min-w-0 gap-1 px-2" : "min-h-10 w-full gap-2 px-3"
-      } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${focusRing}`}
+      } flex-row items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong bg-surface-raised py-2 hover:bg-surface-hover ${FOCUS_RING}`}
     >
       {inCard ? null : <MiniIcon name="catalog" />}
       <Text
@@ -442,7 +415,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
           accessibilityLabel={`${item.name}，${item.transportLabel}`}
           class="flex-row items-start gap-2 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-2"
         >
-          <EngineBadgeMark entry={item.entry} size={20} />
+          <EngineBadgeMark entry={item.entry} icon={engineIcon(item.entry)} size={20} />
           <View class="min-w-0 flex-1 gap-0.5">
             <Text
               style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
@@ -504,7 +477,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                 hitSlop={5}
                 accessibilityLabel={COPY_COMMAND_ACCESSIBLE_LABEL}
                 onPress={() => copyRecovery(row.entry, command)}
-                class={`min-h-8 flex-row items-center justify-center gap-1 rounded-(--radius-xs) px-2.5 py-1 hover:bg-surface-hover ${focusRing}`}
+                class={`min-h-8 flex-row items-center justify-center gap-1 rounded-(--radius-xs) px-2.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
               >
                 <MiniIcon name="copy" tone={feedback === "copied" ? "ink" : "ink-dim"} />
                 <Text class={`text-(length:--text-label) ${feedback === "copied" ? "text-positive" : "text-ink"}`}>
@@ -527,7 +500,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
           testID={`engine-switcher-recheck-${row.entry}`}
           accessibilityLabel={`重新检查 ${agentName(row.entry)}`}
           onPress={() => recheck(row)}
-          class={`min-h-9 self-start flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) border border-edge-strong bg-surface-raised px-3 py-1 hover:bg-surface-hover ${focusRing}`}
+          class={`min-h-9 self-start flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) border border-edge-strong bg-surface-raised px-3 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
         >
           <MiniIcon name="scan" tone="ink" />
           <Text class="text-(length:--text-label) font-semibold text-ink">重新检查</Text>
@@ -538,10 +511,11 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
 
   const selectedDetail = (row: SwitcherRow) => {
     const protocol = agentByEntry(row.entry)?.transportLabel ?? "";
+    const display = engineStateDisplay(row.state, SWITCHER_HINTS);
     return (
       <View testID="engine-switcher-detail" class="gap-1.5">
         <View class="min-w-0 flex-row items-center gap-2">
-          <EngineBadgeMark entry={row.entry} size={20} tone="accent" />
+          <EngineBadgeMark entry={row.entry} icon={engineIcon(row.entry)} size={20} tone="accent" />
           <Text
             testID={`engine-switcher-detail-name-${row.entry}`}
             class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
@@ -562,7 +536,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
           {protocol.length > 0 ? <View class="self-stretch w-px shrink-0 bg-edge-strong" /> : null}
           <View
             testID={`engine-switcher-detail-state-${row.entry}`}
-            accessibilityLabel={STATE_TEXT[row.state]}
+            accessibilityLabel={display.text}
             class="shrink-0 flex-row items-center gap-1"
           >
             {row.state === "ready" ? (
@@ -574,17 +548,17 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
             ) : (
               <>
                 <DecorativeGlyph
-                  glyph={STATE_GLYPH[row.state]}
-                  class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}
+                  glyph={display.glyph}
+                  class={`text-(length:--text-label) font-semibold ${display.tone}`}
                 />
-                <Text class={`text-(length:--text-label) font-semibold ${STATE_TONE[row.state]}`}>
-                  {STATE_TEXT[row.state]}
+                <Text class={`text-(length:--text-label) font-semibold ${display.tone}`}>
+                  {display.text}
                 </Text>
               </>
             )}
           </View>
         </View>
-        <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">{STATE_HINT[row.state]}</Text>
+        <Text class="text-(length:--text-label) leading-[1.5] text-ink-dim">{display.hint}</Text>
       </View>
     );
   };
@@ -675,7 +649,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                   testID="engine-switcher-back"
                   accessibilityLabel="返回设置"
                   onPress={props.onCancel}
-                  class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-xs) border border-edge bg-surface-raised px-3 py-1 hover:bg-surface-hover ${focusRing}`}
+                  class={`min-h-9 shrink-0 items-center justify-center rounded-(--radius-xs) border border-edge bg-surface-raised px-3 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
                 >
                   <View class="flex-row items-center gap-1">
                     <DecorativeGlyph glyph="‹" class="text-(length:--text-label) text-ink-dim" />
@@ -733,7 +707,7 @@ export function EngineSwitcher(props: EngineSwitcherProps) {
                   accessibilityLabel="确认应用驱动引擎"
                   disabled={applyDisabled()}
                   onPress={applySelected}
-                  class={`min-h-10 w-full items-center justify-center rounded-(--radius-xs) px-4 py-2 ${focusRing} ${
+                  class={`min-h-10 w-full items-center justify-center rounded-(--radius-xs) px-4 py-2 ${FOCUS_RING} ${
                     applyDisabled()
                       ? "border border-edge-strong bg-surface-hover"
                       : "bg-accent"

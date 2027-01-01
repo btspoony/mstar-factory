@@ -43,3 +43,7 @@ Owner decisions `OD-001`..`OD-006` settled the desktop UI craft direction on 202
 - On 2027-01-02 at HEAD `99dcaf87`, the three implementation tracks completed and merged: PR #155 (`feat/ui-t1-deps-design-os-onboarding`), PR #156 (`feat/ui-t3-secondary-unified-settings`), and PR #157 (`feat/ui-t2-workbench-shell-canvas`).
 - `apps/desktop/src/components/ui-primitives.tsx` is the shared UI primitive boundary: it imports only `nsh` and `nsh/base` plus pure TypeScript, with zero backend, IPC, store or hub imports.
 - Ruling 5 (`pr_merge_signoff_delegated: denied`) remains explicitly intact: this wave granted no self-merge delegation.
+
+## Revision Notes
+
+- 2027-01-02: Dark `ink-faint` moved from `#767c8a` to `#858b9a` to satisfy WCAG AA 4.5:1 contrast on every dark surface. This supersedes ruling 2's "All 20 ... dark values stay unchanged" only for dark `ink-faint`; the other 19 dark color tokens remain unchanged.

@@ -3,7 +3,7 @@
  * probing of externally installed agentic runtimes; no credential is read or stored here.
  */
 import { AgentsHub } from "agents-hub";
-import type { DoctorReportView, RuntimeSummaryView, RuntimeView, TrustFailureReason } from "agents-hub";
+import type { DoctorReportView, HarnessIconView, RuntimeSummaryView, RuntimeView, TrustFailureReason } from "agents-hub";
 import type { ExternalBrainCatalogTier } from "../../../packages/hub/src/external-brain-port.ts";
 import { AGENT_CATALOG, POPULAR_AGENTS, agentName } from "./agents-hub-catalog";
 import type {
@@ -60,10 +60,55 @@ const PHASE_TITLE: Readonly<Record<Phase, string>> = {
   "auth-unavailable": "宿主认证不可用", "probe-failed": "驱动引擎探测失败",
 };
 
-const ENGINE_STATUS: Readonly<Record<EngineState, string>> = {
+export const ENGINE_STATUS: Readonly<Record<EngineState, string>> = {
   ready: "已就绪", pending: "待检测", checking: "检查中",
   auth_unavailable: "需登录", untrusted: "未通过信任", probe_failed: "探测失败",
 };
+
+const ENGINE_STATUS_GLYPH: Readonly<Record<EngineState, string>> = {
+  ready: "✓", pending: "○", checking: "⋯",
+  auth_unavailable: "!", untrusted: "■", probe_failed: "×",
+};
+
+const ENGINE_STATUS_TONE: Readonly<Record<EngineState, string>> = {
+  ready: "text-positive", pending: "text-ink-dim", checking: "text-accent",
+  auth_unavailable: "text-warn", untrusted: "text-danger", probe_failed: "text-danger",
+};
+
+const ENGINE_STATUS_HINT: Readonly<Record<EngineState, string>> = {
+  ready: "保存成功后，下次启动将直接进入工厂。",
+  pending: "已排队，将在当前检查完成后开始。",
+  checking: "正在检查本机连接和授权状态……",
+  auth_unavailable: "在终端完成登录后重新检查。",
+  untrusted: "在终端核对入口来源和文件权限后重新检查。",
+  probe_failed: "暂时无法确认运行状态，请检查后可重新检查。",
+};
+
+export function engineStateDisplay(
+  state: EngineChoiceState,
+  hints?: Partial<Record<EngineChoiceState, string>>,
+): { readonly glyph: string; readonly tone: string; readonly text: string; readonly hint: string } {
+  return {
+    glyph: ENGINE_STATUS_GLYPH[state],
+    tone: ENGINE_STATUS_TONE[state],
+    text: ENGINE_STATUS[state],
+    hint: hints?.[state] ?? ENGINE_STATUS_HINT[state],
+  };
+}
+
+function monogram(name: string): string {
+  const words = name.match(/[A-Za-z0-9]+/g) ?? [];
+  const first = words[0] ?? "?";
+  return (words.length >= 2 ? first[0] + words[1][0] : first.slice(0, 2)).toUpperCase();
+}
+
+/** Official agents-hub icon, or a deterministic monogram when the harness ships none. */
+export function engineIcon(entry: string): HarnessIconView {
+  const name = agentName(entry);
+  const icon = AgentsHub.harnessIconOrFallback(entry, name);
+  if (icon.kind === "official" && icon.paths.length > 0) return icon;
+  return { ...icon, initials: icon.initials?.trim() || monogram(name) };
+}
 
 const needsAttentionState = (state: EngineState): boolean =>
   state === "auth_unavailable" || state === "untrusted" || state === "probe_failed";
