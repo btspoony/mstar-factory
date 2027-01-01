@@ -48,10 +48,6 @@ type AcquireLeaseRequest =
       readonly ttlMs: number;
     };
 
-/**
- * The store returns `Record<string, unknown>`. These row shapes are fixed by this module's
- * own SQL, so each read is asserted once and every field use stays typed.
- */
 interface LeaseRow {
   readonly lease_id: string;
   readonly kind: LeaseKind;
@@ -145,7 +141,6 @@ export async function openLeaseDb(stateDir: string, open: StoreOpener): Promise<
   const db: LeaseDb = { path, connection, close: () => connection.close() };
   connection.exec(FACTORY_REGISTRY_SCHEMA);
   try {
-    // After the create: a registry that predates `seq` exists already, so the create was a no-op.
     migrateFactoryRegistry(db);
   } catch (cause) {
     // The caller gets no handle, so it cannot close this connection itself.
@@ -154,7 +149,6 @@ export async function openLeaseDb(stateDir: string, open: StoreOpener): Promise<
   }
   connection.exec(FOREMAN_ARCHIVE_SCHEMA);
   try {
-    // After the create: a pre-`human` Archive exists already, so the create was a no-op.
     migrateForemanArchive(db);
   } catch (cause) {
     connection.close();
@@ -309,8 +303,8 @@ export function acquireLease(db: LeaseDb, req: AcquireLeaseRequest): Result<Leas
 
 /**
  * Shortcut: release expires the row instead of deleting it, so `MAX(epoch) + 1` never
- * reuses a value and released ids read as absent. Dead rows need a cleanup pass once
- * the Hub runs long enough to care.
+ * reuses a value and released ids read as absent.
+ * upgrade: add a cleanup pass once the Hub runs long enough to care.
  */
 export function releaseLease(db: LeaseDb, leaseId: string): Result<void> {
   const { changes } = db.connection

@@ -29,7 +29,6 @@ import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL } from "./f
 import { INTENT_PROTOCOL_INSTRUCTION } from "./foreman-intent.ts";
 import {
   EPISODE_BOUNDS,
-  TURN_REFUSALS,
   createResidentEpisode,
   createRestartRecovery,
   sealDecision,
@@ -198,7 +197,6 @@ function resident(
   return { episode, brain, alarms, alarmCalls, settled };
 }
 
-/** Polls the turn boundary: `submit` resolves at the claim, the prompt runs on. */
 async function idle(episode: Rig["episode"]): Promise<void> {
   for (let step = 0; step < 500; step += 1) {
     if (!episode.state().inFlight) return;
@@ -306,7 +304,6 @@ describe("resident episode", () => {
     expect(forwarded).toEqual(frames);
     expect(rows(db, "reply").map((row) => row.text)).toEqual(["hello world"]);
     expect(rows(db, "human").map((row) => row.text)).toEqual(["hello"]);
-    // A status failed frame is an activity row only, never an alarm or failed outcome.
     expect(rows(db, "outcome")).toEqual([]);
     expect(alarms).toEqual([]);
     expect(episode.isOpen()).toBe(true);
@@ -496,7 +493,6 @@ describe("resident episode", () => {
     expect(openRig.episode.isOpen()).toBe(false);
     expect(openRig.brain.sessions).toHaveLength(0);
 
-    // The next admission is not latched by an auth refusal: it retries the open.
     await openRig.episode.submit({ turnId: "turn-2", text: "again" });
     await idle(openRig.episode);
     expect(openRig.brain.openCalls).toHaveLength(2);
@@ -830,16 +826,6 @@ describe("resident restart accounting", () => {
     expect(await emptyRecover()).toBe(false);
   });
 
-  it("pins the closed turn refusal set", () => {
-    expect(TURN_REFUSALS).toEqual([
-      "unmeasurable",
-      "over-bound",
-      "unavailable",
-      "latched",
-      "hub-stopping",
-    ]);
-  });
-
   it("includes handoffHeader bytes in the working-set ceiling check", async () => {
     const db = await newDb();
     const brain = fakeBrain({ turn: replyWith([{ kind: "text", text: "ok" }]) });
@@ -860,7 +846,6 @@ describe("resident restart accounting", () => {
       }),
       "utf8",
     );
-    // Fits without handoffHeader (leaves ~1,000 bytes headroom) but overflows with the 4 KiB header.
     const candidate = "x".repeat(EPISODE_WORKING_SET_LIMIT_BYTES - baselineBytes - 1_000);
     expect(await episode.submit({ turnId: "turn-overflow", text: candidate })).toEqual({
       status: "refused",

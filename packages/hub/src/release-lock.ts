@@ -1,17 +1,14 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-/** The one app-level release lock shipped beside this module. */
 const RELEASE_LOCK = new URL("./release-lock.json", import.meta.url);
 
-/** The one version one application release ships: the app itself. */
 interface AppReleaseLock {
   readonly appVersion: string;
 }
 
 const LOCK_KEYS = ["appVersion"] as const;
 
-/** `x.y.z` with an optional prerelease: the only spelling a version may carry. */
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 function invalid(source: string, detail: string): Error {

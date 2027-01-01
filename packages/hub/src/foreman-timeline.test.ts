@@ -115,7 +115,6 @@ describe("foreman timeline projection", () => {
 
     const sentinel = `sk-${"a".repeat(20)}`;
     const sanitized = redact(sentinel);
-    // The fixture is credential-shaped rather than an already-sanitized literal.
     expect(sanitized).not.toBe(sentinel);
     const projectedRedacted = await project([["reply", sanitized]]);
     expect(projectedRedacted).toEqual({
@@ -172,7 +171,6 @@ describe("foreman timeline projection", () => {
       ],
     });
 
-    // An unreadable alarm is refused; a confirmed absence never claims an alarm.
     expect(await project([["outcome", OUTCOME_CARRIER_UNAVAILABLE]])).toEqual({
       ok: false,
       reason: "carrier-outcome-unavailable",
@@ -239,10 +237,10 @@ describe("foreman timeline projection", () => {
     });
 
     for (const occurredAt of [
-      "2026-02-30T09:41:00.000Z", // no 30 February
-      "2026-13-05T09:41:00.000Z", // month 13
-      "2026-12-05T25:41:00.000Z", // hour 25
-      "2025-02-29T09:41:00Z", // 29 February outside a leap year
+      "2026-02-30T09:41:00.000Z",
+      "2026-13-05T09:41:00.000Z",
+      "2026-12-05T25:41:00.000Z",
+      "2025-02-29T09:41:00Z",
     ]) {
       expect(await project([["event", EVENT_TEXT, occurredAt]]), occurredAt).toEqual({
         ok: false,
@@ -251,10 +249,8 @@ describe("foreman timeline projection", () => {
       });
     }
 
-    // The same shape on a real leap day still projects.
     expect((await project([["event", EVENT_TEXT, "2024-02-29T09:41:00Z"]])).ok).toBe(true);
 
-    // The first refusing row is named by sequence alone.
     expect(
       await project([
         ["event", "cell.ready → episode started"],

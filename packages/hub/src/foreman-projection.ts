@@ -31,7 +31,6 @@ export function isInstant(iso: string): boolean {
   return Number(day) >= 1 && Number(day) <= (days ?? 0);
 }
 
-/** The day count of `month`, or `undefined` when the month itself is out of range. */
 function monthDays(year: number, month: number): number | undefined {
   if (month === 2 && ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0)) return 29;
   return MONTH_DAYS[month - 1];

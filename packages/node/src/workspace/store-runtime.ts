@@ -11,6 +11,7 @@ export type {
 // shortcut: the engine here is Node's, because `mstar-store` is reachable only through a static
 // `import` that this module's Node-hosted typecheck and tests cannot resolve; selecting the host
 // engine needs the contract in a Node-free module (plan 52, task-1 report §Split).
+// upgrade: select the host engine once the contract lives in a Node-free module.
 export function openStore(
   path: string,
   options?: { readonly readOnly?: boolean; readonly timeoutMs?: number },

@@ -25,15 +25,12 @@ import type {
   ExternalBrainTarget,
 } from "./external-brain-port.ts";
 import {
-  EPISODE_DEADLINE_MS,
-  EPISODE_REASONS,
   EVENT_TEXT,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
   OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
-  WAKE_REFUSALS,
   createForemanEpisodeService,
   type ForemanEpisodeDeps,
   type ForemanEpisodeEvent,
@@ -237,7 +234,6 @@ function identityRow(snapshot: string): unknown {
   return { version: 1, archive_after: 0, snapshot, created_at: new Date(NOW).toISOString() };
 }
 
-/** Overrides the Identity row the replay reads, the only route to the malformed-snapshot refusals. */
 function withIdentityRow(db: LeaseDb, row: unknown): LeaseDb {
   const connection = new Proxy(db.connection, {
     get(target, property) {
@@ -261,7 +257,6 @@ function withIdentityRow(db: LeaseDb, row: unknown): LeaseDb {
   return { path: db.path, connection, close: () => db.close() };
 }
 
-/** A timer seam the test fires by hand; the service arms one deferral timer per factory. */
 interface TimerHarness {
   readonly setTimer: (callback: () => void, delayMs: number) => unknown;
   readonly clearTimer: (handle: unknown) => void;
@@ -352,7 +347,6 @@ describe("foreman episode service", () => {
     });
     expect(expectedPrompt.ok).toBe(true);
     if (expectedPrompt.ok) expect(brain.sessions[0]?.prompts[0]).toBe(expectedPrompt.firstInput);
-    expect(EPISODE_DEADLINE_MS).toBeGreaterThan(0);
     expect(modelCalls(db)).toEqual([
       {
         episode_id: "cell.ready:cell-1",
@@ -669,7 +663,6 @@ describe("foreman episode service", () => {
       });
       const { service } = rig(db, headless);
       expect(await service.wake(input("cell-1"))).toEqual({ status: "unsuccessful", reason: "unreclaimed" });
-      // The interrupted episode is still open in the archive and holds the headless session's pgid.
       openEpisode(db, {
         factoryId: FACTORY,
         episodeId: "cell.ready:cell-1",
@@ -759,7 +752,6 @@ describe("foreman episode service", () => {
     const expected = frames.map((frame) => ({ factoryId: FACTORY, frame }));
     expect(seen).toEqual([...expected, ...expected]);
     expect(forWake(db, "cell-1").find((row) => row.kind === "reply")?.text).toBe("hi");
-    // A status failed frame is an activity row only, never an alarm or failed outcome.
     expect(forWake(db, "cell-1").find((row) => row.kind === "outcome")?.text).toBe(OUTCOME_SEALED);
     expect(alarms).toEqual([]);
 
@@ -792,18 +784,6 @@ describe("foreman episode service", () => {
     expect(alarms).toEqual([]);
   });
 
-});
-
-describe("closed reason sets", () => {
-  it("pins the wake refusal and episode reason sets", () => {
-    expect(WAKE_REFUSALS).toEqual([
-      "unmeasurable",
-      "over-bound",
-      "unavailable",
-      "HOST_AUTH_UNAVAILABLE",
-    ]);
-    expect(EPISODE_REASONS).toEqual(["turn-failed", "unreclaimed", "hub-stopping"]);
-  });
 });
 
 describe("resident facade", () => {

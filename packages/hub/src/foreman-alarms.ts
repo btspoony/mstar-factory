@@ -33,7 +33,6 @@ interface AlarmRow {
   readonly acknowledged_at: string | null;
 }
 
-/** Module-local suffix so two alarms recorded in the same millisecond stay distinct. */
 let counter = 0;
 
 function toAlarm(row: AlarmRow): ForemanAlarm {

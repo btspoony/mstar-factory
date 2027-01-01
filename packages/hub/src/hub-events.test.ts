@@ -116,9 +116,7 @@ describe("hub event schema and inbox", () => {
       expect(claimed?.claimExpiresAt).toBe(8_000);
       expect(claimed?.status).toBe("claimed");
 
-      // Wrong token cannot complete the claimed row.
       expect(completeInboxEvent(db, a2.eventId, "wrong-token", 3_500)).toBe(false);
-      // Matching token transitions claimed -> done once.
       expect(completeInboxEvent(db, a2.eventId, claimed!.claimToken!, 4_000)).toBe(true);
       expect(completeInboxEvent(db, a2.eventId, claimed!.claimToken!, 4_500)).toBe(false);
 
@@ -135,10 +133,8 @@ describe("hub event schema and inbox", () => {
       const c1 = claimNextInboxEvent(db, { now: 1_000, leaseMs: 500, maxAttempts: 2 });
       expect(c1?.attempts).toBe(1);
 
-      // Still leased at t=1499.
       expect(claimNextInboxEvent(db, { now: 1_499, leaseMs: 500, maxAttempts: 2 })).toBeNull();
 
-      // Restart recovery resets expired row to pending.
       expect(reclaimExpiredInboxClaims(db, 1_500, 2)).toBe(1);
       expect(listInboxEvents(db)[0]).toMatchObject({
         eventId: evt.eventId,
@@ -148,15 +144,12 @@ describe("hub event schema and inbox", () => {
         attempts: 1,
       });
 
-      // Second claim uses attempt 2.
       const c2 = claimNextInboxEvent(db, { now: 2_000, leaseMs: 500, maxAttempts: 2 });
       expect(c2?.attempts).toBe(2);
 
-      // Stale token from c1 cannot complete or fail c2.
       expect(completeInboxEvent(db, evt.eventId, c1!.claimToken!, 2_100)).toBe(false);
       expect(failInboxEvent(db, evt.eventId, c1!.claimToken!, { error: "stale", maxAttempts: 2 })).toBeNull();
 
-      // Once c2 expires with attempts >= maxAttempts, recovery marks it dead.
       expect(reclaimExpiredInboxClaims(db, 2_500, 2)).toBe(1);
       expect(listInboxEvents(db)[0]).toMatchObject({
         eventId: evt.eventId,
@@ -172,11 +165,9 @@ describe("hub event schema and inbox", () => {
       const healthy = event(db, { dedupeKey: "healthy", eventType: "job", now: 1_000 });
       const poison = event(db, { dedupeKey: "poison", eventType: "job", now: 1_100 });
 
-      // Newest eligible event (the poison) is claimed first.
       const c1 = claimNextInboxEvent(db, { now: 1_000, leaseMs: 100, maxAttempts: 1 });
       expect(c1?.eventId).toBe(poison.eventId);
 
-      // Next claim retires expired poison event (attempts=1 >= maxAttempts=1) and claims healthy.
       const c2 = claimNextInboxEvent(db, { now: 1_200, leaseMs: 100, maxAttempts: 1 });
       expect(c2?.eventId).toBe(healthy.eventId);
       expect(listInboxEvents(db, { status: "dead" }).map((e) => e.eventId)).toEqual([poison.eventId]);
@@ -252,7 +243,6 @@ describe("hub event schema and inbox", () => {
       enqueue(db, { dedupeKey: "f2-l2", factoryId: "factory-2", eventType: "e", tier: "L2", now: 3_000 });
 
       expect(listInboxEvents(db, { factoryId: "factory-1", tier: "L2" })).toHaveLength(1);
-      // A limit selects the newest window and keeps chronological order inside it.
       expect(listInboxEvents(db, { limit: 2 }).map((row) => row.dedupeKey)).toEqual([
         "f1-l2",
         "f2-l2",
@@ -420,7 +410,6 @@ describe("hub outbox and L2 invariants", () => {
     withDb((db) => {
       const exact450Emoji = "🚀".repeat(L2_MAX_CHARS);
       const over451Emoji = "🚀".repeat(L2_MAX_CHARS + 1);
-      // Verify surrogate pair length > 450 while code-point length === 450.
       expect(exact450Emoji.length).toBe(L2_MAX_CHARS * 2);
 
       const ok = appendOutboxCard(db, {
@@ -487,7 +476,6 @@ describe("hub outbox and L2 invariants", () => {
       expect(lastPage.map((card) => card.cardId)).toEqual(["cursor-5"]);
       expect(readOutboxFromCursor(db, lastPage[0]!.seq, 2)).toEqual([]);
 
-      // listUnacknowledgedOutboxCards keeps the latest window, oldest-first within it.
       expect(listUnacknowledgedOutboxCards(db, 2).map((card) => card.cardId)).toEqual([
         "cursor-4",
         "cursor-5",
@@ -528,7 +516,6 @@ describe("hub outbox and L2 invariants", () => {
       });
     });
 
-    // Legacy table without bundle_id: ensureHubEventSchema migrates and is idempotent.
     const legacy = openStore(":memory:");
     const legacyDb: LeaseDb = { path: ":memory:", connection: legacy, close: () => legacy.close() };
     try {
@@ -604,7 +591,6 @@ describe("zero-LLM attention gate", () => {
     });
     const ingest = (overrides: IngestInput) => gate.ingest({ ...base, ...overrides });
 
-    // Churn events (title, spinner, heartbeat, ANSI spinner text) stay L0 and coalesce in cooldown.
     const churnCases: readonly [IngestInput, "projected" | "coalesced"][] = [
       [{ nodeKey: "w-1", source: "pty", eventType: "terminal.title", summary: "⠋ building" }, "projected"],
       [{ nodeKey: "w-1", source: "pty", eventType: "output", text: "\u001b[2K⠙" }, "coalesced"],
@@ -618,23 +604,19 @@ describe("zero-LLM attention gate", () => {
     expect(canvasEvents).toHaveLength(1);
     expect(inboxEvents).toHaveLength(0);
 
-    // L1 feed event & coalesced duplicate.
     ingest({ eventType: "task.completed", summary: "Unit tests passed" });
     expect(ingest({ eventType: "task.completed", summary: "Unit tests passed" }).disposition).toBe(
       "coalesced",
     );
 
-    // L2 interrupt event.
     ingest({
       cardId: "card-auth-1",
       eventType: "approval.required",
       summary: "Deploy confirmation needed",
     });
 
-    // QC W-1: hub.inbox must NOT fire during ingest() before flush().
     expect(inboxEvents).toHaveLength(0);
 
-    // Rejected L2 card in no-DB mode must NOT enter l2Interrupts or emit hub.outbox.
     ingest({
       cardId: "card-nodb-rejected",
       eventType: "decision.required",
@@ -657,13 +639,11 @@ describe("zero-LLM attention gate", () => {
     expect(inboxEvents).toHaveLength(2);
     expect(outboxEvents).toEqual([{ seq: 1, cardId: "card-auth-1", tier: "L2" }]);
 
-    // After flush, identical L1 event inside cooldownMs is suppressed.
     nowMs += 1_000;
     expect(ingest({ eventType: "task.completed", summary: "Unit tests passed" }).disposition).toBe(
       "suppressed",
     );
 
-    // After cooldown expires, identical L1 event queues again.
     nowMs += 5_000;
     expect(ingest({ eventType: "task.completed", summary: "Unit tests passed" }).disposition).toBe(
       "queued",
@@ -694,7 +674,6 @@ describe("zero-LLM attention gate", () => {
       now: () => nowMs,
     });
 
-    // Before db is mounted, flush remains pure in-memory without throwing.
     gate.ingest({
       sessionKey: "s-pre",
       factoryId: "f-pre",
@@ -732,7 +711,6 @@ describe("zero-LLM attention gate", () => {
 
       const flushed = gate.flush(nowMs + 1_000);
       expect(flushed.l1Feed).toHaveLength(1);
-      // Rejected card must NOT enter l2Interrupts or emit hub.outbox.
       expect(flushed.l2Interrupts.map((item) => item.cardId)).toEqual(["card-persist-1"]);
 
       const inboxRows = listInboxEvents(db);
@@ -842,7 +820,6 @@ describe("single per-session scheduler", () => {
       return "b1";
     });
 
-    // Wait one tick so a1 and b1 enter execution.
     await Promise.resolve();
     await Promise.resolve();
 

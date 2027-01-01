@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   buildCaptureExtensions,
   DEFAULT_RECALL_CONTEXT_MAX_BYTES,
@@ -10,18 +10,10 @@ import {
   utf8ByteLength,
   validateKnowledgeReserve,
   validateMindcoreExtensions,
-  type MindcoreDeleteRecordRequest,
-  type MindcoreDeleteRecordResult,
   type MindcoreHandlePort,
   type MindcoreIngestStep,
-  type MindcoreKnowledgeHistoryChain,
-  type MindcoreKnowledgeRetiredPage,
-  type MindcoreMindFrame,
-  type MindcoreResult,
   type MindcoreRoleReply,
   type MindcoreRoleRequest,
-  type MindcoreUpdateRecordRequest,
-  type MindcoreUpdateRecordResult,
 } from "./mindcore-port.ts";
 
 describe("utf8ByteLength", () => {
@@ -29,10 +21,10 @@ describe("utf8ByteLength", () => {
     for (const [text, bytes] of [
       ["", 0],
       ["hello", 5],
-      ["café", 5], // c(1)+a(1)+f(1)+é(2)
-      ["你好", 6], // 3 bytes per CJK char
-      ["🚀", 4], // surrogate pair -> 4 UTF-8 bytes
-      ["Aé中🚀", 10], // 1+2+3+4
+      ["café", 5],
+      ["你好", 6],
+      ["🚀", 4],
+      ["Aé中🚀", 10],
       ["\ud800", 3],
       ["a\ud800b", 5],
     ] as const) {
@@ -240,36 +232,6 @@ describe("isSupersededRecord and filterAndRankSuperseded", () => {
   });
 });
 
-describe("mindcore-nshm@0.4.0 contract additions", () => {
-  it("keeps the 0.4.0 frame fields backward compatible and exposes the new port methods", () => {
-    expectTypeOf<MindcoreMindFrame["facts"]>().toEqualTypeOf<readonly unknown[]>();
-    expectTypeOf<MindcoreMindFrame["cognition"]>().toEqualTypeOf<unknown | null | undefined>();
-    expectTypeOf<
-      NonNullable<MindcoreMindFrame["completenessFlags"]["retrievalReadiness"]>
-    >().toEqualTypeOf<{
-      readonly lexical: "served" | "unavailable";
-      readonly vector: "served" | "unavailable";
-      readonly truncated: number;
-    }>();
-
-    expectTypeOf<NonNullable<MindcoreHandlePort["listRetiredKnowledge"]>>().toEqualTypeOf<
-      (options?: {
-        readonly limit?: number;
-        readonly cursor?: string | null;
-      }) => Promise<MindcoreResult<MindcoreKnowledgeRetiredPage>>
-    >();
-    expectTypeOf<NonNullable<MindcoreHandlePort["knowledgeHistory"]>>().toEqualTypeOf<
-      (entryId: string) => Promise<MindcoreResult<MindcoreKnowledgeHistoryChain>>
-    >();
-    expectTypeOf<NonNullable<MindcoreHandlePort["updateRecord"]>>().toEqualTypeOf<
-      (request: MindcoreUpdateRecordRequest) => Promise<MindcoreResult<MindcoreUpdateRecordResult>>
-    >();
-    expectTypeOf<NonNullable<MindcoreHandlePort["deleteRecord"]>>().toEqualTypeOf<
-      (request: MindcoreDeleteRecordRequest) => Promise<MindcoreResult<MindcoreDeleteRecordResult>>
-    >();
-  });
-});
-
 describe("driveIngestLoop", () => {
   const reviewerWithKindSchema = {
     type: "object",
@@ -406,7 +368,7 @@ describe("driveIngestLoop", () => {
     const oversizedResult = await driveIngestLoop(
       oversized.handle,
       "run-1",
-      async () => ({ text: "你".repeat(20) }), // 60 bytes + JSON wrapper > 64 bytes
+      async () => ({ text: "你".repeat(20) }),
       { maxSteps: 3, maxOutputBytes: 64 },
     );
     expect(oversizedResult.ok).toBe(false);

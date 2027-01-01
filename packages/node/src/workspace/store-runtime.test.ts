@@ -19,7 +19,6 @@ function open(path: string, options?: { readOnly?: boolean; timeoutMs?: number }
   return store;
 }
 
-/** The SQLite error a refusal carries, as consumers' `isBusy` reads it. */
 function sqliteError(run: () => unknown): { code?: string; errcode?: number; errstr?: string } {
   try {
     run();
@@ -42,7 +41,6 @@ describe("openStore", () => {
     const reader = open(path, { readOnly: true });
     expect(reader.prepare("SELECT count(*) AS n FROM pairs").get()).toEqual({ n: 0 });
     expect(sqliteError(() => reader.exec("CREATE TABLE later (x)")).errcode).toBe(8);
-    // A read-only open never creates the file, so a missing one is refused rather than made.
     expect(sqliteError(() => open(`${path}.missing`, { readOnly: true })).errcode).toBe(14);
   });
 
