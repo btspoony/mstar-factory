@@ -72,11 +72,18 @@ spacing:
   8: 32px
 
 rounded:
-  xs: 8px
   sm: 12px
   md: 16px
-  lg: 22px
   full: 9999px
+
+scalars:
+  text-title: 18px
+  text-ui: 13px
+  radius-xs: 8px
+  radius-lg: 22px
+
+designSystem:
+  fixture: "design-system/tokens.fixture.json"
 
 components:
   button-primary:
@@ -240,10 +247,10 @@ The runtime scalar mapping (`title-18` → `text-title`, `ui-13` → `text-ui`, 
 
 ## Spacing & Layout
 
-Token values are defined in the frontmatter `spacing:` and `rounded:` maps and are identical to the
-light theme. The base unit is 4px. Radii: `xs` 8px compact controls (runtime `radius-xs`), `sm`
-12px larger controls and code blocks, `md` 16px cards and bubbles, `lg` 22px panel, `full` 9999px
-pills and round controls.
+Token values are defined in the frontmatter `spacing:`, `rounded:` and `scalars:` maps and are
+identical to the light theme. The base unit is 4px. Radii: `scalars.radius-xs` 8px compact controls
+(runtime `radius-xs`), `rounded.sm` 12px larger controls and code blocks, `rounded.md` 16px cards
+and bubbles, `scalars.radius-lg` 22px panel and `rounded.full` 9999px pills and round controls.
 
 `geometry` is identical to the light theme: `bodyTypography` references `copy-15`, `controlHeights`
 and `rowHeights` carry the `sm` / `md` / `lg` steps, and `tabHeight` is the pill-shaped scope-filter

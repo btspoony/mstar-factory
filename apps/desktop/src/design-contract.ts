@@ -19,6 +19,7 @@ interface DesignDoc {
   readonly colors: Readonly<Record<string, string>>;
   readonly typography: Readonly<Record<string, TypeToken>>;
   readonly rounded: Readonly<Record<string, string>>;
+  readonly scalars: Readonly<Record<string, string>>;
 }
 
 /** Semantic color token names shared by DESIGN `colors:` and `cssVars.light`/`dark`.
@@ -48,7 +49,7 @@ export const COLOR_TOKENS = [
 
 interface ScalarToken {
   readonly token: string;
-  readonly group: "typography" | "rounded";
+  readonly group: "typography" | "rounded" | "scalars";
   readonly name: string;
   readonly key?: "fontFamily" | "fontSize";
 }
@@ -56,11 +57,14 @@ interface ScalarToken {
 export const SCALAR_TOKENS: readonly ScalarToken[] = [
   { token: "font-sans", group: "typography", name: "copy-15", key: "fontFamily" },
   { token: "text-copy", group: "typography", name: "copy-15", key: "fontSize" },
+  { token: "text-title", group: "typography", name: "title-18", key: "fontSize" },
+  { token: "text-ui", group: "typography", name: "ui-13", key: "fontSize" },
   { token: "text-heading", group: "typography", name: "heading-15", key: "fontSize" },
   { token: "text-label", group: "typography", name: "label-12", key: "fontSize" },
+  { token: "radius-xs", group: "scalars", name: "radius-xs" },
   { token: "radius-sm", group: "rounded", name: "sm" },
   { token: "radius-md", group: "rounded", name: "md" },
-  { token: "radius-lg", group: "rounded", name: "lg" },
+  { token: "radius-lg", group: "scalars", name: "radius-lg" },
   { token: "radius-full", group: "rounded", name: "full" },
 ];
 
@@ -95,6 +99,7 @@ export function parseDesign(markdown: string): DesignDoc {
   const colors: Record<string, string> = {};
   const typography: Record<string, TypeToken> = {};
   const rounded: Record<string, string> = {};
+  const scalars: Record<string, string> = {};
   let section = "";
   let typeName = "";
   for (const line of front.split(/\r?\n/)) {
@@ -112,6 +117,7 @@ export function parseDesign(markdown: string): DesignDoc {
       const [, name, value] = match;
       if (section === "colors" && value) colors[name] = unquote(value);
       else if (section === "rounded" && value) rounded[name] = unquote(value);
+      else if (section === "scalars" && value) scalars[name] = unquote(value);
       else if (section === "typography") {
         typeName = name;
         typography[name] = {};
@@ -124,7 +130,13 @@ export function parseDesign(markdown: string): DesignDoc {
       typography[typeName] = { ...typography[typeName], [key]: unquote(value) };
     }
   }
-  return { colors, typography, rounded };
+  return { colors, typography, rounded, scalars };
+}
+
+function scalarValue(doc: DesignDoc, spec: ScalarToken): string | undefined {
+  if (spec.group === "rounded") return doc.rounded[spec.name];
+  if (spec.group === "scalars") return doc.scalars[spec.name];
+  return spec.key ? doc.typography[spec.name]?.[spec.key] : undefined;
 }
 
 export function checkDesignContract(input: ContractInput): ContractReport {
@@ -181,24 +193,14 @@ export function checkDesignContract(input: ContractInput): ContractReport {
   const themeScalars = theme.cssVars.theme ?? {};
   for (const spec of SCALAR_TOKENS) {
     tokens += 1;
-    const expected =
-      spec.group === "rounded"
-        ? designLight.rounded[spec.name]
-        : spec.key
-          ? designLight.typography[spec.name]?.[spec.key]
-          : undefined;
+    const expected = scalarValue(designLight, spec);
     const actual = themeScalars[spec.token];
     if (expected === undefined) {
       differences.push(`DESIGN.md token ${spec.group}.${spec.name} is missing`);
     } else if (String(actual ?? "") !== expected) {
       differences.push(`theme token ${spec.token} is ${actual ?? "missing"}, DESIGN has ${expected}`);
     }
-    const darkExpected =
-      spec.group === "rounded"
-        ? designDark.rounded[spec.name]
-        : spec.key
-          ? designDark.typography[spec.name]?.[spec.key]
-          : undefined;
+    const darkExpected = scalarValue(designDark, spec);
     if (darkExpected === undefined) {
       differences.push(`DESIGN.dark.md token ${spec.group}.${spec.name} is missing`);
     } else if (darkExpected !== expected) {

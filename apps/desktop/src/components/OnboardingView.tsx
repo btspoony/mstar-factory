@@ -352,7 +352,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         testID="onboarding-rescan"
         accessibilityLabel={action.label}
         onPress={action.run}
-        class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-sm) px-2 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
+        class={`min-h-9 shrink-0 flex-row items-center justify-center gap-1.5 rounded-(--radius-xs) px-2 py-1 hover:bg-surface-hover ${ONBOARDING_FOCUS}`}
       >
         <MiniIcon name="scan" />
         <Text class="text-(length:--text-label) text-ink-dim">{action.label}</Text>
@@ -466,8 +466,7 @@ export function OnboardingView(props: OnboardingViewProps) {
         <View class="min-w-0 flex-row items-center gap-1.5">
           <EngineBadgeMark entry={choice.id} size={20} tone={choice.selected ? "accent" : "ink-dim"} />
           <Text
-            style={{ fontSize: 14, letterSpacing: -0.2 }}
-            class={`min-w-0 flex-1 text-(length:--text-copy) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
+            class={`min-w-0 flex-1 text-(length:--text-ui) font-semibold ${choice.selected ? "text-accent" : "text-ink"}`}
           >
             {choice.label}
           </Text>
@@ -500,8 +499,7 @@ export function OnboardingView(props: OnboardingViewProps) {
       <View class="min-w-0 flex-row items-center gap-1.5">
         <EngineBadgeMark entry={item.id} size={20} />
         <Text
-          style={{ fontSize: 14, letterSpacing: -0.2 }}
-          class="min-w-0 flex-1 text-(length:--text-copy) font-semibold text-ink"
+          class="min-w-0 flex-1 text-(length:--text-ui) font-semibold text-ink"
         >
           {item.label}
         </Text>
@@ -663,7 +661,7 @@ export function OnboardingView(props: OnboardingViewProps) {
           <Text
             testID="onboarding-title"
             style={{ numberOfLines: 1, textOverflow: "ellipsis" }}
-            class="min-w-0 flex-1 text-(length:--text-heading) font-semibold text-ink"
+            class="min-w-0 flex-1 text-(length:--text-title) font-semibold text-ink"
           >
             {current().title}
           </Text>
