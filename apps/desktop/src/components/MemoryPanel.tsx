@@ -1,7 +1,8 @@
-import { Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { Text, View, signal } from "nsh";
+import { Button, Input } from "nsh/base";
 import type { MindcoreCandidateUiPort } from "../console-state-ports";
 import { stripMstarIntentBlock } from "../console-state-copy";
+import { DecorativeGlyph, SegmentedTabs, SettingsRow, SettingsSection } from "./ui-primitives";
 
 export interface MemoryPanelScope {
   readonly id: string;
@@ -40,6 +41,19 @@ export function memoryMcpStatusText(mcpBinaryAvailable?: boolean): string {
   if (mcpBinaryAvailable === true) return "mstar-factory-mind MCP：可用（stdio）";
   if (mcpBinaryAvailable === false) return "mstar-factory-mind MCP：未就绪";
   return "mstar-factory-mind MCP：状态未提供";
+}
+
+export function memoryNoticeText(
+  actionNotice: string | null | undefined,
+  detailMode?: boolean,
+): string | null {
+  if (actionNotice == null || actionNotice.trim() === "") return null;
+  const stripped = stripMstarIntentBlock(actionNotice);
+  if (detailMode === true) return stripped;
+  return stripped
+    .replace(/Mindcore/g, "偏好库")
+    .replace(/Herdr/g, "终端")
+    .replace(/MStar View/g, "在线预览");
 }
 
 export interface MemorySyncResult {
@@ -98,11 +112,25 @@ export async function syncKeptMemoryItem(
 
 const focusRing = "focus-visible:ring-2 focus-visible:ring-focus";
 
+type MemoryStatusFilter = "all" | "kept" | "pending";
+
+const STATUS_FILTER_OPTIONS: readonly {
+  readonly value: MemoryStatusFilter;
+  readonly label: string;
+  readonly testID: string;
+}[] = [
+  { value: "all", label: "全部", testID: "memory-filter-all" },
+  { value: "kept", label: "已生效", testID: "memory-filter-kept" },
+  { value: "pending", label: "待确认", testID: "memory-filter-pending" },
+];
+
 /**
  * Shared modular MemoryPanel reused by the 记忆与经验 module page and the
  * Canvas slide-over drawer. All data and callbacks are injected via props.
  */
 export function MemoryPanel(props: MemoryPanelProps) {
+  const query = signal("");
+  const statusFilter = signal<MemoryStatusFilter>("all");
   const inDrawer = () => props.inDrawer === true;
 
   const scopeTabs = (): readonly MemoryPanelScope[] => {
@@ -123,61 +151,96 @@ export function MemoryPanel(props: MemoryPanelProps) {
     return scope === "all" ? props.items : props.items.filter((item) => item.scopeId === scope);
   };
 
-  const pendingItems = () => scopedItems().filter((item) => item.status === "pending");
-  const keptItems = () => scopedItems().filter((item) => item.status === "kept");
+  const matchingItems = (): readonly MemoryPanelItem[] => {
+    const needle = query().trim().toLowerCase();
+    if (needle === "") return scopedItems();
+    return scopedItems().filter(
+      (item) =>
+        item.text.toLowerCase().includes(needle) ||
+        item.scopeLabel.toLowerCase().includes(needle),
+    );
+  };
+
+  const pendingItems = () =>
+    statusFilter() === "kept"
+      ? []
+      : matchingItems().filter((item) => item.status === "pending");
+  const scopePendingItems = () => scopedItems().filter((item) => item.status === "pending");
+  const keptItems = () =>
+    statusFilter() === "pending"
+      ? []
+      : matchingItems().filter((item) => item.status === "kept");
 
   const syncTargets = (item: MemoryPanelItem): readonly MemoryPanelScope[] =>
     props.scopes.filter(
       (scope) => scope.id !== "all" && scope.id !== item.scopeId && scope.isGlobal !== true,
     );
 
-  const noticeText = (): string | null => {
-    const raw = props.actionNotice;
-    if (raw == null || raw.trim() === "") return null;
-    return stripMstarIntentBlock(raw)
-      .replace(/Mindcore/g, "偏好库")
-      .replace(/Herdr/g, "终端")
-      .replace(/MStar View/g, "在线预览");
-  };
-
-  const sectionClass = `${inDrawer() ? "w-full" : "min-w-[280px] flex-1"} gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3`;
-
   return (
     <View
       testID={inDrawer() ? "memory-panel-drawer" : "memory-panel"}
-      class="gap-3"
+      class={inDrawer() ? "gap-3" : "w-full max-w-[920px] self-center gap-4"}
     >
-      <View
-        testID="memory-denoise-banner"
-        class="gap-1.5 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2.5"
-      >
-        <Text
-          testID="memory-denoise-hint"
-          class="text-(length:--text-label) font-semibold text-ink-dim"
-        >
-          已去噪：仅沉淀规矩/决定/纠偏
-        </Text>
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Text testID="memory-version-status" class="text-(length:--text-label) text-ink-faint">
-            {`${
-              props.detailMode === true ? "Mindcore 0.6.2" : "记忆底座 0.6.2"
-            }${
-              props.mindcoreLiveConnected === true
-                ? " · 实时已连接"
-                : props.mindcoreLiveConnected === false
-                  ? " · 暂未实时连接"
-                  : ""
-            }`}
+      {!inDrawer() ? (
+        <View class="gap-1 px-1">
+          <Text testID="memory-page-title" class="text-(length:--text-title) font-semibold text-ink">
+            记忆与经验
           </Text>
-          <Text testID="memory-mcp-status" class="text-(length:--text-label) text-ink-faint">
-            {memoryMcpStatusText(props.mcpBinaryAvailable)}
-          </Text>
-          <Text testID="memory-mcp-hint" class="text-(length:--text-label) text-ink-faint">
-            {props.mcpCommandHint !== undefined && props.mcpCommandHint.trim() !== ""
-              ? props.mcpCommandHint
-              : "stdio 接入命令未提供"}
+          <Text testID="memory-page-subtitle" class="text-(length:--text-label) text-ink-dim">
+            管理小星在每个项目中记住的偏好。
           </Text>
         </View>
+      ) : null}
+
+      {props.detailMode === true ? (
+        <View
+          testID="memory-denoise-banner"
+          class="gap-1.5 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2.5"
+        >
+          <Text
+            testID="memory-denoise-hint"
+            class="text-(length:--text-label) font-semibold text-ink-dim"
+          >
+            已去噪：仅沉淀规矩/决定/纠偏
+          </Text>
+          <View class="flex-row flex-wrap items-center gap-2">
+            <Text testID="memory-version-status" class="text-(length:--text-label) text-ink-faint">
+              {`Mindcore 0.6.2${
+                props.mindcoreLiveConnected === true
+                  ? " · 实时已连接"
+                  : props.mindcoreLiveConnected === false
+                    ? " · 暂未实时连接"
+                    : ""
+              }`}
+            </Text>
+            <Text testID="memory-mcp-status" class="text-(length:--text-label) text-ink-faint">
+              {memoryMcpStatusText(props.mcpBinaryAvailable)}
+            </Text>
+            <Text testID="memory-mcp-hint" class="text-(length:--text-label) text-ink-faint">
+              {props.mcpCommandHint !== undefined && props.mcpCommandHint.trim() !== ""
+                ? props.mcpCommandHint
+                : "stdio 接入命令未提供"}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Input
+          testID="memory-search-input"
+          accessibilityLabel="搜索偏好"
+          value={query()}
+          placeholder="搜索偏好…"
+          onChange={(event) => query.set(event.value)}
+          class={`min-h-9 min-w-[180px] flex-1 rounded-(--radius-xs) border border-edge-strong bg-code-bg px-2.5 py-1 text-(length:--text-label) text-ink ${focusRing}`}
+        />
+        <SegmentedTabs
+          options={STATUS_FILTER_OPTIONS}
+          value={statusFilter()}
+          onChange={(next: MemoryStatusFilter) => statusFilter.set(next)}
+          accessibilityLabel="偏好状态"
+          testID="memory-filter"
+        />
       </View>
 
       <View class="flex-row flex-wrap items-center justify-between gap-2">
@@ -211,99 +274,71 @@ export function MemoryPanel(props: MemoryPanelProps) {
         </View>
         <Button
           testID="memory-keep-all"
-          disabled={pendingItems().length === 0}
+          disabled={scopePendingItems().length === 0}
           onPress={() => props.onKeepAll(effectiveScopeId())}
           class={`min-h-8 items-center justify-center rounded-(--radius-sm) border px-3 py-1 disabled:opacity-40 ${focusRing} ${
-            pendingItems().length === 0 ? "border-edge bg-surface-raised" : "border-positive bg-bubble"
+            scopePendingItems().length === 0 ? "border-edge bg-surface-raised" : "border-positive bg-bubble"
           }`}
         >
           <Text
             class={`text-(length:--text-label) font-semibold ${
-              pendingItems().length === 0 ? "text-ink-dim" : "text-positive"
+              scopePendingItems().length === 0 ? "text-ink-dim" : "text-positive"
             }`}
           >
-            {`全部记住（${pendingItems().length}）`}
+            {`全部记住（${scopePendingItems().length}）`}
           </Text>
         </Button>
       </View>
 
-      {noticeText() !== null ? (
+      {memoryNoticeText(props.actionNotice, props.detailMode) !== null ? (
         <View
           testID="memory-panel-notice"
           class="rounded-(--radius-sm) border border-edge bg-bubble px-3 py-2"
         >
-          <Text class="text-(length:--text-label) text-accent">{noticeText()}</Text>
+          <Text class="text-(length:--text-label) text-accent">
+            {memoryNoticeText(props.actionNotice, props.detailMode)}
+          </Text>
         </View>
       ) : null}
 
-      <View class={`gap-3 ${inDrawer() ? "flex-col" : "flex-row flex-wrap items-start"}`}>
-        <View testID="memory-pending-section" class={sectionClass}>
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-(length:--text-copy) font-semibold text-ink">待确认候选</Text>
-            <View class="rounded-(--radius-full) border border-warn bg-surface px-2 py-0.5">
-              <Text class="text-(length:--text-label) text-warn">{String(pendingItems().length)}</Text>
-            </View>
-          </View>
-          {pendingItems().length === 0 ? (
-            <Text class="text-(length:--text-label) text-ink-faint">暂无待确认候选。</Text>
-          ) : (
-            pendingItems().map((item) => (
-              <View
-                testID={`memory-candidate-${item.id}`}
-                class="gap-2 rounded-(--radius-sm) border border-edge bg-code-bg p-2.5"
-              >
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class="text-(length:--text-label) text-ink-faint">{item.scopeLabel}</Text>
-                  {item.meta !== undefined ? (
-                    <Text class="text-(length:--text-label) text-ink-faint">{item.meta}</Text>
-                  ) : null}
-                </View>
-                <Text class="text-(length:--text-copy) text-ink">{stripMstarIntentBlock(item.text)}</Text>
-                <View class="flex-row items-center justify-end gap-2">
-                  <Button
-                    testID={`memory-drop-${item.id}`}
-                    onPress={() => props.onIgnore(item)}
-                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1 ${focusRing}`}
-                  >
-                    <Text class="text-(length:--text-label) text-ink-dim">忽略</Text>
-                  </Button>
-                  <Button
-                    testID={`memory-promote-${item.id}`}
-                    onPress={() => props.onKeep(item)}
-                    class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-positive bg-bubble px-2.5 py-1 ${focusRing}`}
-                  >
-                    <Text class="text-(length:--text-label) font-semibold text-positive">记住</Text>
-                  </Button>
+      <View class="gap-3">
+        {statusFilter() !== "pending" ? (
+          <SettingsSection testID="memory-kept-section">
+            <View class="flex-row items-center justify-between gap-2 px-1">
+              <View class="flex-row items-center gap-2">
+                <Text class="text-(length:--text-copy) font-semibold text-ink">已生效偏好</Text>
+                <View class="rounded-(--radius-full) border border-positive bg-surface px-2 py-0.5">
+                  <Text class="text-(length:--text-label) text-positive">
+                    {String(keptItems().length)}
+                  </Text>
                 </View>
               </View>
-            ))
-          )}
-        </View>
-
-        <View testID="memory-kept-section" class={sectionClass}>
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="text-(length:--text-copy) font-semibold text-ink">已生效偏好</Text>
-            <View class="rounded-(--radius-full) border border-positive bg-surface px-2 py-0.5">
-              <Text class="text-(length:--text-label) text-positive">{String(keptItems().length)}</Text>
+              <Text class="text-(length:--text-label) text-ink-faint">已记住的偏好</Text>
             </View>
-          </View>
-          {keptItems().length === 0 ? (
-            <Text class="text-(length:--text-label) text-ink-faint">暂无已生效偏好。</Text>
-          ) : (
-            keptItems().map((item) => (
-              <View
-                testID={`memory-kept-${item.id}`}
-                class="gap-1.5 rounded-(--radius-sm) border border-edge bg-code-bg p-2.5"
-              >
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-faint">
-                    {item.scopeLabel}
-                  </Text>
+            {keptItems().length === 0 ? (
+              <Text class="px-1 text-(length:--text-label) text-ink-faint">
+                {query().trim() !== "" ? "没有匹配的偏好。" : "暂无已生效偏好。"}
+              </Text>
+            ) : (
+              keptItems().map((item) => (
+                <SettingsRow testID={`memory-kept-${item.id}`}>
+                  <View class="min-w-0 flex-1 flex-row items-start gap-2">
+                    <DecorativeGlyph
+                      glyph="✓"
+                      class="text-(length:--text-label) font-semibold text-positive"
+                    />
+                    <View class="min-w-0 flex-1 gap-0.5">
+                      <Text class="text-(length:--text-label) text-ink-faint">{item.scopeLabel}</Text>
+                      <Text class="text-(length:--text-copy) text-ink">
+                        {stripMstarIntentBlock(item.text)}
+                      </Text>
+                    </View>
+                  </View>
                   {item.isGlobal === true ? (
                     <View class="shrink-0 rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5">
                       <Text class="text-(length:--text-label) text-ink-faint">全局</Text>
                     </View>
-                  ) : (
+                  ) : syncTargets(item).length > 0 ? (
                     <View class="shrink-0 flex-row flex-wrap items-center justify-end gap-1">
                       {syncTargets(item).map((target) => (
                         <Button
@@ -316,25 +351,66 @@ export function MemoryPanel(props: MemoryPanelProps) {
                           </Text>
                         </Button>
                       ))}
-                      {syncTargets(item).length === 0 ? (
-                        <Button
-                          testID={`memory-sync-${item.id}`}
-                          onPress={() => props.onSync(item, "")}
-                          class={`min-h-7 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5 ${focusRing}`}
-                        >
-                          <Text class="text-(length:--text-label) text-ink-dim">同步到其他项目</Text>
-                        </Button>
+                    </View>
+                  ) : null}
+                </SettingsRow>
+              ))
+            )}
+          </SettingsSection>
+        ) : null}
+
+        {statusFilter() !== "kept" ? (
+          <SettingsSection testID="memory-pending-section">
+            <View class="flex-row items-center justify-between gap-2 px-1">
+              <View class="flex-row items-center gap-2">
+                <Text class="text-(length:--text-copy) font-semibold text-ink-dim">待确认候选</Text>
+                <View class="rounded-(--radius-full) border border-warn bg-surface px-2 py-0.5">
+                  <Text class="text-(length:--text-label) text-warn">
+                    {String(pendingItems().length)}
+                  </Text>
+                </View>
+              </View>
+              <Text class="text-(length:--text-label) text-ink-faint">确认后才会生效</Text>
+            </View>
+            {pendingItems().length === 0 ? (
+              <Text class="px-1 text-(length:--text-label) text-ink-faint">
+                {query().trim() !== "" ? "没有匹配的偏好。" : "暂无待确认候选。"}
+              </Text>
+            ) : (
+              pendingItems().map((item) => (
+                <SettingsRow testID={`memory-candidate-${item.id}`}>
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Text class="text-(length:--text-label) text-ink-faint">{item.scopeLabel}</Text>
+                      {item.meta !== undefined ? (
+                        <Text class="text-(length:--text-label) text-ink-faint">{item.meta}</Text>
                       ) : null}
                     </View>
-                  )}
-                </View>
-                <Text class="text-(length:--text-label) text-ink-dim">
-                  {stripMstarIntentBlock(item.text)}
-                </Text>
-              </View>
-            ))
-          )}
-        </View>
+                    <Text class="text-(length:--text-copy) text-ink">
+                      {stripMstarIntentBlock(item.text)}
+                    </Text>
+                  </View>
+                  <View class="shrink-0 flex-row items-center gap-2">
+                    <Button
+                      testID={`memory-drop-${item.id}`}
+                      onPress={() => props.onIgnore(item)}
+                      class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1 ${focusRing}`}
+                    >
+                      <Text class="text-(length:--text-label) text-ink-dim">忽略</Text>
+                    </Button>
+                    <Button
+                      testID={`memory-promote-${item.id}`}
+                      onPress={() => props.onKeep(item)}
+                      class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-positive bg-bubble px-2.5 py-1 ${focusRing}`}
+                    >
+                      <Text class="text-(length:--text-label) font-semibold text-positive">确认</Text>
+                    </Button>
+                  </View>
+                </SettingsRow>
+              ))
+            )}
+          </SettingsSection>
+        ) : null}
       </View>
     </View>
   );

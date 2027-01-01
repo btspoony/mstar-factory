@@ -1,4 +1,4 @@
-import { Scroll, Text, View, signal } from "nsh";
+import { Scroll, Text, View, effect, signal, untracked } from "nsh";
 import { Button } from "nsh/base";
 import type {
   CanonicalLeafRoleId,
@@ -7,12 +7,15 @@ import type {
   RoleCardId,
   WorkTemplateSnapshot,
 } from "../console-state-ports";
-import {
-  HARNESS_ENGINE_OPTIONS,
-  TASK_ROUTING_ROWS,
-  countLeafRoleOverrides,
-} from "../console-state-v3";
+import { TASK_ROUTING_ROWS, countLeafRoleOverrides } from "../console-state-v3";
 import { bossRoleLabel } from "../console-state-copy";
+import {
+  DecorativeGlyph,
+  DisclosureButton,
+  MiniIcon,
+  SectionLabel,
+  SettingsSection,
+} from "./ui-primitives";
 
 interface WorkTemplatesViewProps {
   readonly snapshot: WorkTemplateSnapshot;
@@ -24,203 +27,382 @@ interface WorkTemplatesViewProps {
     role: CanonicalLeafRoleId,
     patch: Partial<Pick<LeafRoleOverride, "mode" | "harness" | "model">>,
   ) => void;
+  readonly savedSnapshot?: WorkTemplateSnapshot | null;
+  readonly onDiscardChanges?: () => void;
   readonly onSave?: () => void;
   readonly saveNotice?: string | null;
   readonly detailMode?: boolean;
+  readonly engineCatalog?: readonly { readonly entry: string; readonly name: string }[];
 }
 
 const BOSS_ROLE_NOTES: Readonly<Record<RoleCardId, string>> = {
-  foreman: "帮你统筹各个项目和产线，只把重要进展和需要你拍板的事带过来。",
+  foreman: "统筹项目和产线，只带重要进展与待拍板的事。",
   pm: "负责把具体功能和交付任务往前推进。",
   mgr: "负责独立检查成果质量、核对事实和排查风险。",
   drt: "处理小修小补、专项评审和定向任务。",
 };
 
+const BOSS_ROLE_TITLES: Readonly<Record<RoleCardId, string>> = {
+  foreman: "工头",
+  pm: "项目经理",
+  mgr: "验证管家",
+  drt: "执行席位",
+};
+
+const ROLE_GLYPHS: Readonly<Record<RoleCardId, string>> = {
+  foreman: "◎",
+  pm: "▤",
+  mgr: "◈",
+  drt: "◇",
+};
+
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
 
-function engineSlug(engine: string): string {
-  return engine
+interface RoleEngineOption {
+  readonly entry: string;
+  readonly harness: string;
+  readonly slug: string;
+}
+
+const ROLE_ENGINE_ENTRIES = ["omp", "codex", "claude", "dsh", "opencode", "pi"] as const;
+
+function engineSlug(harness: string): string {
+  return harness
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
 }
 
-function chipClass(active: boolean, disabled = false): string {
-  const base = `min-h-7 items-center justify-center rounded-(--radius-full) border px-2.5 py-0.5 ${FOCUS_RING}`;
-  if (disabled) {
-    return `${base} border-edge bg-surface opacity-50`;
+function deriveEngineOptions(
+  catalog: readonly { readonly entry: string; readonly name: string }[],
+): readonly RoleEngineOption[] {
+  const options: RoleEngineOption[] = [];
+  for (const entry of ROLE_ENGINE_ENTRIES) {
+    const meta = catalog.find((item) => item.entry === entry);
+    if (meta === undefined) continue;
+    const harness = entry === "dsh" ? "DSH" : meta.name;
+    options.push({ entry, harness, slug: entry === "dsh" ? "dsh" : engineSlug(harness) });
   }
-  return active
-    ? `${base} border-accent bg-bubble`
-    : `${base} border-edge bg-surface`;
+  return options;
 }
 
-function chipTextClass(active: boolean, disabled = false): string {
-  if (disabled) return "text-(length:--text-label) text-ink-faint";
+// zero-backend probe fallback: used only when callers omit `engineCatalog`; mirrors the
+// six engine entries without importing agents-hub so probes still resolve.
+const PROBE_ENGINE_FALLBACK: readonly RoleEngineOption[] = [
+  { entry: "omp", harness: "OMP (oh-my-pi)", slug: "omp-oh-my-pi" },
+  { entry: "codex", harness: "Codex", slug: "codex" },
+  { entry: "claude", harness: "Claude Code", slug: "claude-code" },
+  { entry: "dsh", harness: "DSH", slug: "dsh" },
+  { entry: "opencode", harness: "OpenCode", slug: "opencode" },
+  { entry: "pi", harness: "Pi", slug: "pi" },
+];
+
+// Explicit basis-0 keeps every chip in a row strictly equal regardless of content.
+const CHIP_GRID_CELL = { flexGrow: 1, flexShrink: 1, flexBasis: 0 } as const;
+
+function chipClass(active: boolean, compact = false): string {
+  const base = `min-w-0 ${compact ? "min-h-6 px-2" : "min-h-7 px-2.5"} items-center justify-center rounded-(--radius-full) border py-0.5 ${FOCUS_RING}`;
+  if (active) return `${base} border-accent bg-bubble`;
+  return compact ? `${base} border-edge bg-surface-hover` : `${base} border-edge bg-surface-raised`;
+}
+
+function chipTextClass(active: boolean): string {
   return active
-    ? "text-(length:--text-label) font-semibold text-accent"
-    : "text-(length:--text-label) text-ink-dim";
+    ? "min-w-0 text-(length:--text-label) font-semibold text-accent"
+    : "min-w-0 text-(length:--text-label) text-ink-dim";
+}
+
+function chunkRows<T>(items: readonly T[], size: number): T[][] {
+  const rows: T[][] = [];
+  for (let i = 0; i < items.length; i += size) rows.push(items.slice(i, i + size));
+  return rows;
+}
+
+/** Splits chips into grid rows so no row is left with a lone orphan chip. */
+function balancedRows<T>(items: readonly T[], maxCols: number): T[][] {
+  const rowCount = Math.ceil(items.length / maxCols);
+  const base = Math.floor(items.length / rowCount);
+  const extra = items.length % rowCount;
+  const rows: T[][] = [];
+  let index = 0;
+  for (let row = 0; row < rowCount; row += 1) {
+    // Extra chips go to the trailing rows so the widest leading labels keep their room.
+    const size = base + (row >= rowCount - extra ? 1 : 0);
+    rows.push(items.slice(index, index + size));
+    index += size;
+  }
+  return rows;
 }
 
 /**
- * Simplified 4-card Work Assignment Template view aligned to `hub-canvas-p2.html@p2`.
- * Only the Foreman launch engine is exposed as a switch because dispatch passes
- * `roleEngines.foreman` into `RunSessionRequest.workerProfile`; model names and
- * per-leaf engine overrides never enter the launch command and render read-only.
+ * Team assignment view aligned to `secondary-onboarding-p1.html@p1` Tab 2.
+ * All 4 roles pick their driving engine in L1; the 12 specialist seats override
+ * or follow the drt seat in a compact 3-column grid, with slugs only in L2.
  */
 export function WorkTemplatesView(props: WorkTemplatesViewProps) {
   const advancedOverride = signal<boolean | null>(null);
   const importedOpen = signal(false);
+  const expandedSeat = signal<string | null>(null);
+  const savedBaseline = signal<WorkTemplateSnapshot | null>(null);
   const detailMode = () => props.detailMode === true;
+  const engineOptions = (): readonly RoleEngineOption[] =>
+    props.engineCatalog !== undefined
+      ? deriveEngineOptions(props.engineCatalog)
+      : PROBE_ENGINE_FALLBACK;
   const advancedShown = () => advancedOverride() ?? detailMode();
   const bossTitle = (id: RoleCardId) => bossRoleLabel(id, false);
+  const roleTitle = (id: RoleCardId) => (detailMode() ? expertTitle(id) : BOSS_ROLE_TITLES[id]);
   const expertTitle = (id: RoleCardId) => (id === "foreman" ? "Foreman (orche)" : id);
 
   const overrideCount = () => countLeafRoleOverrides(props.snapshot.leafRoles);
   const isDirty = () => props.snapshot.dirtyCount > 0;
+  const drtCard = () => props.snapshot.roleCards.find((card) => card.id === "drt");
   const primaryCards = () =>
     props.snapshot.roleCards.filter((card) => card.id !== "drt");
   const expertCards = () =>
     props.snapshot.roleCards.filter((card) => card.id === "drt");
 
+  effect(() => {
+    const saved = props.savedSnapshot;
+    if (saved !== undefined && saved !== null) {
+      untracked(() => savedBaseline.set(saved));
+      return;
+    }
+    if (props.snapshot.dirtyCount === 0 || untracked(savedBaseline) === null) {
+      const baseline = props.snapshot;
+      untracked(() => savedBaseline.set(baseline));
+    }
+  });
+
+  const undoChanges = () => {
+    if (props.onDiscardChanges !== undefined) {
+      props.onDiscardChanges();
+      return;
+    }
+    const baseline = savedBaseline();
+    if (baseline === null) return;
+    const savedCards = new Map(baseline.roleCards.map((card) => [card.id, card]));
+    for (const card of props.snapshot.roleCards) {
+      const saved = savedCards.get(card.id);
+      if (saved !== undefined && saved.harness !== card.harness) {
+        props.onChangeRoleCard(card.id, { harness: saved.harness });
+      }
+    }
+    const savedLeaves = new Map(baseline.leafRoles.map((row) => [row.role, row]));
+    for (const row of props.snapshot.leafRoles) {
+      const saved = savedLeaves.get(row.role);
+      if (saved === undefined) continue;
+      if (saved.mode !== row.mode || (saved.mode === "override" && saved.harness !== row.harness)) {
+        props.onChangeLeafRole(row.role, { mode: saved.mode, harness: saved.harness });
+      }
+    }
+  };
+
   const renderRoleCard = (card: RoleCardConfig, cardClass: string) => {
-    const isLaunchEngine = card.id === "foreman";
+    const engineLabel = detailMode() ? "驱动引擎" : "驱动方式";
     return (
       <View
         testID={`role-card-${card.id}`}
-        class={`${cardClass} gap-3 rounded-(--radius-md) border border-edge bg-surface-raised p-4`}
+        class={`${cardClass} justify-between gap-2.5 rounded-(--radius-md) border border-edge bg-surface p-3`}
       >
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="text-(length:--text-copy) font-semibold text-ink">
-              {detailMode() ? expertTitle(card.id) : bossTitle(card.id)}
-            </Text>
-            <Text class="text-(length:--text-label) text-ink-faint">
-              {detailMode() ? `${bossTitle(card.id)} · ${card.note}` : BOSS_ROLE_NOTES[card.id]}
-            </Text>
+        <View class="gap-2.5">
+          <View class="flex-row items-start gap-2">
+            <DecorativeGlyph
+              glyph={ROLE_GLYPHS[card.id]}
+              class="text-(length:--text-copy) text-accent"
+            />
+            <View class="min-w-0 flex-1 gap-0.5">
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Text class="text-(length:--text-copy) font-semibold text-ink">
+                  {roleTitle(card.id)}
+                </Text>
+                {!detailMode() ? (
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {bossTitle(card.id)}
+                  </Text>
+                ) : null}
+              </View>
+              <Text class="text-(length:--text-label) text-ink-faint">
+                {detailMode() ? `${bossTitle(card.id)} · ${card.note}` : BOSS_ROLE_NOTES[card.id]}
+              </Text>
+            </View>
+            <View class="shrink-0 rounded-(--radius-full) border border-edge bg-surface-raised px-2.5 py-0.5">
+              <Text class="text-(length:--text-label) font-semibold text-ink-dim">
+                {card.badge}
+              </Text>
+            </View>
           </View>
-          <View class="shrink-0 rounded-(--radius-full) border border-edge bg-surface px-2.5 py-0.5">
-            <Text class="text-(length:--text-label) font-semibold text-ink-dim">
-              {card.badge}
+          {card.id === "foreman" ? (
+            <Text
+              testID={`role-card-${card.id}-launch-note`}
+              class="text-(length:--text-label) text-ink-faint"
+            >
+              {detailMode()
+                ? "此项驱动引擎会作为启动参数真实随派活注入。"
+                : "此处选择会作为启动参数随派活生效。"}
             </Text>
-          </View>
+          ) : null}
         </View>
 
-        {!detailMode() ? (
-          <Text class="text-(length:--text-label) text-ink-faint">
-            默认按推荐方式安排，无需手动调整。
-          </Text>
-        ) : null}
-
-        {detailMode() ? (
         <View class="gap-1.5">
           <Text class="text-(length:--text-label) text-ink-faint">
-            驱动引擎
+            {engineLabel}
           </Text>
-          {isLaunchEngine ? (
-            <>
-              <View
-                role="radiogroup"
-                accessibilityLabel={`${card.title} 驱动引擎`}
-                class="flex-row flex-wrap gap-1.5"
-              >
-                {HARNESS_ENGINE_OPTIONS.map((engine) => {
-                  const active = card.harness === engine;
+          <View
+            role="radiogroup"
+            accessibilityLabel={`${detailMode() ? card.title : BOSS_ROLE_TITLES[card.id]} ${engineLabel}`}
+            class="gap-1.5"
+          >
+            {balancedRows(engineOptions(), 2).map((optionRow) => (
+              <View class="w-full flex-row gap-1.5">
+                {optionRow.map((option) => {
+                  const active = card.harness === option.harness;
                   return (
                     <Button
-                      testID={`role-card-${card.id}-engine-${engineSlug(engine)}`}
+                      testID={`role-card-${card.id}-engine-${option.slug}`}
                       role="radio"
                       accessibilityState={{ checked: active }}
                       onPress={() => {
                         if (active) return;
-                        props.onChangeRoleCard(card.id, { harness: engine });
+                        props.onChangeRoleCard(card.id, { harness: option.harness });
                       }}
+                      style={CHIP_GRID_CELL}
                       class={chipClass(active)}
                     >
-                      <Text class={chipTextClass(active)}>{engine}</Text>
+                      <Text class={chipTextClass(active)}>
+                        {option.harness}
+                      </Text>
                     </Button>
                   );
                 })}
               </View>
-              <Text
-                testID={`role-card-${card.id}-launch-note`}
-                class="text-(length:--text-label) text-ink-faint"
-              >
-                此项驱动引擎会作为启动参数真实随派活注入。
-              </Text>
-            </>
-          ) : (
-            <View
-              testID={`role-card-${card.id}-engine-readonly`}
-              class="rounded-(--radius-sm) border border-edge bg-surface px-3 py-2"
-            >
-              <Text class="text-(length:--text-label) text-ink-dim">
-                {`${card.harness}（模板记录只读展示，当前派活启动命令未传入此角色引擎）`}
-              </Text>
-            </View>
-          )}
+            ))}
+          </View>
         </View>
-        ) : null}
-
-        {detailMode() ? (
-        <View class="gap-1.5">
-          <Text class="text-(length:--text-label) text-ink-faint">
-            默认模型
-          </Text>
-          <Text class="text-(length:--text-label) text-ink-dim">
-            由驱动引擎自身配置决定；模板不指定模型，不提供不生效的模型开关。
-          </Text>
-        </View>
-        ) : null}
 
         {/* Collapsed 12-seat expert override accordion inside the drt card */}
         {card.id === "drt" ? (
           <View class="gap-2.5 border-t border-edge pt-3">
-            <Button
+            <DisclosureButton
               testID="toggle-advanced-roles"
+              label={
+                detailMode()
+                  ? `高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`
+                  : `高级：按专业角色单独安排（12 个席位 · 当前已调整 ${overrideCount()} 项）`
+              }
               expanded={advancedShown()}
               onPress={() => advancedOverride.set(!advancedShown())}
-              class={`min-h-9 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-2 ${FOCUS_RING}`}
-            >
-              <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
-                {detailMode()
-                  ? `高级：按专业角色覆写引擎（12 个席位 · 当前已覆写 ${overrideCount()} 项）`
-                  : `高级：按专业角色单独安排（12 个席位 · 当前已调整 ${overrideCount()} 项）`}
-              </Text>
-              <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-                {advancedShown() ? "收起 ▴" : "展开 ▾"}
-              </Text>
-            </Button>
+              class="min-h-9 border border-edge-strong px-3 py-2"
+            />
 
             {advancedShown() ? (
               <View testID="advanced-roles-list" class="gap-2">
-                {detailMode() ? (
-                  <Text class="text-(length:--text-label) text-ink-faint">
-                    专业席位细分覆写当前不传给派活启动命令，仅作只读配置记录展示，不再提供假开关。
-                  </Text>
-                ) : null}
-                {props.snapshot.leafRoles.map((row) => (
-                  <View
-                    testID={`leaf-role-${row.role}`}
-                    class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface p-3"
-                  >
-                    <View class="flex-row flex-wrap items-center gap-2">
-                      <Text class="text-(length:--text-label) font-semibold text-ink">
-                        {row.zh}
-                      </Text>
-                      <Text class="text-(length:--text-label) text-ink-faint">
-                        {row.role}
-                      </Text>
-                    </View>
-                    <Text class="text-(length:--text-label) text-ink-dim">
-                      {detailMode()
-                        ? `当前记录：${row.mode === "override" ? row.harness : "跟随插件默认"}（只读）`
-                        : row.mode === "override"
-                          ? "已单独记录安排（只读）"
-                          : "跟随默认安排"}
-                    </Text>
+                <SectionLabel label="专业席位" count={props.snapshot.leafRoles.length} />
+                {chunkRows(props.snapshot.leafRoles, 3).map((seatRow) => (
+                  <View class="w-full flex-row items-start gap-2">
+                    {seatRow.map((row) => {
+                      const isOverride = row.mode === "override";
+                      const seatDefault = drtCard()?.harness ?? "Codex";
+                      const seatOpen = expandedSeat() === row.role;
+                      return (
+                        <View
+                          testID={`leaf-role-${row.role}`}
+                          class="min-w-0 flex-1 gap-2 rounded-(--radius-sm) bg-surface-raised p-2"
+                        >
+                          <Button
+                            testID={`leaf-role-${row.role}-toggle`}
+                            accessibilityLabel={`${row.zh}${detailMode() ? "驱动引擎" : "驱动方式"}`}
+                            expanded={seatOpen}
+                            onPress={() => expandedSeat.set(seatOpen ? null : row.role)}
+                            class={`min-h-7 w-full flex-row items-center justify-between gap-2 rounded-(--radius-xs) px-1 py-0.5 ${FOCUS_RING}`}
+                          >
+                            <View class="min-w-0 flex-row flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              <Text class="text-(length:--text-label) font-semibold text-ink">
+                                {row.zh}
+                              </Text>
+                              {detailMode() ? (
+                                <Text class="min-w-0 text-(length:--text-label) text-ink-faint">
+                                  {row.role}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <View class="shrink-0 flex-row items-center gap-1">
+                              <Text class="rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5 text-(length:--text-label) text-ink-dim">
+                                {isOverride ? row.harness : "跟随执行席位"}
+                              </Text>
+                              <DecorativeGlyph
+                                glyph={seatOpen ? "▴" : "▾"}
+                                class="text-(length:--text-label) text-ink-faint"
+                              />
+                            </View>
+                          </Button>
+                          {seatOpen ? (
+                            <View class="gap-1.5">
+                              <View
+                                role="radiogroup"
+                                accessibilityLabel={`${row.zh}${detailMode() ? "驱动引擎" : "驱动方式"}`}
+                                class="gap-1"
+                              >
+                                <Button
+                                  testID={`leaf-role-${row.role}-follow`}
+                                  role="radio"
+                                  accessibilityState={{ checked: !isOverride }}
+                                  onPress={() => {
+                                    if (!isOverride) return;
+                                    props.onChangeLeafRole(row.role, { mode: "plugin" });
+                                  }}
+                                  class={`w-full ${chipClass(!isOverride, true)}`}
+                                >
+                                  <Text class={chipTextClass(!isOverride)}>跟随席位</Text>
+                                </Button>
+                                {balancedRows(engineOptions(), 2).map((chipRow) => (
+                                  <View class="w-full flex-row gap-1">
+                                    {chipRow.map((entry) => {
+                                      const active = isOverride && row.harness === entry.harness;
+                                      return (
+                                        <Button
+                                          testID={`leaf-role-${row.role}-engine-${entry.slug}`}
+                                          role="radio"
+                                          accessibilityState={{ checked: active }}
+                                          onPress={() => {
+                                            if (active) return;
+                                            props.onChangeLeafRole(row.role, {
+                                              mode: "override",
+                                              harness: entry.harness,
+                                            });
+                                          }}
+                                          style={CHIP_GRID_CELL}
+                                          class={chipClass(active, true)}
+                                        >
+                                          <Text class={chipTextClass(active)}>
+                                            {entry.harness}
+                                          </Text>
+                                        </Button>
+                                      );
+                                    })}
+                                  </View>
+                                ))}
+                              </View>
+                              <Text class="text-(length:--text-label) text-ink-dim">
+                                {isOverride
+                                  ? `当前：单独指定 ${row.harness}`
+                                  : `当前：跟随执行席位（${seatDefault}）`}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      );
+                    })}
                   </View>
                 ))}
+                <View class="flex-row items-center gap-1.5">
+                  <MiniIcon name="info" />
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    {detailMode()
+                      ? `12 个席位中 ${overrideCount()} 个单独指定驱动引擎。`
+                      : `${props.snapshot.leafRoles.length - overrideCount()} 个专业角色跟随执行席位，使用 ${drtCard()?.harness ?? "默认方式"}。`}
+                  </Text>
+                </View>
               </View>
             ) : null}
           </View>
@@ -232,15 +414,26 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
   return (
     <Scroll
       testID="work-templates-view"
-      class="min-h-0 flex-1 bg-surface font-sans"
+      class="min-h-0 flex-1 bg-canvas-bg font-sans"
+      contentClass="items-center px-4 py-5"
     >
-      <View class="gap-4 p-5 pb-20">
+      <View class="w-full max-w-[920px] gap-4 pb-20">
         {/* Header */}
         <View class="flex-row flex-wrap items-start justify-between gap-3">
           <View class="min-w-0 flex-1 gap-1">
-            <Text class="text-(length:--text-heading) font-semibold text-ink">
+            <Text class="text-(length:--text-title) font-semibold text-ink">
               {detailMode() ? "工作安排模板" : "团队分工"}
             </Text>
+            <Text class="text-(length:--text-label) text-ink-dim">
+              {detailMode()
+                ? "为每个角色选择驱动引擎。保存后，新任务会按这套分工安排。"
+                : "为每个角色选择驱动方式。保存后，新任务会按这套分工安排。"}
+            </Text>
+            {!detailMode() ? (
+              <Text class="text-(length:--text-label) text-ink-faint">
+                默认按推荐方式安排，无需手动调整。
+              </Text>
+            ) : null}
           </View>
 
           <View class="flex-row flex-wrap items-center gap-2">
@@ -263,11 +456,22 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
               </Text>
             </View>
 
+            {isDirty() ? (
+              <Button
+                testID="templates-undo-btn"
+                onPress={undoChanges}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) text-ink-dim">撤销更改</Text>
+              </Button>
+            ) : null}
+
             {props.onSave ? (
               <Button
                 testID="templates-save-btn"
+                disabled={!isDirty()}
                 onPress={() => props.onSave?.()}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 ${FOCUS_RING}`}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${FOCUS_RING}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   {detailMode() ? "保存模板" : "保存分工"}
@@ -280,7 +484,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
         {props.saveNotice ? (
           <View
             testID="templates-save-notice"
-            class="rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-3 py-2"
+            class="rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-2"
           >
             <Text class="text-(length:--text-label) text-ink-dim">
               {props.saveNotice}
@@ -291,7 +495,7 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
         {/* Auto-managed policy banner */}
         <View
           testID="templates-auto-policy"
-          class="rounded-(--radius-md) border border-edge bg-surface-raised px-3.5 py-2.5"
+          class="rounded-(--radius-md) border border-edge bg-surface px-3.5 py-2.5"
         >
           <Text class="text-(length:--text-label) text-ink-dim">
             {detailMode()
@@ -308,66 +512,69 @@ export function WorkTemplatesView(props: WorkTemplatesViewProps) {
             )}
           </View>
           {expertCards().map((card) => renderRoleCard(card, "w-full"))}
+          {detailMode() ? (
+            <Text testID="templates-model-note" class="px-1 text-(length:--text-label) text-ink-faint">
+              默认模型由驱动引擎自身配置决定；模板不指定模型。
+            </Text>
+          ) : null}
         </View>
 
         {/* Task auto-routing card */}
-        <View
-          testID="templates-routing-card"
-          class="gap-2.5 rounded-(--radius-md) border border-edge bg-surface-raised p-4"
-        >
-          <Text class="text-(length:--text-label) font-semibold text-ink-faint">
-            任务自动路由
-          </Text>
+        <SettingsSection testID="templates-routing-card" title="任务自动路由">
           <View class="flex-row flex-wrap gap-2">
             {TASK_ROUTING_ROWS.map((row) => (
-              <View class="flex-row items-center gap-1.5 rounded-(--radius-sm) border border-edge bg-surface px-3 py-1.5">
+              <View class="flex-row items-center gap-1.5 rounded-(--radius-sm) border border-edge bg-surface-raised px-3 py-1.5">
                 <Text class="text-(length:--text-label) font-semibold text-ink">
                   {row.task}
                 </Text>
+                <DecorativeGlyph
+                  glyph="→"
+                  class="text-(length:--text-label) text-ink-faint"
+                />
                 <Text class="text-(length:--text-label) text-ink-faint">
-                  {`→ ${row.target}`}
+                  {row.target}
                 </Text>
               </View>
             ))}
           </View>
-        </View>
+        </SettingsSection>
 
         {/* Default-collapsed read-only local template import preview */}
         {detailMode() ? (
-        <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface-raised p-3">
-          <Button
-            testID="toggle-imported-templates"
-            expanded={importedOpen()}
-            onPress={() => importedOpen.set(!importedOpen())}
-            class={`min-h-8 w-full flex-row items-center justify-between gap-2 rounded-(--radius-sm) bg-surface-raised px-1 py-1 ${FOCUS_RING}`}
-          >
-            <Text class="min-w-0 flex-1 text-left text-(length:--text-label) font-semibold text-ink-dim">
-              兼容导入：~/.config/herdr-core/templates/*.md（只读预览）
-            </Text>
-            <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-              {importedOpen() ? "收起 ▴" : "展开 ▾"}
-            </Text>
-          </Button>
+          <View class="gap-2 rounded-(--radius-md) border border-edge bg-surface p-3">
+            <DisclosureButton
+              testID="toggle-imported-templates"
+              label="兼容导入：~/.config/herdr-core/templates/*.md（只读预览）"
+              expanded={importedOpen()}
+              onPress={() => importedOpen.set(!importedOpen())}
+              class="min-h-8 px-1 py-1"
+            />
 
-          {importedOpen() ? (
-            <View
-              testID="imported-templates-preview"
-              class="gap-1.5 rounded-(--radius-sm) border border-edge bg-surface p-3"
-            >
-              {props.snapshot.importedFiles.length === 0 ? (
-                <Text class="text-(length:--text-label) text-ink-faint">
-                  当前未发现本地模板文件
-                </Text>
-              ) : (
-                props.snapshot.importedFiles.map((entry) => (
-                  <Text class="text-(length:--text-label) text-ink-dim">
-                    {`• ${entry}`}
+            {importedOpen() ? (
+              <View
+                testID="imported-templates-preview"
+                class="gap-1.5 rounded-(--radius-sm) bg-surface-raised p-3"
+              >
+                {props.snapshot.importedFiles.length === 0 ? (
+                  <Text class="text-(length:--text-label) text-ink-faint">
+                    当前未发现本地模板文件
                   </Text>
-                ))
-              )}
-            </View>
-          ) : null}
-        </View>
+                ) : (
+                  props.snapshot.importedFiles.map((entry) => (
+                    <View class="flex-row items-start gap-1.5">
+                      <DecorativeGlyph
+                        glyph="•"
+                        class="text-(length:--text-label) text-ink-dim"
+                      />
+                      <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim">
+                        {entry}
+                      </Text>
+                    </View>
+                  ))
+                )}
+              </View>
+            ) : null}
+          </View>
         ) : null}
       </View>
     </Scroll>

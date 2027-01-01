@@ -143,9 +143,8 @@ test("the system-only appearance and a different configured theme are checked", 
   }
 });
 
-test("rendered Hub and update-error badges meet normal-text contrast in both themes", () => {
+test("rendered Settings and ReadinessHull status and update-error badges meet normal-text contrast in both themes", () => {
   const theme = loadTheme(manifest().theme);
-  const hull = sourceByPath("src/components/ReadinessHull.tsx").text;
   const luminance = (hex) => {
     assert.match(hex, /^#[0-9a-f]{6}$/i);
     const channels = hex.slice(1).match(/../g).map((part) => {
@@ -154,17 +153,20 @@ test("rendered Hub and update-error badges meet normal-text contrast in both the
     });
     return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
   };
-  for (const id of ["hub-state", "update-error"]) {
-    const section = hull.match(new RegExp(`<View class=\"([^\"]*bg-[^\"]*)\">\\s*<Text testID=\"${id}\" class=\"([^\"]*)\"`));
-    assert.ok(section, `missing rendered colors for ${id}`);
-    const background = section[1].match(/\bbg-([\w-]+)/)?.[1];
-    const foreground = section[2].match(/(?:^|\s)text-([a-z][\w-]*)/)?.[1];
-    assert.ok(background && foreground, `missing token for ${id}`);
-    for (const appearance of ["light", "dark"]) {
-      const colors = theme.cssVars[appearance];
-      const values = [luminance(colors[foreground]), luminance(colors[background])].sort((a, b) => a - b);
-      const ratio = (values[1] + 0.05) / (values[0] + 0.05);
-      assert.ok(ratio >= 4.5, `${id} ${appearance}: ${ratio.toFixed(2)}:1`);
+  for (const path of ["src/components/HubSettingsView.tsx", "src/components/ReadinessHull.tsx"]) {
+    const source = sourceByPath(path).text;
+    for (const id of ["hub-state", "update-error"]) {
+      const section = source.match(new RegExp(`<View class="([^"]*bg-[^"]*)">\\s*<Text testID="${id}" class="([^"]*)"`));
+      assert.ok(section, `missing rendered colors for ${id} in ${path}`);
+      const background = section[1].match(/\bbg-([\w-]+)/)?.[1];
+      const foreground = section[2].match(/(?:^|\s)text-([a-z][\w-]*)/)?.[1];
+      assert.ok(background && foreground, `missing token for ${id} in ${path}`);
+      for (const appearance of ["light", "dark"]) {
+        const colors = theme.cssVars[appearance];
+        const values = [luminance(colors[foreground]), luminance(colors[background])].sort((a, b) => a - b);
+        const ratio = (values[1] + 0.05) / (values[0] + 0.05);
+        assert.ok(ratio >= 4.5, `${id} ${path} ${appearance}: ${ratio.toFixed(2)}:1`);
+      }
     }
   }
 });

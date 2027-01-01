@@ -18,36 +18,76 @@ async function fillAndAttach(app: App, path: string) {
   await app.press("id:repo-attach");
 }
 
-test("attaches repos, surfaces gitignore warnings, verifies, detaches and closes inside 720 x 560", async () => {
+test("page mode drops dialog chrome, leads with + 新建项目, uses unified copy, and keeps raw diagnostics in L2", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
-  expect(app.shows("id:repo-attach")).toBe(true);
-  expect(app.shows("id:repo-empty")).toBe(true);
   expect(app.layout("id:repo-mount-panel")).toMatchObject({ width: 720, height: 560 });
+  expect(app.accessibility("id:repo-mount-panel")?.role).not.toBe("dialog");
+  expect(app.count("role:dialog")).toBe(0);
+  expect(app.shows("id:repo-panel-close")).toBe(false);
+  expect(app.shows("id:repo-new-project")).toBe(true);
+  expect(app.texts("id:repo-new-project").join("")).toContain("+ 新建项目");
+  expect(app.layout("id:repo-new-project")!.y).toBeLessThan(app.layout("id:repo-attach")!.y);
+  expect(app.shows("id:repo-empty")).toBe(true);
+  expect(app.texts("id:repo-empty").join("\n")).toContain("还没有关联目录");
+  expect(app.shows("id:repo-gitignore-ok")).toBe(false);
+  expect(app.shows("id:repo-gitignore-missing")).toBe(false);
+  expect(app.shows("id:repo-verify-repo_alpha")).toBe(false);
+  const pageCopy = app.texts().join("\n");
+  expect(pageCopy).not.toContain("挂载仓库");
+  expect(pageCopy).not.toContain("仓库管理");
+  expect(pageCopy).not.toContain("挂载目录");
+  expect(pageCopy).not.toContain("绑定工厂");
 
   await fillAndAttach(app, "/tmp/not-a-repo");
   await app.waitUntil(() => app.shows("id:repo-mount-error"), { timeout: 10000 });
-  expect(app.texts()).toContain("无法挂载：不是 Git 仓库根目录");
+  expect(app.texts("id:repo-mount-error").join("")).toContain("无法挂载：不是 Git 仓库根目录");
+  expect(app.accessibility("id:repo-mount-error")?.role).toBe("alert");
 
   await fillAndAttach(app, "/tmp/missing-ignore");
-  await app.waitUntil(() => app.texts().includes("无法继续：请先在 .gitignore 中忽略 .mstar/"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:repo-mount-error").join("").includes("无法继续：请先在 .gitignore 中忽略 .mstar/"),
+    { timeout: 10000 },
+  );
 
   await fillAndAttach(app, "/tmp/alpha");
   await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
-  for (const text of ["alpha", "main", "111122223333"]) expect(app.texts()).toContain(text);
-  expect(app.shows("id:repo-gitignore-ok")).toBe(true);
-  expect(app.shows("id:repo-gitignore-missing")).toBe(false);
+  const alphaPage = app.texts("id:repo-row-repo_alpha").join("\n");
+  expect(alphaPage).toContain("alpha");
+  expect(alphaPage).toContain("/tmp/alpha");
+  expect(alphaPage).toContain("已关联");
+  expect(alphaPage).not.toContain("111122223333");
+  expect(alphaPage).not.toContain("main");
+  expect(alphaPage).not.toContain("factory-1");
+  expect(alphaPage).toContain("所属项目：一号工厂");
+  expect(app.shows("id:repo-gitignore-ok")).toBe(false);
 
   await fillAndAttach(app, "/tmp/beta");
   await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
-  expect(app.shows("id:repo-gitignore-missing")).toBe(true);
-  expect(app.texts()).toContain("未忽略 .mstar/");
-  expect(app.shows("id:repo-verify-repo_beta")).toBe(true);
-  expect(app.shows("id:repo-detach-repo_beta")).toBe(true);
 
+  await app.press("id:repo-mode-detail");
+  await app.waitUntil(
+    () => app.shows("id:repo-gitignore-ok") && app.shows("id:repo-gitignore-missing"),
+    { timeout: 10000 },
+  );
+  const alphaDetail = app.texts("id:repo-row-repo_alpha").join("\n");
+  expect(alphaDetail).toContain("所属项目：一号工厂 (factory-1)");
+  expect(alphaDetail).toContain("111122223333");
+  expect(alphaDetail).toContain("main");
+  expect(alphaDetail).toContain("已忽略 .mstar/");
+  const betaDetail = app.texts("id:repo-row-repo_beta").join("\n");
+  expect(betaDetail).toContain("未忽略 .mstar/");
+  expect(betaDetail).toContain("444455556666");
+  expect(app.shows("id:repo-verify-repo_alpha")).toBe(true);
+  expect(app.shows("id:repo-detach-repo_alpha")).toBe(true);
+
+  await app.scroll("id:repo-mount-scroll", 300);
   await app.press("id:repo-verify-repo_beta");
-  await app.waitUntil(() => app.texts().includes("999900001111"), { timeout: 10000 });
-  expect(app.shows("id:repo-gitignore-missing")).toBe(false);
+  await app.waitUntil(() => app.texts("id:repo-row-repo_beta").join("\n").includes("999900001111"), {
+    timeout: 10000,
+  });
+  expect(app.texts("id:repo-row-repo_beta").join("\n")).toContain("已忽略 .mstar/");
+  expect(app.texts("id:repo-row-repo_beta").join("\n")).not.toContain("未忽略 .mstar/");
 
   await app.press("id:repo-detach-repo_alpha");
   await app.waitUntil(() => !app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
@@ -57,24 +97,63 @@ test("attaches repos, surfaces gitignore warnings, verifies, detaches and closes
   await app.waitUntil(() => app.shows("id:repo-row-repo_locked"), { timeout: 10000 });
   await app.press("id:repo-detach-repo_locked");
   await app.waitUntil(() => app.shows("id:repo-error-repo_locked"), { timeout: 10000 });
+  expect(app.accessibility("id:repo-error-repo_locked")?.role).toBe("alert");
   expect(app.shows("id:repo-row-repo_locked")).toBe(true);
-  expect(app.texts().join("\n")).not.toContain("REPO_NOT_ATTACHED");
+  const joined = app.texts().join("\n");
+  expect(joined).not.toContain("REPO_NOT_ATTACHED");
+  for (const word of FORBIDDEN_COPY) expect(joined).not.toContain(word);
+  expect(joined).not.toContain("绑定工厂：");
+  expect(joined).not.toContain("仓库管理");
+});
 
-  for (const word of FORBIDDEN_COPY) expect(app.texts().join("\n")).not.toContain(word);
+test("legacy callers without detailMode keep the repo-panel-close path and 目录 counts", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  await app.press("id:repo-mode-legacy");
+  await app.waitUntil(() => app.shows("id:repo-panel-close"), { timeout: 10000 });
+  expect(app.accessibility("id:repo-mount-panel")?.role).not.toBe("dialog");
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 目录");
   await app.press("id:repo-panel-close");
   await app.waitUntil(() => !app.shows("id:repo-mount-panel"), { timeout: 10000 });
   expect(app.shows("id:repo-path-input")).toBe(false);
 });
 
-test("defaults binding to the selected factory, supports choosing another or none, and shows bound factory names", async () => {
+test("empty states converge into one calm guidance card", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  await app.press("id:repo-mode-no-projects");
+  await app.waitUntil(() => app.shows("id:repo-empty-projects"), { timeout: 10000 });
+  expect(app.texts("id:repo-empty-projects").join("\n")).toContain("还没有项目");
+  expect(app.texts("id:repo-empty-projects").join("\n")).toContain("先创建项目");
+  expect(app.shows("id:repo-empty")).toBe(true);
+  expect(app.count("id:repo-empty")).toBe(1);
+});
+
+test("invalid path attach reports the mount error and recovers on the next real input", async () => {
+  const app = await open(ENTRY, DESKTOP);
+  await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
+  await app.paste("id:repo-path-input", { text: "/tmp/not-a-repo" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-mount-error"), { timeout: 10000 });
+  expect(app.value("id:repo-path-input")).toBe("/tmp/not-a-repo");
+  expect(app.texts("id:repo-mount-error").join("")).toContain("无法挂载：不是 Git 仓库根目录");
+
+  await app.clear("id:repo-path-input");
+  await app.paste("id:repo-path-input", { text: "/tmp/alpha" });
+  await app.press("id:repo-attach");
+  await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  expect(app.shows("id:repo-mount-error")).toBe(false);
+});
+
+test("defaults binding to the selected project, supports choosing another or none, and shows bound project names", async () => {
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
   expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
 
   const cases = [
-    [null, "/tmp/alpha", "repo_alpha", "repo_alpha:factory-1", "绑定工厂：一号工厂 (factory-1)"],
-    ["id:repo-bind-factory-factory-2", "/tmp/beta", "repo_beta", "repo_beta:factory-2", "绑定工厂：二号工厂 (factory-2)"],
-    ["id:repo-bind-factory-none", "/tmp/locked", "repo_locked", "repo_locked:none", "未绑定工厂"],
+    [null, "/tmp/alpha", "repo_alpha", "repo_alpha:factory-1", "所属项目：一号工厂"],
+    ["id:repo-bind-factory-factory-2", "/tmp/beta", "repo_beta", "repo_beta:factory-2", "所属项目：二号工厂"],
+    ["id:repo-bind-factory-none", "/tmp/locked", "repo_locked", "repo_locked:none", "未关联项目"],
   ] as const;
   for (const [bind, path, handle, logText, bindingText] of cases) {
     if (bind !== null) {
@@ -84,7 +163,16 @@ test("defaults binding to the selected factory, supports choosing another or non
     await fillAndAttach(app, path);
     await app.waitUntil(() => app.texts("id:repo-attach-log").join("").includes(logText), { timeout: 10000 });
     await app.waitUntil(() => app.texts(`id:repo-binding-${handle}`).join("").includes(bindingText), { timeout: 10000 });
+    expect(app.texts(`id:repo-binding-${handle}`).join("").trim()).toBe(bindingText);
   }
+
+  await app.press("id:repo-mode-detail");
+  await app.waitUntil(
+    () => app.texts("id:repo-binding-repo_alpha").join("").includes("所属项目：一号工厂 (factory-1)"),
+    { timeout: 10000 },
+  );
+  expect(app.texts("id:repo-binding-repo_beta").join("").trim()).toBe("所属项目：二号工厂 (factory-2)");
+  expect(app.texts("id:repo-binding-repo_locked").join("").trim()).toBe("未关联项目");
 });
 
 test("groups mounted directories under each project with orchestrator counts and keeps unbound rows visible", async () => {
@@ -101,24 +189,36 @@ test("groups mounted directories under each project with orchestrator counts and
   expect(app.texts("id:repo-project-unbound").join("\n")).toContain("locked");
 
   await app.press("id:repo-bind-factory-factory-1");
-  await app.waitUntil(() => app.texts("id:repo-project-counts-factory-1").join("").includes("2 目录"), { timeout: 10000 });
+  await app.waitUntil(
+    () => app.texts("id:repo-project-counts-factory-1").join("").includes("2 个关联目录"),
+    { timeout: 10000 },
+  );
   const factory1Text = app.texts("id:repo-project-group-factory-1").join("\n");
   expect(factory1Text).toContain("alpha");
   expect(factory1Text).toContain("beta");
   expect(factory1Text).not.toContain("locked");
-  expect(app.texts("id:repo-project-counts-factory-2").join("")).toContain("0 目录");
+  expect(app.texts("id:repo-project-counts-factory-2").join("")).toContain("0 个关联目录");
 
   const groupBox = app.layout("id:repo-project-group-factory-1")!;
   const alphaBox = app.layout("id:repo-row-repo_alpha")!;
   expect(alphaBox.y).toBeGreaterThanOrEqual(groupBox.y);
   expect(alphaBox.y + alphaBox.height).toBeLessThanOrEqual(groupBox.y + groupBox.height);
 
+  await app.press("id:repo-mode-detail");
+  await app.waitUntil(() => app.shows("id:repo-detach-repo_beta"), { timeout: 10000 });
+  await app.scroll("id:repo-mount-scroll", 300);
   await app.press("id:repo-detach-repo_beta");
   await app.waitUntil(() => !app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
-  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("1 目录");
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("1 个关联目录");
 
+  await app.scroll("id:repo-mount-scroll", -400);
   await app.press("id:repo-attach-target-factory-2");
   expect(app.accessibility("id:repo-bind-factory-factory-2")).toMatchObject({ selected: true });
+  await app.waitUntil(
+    () => app.texts("id:repo-project-notice").join("").includes("关联目标已设为「二号工厂」"),
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:repo-project-notice")?.role).not.toBe("alert");
 });
 
 test("orphan bindings stay listed under unbound instead of disappearing from the panel", () => {
@@ -137,8 +237,12 @@ test("new-project failure and missing launch capability report honestly without 
   const app = await open(ENTRY, DESKTOP);
   await app.waitUntil(() => app.shows("id:repo-path-input"), { timeout: 15000 });
 
+  await app.press("id:repo-new-project");
+  await app.waitUntil(() => app.shows("id:repo-new-project-input"), { timeout: 10000 });
+  expect(app.shows("id:repo-new-project")).toBe(false);
   await app.press("id:repo-create-project");
   await app.waitUntil(() => app.texts("id:repo-project-notice").join("").includes("请输入项目名称"), { timeout: 10000 });
+  expect(app.accessibility("id:repo-project-notice")?.role).toBe("alert");
 
   await app.paste("id:repo-new-project-input", { text: "新项目甲" });
   await app.press("id:repo-create-project");
@@ -146,6 +250,7 @@ test("new-project failure and missing launch capability report honestly without 
   expect(app.accessibility("id:repo-bind-factory-factory-1")).toMatchObject({ selected: true });
   expect(app.count("id:repo-project-counts-factory-1")).toBe(1);
 
+  await app.scroll("id:repo-mount-scroll", 300);
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
   // 0-repo draft renders honest blocking copy and disables confirm instead of claiming project-level launch.
@@ -157,15 +262,17 @@ test("new-project failure and missing launch capability report honestly without 
   expect(app.texts("id:repo-project-notice").join("")).not.toContain("已发起新开工头请求");
 
   // Once a repository is mounted for the project, confirm becomes enabled and reports missing capability honestly.
+  await app.scroll("id:repo-mount-scroll", -400);
   await fillAndAttach(app, "/tmp/alpha");
   await app.waitUntil(() => app.shows("id:repo-row-repo_alpha"), { timeout: 10000 });
+  await app.scroll("id:repo-mount-scroll", 300);
   await app.waitUntil(() => app.enabled("id:repo-launch-confirm-factory-1"), { timeout: 10000 });
   await app.press("id:repo-launch-confirm-factory-1");
   await app.waitUntil(
     () => app.texts("id:repo-project-notice").join("").includes("一键新开工头暂不可用"),
     { timeout: 10000 },
   );
-  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 工头");
+  expect(app.texts("id:repo-project-counts-factory-1").join("")).toContain("0 个工头");
   expect(FORBIDDEN_COPY.every((word) => !app.texts().join("\n").includes(word))).toBe(true);
 });
 
@@ -182,7 +289,7 @@ test("resolveLaunchRepoHandle and executeLaunchOrche guard 0-repo launches and f
   const hub = {
     launchFactoryOrche: async (input: { factoryId: string; repoHandle?: string; task: string }) => {
       calls.push(input);
-      return { ok: false as const, code: "INVALID_INPUT" as const, message: "当前工厂挂载了多个仓库（alpha、beta），请明确指定。" };
+      return { ok: false as const, code: "INVALID_INPUT" as const, message: "当前项目关联了多个目录（alpha、beta），请明确指定。" };
     },
   } as unknown as SingleProcessHub;
 
@@ -209,7 +316,7 @@ test("resolveLaunchRepoHandle and executeLaunchOrche guard 0-repo launches and f
   expect(chosenBeta).toEqual({
     launched: false,
     clearDraft: false,
-    notice: "当前工厂挂载了多个仓库（alpha、beta），请明确指定。",
+    notice: "当前项目关联了多个目录（alpha、beta），请明确指定。",
   });
 });
 
@@ -255,8 +362,8 @@ test("explicitLaunchFailure maps refusal codes and raw statuses to Chinese notic
   }
 
   expect(explicitLaunchFailure({ status: "refused", message: "该工头已在启动中，请稍候" })).toBe("该工头已在启动中，请稍候");
-  expect(explicitLaunchFailure({ ok: false, code: "INVALID_INPUT", message: "当前工厂挂载了多个仓库（alpha、beta），请先指定仓库。" })).toBe(
-    "当前工厂挂载了多个仓库（alpha、beta），请先指定仓库。",
+  expect(explicitLaunchFailure({ ok: false, code: "INVALID_INPUT", message: "当前项目关联了多个目录（alpha、beta），请先指定目录。" })).toBe(
+    "当前项目关联了多个目录（alpha、beta），请先指定目录。",
   );
   expect(explicitLaunchFailure({ ok: true, status: "started" })).toBeNull();
 });
@@ -269,6 +376,7 @@ test("+ 新开工头 opens editable task and target directory draft and requires
   await fillAndAttach(app, "/tmp/beta");
   await app.waitUntil(() => app.shows("id:repo-row-repo_beta"), { timeout: 10000 });
 
+  await app.scroll("id:repo-mount-scroll", 300);
   await app.press("id:repo-launch-orche-factory-1");
   await app.waitUntil(() => app.shows("id:repo-launch-draft-factory-1"), { timeout: 10000 });
   // Default target directory is explicit and switchable; nothing launched on one click.
