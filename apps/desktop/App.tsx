@@ -59,6 +59,7 @@ const login = createLoginControl(Application);
 const petShortcut = createShortcutRegistration();
 
 const settingsOpen = signal(false);
+const petVisible = signal(true);
 
 // First-run onboarding owns an engine flow; saved preferences enter the console directly.
 const engineFlow = signal<EngineFlow | null>(null);
@@ -362,10 +363,7 @@ function renameAssistant(nextName: string) {
 
 /** Toggles the pet without focusing it: showing an overlay only shows it. */
 function togglePet() {
-  const win = petWindow();
-  if (!win) return;
-  if (win.state()?.visible) win.hide();
-  else win.show();
+  petVisible.set(!petVisible());
 }
 
 /** The journey's view model after every engine event; entering the console resets its Settings branch. */
@@ -648,6 +646,8 @@ mount(() => {
             assistantName={assistantName()}
             onRenameAssistant={renameAssistant}
             petJumpSeq={petJumpSeq}
+            petVisible={petVisible}
+            onTogglePet={togglePet}
           />
         ) : startupView(prefs()) === "onboarding" && engineFlow() !== null ? (
           <OnboardingView flow={engineFlow()!} />
@@ -685,6 +685,7 @@ mount(() => {
     <Window
       id={PET}
       kind="overlay"
+      open={petVisible()}
       defaultSize={{ width: 64, height: 64 }}
       pointerEvents="box-none"
       ref={(node) => {

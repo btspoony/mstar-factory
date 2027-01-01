@@ -1,4 +1,4 @@
-import { Canvas, Scroll, Text, View, computed, createAnimatedValue, effect, keymap, signal, token } from "nsh";
+import { Canvas, Scroll, Text, View, computed, createAnimatedValue, effect, keymap, reduceMotion as systemReduceMotion, signal, token } from "nsh";
 import type { CanvasRenderingContext2D, Component, JSX, ViewRef } from "nsh";
 import {
   Button,
@@ -96,7 +96,7 @@ export interface SceneRenderer {
 }
 
 const FOCUS_RING = "focus-visible:ring-2 focus-visible:ring-focus";
-const BUTTON_BASE = `min-h-8 items-center justify-center rounded-(--radius-sm) border px-2.5 py-1 ${FOCUS_RING}`;
+const BUTTON_BASE = `min-h-8 items-center justify-center rounded-(--radius-sm) border px-2.5 py-1 ${FOCUS_RING} hover:bg-surface-hover`;
 const BUTTON_NEUTRAL = `${BUTTON_BASE} border-edge-strong bg-surface`;
 const BUTTON_ACCENT = `${BUTTON_BASE} border-accent bg-surface-raised`;
 const BUTTON_WARN = `${BUTTON_BASE} border-warn bg-surface`;
@@ -346,19 +346,19 @@ function StatusLegend() {
     <View testID="scene-status-legend" accessibilityLabel="状态图例" class="flex-row flex-wrap items-center gap-2.5">
       <View class="flex-row items-center gap-1">
         <View class="h-1.5 w-1.5 rounded-(--radius-full)" style={{ backgroundColor: token("accent") }} />
-        <Text class="text-ink-faint" style={{ fontSize: 10.5 }}>进行中</Text>
+        <Text class="text-(length:--text-label) text-ink-faint">进行中</Text>
       </View>
       <View class="flex-row items-center gap-1">
         <View class="h-1.5 w-1.5 rounded-(--radius-full)" style={{ backgroundColor: token("warn") }} />
-        <Text class="text-ink-faint" style={{ fontSize: 10.5 }}>等你决定</Text>
+        <Text class="text-(length:--text-label) text-ink-faint">等你决定</Text>
       </View>
       <View class="flex-row items-center gap-1">
         <View class="h-1.5 w-1.5 rounded-(--radius-full)" style={{ backgroundColor: token("focus") }} />
-        <Text class="text-ink-faint" style={{ fontSize: 10.5 }}>亲自处理</Text>
+        <Text class="text-(length:--text-label) text-ink-faint">亲自处理</Text>
       </View>
       <View class="flex-row items-center gap-1.5">
         <View style={{ width: 13, height: 2, borderTopWidth: 1.5, borderStyle: "dashed", borderColor: token("ink-faint") }} />
-        <Text class="text-ink-faint" style={{ fontSize: 10.5 }}>外部会话</Text>
+        <Text class="text-(length:--text-label) text-ink-faint">外部会话</Text>
       </View>
     </View>
   );
@@ -1060,20 +1060,19 @@ export function ZoneMemoryCard(props: {
           <View class="w-full flex-row flex-wrap items-center justify-between gap-2">
             <View class="min-w-0 flex-row items-center gap-1.5">
               <Text accessibilityElementsHidden class="text-(length:--text-label) text-ink-dim">◈</Text>
-              <Text style={{ fontSize: 11.5 }} class="font-medium text-ink-dim">
+              <Text class="text-(length:--text-label) font-medium text-ink-dim">
                 {props.detailMode ? memory.label : "项目偏好与经验"}
               </Text>
             </View>
             <View
               class="rounded-(--radius-full) border px-2 py-0.5"
-              style={{
-                backgroundColor: memory.pendingCount > 0 ? withAlpha(token("warn"), 0.09) : "transparent",
-                borderColor: memory.pendingCount > 0 ? withAlpha(token("warn"), 0.32) : "transparent",
-              }}
+              style={memory.pendingCount > 0
+                ? { backgroundColor: withAlpha(token("warn"), 0.09), borderColor: withAlpha(token("warn"), 0.32) }
+                : { backgroundColor: token("surface"), borderColor: token("edge") }}
             >
               <Text
-                style={{ fontSize: 10.5, color: memory.pendingCount > 0 ? token("warn") : token("positive") }}
-                class="font-semibold"
+                style={{ color: memory.pendingCount > 0 ? token("warn") : token("positive") }}
+                class="text-(length:--text-label) font-semibold"
               >
                 {memory.pendingCount > 0 ? `${memory.pendingCount} 条待确认` : "已同步"}
               </Text>
@@ -1094,8 +1093,6 @@ export function ZoneMemoryCard(props: {
 
 export const SUB_CANVAS_TRANSITION_MS = 200;
 export const SUB_CANVAS_BUS_STROKE_WIDTH = 1.4;
-
-export const dashboardSubCanvasActorId = signal<string | null>(null);
 
 export interface Level1Layout {
   readonly parent: Rect;
@@ -1392,20 +1389,20 @@ function renderProjectSummaryCard(card: Level0ProjectCardModel, actions: SceneRe
       }}
     >
       <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <Text style={{ fontSize: 11.5 }} class="min-w-0 flex-1 font-semibold text-ink">
+        <Text class="text-(length:--text-label) min-w-0 flex-1 font-semibold text-ink">
           {card.name}
         </Text>
-        <Text testID={`scene-project-counts-${card.factoryId}`} style={{ fontSize: 10.5 }} class="text-ink-dim">
+        <Text testID={`scene-project-counts-${card.factoryId}`} class="text-(length:--text-label) text-ink-dim">
           {counts}
         </Text>
       </View>
       {card.repoNames.length > 0 ? (
-        <Text testID={`scene-project-repos-${card.factoryId}`} style={{ fontSize: 10.5, numberOfLines: 2 }} class="text-ink-dim">
+        <Text testID={`scene-project-repos-${card.factoryId}`} style={{ numberOfLines: 2 }} class="text-(length:--text-label) text-ink-dim">
           {card.repoNames.join("、")}
         </Text>
       ) : null}
       {card.harness !== null ? (
-        <Text testID={`scene-project-harness-${card.factoryId}`} style={{ fontSize: 10.5 }} class="text-ink-faint">
+        <Text testID={`scene-project-harness-${card.factoryId}`} class="text-(length:--text-label) text-ink-faint">
           {`工作流 ${card.harness.activeWorkflows} · 待审交付 ${card.harness.pendingBundleCount} · 待拍板 ${card.harness.pendingDecisionCount}`}
         </Text>
       ) : null}
@@ -1417,7 +1414,7 @@ function renderProjectSummaryCard(card: Level0ProjectCardModel, actions: SceneRe
               onPress={() => triggerPrLink(actions, card.factoryId, link.prRef, link.previewUrl)}
               class={`rounded-(--radius-full) border border-edge-strong bg-surface-raised px-2 py-0.5 ${FOCUS_RING}`}
             >
-              <Text style={{ fontSize: 10.5 }} class="font-medium text-accent">{link.label}</Text>
+              <Text class="text-(length:--text-label) font-medium text-accent">{link.label}</Text>
             </Button>
           ))}
         </View>
@@ -1523,32 +1520,32 @@ function Level0ForemanCard(props: {
             testID={`scene-status-dot-${actor.id}`}
             style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: statusDotColor(actor), flexShrink: 0 }}
           />
-          <Text style={{ fontSize: 14, numberOfLines: 1 }} class="min-w-0 flex-1 font-semibold text-ink">
+          <Text style={{ numberOfLines: 1 }} class="text-(length:--text-ui) min-w-0 flex-1 font-semibold text-ink">
             {titleText}
           </Text>
           {roleTag !== "" ? (
             <Text
-              style={{ fontSize: 10, color: takingOver ? token("warn") : token("ink-faint"), flexShrink: 0 }}
-              class="font-semibold"
+              style={{ color: takingOver ? token("warn") : token("ink-faint"), flexShrink: 0 }}
+              class="text-(length:--text-label) font-semibold"
             >
               {roleTag}
             </Text>
           ) : null}
         </View>
-        <Text style={{ fontSize: 12, numberOfLines: 1 }} class="text-ink-dim">{dutyText}</Text>
+        <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">{dutyText}</Text>
         {takingOver ? (
           <View
             testID={`scene-actor-takeover-banner-${actor.id}`}
             class="rounded-(--radius-sm) border px-2 py-1"
             style={{ borderColor: token("focus"), backgroundColor: withAlpha(token("focus"), 0.14) }}
           >
-            <Text style={{ fontSize: 10, numberOfLines: 2, color: token("focus") }} class="font-semibold">
+            <Text style={{ numberOfLines: 2, color: token("focus") }} class="text-(length:--text-label) font-semibold">
               {TAKEOVER_BANNER_TEXT}
             </Text>
           </View>
         ) : null}
         {showAttnLine ? (
-          <Text testID={`scene-actor-attn-${actor.id}`} style={{ fontSize: 11, numberOfLines: 1 }} class="text-warn">
+          <Text testID={`scene-actor-attn-${actor.id}`} style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-warn">
             {attnSummary}
           </Text>
         ) : null}
@@ -1583,8 +1580,8 @@ function Level0ForemanCard(props: {
               <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: token("positive") }} />
             )}
             <Text
-              style={{ fontSize: 11, color: sub.hasAttention ? token("warn") : token("ink-dim"), numberOfLines: 1 }}
-              class="font-medium"
+              style={{ color: sub.hasAttention ? token("warn") : token("ink-dim"), numberOfLines: 1 }}
+              class="text-(length:--text-label) font-medium"
             >
               {sub.label}
             </Text>
@@ -1592,7 +1589,7 @@ function Level0ForemanCard(props: {
         ) : null}
 
         {showMeta ? (
-          <Text testID={`scene-actor-meta-${actor.id}`} style={{ fontSize: 10, numberOfLines: 1 }} class="min-w-0 flex-1 font-mono text-ink-faint">
+          <Text testID={`scene-actor-meta-${actor.id}`} style={{ numberOfLines: 1 }} class="text-(length:--text-label) min-w-0 flex-1 font-mono text-ink-faint">
             {metaText}
           </Text>
         ) : null}
@@ -1603,7 +1600,7 @@ function Level0ForemanCard(props: {
             onPress={() => actions.onQuickAtMention?.(actor.id)}
             class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
           >
-            <Text style={{ fontSize: 10.5 }} class="font-semibold text-ink-dim">@他</Text>
+            <Text class="text-(length:--text-label) font-semibold text-ink-dim">@他</Text>
           </Button>
         ) : null}
       </View>
@@ -1615,7 +1612,7 @@ function Level0ForemanCard(props: {
             onPress={() => triggerPrLink(actions, actor.factoryId ?? "", actor.prRef ?? "", actor.previewUrl)}
             class={`rounded-(--radius-full) border border-edge-strong bg-surface-raised px-2 py-0.5 ${FOCUS_RING}`}
           >
-            <Text style={{ fontSize: 10.5 }} class="font-medium text-accent">
+            <Text class="text-(length:--text-label) font-medium text-accent">
               {prLinkDisplayLabel(actor.prRef, actor.previewUrl)!}
             </Text>
           </Button>
@@ -1646,21 +1643,6 @@ function Level0ForemanCard(props: {
   );
 }
 
-function systemPrefersReducedMotion(): boolean {
-  try {
-    const g: object = globalThis;
-    if (!("matchMedia" in g) || typeof g.matchMedia !== "function") return false;
-    const result: unknown = g.matchMedia("(prefers-reduced-motion: reduce)");
-    return typeof result === "object" && result !== null && "matches" in result && result.matches === true;
-  } catch {
-    return false;
-  }
-}
-
-const dashboardCollabFlow = signal(true);
-const dashboardFocusAttention = signal(false);
-const dashboardReduceMotion = signal(systemPrefersReducedMotion());
-
 function FactoryDashboardCanvas(props: {
   readonly ir: FactorySceneIR;
   readonly events: readonly SceneEventIR[];
@@ -1676,9 +1658,10 @@ function FactoryDashboardCanvas(props: {
   const hoveredPairKey = signal<string | null>(null);
   const selectedPairKey = signal<string | null>(null);
   const openShellZones = signal<Readonly<Record<string, boolean>>>({});
-  const collabFlow = dashboardCollabFlow;
-  const focusAttention = dashboardFocusAttention;
-  const reduceMotion = dashboardReduceMotion;
+  const collabFlow = signal(true);
+  const focusAttention = signal(actions().focusAttention === true);
+  const manualReduceMotion = signal<boolean | null>(null);
+  const reduceMotion = () => manualReduceMotion() ?? systemReduceMotion();
   const showMinimap = signal(true);
   const autoFit = signal(true);
   const zoom = signal(1);
@@ -1689,7 +1672,7 @@ function FactoryDashboardCanvas(props: {
   const zoneRects = signal<Readonly<Record<string, Rect>>>({});
   const cardRects = signal<Readonly<Record<string, Rect>>>({});
   const pulseClock = signal(Date.now());
-  const subCanvasId = dashboardSubCanvasActorId;
+  const subCanvasId = signal<string | null>(null);
   const lastTransitionMs = signal(SUB_CANVAS_TRANSITION_MS);
   const zoomOpacity = createAnimatedValue(1);
   const zoomScale = createAnimatedValue(1);
@@ -1850,7 +1833,7 @@ function FactoryDashboardCanvas(props: {
     const vw = size?.width || vpBox().width || 1040;
     const vh = size?.height || vpBox().height || 700;
     const spanW = vw < CANVAS_NARROW_BREAKPOINT ? Math.max(320, Math.round(vw) - 88) : 1100;
-    const scale = Math.min(1.02, Math.max(0.55, Math.min((vw - 30) / spanW, (vh - 36) / 620)));
+    const scale = Math.min(1.00, Math.max(0.55, Math.min((vw - 30) / spanW, (vh - 36) / 620)));
     const nextZoom = clampDashboardZoom(scale);
     zoom.set(nextZoom);
     setPanBoth(Math.max(8, (vw - spanW * nextZoom) / 2), Math.max(8, (vh - 620 * nextZoom) / 2));
@@ -2051,20 +2034,13 @@ function FactoryDashboardCanvas(props: {
     collabFlow.set(next);
     actions().onCollabFlowChange?.(next);
   };
-  const toggleFocusAttention = () => {
-    const next = !focusAttention();
-    focusAttention.set(next);
-    if (next && selectedId() !== null && !attentionIds().has(selectedId()!)) selectedId.set(null);
-    selectedPairKey.set(null);
-    if (next && subCanvasId() !== null) exitSubCanvas();
-    actions().onFocusAttentionChange?.(next);
-  };
   const toggleReduceMotion = () => {
     const next = !reduceMotion();
-    reduceMotion.set(next);
+    manualReduceMotion.set(next);
     actions().onReduceMotionChange?.(next);
   };
 
+  const isEmptyProject = () => ir().factories.length === 0;
   const stageWidth = () => Math.max(320, worldWidth() - 88);
   const subModel = (): Level1Model | null => {
     const id = subCanvasId();
@@ -2080,7 +2056,7 @@ function FactoryDashboardCanvas(props: {
     hoveredPairKey.set(null);
     selectedId.set(null);
     selectedPairKey.set(null);
-    if (reduceMotion() || systemPrefersReducedMotion()) {
+    if (reduceMotion()) {
       lastTransitionMs.set(0);
       zoomOpacity.set(1);
       zoomScale.set(1);
@@ -2104,7 +2080,7 @@ function FactoryDashboardCanvas(props: {
   function exitSubCanvas() {
     if (subCanvasId() === null) return;
     actions().onExitSubCanvas?.();
-    startLevelTransition(null);
+    if (actions().subCanvasActorId === undefined) startLevelTransition(null);
   }
 
   function enterSubCanvasById(actorId: string) {
@@ -2112,7 +2088,7 @@ function FactoryDashboardCanvas(props: {
     if (rootId === null) return;
     const sameTarget = subCanvasId() === rootId;
     actions().onEnterSubCanvas?.(rootId);
-    if (!sameTarget) startLevelTransition(rootId);
+    if (!sameTarget && actions().subCanvasActorId === undefined) startLevelTransition(rootId);
   }
 
   effect(() => {
@@ -2249,10 +2225,10 @@ function FactoryDashboardCanvas(props: {
         <View class="mb-2.5 flex-row flex-wrap items-center justify-between gap-2">
           <View class="flex-row flex-wrap items-center gap-1.5">
             <View style={{ width: 5.5, height: 5.5, borderRadius: 99, backgroundColor: token("positive") }} />
-            <Text testID={`scene-territory-title-${zoneId}`} style={{ fontSize: 11.5 }} class="font-medium text-ink-faint">
+            <Text testID={`scene-territory-title-${zoneId}`} class="text-(length:--text-label) font-medium text-ink-faint">
               {machineName}
             </Text>
-            <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{isPrimary ? "主控重心" : "协作地带"}</Text>
+            <Text class="text-(length:--text-label) text-ink-faint">{isPrimary ? "主控重心" : "协作地带"}</Text>
             {detailMode() ? (
               <View testID={`scene-zone-expert-${zoneId}`} class="rounded-(--radius-full) border border-edge bg-surface-raised px-2 py-0.5">
                 <Text class="text-(length:--text-label) text-ink-dim">
@@ -2270,7 +2246,7 @@ function FactoryDashboardCanvas(props: {
               class={`flex-row items-center gap-1 rounded-(--radius-full) border border-edge px-2.5 py-0.5 ${FOCUS_RING}`}
               style={{ backgroundColor: shellsOpen ? token("surface-hover") : withAlpha(token("surface-raised"), 0.7) }}
             >
-              <Text class="text-ink-faint" style={{ fontSize: 11 }}>
+              <Text class="text-(length:--text-label) text-ink-faint">
                 {`${shellCount} 个普通终端已折叠 ${shellsOpen ? "▾" : "▸"}`}
               </Text>
             </Button>
@@ -2289,11 +2265,11 @@ function FactoryDashboardCanvas(props: {
           >
             {shellActors.map((shell) => (
               <View testID={`scene-shell-row-${shell.id}`} class="w-full">
-                <Text style={{ fontSize: 11, numberOfLines: 1 }} class="text-ink-dim">{shell.title}</Text>
+                <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">{shell.title}</Text>
               </View>
             ))}
             {shellCount > shellActors.length ? (
-              <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{`另有 ${shellCount - shellActors.length} 个已静默收拢`}</Text>
+              <Text class="text-(length:--text-label) text-ink-faint">{`另有 ${shellCount - shellActors.length} 个已静默收拢`}</Text>
             ) : null}
           </View>
         ) : null}
@@ -2400,16 +2376,16 @@ function FactoryDashboardCanvas(props: {
           }}
         >
           <Text
-            style={{ fontSize: 10.5, color: lit ? token("accent") : token("ink-dim") }}
-            class="font-mono font-semibold"
+            style={{ color: lit ? token("accent") : token("ink-dim") }}
+            class="text-(length:--text-label) font-mono font-semibold"
           >
             {String(model.pair.count)}
           </Text>
           {lit ? (
             <Text
               testID={`scene-collab-topic-${collabPillTestID(model.pairKey).slice("scene-collab-pill-".length)}`}
-              style={{ fontSize: 10.5, color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
-              class="font-medium"
+              style={{ color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
+              class="text-(length:--text-label) font-medium"
             >
               {`${sym} ${collabPairTopic(model.pair)}`}
             </Text>
@@ -2449,26 +2425,17 @@ function FactoryDashboardCanvas(props: {
         testID="scene-crumb-global"
         accessibilityLabel="返回全局画布"
         onPress={exitSubCanvas}
-        class={`rounded-(--radius-full) px-1.5 py-1 ${FOCUS_RING}`}
-        style={{ backgroundColor: "transparent" }}
+        class={`rounded-(--radius-full) px-1.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
       >
-        <Text style={{ fontSize: 11.5 }} class="font-medium text-ink-dim">全局画布</Text>
+        <Text class="text-(length:--text-label) font-medium text-ink-dim">全局画布</Text>
       </Button>
-      <Text style={{ fontSize: 11.5 }} class="text-ink-faint">›</Text>
-      <Text testID="scene-crumb-current" style={{ fontSize: 12, color: token("accent") }} class="font-semibold">
+      <Text class="text-(length:--text-label) text-ink-faint">›</Text>
+      <Text testID="scene-crumb-current" style={{ color: token("accent") }} class="text-(length:--text-label) font-semibold">
         {subAliasTitle(model.parent)}
       </Text>
       {model.parent.duty?.trim() ? (
-        <Text style={{ fontSize: 11, maxWidth: 180, numberOfLines: 1 }} class="text-ink-faint">{`· ${model.parent.duty.trim()}`}</Text>
+        <Text style={{ maxWidth: 180, numberOfLines: 1 }} class="text-(length:--text-label) text-ink-faint">{`· ${model.parent.duty.trim()}`}</Text>
       ) : null}
-      <Button
-        testID="scene-subcanvas-back"
-        accessibilityLabel="返回全局 (Esc)"
-        onPress={exitSubCanvas}
-        class={`rounded-(--radius-full) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-      >
-        <Text style={{ fontSize: 11.5 }} class="font-semibold text-ink">返回全局 (Esc)</Text>
-      </Button>
     </View>
   );
 
@@ -2563,8 +2530,8 @@ function FactoryDashboardCanvas(props: {
         >
           <Text
             testID="scene-subcanvas-frame-label"
-            style={{ position: "absolute", left: 18, top: 10, fontSize: 11.5 }}
-            class="font-medium text-ink-faint"
+            style={{ position: "absolute", left: 18, top: 10 }}
+            class="text-(length:--text-label) font-medium text-ink-faint"
           >
             {`${subAliasTitle(parent)} 专属子画布 · ${machineName}${repoLabel !== "" ? ` · ${repoLabel}` : ""}`}
           </Text>
@@ -2645,16 +2612,16 @@ function FactoryDashboardCanvas(props: {
           >
             <View class="w-full flex-row items-center gap-1.5">
               <View style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: statusDotColor(parent), flexShrink: 0 }} />
-              <Text style={{ fontSize: 14, numberOfLines: 1 }} class="min-w-0 flex-1 font-semibold text-ink">{subAliasTitle(parent)}</Text>
+              <Text style={{ numberOfLines: 1 }} class="text-(length:--text-ui) min-w-0 flex-1 font-semibold text-ink">{subAliasTitle(parent)}</Text>
               {parentRoleTag !== "" ? (
-                <Text style={{ fontSize: 10, color: token("ink-faint") }} class="font-semibold">{parentRoleTag}</Text>
+                <Text style={{ color: token("ink-faint") }} class="text-(length:--text-label) font-semibold">{parentRoleTag}</Text>
               ) : null}
             </View>
-            <Text style={{ fontSize: 11.5, numberOfLines: 1 }} class="text-ink-dim">
+            <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">
               {parent.duty?.trim() || bossTaskSummary(parent) || stateLabel(parent)}
             </Text>
             <View class="w-full flex-row items-center justify-between gap-1">
-              <Text style={{ fontSize: 10.5, numberOfLines: 1 }} class="text-ink-faint">{`${stateLabel(parent)} · ${machineName}`}</Text>
+              <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-faint">{`${stateLabel(parent)} · ${machineName}`}</Text>
               {parentShowAt ? (
                 <Button
                   testID={`scene-actor-at-${parent.id}`}
@@ -2662,7 +2629,7 @@ function FactoryDashboardCanvas(props: {
                   onPress={() => actions().onQuickAtMention?.(parent.id)}
                   class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
                 >
-                  <Text style={{ fontSize: 10 }} class="font-semibold text-ink-dim">@他</Text>
+                  <Text class="text-(length:--text-label) font-semibold text-ink-dim">@他</Text>
                 </Button>
               ) : null}
             </View>
@@ -2675,7 +2642,17 @@ function FactoryDashboardCanvas(props: {
             class="absolute items-center justify-center rounded-(--radius-sm) border border-dashed border-edge-strong"
             style={{ position: "absolute", left: layout.empty.x, top: layout.empty.y, width: layout.empty.width, height: layout.empty.height, zIndex: SCENE_ZONES_GRID_Z_INDEX }}
           >
-            <Text style={{ fontSize: 12 }} class="text-ink-faint">{`当前无下属子进程 · 可向 ${subAliasTitle(parent)} 派活`}</Text>
+            <View class="items-center gap-2">
+              <Text class="text-(length:--text-label) text-ink-faint">{`当前无下属子进程 · 可向 ${subAliasTitle(parent)} 派活`}</Text>
+              <Button
+                testID="scene-subcanvas-empty-at"
+                accessibilityLabel={`向 ${subAliasTitle(parent)} 派活`}
+                onPress={() => actions().onQuickAtMention?.(parent.id)}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-accent bg-surface px-3 py-1 ${FOCUS_RING} hover:bg-surface-hover`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-accent">{`向 ${subAliasTitle(parent)} 派活`}</Text>
+              </Button>
+            </View>
           </View>
         ) : (
           model.children.map((child) => {
@@ -2717,18 +2694,18 @@ function FactoryDashboardCanvas(props: {
                 >
                   <View class="w-full flex-row items-center gap-1.5">
                     <View style={{ width: 8, height: 8, borderRadius: 99, backgroundColor: statusDotColor(child), flexShrink: 0 }} />
-                    <Text style={{ fontSize: 13, numberOfLines: 1 }} class="min-w-0 flex-1 font-semibold text-ink">
+                    <Text style={{ numberOfLines: 1 }} class="text-(length:--text-ui) min-w-0 flex-1 font-semibold text-ink">
                       {actorDisplayTitle(child, detailMode())}
                     </Text>
-                    <Text style={{ fontSize: 10.5, color: childAttention ? token("warn") : token("ink-faint") }} class="font-medium">
+                    <Text style={{ color: childAttention ? token("warn") : token("ink-faint") }} class="text-(length:--text-label) font-medium">
                       {stateLabel(child)}
                     </Text>
                   </View>
                   {summary !== "" ? (
-                    <Text style={{ fontSize: 11.5, numberOfLines: 1 }} class="text-ink-dim">{summary}</Text>
+                    <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink-dim">{summary}</Text>
                   ) : null}
                   <View class="w-full flex-row items-center justify-between gap-1">
-                    <Text style={{ fontSize: 10.5 }} class="text-ink-faint">{bossRoleLabel(child.role, false)}</Text>
+                    <Text class="text-(length:--text-label) text-ink-faint">{bossRoleLabel(child.role, false)}</Text>
                     {(hoveredId() === child.id || selectedId() === child.id || childAttention) &&
                     routableMentionAlias(child.alias) !== "" ? (
                       <Button
@@ -2737,7 +2714,7 @@ function FactoryDashboardCanvas(props: {
                         onPress={() => actions().onQuickAtMention?.(child.id)}
                         class={`rounded-(--radius-full) border border-edge-strong bg-surface px-1.5 py-0.5 ${FOCUS_RING}`}
                       >
-                        <Text style={{ fontSize: 10 }} class="font-semibold text-ink-dim">@他</Text>
+                        <Text class="text-(length:--text-label) font-semibold text-ink-dim">@他</Text>
                       </Button>
                     ) : null}
                   </View>
@@ -2760,9 +2737,9 @@ function FactoryDashboardCanvas(props: {
           class="absolute flex-col gap-1.5"
           style={{ position: "absolute", left: layout.ports.x, top: layout.ports.y, width: layout.ports.width, zIndex: 4 }}
         >
-          <Text testID="scene-external-ports-title" style={{ fontSize: 10.5, paddingLeft: 2 }} class="font-medium text-ink-faint">外部协作端口</Text>
+          <Text testID="scene-external-ports-title" style={{ paddingLeft: 2 }} class="text-(length:--text-label) font-medium text-ink-faint">外部协作端口</Text>
           {model.externalPorts.length === 0 ? (
-            <Text testID="scene-external-ports-empty" style={{ fontSize: 11, paddingLeft: 2 }} class="text-ink-faint">暂无外部协作往来</Text>
+            <Text testID="scene-external-ports-empty" style={{ paddingLeft: 2 }} class="text-(length:--text-label) text-ink-faint">暂无外部协作往来</Text>
           ) : (
             model.externalPorts.map((port) => {
               const selected = selectedPairKey() === port.pairKey;
@@ -2784,10 +2761,10 @@ function FactoryDashboardCanvas(props: {
                     backgroundColor: selected ? token("bubble") : token("surface-raised"),
                   }}
                 >
-                  <Text style={{ fontSize: 11.5, color: selected ? token("accent") : token("ink-dim"), numberOfLines: 1 }} class="min-w-0 flex-1 font-medium">
+                  <Text style={{ color: selected ? token("accent") : token("ink-dim"), numberOfLines: 1 }} class="text-(length:--text-label) min-w-0 flex-1 font-medium">
                     {`${port.directionSymbol} ${port.peerLabel}`}
                   </Text>
-                  <Text style={{ fontSize: 11, color: selected ? token("accent") : token("ink") }} class="font-mono font-semibold">
+                  <Text style={{ color: selected ? token("accent") : token("ink") }} class="text-(length:--text-label) font-mono font-semibold">
                     {String(port.pair.count)}
                   </Text>
                 </Button>
@@ -3024,16 +3001,16 @@ function FactoryDashboardCanvas(props: {
                         }}
                       >
                         <Text
-                          style={{ fontSize: 10.5, color: lit ? token("accent") : token("ink-dim") }}
-                          class="font-mono font-semibold"
+                          style={{ color: lit ? token("accent") : token("ink-dim") }}
+                          class="text-(length:--text-label) font-mono font-semibold"
                         >
                           {String(model.pair.count)}
                         </Text>
                         {lit ? (
                           <Text
                             testID={`scene-collab-topic-${collabPillTestID(model.pairKey).slice("scene-collab-pill-".length)}`}
-                            style={{ fontSize: 10.5, color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
-                            class="font-medium"
+                            style={{ color: token("accent"), maxWidth: model.labelWidth - 34, numberOfLines: 1 }}
+                            class="text-(length:--text-label) font-medium"
                           >
                             {`${sym} ${collabPairTopic(model.pair)}`}
                           </Text>
@@ -3069,7 +3046,7 @@ function FactoryDashboardCanvas(props: {
         </View>
 
         {subModel() !== null ? renderBreadcrumb(subModel()!) : null}
-        {subModel() === null ? (
+        {subModel() === null && !isEmptyProject() ? (
         <View
           testID="scene-loc-filters"
           role="group"
@@ -3084,15 +3061,15 @@ function FactoryDashboardCanvas(props: {
             accessibilityLabel={`全部 (${orderedZones().length})`}
             accessibilityState={{ selected: locFilter() === "all" }}
             onPress={() => locFilter.set("all")}
-            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+            class={`min-h-8 rounded-(--radius-full) border px-2.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             style={{
-              backgroundColor: locFilter() === "all" ? withAlpha(token("accent"), 0.1) : "transparent",
-              borderColor: locFilter() === "all" ? withAlpha(token("accent"), 0.42) : "transparent",
+              backgroundColor: locFilter() === "all" ? withAlpha(token("accent"), 0.1) : token("surface"),
+              borderColor: locFilter() === "all" ? withAlpha(token("accent"), 0.42) : token("edge"),
             }}
           >
             <Text
-              style={{ fontSize: 11.5, color: locFilter() === "all" ? token("accent") : token("ink-dim") }}
-              class={locFilter() === "all" ? "font-semibold" : "font-medium"}
+              style={{ color: locFilter() === "all" ? token("accent") : token("ink-dim") }}
+              class={`text-(length:--text-label) ${locFilter() === "all" ? "font-semibold" : "font-medium"}`}
             >
               {`全部 (${orderedZones().length})`}
             </Text>
@@ -3107,15 +3084,15 @@ function FactoryDashboardCanvas(props: {
                 accessibilityLabel={label}
                 accessibilityState={{ selected: active() }}
                 onPress={() => locFilter.set(machine.id)}
-                class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+                class={`min-h-8 rounded-(--radius-full) border px-2.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
                 style={{
-                  backgroundColor: active() ? withAlpha(token("accent"), 0.1) : "transparent",
-                  borderColor: active() ? withAlpha(token("accent"), 0.42) : "transparent",
+                  backgroundColor: active() ? withAlpha(token("accent"), 0.1) : token("surface"),
+                  borderColor: active() ? withAlpha(token("accent"), 0.42) : token("edge"),
                 }}
               >
                 <Text
-                  style={{ fontSize: 11.5, color: active() ? token("accent") : token("ink-dim") }}
-                  class={active() ? "font-semibold" : "font-medium"}
+                  style={{ color: active() ? token("accent") : token("ink-dim") }}
+                  class={`text-(length:--text-label) ${active() ? "font-semibold" : "font-medium"}`}
                 >
                   {label}
                 </Text>
@@ -3125,6 +3102,7 @@ function FactoryDashboardCanvas(props: {
         </View>
         ) : null}
 
+        {!isEmptyProject() ? (
         <View
           testID="scene-top-bar-hud"
           role="group"
@@ -3139,35 +3117,17 @@ function FactoryDashboardCanvas(props: {
             accessibilityLabel="协作流"
             accessibilityState={{ selected: collabFlow(), pressed: collabFlow() }}
             onPress={toggleCollabFlow}
-            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+            class={`min-h-8 rounded-(--radius-full) border px-2.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             style={{
-              backgroundColor: collabFlow() ? withAlpha(token("accent"), 0.1) : "transparent",
-              borderColor: collabFlow() ? withAlpha(token("accent"), 0.42) : "transparent",
+              backgroundColor: collabFlow() ? withAlpha(token("accent"), 0.1) : token("surface"),
+              borderColor: collabFlow() ? withAlpha(token("accent"), 0.42) : token("edge"),
             }}
           >
             <Text
-              style={{ fontSize: 11.5, color: collabFlow() ? token("accent") : token("ink-dim") }}
-              class={collabFlow() ? "font-semibold" : "font-medium"}
+              style={{ color: collabFlow() ? token("accent") : token("ink-dim") }}
+              class={`text-(length:--text-label) ${collabFlow() ? "font-semibold" : "font-medium"}`}
             >
               协作流
-            </Text>
-          </Button>
-          <Button
-            testID="scene-toggle-attention"
-            accessibilityLabel={`仅看需处理 (${attentionIds().size})`}
-            accessibilityState={{ selected: focusAttention(), pressed: focusAttention() }}
-            onPress={toggleFocusAttention}
-            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
-            style={{
-              backgroundColor: focusAttention() ? withAlpha(token("warn"), 0.14) : "transparent",
-              borderColor: focusAttention() ? withAlpha(token("warn"), 0.55) : "transparent",
-            }}
-          >
-            <Text
-              style={{ fontSize: 11.5, color: focusAttention() ? token("warn") : token("ink-dim") }}
-              class={focusAttention() ? "font-semibold" : "font-medium"}
-            >
-              {`仅看需处理 (${attentionIds().size})`}
             </Text>
           </Button>
           <Button
@@ -3175,22 +3135,22 @@ function FactoryDashboardCanvas(props: {
             accessibilityLabel="减弱动效"
             accessibilityState={{ selected: reduceMotion(), pressed: reduceMotion() }}
             onPress={toggleReduceMotion}
-            class={`rounded-(--radius-full) border px-2.5 py-1 ${FOCUS_RING}`}
+            class={`min-h-8 rounded-(--radius-full) border px-2.5 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             style={{
-              backgroundColor: reduceMotion() ? withAlpha(token("accent"), 0.1) : "transparent",
-              borderColor: reduceMotion() ? withAlpha(token("accent"), 0.42) : "transparent",
+              backgroundColor: reduceMotion() ? withAlpha(token("accent"), 0.1) : token("surface"),
+              borderColor: reduceMotion() ? withAlpha(token("accent"), 0.42) : token("edge"),
             }}
           >
             <Text
-              style={{ fontSize: 11.5, color: reduceMotion() ? token("accent") : token("ink-dim") }}
-              class={reduceMotion() ? "font-semibold" : "font-medium"}
+              class={`text-(length:--text-label) ${reduceMotion() ? "font-semibold text-accent" : "font-medium text-ink-dim"}`}
             >
               减弱动效
             </Text>
           </Button>
         </View>
+        ) : null}
 
-        {subModel() === null ? (
+        {subModel() === null && !isEmptyProject() ? (
         <View
           testID="scene-minimap-hud"
           class="absolute flex-col items-start gap-1.5"
@@ -3208,15 +3168,15 @@ function FactoryDashboardCanvas(props: {
                 class="flex-row items-center justify-between border-b border-edge"
                 style={{ paddingTop: 3, paddingBottom: 3, paddingLeft: 9, paddingRight: 7 }}
               >
-                <Text class="text-ink-faint" style={{ fontSize: 10 }}>缩略图</Text>
+                <Text class="text-(length:--text-label) text-ink-faint">缩略图</Text>
                 <Button
                   testID="scene-minimap-collapse"
                   accessibilityLabel="收起缩略图"
                   onPress={() => showMinimap.set(false)}
-                  class={`items-center justify-center rounded-(--radius-sm) ${FOCUS_RING}`}
-                  style={{ width: 18, height: 18, backgroundColor: "transparent" }}
+                  class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-sm) hover:bg-surface-hover ${FOCUS_RING}`}
+                  style={{ width: 24, height: 24 }}
                 >
-                  <Text class="text-ink-faint" style={{ fontSize: 12, lineHeight: 14 }}>−</Text>
+                  <Text class="text-(length:--text-label) text-ink-faint">−</Text>
                 </Button>
               </View>
               <View
@@ -3253,12 +3213,13 @@ function FactoryDashboardCanvas(props: {
               class={`rounded-(--radius-full) border border-edge px-2.5 py-1 ${FOCUS_RING}`}
               style={{ backgroundColor: withAlpha(token("chrome-bg"), 0.9), boxShadow: floatShadow }}
             >
-              <Text class="text-ink-dim" style={{ fontSize: 11 }}>缩略图</Text>
+              <Text class="text-(length:--text-label) text-ink-dim">缩略图</Text>
             </Button>
           )}
         </View>
         ) : null}
 
+        {!isEmptyProject() ? (
         <View
           testID="scene-bottom-right-hud"
           class="absolute flex-row flex-wrap items-center justify-end gap-2"
@@ -3280,22 +3241,20 @@ function FactoryDashboardCanvas(props: {
               testID="scene-zoom-out"
               accessibilityLabel="缩小"
               onPress={() => stepZoom(-0.12)}
-              class="items-center justify-center rounded-(--radius-full) px-2 py-1"
-              style={{ backgroundColor: "transparent" }}
+              class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-full) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             >
-              <Text class="text-ink-dim" style={{ fontSize: 11 }}>−</Text>
+              <Text class="text-(length:--text-label) text-ink-dim">−</Text>
             </Button>
             <View class="min-w-9 items-center justify-center px-1">
-              <Text testID="scene-zoom-readout" class="font-mono text-ink-dim" style={{ fontSize: 11 }}>{`${Math.round(zoom() * 100)}%`}</Text>
+              <Text testID="scene-zoom-readout" class="text-(length:--text-label) font-mono text-ink-dim">{`${Math.round(zoom() * 100)}%`}</Text>
             </View>
             <Button
               testID="scene-zoom-in"
               accessibilityLabel="放大"
               onPress={() => stepZoom(0.12)}
-              class="items-center justify-center rounded-(--radius-full) px-2 py-1"
-              style={{ backgroundColor: "transparent" }}
+              class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-full) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             >
-              <Text class="text-ink-dim" style={{ fontSize: 11 }}>+</Text>
+              <Text class="text-(length:--text-label) text-ink-dim">+</Text>
             </Button>
             <Button
               testID="scene-fit-canvas"
@@ -3304,22 +3263,21 @@ function FactoryDashboardCanvas(props: {
                 autoFit.set(true);
                 fitCanvas();
               }}
-              class="items-center justify-center rounded-(--radius-full) px-2 py-1"
-              style={{ backgroundColor: "transparent" }}
+              class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-full) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             >
-              <Text class="text-ink-dim" style={{ fontSize: 11 }}>适配</Text>
+              <Text class="text-(length:--text-label) text-ink-dim">适配</Text>
             </Button>
             <Button
               testID="scene-reset-canvas"
               accessibilityLabel="重置"
               onPress={resetCanvas}
-              class="items-center justify-center rounded-(--radius-full) px-2 py-1"
-              style={{ backgroundColor: "transparent" }}
+              class={`min-h-6 min-w-6 items-center justify-center rounded-(--radius-full) px-2 py-1 hover:bg-surface-hover ${FOCUS_RING}`}
             >
-              <Text class="text-ink-dim" style={{ fontSize: 11 }}>重置</Text>
+              <Text class="text-(length:--text-label) text-ink-dim">重置</Text>
             </Button>
           </View>
         </View>
+        ) : null}
       </View>
     </View>
   );

@@ -1,4 +1,4 @@
-import { Canvas, Scroll, Text, View, effect, signal, untracked, type Accessor } from "nsh";
+import { Canvas, Scroll, Text, View, effect, keymap, signal, untracked, type Accessor } from "nsh";
 import { Button, Input } from "nsh/base";
 import type { Factory } from "../../../../packages/node/src/domain/factory.ts";
 import type { FactoryId } from "../../../../packages/node/src/domain/ids.ts";
@@ -100,7 +100,6 @@ import type {
   SceneHarnessSummaryIR,
 } from "./scene-ir-contract";
 import {
-  dashboardSubCanvasActorId,
   SceneRendererSurface,
   subCanvasRootActorId,
   type SceneRenderActions,
@@ -159,7 +158,7 @@ import {
   type ExternalTerminalTailView,
   type NodeInspectorDrawerTab,
 } from "./NodeInspectorDrawer";
-import { ReadinessHull } from "./ReadinessHull";
+import { DecorativeGlyph } from "./OnboardingView";
 import { RepoMountPanel } from "./RepoMountPanel";
 import { DEFAULT_PET_SKIN_RENDERER, DEFAULT_PET_THEMES } from "./pet-skin";
 import { WorkbenchRail } from "./WorkbenchRail";
@@ -199,6 +198,8 @@ export interface ForemanConsoleProps {
   readonly detailModeDefault?: boolean;
   readonly refusalNotice?: SceneRefusalNoticeIR | null;
   readonly sceneRendererId?: SceneRendererId;
+  readonly petVisible?: Accessor<boolean>;
+  readonly onTogglePet?: () => void;
 }
 
 interface SceneHubExtensions extends CollabHubExtensions, SceneHubV08Extensions {
@@ -819,8 +820,10 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const localAssistantName = signal(DEFAULT_ASSISTANT_NAME);
   const activeView = signal<ConsoleViewId>("canvas");
   const petPopoverOpen = signal(false);
+  const projectScope = signal<string>("all");
+  const projectMenuOpen = signal(false);
+  const subCanvasActorId = signal<string | null>(null);
   const memoryScope = signal<string>("all");
-  const canvasZoomPct = signal(100);
   const detailMode = signal(props.detailModeDefault ?? false);
   const sceneSnapshot = signal<FactorySceneIR | null>(null);
   const hubSceneEvents = signal<readonly SceneEventIR[]>([]);
@@ -901,6 +904,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const assistantName = () =>
     normalizeAssistantName(props.assistantName ?? localAssistantName()) ?? DEFAULT_ASSISTANT_NAME;
+
+  const petVisible = (): boolean => props.petVisible?.() ?? true;
 
   const isNarrow = () => containerWidth() > 0 && containerWidth() < NARROW_BREAKPOINT;
 
@@ -1230,7 +1235,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       consoleFocusAttention.set(false);
       collabFlowEnabled.set(true);
       reduceMotionEnabled.set(false);
-      dashboardSubCanvasActorId.set(null);
+      subCanvasActorId.set(null);
       hcLabelSyncEnabled.set(readHcLabelSyncEnabled(hub as unknown as SceneHubExtensions | null));
     });
     snapshotRefreshGuard.cancelPending();
@@ -1431,6 +1436,29 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       off();
       offSceneEvents?.();
     };
+  });
+
+  // Route the legacy settings flag to the single in-shell settings view.
+  effect(() => {
+    if (props.settingsOpen()) activeView.set("settings");
+  });
+
+  // Esc priority: transient shell surfaces close before canvas/drawer handlers fire.
+  effect(() => {
+    if (!petPopoverOpen()) return;
+    return keymap.bind("escape", () => petPopoverOpen.set(false));
+  });
+  effect(() => {
+    if (!projectMenuOpen()) return;
+    return keymap.bind("escape", () => projectMenuOpen.set(false));
+  });
+  effect(() => {
+    if (!creating()) return;
+    return keymap.bind("escape", () => {
+      creating.set(false);
+      newName.set("");
+      createFailed.set(false);
+    });
   });
 
   // Keep the hub chief dispatch target aligned with the factory selected in the console.
@@ -1761,7 +1789,27 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   const sceneEvents = (): readonly SceneEventIR[] => [...hubSceneEvents(), ...localSceneEvents()];
 
   const canvasIr = (): FactorySceneIR => {
-    const ir = sceneIr();
+    const rawIr = sceneIr();
+    const scope = projectScope();
+    const ir: FactorySceneIR = scope === "all" ? rawIr : (() => {
+      const actors = rawIr.actors.filter((actor) => actor.factoryId === scope);
+      const actorIds = new Set(actors.map((actor) => actor.id));
+      const machineIds = new Set(actors.map((actor) => actor.machineId));
+      return {
+        ...rawIr,
+        factories: rawIr.factories.filter((factory) => factory.id === scope),
+        machines: rawIr.machines.filter((machine) => machineIds.has(machine.id)),
+        actors,
+        exchanges: (rawIr.exchanges ?? []).filter((pair) => actorIds.has(pair.actorAId) || actorIds.has(pair.actorBId)),
+        recentExchanges: (rawIr.recentExchanges ?? []).filter(
+          (exchange) => actorIds.has(exchange.fromActorId) || actorIds.has(exchange.toActorId),
+        ),
+        decisions: rawIr.decisions.filter((decision) => decision.factoryId === undefined || decision.factoryId === scope),
+        memories: rawIr.memories.filter(
+          (memory) => memory.factoryId === undefined || memory.factoryId === scope,
+        ),
+      };
+    })();
     const pending = pendingL2Cards();
     const sceneById = new Map(l2SceneDecisions().map((decision) => [decision.id, decision] as const));
     const decisions: SceneDecisionIR[] = pending.map((card) => {
@@ -2074,7 +2122,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       return;
     }
     settingsNotice.set(null);
-    props.onToggleSettings();
+    activeView.set("settings");
+    if (!props.settingsOpen()) props.onToggleSettings();
   };
 
   const anyMindLive = () =>
@@ -2169,7 +2218,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       memoryScope.set("hub");
       inspectorMode.set("mind");
       drawerMode.set("memory");
-      activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
       return;
     }
@@ -2189,7 +2237,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       if (cluster !== null) {
         foreman.set(selectFactory(foreman(), cluster.id));
       }
-      activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
       return;
     }
@@ -2203,7 +2250,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
           drawerTab.set("brief");
           drawerMode.set("node");
           foreman.set(selectFactory(foreman(), cluster.id));
-          activeView.set("canvas");
           if (isNarrow()) hubOpen.set(false);
           return;
         }
@@ -2219,7 +2265,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       drawerTab.set(fallbackCluster.lanes.length > 0 ? "brief" : "mind");
       drawerMode.set("node");
       foreman.set(selectFactory(foreman(), fallbackCluster.id));
-      activeView.set("canvas");
       if (isNarrow()) hubOpen.set(false);
     }
   };
@@ -2932,12 +2977,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const factoryId = selected()?.factoryId;
     if (factoryId === undefined || !isAnyFactoryWorking()) return undefined;
     return () => void cancelTurn(factoryId);
-  };
-
-  const openCreateFactory = (): void => {
-    newName.set("");
-    createFailed.set(false);
-    creating.set(true);
   };
 
   const createNewFactory = async (): Promise<void> => {
@@ -3728,7 +3767,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     const next = !consoleFocusAttention();
     consoleFocusAttention.set(next);
     if (next) {
-      dashboardSubCanvasActorId.set(null);
+      subCanvasActorId.set(null);
       if (isNarrow()) hubOpen.set(true);
     }
   };
@@ -3741,7 +3780,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     externalInspectedNode.set(null);
     selectedExchangePair.set(null);
     consoleFocusAttention.set(false);
-    dashboardSubCanvasActorId.set(targetId);
+    subCanvasActorId.set(targetId);
   };
 
   const resolveActorDrawerTarget = (
@@ -3756,7 +3795,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const handleSelectExchange = (pair: SceneExchangePairIR): void => {
     const actors = sceneIr().actors;
-    const subOwnerId = dashboardSubCanvasActorId();
+    const subOwnerId = subCanvasActorId();
     const pairInSubCanvas =
       subOwnerId !== null &&
       (pair.actorAId === subOwnerId ||
@@ -3788,7 +3827,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     selectedExchangePair.set(null);
     activeView.set("canvas");
     consoleFocusAttention.set(false);
-    dashboardSubCanvasActorId.set(rootId);
+    subCanvasActorId.set(rootId);
   };
 
   const sceneActions = (): SceneRenderActions => ({
@@ -3822,13 +3861,13 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onTakeOver: handleSceneTakeOver,
     onHandBack: handleSceneHandBack,
     onJumpDecision: (decisionId) => jumpToL2(decisionId),
-    onZoomChange: (zoomPercent) => canvasZoomPct.set(zoomPercent),
     onSelectExchange: handleSelectExchange,
+    subCanvasActorId: subCanvasActorId(),
     onEnterSubCanvas: (actorId) => {
-      dashboardSubCanvasActorId.set(actorId);
+      subCanvasActorId.set(actorId);
     },
     onExitSubCanvas: () => {
-      dashboardSubCanvasActorId.set(null);
+      subCanvasActorId.set(null);
     },
     focusAttention: consoleFocusAttention(),
     onFocusAttentionChange: (enabled) => consoleFocusAttention.set(enabled),
@@ -3837,21 +3876,37 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     onQuickAtMention: handleQuickAtMention,
   });
 
+  const projectScopeLabel = (): string => {
+    const scope = projectScope();
+    if (scope === "all") return "全部项目";
+    return factories().find((factory) => factory.id === scope)?.name ?? scope;
+  };
+
+  const selectProjectScope = (factoryId: string | null): void => {
+    projectScope.set(factoryId ?? "all");
+    projectMenuOpen.set(false);
+    subCanvasActorId.set(null);
+    consoleFocusAttention.set(false);
+    drawerMode.set(null);
+    if (factoryId === null) {
+      foreman.set({ ...foreman(), selectedFactoryId: null });
+    } else {
+      foreman.set(selectFactory(foreman(), factoryId));
+    }
+  };
+
   const selectModuleView = (view: ConsoleViewId): void => {
     activeView.set(view);
     petPopoverOpen.set(false);
-    if (view !== "canvas") canvasZoomPct.set(100);
     if (isNarrow()) hubOpen.set(false);
   };
 
-  const renderAttentionStrip = () => {
+  const renderAttentionControls = () => {
     const summary = attentionSummary();
+    if (summary.count === 0) return null;
     const focused = consoleFocusAttention();
     return (
-      <View
-        testID="console-attention-bar"
-        class="shrink-0 flex-row flex-wrap items-center gap-1.5 border-b border-edge bg-surface-raised px-3 py-1.5"
-      >
+      <>
         <Button
           testID="attention-locate"
           accessibilityLabel={attentionLocateLabel(summary.count)}
@@ -3878,7 +3933,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             <Text class="text-(length:--text-label) font-semibold text-accent">深入子画布 ↗</Text>
           </Button>
         ) : null}
-      </View>
+      </>
     );
   };
 
@@ -4112,6 +4167,102 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     );
   };
 
+  const renderInspectorDock = () => {
+    if (drawerMode() === null) return null;
+    return (
+      <View
+        class={
+          isNarrow()
+            ? "h-full min-w-0 flex-1 flex-col bg-surface"
+            : "h-full w-[372px] shrink-0 flex-col bg-surface"
+        }
+      >
+        <NodeInspectorDrawer
+          open={drawerMode() !== null}
+          mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
+          activeTab={drawerTab()}
+          pair={selectedExchangePair()}
+          exchanges={sceneIr().recentExchanges}
+          actors={sceneIr().actors}
+          contextActorId={selectedExchangePair() !== null ? (drawerContextActorId() ?? undefined) : undefined}
+          hcLabelSyncEnabled={hcLabelSyncEnabled()}
+          onChangeHcLabelSync={(enabled) => hcLabelSyncEnabled.set(enabled)}
+          node={drawerMode() === "memory" ? null : inspectedNode()}
+          mind={inspectedMind()}
+          memoryPanelProps={drawerMode() === "memory" ? buildMemoryPanelProps(true) : undefined}
+          l2Card={drawerMode() === "memory" ? null : inspectedL2Card()}
+          actionNotice={drawerMode() === "memory" ? null : inspectorActionNotice()}
+          escapeDisabled={contextModalOpen()}
+          detailMode={detailMode()}
+          takingOver={isNodeTakingOver(inspectedNode())}
+          hub={props.hub}
+          actor={inspectedActor()}
+          factories={factories().map((f) => ({ id: f.id, name: f.name }))}
+          sceneMemory={inspectedSceneMemory()}
+          harnessSummary={inspectedHarnessSummary()}
+          externalTerminalTail={inspectedExternalTerminalTail()}
+          onRefreshExternalTerminalTail={() => {
+            const node = inspectedNode();
+            if (node !== null) loadExternalTerminalTail(node.addr, inspectedActor()?.factoryId ?? node.factoryId);
+          }}
+          onOpenPrLink={(prRef, previewUrl) => {
+            const node = inspectedNode();
+            const actor = inspectedActor();
+            handleOpenPrDeepLink({
+              factoryId: actor?.factoryId ?? node?.factoryId ?? "hub",
+              nodeId: node?.id ?? prRef,
+              label: prRef,
+              prRef,
+              ...(previewUrl !== undefined ? { previewUrl } : {}),
+              ...(actor?.bundleId !== undefined ? { bundleId: actor.bundleId } : {}),
+            });
+          }}
+          refusalNotice={props.refusalNotice}
+          onRetryRefusal={retryLatestRefusal}
+          refusalRetryAvailable={lastDispatchAttempt() !== null}
+          adoptPreview={adoptPreviewState()}
+          adoptSourceFactoryIds={factories()
+            .map((factory) => factory.id)
+            .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
+          onChangeMode={(mode) => inspectorMode.set(mode)}
+          onChangeTab={(tab) => {
+            drawerTab.set(tab);
+            if (tab !== "collab") selectedExchangePair.set(null);
+          }}
+          onMentionActor={handleMentionActor}
+          onAdoptExternalActor={handleAdoptExternalActor}
+          onUpdateActorIdentity={handleUpdateActorIdentity}
+          onOpenActorSubCanvas={openActorSubCanvas}
+          onOpenSettings={() => {
+            externalInspectedNode.set(null);
+            drawerMode.set(null);
+            selectedExchangePair.set(null);
+            activeView.set("settings");
+            if (isNarrow()) hubOpen.set(false);
+          }}
+          onClose={() => {
+            externalInspectedNode.set(null);
+            selectedExchangePair.set(null);
+            drawerMode.set(null);
+          }}
+          onOpenMStarView={(node) => void handleOpenMStarView(node)}
+          onTakeoverHerdr={(node) =>
+            void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
+          }
+          onHandBack={(node) => void performHandBack(node.id)}
+          onAdoptPreview={(sourceId) => void handleAdoptPreview(sourceId)}
+          onAdopt={(item) => void handleAdoptItem(item)}
+          onSelectL2Option={selectL2Option}
+          onConfirmL2={(cardId) => void confirmL2(cardId)}
+          onReviewCandidate={(factoryId, candidateId, action) =>
+            void handleReviewCandidate(factoryId, candidateId, action)
+          }
+          onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
+        />
+      </View>
+    );
+  };
+
   const renderPrimaryView = () => {
     const view = activeView();
     if (view === "team") {
@@ -4155,18 +4306,21 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     }
     if (view === "list") {
       return (
-        <View testID="list-module-view" class="min-h-0 flex-1 flex-col">
-          <ListFallbackView
-            clusters={clusters()}
-            pendingL2Cards={pendingL2Cards()}
-            narrow={isNarrow()}
-            detailMode={detailMode()}
-            onInspectNode={(nodeId, mode) => openInspector(nodeId, mode)}
-            onTakeover={(address, factoryId, nodeId) =>
-              void handleTakeoverHerdr(address, factoryId, nodeId)
-            }
-            onJumpL2={(cardId) => jumpToL2(cardId)}
-          />
+        <View class="relative min-h-0 flex-1 flex-row">
+          <View testID="list-module-view" class="min-h-0 min-w-0 flex-1 flex-col">
+            <ListFallbackView
+              clusters={clusters()}
+              pendingL2Cards={pendingL2Cards()}
+              narrow={isNarrow()}
+              detailMode={detailMode()}
+              onInspectNode={(nodeId, mode) => openInspector(nodeId, mode)}
+              onTakeover={(address, factoryId, nodeId) =>
+                void handleTakeoverHerdr(address, factoryId, nodeId)
+              }
+              onJumpL2={(cardId) => jumpToL2(cardId)}
+            />
+          </View>
+          {renderInspectorDock()}
         </View>
       );
     }
@@ -4192,23 +4346,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     return (
       <View class="relative min-h-0 flex-1 flex-row">
         <View testID="scene-stage-pane" class="relative min-w-0 flex-1 flex-col bg-surface">
-          {ir.factories.length === 0 ? (
-            <View
-              testID="scene-empty"
-              class="mx-4 mt-3 flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-md) border border-edge bg-surface-raised px-3 py-2.5"
-            >
-              <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim">
-                还没有进行中的项目产线，新建工厂后即可在这里查看全局进展。
-              </Text>
-              <Button
-                testID="scene-create-factory"
-                onPress={openCreateFactory}
-                class={`min-h-8 shrink-0 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-3 py-1 ${FOCUS_RING}`}
-              >
-                <Text class="text-(length:--text-label) font-semibold text-primary-ink">+ 新建工厂</Text>
-              </Button>
-            </View>
-          ) : null}
           <View class="min-h-0 flex-1">
             <SceneRendererSurface
               rendererId={props.sceneRendererId ?? "factory-soft-dashboard"}
@@ -4218,9 +4355,20 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               detailMode={detailMode()}
             />
           </View>
+          {ir.factories.length === 0 ? (
+            <View
+              testID="scene-empty"
+              class="absolute inset-0 z-10 flex-col items-center justify-center gap-2 bg-canvas-bg px-6"
+              style={{ pointerEvents: "none" }}
+            >
+              <DecorativeGlyph glyph="✦" class="text-(length:--text-title) text-accent" />
+              <Text class="text-(length:--text-title) font-semibold text-ink">从第一个项目开始</Text>
+              <Text class="text-(length:--text-ui) text-ink-dim">把目标和团队放在一起，随时看见进展。</Text>
+            </View>
+          ) : null}
           {renderStageRefusalBanner()}
           {dynamicSurfaces().length > 0 ? (
-            <Scroll class="max-h-64 shrink-0 border-t border-edge" contentClass="px-3 pb-3">
+            <Scroll class="min-h-0 shrink-0 border-t border-edge" contentClass="px-3 pb-3">
               <DynamicSurfaceSlot
                 context={dynamicSurfaceContext()}
                 surfaces={dynamicSurfaces()}
@@ -4239,99 +4387,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               />
             </Scroll>
           ) : null}
-          {drawerMode() !== null ? (
-            <View
-              class={
-                isNarrow()
-                  ? "absolute left-0 right-0 top-0 bottom-0 z-30 bg-surface"
-                  : "absolute right-2.5 top-2.5 bottom-2.5 z-30 w-[400px]"
-              }
-            >
-              <NodeInspectorDrawer
-                open={drawerMode() !== null}
-                mode={drawerMode() === "memory" ? "mind" : inspectorMode()}
-                activeTab={drawerTab()}
-                pair={selectedExchangePair()}
-                exchanges={sceneIr().recentExchanges}
-                actors={sceneIr().actors}
-                contextActorId={selectedExchangePair() !== null ? (drawerContextActorId() ?? undefined) : undefined}
-                hcLabelSyncEnabled={hcLabelSyncEnabled()}
-                onChangeHcLabelSync={(enabled) => hcLabelSyncEnabled.set(enabled)}
-                node={drawerMode() === "memory" ? null : inspectedNode()}
-                mind={inspectedMind()}
-                memoryPanelProps={drawerMode() === "memory" ? buildMemoryPanelProps(true) : undefined}
-                l2Card={drawerMode() === "memory" ? null : inspectedL2Card()}
-                actionNotice={drawerMode() === "memory" ? null : inspectorActionNotice()}
-                escapeDisabled={contextModalOpen()}
-                detailMode={detailMode()}
-                takingOver={isNodeTakingOver(inspectedNode())}
-                hub={props.hub}
-                actor={inspectedActor()}
-                factories={factories().map((f) => ({ id: f.id, name: f.name }))}
-                sceneMemory={inspectedSceneMemory()}
-                harnessSummary={inspectedHarnessSummary()}
-                externalTerminalTail={inspectedExternalTerminalTail()}
-                onRefreshExternalTerminalTail={() => {
-                  const node = inspectedNode();
-                  if (node !== null) loadExternalTerminalTail(node.addr, inspectedActor()?.factoryId ?? node.factoryId);
-                }}
-                onOpenPrLink={(prRef, previewUrl) => {
-                  const node = inspectedNode();
-                  const actor = inspectedActor();
-                  handleOpenPrDeepLink({
-                    factoryId: actor?.factoryId ?? node?.factoryId ?? "hub",
-                    nodeId: node?.id ?? prRef,
-                    label: prRef,
-                    prRef,
-                    ...(previewUrl !== undefined ? { previewUrl } : {}),
-                    ...(actor?.bundleId !== undefined ? { bundleId: actor.bundleId } : {}),
-                  });
-                }}
-                refusalNotice={props.refusalNotice}
-                onRetryRefusal={retryLatestRefusal}
-                refusalRetryAvailable={lastDispatchAttempt() !== null}
-                adoptPreview={adoptPreviewState()}
-                adoptSourceFactoryIds={factories()
-                  .map((factory) => factory.id)
-                  .filter((id) => id !== (inspectedMind()?.factoryId ?? ""))}
-                onChangeMode={(mode) => inspectorMode.set(mode)}
-                onChangeTab={(tab) => {
-                  drawerTab.set(tab);
-                  if (tab !== "collab") selectedExchangePair.set(null);
-                }}
-                onMentionActor={handleMentionActor}
-                onAdoptExternalActor={handleAdoptExternalActor}
-                onUpdateActorIdentity={handleUpdateActorIdentity}
-                onOpenActorSubCanvas={openActorSubCanvas}
-                onOpenSettings={() => {
-                  externalInspectedNode.set(null);
-                  drawerMode.set(null);
-                  selectedExchangePair.set(null);
-                  activeView.set("settings");
-                  if (isNarrow()) hubOpen.set(false);
-                }}
-                onClose={() => {
-                  externalInspectedNode.set(null);
-                  selectedExchangePair.set(null);
-                  drawerMode.set(null);
-                }}
-                onOpenMStarView={(node) => void handleOpenMStarView(node)}
-                onTakeoverHerdr={(node) =>
-                  void handleTakeoverHerdr(node.addr, node.factoryId, node.id)
-                }
-                onHandBack={(node) => void performHandBack(node.id)}
-                onAdoptPreview={(sourceId) => void handleAdoptPreview(sourceId)}
-                onAdopt={(item) => void handleAdoptItem(item)}
-                onSelectL2Option={selectL2Option}
-                onConfirmL2={(cardId) => void confirmL2(cardId)}
-                onReviewCandidate={(factoryId, candidateId, action) =>
-                  void handleReviewCandidate(factoryId, candidateId, action)
-                }
-                onAbsorbAll={(factoryId) => void handleAbsorbAll(factoryId)}
-              />
-            </View>
-          ) : null}
         </View>
+        {renderInspectorDock()}
       </View>
     );
   };
@@ -4421,37 +4478,64 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               正在连接团队……
             </Text>
           )}
-          <Button
-            testID="console-settings"
-            accessibilityLabel="打开设置"
-            onPress={handleSettingsPress}
-            class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-2.5 py-1 ${FOCUS_RING}`}
-          >
-            <Text class="text-(length:--text-label) text-ink">设置</Text>
-          </Button>
         </View>
-      ) : props.settingsOpen() ? (
-        <ReadinessHull
-          login={props.login}
-          updater={props.updater}
-          onToggleLogin={props.onToggleLogin}
-          settingsOpen={() => true}
-          onToggleSettings={props.onToggleSettings}
-          engineName={props.engineName}
-          onChangeEngine={props.onChangeEngine}
-          onOpenEngineSwitcher={props.onOpenEngineSwitcher ?? props.onChangeEngine}
-          onMeasureContent={props.onMeasureContent}
-          modelSummary={props.modelSummary}
-          onOpenModel={openModelDrawer}
-        />
       ) : (
         <View class="min-h-0 flex-1 flex-col bg-chrome-bg">
-          <View testID="v3-topbar" class="shrink-0">
+          <View testID="v3-topbar" class="relative shrink-0" style={{ zIndex: 50 }}>
             <View
               testID="workbench-topbar"
               class="h-[42px] flex-row items-center justify-between gap-2 border-b border-edge bg-chrome-bg px-3"
             >
               <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                <View class="relative shrink-0" style={{ zIndex: 40 }}>
+                  <Button
+                    testID="project-switcher"
+                    accessibilityLabel={`切换项目，${projectScopeLabel()}`}
+                    selected={projectMenuOpen()}
+                    expanded={projectMenuOpen()}
+                    accessibilityState={{ selected: projectMenuOpen(), expanded: projectMenuOpen() }}
+                    onPress={() => projectMenuOpen.set(!projectMenuOpen())}
+                    class={`h-7 min-w-[112px] max-w-[200px] flex-row items-center justify-between gap-1.5 rounded-(--radius-xs) border border-edge bg-surface-raised px-2 ${FOCUS_RING} hover:bg-surface-hover`}
+                  >
+                    <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) font-semibold text-ink">
+                      {projectScopeLabel()}
+                    </Text>
+                    <Text class="text-(length:--text-label) text-ink-faint">▾</Text>
+                  </Button>
+                  {projectMenuOpen() ? (
+                    <View
+                      testID="project-switcher-menu"
+                      class="absolute left-0 top-[32px] z-50 w-[220px] flex-col gap-0.5 rounded-(--radius-sm) border border-edge-strong bg-surface-raised p-1"
+                    >
+                      <Button
+                        testID="project-switch-all"
+                        selected={projectScope() === "all"}
+                        accessibilityState={{ selected: projectScope() === "all" }}
+                        onPress={() => selectProjectScope(null)}
+                        class={`min-h-7 w-full items-center justify-start rounded-(--radius-xs) px-2 py-1 ${FOCUS_RING} ${
+                          projectScope() === "all" ? "bg-bubble" : "hover:bg-surface-hover"
+                        }`}
+                      >
+                        <Text class="text-(length:--text-label) font-semibold text-ink">全部项目</Text>
+                      </Button>
+                      {factories().map((factory) => (
+                        <Button
+                          testID={`project-switch-${factory.id}`}
+                          selected={projectScope() === factory.id}
+                          accessibilityState={{ selected: projectScope() === factory.id }}
+                          onPress={() => selectProjectScope(factory.id)}
+                          class={`min-h-7 w-full items-center justify-start rounded-(--radius-xs) px-2 py-1 ${FOCUS_RING} ${
+                            projectScope() === factory.id ? "bg-bubble" : "hover:bg-surface-hover"
+                          }`}
+                        >
+                          <Text style={{ numberOfLines: 1 }} class="text-(length:--text-label) text-ink">
+                            {factory.name}
+                          </Text>
+                        </Button>
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
                 <Text
                   testID="console-header-title"
                   role="header"
@@ -4473,6 +4557,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               </View>
 
               <View class="shrink-0 flex-row items-center gap-1.5">
+                {renderAttentionControls()}
                 <Button
                   testID="detail-mode-toggle"
                   accessibilityLabel="显示详情"
@@ -4494,7 +4579,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 </Button>
                 <Button
                   testID="new-factory"
-                  accessibilityLabel="+ 新建产线"
+                  accessibilityLabel="+ 新建项目"
                   onPress={() => {
                     newName.set("");
                     createFailed.set(false);
@@ -4503,7 +4588,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   class={`h-7 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-2.5 ${FOCUS_RING}`}
                 >
                   <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                    + 新建产线
+                    + 新建项目
                   </Text>
                 </Button>
                 <Button
@@ -4618,7 +4703,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
             />
             {isNarrow() && hubOpen() ? (
               <View testID="assistant-dock" class="min-h-0 min-w-0 flex-1 flex-col border-l border-edge bg-surface">
-                {renderAttentionStrip()}
                 {renderAssistantPanel()}
               </View>
             ) : (
@@ -4631,7 +4715,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     testID="assistant-dock"
                     class="h-full w-[352px] shrink-0 flex-col border-l border-edge bg-surface"
                   >
-                    {renderAttentionStrip()}
                     {renderAssistantPanel()}
                   </View>
                 ) : null}
@@ -4660,10 +4743,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   </Text>
                 </View>
               ))}
-              <View class="h-3 w-px bg-edge" />
-              <Text testID="statusbar-counts" class="shrink-0 text-(length:--text-label) text-ink-faint">
-                {`活跃 ${sceneIr().actors.filter((actor) => actor.state === "working").length} · 待定 ${pendingL2Cards().length} · 接管 ${sceneIr().actors.filter((actor) => actor.takingOver || actor.state === "taking_over").length}`}
-              </Text>
             </View>
             <View class="shrink-0 flex-row items-center gap-2">
               <Text testID="statusbar-quiet" class="text-(length:--text-label) text-ink-faint">
@@ -4671,22 +4750,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                   ? `值守中 · 静默 ${sceneIr().summary.filteredNoiseCount} 条`
                   : "值守中"}
               </Text>
-              {activeView() === "canvas" ? (
-                <>
-                  <View class="h-3 w-px bg-edge" />
-                  <Text testID="statusbar-zoom" class="text-(length:--text-label) text-ink-faint">
-                    {`${canvasZoomPct()}%`}
-                  </Text>
-                </>
-              ) : null}
-              <Button
-                testID="console-settings"
-                accessibilityLabel="打开设置"
-                onPress={handleSettingsPress}
-                class={`h-5 items-center justify-center rounded-(--radius-sm) border border-edge px-1.5 ${FOCUS_RING}`}
-              >
-                <Text class="text-(length:--text-label) text-ink-faint">设置</Text>
-              </Button>
             </View>
           </View>
         </View>
@@ -4729,6 +4792,24 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 {`${pendingL2Cards().length} 项待定 · ${runningLaneCount()} 项进行`}
               </Text>
             </View>
+          </View>
+          <View class="flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1.5">
+            <View class="min-w-0 flex-1 flex-col gap-0.5">
+              <Text class="text-(length:--text-label) text-ink-faint">桌宠浮窗</Text>
+              <Text testID="pet-popover-window-state" class="text-(length:--text-label) font-semibold text-ink">
+                {petVisible() ? "显示中" : "已隐藏"}
+              </Text>
+            </View>
+            <Button
+              testID="pet-popover-toggle"
+              accessibilityLabel={petVisible() ? "隐藏桌宠浮窗" : "显示桌宠浮窗"}
+              onPress={() => props.onTogglePet?.()}
+              class={`min-h-7 shrink-0 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface-raised px-2.5 py-1 ${FOCUS_RING} hover:bg-surface-hover`}
+            >
+              <Text class="text-(length:--text-label) font-semibold text-ink">
+                {petVisible() ? "隐藏桌宠" : "显示桌宠"}
+              </Text>
+            </Button>
           </View>
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Button
