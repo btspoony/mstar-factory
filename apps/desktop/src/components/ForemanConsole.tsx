@@ -3878,7 +3878,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
 
   const projectScopeLabel = (): string => {
     const scope = projectScope();
-    if (scope === "all") return "全部项目";
+    if (scope === "all") return factories().length === 0 ? "暂无项目" : "全部项目";
     return factories().find((factory) => factory.id === scope)?.name ?? scope;
   };
 
@@ -4263,6 +4263,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     );
   };
 
+  const toggleCreateFactory = (): void => {
+    newName.set("");
+    createFailed.set(false);
+    creating.set(!creating());
+  };
+
   const renderPrimaryView = () => {
     const view = activeView();
     if (view === "team") {
@@ -4370,6 +4376,17 @@ export function ForemanConsole(props: ForemanConsoleProps) {
               <DecorativeGlyph glyph="✦" class="text-(length:--text-title) text-accent" />
               <Text class="text-(length:--text-title) font-semibold text-ink">从第一个项目开始</Text>
               <Text class="text-(length:--text-ui) text-ink-dim">把目标和团队放在一起，随时看见进展。</Text>
+              <Button
+                testID="new-factory"
+                accessibilityLabel="+ 新建项目"
+                onPress={toggleCreateFactory}
+                style={{ pointerEvents: "auto" }}
+                class={`mt-2 min-h-9 items-center justify-center rounded-(--radius-sm) bg-accent px-3.5 py-1.5 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                  + 新建项目
+                </Text>
+              </Button>
             </View>
           ) : null}
           {renderStageRefusalBanner()}
@@ -4550,16 +4567,20 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 >
                   {navTabLabel(activeView(), detailMode())}
                 </Text>
-                <Text class="text-(length:--text-label) text-ink-faint">/</Text>
-                <View
-                  testID="workbench-status-summary"
-                  class="flex-row items-center gap-1.5 rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5"
-                >
-                  <View class="h-1.5 w-1.5 rounded-(--radius-full) bg-accent" />
-                  <Text class="text-(length:--text-label) text-ink-dim">
-                    {`${sceneIr().machines.length} 台设备 · ${sceneIr().actors.filter((actor) => actor.state === "working").length} 项进行`}
-                  </Text>
-                </View>
+                {factories().length > 0 ? (
+                  <>
+                    <Text class="text-(length:--text-label) text-ink-faint">/</Text>
+                    <View
+                      testID="workbench-status-summary"
+                      class="flex-row items-center gap-1.5 rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5"
+                    >
+                      <View class="h-1.5 w-1.5 rounded-(--radius-full) bg-accent" />
+                      <Text class="text-(length:--text-label) text-ink-dim">
+                        {`${sceneIr().machines.length} 台设备 · ${sceneIr().actors.filter((actor) => actor.state === "working").length} 项进行`}
+                      </Text>
+                    </View>
+                  </>
+                ) : null}
               </View>
 
               <View class="shrink-0 flex-row items-center gap-1.5">
@@ -4583,20 +4604,18 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                     显示详情
                   </Text>
                 </Button>
-                <Button
-                  testID="new-factory"
-                  accessibilityLabel="+ 新建项目"
-                  onPress={() => {
-                    newName.set("");
-                    createFailed.set(false);
-                    creating.set(!creating());
-                  }}
-                  class={`h-7 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-2.5 ${FOCUS_RING}`}
-                >
-                  <Text class="text-(length:--text-label) font-semibold text-primary-ink">
-                    + 新建项目
-                  </Text>
-                </Button>
+                {factories().length > 0 ? (
+                  <Button
+                    testID="new-factory"
+                    accessibilityLabel="+ 新建项目"
+                    onPress={toggleCreateFactory}
+                    class={`h-7 items-center justify-center rounded-(--radius-sm) border border-accent bg-accent px-2.5 ${FOCUS_RING}`}
+                  >
+                    <Text class="text-(length:--text-label) font-semibold text-primary-ink">
+                      + 新建项目
+                    </Text>
+                  </Button>
+                ) : null}
                 <Button
                   testID="toggle-hub-btn"
                   accessibilityLabel={hubOpen() ? `收起 ${assistantName()}` : `展开 ${assistantName()}`}

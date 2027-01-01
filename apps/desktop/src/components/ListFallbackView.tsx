@@ -155,7 +155,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
             <StatusChip status={status} label={statusLabel} />
           </View>
           <Text class="text-(length:--text-label) text-ink-dim">
-            {`${role} · ${row.cluster.repoLabel} · 真实已耗时 ${elapsed}`}
+            {`${role} · ${row.cluster.repoLabel} · 已耗时 ${elapsed}`}
           </Text>
           {detailMode() && node !== null ? (
             <Text class="text-(length:--text-label) text-ink-faint">
@@ -284,7 +284,7 @@ export function ListFallbackView(props: ListFallbackViewProps) {
                   <Text class="min-w-0 flex-[0.9] text-(length:--text-label) font-semibold text-ink-faint">分支</Text>
                 </>
               ) : null}
-              <Text class="min-w-0 flex-[0.7] text-(length:--text-label) font-semibold text-ink-faint">真实已耗时</Text>
+              <Text class="min-w-0 flex-[0.7] text-(length:--text-label) font-semibold text-ink-faint">已耗时</Text>
               <Text class="min-w-0 flex-[1.5] text-(length:--text-label) font-semibold text-ink-faint">操作</Text>
             </View>
           )}

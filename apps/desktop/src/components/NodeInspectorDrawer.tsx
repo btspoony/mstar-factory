@@ -1341,6 +1341,7 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
     const drawerActorId = props.actor?.id ?? null;
     const filesText = () =>
       node.files.length > 0 ? node.files.join(", ") : "无";
+    const actorAlias = bareAlias(props.actor?.alias ?? "");
     const diffText = () =>
       node.diff.length > 0 ? node.diff : "（无改动）";
 
@@ -1423,13 +1424,12 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
             </View>
           </View>
           <View class="gap-1 rounded-(--radius-sm) bg-surface-raised px-2.5 py-1.5">
+            <KvRow label="@别名" value={actorAlias === "" ? "—" : `@${actorAlias}`} />
             <KvRow label="分工" value={`${nodeRoleText(node)}（${node.title}）`} />
             <KvRow label="已耗时" value={nodeElapsed(node)} />
           </View>
         </View>
 
-        {actorIdentitySection(node)}
-        {hcLabelSyncSection()}
         {isExternalActor() ? terminalTailSection(node) : null}
 
         {/* 2. One-line conclusion */}
@@ -1622,6 +1622,9 @@ export function NodeInspectorDrawer(props: NodeInspectorDrawerProps) {
               testID="brief-tech-body"
               class="gap-3 border-t border-edge bg-surface-raised p-3"
             >
+              {actorIdentitySection(node)}
+              {hcLabelSyncSection()}
+
               <View class="gap-1.5 rounded-(--radius-sm) bg-surface px-2.5 py-1.5">
                 <KvRow
                   label="mstar.alias"

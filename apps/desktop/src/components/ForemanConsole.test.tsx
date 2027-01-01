@@ -99,6 +99,13 @@ async function openNarrow() {
   return app;
 }
 
+async function openTechDetails(app: App) {
+  if (!app.shows("id:brief-tech-body")) {
+    await app.press("id:brief-tech-toggle");
+    await app.waitUntil(() => app.shows("id:brief-tech-body"), { timeout: 10000 });
+  }
+}
+
 async function showInAssistantStream(app: App, id: string) {
   for (let i = 0; i < 8; i++) {
     if (app.shows(`id:${id}`)) return;
@@ -1850,6 +1857,7 @@ test("drawer identity edit, external claim and sub-canvas entry wire through hub
     () => app.shows("id:node-inspector-drawer") && app.shows("id:adopt-external-section"),
     { timeout: 10000 },
   );
+  await openTechDetails(app);
   await app.clear("id:identity-duty-input");
   await app.paste("id:identity-duty-input", { text: "只读桥接" });
   await app.press("id:identity-save");
@@ -1862,6 +1870,7 @@ test("drawer identity edit, external claim and sub-canvas entry wire through hub
     () => app.texts("id:probe-collab-log").join(" ").includes("adopt:harness"),
     { timeout: 10000 },
   );
+  await openTechDetails(app);
   await app.press("id:brief-open-subcanvas");
   await app.waitUntil(
     () => app.shows("id:scene-subcanvas-breadcrumb") && !app.shows("id:node-inspector-drawer"),
@@ -1949,10 +1958,8 @@ test("drawer and settings hc label sync share one host-owned state", async () =>
   await app.press("id:harness-collab-alias");
   await app.waitUntil(() => app.shows("id:scene-actor-select-c-orche"), { timeout: 15000 });
   await app.press("id:scene-actor-select-c-orche");
-  await app.waitUntil(
-    () => app.shows("id:node-inspector-drawer") && app.shows("id:hc-label-sync-status"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await openTechDetails(app);
   await app.press("id:inspector-tab-brief");
   await app.waitUntil(() => app.texts("id:hc-label-sync-status")[0] === "开启", { timeout: 10000 });
 
@@ -1971,6 +1978,7 @@ test("drawer and settings hc label sync share one host-owned state", async () =>
   await app.press("id:rail-item-canvas");
   await app.waitUntil(() => app.shows("id:scene-actor-select-c-orche"), { timeout: 10000 });
   await app.press("id:scene-actor-select-c-orche");
+  await openTechDetails(app);
   await app.waitUntil(() => app.shows("id:hc-label-sync-status"), { timeout: 10000 });
   expect(app.texts("id:hc-label-sync-status")[0]).toBe("开启");
   expectCleanCopy(app.texts());
@@ -2824,6 +2832,8 @@ test("unbinding a project-bound terminal sends explicit factoryId clear and deta
   await app.press("id:harness-collab-alias");
   await app.waitUntil(() => app.shows("id:scene-actor-select-c-harness"), { timeout: 15000 });
   await app.press("id:scene-actor-select-c-harness");
+  await app.waitUntil(() => app.shows("id:node-inspector-drawer"), { timeout: 10000 });
+  await openTechDetails(app);
   await app.waitUntil(
     () => app.shows("id:identity-factory-c-f1") && app.shows("id:identity-save"),
     { timeout: 10000 },
@@ -2838,6 +2848,7 @@ test("unbinding a project-bound terminal sends explicit factoryId clear and deta
     { timeout: 10000 },
   );
   await app.waitUntil(() => !app.shows("id:identity-factory-c-f1"), { timeout: 10000 });
+  await openTechDetails(app);
   expect(app.accessibility("id:identity-factory-none")).toMatchObject({ selected: true });
   expect(app.texts("id:probe-collab-log").join(" ")).toContain('factoryId=""');
   expect(app.texts("id:probe-collab-log").join(" ")).not.toContain("factoryId=omit");
