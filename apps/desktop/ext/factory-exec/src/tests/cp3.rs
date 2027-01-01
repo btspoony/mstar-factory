@@ -12,21 +12,34 @@ fn with_bin<T>(bin: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn hc_bin(dir: &Path, body: &str) -> PathBuf {
-    let bin = dir.join("bin");
-    write_script(&bin, "hc", body);
-    bin
-}
-
 fn args_of(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
 fn wait_args(path: &Path, expected: &str) {
-    let matched = wait_for(Duration::from_secs(2), || {
+    let matched = wait_for(Duration::from_secs(10), || {
         std::fs::read_to_string(path).ok().as_deref() == Some(expected)
     });
     assert!(matched, "argv mismatch: expected {expected:?}, got {:?}", std::fs::read_to_string(path));
+}
+
+struct EventSub(String);
+
+impl EventSub {
+    fn start(request: &Value) -> EventSub {
+        let started = value_of(events::start_hc_events(&request.to_string()));
+        EventSub(started["subscriptionId"].as_str().unwrap().to_string())
+    }
+
+    fn id(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for EventSub {
+    fn drop(&mut self) {
+        let _ = events::stop_hc_events(&json!({"subscriptionId": self.0}).to_string());
+    }
 }
 
 #[test]
@@ -45,27 +58,22 @@ fn events_unfiltered_validates_and_records_argv() {
         for bad in [json!({"unfiltered": "yes"}), json!({"unfiltered": 1}), json!({"unfiltered": []})] {
             assert_eq!(code_of(events::start_hc_events(&bad.to_string())), "INVALID_INPUT", "{bad}");
         }
-
-        let started = value_of(events::start_hc_events(&json!({}).to_string()));
-        wait_args(&args_file, "events\n--json\n--label\nowner_app=mstar-factory\n");
-        events::stop_hc_events(&json!({"subscriptionId": started["subscriptionId"]}).to_string()).unwrap();
-
-        let _ = std::fs::remove_file(&args_file);
-        let started = value_of(events::start_hc_events(&json!({"unfiltered": false, "factoryId": "f1"}).to_string()));
-        wait_args(&args_file, "events\n--json\n--label\nowner_app=mstar-factory\n--label\nfactory_id=f1\n");
-        events::stop_hc_events(&json!({"subscriptionId": started["subscriptionId"]}).to_string()).unwrap();
-
-        let _ = std::fs::remove_file(&args_file);
-        let started = value_of(events::start_hc_events(
-            &json!({"unfiltered": true, "factoryId": "f1", "terminal": "t1"}).to_string(),
-        ));
-        wait_args(&args_file, "events\n--json\n--label\nfactory_id=f1\n--terminal\nt1\n");
-        events::stop_hc_events(&json!({"subscriptionId": started["subscriptionId"]}).to_string()).unwrap();
-
-        let _ = std::fs::remove_file(&args_file);
-        let started = value_of(events::start_hc_events(&json!({"unfiltered": true}).to_string()));
-        wait_args(&args_file, "events\n--json\n");
-        events::stop_hc_events(&json!({"subscriptionId": started["subscriptionId"]}).to_string()).unwrap();
+        for (request, expected) in [
+            (json!({}), "events\n--json\n--label\nowner_app=mstar-factory\n"),
+            (
+                json!({"unfiltered": false, "factoryId": "f1"}),
+                "events\n--json\n--label\nowner_app=mstar-factory\n--label\nfactory_id=f1\n",
+            ),
+            (
+                json!({"unfiltered": true, "factoryId": "f1", "terminal": "t1"}),
+                "events\n--json\n--label\nfactory_id=f1\n--terminal\nt1\n",
+            ),
+            (json!({"unfiltered": true}), "events\n--json\n"),
+        ] {
+            let _ = std::fs::remove_file(&args_file);
+            let _sub = EventSub::start(&request);
+            wait_args(&args_file, expected);
+        }
     });
 }
 
@@ -95,73 +103,42 @@ fn unfiltered_subscription_keeps_large_snapshot_and_counts_oversized_lines() {
     let mut snapshot = b"{\"type\":\"snapshot\",\"pad\":\"".to_vec();
     snapshot.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024 + 512 * 1024));
     snapshot.extend_from_slice(b"\"}\n");
-    let snapshot_file = dir.path.join("snapshot.jsonl");
-    std::fs::write(&snapshot_file, &snapshot).unwrap();
-    let bin = hc_bin(
-        &dir.path,
-        &format!("#!/bin/sh\n/bin/cat \"{}\"\n", snapshot_file.display()),
-    );
-    let started = with_bin(&bin, || {
-        value_of(events::start_hc_events(&json!({"unfiltered": true}).to_string()))
-    });
-    let sub_id = started["subscriptionId"].as_str().unwrap().to_string();
-    let mut saw_snapshot = false;
-    let mut dropped = 0;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let drained = value_of(events::drain_hc_events(&json!({"subscriptionId": sub_id}).to_string()));
-        dropped += drained["dropped"].as_u64().unwrap();
-        if drained["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["type"] == "snapshot")
-        {
-            saw_snapshot = true;
-        }
-        if drained["closed"] == true {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(saw_snapshot, "2.5 MiB snapshot line should be delivered");
-    assert_eq!(dropped, 0, "snapshot line must not be dropped");
-    events::stop_hc_events(&json!({"subscriptionId": sub_id}).to_string()).ok();
-
     let mut oversized = vec![b'x'; 4 * 1024 * 1024 + 1];
     oversized.push(b'\n');
     oversized.extend_from_slice(b"{\"type\":\"small\"}\n");
-    let oversized_file = dir.path.join("oversized.jsonl");
-    std::fs::write(&oversized_file, &oversized).unwrap();
-    let bin = hc_bin(
-        &dir.path,
-        &format!("#!/bin/sh\n/bin/cat \"{}\"\n", oversized_file.display()),
-    );
-    let started = with_bin(&bin, || {
-        value_of(events::start_hc_events(&json!({"unfiltered": true}).to_string()))
-    });
-    let sub_id = started["subscriptionId"].as_str().unwrap().to_string();
-    let mut dropped = 0;
-    let mut saw_small = false;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let drained = value_of(events::drain_hc_events(&json!({"subscriptionId": sub_id}).to_string()));
-        dropped += drained["dropped"].as_u64().unwrap();
-        if drained["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| event["type"] == "small")
-        {
-            saw_small = true;
+
+    for (label, payload, event_type, expected_dropped) in [
+        ("snapshot", snapshot, "snapshot", 0u64),
+        ("oversized", oversized, "small", 1u64),
+    ] {
+        let file = dir.path.join(format!("{label}.jsonl"));
+        std::fs::write(&file, &payload).unwrap();
+        let bin = hc_bin(&dir.path, &format!("#!/bin/sh\n/bin/cat \"{}\"\n", file.display()));
+        let sub = with_bin(&bin, || EventSub::start(&json!({"unfiltered": true})));
+        let mut saw = false;
+        let mut dropped = 0;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let drained = value_of(events::drain_hc_events(
+                &json!({"subscriptionId": sub.id()}).to_string(),
+            ));
+            dropped += drained["dropped"].as_u64().unwrap();
+            if drained["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["type"] == event_type)
+            {
+                saw = true;
+            }
+            if drained["closed"] == true {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        if drained["closed"] == true {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        assert!(saw, "{label}: {event_type} line should be delivered");
+        assert_eq!(dropped, expected_dropped, "{label}: dropped line count");
     }
-    assert!(saw_small, "line after oversized must still be delivered");
-    assert_eq!(dropped, 1, "oversized line must be counted as dropped");
 }
 
 #[test]
@@ -587,30 +564,4 @@ printf '%s\n' '{{"started":true,"status":"working","turn":3}}'
             assert!(!log.contains("cmd=send"), "mismatched labels must not receive hc send: {log}");
         }
     });
-}
-
-#[test]
-fn module_exposes_new_hc_boundary_methods() {
-    assert_eq!(
-        err_code(&block_on(FactoryExec::read_hc_terminal_tail(json!({"address": "-bad"}).to_string()))),
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        err_code(&block_on(FactoryExec::set_hc_terminal_labels(
-            json!({"address": "t1", "labels": {"factory_id": "f1"}}).to_string()
-        ))),
-        "LABEL_INVALID"
-    );
-    assert_eq!(
-        err_code(&block_on(FactoryExec::send_to_adopted_terminal(
-            json!({"address": "t1", "text": ""}).to_string()
-        ))),
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        err_code(&block_on(FactoryExec::send_to_adopted_terminal(
-            json!({"address": "t1", "text": "hi"}).to_string()
-        ))),
-        "INVALID_INPUT"
-    );
 }

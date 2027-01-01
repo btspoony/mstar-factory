@@ -55,8 +55,6 @@ impl Updater {
         off_locator(|locator| coordinator::begin_install(&locator)).await
     }
 
-    /// Settles a started update from the app that started: writes the health file that keeps the
-    /// helper from restoring, then moves the backup into `updates/settled` and clears the attempt.
     /// Answers `{ status: "cleared" | "idle" | "waiting" | "unavailable", code, reason }`.
     pub async fn complete_update() -> String {
         off_locator(|locator| coordinator::complete(&locator, &Limits::default())).await

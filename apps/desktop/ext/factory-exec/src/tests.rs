@@ -97,6 +97,16 @@ fn run_kind(kind: u8, cmd: Command, timeout: Duration) -> Result<(), RunFailure>
     }
 }
 
+fn assert_times_out(label: &str, kind: u8, cmd: Command, timeout: Duration) {
+    let started = Instant::now();
+    assert_eq!(run_kind(kind, cmd, timeout).unwrap_err(), RunFailure::Timeout, "{label}");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{label} timeout took {:?}",
+        started.elapsed()
+    );
+}
+
 fn pid_of(path: &Path) -> u32 {
     std::fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("missing pid file {}: {error}", path.display()))
@@ -127,8 +137,6 @@ fn with_overrides<T>(bin: &Path, f: impl FnOnce() -> T) -> T {
     let _path = InheritedPathOverride::set(bin.as_os_str().to_os_string());
     f()
 }
-
-// --- Unit tests ---------------------------------------------------------------------
 
 #[test]
 fn single_segment_regex_accepts_and_rejects() {
@@ -510,6 +518,12 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+fn hc_bin(dir: &Path, body: &str) -> PathBuf {
+    let bin = dir.join("bin");
+    write_script(&bin, "hc", body);
+    bin
+}
+
 /// Writes a fake `git -C <repo> <subcommand> ...` script; `repo` is `$2`, the subcommand `$3`,
 /// and its first argument `$4`. The original arguments stay intact for delegation.
 fn write_fake_git(dir: &Path, body: &str) {
@@ -689,17 +703,7 @@ fn run_capture_timeout_kills_and_reaps_hung_children() {
         let pid_file = dir.path.join(format!("{label}.pid"));
         let mut cmd = Command::new(&script);
         cmd.arg(&pid_file);
-        let started = Instant::now();
-        assert_eq!(
-            run_kind(kind, cmd, timeout).unwrap_err(),
-            RunFailure::Timeout,
-            "{label}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "{label} timeout took {:?}",
-            started.elapsed()
-        );
+        assert_times_out(label, kind, cmd, timeout);
         let pid = pid_of(&pid_file);
         assert!(!process_alive(pid), "{label} left child {pid} alive");
     }
@@ -726,17 +730,7 @@ fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
         let helper_pid = dir.path.join(format!("{label}.helper.pid"));
         let mut cmd = Command::new(&hanging);
         cmd.arg(&wrapper_pid).arg(&helper_pid);
-        let started = Instant::now();
-        assert_eq!(
-            run_kind(kind, cmd, timeout).unwrap_err(),
-            RunFailure::Timeout,
-            "{label}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "{label} timeout took {:?}",
-            started.elapsed()
-        );
+        assert_times_out(label, kind, cmd, timeout);
         let wrapper = pid_of(&wrapper_pid);
         let helper = pid_of(&helper_pid);
         assert!(!process_alive(wrapper), "{label} left wrapper {wrapper} alive");
@@ -749,17 +743,7 @@ fn run_capture_timeout_kills_wrapper_descendants_holding_pipes() {
         let helper_pid = dir.path.join(format!("{label}-exit.helper.pid"));
         let mut cmd = Command::new(&exiting);
         cmd.arg(&helper_pid);
-        let started = Instant::now();
-        assert_eq!(
-            run_kind(kind, cmd, timeout).unwrap_err(),
-            RunFailure::Timeout,
-            "{label} exit"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "{label} exit timeout took {:?}",
-            started.elapsed()
-        );
+        assert_times_out(&format!("{label} exit"), kind, cmd, timeout);
         let helper = pid_of(&helper_pid);
         wait_dead(&format!("{label} exit"), helper);
     }
@@ -790,17 +774,7 @@ wait
         let helper_info_file = dir.path.join(format!("{label}.helper.info"));
         let mut cmd = Command::new(&hanging);
         cmd.arg(&wrapper_pid_file).arg(&helper_info_file);
-        let started = Instant::now();
-        assert_eq!(
-            run_kind(kind, cmd, timeout).unwrap_err(),
-            RunFailure::Timeout,
-            "{label}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "{label} timeout took {:?}",
-            started.elapsed()
-        );
+        assert_times_out(label, kind, cmd, timeout);
         let wrapper = pid_of(&wrapper_pid_file);
         let (helper, helper_pgid) = helper_info(&helper_info_file);
         // The wrapper leads its own process group, so a different pgid proves the helper
@@ -1219,12 +1193,24 @@ fn async_module_answers_with_json_envelopes() {
     assert_eq!(err_code(&text), "INVALID_INPUT");
     let text = block_on(FactoryExec::herdr_focus("bad address".into()));
     assert_eq!(err_code(&text), "INVALID_INPUT");
+    let text = block_on(FactoryExec::read_hc_terminal_tail(json!({"address": "-bad"}).to_string()));
+    assert_eq!(err_code(&text), "INVALID_INPUT");
+    let text = block_on(FactoryExec::set_hc_terminal_labels(
+        json!({"address": "t1", "labels": {"factory_id": "f1"}}).to_string(),
+    ));
+    assert_eq!(err_code(&text), "LABEL_INVALID");
+    let text = block_on(FactoryExec::send_to_adopted_terminal(
+        json!({"address": "t1", "text": ""}).to_string(),
+    ));
+    assert_eq!(err_code(&text), "INVALID_INPUT");
+    let text = block_on(FactoryExec::send_to_adopted_terminal(
+        json!({"address": "t1", "text": "hi"}).to_string(),
+    ));
+    assert_eq!(err_code(&text), "INVALID_INPUT");
 }
 
 mod cp2;
 mod cp3;
-
-// --- TempGit integration ------------------------------------------------------------
 
 struct TempDir {
     path: PathBuf,
@@ -1709,8 +1695,6 @@ fn worktree_status_and_diff_summary_truncate_over_bound() {
     assert_eq!(value_of(worktree::head(&handle))["head"], base_head);
 }
 
-// --- Scratch-HC integration ---------------------------------------------------------
-
 struct HcEnvGuard;
 
 impl HcEnvGuard {
@@ -1792,6 +1776,42 @@ fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
     }
 }
 
+fn wait_worker_text(address: &str, lines: u32, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = String::new();
+    while Instant::now() < deadline {
+        let read = value_of(hc::read(
+            &json!({"address": address, "expectedFactoryId": "f1", "lines": lines}).to_string(),
+        ));
+        seen = read["text"].as_str().unwrap_or("").to_string();
+        if done(&seen) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    seen
+}
+
+fn wait_watch_event(watch_id: &str, done: impl Fn(&Value) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let drained = value_of(watch::drain_watch_events(
+            &json!({"watchId": watch_id}).to_string(),
+        ));
+        let mut matched = false;
+        for ev in drained["events"].as_array().unwrap() {
+            if done(ev) {
+                matched = true;
+            }
+        }
+        if matched {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 fn process_alive(pid: u32) -> bool {
     Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "pid="])
@@ -1808,11 +1828,20 @@ fn scratch_begin() -> (std::sync::MutexGuard<'static, ()>, PathBuf, HcEnvGuard, 
     (lock, dir, env, core)
 }
 
+fn scratch_ready() -> Option<(std::sync::MutexGuard<'static, ()>, PathBuf, HcEnvGuard, ScratchCore)> {
+    let (lock, dir, env, core) = scratch_begin();
+    match core {
+        Some(core) => Some((lock, dir, env, core)),
+        None => {
+            eprintln!("skipping scratch-hc test: hc is not installed");
+            None
+        }
+    }
+}
+
 #[test]
 fn scratch_hc_probe_labels_list_read_send_kill() {
-    let (_lock, dir, _env, core) = scratch_begin();
-    let Some(_core) = core else {
-        eprintln!("skipping scratch-hc test: hc is not installed");
+    let Some((_lock, dir, _env, _core)) = scratch_ready() else {
         return;
     };
 
@@ -1978,9 +2007,7 @@ fn scratch_hc_probe_labels_list_read_send_kill() {
 
 #[test]
 fn scratch_hc_run_session_tree_kill_and_canonical_dispatch() {
-    let (_lock, dir, _env, core) = scratch_begin();
-    let Some(core) = core else {
-        eprintln!("skipping scratch-hc test: hc is not installed");
+    let Some((_lock, dir, _env, core)) = scratch_ready() else {
         return;
     };
 
@@ -2099,9 +2126,7 @@ fn scratch_hc_run_session_tree_kill_and_canonical_dispatch() {
 
 #[test]
 fn scratch_hc_echo_send_read_and_label_mismatch() {
-    let (_lock, _dir, _env, core) = scratch_begin();
-    let Some(core) = core else {
-        eprintln!("skipping scratch-hc test: hc is not installed");
+    let Some((_lock, _dir, _env, core)) = scratch_ready() else {
         return;
     };
 
@@ -2136,19 +2161,8 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
     assert_eq!(sent["sent"], true);
     assert!(sent.get("turn").is_some(), "expected turn in SendResult: {sent}");
 
-    let mut saw_echo = false;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        let read = value_of(hc::read(
-            &json!({"address": address, "expectedFactoryId": "f1", "lines": 50}).to_string(),
-        ));
-        if read["text"].as_str().unwrap_or("").contains("echo-probe-123") {
-            saw_echo = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(saw_echo, "echo worker output did not contain the sent text");
+    let seen = wait_worker_text(&address, 50, |text| text.contains("echo-probe-123"));
+    assert!(seen.contains("echo-probe-123"), "echo worker output did not contain the sent text");
 
     let clamped_high = value_of(hc::read(
         &json!({"address": address, "expectedFactoryId": "f1", "lines": 999_999}).to_string(),
@@ -2192,9 +2206,7 @@ fn scratch_hc_echo_send_read_and_label_mismatch() {
 
 #[test]
 fn scratch_hc_interactive_orche_receives_composed_task_sections() {
-    let (_lock, _dir, _env, core) = scratch_begin();
-    let Some(core) = core else {
-        eprintln!("skipping scratch-hc test: hc is not installed");
+    let Some((_lock, _dir, _env, core)) = scratch_ready() else {
         return;
     };
 
@@ -2231,22 +2243,9 @@ fn scratch_hc_interactive_orche_receives_composed_task_sections() {
     assert_eq!(sent["sent"], true);
     assert!(sent.get("turn").is_some(), "expected turn in SendResult: {sent}");
 
-    let mut seen = String::new();
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        let read = value_of(hc::read(
-            &json!({"address": address, "expectedFactoryId": "f1", "lines": 200}).to_string(),
-        ));
-        seen = read["text"].as_str().unwrap_or("").to_string();
-        if ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"]
-            .iter()
-            .all(|marker| seen.contains(marker))
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    for marker in ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"] {
+    let markers = ["ORIGINAL-TASK-MARKER", "MIND-RULE-MARKER", "TEAM-DIVISION-MARKER", "MCP-COMMAND-MARKER"];
+    let seen = wait_worker_text(&address, 200, |text| markers.iter().all(|marker| text.contains(marker)));
+    for marker in markers {
         assert!(seen.contains(marker), "worker output missed {marker}:\n{seen}");
     }
 
@@ -2261,8 +2260,6 @@ fn scratch_hc_interactive_orche_receives_composed_task_sections() {
     ));
     assert_eq!(killed, json!({"killed": true, "state": "finished"}));
 }
-
-// --- V2 Track tests -----------------------------------------------------------------
 
 #[test]
 fn interactive_profile_argv_excludes_print_flags_and_adds_codex_no_daemon() {
@@ -2562,26 +2559,12 @@ fn watch_detects_atomic_write_within_five_seconds() {
     std::fs::write(outbox.join("atomic.json.tmp"), r#"{"ok":true}"#).unwrap();
     std::fs::rename(outbox.join("atomic.json.tmp"), outbox.join("atomic.json")).unwrap();
 
-    let mut saw_atomic = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let drained = value_of(watch::drain_watch_events(
-            &json!({"watchId": watch_id}).to_string(),
-        ));
-        let events = drained["events"].as_array().unwrap();
-        for ev in events {
-            let name = ev["fileName"].as_str().unwrap_or("");
-            assert!(!name.starts_with('.'), "dotfile leaked: {ev}");
-            assert!(!name.ends_with(".tmp"), "tmp file leaked: {ev}");
-            if name == "atomic.json" {
-                saw_atomic = true;
-            }
-        }
-        if saw_atomic {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let saw_atomic = wait_watch_event(&watch_id, |ev| {
+        let name = ev["fileName"].as_str().unwrap_or("");
+        assert!(!name.starts_with('.'), "dotfile leaked: {ev}");
+        assert!(!name.ends_with(".tmp"), "tmp file leaked: {ev}");
+        name == "atomic.json"
+    });
 
     let stopped = value_of(watch::stop_watch(&json!({"watchId": watch_id}).to_string()));
     assert_eq!(stopped, json!({"stopped": true, "count": 1}));
@@ -2778,19 +2761,7 @@ fn start_mstar_watch_includes_runs_subdir_and_emits_events() {
     std::thread::sleep(Duration::from_millis(150));
     std::fs::write(runs_dir.join("ledger.json"), r#"{"version":1,"id":"r1","status":"active"}"#).unwrap();
 
-    let mut saw_ledger = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let drained = value_of(watch::drain_watch_events(
-            &json!({"watchId": watch_id}).to_string(),
-        ));
-        let events = drained["events"].as_array().unwrap();
-        if events.iter().any(|ev| ev["fileName"].as_str() == Some("ledger.json")) {
-            saw_ledger = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let saw_ledger = wait_watch_event(&watch_id, |ev| ev["fileName"].as_str() == Some("ledger.json"));
 
     let _ = watch::stop_watch(&json!({"watchId": watch_id}).to_string());
     assert!(saw_ledger, "expected notify watcher to observe .mstar/runs/r1/ledger.json within 5s");
@@ -2982,23 +2953,7 @@ fn real_mstar_harness_7_end_to_end_cli_watch_decide_and_dual_serve_isolation() {
         .unwrap(),
     )
     .unwrap();
-    let mut saw_watch = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let drained = value_of(watch::drain_watch_events(
-            &json!({ "watchId": watch_id }).to_string(),
-        ));
-        if drained["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|ev| ev["fileName"].as_str() == Some("ledger.json"))
-        {
-            saw_watch = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let saw_watch = wait_watch_event(&watch_id, |ev| ev["fileName"].as_str() == Some("ledger.json"));
     let _ = watch::stop_watch(&json!({ "watchId": watch_id }).to_string());
     assert!(saw_watch, "real watch did not observe .mstar/runs/r-watch/ledger.json");
 
@@ -3165,6 +3120,7 @@ fn events_validation_and_clean_stop() {
         code_of(events::start_hc_events(&json!({"terminal": "-t1"}).to_string())),
         "INVALID_INPUT"
     );
+
     assert_eq!(
         code_of(events::drain_hc_events(&json!({"subscriptionId": "ev_missing"}).to_string())),
         "INVALID_INPUT"
@@ -3174,9 +3130,7 @@ fn events_validation_and_clean_stop() {
         json!({"stopped": true, "count": 0})
     );
 
-    let (_lock, dir, _env, core) = scratch_begin();
-    let Some(_core) = core else {
-        eprintln!("skipping events scratch-hc test: hc is not installed");
+    let Some((_lock, dir, _env, _core)) = scratch_ready() else {
         return;
     };
 

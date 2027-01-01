@@ -219,7 +219,6 @@ impl FactoryExec {
         off(move || watch::start_outbox_watch(&request_json)).await
     }
 
-    /// Starts a recursive watcher on existing `<harness>/{notes,evidence}` directories.
     pub async fn start_mstar_watch(request_json: String) -> String {
         off(move || watch::start_mstar_watch(&request_json)).await
     }
@@ -359,8 +358,6 @@ async fn fallback<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     receiver.await.ok()
 }
 
-// --- Path enrichment ---------------------------------------------------------------
-
 fn add_existing_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {
     if !dir.as_os_str().is_empty() && dir.is_dir() && seen.insert(dir.clone()) {
         dirs.push(dir);
@@ -494,8 +491,6 @@ pub(crate) fn enriched_path() -> OsString {
 pub(crate) fn apply_enriched_path(cmd: &mut Command) {
     cmd.env("PATH", enriched_path());
 }
-
-// --- Bounded process calls ----------------------------------------------------------
 
 /// Why a bounded subprocess call did not produce a complete answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -654,7 +649,7 @@ fn kill_descendants(pids: &[u32]) {
 /// Kills the child's process group and any descendants reachable through the parent chain,
 /// including detached (`setsid`) ones, then reaps the direct child. The descendant snapshot is
 /// taken before the direct child dies because its exit would reparent them.
-// shortcut: a detached helper orphaned by a wrapper that already exited on its own is not tracked (macOS lacks cgroups/pidfd); upgrade if an owned process scope is available.
+// shortcut: a detached helper orphaned by a wrapper that already exited on its own is not tracked (macOS lacks cgroups/pidfd), upgrade: if an owned process scope is available.
 fn kill_and_reap(child: &mut Child) {
     let descendants = descendant_pids(child.id());
     kill_process_group(child.id());
@@ -693,7 +688,7 @@ fn join_readers_bounded(
 /// Joins readers after a kill without blocking past a short grace. A descendant that left the
 /// process group (`setsid`) and became orphaned when its parent exited can still hold a pipe, so
 /// a reader that does not finish is detached instead of blocking the caller.
-// shortcut: an orphaned detached descendant of a wrapper that exited on its own is not signalled; readers detach after the grace, upgrade if an owned process scope is available.
+// shortcut: an orphaned detached descendant of a wrapper that exited on its own is not signalled; readers detach after the grace, upgrade: if an owned process scope is available.
 fn join_readers_after_kill(readers: &mut Vec<JoinHandle<Vec<u8>>>) {
     let grace = Instant::now() + READER_JOIN_GRACE;
     if !matches!(
@@ -933,8 +928,6 @@ pub(crate) fn git_text_limited(repo: &Path, args: &[&str], limit: usize) -> Resu
     }
 }
 
-// --- Parent-exit reaping for long-lived children ------------------------------------
-
 /// A lightweight `/bin/sh` watchdog that kills a long-lived child when this process dies.
 ///
 /// The watchdog blocks reading a pipe whose write end only this process holds. Any parent
@@ -966,8 +959,6 @@ impl OrphanReaper {
         let _ = self.watchdog.wait();
     }
 }
-
-// --- Handles, identity and validation -----------------------------------------------
 
 /// FNV-1a 64-bit: the fixed hash behind every opaque handle.
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {

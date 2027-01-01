@@ -97,7 +97,6 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
     }
     expect(statSync(join(APP, "Contents/Resources/nsh/bundle.nshc")).size).toBeGreaterThan(0);
 
-    // No script or second executable rides along, and no runtime name appears in any path.
     for (const name of all.filter((name) => name !== "Contents/MacOS/MorningStarFactory")) {
       expect(statSync(join(APP, name)).mode & 0o111, name).toBe(0);
     }

@@ -842,7 +842,6 @@ describe("mstar-harness 7.0.0 real CLI integration", () => {
       expect(sharedOpenB.serverKey).toBe(openB.serverKey);
       expect(sharedOpenA.origin).not.toBe(sharedOpenB.origin);
 
-      // Auth redirect + cookie session for A
       const authResA = await fetch(openA.url, { redirect: "manual" });
       expect(authResA.status).toBe(302);
       const cookieA = collectSetCookieHeader(authResA.headers);
@@ -861,7 +860,6 @@ describe("mstar-harness 7.0.0 real CLI integration", () => {
       expect(packetsBodyA).toContain("demo-a");
       expect(packetsBodyA).not.toContain("demo-b");
 
-      // Auth redirect + cookie session for B
       const authResB = await fetch(openB.url, { redirect: "manual" });
       expect(authResB.status).toBe(302);
       const cookieB = collectSetCookieHeader(authResB.headers);
@@ -880,7 +878,6 @@ describe("mstar-harness 7.0.0 real CLI integration", () => {
       expect(packetsBodyB).toContain("demo-b");
       expect(packetsBodyB).not.toContain("demo-a");
 
-      // Invalid deep link must return 403 or 404 (never 200).
       const tokenA = bridgeA.serverInfo({ harnessPath: harnessA })?.token ?? "";
       expect(tokenA.length > 0).toBe(true);
       const invalidRes = await fetch(

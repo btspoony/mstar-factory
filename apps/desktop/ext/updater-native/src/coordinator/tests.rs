@@ -9,8 +9,6 @@ use std::process::Command;
 
 use super::*;
 
-// --- Fixtures -----------------------------------------------------------------------
-
 fn temp(name: &str) -> Temp {
     let path = std::env::temp_dir().join(format!("mstar-updater-{name}-{}", unique_stamp()));
     fs::create_dir_all(&path).unwrap();
@@ -133,8 +131,6 @@ fn history_records(locator: &Locator) -> Vec<PathBuf> { entries_in(&locator.hist
 
 fn backups(locator: &Locator) -> Vec<PathBuf> { entries_in(&locator.backups()) }
 
-// --- The release lock ---------------------------------------------------------------
-
 #[test]
 fn release_lock_is_the_owning_lock() {
     let lock = release_lock().unwrap();
@@ -143,8 +139,6 @@ fn release_lock_is_the_owning_lock() {
     assert_eq!(lock.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["appVersion"], "the lock carries the app version only");
     assert!(lock.get("node").is_none() && lock.get("dsh").is_none());
 }
-
-// --- Deferral -----------------------------------------------------------------------
 
 #[test]
 fn active_work_defers_and_zero_active_prepares() {
@@ -169,8 +163,6 @@ fn active_work_defers_and_zero_active_prepares() {
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
 }
 
-// --- Backup, settlement and rollback -------------------------------------------------
-
 #[test]
 fn healthy_update_clears_and_failed_start_restores() {
     let (_root, app, locator) = fixture("healthy", "0.0.9", 1);
@@ -194,19 +186,11 @@ fn healthy_update_clears_and_failed_start_restores() {
 
     // The install landed the new app, which never reports health.
     write_version(&app, "0.1.0", 2);
-    wait_for("the rollback record", || locator.rollback().exists());
-
-    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
-    assert_eq!(rollback["restored"], true, "{rollback}");
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
+    let rollback = assert_restored(&locator, &app, "0.0.9", 1);
     let failed = PathBuf::from(rollback["failedCopy"].as_str().unwrap());
     assert!(failed.is_dir(), "the failed app is kept, not deleted");
     assert_eq!(bundle_version(&failed).unwrap(), ("0.1.0".to_owned(), 2));
     assert!(failed.join("Contents/MacOS/mstar-factory").is_file(), "nothing was removed recursively");
-    let status = update_status(&locator);
-    assert_eq!(status["status"], "rolled-back", "{status}");
-    assert_eq!(status["failedCopy"], rollback["failedCopy"]);
-    assert_eq!(status["restored"], true);
 }
 
 #[test]
@@ -224,10 +208,7 @@ fn delayed_installs_stay_supervised_before_and_after_begin() {
 
     // The install lands late, and the new app still never starts healthy.
     write_version(&app, "0.1.0", 2);
-    wait_for("the late rollback", || locator.rollback().exists());
-    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
-    assert_eq!(update_status(&locator)["status"], "rolled-back");
+    assert_restored(&locator, &app, "0.0.9", 1);
 
     let (_root, app, locator) = fixture("begun", "0.0.9", 1);
     let mut prompt = limits();
@@ -243,10 +224,7 @@ fn delayed_installs_stay_supervised_before_and_after_begin() {
     assert!(!locator.expired().exists());
     assert!(!locator.rollback().exists());
     write_version(&app, "0.1.0", 2);
-    wait_for("the late rollback", || locator.rollback().exists());
-    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
-    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
-    assert_eq!(update_status(&locator)["status"], "rolled-back");
+    assert_restored(&locator, &app, "0.0.9", 1);
 }
 
 #[test]
@@ -398,8 +376,6 @@ fn settling_a_foreign_path_is_refused() {
     assert!(outside.is_dir(), "a path outside the anchor is untouched");
 }
 
-// --- The install phase ---------------------------------------------------------------
-
 #[test]
 fn an_expired_helper_refuses_begin_install() {
     let (_root, _app, locator) = fixture("expired", "0.0.9", 1);
@@ -456,16 +432,26 @@ fn begin_install_refuses_without_a_supervised_attempt() {
     assert_eq!(unsupervised["code"], "ROLLBACK_UNAVAILABLE");
 }
 
-// --- Outcomes that replace each other ------------------------------------------------
+fn assert_restored(locator: &Locator, app: &Path, version: &str, build: u64) -> Value {
+    wait_for("the rollback record", || locator.rollback().exists());
+    wait_for("the settled rollback", || !locator.marker().exists());
+    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
+    assert_eq!(rollback["restored"], true, "{rollback}");
+    assert_eq!(bundle_version(app).unwrap(), (version.to_owned(), build));
+    let status = update_status(locator);
+    assert_eq!(status["status"], "rolled-back", "{status}");
+    assert_eq!(status["failedCopy"], rollback["failedCopy"]);
+    assert_eq!(status["restored"], true);
+    rollback
+}
 
 /// Drives a real rollback: prepare, replace the app without health, wait for the restore.
 fn roll_back(locator: &Locator, app: &Path) {
     assert_prepared(&prepare(locator, &limits(), "0.1.0", None, 0));
     write_version(app, "0.1.0", 2);
-    wait_for("the rollback record", || locator.rollback().exists());
+    assert_restored(locator, app, "0.0.9", 1);
     // The helper removes the marker once the record is in place: only then is the rollback settled.
     wait_for("the settled rollback", || !locator.marker().exists());
-    assert_eq!(update_status(locator)["status"], "rolled-back");
 }
 
 #[test]
@@ -589,8 +575,6 @@ fn repeated_updates_and_cancels_leave_no_backups() {
     }
 }
 
-// --- A restore that cannot finish ---------------------------------------------------
-
 /// Runs the helper the way the coordinator starts it, with no install and no health window, so it
 /// goes straight to its restore.
 fn run_helper(root: &Temp, locator: &Locator, app: &Path, backup: &Path, failed: &Path) -> std::process::Output {
@@ -693,8 +677,6 @@ fn a_failed_switch_keeps_the_installed_app() {
     assert!(backup.is_dir(), "the backup is never consumed by a failed restore");
 }
 
-// --- The installed app's whole update life ------------------------------------------
-
 /// One app's updates in sequence, as the console drives them: active work defers, a drained Hub
 /// prepares a healthy install, and an install whose app never starts is restored.
 #[test]
@@ -728,16 +710,8 @@ fn the_update_lifecycle_defers_prepares_settles_and_rolls_back() {
     assert_prepared(&prepare(&locator, &limits(), "0.3.0", Some(4), 0));
     assert_eq!(begin_install(&locator)["status"], "begun");
     write_version(&app, "0.3.0", 4);
-    wait_for("the rollback record", || locator.rollback().exists());
-
-    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
-    assert_eq!(rollback["restored"], true, "{rollback}");
-    assert_eq!(bundle_version(&app).unwrap(), ("0.2.0".to_owned(), 3));
+    let rollback = assert_restored(&locator, &app, "0.2.0", 3);
     assert_eq!(bundle_version(Path::new(rollback["failedCopy"].as_str().unwrap())).unwrap(), ("0.3.0".to_owned(), 4));
-    let rolled_back = update_status(&locator);
-    assert_eq!(rolled_back["status"], "rolled-back", "{rolled_back}");
-    assert_eq!(rolled_back["failedCopy"], rollback["failedCopy"]);
-    assert_eq!(rolled_back["restored"], true);
 }
 
 #[test]
@@ -761,8 +735,6 @@ fn the_fallback_future_is_pending_until_its_work_returns() {
     };
     assert_eq!(value, Some(7));
 }
-
-// --- The thread boundary ------------------------------------------------------------
 
 #[test]
 fn the_coordinator_runs_off_the_calling_thread() {

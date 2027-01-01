@@ -14,12 +14,6 @@ fn with_enriched<T>(bin: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn hc_bin(dir: &Path, body: &str) -> PathBuf {
-    let bin = dir.join("bin");
-    write_script(&bin, "hc", body);
-    bin
-}
-
 #[test]
 fn list_all_hc_terminals_returns_machines_and_remote_terminals() {
     let _lock = SCRATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

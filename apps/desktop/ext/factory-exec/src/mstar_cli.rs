@@ -396,7 +396,6 @@ fn extract_serve_info(line: &str) -> Option<(String, Option<String>)> {
     if raw_origin.is_empty() {
         return None;
     }
-    // Strip any URL fragment before splitting query parameters.
     let without_fragment = raw_origin.split('#').next().unwrap_or(raw_origin);
     let (base, query) = match without_fragment.split_once('?') {
         Some((b, q)) => (b, Some(q)),
