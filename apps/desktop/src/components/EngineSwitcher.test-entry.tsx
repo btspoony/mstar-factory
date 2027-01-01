@@ -7,7 +7,7 @@ import type {
 } from "../agents-hub-engine";
 import { EngineSwitcher } from "./EngineSwitcher";
 
-type Scenario = "normal" | "empty" | "error" | "held";
+type Scenario = "normal" | "allready" | "empty" | "error" | "held";
 
 const scenario = signal<Scenario>("normal");
 const open = signal(true);
@@ -58,7 +58,7 @@ const fakeClient: AgentsHubEngineClient = {
     return {
       runtimes: RUNTIMES,
       notInstalled: [],
-      untrusted: ["kimi"],
+      untrusted: scenario() === "allready" ? [] : ["kimi"],
       probeFailed: [],
       adaptations: [
         { entry: "claude", supportedProfiles: ["agentic"], catalogTier: "unavailable" },
@@ -76,7 +76,7 @@ const fakeClient: AgentsHubEngineClient = {
     if (scenario() === "held") await holdProbe();
     else await Promise.resolve();
     try {
-      if (runtime.entry === "codex") {
+      if (runtime.entry === "codex" && scenario() !== "allready") {
         throw { code: "HOST_AUTH_UNAVAILABLE", message: "fixture auth" };
       }
       return {};
@@ -91,15 +91,29 @@ const fakeClient: AgentsHubEngineClient = {
 
 const FIXTURES: readonly (readonly [Scenario, string])[] = [
   ["normal", "normal"],
+  ["allready", "allready"],
   ["empty", "empty"],
   ["error", "error"],
   ["held", "held"],
 ];
 
 mount(() => (
-  <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 800, height: 560 }} minSize={{ width: 800, height: 560 }}>
-    <View class="h-full flex-col bg-surface font-sans">
-      <View class="flex-row items-center gap-2 border-b border-edge px-2 py-1">
+  <Window id="console" title="EngineSwitcher test" defaultSize={{ width: 1360, height: 860 }} minSize={{ width: 1360, height: 860 }}>
+    <View class="relative h-full w-full bg-surface font-sans">
+      <EngineSwitcher
+        open={open()}
+        currentEngineId="claude"
+        onCancel={() => {
+          cancels.set(cancels() + 1);
+          open.set(false);
+        }}
+        onApply={(entry) => {
+          applied.set(entry);
+          open.set(false);
+        }}
+        client={fakeClient}
+      />
+      <View class="absolute left-0 top-0 z-50 flex-row items-center gap-1 border-b border-edge bg-chrome-bg px-2 py-1">
         {FIXTURES.map(([value, label]) => (
           <Button testID={`fixture-${label}`} onPress={() => { scenario.set(value); holdActive = value === "held"; open.set(false); }} class="px-2 py-1">
             <Text class="text-(length:--text-label) text-ink">{label}</Text>
@@ -114,21 +128,6 @@ mount(() => (
         <Text testID="fixture-state" class="text-(length:--text-label) text-ink-dim">
           {`applied:${applied()} cancels:${cancels()} closes:${closes()} discovers:${discovers()} probed:${probed()} probes:${probeCalls().join(",")} maxprobes:${maxProbes()}`}
         </Text>
-      </View>
-      <View class="relative flex-1">
-        <EngineSwitcher
-          open={open()}
-          currentEngineId="claude"
-          onCancel={() => {
-            cancels.set(cancels() + 1);
-            open.set(false);
-          }}
-          onApply={(entry) => {
-            applied.set(entry);
-            open.set(false);
-          }}
-          client={fakeClient}
-        />
       </View>
     </View>
   </Window>

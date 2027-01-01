@@ -35,13 +35,15 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the workspace
         run: pnpm typecheck
-      - name: Design contract (theme, hull tokens, DESIGN, UX contract)
-        run: pnpm design:check
-      - name: MStar 7.0 governance lints (design-md, decisions, repo-skills)
+      - name: Design contract (theme, hull tokens, DESIGN, fixture, UX contract)
         run: |
-          npx --yes @mstar-harness/cli@7.0.0 lint --type design-md .
-          npx --yes @mstar-harness/cli@7.0.0 lint --type decisions
-          npx --yes @mstar-harness/cli@7.0.0 lint --type repo-skills .
+          node design-system/sync-tokens-fixture.mjs --check
+          pnpm design:check
+      - name: MStar 7.1 governance lints (design-md, decisions, repo-skills)
+        run: |
+          npx --yes @mstar-harness/cli@7.1.0 lint --type design-md . --diff-base "${{ github.event.pull_request.base.sha || 'origin/main' }}"
+          npx --yes @mstar-harness/cli@7.1.0 lint --type decisions
+          npx --yes @mstar-harness/cli@7.1.0 lint --type repo-skills .
       - name: Desktop readiness and app-data tests
         run: |
           cd apps/desktop

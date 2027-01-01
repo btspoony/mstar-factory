@@ -1,5 +1,5 @@
 /**
- * Shipped factory engine adapter over `agents-hub` (0.6.2+). Owns discovery and
+ * Shipped factory engine adapter over `agents-hub` (0.7.0+). Owns discovery and
  * probing of externally installed agentic runtimes; no credential is read or stored here.
  */
 import { AgentsHub } from "agents-hub";
@@ -128,6 +128,27 @@ const RECOVERY_COMMANDS: Readonly<Record<string, string>> = {
   gemini: "command -v gemini",
 };
 
+/** The recovery command for one engine, or null when onboarding defines none. */
+export function recoveryCommand(entry: string): string | null {
+  return RECOVERY_COMMANDS[entry] ?? null;
+}
+
+/** Concise Chinese recovery copy for one engine state, shared by onboarding and the switcher. */
+export function recoveryCopy(
+  entry: string,
+  state: EngineChoiceState,
+): { readonly title: string; readonly step: string; readonly done: string; readonly command: string | null } | null {
+  const copy = RECOVERY_COPY[state];
+  if (!copy) return null;
+  const name = agentName(entry);
+  return {
+    title: `${name} ${copy[0]}`,
+    step: copy[1].replaceAll("{n}", name),
+    done: copy[2],
+    command: recoveryCommand(entry),
+  };
+}
+
 function fromSummaries(rows: readonly RuntimeSummaryView[]): AgentsHubDiscoveryView {
   const runtimes: AgentsHubRuntimeView[] = [];
   const notInstalled: string[] = [];
@@ -222,16 +243,15 @@ function discoveredEngines(discovery: AgentsHubDiscoveryView): DiscoveredEngine[
 }
 
 function recoveryGuide(entry: string, state: EngineState, retry: () => void, trustReason?: TrustFailureReason): FactoryGuide | null {
-  const copy = RECOVERY_COPY[state];
+  const copy = recoveryCopy(entry, state);
   if (!copy) return null;
   const name = agentName(entry);
-  const command = RECOVERY_COMMANDS[entry];
   const steps: FactoryGuide["steps"][number][] = [
-    { detail: copy[1].replaceAll("{n}", name), ...(command !== undefined ? { command } : {}) },
-    { detail: `${copy[2]}点击“重新检查 ${name}”，或直接改选右侧其他驱动引擎。` },
+    { detail: copy.step, ...(copy.command !== null ? { command: copy.command } : {}) },
+    { detail: `${copy.done}点击“重新检查 ${name}”，或直接改选右侧其他驱动引擎。` },
   ];
   if (state === "untrusted" && trustReason !== undefined) steps.push({ detail: TRUST_REASON_GUIDANCE[trustReason] });
-  return { title: `${name} ${copy[0]}`, steps, action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null } };
+  return { title: copy.title, steps, action: { label: `重新检查 ${name}`, run: retry, busy: false, failure: null } };
 }
 
 /** Builds the driving-engine journey; it runs only when the selection flow selects it. */

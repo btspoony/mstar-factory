@@ -280,3 +280,54 @@ test("a scalar missing from DESIGN.dark.md is a difference", () => {
   const report = reportWith({ designDark: dark });
   assert.ok(hasDifference(report, "DESIGN.dark.md token rounded.sm is missing"));
 });
+
+test("the hierarchy scalars text-title, text-ui and radius-xs match theme.json and both DESIGN files", () => {
+  const theme = loadTheme("theme.json");
+  assert.equal(theme.cssVars.theme["text-title"], "18px");
+  assert.equal(theme.cssVars.theme["text-ui"], "13px");
+  assert.equal(theme.cssVars.theme["radius-xs"], "8px");
+  for (const [doc, file] of [
+    [designLight(), "DESIGN.md"],
+    [designDark(), "DESIGN.dark.md"],
+  ]) {
+    assert.equal(doc.typography["title-18"].fontSize, "18px", `${file} title-18`);
+    assert.equal(doc.typography["ui-13"].fontSize, "13px", `${file} ui-13`);
+    assert.equal(doc.scalars["text-title"], "18px", `${file} scalars.text-title`);
+    assert.equal(doc.scalars["text-ui"], "13px", `${file} scalars.text-ui`);
+    assert.equal(doc.scalars["radius-xs"], "8px", `${file} scalars.radius-xs`);
+    assert.equal(doc.scalars["radius-lg"], "22px", `${file} scalars.radius-lg`);
+  }
+  const specs = Object.fromEntries(SCALAR_TOKENS.map((spec) => [spec.token, spec]));
+  assert.deepEqual(specs["text-title"], { token: "text-title", group: "typography", name: "title-18", key: "fontSize" });
+  assert.deepEqual(specs["text-ui"], { token: "text-ui", group: "typography", name: "ui-13", key: "fontSize" });
+  assert.deepEqual(specs["radius-xs"], { token: "radius-xs", group: "scalars", name: "radius-xs" });
+  assert.deepEqual(specs["radius-lg"], { token: "radius-lg", group: "scalars", name: "radius-lg" });
+});
+
+test("a scalars-map token rejects DESIGN drift and a missing dark declaration", () => {
+  const drift = designDark();
+  drift.scalars["radius-xs"] = "10px";
+  assert.ok(hasDifference(reportWith({ designDark: drift }), "DESIGN.dark.md token scalars.radius-xs is 10px"));
+
+  const missing = designDark();
+  delete missing.scalars["radius-xs"];
+  assert.ok(hasDifference(reportWith({ designDark: missing }), "DESIGN.dark.md token scalars.radius-xs is missing"));
+});
+
+test("the three hierarchy scalars are referenced by OnboardingView and fail closed when unused", () => {
+  const onboarding = sourceByPath("src/components/OnboardingView.tsx").text;
+  for (const shorthand of [
+    "text-(length:--text-title)",
+    "text-(length:--text-ui)",
+    "rounded-(--radius-xs)",
+  ]) {
+    assert.ok(onboarding.includes(shorthand), `OnboardingView must reference ${shorthand}`);
+  }
+  // Every production source drops --text-title, so the runtime token is genuinely unnamed.
+  const source = sources().map((entry) => ({
+    path: entry.path,
+    text: entry.text.replaceAll("--text-title", "--text-heading"),
+  }));
+  const report = reportWith({ source });
+  assert.ok(hasDifference(report, "runtime token --text-title is not named by a class"));
+});

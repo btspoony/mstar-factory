@@ -148,9 +148,12 @@ test("Variant A probe shows curated six plus the 26 list, auto-probes the first 
     label: "DeepSeek Harness，原生 SDK / ACP",
   });
   expect(app.shows("id:catalog-item-prime-agent")).toBe(true);
-  expect(app.texts()).toContain("查看全部 26 个支持列表");
+  expect(app.texts()).toContain("收起列表");
+  expect(app.texts()).not.toContain("查看全部 26 个支持列表");
   await app.press("id:catalog-toggle");
   await app.waitUntil(() => !app.shows("id:catalog-list"), { timeout: 10000 });
+  expect(app.texts()).toContain("查看全部 26 个支持列表");
+  expect(app.texts()).not.toContain("收起列表");
 
   // 进入工厂 stays disabled on the empty state.
   expect(app.accessibility("id:onboarding-primary")).toMatchObject({ disabled: true });
@@ -504,9 +507,31 @@ test("start-at-login is shown and changed from Settings", async () => {
   expect(app.texts()).toContain("关闭开机启动");
 });
 
+test("reading preferences opens the console window directly at its saved size without flashing onboarding", async () => {
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    host: { params: { mstarAppFixtureMode: true } },
+    storage: {
+      [PREFS_STORAGE_KEY]: JSON.stringify({ selectedEngineId: "claude" }),
+      [APP_FIXTURE_STORAGE_KEY]: JSON.stringify({
+        discovery: SINGLE_ENGINE_DISCOVERY,
+        prefsDelayMs: 400,
+      }),
+    },
+  });
+  // While preferences load, no console window or onboarding screen renders.
+  expect(app.windowIds()).toEqual(["pet"]);
+  expect(app.shows("id:onboarding")).toBe(false);
+  await app.waitUntil(() => app.windowIds().includes("console"), { timeout: 15000 });
+  expect(app.window("console").state()?.contentBounds.size).toEqual({ width: 1360, height: 860 });
+  expect(app.shows("id:onboarding")).toBe(false);
+  expect(app.shows("id:foreman-console")).toBe(true);
+});
+
 test("mounts one production pet overlay that never takes focus", async () => {
   const app = await open("./App.tsx", DESKTOP);
-  expect(app.windowIds()).toEqual(["console", "pet"]);
+  await app.waitUntil(() => app.windowIds().includes("console"), { timeout: 15000 });
+  expect([...app.windowIds()].sort()).toEqual(["console", "pet"]);
   const pet = app.window("pet").state();
   expect(pet).toMatchObject({ visible: true, focused: false });
   expect(pet?.contentBounds.size.width).toBe(64);
@@ -661,7 +686,7 @@ test("dragging the Pet worker never changes the console surface", async () => {
   expect(app.window("console").state()).toMatchObject({ visible: true });
   expect(app.shows("id:onboarding")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
-  expect(app.windowIds()).toEqual(["console", "pet"]);
+  expect([...app.windowIds()].sort()).toEqual(["console", "pet"]);
 });
 
 test("without the application capability the shortcut, login and quit are refused", async () => {

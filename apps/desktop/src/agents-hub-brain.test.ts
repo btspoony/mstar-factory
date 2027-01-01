@@ -1750,7 +1750,7 @@ test("setModel forwards model selection, maps errors via probe refusal, and repo
   });
 });
 
-test("discoverSummary and runOnce use the native 0.6.2 hub APIs when available", async () => {
+test("discoverSummary and runOnce use the native 0.7.0 hub APIs when available", async () => {
   const seenCalls: { contract?: ContractView; request?: TurnRequestView } = {};
   const fake = fakeHub();
   fake.hub.discoverSummary = async () => [

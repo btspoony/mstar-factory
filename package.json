@@ -11,7 +11,7 @@
     "test": "pnpm -r test",
     "lint": "oxlint packages apps tests",
     "design:ux": "node --test design-system/ux-contract.test.mjs",
-    "design:check": "pnpm --filter @mstar-factory/desktop design:check && pnpm design:ux"
+    "design:check": "pnpm --filter @mstar-factory/desktop design:check && node design-system/sync-tokens-fixture.mjs --check && pnpm design:ux"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

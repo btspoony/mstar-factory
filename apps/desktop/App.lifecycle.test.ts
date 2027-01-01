@@ -130,6 +130,7 @@ interface AppFixtureInput {
   readonly probeErrors?: readonly string[];
   readonly failAfterFirstProbe?: readonly string[];
   readonly probeDelayMs?: number;
+  readonly prefsDelayMs?: number;
   readonly failPreferenceWrites?: number;
   readonly selectModel?: { readonly provider?: string; readonly modelId: string };
   readonly scene?: {
@@ -371,6 +372,35 @@ test("a failed onSelectModel write keeps the console and old model with a Chines
   await app.waitUntil(() => !app.shows("id:preference-error"), { timeout: 15000 });
 });
 
+test("a preference error can be dismissed and sits clear of the primary actions", async () => {
+  const realAgentsHubOpens: string[] = [];
+  const app = await openFixtureApp(
+    JSON.stringify({
+      selectedEngineId: "claude",
+      syncHcLabels: false,
+      model: { provider: "openai", modelId: "gpt-old-model" },
+    }),
+    {
+      discovery: SINGLE_ENGINE_DISCOVERY,
+      failPreferenceWrites: 1,
+      selectModel: { provider: "openai", modelId: "gpt-5.2-mini" },
+    },
+    realAgentsHubOpens,
+  );
+  await app.waitUntil(() => app.shows("id:preference-error"), { timeout: 15000 });
+  const error = app.layout("id:preference-error");
+  expect(error).not.toBeNull();
+  expect(error!.y).toBeLessThan(80);
+  await app.press("id:preference-error-close");
+  await app.waitUntil(() => !app.shows("id:preference-error"), { timeout: 15000 });
+  expect(app.shows("id:foreman-console")).toBe(true);
+  expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
+    selectedEngineId: "claude",
+    syncHcLabels: false,
+    model: { provider: "openai", modelId: "gpt-old-model" },
+  });
+});
+
 test("empty-engine preferences with syncHcLabels start onboarding and keep syncHcLabels after setup", async () => {
   const realAgentsHubOpens: string[] = [];
   const app = await openFixtureApp(
@@ -430,6 +460,11 @@ test("a failed switcher write keeps the switcher open with a Chinese error and r
   await app.waitUntil(() => app.shows("id:preference-error"), { timeout: 15000 });
   expect(app.shows("id:engine-switcher")).toBe(true);
   expect(app.texts("id:preference-error").join("")).toContain("无法保存驱动引擎设置");
+  const error = app.layout("id:preference-error");
+  const apply = app.layout("id:engine-switcher-apply");
+  expect(error).not.toBeNull();
+  expect(apply).not.toBeNull();
+  expect(error!.y + error!.height <= apply!.y).toBe(true);
   expect(JSON.parse(app.storage()[PREFS_STORAGE_KEY] ?? "null")).toEqual({
     selectedEngineId: "claude",
     syncHcLabels: false,

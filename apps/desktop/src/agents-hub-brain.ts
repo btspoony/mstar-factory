@@ -1,5 +1,5 @@
 /**
- * Node-free brain adapter over `agents-hub` (0.6.2+). Host commands, paths, PIDs
+ * Node-free brain adapter over `agents-hub` (0.7.0+). Host commands, paths, PIDs
  * and credentials stay inside the module; only opaque views cross this boundary.
  */
 import { mkdir } from "fs/promises";
