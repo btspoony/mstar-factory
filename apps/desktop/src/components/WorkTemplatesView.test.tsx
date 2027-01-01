@@ -453,13 +453,15 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   expect(joined()).not.toContain("窗口安排：主窗口加一个小桌宠");
   expect(joined()).not.toContain("已按团队推荐安排。");
   expect(joined()).not.toContain("designme.dev");
+  expect(joined()).not.toContain("快捷键被系统占用，当前不可用");
   expectCleanCopy(app.texts());
 
   expect(app.enabled("id:settings-change-engine")).toBe(true);
   await app.press("id:settings-change-engine");
   await app.press("id:settings-open-model");
+  expect(app.texts("id:settings-open-full").join("")).toContain("管理偏好");
   await app.press("id:settings-open-full");
-  await app.waitUntil(() => app.texts().includes("engine:1|model:1|full:1"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("engine:1|model:1|memory:1"), { timeout: 10000 });
 
   expect(app.accessibility("id:settings-pet-toggle")).toMatchObject({
     role: "switch",
@@ -535,38 +537,45 @@ test("HubSettingsView unified settings groups engine, model, nickname, appearanc
   expect(joined()).not.toContain("查看 MIT 许可");
 });
 
-test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props are supplied", async () => {
+test("HubSettingsView renders the unified page when no optional host props are supplied", async () => {
   const app = await ready();
   await app.press("id:tab-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
   await app.press("id:probe-toggle-unified-settings");
-  await app.waitUntil(() => app.shows("id:settings-persona-card"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:settings-unified-page"), { timeout: 10000 });
 
-  expect(app.shows("id:settings-unified-page")).toBe(false);
   for (const id of [
     "id:settings-persona-card",
-    "id:settings-hc-label-sync",
+    "id:settings-window-card",
+    "id:settings-mindcore-card",
     "id:settings-engine-card",
     "id:settings-appearance-card",
     "id:settings-appearance-swatches",
-    "id:settings-mindcore-card",
-    "id:settings-window-card",
   ]) {
-    expect(app.shows(id)).toBe(true);
-  }
-  for (const id of ["id:settings-engine-name", "id:settings-model-summary", "id:settings-change-engine", "id:settings-open-model", "id:settings-pet-toggle"]) {
     expect(app.shows(id)).toBe(false);
   }
-  for (const text of ["偏好设置", "外观", "曜石黑", "项目偏好与经验", "暂时未实时同步", "窗口安排：主窗口加一个小桌宠"]) {
-    expect(app.texts()).toContain(text);
-  }
+  expect(app.shows("id:settings-hc-label-sync-row")).toBe(false);
+  expect(app.shows("id:settings-hc-label-sync")).toBe(false);
+  const joined = () => app.texts().join("\n");
+  expect(joined()).toContain("偏好设置");
+  expect(joined()).not.toContain("曜石黑");
+  expect(joined()).not.toContain("窗口安排：主窗口加一个小桌宠");
+  expect(joined()).not.toContain("快捷键被系统占用，当前不可用");
   expectCleanCopy(app.texts());
 
+  await app.press("id:settings-advanced-toggle");
+  await app.waitUntil(() => app.shows("id:settings-advanced-body"), { timeout: 10000 });
+  expect(app.shows("id:settings-hc-label-sync-row")).toBe(true);
+  expect(app.shows("id:settings-hc-label-sync")).toBe(true);
+  expect(app.accessibility("id:settings-hc-label-sync")).toMatchObject({
+    role: "switch",
+    checked: "true",
+  });
   await app.press("id:settings-hc-label-sync");
   await app.waitUntil(() => app.accessibility("id:settings-hc-label-sync")?.checked === "false", {
     timeout: 10000,
   });
-  expect(app.texts()).toContain("关闭");
+  expect(app.texts("id:settings-hc-sync-state")).toEqual(["已关闭"]);
 
   await renameAssistantWithValidation(app);
 
@@ -580,6 +589,36 @@ test("HubSettingsView keeps the legacy L1/L2 layout when no new optional props a
 
   await app.press("id:settings-change-engine");
   await app.press("id:settings-open-model");
+  expect(app.texts("id:settings-open-full").join("")).toContain("管理偏好");
   await app.press("id:settings-open-full");
-  await app.waitUntil(() => app.texts().includes("engine:1|model:1|full:1"), { timeout: 10000 });
+  await app.waitUntil(() => app.texts().includes("engine:1|model:1|memory:1"), { timeout: 10000 });
+});
+
+test("HubSettingsView shows unavailable shortcut copy, retry buttons and alternative hints", async () => {
+  const app = await ready();
+  await app.press("id:tab-settings");
+  await app.waitUntil(() => app.shows("id:settings-unified-page"), { timeout: 10000 });
+  expect(app.texts().join("\n")).not.toContain("快捷键被系统占用，当前不可用");
+  expect(app.texts().join("\n")).toContain("⌥ ⌘ P");
+  expect(app.texts().join("\n")).toContain("⌥ ⌘ M");
+
+  await app.press("id:probe-console-shortcut-unavailable");
+  await app.press("id:probe-pet-shortcut-unavailable");
+  await app.waitUntil(() => app.texts().join("\n").includes("快捷键被系统占用，当前不可用"), {
+    timeout: 10000,
+  });
+  expect(app.shows("id:settings-console-shortcut-state")).toBe(true);
+  expect(app.shows("id:settings-pet-shortcut-state")).toBe(true);
+  expect(app.shows("id:settings-console-shortcut-retry")).toBe(true);
+  expect(app.shows("id:settings-pet-shortcut-retry")).toBe(true);
+  expect(app.texts("id:settings-console-shortcut-hint").join("")).toContain("托盘");
+  expect(app.texts("id:settings-pet-shortcut-hint").join("")).toContain("偏好设置");
+  expectCleanCopy(app.texts());
+
+  await app.press("id:settings-console-shortcut-retry");
+  await app.press("id:settings-pet-shortcut-retry");
+  await app.waitUntil(
+    () => app.texts().join("\n").includes("consoleRetry:1") && app.texts().join("\n").includes("petRetry:1"),
+    { timeout: 10000 },
+  );
 });

@@ -539,7 +539,7 @@ test("petVisible controls the production Pet window open state from the console 
   await app.waitUntil(() => app.window("pet").state()?.visible === true, { timeout: 10000 });
 });
 
-test("settingsOpen and the in-console settings entry stay inside the workbench shell", async () => {
+test("in-console settings entry opens the memory module inside the workbench shell", async () => {
   const app = await open("./App.tsx", CONSOLE_FIXTURE_OPTIONS);
   await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 15000 });
 
@@ -549,14 +549,14 @@ test("settingsOpen and the in-console settings entry stay inside the workbench s
   expect(app.shows("id:workbench-topbar")).toBe(true);
 
   await app.scroll("id:hub-settings-view", 700);
+  expect(app.texts("id:settings-open-full").join("")).toContain("管理偏好");
   await app.press("id:settings-open-full");
-  await app.waitUntil(
-    () => app.shows("id:hub-settings-view") && app.shows("id:workbench-rail") && app.shows("id:workbench-topbar"),
-    { timeout: 10000 },
-  );
+  await app.waitUntil(() => app.shows("id:memory-module-view"), { timeout: 10000 });
+  expect(app.shows("id:hub-settings-view")).toBe(false);
   expect(app.shows("id:settings-view")).toBe(false);
-  expect(app.shows("id:hub-scroll")).toBe(false);
-  expect(app.texts("id:console-header-title")).toEqual(["偏好设置"]);
+  expect(app.shows("id:workbench-rail")).toBe(true);
+  expect(app.shows("id:workbench-topbar")).toBe(true);
+  expect(app.texts("id:console-header-title")).toEqual(["记忆与经验"]);
 });
 
 test("mounts one production pet overlay that never takes focus", async () => {

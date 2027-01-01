@@ -205,6 +205,16 @@ test("settings view renames the unified persona and syncs back to assistant pane
   const app = await openWide();
   await app.press("id:nav-tab-settings");
   await app.waitUntil(() => app.shows("id:hub-settings-view"));
+  await app.waitUntil(() => app.shows("id:settings-unified-page"));
+  for (const id of [
+    "id:settings-persona-card",
+    "id:settings-window-card",
+    "id:settings-mindcore-card",
+    "id:settings-engine-card",
+    "id:settings-appearance-card",
+  ]) {
+    expect(app.shows(id)).toBe(false);
+  }
   await app.clear("id:settings-name-input");
   await app.paste("id:settings-name-input", { text: "晨曦" });
   await app.press("id:settings-name-save");

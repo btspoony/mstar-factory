@@ -1,6 +1,11 @@
 import { expect, open, test, type App } from "nsh/test";
+import theme from "../../theme.json";
 import { findForbiddenUiCopy, l2FeedbackFromAcknowledgeResult, projectUnifiedL2Cards } from "../console-state-v3";
 import { insertMentionAt } from "./HubAssistantPanel";
+
+const hex8 = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
+const tokenBackground = (name: "positive" | "warn" | "danger") =>
+  [theme.cssVars.dark[name], theme.cssVars.light[name]].map((hex) => hex8(hex).toLowerCase());
 
 const ENTRY = "./HubAssistantPanel.test-entry.tsx";
 const DESKTOP = { platform: "macos", width: 520, height: 760 } as const;
@@ -13,12 +18,12 @@ const FORBIDDEN_COPY = [
   "/skill:",
 ] as const;
 
-function expectCleanCopy(texts: readonly string[]) {
+function expectCleanCopy(texts: readonly string[], allow: readonly string[] = []) {
   const joined = texts.join("\n");
   for (const word of FORBIDDEN_COPY) {
     expect(joined.toLowerCase()).not.toContain(word.toLowerCase());
   }
-  expect(findForbiddenUiCopy(joined)).toEqual([]);
+  expect(findForbiddenUiCopy(joined).filter((hit) => !allow.includes(hit))).toEqual([]);
   expect(/(?<!…)…(?!…)/.test(joined)).toBe(false);
   expect(joined.includes("无预选默认项")).toBe(false);
   expect(joined.includes("没有发送回复")).toBe(false);
@@ -446,6 +451,10 @@ test("four-path safe routing feedback renders direct pulse, inline claim, takeov
 test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls onChangeHcLabelSync", async () => {
   const app = await ready();
   await app.press("id:probe-settings-toggle");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  await app.waitUntil(() => app.shows("id:settings-unified-page"), { timeout: 10000 });
+  expect(app.shows("id:settings-hc-label-sync")).toBe(false);
+  await app.press("id:settings-advanced-toggle");
   await app.waitUntil(() => app.shows("id:settings-hc-label-sync"), { timeout: 10000 });
 
   expect(app.texts()).toContain("默认自动同步至 hc label");
@@ -453,6 +462,7 @@ test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls 
     role: "switch",
     checked: "true",
   });
+  expect(app.texts("id:settings-hc-sync-state")).toEqual(["已开启"]);
 
   await app.press("id:settings-hc-label-sync");
   await app.waitUntil(
@@ -460,7 +470,8 @@ test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls 
     { timeout: 10000 },
   );
   await app.waitUntil(() => app.texts().includes("sync:false"), { timeout: 10000 });
-  expect(app.texts()).toContain("关闭");
+  expect(app.texts("id:settings-hc-sync-state")).toEqual(["已关闭"]);
+  expect(app.texts().join("\n")).toContain("开启同步");
 
   await app.press("id:settings-hc-label-sync");
   await app.waitUntil(
@@ -468,6 +479,33 @@ test("HubSettingsView settings-hc-label-sync defaults on, toggles off and calls 
     { timeout: 10000 },
   );
   await app.waitUntil(() => app.texts().includes("sync:true"), { timeout: 10000 });
+  expect(app.texts("id:settings-hc-sync-state")).toEqual(["已开启"]);
+  expect(app.texts().join("\n")).toContain("关闭同步");
+  expectCleanCopy(app.texts(), ["DesignMe"]);
+});
+
+test("assistant connection dot reflects online, degraded and offline states", async () => {
+  const app = await ready();
+  const dotBackground = () =>
+    (app.viewStyle("id:assistant-connection-dot")?.backgroundColor ?? "").toLowerCase();
+  expect(app.accessibility("id:assistant-connection-dot")?.label).toBe("在线");
+  expect(tokenBackground("positive")).toContain(dotBackground());
+
+  await app.press("id:probe-connection-degraded");
+  await app.waitUntil(
+    () => app.accessibility("id:assistant-connection-dot")?.label === "部分功能受限",
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:assistant-connection-dot")?.label).not.toBe("在线");
+  expect(tokenBackground("warn")).toContain(dotBackground());
+
+  await app.press("id:probe-connection-offline");
+  await app.waitUntil(
+    () => app.accessibility("id:assistant-connection-dot")?.label === "未连接",
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:assistant-connection-dot")?.label).not.toBe("在线");
+  expect(tokenBackground("danger")).toContain(dotBackground());
   expectCleanCopy(app.texts());
 });
 

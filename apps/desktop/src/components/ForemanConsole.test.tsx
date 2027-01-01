@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+import theme from "../../theme.json";
 import { findForbiddenUiCopy } from "../console-state-v3";
 import {
   createSceneSnapshotRefreshGuard,
@@ -17,6 +18,9 @@ import type { SingleProcessHub } from "../single-process-hub";
 
 const ENTRY = "./ForemanConsole.test-entry.tsx";
 const WIDE = { platform: "macos", width: 1360, height: 860 } as const;
+const hex8 = (hex: string) => (hex.length === 7 ? `${hex}ff` : hex);
+const tokenBackground = (name: "positive" | "warn" | "danger") =>
+  [theme.cssVars.dark[name], theme.cssVars.light[name]].map((hex) => hex8(hex).toLowerCase());
 const NARROW = { platform: "macos", width: 720, height: 560 } as const;
 const FORBIDDEN_COPY = [
   "Agents Hub",
@@ -1038,14 +1042,16 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   expectLayer1NoJargon(app.texts());
   expect(app.count("id:console-settings")).toBe(0);
   await app.press("id:engine-alert-settings");
-  await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
-  expect(app.texts()).toContain("当前工作方式尚未就绪，暂时无法打开设置，请连接成功后再试。");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:hub-unready-settings-notice")).toBe(false);
+  expect(app.shows("id:hub-settings-back")).toBe(true);
+  expect(app.shows("id:appearance-settings")).toBe(false);
   expectLayer1NoJargon(app.texts());
-  expect(app.shows("id:appearance-settings")).toBe(false);
+  expectCleanCopy(app.texts());
 
-  await app.press("id:engine-alert-settings");
-  await app.waitUntil(() => app.shows("id:hub-unready-settings-notice"), { timeout: 10000 });
-  expect(app.shows("id:appearance-settings")).toBe(false);
+  await app.press("id:hub-settings-back");
+  await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
+  expect(app.shows("id:hub-settings-view")).toBe(false);
 
   await app.press("id:harness-hub-restore");
   await app.waitUntil(() => app.shows("id:workbench-topbar"), { timeout: 15000 });
@@ -1061,6 +1067,72 @@ test("hub-unready settings buttons show inline notice and engineAlert distinguis
   expect(app.shows("id:workbench-topbar")).toBe(true);
   expect(app.shows("id:appearance-settings")).toBe(false);
   expect(app.shows("id:settings-view")).toBe(false);
+});
+
+test("failed hub shows recoverable copy, retry and settings entry", async () => {
+  const app = await openWide();
+  await app.press("id:harness-hub-fail");
+  await app.waitUntil(() => app.shows("id:hub-failed-retry"), { timeout: 10000 });
+  expect(app.shows("id:hub-connecting")).toBe(true);
+  expect(app.texts("id:factory-error").join("")).toBe("无法连接工作台，请重试或前往设置检查驱动引擎。");
+  expect(app.shows("id:hub-failed-settings")).toBe(true);
+  expectLayer1NoJargon(app.texts());
+  expectCleanCopy(app.texts());
+
+  await app.press("id:hub-failed-settings");
+  await app.waitUntil(() => app.shows("id:hub-settings-view"), { timeout: 10000 });
+  expect(app.shows("id:hub-settings-back")).toBe(true);
+  await app.press("id:hub-settings-back");
+  await app.waitUntil(() => app.shows("id:hub-failed-retry"), { timeout: 10000 });
+
+  await app.press("id:hub-failed-retry");
+  await app.waitUntil(
+    () => app.texts("id:probe-hub-retry-log").join("").includes("hubRetry:1"),
+    { timeout: 10000 },
+  );
+
+  await app.press("id:harness-hub-ready");
+  await app.waitUntil(() => app.shows("id:workbench-topbar") && app.shows("id:scene-dashboard"), {
+    timeout: 15000,
+  });
+});
+
+test("assistant connection dot reflects hub readiness and engine alerts", async () => {
+  const app = await openWide();
+  await app.waitUntil(() => app.shows("id:assistant-connection-dot"), { timeout: 10000 });
+  const dotBackground = () =>
+    (app.viewStyle("id:assistant-connection-dot")?.backgroundColor ?? "").toLowerCase();
+
+  expect(app.accessibility("id:assistant-connection-dot")?.label).toBe("部分功能受限");
+  expect(tokenBackground("warn")).toContain(dotBackground());
+
+  await app.press("id:harness-alert-clear");
+  await app.waitUntil(
+    () => app.accessibility("id:assistant-connection-dot")?.label === "在线",
+    { timeout: 10000 },
+  );
+  expect(tokenBackground("positive")).toContain(dotBackground());
+
+  await app.press("id:harness-alert-missing");
+  await app.waitUntil(
+    () => app.accessibility("id:assistant-connection-dot")?.label === "部分功能受限",
+    { timeout: 10000 },
+  );
+  expect(app.accessibility("id:assistant-connection-dot")?.label).not.toBe("在线");
+  expect(tokenBackground("positive")).not.toContain(dotBackground());
+
+  await app.press("id:harness-alert-clear");
+  await app.press("id:harness-inject-refusal");
+  await app.waitUntil(
+    () => app.accessibility("id:assistant-connection-dot")?.label === "部分功能受限",
+    { timeout: 10000 },
+  );
+  expect(tokenBackground("warn")).toContain(dotBackground());
+
+  await app.press("id:harness-hub-null");
+  await app.waitUntil(() => app.shows("id:hub-connecting"), { timeout: 10000 });
+  expect(app.accessibility("id:assistant-connection-dot")?.label ?? "").not.toBe("在线");
+  expectCleanCopy(app.texts());
 });
 
 test("node mind tab cross-project adopt previews read-only and adopts explicitly through mindcore ports", async () => {
