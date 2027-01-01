@@ -173,8 +173,11 @@ export interface ForemanConsoleProps {
   readonly hub: SingleProcessHub | null;
   readonly engineName: string;
   readonly modelSummary: string;
-  readonly settingsOpen: Accessor<boolean>;
-  readonly onToggleSettings: () => void;
+  readonly onRetryHub?: () => void;
+  readonly consoleShortcutState?: Accessor<"pending" | "registered" | "unavailable">;
+  readonly petShortcutState?: Accessor<"pending" | "registered" | "unavailable">;
+  readonly onRetryConsoleShortcut?: () => void;
+  readonly onRetryPetShortcut?: () => void;
   readonly catalogTier: CatalogTier;
   readonly modelSelection: ExternalBrainModelPreference | null;
   readonly onSelectModel: (pref: ExternalBrainModelPreference | null) => void;
@@ -1442,10 +1445,6 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     };
   });
 
-  effect(() => {
-    if (props.settingsOpen()) activeView.set("settings");
-  });
-
   // Esc priority: transient shell surfaces close before canvas/drawer handlers fire.
   effect(() => {
     if (!petPopoverOpen()) return;
@@ -2148,13 +2147,8 @@ export function ForemanConsole(props: ForemanConsoleProps) {
   };
 
   const handleSettingsPress = (): void => {
-    if (props.hub === null || !hubReady()) {
-      settingsNotice.set("当前工作方式尚未就绪，暂时无法打开设置，请连接成功后再试。");
-      return;
-    }
     settingsNotice.set(null);
     activeView.set("settings");
-    if (!props.settingsOpen()) props.onToggleSettings();
   };
 
   const anyMindLive = () =>
@@ -3978,8 +3972,21 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     );
   };
 
+  const assistantConnectionState = (): "online" | "degraded" | "offline" => {
+    if (props.hub === null || !hubReady() || hubFailed()) return "offline";
+    if (
+      props.engineAlert != null ||
+      activeStageRefusalNotice() !== null ||
+      props.hub?.episodes === null
+    ) {
+      return "degraded";
+    }
+    return "online";
+  };
+
   const renderAssistantPanel = () => (
     <HubAssistantPanel
+      connectionState={assistantConnectionState()}
       assistantName={assistantName()}
       engineLabel={props.engineName}
       gateEvents={gateEvents()}
@@ -4315,6 +4322,33 @@ export function ForemanConsole(props: ForemanConsoleProps) {
     creating.set(!creating());
   };
 
+  const renderSettingsView = () => (
+    <HubSettingsView
+      assistantName={assistantName()}
+      engineName={props.engineName}
+      catalogTier={props.catalogTier}
+      modelSummary={props.modelSummary}
+      onRenameAssistant={renameAssistant}
+      onChangeEngine={props.onOpenEngineSwitcher ?? props.onChangeEngine}
+      onOpenModel={openModelDrawer}
+      onOpenMemory={() => selectModuleView("memory")}
+      mindcoreLiveConnected={anyMindLive()}
+      detailMode={detailMode()}
+      hcLabelSyncEnabled={hcLabelSyncEnabled()}
+      onChangeHcLabelSync={(enabled) => void changeHcLabelSync(enabled)}
+      login={props.login}
+      updater={props.updater}
+      onToggleLogin={props.onToggleLogin}
+      petVisible={petVisible()}
+      onTogglePet={props.onTogglePet}
+      onMeasureContent={props.onMeasureContent}
+      consoleShortcutState={props.consoleShortcutState?.() ?? "registered"}
+      petShortcutState={props.petShortcutState?.() ?? "registered"}
+      onRetryConsoleShortcut={props.onRetryConsoleShortcut}
+      onRetryPetShortcut={props.onRetryPetShortcut}
+    />
+  );
+
   const renderPrimaryView = () => {
     const view = activeView();
     if (view === "team") {
@@ -4386,28 +4420,7 @@ export function ForemanConsole(props: ForemanConsoleProps) {
       );
     }
     if (view === "settings") {
-      return (
-        <HubSettingsView
-          assistantName={assistantName()}
-          engineName={props.engineName}
-          catalogTier={props.catalogTier}
-          modelSummary={props.modelSummary}
-          onRenameAssistant={renameAssistant}
-          onChangeEngine={props.onOpenEngineSwitcher ?? props.onChangeEngine}
-          onOpenModel={openModelDrawer}
-          onOpenFullSettings={props.onToggleSettings}
-          mindcoreLiveConnected={anyMindLive()}
-          detailMode={detailMode()}
-          hcLabelSyncEnabled={hcLabelSyncEnabled()}
-          onChangeHcLabelSync={(enabled) => void changeHcLabelSync(enabled)}
-          login={props.login}
-          updater={props.updater}
-          onToggleLogin={props.onToggleLogin}
-          petVisible={petVisible()}
-          onTogglePet={props.onTogglePet}
-          onMeasureContent={props.onMeasureContent}
-        />
-      );
+      return renderSettingsView();
     }
     const ir = sceneIr();
     return (
@@ -4539,24 +4552,65 @@ export function ForemanConsole(props: ForemanConsoleProps) {
         </View>
       ) : null}
 
-      {props.hub === null || !hubReady() ? (
-        <View
-          testID="hub-connecting"
-          class="flex-1 items-center justify-center gap-3 bg-surface px-6"
-        >
-          {hubFailed() ? (
-            <Text
-              testID="factory-error"
-              class="text-(length:--text-copy) text-warn"
-            >
-              暂时无法保存工厂，请稍后重试。
-            </Text>
-          ) : (
-            <Text class="text-(length:--text-copy) text-ink-dim">
-              正在连接团队……
-            </Text>
-          )}
-        </View>
+      {props.hub === null || !hubReady() || hubFailed() ? (
+        activeView() === "settings" ? (
+          <View
+            testID="hub-settings-unready-shell"
+            class="min-h-0 flex-1 flex-col bg-chrome-bg"
+          >
+            <View class="h-[42px] shrink-0 flex-row items-center gap-2 border-b border-edge bg-chrome-bg px-3">
+              <Button
+                testID="hub-settings-back"
+                accessibilityLabel="返回工作台"
+                onPress={() => selectModuleView("canvas")}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong px-3 py-1 ${FOCUS_RING}`}
+              >
+                <Text class="text-(length:--text-label) font-semibold text-ink">
+                  返回工作台
+                </Text>
+              </Button>
+            </View>
+            {renderSettingsView()}
+          </View>
+        ) : (
+          <View
+            testID="hub-connecting"
+            class="flex-1 items-center justify-center gap-3 bg-surface px-6"
+          >
+            {hubFailed() ? (
+              <>
+                <Text
+                  testID="factory-error"
+                  class="text-(length:--text-copy) text-warn"
+                >
+                  无法连接工作台，请重试或前往设置检查驱动引擎。
+                </Text>
+                <Button
+                  testID="hub-failed-retry"
+                  onPress={() => props.onRetryHub?.()}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    重试连接
+                  </Text>
+                </Button>
+                <Button
+                  testID="hub-failed-settings"
+                  onPress={handleSettingsPress}
+                  class={`min-h-8 items-center justify-center rounded-(--radius-sm) border border-edge-strong bg-surface px-3 py-1 ${FOCUS_RING}`}
+                >
+                  <Text class="text-(length:--text-label) font-semibold text-ink">
+                    打开设置
+                  </Text>
+                </Button>
+              </>
+            ) : (
+              <Text class="text-(length:--text-copy) text-ink-dim">
+                正在连接团队……
+              </Text>
+            )}
+          </View>
+        )
       ) : (
         <View class="min-h-0 flex-1 flex-col bg-chrome-bg">
           <View testID="v3-topbar" class="relative shrink-0" style={{ zIndex: 50 }}>
