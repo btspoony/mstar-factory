@@ -12,6 +12,7 @@ import {
   type L2DecisionCardItem,
 } from "../console-state-v3";
 import { L2DecisionCard } from "./L2DecisionCard";
+import { DecorativeGlyph } from "./OnboardingView";
 
 export interface HubAssistantL1Item extends HubL1BriefMessage {
   readonly title?: string;
@@ -86,6 +87,27 @@ function mentionTokenAt(text: string, cursor: number): MentionToken | null {
   if (match === null) return null;
   const query = match[1] ?? "";
   return { start: cursor - query.length - 1, query };
+}
+
+/** Replaces the active `@query` token at `cursor` and returns the caret right after it. */
+export function insertMentionAt(
+  draft: string,
+  cursor: number,
+  alias: string,
+): { readonly text: string; readonly cursor: number } {
+  const clamped = Math.max(0, Math.min(cursor, draft.length));
+  let token = mentionTokenAt(draft, clamped);
+  if (token === null && clamped > 0 && /\s/.test(draft[clamped - 1] ?? "")) {
+    token = mentionTokenAt(draft, clamped - 1);
+  }
+  const bare = bareAliasName(alias);
+  if (token === null || bare === "") return { text: draft, cursor: clamped };
+  const inserted = `@${bare} `;
+  const tokenEnd = token.start + token.query.length + 1;
+  return {
+    text: draft.slice(0, token.start) + inserted + draft.slice(tokenEnd),
+    cursor: token.start + inserted.length + Math.max(0, clamped - tokenEnd),
+  };
 }
 
 function candidateBadge(candidate: AliasCandidate): { text: string; badgeClass: string; textClass: string } {
@@ -257,20 +279,15 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   };
 
   const insertMention = (candidate: AliasCandidate) => {
-    const token = mentionToken();
-    if (token === null) return;
     const bare = bareAliasName(candidate.alias);
-    if (bare === "") return;
-    const inserted = `@${bare} `;
-    const next =
-      props.draft.slice(0, token.start) + inserted + props.draft.slice(composerCursor());
-    const nextCursor = token.start + inserted.length;
-    cursorPos.set(nextCursor);
+    if (bare === "" || mentionToken() === null) return;
+    const result = insertMentionAt(props.draft, composerCursor(), bare);
+    cursorPos.set(result.cursor);
     mentionIndex.set(0);
-    props.onChangeDraft(next);
+    props.onChangeDraft(result.text);
     restoreComposerFocus();
     setTimeout(() => {
-      composerInput?.setSelection(nextCursor, nextCursor);
+      composerInput?.setSelection(result.cursor, result.cursor);
     }, 0);
     props.onMentionSelect?.(bare);
   };
@@ -504,7 +521,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 testID={`mention-candidate-${bare}`}
                 accessibilityState={{ selected: active }}
                 onPress={() => insertMention(candidate)}
-                class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left ${active ? "bg-surface-raised border border-accent" : "border border-surface"}`}
+                class={`w-full flex-col items-start gap-0.5 rounded-(--radius-sm) px-2 py-1.5 text-left hover:bg-surface-hover ${active ? "bg-surface-raised border border-accent" : "border border-surface"}`}
               >
               <View class="w-full flex-row items-center gap-2">
                 <View
@@ -534,8 +551,14 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
     );
   };
 
+  const openL2Count = () =>
+    props.l2Cards.filter((card) => card.resolvedOptionId === null).length;
+
   const timelineItems = (): readonly HubTimelineItem[] => {
-    if (props.timeline !== undefined) return orderedTimeline(props.timeline);
+    if (props.timeline !== undefined) {
+      const ordered = orderedTimeline(props.timeline);
+      return ordered.some((item) => item.kind !== "snapshot") ? ordered : [];
+    }
     const items: HubTimelineItem[] = [
       ...props.userMessages
         .filter((message) => stripMstarIntentBlock(message.text).trim() !== "")
@@ -548,10 +571,10 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         return { kind: "l2", at: rawAt, sortAtMs: card.sortAtMs, card };
       }),
     ];
+    if (items.length === 0) return [];
     const ordered = orderedTimeline(items);
-    const lastAt = ordered.length > 0 ? ordered[ordered.length - 1].at : "00:00";
-    const openCount = props.l2Cards.filter((card) => card.resolvedOptionId === null).length;
-    return orderedTimeline([
+    const lastAt = ordered[ordered.length - 1].at;
+    return [
       ...ordered,
       {
         kind: "snapshot",
@@ -559,11 +582,11 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         sortAtMs: Number.POSITIVE_INFINITY,
         id: "auto-summary",
         lines: [
-          `${openCount} 件事等你拿主意`,
+          `${openL2Count()} 件事等你拿主意`,
           `${props.l1Messages.length} 条进展简报 · ${props.userMessages.length} 条对话消息`,
         ],
       },
-    ]);
+    ];
   };
 
   const openRename = () => {
@@ -660,7 +683,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         {message.surfacePinned || message.surfaceProjected ? (
           <View
             testID={`l1-surface-bar-${message.id}`}
-            class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-2 py-1"
+            class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius-sm) bg-surface px-2 py-1"
           >
             <View class="rounded-(--radius-full) border border-accent bg-bubble px-2 py-0.5">
               <Text class="text-(length:--text-label) font-semibold text-accent">
@@ -681,7 +704,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
           </View>
         ) : null}
         {message.deliverable ? (
-          <View class="flex-row items-center justify-between gap-2 rounded-(--radius-sm) border border-edge bg-surface px-2.5 py-1.5">
+          <View class="flex-row items-center justify-between gap-2 rounded-(--radius-sm) bg-surface px-2.5 py-1.5">
             <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink">
               {message.deliverable}
             </Text>
@@ -715,7 +738,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
   ) => (
     <View
       testID={`hub-snapshot-${item.id}`}
-      class="gap-1.5 rounded-(--radius-md) border border-accent bg-bubble p-3"
+      class="gap-1.5 rounded-(--radius-md) border border-edge bg-surface-raised p-3"
     >
       <View class="flex-row items-center justify-between gap-2">
         <Text class="text-(length:--text-label) font-semibold text-accent">
@@ -740,10 +763,10 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
       accessibilityLabel="总助理常驻流"
       class="h-full min-h-0 flex-1 flex-col border-l border-edge bg-surface"
     >
-      {/* Header: Unified persona, persistent single-thread badge, inline rename, capsules */}
-      <View class="gap-2 border-b border-edge bg-surface-raised px-3 py-2.5">
+      {/* Single-layer sidehead: persona, pending badge, quiet guard and context on one row */}
+      <View class="border-b border-edge bg-surface-raised">
         {renaming() ? (
-          <View class="gap-1">
+          <View class="gap-1 px-3 py-2">
             <View class="flex-row items-center gap-1.5">
               <Input
                 testID="assistant-rename-input"
@@ -779,8 +802,8 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
             ) : null}
           </View>
         ) : (
-          <View class="flex-row items-center justify-between gap-2">
-            <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
+          <View class="min-h-11 flex-row flex-wrap items-center gap-2 px-3 py-1">
+            <View class="min-w-0 flex-row items-center gap-1.5">
               <Text
                 testID="assistant-header-name"
                 class="text-(length:--text-heading) font-semibold text-ink"
@@ -795,59 +818,55 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 testID="assistant-rename-trigger"
                 accessibilityLabel="自定义总助理与桌宠名字"
                 onPress={openRename}
-                class={`min-h-6 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5 ${focusRing}`}
+                class={`min-h-6 items-center justify-center rounded-(--radius-sm) border border-edge bg-surface px-2 py-0.5 hover:bg-surface-hover ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) text-ink-dim">改名</Text>
               </Button>
             </View>
+            {openL2Count() > 0 ? (
+              <View class="rounded-(--radius-full) border border-warn bg-surface px-2 py-0.5">
+                <Text testID="l2-pending-count" class="text-(length:--text-label) font-semibold text-warn">
+                  {`${openL2Count()} 项待拍板`}
+                </Text>
+              </View>
+            ) : null}
+            <View class="min-w-0 flex-1" />
+            {props.gateEvents.length > 0 ? (
+              <Button
+                testID="zero-llm-gate-pill"
+                accessibilityLabel="查看后台值守过滤记录"
+                expanded={gateExpanded()}
+                onPress={() => gateExpanded.set(!gateExpanded())}
+                class={`min-h-6 flex-row items-center gap-1 rounded-(--radius-full) border px-2 py-0.5 hover:bg-surface-hover ${focusRing} ${
+                  detailMode() ? "border-edge bg-surface" : "border-edge bg-bubble"
+                }`}
+              >
+                <Text class="text-(length:--text-label) text-ink-dim">
+                  {detailMode()
+                    ? `零模型门禁 · 0 Token · 0.6E 上下文交接 · 已过滤 ${props.gateEvents.length} 条`
+                    : `已过滤 ${props.gateEvents.length} 条播报`}
+                </Text>
+                <DecorativeGlyph
+                  glyph={gateExpanded() ? "▴" : "▾"}
+                  class="text-(length:--text-label) text-ink-faint"
+                />
+              </Button>
+            ) : null}
+            <Button
+              testID="assistant-context-pill"
+              accessibilityLabel={detailMode() ? "查看 4 段上下文与异步交接头" : "查看上下文交接摘要"}
+              onPress={props.onOpenContextModal}
+              class={`min-h-6 items-center justify-center rounded-(--radius-full) border border-edge bg-surface px-2 py-0.5 hover:bg-surface-hover ${focusRing}`}
+            >
+              <Text class="text-(length:--text-label) text-ink-dim">
+                {detailMode() ? "上下文 · 0.6E 异步交接头" : "查看上下文交接摘要"}
+              </Text>
+            </Button>
           </View>
         )}
 
-        <Button
-          testID="zero-llm-gate-pill"
-          accessibilityLabel="查看后台值守过滤记录"
-          expanded={gateExpanded()}
-          onPress={() => gateExpanded.set(!gateExpanded())}
-          class={`min-h-7 w-full flex-row items-center justify-between gap-2 rounded-(--radius-full) border px-2.5 py-0.5 ${focusRing} ${
-            detailMode() ? "border-edge bg-surface" : "border-edge bg-bubble"
-          }`}
-        >
-          <Text class="min-w-0 flex-1 text-left text-(length:--text-label) text-ink-dim">
-            {detailMode()
-              ? `零模型门禁 · 0 Token · 0.6E 上下文交接 · 已过滤 ${props.gateEvents.length} 条`
-              : `已过滤 ${props.gateEvents.length} 条播报`}
-          </Text>
-          <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-            {gateExpanded() ? "收起 ▴" : "▾"}
-          </Text>
-        </Button>
-
-        {gateExpanded() ? (
-          <View
-            testID="zero-llm-gate-log"
-            class="gap-1 rounded-(--radius-sm) border border-edge bg-surface-raised p-2.5"
-          >
-            {props.gateEvents.length === 0 ? (
-              <Text class="text-(length:--text-label) text-ink-faint">
-                暂无静默刷新事件
-              </Text>
-            ) : (
-              props.gateEvents.map((event) => (
-                <View class="flex-row items-start gap-2">
-                  <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
-                    {event.at}
-                  </Text>
-                  <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim">
-                    {detailMode() ? stripMstarIntentBlock(event.text) : "已自动收起一条琐碎状态播报"}
-                  </Text>
-                </View>
-              ))
-            )}
-          </View>
-        ) : null}
-
         {detailMode() ? (
-          <View class="flex-row flex-wrap items-center gap-1.5">
+          <View class="flex-row flex-wrap items-center gap-1.5 px-3 pb-1.5">
             <Button
               testID="assistant-engine-capsule"
               accessibilityLabel="前往驱动与设置"
@@ -859,36 +878,33 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 {props.engineLabel}
               </Text>
             </Button>
-            <Button
-              testID="assistant-context-pill"
-              accessibilityLabel="查看 4 段上下文与异步交接头"
-              onPress={props.onOpenContextModal}
-              class={`min-h-7 items-center justify-center rounded-(--radius-full) border border-edge bg-surface px-2.5 py-0.5 ${focusRing}`}
-            >
-              <Text class="text-(length:--text-label) text-ink-dim">
-                上下文 · 0.6E 异步交接头
-              </Text>
-            </Button>
           </View>
-        ) : (
-          <View class="flex-row items-center">
-            <Button
-              testID="assistant-context-pill"
-              accessibilityLabel="查看上下文交接摘要"
-              onPress={props.onOpenContextModal}
-              class={`min-h-6 items-center justify-center rounded-(--radius-full) px-1 py-0.5 ${focusRing}`}
-            >
-              <Text class="text-(length:--text-label) text-ink-faint">查看上下文交接摘要</Text>
-            </Button>
+        ) : null}
+
+        {gateExpanded() && props.gateEvents.length > 0 ? (
+          <View
+            testID="zero-llm-gate-log"
+            class="mx-3 mb-2 gap-1 rounded-(--radius-sm) bg-surface p-2.5"
+          >
+            {props.gateEvents.map((event) => (
+              <View class="flex-row items-start gap-2">
+                <Text class="shrink-0 text-(length:--text-label) text-ink-faint">
+                  {event.at}
+                </Text>
+                <Text class="min-w-0 flex-1 text-(length:--text-label) text-ink-dim">
+                  {detailMode() ? stripMstarIntentBlock(event.text) : "已自动收起一条琐碎状态播报"}
+                </Text>
+              </View>
+            ))}
           </View>
-        )}
+        ) : null}
       </View>
 
       {/* Optional host-provided hint row; omitted when there is no hint */}
       {props.hint !== undefined ? (
         <View
           testID="hub-light-hints"
-          class="min-h-6 flex-row items-center gap-2 border-b border-edge bg-surface px-3 py-1"
+          class="min-h-6 flex-row items-center gap-2 border-b border-edge bg-surface px-3"
         >
           <Text
             testID="hub-light-hint-text"
@@ -899,14 +915,19 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
         </View>
       ) : null}
 
-      <View class="flex-row items-center justify-between border-b border-edge bg-surface px-3 py-1">
-        <Text testID="l2-pending-count" class="text-(length:--text-label) text-ink-faint">
-          {`${props.l2Cards.filter((card) => card.resolvedOptionId === null).length} 项待拍板`}
-        </Text>
-      </View>
-
       {/* Single interleaved timeline */}
       <Scroll testID="hub-assistant-stream" class="flex-1" contentClass="gap-3 p-3">
+        {timelineItems().length === 0 ? (
+          <View testID="hub-welcome-guide" class="gap-1.5 rounded-(--radius-md) bg-surface-raised p-3">
+            <View class="flex-row items-center gap-2">
+              <DecorativeGlyph glyph="✦" class="text-(length:--text-title) text-accent" />
+              <Text class="text-(length:--text-heading) font-semibold text-ink">你好，我是小星</Text>
+            </View>
+            <Text class="text-(length:--text-copy) text-ink-dim">
+              告诉我你想做什么。我会帮你梳理第一步，有事需要你拍板时再提醒你。
+            </Text>
+          </View>
+        ) : null}
         {timelineItems().map((item) => {
           switch (item.kind) {
             case "user":
@@ -1007,7 +1028,7 @@ export function HubAssistantPanel(props: HubAssistantPanelProps) {
                 accessibilityLabel="发送指令"
                 disabled={Boolean(props.sending) || props.draft.trim() === ""}
                 onPress={send}
-                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 disabled:opacity-40 ${focusRing}`}
+                class={`min-h-8 items-center justify-center rounded-(--radius-sm) bg-accent px-3 py-1 hover:bg-surface-hover disabled:opacity-40 ${focusRing}`}
               >
                 <Text class="text-(length:--text-label) font-semibold text-primary-ink">
                   {props.sending ? "发送中……" : "发送"}

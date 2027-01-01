@@ -4318,6 +4318,12 @@ export function ForemanConsole(props: ForemanConsoleProps) {
                 void handleTakeoverHerdr(address, factoryId, nodeId)
               }
               onJumpL2={(cardId) => jumpToL2(cardId)}
+              onCreateProject={() => {
+                newName.set("");
+                createFailed.set(false);
+                creating.set(true);
+              }}
+              onReturnCanvas={() => selectModuleView("canvas")}
             />
           </View>
           {renderInspectorDock()}
