@@ -1798,7 +1798,13 @@ fn wait_watch_event(watch_id: &str, done: impl Fn(&Value) -> bool) -> bool {
         let drained = value_of(watch::drain_watch_events(
             &json!({"watchId": watch_id}).to_string(),
         ));
-        if drained["events"].as_array().unwrap().iter().any(|ev| done(ev)) {
+        let mut matched = false;
+        for ev in drained["events"].as_array().unwrap() {
+            if done(ev) {
+                matched = true;
+            }
+        }
+        if matched {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -3115,9 +3121,6 @@ fn events_validation_and_clean_stop() {
         "INVALID_INPUT"
     );
 
-    let Some((_lock, dir, _env, _core)) = scratch_ready() else {
-        return;
-    };
     assert_eq!(
         code_of(events::drain_hc_events(&json!({"subscriptionId": "ev_missing"}).to_string())),
         "INVALID_INPUT"
@@ -3126,6 +3129,10 @@ fn events_validation_and_clean_stop() {
         value_of(events::stop_hc_events(&json!({"subscriptionId": "ev_missing"}).to_string())),
         json!({"stopped": true, "count": 0})
     );
+
+    let Some((_lock, dir, _env, _core)) = scratch_ready() else {
+        return;
+    };
 
     let started = value_of(events::start_hc_events(
         &json!({"factoryId": "f1", "maxBuffer": 32}).to_string(),
