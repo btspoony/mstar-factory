@@ -9,8 +9,6 @@ use std::process::Command;
 
 use super::*;
 
-// --- Fixtures -----------------------------------------------------------------------
-
 fn temp(name: &str) -> Temp {
     let path = std::env::temp_dir().join(format!("mstar-updater-{name}-{}", unique_stamp()));
     fs::create_dir_all(&path).unwrap();
@@ -133,8 +131,6 @@ fn history_records(locator: &Locator) -> Vec<PathBuf> { entries_in(&locator.hist
 
 fn backups(locator: &Locator) -> Vec<PathBuf> { entries_in(&locator.backups()) }
 
-// --- The release lock ---------------------------------------------------------------
-
 #[test]
 fn release_lock_is_the_owning_lock() {
     let lock = release_lock().unwrap();
@@ -143,8 +139,6 @@ fn release_lock_is_the_owning_lock() {
     assert_eq!(lock.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["appVersion"], "the lock carries the app version only");
     assert!(lock.get("node").is_none() && lock.get("dsh").is_none());
 }
-
-// --- Deferral -----------------------------------------------------------------------
 
 #[test]
 fn active_work_defers_and_zero_active_prepares() {
@@ -168,8 +162,6 @@ fn active_work_defers_and_zero_active_prepares() {
     assert!(alive(helper_pid(&locator)), "the helper supervises");
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
 }
-
-// --- Backup, settlement and rollback -------------------------------------------------
 
 #[test]
 fn healthy_update_clears_and_failed_start_restores() {
@@ -384,8 +376,6 @@ fn settling_a_foreign_path_is_refused() {
     assert!(outside.is_dir(), "a path outside the anchor is untouched");
 }
 
-// --- The install phase ---------------------------------------------------------------
-
 #[test]
 fn an_expired_helper_refuses_begin_install() {
     let (_root, _app, locator) = fixture("expired", "0.0.9", 1);
@@ -441,8 +431,6 @@ fn begin_install_refuses_without_a_supervised_attempt() {
     assert_eq!(unsupervised["status"], "unavailable");
     assert_eq!(unsupervised["code"], "ROLLBACK_UNAVAILABLE");
 }
-
-// --- Outcomes that replace each other ------------------------------------------------
 
 fn assert_restored(locator: &Locator, app: &Path, version: &str, build: u64) -> Value {
     wait_for("the rollback record", || locator.rollback().exists());
@@ -587,8 +575,6 @@ fn repeated_updates_and_cancels_leave_no_backups() {
     }
 }
 
-// --- A restore that cannot finish ---------------------------------------------------
-
 /// Runs the helper the way the coordinator starts it, with no install and no health window, so it
 /// goes straight to its restore.
 fn run_helper(root: &Temp, locator: &Locator, app: &Path, backup: &Path, failed: &Path) -> std::process::Output {
@@ -691,8 +677,6 @@ fn a_failed_switch_keeps_the_installed_app() {
     assert!(backup.is_dir(), "the backup is never consumed by a failed restore");
 }
 
-// --- The installed app's whole update life ------------------------------------------
-
 /// One app's updates in sequence, as the console drives them: active work defers, a drained Hub
 /// prepares a healthy install, and an install whose app never starts is restored.
 #[test]
@@ -751,8 +735,6 @@ fn the_fallback_future_is_pending_until_its_work_returns() {
     };
     assert_eq!(value, Some(7));
 }
-
-// --- The thread boundary ------------------------------------------------------------
 
 #[test]
 fn the_coordinator_runs_off_the_calling_thread() {

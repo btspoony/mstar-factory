@@ -143,8 +143,6 @@ impl Refusal {
     }
 }
 
-// --- The release lock ---------------------------------------------------------------
-
 /// The release lock as TSX reads it: `{ appVersion }`.
 pub(crate) fn release_lock() -> Result<Value, Refusal> {
     let lock: Value = serde_json::from_str(RELEASE_LOCK)
@@ -160,8 +158,6 @@ pub(crate) fn release_lock() -> Result<Value, Refusal> {
         })?;
     Ok(json!({ "appVersion": app_version }))
 }
-
-// --- The update ---------------------------------------------------------------------
 
 /// Prepares one install of `target`: defers while the in-process Hub has active work or another
 /// attempt is live, then keeps the rollback path the new app settles or the helper restores.
@@ -627,8 +623,6 @@ fn begin_install_inner(locator: &Locator) -> Result<Value, Refusal> {
     }
     Ok(json!({ "status": "begun", "code": Value::Null, "reason": Value::Null }))
 }
-
-// --- State, bundles and the small system calls --------------------------------------
 
 /// Drops the attempt a marker describes: its private copy is removed, and its marker, health file
 /// and install requests with it. Never touches the failed copy beside the app.

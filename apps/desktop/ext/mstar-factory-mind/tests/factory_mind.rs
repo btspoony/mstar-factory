@@ -52,8 +52,6 @@ fn args_for(conn: &Connection, question: &str) -> Value {
     })
 }
 
-// --- unit tests: builder, schema, env parsing, mode auto, per-call close, honesty ---
-
 #[test]
 fn builder_registers_factory_mind_ask_with_schema() {
     let app = build_app(std::sync::Arc::new(StubSynth));
@@ -202,8 +200,6 @@ fn reasoner_errors_are_structured_not_success() {
     assert_eq!(err.code, "REASONER_FAILED");
     assert!(err.message.contains("HARNESS_UNAVAILABLE"));
 }
-
-// --- stdio MCP integration tests against the built binary ---
 
 fn spawn_mcp(conn: &Connection, extra_args: &[&str], envs: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mstar-factory-mind"));

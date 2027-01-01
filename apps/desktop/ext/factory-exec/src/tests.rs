@@ -138,8 +138,6 @@ fn with_overrides<T>(bin: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-// --- Unit tests ---------------------------------------------------------------------
-
 #[test]
 fn single_segment_regex_accepts_and_rejects() {
     for good in ["f1", "a.b_c-1", "A", "0", &format!("a{}", "b".repeat(63))] {
@@ -1214,8 +1212,6 @@ fn async_module_answers_with_json_envelopes() {
 mod cp2;
 mod cp3;
 
-// --- TempGit integration ------------------------------------------------------------
-
 struct TempDir {
     path: PathBuf,
 }
@@ -1698,8 +1694,6 @@ fn worktree_status_and_diff_summary_truncate_over_bound() {
     assert_eq!(code_of(diff), "OUTPUT_TRUNCATED");
     assert_eq!(value_of(worktree::head(&handle))["head"], base_head);
 }
-
-// --- Scratch-HC integration ---------------------------------------------------------
 
 struct HcEnvGuard;
 
@@ -2260,8 +2254,6 @@ fn scratch_hc_interactive_orche_receives_composed_task_sections() {
     ));
     assert_eq!(killed, json!({"killed": true, "state": "finished"}));
 }
-
-// --- V2 Track tests -----------------------------------------------------------------
 
 #[test]
 fn interactive_profile_argv_excludes_print_flags_and_adds_codex_no_daemon() {
